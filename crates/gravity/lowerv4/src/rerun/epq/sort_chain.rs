@@ -19,9 +19,10 @@
 //! REFERENCE mark's quiet own heap scan (lower.rs `ref_chain`'s); each nest's inner a REFERENCE mark's own heap scan under
 //! filters and projections (a Memoize over it, or a Materialize filled by one: ref_nest.rs `ref_side`, `ref_spool`), or
 //! such a scan probing REFERENCE builds (the Hash Join above), or, once, the locked mark's own heap scan under filters and
-//! projections (a Memoize over it); every other mark REFERENCE and read once; no InitPlan or CTE, no family, no SubPlan in
+//! projections (a Memoize over it); every other mark REFERENCE and read once; no family, no SubPlan in
 //! what the redo evaluates; the statement's pipelines the form's. With no LIMIT / OFFSET above, only a chain the runner's
 //! recheck does not take (a nest whose inner is more than one scan: lockrows/marks.rs NOT_OWN), as LOCKCHAIN.
+//! A two-mark nest may also feed a limited locking CTE consumed by a write validated by Plan::write_pair.
 use gravity_decompose::join::JoinDesc;
 use gravity_decompose::ops::shared::modifytable::{LockDesc, RowMark};
 use gravity_decompose::{Op, Source};
@@ -37,6 +38,7 @@ use crate::rerun::epq::ref_nest::{exprs, heap, inner_end, memo_tail, param_value
 
 /// `form`'s answer.
 pub(crate) struct SortChain<'g> {
+    pub cte: bool,
     /// The Sort's producer and its sort build op.
     pub q: usize,
     pub jq: usize,
@@ -60,7 +62,15 @@ pub(crate) fn form<'g>(gx: &Gx<'g, '_>, k: usize, j: usize, d: &LockDesc<'_>, (l
     if !p.ops[..j].iter().all(emit) || !p.ops[j + 1..].iter().all(|o| matches!(o, Op::Project(_)) || limit(o)) {
         return None;
     }
-    if !gx.graph.init_plans.is_empty() || d.family().is_some() || d.family_top().is_some() || d.marks.len() < 3 || p.desc.produces().is_some() || p.desc.consumes.len() != 1 {
+    let cte = p.desc.produces().is_some();
+    if cte {
+        if d.marks.len() != 2 || !gx.cte_write(k) || !Census(gx).ctes_only() || !p.ops[j + 1..].iter().any(limit) {
+            return None;
+        }
+    } else if !gx.graph.init_plans.is_empty() || d.marks.len() < 3 {
+        return None;
+    }
+    if d.family().is_some() || d.family_top().is_some() || p.desc.consumes.len() != 1 {
         return None;
     }
     let mut locking = d.marks.iter().filter(|m| m.lock != LockKind::None);
@@ -169,7 +179,7 @@ pub(crate) fn form<'g>(gx: &Gx<'g, '_>, k: usize, j: usize, d: &LockDesc<'_>, (l
     let mut seen = mcx::to_vec_in(&extra[..], mcx);
     seen.sort_unstable();
     seen.dedup();
-    let own = seen.len() == extra.len() && Census(gx).whole(2 + extra.len()) && pq.desc.consumes.len() == extra.len() && extra.iter().all(|&x| x < q && ps[x].desc.consumes.is_empty());
+    let own = seen.len() == extra.len() && (if cte { !Census(gx).init_member(q) && extra.is_empty() } else { Census(gx).whole(2 + extra.len()) }) && pq.desc.consumes.len() == extra.len() && extra.iter().all(|&x| x < q && ps[x].desc.consumes.is_empty());
     if held != 1 || used.len() != refs.len() || !own || subplan {
         return None;
     }
@@ -177,7 +187,7 @@ pub(crate) fn form<'g>(gx: &Gx<'g, '_>, k: usize, j: usize, d: &LockDesc<'_>, (l
     if runner && !p.ops[j + 1..].iter().any(limit) {
         return None;
     }
-    Some(SortChain { q, jq, ctid: m.ctid_col, from: (src.ctid_col, src.relid), fetch })
+    Some(SortChain { cte, q, jq, ctid: m.ctid_col, from: (src.ctid_col, src.relid), fetch })
 }
 
 /// An INNER hash probe op `o` of pipeline `x` whose build is a relation's own heap scan, quiet (lower.rs `ref_chain`'s

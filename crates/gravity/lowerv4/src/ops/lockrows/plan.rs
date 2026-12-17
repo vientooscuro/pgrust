@@ -1177,7 +1177,9 @@ impl<'g> Plan<'_, 'g, '_> {
         // recheck EvalPlanQual's rerun redone whole: the producer's source row and each REFERENCE row refetched, the locked
         // inner's newest version, the joins over them (rerun/epq/sort_chain.rs)
         if let Some(sc) = crate::rerun::epq::sort_chain::form(px.gx, k, j, d, (super::lower::limit_op, super::lower::sort_emit)) {
-            return (FormId::SortChain, Form::SortChain(sc));
+            if !sc.cte || Plan(px).write_pair(k, j, node, d, true, |_, _, _| true, super::lower::limit_op) {
+                return (FormId::SortChain, Form::SortChain(sc));
+            }
         }
         // D3565 REFDRAIN: a lock over the Sort of a Hash Right Anti Join's drain, the locked relation the join's build
         // (REFBUILD's drain mirror, `ref_drain`): the recheck redoes the build's part over the newest version, the

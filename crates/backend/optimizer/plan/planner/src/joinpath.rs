@@ -143,7 +143,37 @@ pub fn add_paths_to_joinrel<'mcx>(
         // skipping here suppresses nothing legal (joinpath.c:286-296).
         match_unsorted_outer(run, joinrel, outerrel, innerrel, jointype, inner_unique, sjinfo, restrictlist, &mergeclause_list, &param_source_rels, semifactors)?;
     }
-    if gucs::enable_hashjoin() || jointype == types_pathnodes::JOIN_FULL {
+    // A hash build around a locking CTE and the target index scan loses the
+    // copied row needed by the write recheck. Keep the claim as a nest input.
+    let claim_join = || {
+        let query = run.parse();
+        let relids = &run.root.rel(joinrel).relids;
+        if jointype != JOIN_INNER {
+            return false;
+        }
+        // A limited locking self-join needs the held alias as a nest input
+        // so the executor can recheck it separately from the reference row.
+        if run.root.query_level > 1 && query.hasForUpdate && query.limitCount.is_some() {
+            let mut tables = query.rtable.iter().enumerate()
+                .filter(|(i, _)| crate::relnode::relids_is_member(*i as i32 + 1, relids))
+                .filter_map(|(_, n)| n.as_range_tbl_entry())
+                .filter(|r| r.relid != 0);
+            if let (Some(a), Some(b), None) = (tables.next(), tables.next(), tables.next()) {
+                if a.relid == b.relid {
+                    return true;
+                }
+            }
+        }
+        query.commandType == types_nodes::nodes_enums::CmdType::CMD_UPDATE
+            && query.cteList.iter().filter_map(|n| n.as_common_table_expr()).any(|cte| {
+                cte.ctequery.and_then(|n| n.as_query()).is_some_and(|q| q.hasForUpdate && q.limitCount.is_some())
+                    && query.rtable.iter().enumerate().any(|(i, n)| {
+                        crate::relnode::relids_is_member(i as i32 + 1, relids)
+                            && n.as_range_tbl_entry().is_some_and(|r| r.ctelevelsup == 0 && r.ctename == cte.ctename)
+                    })
+            })
+    };
+    if (gucs::enable_hashjoin() && !claim_join()) || jointype == types_pathnodes::JOIN_FULL {
         hash_inner_and_outer(run, joinrel, outerrel, innerrel, jointype, inner_unique, sjinfo, restrictlist, &param_source_rels, semifactors)?;
     }
     if let Some(kind) = run.root.rel(joinrel).fdwroutine {

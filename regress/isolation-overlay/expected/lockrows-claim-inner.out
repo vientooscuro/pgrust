@@ -1,0 +1,78 @@
+Parsed test spec with 2 sessions
+
+starting permutation: enable_hash hold claim_group finish
+step enable_hash: set enable_hashjoin = on;
+step hold: select id from claim_jobs where id = 100 for update;
+ id
+---
+100
+(1 row)
+
+step claim_group: 
+  with picked as (
+    select j.id, src.priority from claim_jobs as src join claim_jobs as j on j.id = src.id
+    where src.priority < 4 and not j.taken
+    order by src.priority limit 1 for update of j skip locked
+  )
+  update claim_jobs as t set taken = true from picked join claim_groups g on g.id = picked.priority
+  where t.id = picked.id returning t.id, g.id;
+
+id|id
+--+--
+99| 1
+(1 row)
+
+step finish: commit;
+
+starting permutation: hold claim finish claim
+step hold: select id from claim_jobs where id = 100 for update;
+ id
+---
+100
+(1 row)
+
+step claim: 
+  with picked as (
+    select j.id from claim_jobs as src join claim_jobs as j on j.id = src.id
+    where src.priority < 4 and not j.taken
+    order by src.priority limit 1 for update of j skip locked
+  )
+  update claim_jobs as t set taken = true from picked where t.id = picked.id returning t.id;
+
+id
+--
+99
+(1 row)
+
+step finish: commit;
+step claim: 
+  with picked as (
+    select j.id from claim_jobs as src join claim_jobs as j on j.id = src.id
+    where src.priority < 4 and not j.taken
+    order by src.priority limit 1 for update of j skip locked
+  )
+  update claim_jobs as t set taken = true from picked where t.id = picked.id returning t.id;
+
+ id
+---
+100
+(1 row)
+
+
+starting permutation: take waitclaim finish
+step take: update claim_jobs set taken = true where id = 100;
+step waitclaim: 
+  with picked as (
+    select j.id from claim_jobs as src join claim_jobs as j on j.id = src.id
+    where src.priority < 4 and not j.taken
+    order by src.priority limit 1 for update of j
+  )
+  update claim_jobs as t set taken = true from picked where t.id = picked.id returning t.id;
+ <waiting ...>
+step finish: commit;
+step waitclaim: <... completed>
+id
+--
+99
+(1 row)
+

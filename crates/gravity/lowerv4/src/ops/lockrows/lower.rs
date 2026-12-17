@@ -968,9 +968,12 @@ fn sort_chain_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, sc: &cr
     let natts = px.gx.facts.rel(relid).map_or(0, |r| r.natts.max(0) as u16);
     let site = px.add_late_site(SiteDesc::write(relid, natts));
     let epq = PgRc::new_in(crate::ops::lockrows::epq::epq_of_sort_chain(px, (sc.q, sc.jq), node, relid, sc.from, &sc.fetch, &site), px.mcx());
-    px.claim_write(node, &d.plan);
+    let mark = usize::from(sc.cte);
+    if mark == 0 {
+        px.claim_write(node, &d.plan);
+    }
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark: 0, junk: Some((sc.ctid, tf)), fam: None, again: None } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((sc.ctid, tf)), fam: None, again: None } => dyn StepMech + 'g)
 }
 
 /// D3607 COPYPROBE: `breaker_lock` whose recheck redoes lock pipeline `k`'s ops before the lock `j`, its hash probes of
