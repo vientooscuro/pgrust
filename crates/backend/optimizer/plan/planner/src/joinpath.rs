@@ -173,7 +173,20 @@ pub fn add_paths_to_joinrel<'mcx>(
                     })
             })
     };
-    if (gucs::enable_hashjoin() && !claim_join()) || jointype == types_pathnodes::JOIN_FULL {
+    // For a limited chain of point lookups a reversed hash join builds
+    // on the single preserved row and scans the lookup table. Its unmatched
+    // drain cannot always feed another build through a nest (D2136).
+    // Retain the hash alternative until an enabled, independent path exists.
+    let point_lookup = jointype == JOIN_RIGHT
+        && run.root.limit_tuples > 0.0
+        && run.root.join_info_list.len() > 1
+        && run.root.rel(innerrel).rows <= 1.0
+        && run.root.rel(joinrel).rows <= 1.0
+        && run.root.rel(joinrel).pathlist.iter().any(|&id| {
+            let p = run.root.path(id).base();
+            p.param_info.is_none() && p.disabled_nodes == 0
+        });
+    if (gucs::enable_hashjoin() && !claim_join() && !point_lookup) || jointype == types_pathnodes::JOIN_FULL {
         hash_inner_and_outer(run, joinrel, outerrel, innerrel, jointype, inner_unique, sjinfo, restrictlist, &param_source_rels, semifactors)?;
     }
     if let Some(kind) = run.root.rel(joinrel).fdwroutine {

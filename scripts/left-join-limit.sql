@@ -7,6 +7,15 @@ insert into lookup select i, 10 * i from generate_series(1, 16) as g(i);
 analyze driving;
 analyze lookup;
 
+-- Point lookups must still return preserved rows with missing references.
+select 1 / (count(*) = 1 and min(id) = 17 and count(val) = 0)::int
+from (
+    select d.id, b.val from driving d
+    left join lookup a on a.id = d.k
+    left join lookup b on b.id = a.id
+    where d.id = 17 limit 50
+) as page;
+
 -- Exercise both hits and NULL extensions across a chain of memoized joins.
 set local enable_hashjoin = off;
 set local enable_mergejoin = off;
