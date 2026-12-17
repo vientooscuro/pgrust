@@ -80,7 +80,17 @@ fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
     }
     let keys = crate::relnode::pgvec_clone_shallow(run.mcx, keys);
     let sorted = crate::pathnode::create_sort_path(run, rel, path, keys, root.limit_tuples);
-    add_path(run, rel, sorted);
+    // The sort references a live member of this same pathlist. add_path
+    // can recycle its child on a fuzzy cost tie, invalidating both the
+    // sort and cached cheapest paths. Keep every existing path, inserting
+    // in the usual disabled-node / total-cost order. A sort cannot lower
+    // the startup or total cost of the cheapest unparameterized path.
+    let new = run.root.path(sorted).base();
+    let at = run.root.rel(rel).pathlist.partition_point(|&id| {
+        let old = run.root.path(id).base();
+        (old.disabled_nodes, old.total_cost) <= (new.disabled_nodes, new.total_cost)
+    });
+    run.root.rel_mut(rel).pathlist.insert(at, sorted);
 }
 
 fn set_base_rel_sizes(run: &mut PlannerRun<'_>) -> PgResult<()> {
