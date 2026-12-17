@@ -277,7 +277,7 @@ impl<'g, 'p> Gx<'g, 'p> {
         }
     }
 
-    /// D3553 (B) / D3776: pipeline `k` stacks `FILL_SHARE_MIN_PROBES` NULL-filling joins or more (LEFT nests, LEFT / FULL
+    /// D3553 (B) / D3776: pipeline `k` reaches `FILL_SHARE_MIN_PROBES` weighted NULL fills (LEFT nests, LEFT / FULL
     /// hash probes), each of which would lower the steps after it once more for its NULL-extended row (2^n copies). D3818: a
     /// statement that writes or locks rows shares too: the shared block keeps the inner row in reach of the EvalPlanQual
     /// redo with its NULL-extended flag as a run-time value (`Filled::At`), and the redo lowers its rest once past each
@@ -287,12 +287,17 @@ impl<'g, 'p> Gx<'g, 'p> {
     /// nest whose inner is itself a join (PG's bushy plan of stacked LEFT JOINs, Hibernate's eager fetch) runs the inner's
     /// fills inside the outer's continuation, so the copies multiply across the levels as down one pipeline.
     pub(crate) fn fills_share(&self, k: usize) -> bool {
-        fn fills(p: &PipelineNode<'_>) -> usize {
+        fn fill_weight(p: &PipelineNode<'_>) -> usize {
             crate::stack_check();
             p.ops.iter().map(|op| match op {
-                Op::Join(JoinDesc::Nest { jointype, inner, .. }) => usize::from(matches!(jointype, JoinType::JOIN_LEFT)) + fills(inner),
+                Op::Join(JoinDesc::Nest { jointype, inner, .. }) => {
+                    // Memoized nests also lower a replay continuation. Reserve extra
+                    // budget for the copies of wide projections and CASE arms.
+                    let weight = if crate::ops::memoize::lower::at(inner).is_some() { 3 } else { 2 };
+                    weight * usize::from(matches!(jointype, JoinType::JOIN_LEFT)) + fill_weight(inner)
+                },
                 Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT | JoinType::JOIN_FULL, .. }) => 1,
-                Op::SubPlan(SubPlanDesc { form: SubForm::Nested { inner }, .. }) => fills(inner),
+                Op::SubPlan(SubPlanDesc { form: SubForm::Nested { inner }, .. }) => fill_weight(inner),
                 _ => 0,
             }).sum()
         }
@@ -301,7 +306,7 @@ impl<'g, 'p> Gx<'g, 'p> {
         while let Some(o) = ps.owner_of(root) {
             root = o;
         }
-        fills(&ps[root]) >= gravity_program::cost::compile::FILL_SHARE_MIN_PROBES && !ps.iter().any(|p| p.ops.iter().any(|op| matches!(op, Op::Write(w) if w.cmd == Cmd::Merge)))
+        fill_weight(&ps[root]) >= gravity_program::cost::compile::FILL_SHARE_MIN_PROBES && !ps.iter().any(|p| p.ops.iter().any(|op| matches!(op, Op::Write(w) if w.cmd == Cmd::Merge)))
     }
 
     pub fn root_node(&self) -> i32 {

@@ -47,6 +47,42 @@ pub fn make_one_rel<'mcx>(
     crate::joinrels::make_rel_from_joinlist(run, joinlist)
 }
 
+// ORDER BY on the preserved side of a left join can be supplied by a sorted
+// scan. Let nested loops compete on startup cost without sorting the wider
+// joined tuples. The limit is a costing hint only: no input rows are dropped.
+fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
+    let root = &run.root;
+    let keys = &root.sort_pathkeys;
+    let base = root.rel(rel);
+    if root.limit_tuples <= 0.0 || root.limit_tuples >= base.rows || keys.is_empty()
+        || base.reloptkind != RELOPT_BASEREL || root.join_info_list.is_empty()
+        || !root.join_info_list.iter().all(|sj| sj.jointype == types_pathnodes::JOIN_LEFT
+            && !crate::relnode::relids_overlap(&sj.min_righthand, &base.relids))
+    {
+        return;
+    }
+    let Some(path) = base.cheapest_total_path else { return };
+    let scan = root.path(path).base();
+    if scan.param_info.is_some() || types_pathnodes::pathkeys_contained_in(keys, &scan.pathkeys) {
+        return;
+    }
+    if !keys.iter().all(|key| {
+        let Some(id) = key.pk_eclass else { return false };
+        let ec = root.ec(id);
+        !ec.ec_has_volatile && ec.ec_members.iter().any(|&member| {
+            let em = root.em(member);
+            !em.em_is_child && !em.em_is_const
+                && crate::relnode::relids_equal(&em.em_relids, &base.relids)
+                && root.expr_node(em.em_expr).as_var().is_some()
+        })
+    }) {
+        return;
+    }
+    let keys = crate::relnode::pgvec_clone_shallow(run.mcx, keys);
+    let sorted = crate::pathnode::create_sort_path(run, rel, path, keys, root.limit_tuples);
+    add_path(run, rel, sorted);
+}
+
 fn set_base_rel_sizes(run: &mut PlannerRun<'_>) -> PgResult<()> {
     for rti in 1..run.root.simple_rel_array_size as usize {
         let Some(rel) = run.root.simple_rel_array[rti] else { continue };
@@ -504,6 +540,7 @@ fn set_rel_pathlist(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> PgResul
     }
 
     set_cheapest(run, rel)?;
+    add_ordered_outer(run, rel);
     Ok(())
 }
 

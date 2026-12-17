@@ -17,14 +17,42 @@ use crate::relnode::{
 };
 use crate::run::PlannerRun;
 
+struct ObservesDuplicates;
+
+impl<'mcx> nodes_core::NodeWalker<'mcx> for ObservesDuplicates {
+    fn visit(&mut self, node: types_nodes::Node<'mcx>) -> PgResult<bool> {
+        if let Some(q) = node.as_query() {
+            return nodes_core::query_tree_walker(q, self, 0);
+        }
+        Ok(clauses::contain_volatile_functions(node)? || clauses::contain_subplans(node)?)
+    }
+
+    fn visit_query_ref(&mut self, q: &'mcx Query<'mcx>) -> PgResult<bool> {
+        nodes_core::query_tree_walker(q, self, 0)
+    }
+}
+
 pub fn remove_useless_joins<'mcx>(
     run: &mut PlannerRun<'mcx>,
     mut joinlist: PgVec<'mcx, JoinlistNode<'mcx>>,
 ) -> PgResult<PgVec<'mcx, JoinlistNode<'mcx>>> {
+    // Without aggregate transitions, ordinary grouping consumes the set
+    // of keys. Extra copies from an unused LEFT input cannot change it.
+    // Volatile expressions or subplans may observe the multiplicity.
+    let q = run.parse();
+    let duplicates_hidden = !run.root.join_info_list.is_empty()
+        && !q.groupClause.is_nil()
+        && q.groupingSets.is_nil()
+        && !q.hasAggs
+        && !q.hasWindowFuncs
+        && !q.hasTargetSRFs
+        && !q.hasModifyingCTE
+        && !run.root.hasHavingQual
+        && !nodes_core::query_tree_walker(q, &mut ObservesDuplicates, 0)?;
     'restart: loop {
         for i in 0..run.root.join_info_list.len() {
             let sjinfo = run.root.join_info_list[i].clone();
-            if !join_is_removable(run, &sjinfo)? {
+            if !join_is_removable(run, &sjinfo, duplicates_hidden)? {
                 continue;
             }
             // analyzejoins.c:134 bms_singleton_member
@@ -43,6 +71,7 @@ pub fn remove_useless_joins<'mcx>(
 fn join_is_removable<'mcx>(
     run: &mut PlannerRun<'mcx>,
     sjinfo: &SpecialJoinInfo<'mcx>,
+    duplicates_hidden: bool,
 ) -> PgResult<bool> {
     if sjinfo.jointype != JOIN_LEFT {
         return Ok(false);
@@ -55,7 +84,13 @@ fn join_is_removable<'mcx>(
         return Ok(false);
     }
     let innerrel = find_base_rel(&run.root, innerrelid);
-    if !rel_supports_distinctness(run, innerrel) {
+    let rel = run.root.rel(innerrel);
+    let set_only = duplicates_hidden
+        && rel.reloptkind == RELOPT_BASEREL
+        && matches!(rel.rtekind, RTE_RELATION | RTE_SUBQUERY | types_pathnodes::RTE_CTE)
+        && relids_is_empty(&rel.lateral_referencers);
+    let supports_unique = rel_supports_distinctness(run, innerrel);
+    if !set_only && !supports_unique {
         return Ok(false);
     }
     let mcx = run.mcx;
@@ -104,6 +139,14 @@ fn join_is_removable<'mcx>(
     }
 
     let joininfo = pgvec_clone_shallow(mcx, &run.root.rel(innerrel).joininfo);
+    if set_only && !joininfo.iter().any(|&rid| {
+        crate::joinrels::rinfo_is_pushed_down(run, rid, &joinrelids)
+    }) {
+        return Ok(true);
+    }
+    if !supports_unique {
+        return Ok(false);
+    }
     let inner_relids = relids_copy(mcx, &run.root.rel(innerrel).relids);
     let mut clause_list: PgVec<'mcx, RinfoId> = PgVec::new_in(mcx);
     for &rid in joininfo.iter() {

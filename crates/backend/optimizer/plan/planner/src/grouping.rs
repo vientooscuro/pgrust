@@ -1304,6 +1304,20 @@ fn create_grouping_paths<'mcx>(
     let grouped_rel =
         make_grouping_rel(run, input_rel, grouping_target, target_parallel_safe, parse.havingQual)?;
 
+    // A plain grouping of a provably empty input cannot emit a row.
+    // Propagate the dummy path through lateral subqueries, avoiding a
+    // hash table and its repeated drains for each outer row. Global
+    // aggregates and empty grouping sets can still produce output.
+    if !parse.groupClause.is_nil()
+        && parse.groupingSets.is_nil()
+        && !parse.hasAggs
+        && !run.root.hasHavingQual
+        && crate::joinrels::is_dummy_rel(&run.root, input_rel)
+    {
+        crate::joinrels::mark_dummy_rel(run, grouped_rel)?;
+        return Ok(grouped_rel);
+    }
+
     // is_degenerate_grouping: HAVING with no aggs and no GROUP BY yields one
     // Result row per grouping set (create_degenerate_grouping_paths,
     // planner.c:3966-4013), filtered by HAVING as gating quals.
