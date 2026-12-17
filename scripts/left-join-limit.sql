@@ -7,6 +7,12 @@ insert into lookup select i, 10 * i from generate_series(1, 16) as g(i);
 analyze driving;
 analyze lookup;
 
+-- A cheap sort above an expensive grouped subquery can tie the input
+-- under fuzzy cost comparison. Planning alone must retain both paths.
+select g.k, g.total, l.val from (
+    select k, sum(id) as total from driving group by k
+) g left join lookup l on l.id = g.k order by g.k limit 0;
+
 -- Point lookups must still return preserved rows with missing references.
 select 1 / (count(*) = 1 and min(id) = 17 and count(val) = 0)::int
 from (
