@@ -78,22 +78,22 @@ impl Protocol for Arena {
         }
         let plain = agg.as_agg().is_some_and(|a| a.aggstrategy == AGG_PLAIN || !a.groupingSets.is_nil());
         let pipelines = plain_ends(cx.program, p.pipeline as usize, plain, cx.owner);
-        if !arena.parallel() || keyed {
+        // Reachability can only clamp widths to one. A nested, leader-only
+        // program needs neither the walk nor its two per-pipeline buffers.
+        if width >= 2 && (!arena.parallel() || keyed) {
             // a serial arena has one slot (a named serial reason: no combinefn or not PARALLEL SAFE, PG's rule; or a keyed
             // hosted record, V4R-375): the pipelines that reach its states run width 1. D3062: only those; every other
             // pipeline of the program (a hash build, a probe that folds into no hosted state, a native fold) keeps its
             // width. A reader of a nested member is pinned to the leader (D1035), so no wide pipeline reaches them.
             // D3062-b: a wide arena's folds keep their width too; only the readers (the finals' gather) run width 1
             let reach = hosted_reach(cx.program, p.pipeline as usize, &pipelines, keyed, wide, cx.owner);
-            let any_wide = |ws: &[u16]| ws.iter().any(|&w| w >= 2);
-            let before = any_wide(&cx.widths[..]);
             cx.widths.iter_mut().zip(reach.iter()).filter(|(_, &r)| r).for_each(|(w, _)| *w = (*w).min(1));
-            if before && wide {
+            if wide {
                 fires::fire("agg.arena.keyed.wide"); // shapecheck fire signal (D3062-b): a hosted keyed fold kept its width
-            } else if before {
+            } else {
                 // census: a wide statement this arena narrows, whole (every wide pipeline reached its states) or in part
                 fires::fire(if keyed { "agg.arena.clamp.keyed" } else { "agg.arena.clamp.serial" });
-                if any_wide(&cx.widths[..]) {
+                if cx.widths.iter().any(|&w| w >= 2) {
                     fires::fire("agg.arena.clamp.part"); // shapecheck fire signal (D3062): pipelines past the hosted states kept their width
                 }
             }
