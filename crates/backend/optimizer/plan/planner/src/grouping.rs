@@ -2780,10 +2780,11 @@ fn get_number_of_groups<'mcx>(
         }
         let clauses = run.root.processed_groupClause;
         let mut group_exprs = sortgrouplist_exprs(run, clauses, target_list);
+        let bound = dependent::inner_bound(run, &group_exprs);
         dependent::discount(run, &mut group_exprs)?;
         let (n, d) = crate::selfuncs::estimate_num_groups_estinfo(run, &group_exprs, path_rows)?;
         *used_default |= d;
-        return Ok(n);
+        return Ok(bound.map_or(n, |rows| n.min(rows)));
     }
     if !parse.groupingSets.is_nil() {
         return Ok(parse.groupingSets.len() as f64);
