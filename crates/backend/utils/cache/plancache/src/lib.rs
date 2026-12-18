@@ -636,28 +636,26 @@ pub fn SaveCachedPlan(h: CachedPlanSourceHandle) -> PgResult<()> {
     Ok(())
 }
 
-/// Can an inactive unnamed SELECT retain its existing plan-cache slot?
-/// Limit admission by all three live contexts. Leave orphaned generations,
-/// RLS plans and sources undergoing reanalysis on the normal drop path.
-pub fn CachedPlanFitsIdleSlot(h: CachedPlanSourceHandle, budget: usize) -> bool {
+/// Charge an inactive unnamed SELECT for its three contexts and binding.
+/// Exclude orphaned generations, RLS plans and sources undergoing reanalysis.
+pub fn CachedPlanIdleBytes(h: CachedPlanSourceHandle) -> Option<usize> {
     with_cache(|pc| {
         let src = source_mut(pc, h);
         if src.dead || !src.is_saved || !src.is_valid || src.is_oneshot
             || src.depends_on_rls || src.live_plans != 1 || !src.pending_query_ctxs.is_empty()
             || src.source_ctx.is_null() || src.query_ctx.is_null()
         {
-            return false;
+            return None;
         }
-        let Some(gplan) = src.gplan else { return false };
-        let charges = ctx_ref(src.source_ctx).subtree_used()
-            .saturating_add(ctx_ref(src.query_ctx).subtree_used())
-            .saturating_add(src.binding.as_ref().map_or(0, Vec::capacity));
-        if charges >= budget {
-            return false;
-        }
+        let gplan = src.gplan?;
+        let bytes = ctx_ref(src.source_ctx).subtree_used()
+            .checked_add(ctx_ref(src.query_ctx).subtree_used())?
+            .checked_add(src.binding.as_ref().map_or(0, Vec::capacity))?;
         let plan = plan_mut(pc, gplan);
-        plan.is_valid && !plan.plan_ctx.is_null()
-            && ctx_ref(plan.plan_ctx).subtree_used() <= budget - charges
+        if !plan.is_valid || plan.plan_ctx.is_null() {
+            return None;
+        }
+        bytes.checked_add(ctx_ref(plan.plan_ctx).subtree_used())
     })
 }
 

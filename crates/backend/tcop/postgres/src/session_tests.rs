@@ -980,7 +980,7 @@ fn unnamed_switch(width: usize, padding: usize, expected_custom: i64) {
     let mut input = Vec::new();
     for idx in (0..width).chain([0]) {
         let mut sql = format!("select $1 as v{idx}");
-        if idx == 0 && padding > 0 {
+        if padding > 0 {
             sql.push_str(&format!(" /*{}*/", "x".repeat(padding)));
         }
         let arg = if input.is_empty() { b"42" } else { b"43" };
@@ -1005,12 +1005,22 @@ fn unnamed_select_recovers_a_source_after_an_intervening_parse() {
 
 #[test]
 fn unnamed_select_recovers_the_oldest_resident_source() {
-    unnamed_switch(8, 0, 2);
+    unnamed_switch(16, 0, 2);
 }
 
 #[test]
-fn unnamed_select_evicts_before_the_ninth_source() {
-    unnamed_switch(9, 0, 1);
+fn unnamed_select_evicts_before_the_seventeenth_source() {
+    unnamed_switch(17, 0, 1);
+}
+
+#[test]
+fn unnamed_select_keeps_sources_within_the_shared_budget() {
+    unnamed_switch(7, 96 * 1024, 2);
+}
+
+#[test]
+fn unnamed_select_evicts_when_the_shared_budget_is_full() {
+    unnamed_switch(12, 96 * 1024, 1);
 }
 
 #[test]

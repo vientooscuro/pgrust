@@ -3,6 +3,7 @@
 //! SQL and parameter OIDs. Each execution still acquires its own snapshot.
 
 use core::cell::RefCell;
+use std::collections::VecDeque;
 
 use plancache::CachedPlanSourceHandle;
 use types_core::{
@@ -35,16 +36,19 @@ struct Previous {
     source: CachedPlanSourceHandle,
     declared: Vec<Oid>,
     env: Environment,
+    sql_len: usize,
+    bytes: usize,
 }
 
-// One current and at most seven inactive sources per session, matching
-// the existing number of retained portals. No tuple data is cached here.
-const INACTIVE: usize = 7;
+// The active unnamed statement is always separate. Charge each inactive
+// plan again when parking it: a new binding can change its footprint.
+const INACTIVE: usize = 15;
 const PLAN_BYTES: usize = 128 * 1024;
+const TOTAL_BYTES: usize = 896 * 1024;
 
 thread_local! {
     static PREVIOUS: RefCell<Option<Previous>> = const { RefCell::new(None) };
-    static RECENT: RefCell<Vec<Previous>> = const { RefCell::new(Vec::new()) };
+    static RECENT: RefCell<VecDeque<Previous>> = const { RefCell::new(VecDeque::new()) };
 }
 
 pub(super) fn clear() {
@@ -65,39 +69,48 @@ pub(super) fn trim() {
 }
 
 pub(super) fn keep(source: CachedPlanSourceHandle) -> bool {
-    let Some(prev) = PREVIOUS.with(RefCell::take) else { return false };
+    let Some(mut prev) = PREVIOUS.with(RefCell::take) else { return false };
     if prev.source != source || xact::IsAbortedTransactionBlockState()
         || !enabled() || prev.env != Environment::current()
-        || !plancache::CachedPlanFitsIdleSlot(source, PLAN_BYTES)
     {
         return false;
     }
-    let evicted = RECENT.with(|entries| {
+    let Some(size) = plancache::CachedPlanIdleBytes(source).filter(|&n| n <= PLAN_BYTES) else {
+        return false;
+    };
+    prev.bytes = size;
+    let Some(mut charged) = RECENT.with(|entries| {
         let mut entries = entries.borrow_mut();
         if entries.is_empty() && entries.try_reserve_exact(INACTIVE).is_err() {
-            return Err(());
+            return None;
         }
-        let old = (entries.len() == INACTIVE).then(|| entries.remove(0));
-        entries.push(prev);
-        Ok(old)
-    });
-    match evicted {
-        Ok(old) => {
-            if let Some(old) = old {
-                plancache::DropCachedPlan(old.source);
+        Some(size + entries.iter().map(|p| p.bytes).sum::<usize>())
+    }) else { return false };
+    // A single large plan may displace several small ones. Release their
+    // portals with no borrow across the drop.
+    loop {
+        let old = RECENT.with(|entries| {
+            let mut entries = entries.borrow_mut();
+            if entries.len() == INACTIVE || charged > TOTAL_BYTES {
+                entries.pop_front()
+            } else {
+                None
             }
-            true
-        }
-        Err(()) => false,
+        });
+        let Some(old) = old else { break };
+        charged -= old.bytes;
+        plancache::DropCachedPlan(old.source);
     }
+    RECENT.with(|entries| entries.borrow_mut().push_back(prev));
+    true
 }
 
 fn restore(sql: &str, declared: &[Oid]) -> Option<CachedPlanSourceHandle> {
     let found = RECENT.with(|entries| {
         let mut entries = entries.borrow_mut();
-        let i = entries.iter().rposition(|p| p.declared == declared
+        let i = entries.iter().rposition(|p| p.sql_len == sql.len() && p.declared == declared
             && plancache::CachedPlanQueryString(p.source) == sql)?;
-        Some(entries.remove(i))
+        entries.remove(i)
     })?;
     // No fallible operation between replacing the active slot and installing
     // its new handle. A failed revalidation below discards the new source.
@@ -172,7 +185,13 @@ pub(super) fn remember(source: CachedPlanSourceHandle, declared: &[Oid]) -> PgRe
     {
         return Ok(());
     }
-    let entry = Previous { source, declared: declared.to_vec(), env: Environment::current() };
+    let entry = Previous {
+        source,
+        declared: declared.to_vec(),
+        env: Environment::current(),
+        sql_len: plancache::CachedPlanQueryString(source).len(),
+        bytes: 0,
+    };
     PREVIOUS.with(|prev| *prev.borrow_mut() = Some(entry));
     Ok(())
 }
