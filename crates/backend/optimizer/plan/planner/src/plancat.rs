@@ -23,6 +23,25 @@ const RELKIND_TOASTVALUE: u8 = b't';
 const RELKIND_SEQUENCE: u8 = b'S';
 pub(crate) const AMFLAG_HAS_TID_RANGE: u32 = types_pathnodes::AMFLAG_HAS_TID_RANGE;
 
+// -1 is reserved for unknown heights, including partitioned indexes.
+const DEFERRED_BTREE_HEIGHT: i32 = -2;
+
+pub(super) fn btree_height(mcx: Mcx<'_>, index: &IndexOptInfo<'_>) -> PgResult<i32> {
+    let height = index.tree_height.get();
+    if height != DEFERRED_BTREE_HEIGHT {
+        return Ok(height);
+    }
+
+    // get_relation_info retained the index lock. Only paths that make it
+    // to btcostestimate need the metapage, once per IndexOptInfo.
+    let rel = indexam::index_open(mcx, index.indexoid, NoLock)?;
+    let height = nbtree::bt_getrootheight(&rel);
+    indexam::index_close(rel, NoLock)?;
+    let height = height?;
+    index.tree_height.set(height);
+    Ok(height)
+}
+
 fn relkind_has_table_am(relkind: u8) -> bool {
     matches!(relkind, RELKIND_RELATION | RELKIND_MATVIEW | RELKIND_TOASTVALUE)
 }
@@ -321,10 +340,12 @@ pub fn get_relation_info<'mcx>(
                     info.pages = pages;
                     info.tuples = tuples.min(run.root.rel(rel).tuples);
                 }
-                info.tree_height = Cell::new(if am_is_btree {
+                info.tree_height = Cell::new(if !am_is_btree {
+                    -1
+                } else if index_rel.rd_amcache.get().is_some() {
                     nbtree::bt_getrootheight(&index_rel)?
                 } else {
-                    -1
+                    DEFERRED_BTREE_HEIGHT
                 });
             }
             indexam::index_close(index_rel, NoLock)?;

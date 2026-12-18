@@ -2760,7 +2760,7 @@ fn btcostestimate(
             index.unique,
             index.nkeycolumns,
             index.tuples,
-            index.tree_height.get(),
+            crate::plancat::btree_height(run.mcx, index)?,
             index.rel.expect("index rel set"),
             index.indexoid,
         )
