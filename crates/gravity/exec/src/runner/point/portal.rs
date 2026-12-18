@@ -68,6 +68,7 @@ struct Probe<'mcx> {
     tlist: &'static NodeList<'static>,
     source: Option<Source<'mcx>>,
     page: Option<u16>,
+    last_attr: i16,
     _heap: Relation<'mcx>,
 }
 
@@ -340,7 +341,7 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
     };
     let tlist: &'static NodeList<'static> = &s.scan.scan.plan.targetlist;
     let r = scan_cols(mcx, tlist).and_then(|cols| scan.rescan().map(|()| cols));
-    let cols = match r {
+    let (cols, last_attr) = match r {
         Ok(cols) => cols,
         Err(e) => {
             let _ = scan.end(mcx);
@@ -349,17 +350,22 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
     };
     let direction = if s.page.is_some() && s.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
     let source = Some(Source::Index { scan, direction, _index: index });
-    Ok(Bound { body: Body::Probe(Probe { tlist, source, page: s.page, _heap: heap }), cols })
+    Ok(Bound { body: Body::Probe(Probe { tlist, source, page: s.page, last_attr, _heap: heap }), cols })
 }
 
-fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>) -> PgResult<PgVec<'m, OutCol>> {
+fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>) -> PgResult<(PgVec<'m, OutCol>, i16)> {
+    let mut last_attr = 0;
     let k = tlist.len();
     let mut cols = PgVec::new_in(mcx);
     cols.try_reserve_exact(k).map_err(|_| mcx.oom(k * core::mem::size_of::<OutCol>()))?;
     for t in tlist.iter() {
-        cols.push(out_col(t.as_target_entry().expect("checked by shape"))?);
+        let te = t.as_target_entry().expect("checked by shape");
+        if let Some(var) = te.expr.as_var() {
+            last_attr = last_attr.max(var.varattno);
+        }
+        cols.push(out_col(te)?);
     }
-    Ok(cols)
+    Ok((cols, last_attr))
 }
 
 fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small::Shape<'static>, params: ParamListHandle) -> PgResult<Bound<'m>> {
@@ -369,9 +375,9 @@ fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small:
         return Ok(Bound { body: Body::Declined("heap or parameter"), cols: PgVec::new_in(mcx) });
     };
     let scan = small::Scan::begin(mcx, &heap, s, key)?;
-    let cols = scan_cols(mcx, s.tlist)?;
+    let (cols, last_attr) = scan_cols(mcx, s.tlist)?;
     let source = Some(Source::Heap(scan));
-    Ok(Bound { body: Body::Probe(Probe { tlist: s.tlist, source, page: Some(s.count), _heap: heap }), cols })
+    Ok(Bound { body: Body::Probe(Probe { tlist: s.tlist, source, page: Some(s.count), last_attr, _heap: heap }), cols })
 }
 
 /// The portal's parameters as a slice (none: empty).
@@ -470,6 +476,10 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                         let Some(slot) = source.next(mcx)? else {
                             return Ok((rows, true, true));
                         };
+                        // Deform the projected prefix once, only after the row passed its scan key.
+                        if pr.last_attr > 0 {
+                            exectuples::slot_getsomeattrs(slot, i32::from(pr.last_attr));
+                        }
                         select::project(pr.tlist, slot, &mut values, &mut isnull);
                         if !wire.try_send_page_row(&values, &isnull)? {
                             // A wide value or an output function uses per-row storage.
