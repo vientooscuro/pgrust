@@ -73,6 +73,11 @@ fn fill_wait(px: &mut Px<'_, '_>, k: usize, j: usize, ahead: &mut Option<gravity
     if gx.source_kind(ik) == crate::face::kinds::KindId::JoinDrain && gx.spooled_inner(ik) {
         return drain_wait(px, k, ik, slot, ahead);
     }
+    if gx.source_kind(ik) == crate::face::kinds::KindId::RunsGroup && ip.desc.consumes.len() == 2 {
+        if let Some(wait) = kept_merge_wait(px, k, ik, slot) {
+            return Some(wait);
+        }
+    }
     // rowsecurity#343 (readers.rs `copies`): the nest copies of a streamed write's arms share one fill
     let copies = crate::rerun::spool::readers::copies(gx, kf).unwrap_or_else(|| PgVec::new_in(gx.mcx));
     // errorhold (D1108 row 2): a licensed fill stays in pipeline order (deferred, a fill over a hashed aggregate
@@ -254,6 +259,43 @@ fn drain_wait(px: &mut Px<'_, '_>, k: usize, ik: usize, slot: u8, ahead: &mut Op
             None
         }
     }
+}
+
+/// A nested merge can rescan its grouped outer with a fresh parameter
+/// but rewind the same sorted inner. Only the latter can wait for the
+/// first nest row. It must remain independent of every rerun, including
+/// its feeders. The merge still rewinds the run on each later rescan.
+fn kept_merge_wait(px: &mut Px<'_, '_>, k: usize, ik: usize, outer: u8) -> Option<Lazy> {
+    use crate::ops::mergejoin::{lazy_outer, nest_inner};
+    let gx = px.gx;
+    let ps = gx.pipelines();
+    let owner = &gx.graph.reruns[crate::rerun::sets::owner_set_at(gx, ik)?];
+    if !gravity_decompose::graph::slot_has(&owner.slots, outer)
+        || !gx.graph.stmt.is_some_and(|s| s.commandType == types_nodes::CmdType::CMD_SELECT
+            && s.rowMarks.is_nil() && !s.hasModifyingCTE)
+    {
+        return None;
+    }
+    let (i, slot) = ps[ik].ops.iter().enumerate().find_map(|(i, op)| match op {
+        Op::Join(JoinDesc::Merge { slot, .. }) if *slot != outer => Some((i, *slot)),
+        _ => None,
+    })?;
+    if !nest_inner::ok(gx, ik, i) || ps.inners().iter().enumerate().any(|(idx, ((parent, _), _))| {
+        let other = ps.len() + idx;
+        *parent == k && other != ik && reads_slot(ps, other, slot)
+    }) {
+        return None;
+    }
+    let fills = lazy_outer::fillers(gx, ik, slot);
+    let &[fill] = &fills[..] else { return None };
+    let feeds = lazy_outer::lives(gx, ik, core::iter::once(slot));
+    if gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(k as u16))
+        || feeds.iter().any(|&x| r.pipelines.contains(&(x as u16))))
+        || crate::effects::visible::merge::inner_may_act(gx, fill, usize::MAX, None)
+    {
+        return None;
+    }
+    group(px, k, fill, slot, false, &[]).map(Lazy::new)
 }
 
 /// Pipeline `q` reads `slot`: a consumed region or its breaker source.
