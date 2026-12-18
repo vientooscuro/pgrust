@@ -3368,6 +3368,45 @@ fn make_sort_input_target<'mcx>(
     Ok((id, postpone_srfs))
 }
 
+/// Gravity builds a separate sort pipeline even for a one-page table.
+/// Account for its fixed setup when a small unique btree can deliver the
+/// requested page directly. Keep the index's own I/O cost and enable flags.
+fn page_sort_startup(run: &PlannerRun<'_>, input: RelId, bound: f64) -> f64 {
+    use types_nodes::nodes_enums::LimitOption;
+    use types_pathnodes::{PathNode, RELOPT_BASEREL};
+    let root = &run.root;
+    let rel = root.rel(input);
+    if root.query_level != 1 || !(1.0..=256.0).contains(&bound)
+        || rel.reloptkind != RELOPT_BASEREL || rel.pages > 4 || rel.tuples > 256.0
+        || !rel.baserestrictinfo.is_empty() || root.sort_pathkeys.len() != 1
+    {
+        return 0.0;
+    }
+    let q = run.parse();
+    if q.commandType != CmdType::CMD_SELECT || !q.rowMarks.is_nil() || q.hasModifyingCTE
+        || q.rtable.len() != 1 || q.sortClause.len() != 1 || q.limitOption != LimitOption::LIMIT_OPTION_COUNT
+        || !q.targetList.iter().all(|n| n.as_target_entry().is_some_and(|t| t.expr.as_var().is_some()))
+    {
+        return 0.0;
+    }
+    let streams = rel.pathlist.iter().any(|&id| {
+        let path = root.path(id);
+        let scan = match path {
+            PathNode::ProjectionPath(proj) => proj.subpath.map(|sub| root.path(sub)),
+            _ => Some(path),
+        };
+        let Some(PathNode::IndexPath(ip)) = scan else { return false };
+        path.base().disabled_nodes == 0 && ip.path.disabled_nodes == 0 && ip.path.param_info.is_none()
+            && types_pathnodes::pathkeys_contained_in(&root.sort_pathkeys, &ip.path.pathkeys)
+            && ip.indexinfo.is_some_and(|ix| ix.relam == types_core::BTREE_AM_OID && ix.pages <= 4
+                && ix.unique && ix.immediate && ix.nkeycolumns == 1
+                && ix.indexprs.is_empty() && ix.indpred.is_empty())
+    });
+    // Calibrated on small ordered reads, 0–110 rows. At default costs the
+    // fixed work outweighs three random reads, even when n log n is tiny.
+    if streams { 5_000.0 * crate::gucs::cpu_operator_cost() } else { 0.0 }
+}
+
 // Incremental sort and partial paths are loud/absent.
 fn create_ordered_paths<'mcx>(
     run: &mut PlannerRun<'mcx>,
@@ -3396,6 +3435,7 @@ fn create_ordered_paths<'mcx>(
         o.consider_parallel = in_parallel && target_parallel_safe;
     }
 
+    let page_startup = page_sort_startup(run, input_rel, limit_tuples);
     let paths = crate::relnode::pgvec_clone_shallow(run.mcx, &run.root.rel(input_rel).pathlist);
     for &input_path in paths.iter() {
         let (is_sorted, presorted_keys) = crate::pathkeys::pathkeys_count_contained_in(
@@ -3432,6 +3472,11 @@ fn create_ordered_paths<'mcx>(
             }
         };
 
+        if !is_sorted && page_startup > 0.0 {
+            let p = run.root.path_mut(sorted_path).base_mut();
+            p.startup_cost += page_startup;
+            p.total_cost += page_startup;
+        }
         let sorted_target = run
             .root
             .path(sorted_path)
