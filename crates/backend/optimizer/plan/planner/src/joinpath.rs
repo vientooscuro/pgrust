@@ -1892,6 +1892,46 @@ fn init_probe_has_mirror(run: &PlannerRun<'_>, joinrel: RelId, outer: PathId, in
     })
 }
 
+// D2129: a one-time filter can skip the entire correlated anti join.
+// A RIGHT ANTI drain would spool the nested index probes before that
+// filter. Keep an enabled forward path with the same inputs and gate.
+fn gated_anti_has_mirror(
+    run: &PlannerRun<'_>,
+    joinrel: RelId,
+    outer: PathId,
+    inner: PathId,
+    restrict: &[RinfoId],
+) -> bool {
+    use types_pathnodes::{PathNode, JOIN_ANTI};
+
+    let root = &run.root;
+    if !root.hasPseudoConstantQuals || !restrict.iter().any(|&r| root.rinfo(r).pseudoconstant)
+        || !run.suspended_roots.iter().any(|p| !p.root.plan_params.is_empty())
+    {
+        return false;
+    }
+    let PathNode::Path(build) = root.path(inner) else { return false };
+    let PathNode::NestPath(probe) = root.path(outer) else { return false };
+    let scan = |p: Option<PathId>| matches!(p.map(|id| root.path(id)),
+        Some(PathNode::IndexPath(_) | PathNode::BitmapHeapPath(_)));
+    if build.pathtype != tag16(NodeTag::T_SeqScan) || probe.jpath.jointype != JOIN_INNER
+        || !scan(probe.jpath.outerjoinpath) || !scan(probe.jpath.innerjoinpath)
+    {
+        return false;
+    }
+    root.rel(joinrel).pathlist.iter().any(|&id| {
+        let join = match root.path(id) {
+            PathNode::HashPath(h) => &h.jpath,
+            PathNode::MergePath(m) => &m.jpath,
+            PathNode::NestPath(n) => &n.jpath,
+            _ => return false,
+        };
+        join.jointype == JOIN_ANTI && join.path.disabled_nodes == 0 && join.path.param_info.is_none()
+            && join.outerjoinpath == Some(inner) && join.innerjoinpath == Some(outer)
+            && join.joinrestrictinfo.as_slice() == restrict
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_hashjoin_path<'mcx>(
     run: &mut PlannerRun<'mcx>,
@@ -1929,6 +1969,11 @@ fn try_hashjoin_path<'mcx>(
     }
     if jointype == JOIN_RIGHT && relids_is_empty(&required_outer)
         && grouped_probe_has_mirror(run, joinrel, outer_path, inner_path)
+    {
+        return Ok(());
+    }
+    if jointype == types_pathnodes::JOIN_RIGHT_ANTI && relids_is_empty(&required_outer)
+        && gated_anti_has_mirror(run, joinrel, outer_path, inner_path, restrictlist)
     {
         return Ok(());
     }
