@@ -256,6 +256,45 @@ fn fastpath_acquire_and_release() {
 }
 
 #[test]
+fn one_lock_owner_stays_inline_until_another_owner_joins() {
+    become_backend();
+    let tag = rel_tag(6271);
+    let local = LOCALLOCKTAG { lock: tag, mode: AccessShareLock };
+    let local_bytes = || locallock::with_local(|s| s.mcx.context().used());
+    let take = || LockAcquire(&tag, AccessShareLock, false, false).unwrap();
+    let release = || LockRelease(&tag, AccessShareLock, false).unwrap();
+
+    // Prime the LOCALLOCK hash table so only owner storage is measured.
+    assert_eq!(take(), LOCKACQUIRE_OK);
+    assert!(release());
+    let baseline = local_bytes();
+    assert_eq!(take(), LOCKACQUIRE_OK);
+    assert_eq!(take(), LOCKACQUIRE_ALREADY_HELD);
+    assert_eq!(local_bytes(), baseline, "a single owner allocated lock storage");
+
+    let parent = resowner::CurrentResourceOwner();
+    let child = resowner::ResourceOwnerCreate(parent, "child").unwrap();
+    let nested = resowner::ResourceOwnerCreate(child, "nested").unwrap();
+    resowner::SetCurrentResourceOwner(child);
+    assert_eq!(take(), LOCKACQUIRE_ALREADY_HELD);
+    resowner::SetCurrentResourceOwner(nested);
+    assert_eq!(take(), LOCKACQUIRE_ALREADY_HELD);
+    assert_eq!(take(), LOCKACQUIRE_ALREADY_HELD);
+    LockReleaseCurrentOwner(Some(&[local])).unwrap();
+    resowner::SetCurrentResourceOwner(child);
+    resowner::ResourceOwnerDelete(nested);
+    LockReassignCurrentOwner(Some(&[local])).unwrap();
+    resowner::SetCurrentResourceOwner(parent);
+    resowner::ResourceOwnerDelete(child);
+
+    for held in [true, true, false] {
+        assert!(release());
+        assert_eq!(LockHeldByMe(&tag, AccessShareLock, false), held);
+    }
+    assert_eq!(local_bytes(), baseline, "released locks retained owner storage");
+}
+
+#[test]
 fn reacquire_increments_local_count() {
     become_backend();
     let tag = rel_tag(6002);

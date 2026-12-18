@@ -17,12 +17,75 @@ pub(crate) struct LOCALLOCKOWNER {
     pub nLocks: i64,
 }
 
+// A relation lock usually belongs to one transaction owner. A session
+// owner or a subtransaction can share it, in which case keep the original
+// growable array and its ordering rules.
+pub(crate) enum LocalOwners {
+    Inline(Mcx<'static>, Option<LOCALLOCKOWNER>),
+    Shared(PgVec<'static, LOCALLOCKOWNER>),
+}
+
+impl core::ops::Deref for LocalOwners {
+    type Target = [LOCALLOCKOWNER];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline(_, first) => first.as_slice(),
+            Self::Shared(owners) => owners,
+        }
+    }
+}
+
+impl core::ops::DerefMut for LocalOwners {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Inline(_, first) => first.as_mut_slice(),
+            Self::Shared(owners) => owners,
+        }
+    }
+}
+
+impl LocalOwners {
+    fn push(&mut self, value: LOCALLOCKOWNER) {
+        match self {
+            Self::Inline(_, first @ None) => *first = Some(value),
+            Self::Inline(mcx, Some(first)) => {
+                let mut owners = PgVec::new_in(*mcx);
+                owners.reserve(8);
+                owners.push(*first);
+                owners.push(value);
+                *self = Self::Shared(owners);
+            }
+            Self::Shared(owners) => owners.push(value),
+        }
+    }
+
+    pub(crate) fn swap_remove(&mut self, i: usize) {
+        match self {
+            Self::Inline(_, first) => {
+                assert_eq!(i, 0);
+                first.take().expect("missing local lock owner");
+            }
+            Self::Shared(owners) => {
+                owners.swap_remove(i);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Inline(_, first) => *first = None,
+            Self::Shared(owners) => owners.clear(),
+        }
+    }
+}
+
 pub(crate) struct LOCALLOCK {
     pub hashcode: u32,
     pub lock: *mut LOCK,
     pub proclock: *mut PROCLOCK,
     pub nLocks: i64,
-    pub lockOwners: PgVec<'static, LOCALLOCKOWNER>,
+    pub lockOwners: LocalOwners,
     pub holdsStrongLockCount: bool,
     pub lockCleared: bool,
 }
@@ -136,14 +199,12 @@ pub(crate) fn assert_no_relation_extension_lock_held() {
 }
 
 fn new_locallock(tag: &LOCALLOCKTAG, mcx: Mcx<'static>) -> LOCALLOCK {
-    let mut owners = PgVec::new_in(mcx);
-    owners.reserve(8);
     LOCALLOCK {
         hashcode: crate::shared::LockTagHashCode(&tag.lock),
         lock: std::ptr::null_mut(),
         proclock: std::ptr::null_mut(),
         nLocks: 0,
-        lockOwners: owners,
+        lockOwners: LocalOwners::Inline(mcx, None),
         holdsStrongLockCount: false,
         lockCleared: false,
     }
@@ -152,7 +213,7 @@ fn new_locallock(tag: &LOCALLOCKTAG, mcx: Mcx<'static>) -> LOCALLOCK {
 #[inline]
 // Returns true when a new owner slot was created: C's GrantLockLocal calls
 // ResourceOwnerRememberLock only then (re-grants bump the slot count only).
-fn grant_owner_slot(owners: &mut PgVec<'static, LOCALLOCKOWNER>, owner: ResourceOwner) -> bool {
+fn grant_owner_slot(owners: &mut LocalOwners, owner: ResourceOwner) -> bool {
     for slot in owners.iter_mut() {
         if slot.owner == owner {
             slot.nLocks += 1;
@@ -199,15 +260,18 @@ pub(crate) fn prepare_or_grant_locallock(tag: &LOCALLOCKTAG, owner: ResourceOwne
             *gen += 1;
         }
         if entry.nLocks > 0 {
-            entry.nLocks += 1;
+            // A second owner may need storage. Publish the extra count only
+            // once its slot exists.
             let new_slot = grant_owner_slot(&mut entry.lockOwners, owner);
+            entry.nLocks += 1;
             LocalGrant::Held {
                 cleared: entry.lockCleared,
                 new_slot,
                 ll: LocalLockPtr { ptr: std::ptr::NonNull::from(entry), gen: *gen },
             }
         } else {
-            entry.lockOwners.reserve(1);
+            // The first grant needs no allocation while the shared lock is held.
+            debug_assert!(entry.lockOwners.is_empty());
             LocalGrant::NotHeld {
                 hashcode: entry.hashcode,
                 ll: LocalLockPtr { ptr: std::ptr::NonNull::from(entry), gen: *gen },
@@ -315,7 +379,7 @@ pub(crate) struct RemovedLock {
     pub tag: LOCALLOCKTAG,
     pub hashcode: u32,
     pub holds_strong: bool,
-    pub owners: PgVec<'static, LOCALLOCKOWNER>,
+    pub owners: LocalOwners,
     pub fastpath: bool,
 }
 
@@ -369,7 +433,7 @@ pub(crate) fn drain_release_all(
                 tag: *tag,
                 hashcode: ll.hashcode,
                 holds_strong: ll.holdsStrongLockCount,
-                owners: std::mem::replace(&mut ll.lockOwners, PgVec::new_in(mcx)),
+                owners: std::mem::replace(&mut ll.lockOwners, LocalOwners::Inline(mcx, None)),
                 fastpath,
             });
             false
