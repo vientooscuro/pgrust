@@ -21,6 +21,8 @@
 //! target expression above the aggregates) is lifted to the SubLink's position, so it runs only for outer rows that
 //! reach it, as in PostgreSQL, and may read the outer level; an outer reference inside an aggregate is refused.
 
+mod lateral;
+
 use core::cell::Cell;
 
 use mcx::Mcx;
@@ -79,7 +81,7 @@ pub(crate) fn alternatives<'mcx>(mcx: Mcx<'mcx>, parse: &Query<'mcx>) -> PgResul
         _ => return Ok((None, None)),
     };
     if !any_sublinks(parse) {
-        return Ok((None, None));
+        return Ok((lateral::alternative(mcx, parse)?, None));
     }
     let used = Cell::new(false);
     let Some(q) = level(mcx, parse, Pass { m, restrict: false, used: &used }, &[])? else { return Ok((None, None)) };
@@ -297,7 +299,7 @@ impl<'a, 'mcx> Lv<'a, 'mcx> {
             return Ok(None);
         }
         let sub = sl.subselect.as_query().expect("a transformed SubLink holds a Query");
-        if !static_aggregate(sub) {
+        if sub.targetList.len() != 1 || !static_aggregate(sub) {
             return Ok(None);
         }
         let sub_node = Node::mk(mcx, crate::subselect::query_cells_copy(mcx, sub)?)?;
@@ -671,7 +673,6 @@ fn static_aggregate(sub: &Query<'_>) -> bool {
         && sub.setOperations.is_none()
         && sub.rowMarks.is_nil()
         && sub.windowClause.is_nil()
-        && sub.targetList.len() == 1
         && sub.jointree.is_some_and(|jt| !jt.fromlist.is_nil())
         && sub.rtable.iter().all(|n| {
             let rte = n.as_range_tbl_entry().expect("rtable cell");
