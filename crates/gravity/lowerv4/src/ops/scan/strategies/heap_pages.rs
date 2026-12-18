@@ -408,6 +408,23 @@ impl<'g> PagesMech<'g> {
         (out, end)
     }
 
+    /// No offset escapes the final walk. If its last cell is NULL, a long
+    /// unread span preceding it needs no header loads or alignment work.
+    /// An early walk must always supply the true offset for a later reader.
+    fn sparse_suffix(&self, p: Part<'_>) -> Option<usize> {
+        if p.tail || p.n <= p.from + 5 {
+            return None;
+        }
+        let (&last, prefix) = p.idx.split_last()?;
+        let col = self.cols[last];
+        if col.notnull || col.attno as usize != p.n {
+            return None;
+        }
+        let start = prefix.last().map_or(p.from, |&i| self.cols[i].attno as usize);
+        let gap = self.walk.get(start..p.n - 1)?;
+        (gap.iter().filter(|a| matches!(a, Att::Varlena(_))).take(5).count() == 5).then_some(start)
+    }
+
     /// A tuple with a null bitmap: attribute a is present when bit a - 1 of `t_bits` is set; a present attribute sits at
     /// the running offset aligned to its length and advances it; an absent one is NULL (v2 `deform`'s null walk). Returns
     /// `(word, null)` per read column.
@@ -417,9 +434,26 @@ impl<'g> PagesMech<'g> {
             Off::K(0) => env.zero,
             o => as_value(b, o),
         };
+        let suffix = self.sparse_suffix(p).map(|start| (start, b.create_block(&[Type::I64, Type::Bool])));
         let mut byte = (usize::MAX, env.zero);
         let mut out = mcx::reserved_in(p.idx.len(), self.mcx);
         for (a, &att) in self.walk.iter().enumerate().take(p.n).skip(p.from) {
+            if let Some((_, done)) = suffix.filter(|&(start, _)| start == a) {
+                // tuple_cells has already sent physically short rows to
+                // short_cells, so the bitmap covers this last attribute.
+                let i = p.n - 1;
+                let bits = b.load_zext(Type::I8, tup, T_BITS + (i / 8) as i32);
+                let mask = b.iconst(Type::I64, 1 << (i % 8));
+                let bit = b.int_bin(IntBinOp::And, bits, mask);
+                let missing = b.icmp(IntCond::Eq, bit, env.zero);
+                let placeholder = match self.walk[i] {
+                    Att::Fixed(_) => env.zero,
+                    _ => b.conv(ConvOp::PtrToInt, Type::I64, tup),
+                };
+                let walk = b.create_block(&[]);
+                b.cond_br(missing, (done, &[placeholder, missing]), (walk, &[]));
+                b.switch_to(walk);
+            }
             if byte.0 != a / 8 {
                 byte = (a / 8, b.load_zext(Type::I8, tup, T_BITS + (a / 8) as i32));
             }
@@ -474,6 +508,14 @@ impl<'g> PagesMech<'g> {
                 }
             };
             off = b.select(present, after, off);
+        }
+        if let Some((_, done)) = suffix {
+            let cell = out.last_mut().expect("a sparse suffix ends at a read column");
+            b.br(done, &[cell.0, cell.1]);
+            b.switch_to(done);
+            let args = b.block_params(done);
+            *cell = (args[0], args[1]);
+            off = env.zero;
         }
         (out, off)
     }
