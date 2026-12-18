@@ -50,6 +50,29 @@ fn sum_positive_loop() {
 }
 
 #[test]
+fn scalar_backedge_swaps_before_updating_the_counter() {
+    let p = load(
+        r#"
+(program
+  (fn swap ((a i64) (b i64) (n i64)) (i64 i64)
+    (block entry ((a i64) (b i64) (n i64))
+      (br loop a b n))
+    (block loop ((x i64) (y i64) (i i64))
+      (zero (const i64 0))
+      (one (const i64 1))
+      (done (icmp eq i zero))
+      (next (isub i one))
+      (condbr done (exit x y) (loop y x next)))
+    (block exit ((u i64) (v i64))
+      (return u v))))
+"#,
+    );
+    let interp = Interp::new(&p);
+    assert_eq!(interp.run(Func(0), &[17, 31, 3]).unwrap(), vec![31, 17]);
+    assert_eq!(interp.run(Func(0), &[17, 31, 4]).unwrap(), vec![17, 31]);
+}
+
+#[test]
 fn recursion_and_internal_call() {
     let p = load(
         r#"

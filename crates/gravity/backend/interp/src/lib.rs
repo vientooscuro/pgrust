@@ -99,6 +99,22 @@ impl<'p> Interp<'p> {
             // Parallel copy: read all args before writing any param. A
             // vector argument carries its high word too.
             let target = f.block(edge.target);
+            if edge.args.is_empty() {
+                block = edge.target;
+                continue;
+            }
+            // Common loop edges need only low words until a vector writes a high word.
+            if frame.hi.is_empty() && edge.args.len() <= 3 {
+                let mut tmp = [0u64; 3];
+                for (to, &a) in tmp.iter_mut().zip(&edge.args) {
+                    *to = frame.get(f, func, a)?;
+                }
+                for (&p, &v) in target.params.iter().zip(&tmp[..edge.args.len()]) {
+                    frame.set(p, v);
+                }
+                block = edge.target;
+                continue;
+            }
             let mut tmp = [(0u64, 0u64); 16];
             let mut heap;
             let vals: &mut [(u64, u64)] = if edge.args.len() <= tmp.len() {
@@ -579,7 +595,7 @@ fn exec_vec(f: &Function, func: Func, fr: &mut Frame, op: &Op) -> Result<Option<
 
 struct Frame {
     slots: Vec<u64>,
-    /// High 64 bits of vector values (zero for scalars).
+    /// Empty until a vector carries a nonzero high word. All earlier high words are zero.
     hi: Vec<u64>,
     defined: Vec<bool>,
     /// The frame's stack slots: `base + slot_offsets[s]`, in the thread's interpreter stack (`Stack`).
@@ -607,7 +623,7 @@ impl Frame {
             let (base, mark) = STACK.with(|s| s.borrow_mut().push(size, max_align));
             (base, Some(mark))
         };
-        Self { slots: vec![0; f.values.len()], hi: vec![0; f.values.len()], defined: vec![false; f.values.len()], base, slot_offsets, mark }
+        Self { slots: vec![0; f.values.len()], hi: Vec::new(), defined: vec![false; f.values.len()], base, slot_offsets, mark }
     }
     #[inline]
     fn get(&self, f: &Function, func: Func, v: Value) -> Result<u64, Trap> {
@@ -619,21 +635,27 @@ impl Frame {
     }
     #[inline]
     fn set(&mut self, v: Value, x: u64) {
+        // SSA slots have a fixed type. Vector definitions always use set2.
         self.slots[v.index()] = x;
-        self.hi[v.index()] = 0;
         self.defined[v.index()] = true;
     }
     /// Both words of a value (the high word is 0 for a scalar).
     #[inline]
     fn get2(&self, f: &Function, func: Func, v: Value) -> Result<(u64, u64), Trap> {
         let lo = self.get(f, func, v)?;
-        Ok((lo, self.hi[v.index()]))
+        Ok((lo, self.hi.get(v.index()).copied().unwrap_or(0)))
     }
     #[inline]
     fn set2(&mut self, v: Value, (lo, hi): (u64, u64)) {
         self.slots[v.index()] = lo;
-        self.hi[v.index()] = hi;
         self.defined[v.index()] = true;
+        if self.hi.is_empty() {
+            if hi == 0 {
+                return;
+            }
+            self.hi.resize(self.slots.len(), 0);
+        }
+        self.hi[v.index()] = hi;
     }
     fn slot_addr(&mut self, s: StackSlot) -> *mut u8 {
         // offsets were computed within the frame's region of the thread's stack

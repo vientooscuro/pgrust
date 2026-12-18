@@ -151,6 +151,37 @@ fn splat_insert_widen_narrow_bitcast() {
 }
 
 #[test]
+fn zero_high_word_is_preserved_across_first_and_later_loop_entries() {
+    let p = load(
+        r#"
+(program
+  (fn f ((p ptr) (n i64)) (i64 i64)
+    (block entry ((p ptr) (n i64))
+      (zero (const i64 0))
+      (seed (vsplat v2i64 zero))
+      (br loop seed zero))
+    (block loop ((v v2i64) (i i64))
+      (done (icmp sge i n))
+      (condbr done (exit v) (body i)))
+    (block body ((k i64))
+      (cell (ptr_add p k 16 0))
+      (value (vload v2i64 cell 0 unaligned))
+      (one (const i64 1))
+      (next (iadd k one))
+      (br loop value next))
+    (block exit ((r v2i64))
+      (a (vextract r 0))
+      (b (vextract r 1))
+      (return a b))))
+"#,
+    );
+    let data = [[1u64, 0], [2, 37], [3, 0]];
+    for (n, expected) in [[0, 0], [1, 0], [2, 37], [3, 0]].into_iter().enumerate() {
+        assert_eq!(run(&p, &[data.as_ptr() as u64, n as u64]), expected);
+    }
+}
+
+#[test]
 fn vector_phis_carry_both_words() {
     // acc <- acc + a over a loop: the block parameter is a v2i64.
     let p = load(
