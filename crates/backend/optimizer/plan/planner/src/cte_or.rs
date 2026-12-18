@@ -270,7 +270,7 @@ fn query_has_sublinks(q: &Query<'_>) -> bool {
 /// strict: every expression of the body (its range table's subqueries and UNION arms too) is raise-free but the
 /// aggregates' own transitions, whose arguments and FILTERs are held to it (decorrelate.rs `eager_safe_aggs`); no window
 /// function, SRF, CTE or locking clause.
-fn body_eager_safe(q: &Query<'_>) -> PgResult<bool> {
+pub(crate) fn body_eager_safe(q: &Query<'_>) -> PgResult<bool> {
     if q.commandType != CmdType::CMD_SELECT || q.hasWindowFuncs || q.hasTargetSRFs || q.hasSubLinks || !q.cteList.is_nil() || !q.rowMarks.is_nil() {
         return Ok(false);
     }
@@ -317,7 +317,7 @@ fn all_items(items: &NodeList<'_>) -> PgResult<bool> {
     Ok(true)
 }
 
-fn item_eager_safe(item: Node<'_>) -> PgResult<bool> {
+pub(crate) fn item_eager_safe(item: Node<'_>) -> PgResult<bool> {
     if item.as_range_tbl_ref().is_some() {
         return Ok(true);
     }

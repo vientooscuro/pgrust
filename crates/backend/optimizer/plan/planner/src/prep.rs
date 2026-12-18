@@ -8,6 +8,8 @@ use types_nodes::{Node, NodeTag};
 
 use crate::run::PlannerRun;
 
+mod grouped;
+
 // Empty FROM becomes a dummy RTE_RESULT + RangeTblRef. C mutates the FromExpr
 // in place; jointree is a shared ref here, so an equivalent one is rebuilt.
 pub fn replace_empty_jointree<'mcx>(mcx: Mcx<'mcx>, parse: &mut Query<'mcx>) -> PgResult<()> {
@@ -122,6 +124,7 @@ pub fn remove_useless_result_rtes<'mcx>(
         }
         return Ok(());
     }
+    let mut hides_duplicates = None;
     let mut dropped_outer_joins = types_nodes::bitmapset::Bitmapset::empty();
     let mut slot = QualSlot { node: f.quals, changed: false };
     let mut children: mcx::PgVec<'mcx, Option<Node<'mcx>>> = mcx::PgVec::new_in(mcx);
@@ -134,6 +137,7 @@ pub fn remove_useless_result_rtes<'mcx>(
             baserels,
             Some(&mut slot),
             &mut dropped_outer_joins,
+            &mut hides_duplicates,
         )? {
             Some(n) => {
                 any_child_changed = true;
@@ -272,6 +276,7 @@ fn remove_useless_results_recurse<'mcx>(
     baserels: Option<&types_nodes::bitmapset::Bitmapset<'mcx>>,
     mut parent_quals: Option<&mut QualSlot<'mcx>>,
     dropped_outer_joins: &mut types_nodes::bitmapset::Bitmapset<'mcx>,
+    hides_duplicates: &mut Option<bool>,
 ) -> PgResult<Option<Node<'mcx>>> {
     use types_nodes::jointype::JoinType;
     let mcx = run.mcx;
@@ -290,6 +295,7 @@ fn remove_useless_results_recurse<'mcx>(
                     baserels,
                     Some(&mut slot),
                     dropped_outer_joins,
+                    hides_duplicates,
                 )? {
                     Some(n) => {
                         any_child_changed = true;
@@ -323,6 +329,7 @@ fn remove_useless_results_recurse<'mcx>(
                     baserels,
                     Some(&mut slot),
                     dropped_outer_joins,
+                    hides_duplicates,
                 )?,
                 JoinType::JOIN_LEFT => remove_useless_results_recurse(
                     run,
@@ -331,6 +338,7 @@ fn remove_useless_results_recurse<'mcx>(
                     baserels,
                     parent_quals.as_deref_mut(),
                     dropped_outer_joins,
+                    hides_duplicates,
                 )?,
                 _ => remove_useless_results_recurse(
                     run,
@@ -339,8 +347,16 @@ fn remove_useless_results_recurse<'mcx>(
                     baserels,
                     None,
                     dropped_outer_joins,
+                    hides_duplicates,
                 )?,
             };
+            if j.jointype == JoinType::JOIN_LEFT && !parse.groupClause.is_nil()
+                && run.root.append_rel_list.is_empty()
+                && grouped::unused_right(mcx, parse, j, run.root.hasHavingQual, hides_duplicates)?
+            {
+                dropped_outer_joins.add_member(mcx, j.rtindex)?;
+                return Ok(Some(lres.unwrap_or(j.larg)));
+            }
             let rres = match j.jointype {
                 JoinType::JOIN_INNER | JoinType::JOIN_LEFT => remove_useless_results_recurse(
                     run,
@@ -349,6 +365,7 @@ fn remove_useless_results_recurse<'mcx>(
                     baserels,
                     Some(&mut slot),
                     dropped_outer_joins,
+                    hides_duplicates,
                 )?,
                 _ => remove_useless_results_recurse(
                     run,
@@ -357,6 +374,7 @@ fn remove_useless_results_recurse<'mcx>(
                     baserels,
                     None,
                     dropped_outer_joins,
+                    hides_duplicates,
                 )?,
             };
             let larg = lres.unwrap_or(j.larg);

@@ -32,23 +32,26 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for ObservesDuplicates {
     }
 }
 
-pub fn remove_useless_joins<'mcx>(
-    run: &mut PlannerRun<'mcx>,
-    mut joinlist: PgVec<'mcx, JoinlistNode<'mcx>>,
-) -> PgResult<PgVec<'mcx, JoinlistNode<'mcx>>> {
+pub(crate) fn group_hides_duplicates(q: &Query<'_>, has_having: bool) -> PgResult<bool> {
     // Without aggregate transitions, ordinary grouping consumes the set
     // of keys. Extra copies from an unused LEFT input cannot change it.
     // Volatile expressions or subplans may observe the multiplicity.
-    let q = run.parse();
-    let duplicates_hidden = !run.root.join_info_list.is_empty()
-        && !q.groupClause.is_nil()
+    Ok(!q.groupClause.is_nil()
         && q.groupingSets.is_nil()
         && !q.hasAggs
         && !q.hasWindowFuncs
         && !q.hasTargetSRFs
         && !q.hasModifyingCTE
-        && !run.root.hasHavingQual
-        && !nodes_core::query_tree_walker(q, &mut ObservesDuplicates, 0)?;
+        && !has_having
+        && !nodes_core::query_tree_walker(q, &mut ObservesDuplicates, 0)?)
+}
+
+pub fn remove_useless_joins<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    mut joinlist: PgVec<'mcx, JoinlistNode<'mcx>>,
+) -> PgResult<PgVec<'mcx, JoinlistNode<'mcx>>> {
+    let duplicates_hidden = !run.root.join_info_list.is_empty()
+        && group_hides_duplicates(run.parse(), run.root.hasHavingQual)?;
     'restart: loop {
         for i in 0..run.root.join_info_list.len() {
             let sjinfo = run.root.join_info_list[i].clone();

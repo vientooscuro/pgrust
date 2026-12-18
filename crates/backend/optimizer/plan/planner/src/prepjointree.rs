@@ -513,7 +513,7 @@ fn find_pullable_subquery<'mcx>(
 
 // get_relids_in_jointree (prepjointree.c), include_outer_joins=true,
 // include_inner_joins=true.
-fn get_relids_in_jointree<'mcx>(
+pub(crate) fn get_relids_in_jointree<'mcx>(
     mcx: Mcx<'mcx>,
     node: Node<'mcx>,
     out: &mut types_nodes::Bitmapset<'mcx>,

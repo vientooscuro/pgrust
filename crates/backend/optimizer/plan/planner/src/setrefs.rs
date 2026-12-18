@@ -157,6 +157,10 @@ fn dead_subquery_pass(run: &mut PlannerRun<'_>, recursing: bool) -> PgResult<()>
                         r?;
                     }
                 }
+            } else if let Some(subquery) = rte.subquery {
+                // A branch removed before planning has no RelOptInfo.
+                // Pulled-up subqueries already moved their RTEs and have no body.
+                flatten_unplanned_rtes(run, subquery)?;
             }
         }
     }
