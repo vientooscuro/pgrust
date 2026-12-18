@@ -15871,6 +15871,7 @@ dependencies = [
  "ipc_seams",
  "lmgr",
  "lock_seams",
+ "lsyscache",
  "mcx",
  "miscinit",
  "miscinit_seams",

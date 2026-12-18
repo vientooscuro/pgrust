@@ -1964,6 +1964,24 @@ fn extract_query_deps(
                     items,
                 )?;
             }
+            RTEKind::RTE_FUNCTION => {
+                // A range function can expose a named row type without a table RTE.
+                // ALTER TABLE changes the analyzed column list even when the function
+                // and its result type keep their OIDs (e.g. unnest of a composite array).
+                for func in &rte.functions {
+                    let entry = func.as_range_tbl_function().expect("RangeTblFunction");
+                    let expr = entry.funcexpr.expect("RangeTblFunction has funcexpr");
+                    let oid = nodes_core::node_funcs::expr_type(expr);
+                    if oid < FIRST_UNPINNED_OBJECT_ID {
+                        continue;
+                    }
+                    let relid = lsyscache::get_typ_typrelid(lsyscache::getBaseType(oid)?)?;
+                    if relid != InvalidOid {
+                        out.try_reserve(1).map_err(|_| mcx_oom(out))?;
+                        out.push(relid);
+                    }
+                }
+            }
             // A transition-table RTE carries the base relation's OID so ALTERing that table invalidates dependent plans.
             RTEKind::RTE_NAMEDTUPLESTORE => {
                 if rte.relid != InvalidOid {

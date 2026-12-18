@@ -23,6 +23,7 @@ types_tuple = { path = "../../../../_support/types/types_tuple" }
 elog = { path = "../../error/elog" }
 inval = { path = "../inval" }
 cache_syscache = { path = "../cache_syscache" }
+lsyscache = { path = "../lsyscache" }
 catalog_namespace = { path = "../../../catalog/catalog_namespace" }
 adt_acl = { path = "../../adt/acl" }
 execscan = { path = "../../../executor/execscan" }
