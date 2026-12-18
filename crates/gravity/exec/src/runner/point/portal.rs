@@ -458,10 +458,7 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                 let source = pr.source.as_mut().ok_or_else(missing)?;
                 let mut rows = 0u64;
                 if let Some(remaining) = &mut pr.page {
-                    // The page shares the session's wire node. Keep a large
-                    // DataRow out of its long-lived buffer.
-                    let mut row = mcx::MemoryContext::new_bump("GravityPageRow");
-                    row.set_owner(memledger::charge::context().0);
+                    let mut scratch = None;
                     loop {
                         // A protocol row count suspends even when it coincides
                         // with the limit. Do not fetch beyond the SQL page.
@@ -476,8 +473,16 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                             return Ok((rows, true, true));
                         };
                         select::project(pr.tlist, slot, &mut values, &mut isnull);
-                        wire.send_row_in(&values, &isnull, row.mcx())?;
-                        row.reset();
+                        if !wire.try_send_page_row(&values, &isnull)? {
+                            // A wide value or an output function uses per-row storage.
+                            let row = scratch.get_or_insert_with(|| {
+                                let row = mcx::MemoryContext::new_bump("GravityPageRow");
+                                row.set_owner(memledger::charge::context().0);
+                                row
+                            });
+                            wire.send_row_in(&values, &isnull, row.mcx())?;
+                            row.reset();
+                        }
                         *remaining -= 1;
                         rows += 1;
                     }

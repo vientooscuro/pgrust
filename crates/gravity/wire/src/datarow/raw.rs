@@ -114,6 +114,10 @@ pub(super) fn bytea_image<'a>(out: Datum) -> PackedVarlena<'a> {
 /// `NUM_MAX`), then written; false when a text cell is compressed or external or a numeric cell is not the fast path's (the caller sends the block
 /// row by row through the output function), `out` untouched.
 pub fn frame_rows_text(out: &mut Vec<u8>, fmt: &WireFormat, values: &[u64], isnull: &[u8], rows: usize) -> bool {
+    frame_variable::<false>(out, fmt, values, isnull, rows)
+}
+
+pub(super) fn frame_variable<const PAGE: bool>(out: &mut Vec<u8>, fmt: &WireFormat, values: &[u64], isnull: &[u8], rows: usize) -> bool {
     let natts = fmt.natts as usize;
     assert!(values.len() >= rows * natts && isnull.len() >= rows * natts);
     let mut total = 0usize;
@@ -137,9 +141,20 @@ pub fn frame_rows_text(out: &mut Vec<u8>, fmt: &WireFormat, values: &[u64], isnu
             } else {
                 total += 4 + fast_max(kind);
             }
+            // A page row keeps a small session frame. Reject a wide cell
+            // before counting another or growing the reusable buffer.
+            if PAGE && total > FRAME_KEEP {
+                return false;
+            }
         }
     }
-    out.reserve(total); // alloc: Exec charged by the caller's charge on `out` (WireNode::send_rows: keep_frame fits frame_charge, the session's, to the frame; exec legs: the framed ChargedVec, its room reserved first)
+    if PAGE {
+        if out.try_reserve_exact(total.next_power_of_two()).is_err() { // alloc: Exec charged by WireNode::keep_frame
+            return false;
+        }
+    } else {
+        out.reserve(total); // alloc: Exec charged by the caller's charge on `out` (WireNode::send_rows: keep_frame fits frame_charge, the session's, to the frame; exec legs: the framed ChargedVec, its room reserved first)
+    }
     let base = out.as_mut_ptr();
     let mut len = out.len();
     // The reserved tail is uninitialized and a narrow last field can

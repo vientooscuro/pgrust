@@ -212,6 +212,9 @@ fn install() {
         });
         // pre-framed messages (a block's DataRows): split back into (type, body) so every test sees the same message list
         pqcomm_seams::pq_putbytes::set(|bytes| {
+            if matches!(ROW_FAILURE.with(Cell::get), Some(RowFailure::Send)) {
+                return Err(Box::new(types_error::PgError::error("send failed").with_sqlstate(types_error::ERRCODE_CONNECTION_FAILURE)));
+            }
             let mut at = 0;
             while at < bytes.len() {
                 let len = u32::from_be_bytes([bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4]]) as usize;
@@ -1077,4 +1080,77 @@ fn send_row_in_sends_send_rows_bytes() {
             assert_eq!(take_sent(), want, "{s} {isnull:?}");
         }
     }
+}
+
+#[test]
+fn portal_page_reuses_a_bounded_frame_and_preserves_send_errors() {
+    install();
+    CONVERT.with(|c| c.set(false));
+    let mut node = WireNode::new();
+    node.prepare(&numeric_program(&[OutCol::new("s", TEXTOID, -1, -1, false)]), None).unwrap();
+    take_sent();
+    let small = TEXTS[0].as_ptr() as u64;
+    let mut text = set_varsize_4b(4 + FRAME_KEEP - 11).to_vec();
+    text.resize(4 + FRAME_KEEP - 11, b'x');
+    assert!(node.try_send_page_row(&[text.as_ptr() as u64], &[0]).unwrap());
+    let cap = node.frame_capacity();
+    assert_eq!(take_sent(), [datarow(&[Some(&text[4..])])]);
+    assert!(cap <= FRAME_KEEP);
+    let mut wide = set_varsize_4b(4 + FRAME_KEEP - 10).to_vec();
+    wide.resize(4 + FRAME_KEEP - 10, b'x');
+    assert!(!node.try_send_page_row(&[wide.as_ptr() as u64], &[0]).unwrap());
+    assert_eq!(node.frame_capacity(), cap);
+    assert_eq!(node.rows(), 1);
+    assert!(take_sent().is_empty());
+
+    CONVERT.with(|c| c.set(true));
+    assert!(!node.try_send_page_row(&[small], &[0]).unwrap());
+    node.send_row_in(&[small], &[0], MemoryContext::new("wire-convert").mcx()).unwrap();
+    assert_eq!(take_sent(), [datarow(&[Some(b"ALPHA")])]);
+    CONVERT.with(|c| c.set(false));
+    ROW_FAILURE.with(|c| c.set(Some(RowFailure::Send)));
+    let e = node.try_send_page_row(&[small], &[0]).unwrap_err();
+    ROW_FAILURE.with(|c| c.set(None));
+    assert_eq!(e.sqlstate(), types_error::ERRCODE_CONNECTION_FAILURE);
+    assert_eq!(node.rows(), 2);
+    assert!(take_sent().is_empty());
+    node.hold();
+    assert!(node.try_send_page_row(&[small], &[0]).unwrap());
+    assert!(node.try_send_page_row(&[0], &[1]).unwrap());
+    assert!(take_sent().is_empty());
+    node.release().unwrap();
+    assert_eq!(take_sent(), [datarow(&[Some(b"alpha")]), datarow(&[None])]);
+    assert_eq!(node.rows(), 4);
+}
+
+#[test]
+fn portal_page_declines_noninline_or_nontext_values_before_output() {
+    install();
+    CONVERT.with(|c| c.set(false));
+    let mut node = WireNode::new();
+    let col = |oid, len, byval| numeric_program(&[OutCol::new("x", oid, -1, len, byval)]);
+    let n = col(NUMERICOID, -1, false);
+    node.prepare(&n, None).unwrap();
+    take_sent();
+    for s in ["-1.20", "NaN"] {
+        let img = adt_numeric::numeric_in(s, -1, None).unwrap().unwrap();
+        let v = img.as_bytes().as_ptr() as u64;
+        let framed = node.try_send_page_row(&[v], &[0]).unwrap();
+        assert_eq!(framed, s != "NaN");
+        if !framed {
+            assert!(take_sent().is_empty());
+            node.send_row_in(&[v], &[0], MemoryContext::new("wire-special").mcx()).unwrap();
+        }
+        assert_eq!(take_sent(), [datarow(&[Some(s.as_bytes())])]);
+    }
+    node.prepare(&col(INT4OID, 4, true), Some(&[1])).unwrap();
+    assert!(!node.try_send_page_row(&[4], &[0]).unwrap());
+    node.prepare(&col(OIDOID, 4, true), None).unwrap();
+    assert!(!node.try_send_page_row(&[4], &[0]).unwrap());
+    node.prepare(&col(TEXTOID, -1, false), None).unwrap();
+    // Only the header may be inspected before returning to the detoasting path.
+    for header in [[1u8, 18, 0, 0], [2, 0, 0, 0]] {
+        assert!(!node.try_send_page_row(&[header.as_ptr() as u64], &[0]).unwrap());
+    }
+    assert!(take_sent().is_empty());
 }

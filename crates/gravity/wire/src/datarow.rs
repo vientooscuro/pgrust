@@ -607,34 +607,37 @@ impl WireNode {
     /// An out block (`rows` rows, row-major) to the wire: framed whole and appended in one pass when every column is a text-format
     /// integer (`fast`), else `send_row` per row.
     pub fn send_rows(&mut self, values: &[u64], isnull: &[u8], rows: usize) -> PgResult<()> {
-        let Some(fmt) = self.fast else {
+        if !self.try_send_frames::<false>(values, isnull, rows)? {
             let natts = self.natts;
             for r in 0..rows {
                 self.send_row(&values[r * natts..(r + 1) * natts], &isnull[r * natts..(r + 1) * natts])?;
             }
-            return Ok(());
-        };
+        }
+        Ok(())
+    }
+
+    /// One bounded-portal row. On refusal no message was sent; the caller
+    /// still owns the slot and can use its per-row context for wide values.
+    pub fn try_send_page_row(&mut self, values: &[u64], isnull: &[u8]) -> PgResult<bool> {
+        self.try_send_frames::<true>(values, isnull, 1)
+    }
+
+    fn try_send_frames<const PAGE: bool>(&mut self, values: &[u64], isnull: &[u8], rows: usize) -> PgResult<bool> {
+        let Some(fmt) = self.fast else { return Ok(false) };
         let kinds = &fmt.kinds[..fmt.natts as usize];
         let text = kinds.contains(&FAST_TEXT);
         let mut frame = core::mem::take(&mut self.frame);
         frame.clear();
         // a numeric's text is ASCII, the same in every client encoding; a text column's needs no conversion
-        let framed = if text || kinds.contains(&FAST_NUMERIC) {
-            !(text && mbutils_seams::server_to_client_conversion_needed::call()) && frame_rows_text(&mut frame, &fmt, values, isnull, rows)
+        let framed = if PAGE || text || kinds.contains(&FAST_NUMERIC) {
+            !(text && mbutils_seams::server_to_client_conversion_needed::call()) && raw::frame_variable::<PAGE>(&mut frame, &fmt, values, isnull, rows)
         } else {
             frame_rows(&mut frame, &fmt, values, isnull, rows);
             true
         };
         let r = if framed { self.send_framed(&frame, rows as u64) } else { Ok(()) };
         self.keep_frame(frame);
-        if framed {
-            return r;
-        }
-        let natts = self.natts;
-        for r in 0..rows {
-            self.send_row(&values[r * natts..(r + 1) * natts], &isnull[r * natts..(r + 1) * natts])?;
-        }
-        Ok(())
+        r.map(|()| framed)
     }
 
     /// D4474: the framing buffer back after a block's send, kept whole for the run's next block (a stream's blocks reuse
