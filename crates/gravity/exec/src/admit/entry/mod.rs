@@ -1789,19 +1789,19 @@ fn release_query_desc(h: QueryDescHandle) {
     }
     // S2: a top-level statement's end drops the serves its nested calls kept (shelf.rs)
     if !in_statement() {
-        shelf::end_of_statement();
+        shelf::end_of_statement(false);
     }
 }
 
 fn free_query_desc(h: QueryDescHandle) {
-    free_ours(h);
+    let closed = free_ours(h);
     // S2: a top-level statement's end drops the serves its nested calls kept (shelf.rs)
     if !in_statement() {
-        shelf::end_of_statement();
+        shelf::end_of_statement(closed);
     }
 }
 
-fn free_ours(h: QueryDescHandle) {
+fn free_ours(h: QueryDescHandle) -> bool {
     if !is_ours(h) {
         foreign(h);
     }
@@ -1822,6 +1822,7 @@ fn free_ours(h: QueryDescHandle) {
     }
     snapmgr::UnregisterSnapshot(qd.snapshot.take().as_ref());
     snapmgr::UnregisterSnapshot(qd.crosscheck.take().as_ref());
+    closed.is_ok()
 }
 
 /// D3198: the hook view of a desc (`execmain_seams::with_hook_qd`): every query desc is the entry's; its parallel workers

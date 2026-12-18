@@ -102,16 +102,22 @@ fn stale(b: &mut Backend, key: PlanKey, serve: Box<Serve>) -> Box<Serve> {
     serve
 }
 
-/// D3346: shelved serves dropped (the statement's, the transaction's or the session's end): each shell goes, then its
-/// admission retires at its home level after the Nodes parked under its key there (`reentry::retire`, D2190's rule).
-fn retire_all(all: Vec<Shelved>) {
-    for x in all {
-        let (key, home, serve) = (x.key, x.home, x.serve);
-        let own = serve.key.filter(|k| *k != key);
-        let a = serve.a;
-        if let Some(k) = own {
-            crate::admit::reentry::purge(home, k.handle);
-        }
+/// Return only to the original, still lent slot. A dropped/replaced plan or a busy
+/// level retires the admission with its parked nodes (D2190).
+fn retire(x: Shelved, return_plan: bool) {
+    let (key, slot, home, serve) = (x.key, x.slot, x.home, x.serve);
+    if let Some(k) = serve.key.filter(|k| *k != key) {
+        crate::admit::reentry::purge(home, k.handle);
+    }
+    let mut a = Some(serve.a);
+    if return_plan {
+        let _ = crate::admit::reentry::at_idle(home, |b| {
+            if lent(b, key, slot) {
+                b.file_back(key, a.take().expect("once"));
+            }
+        });
+    }
+    if let Some(a) = a {
         crate::admit::reentry::retire(home, key, a);
     }
 }
@@ -168,18 +174,19 @@ pub(crate) fn put(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, serve: Box<S
     back
 }
 
-/// The end of a top-level statement the entry frees (lib.rs `free_query_desc` / `release_query_desc` outside any
-/// nesting) and every transaction's end (`AT_XACT_END`: a top-level statement exec's portal runner serves never reaches
-/// the entry's free): every shelved serve is dropped, so a statement leaves no entry context behind (m5_spi_memory); a
-/// kept serve lives only while the statement whose nested calls reuse it runs, or its transaction block. The dropped
-/// admissions' memo slots stay lent to their keys: each key's next execution admits once and gives its plan back into its
-/// own slot (exec `Backend::file_back`).
-pub(crate) fn end_of_statement() {
+/// Drop every execution context at the end of the outer statement. Returning
+/// a clean read's program avoids lowering the same nested plan on every call.
+/// The portal runner can bypass FreeQueryDesc, so commit drains the shelf too.
+pub(crate) fn end_of_statement(success: bool) {
     if SHELF.with(|s| s.borrow().is_empty()) {
         return;
     }
     let all: Vec<Shelved> = SHELF.with(|s| core::mem::take(&mut **s.borrow_mut()));
-    retire_all(all);
+    for x in all {
+        let keep = success && x.serve.retainable() && x.serve.key == Some(x.key)
+            && x.trims == super::pool_trims();
+        retire(x, keep);
+    }
 }
 
 /// D3881: the serves shelved at a level `depth` or deeper leave the shelf: those levels are freed at the end of their
@@ -196,19 +203,7 @@ pub(crate) fn retire_from(depth: usize) {
         gone
     });
     for x in gone {
-        let (key, slot, home, serve) = (x.key, x.slot, x.home, x.serve);
-        if let Some(k) = serve.key.filter(|k| *k != key) {
-            crate::admit::reentry::purge(home, k.handle);
-        }
-        let mut a = Some(serve.a);
-        let _ = crate::admit::reentry::at_idle(home, |b| {
-            if lent(b, key, slot) {
-                b.file_back(key, a.take().expect("once"));
-            }
-        });
-        if let Some(a) = a {
-            crate::admit::reentry::retire(home, key, a);
-        }
+        retire(x, true);
     }
 }
 
@@ -216,7 +211,7 @@ pub(crate) fn retire_from(depth: usize) {
 const AT_XACT_END: xact::XactCallback = |event, _| {
     use types_core::xact::XactEvent::*;
     if matches!(event, XACT_EVENT_COMMIT | XACT_EVENT_PARALLEL_COMMIT | XACT_EVENT_ABORT | XACT_EVENT_PARALLEL_ABORT | XACT_EVENT_PREPARE) {
-        end_of_statement();
+        end_of_statement(matches!(event, XACT_EVENT_COMMIT | XACT_EVENT_PARALLEL_COMMIT));
     }
     Ok(())
 };
@@ -225,6 +220,5 @@ const AT_XACT_END: xact::XactCallback = |event, _| {
 /// memo's own table is dropped after).
 fn drain() {
     DRAIN.set(false);
-    let all: Vec<Shelved> = SHELF.with(|s| core::mem::take(&mut **s.borrow_mut()));
-    retire_all(all);
+    end_of_statement(false);
 }
