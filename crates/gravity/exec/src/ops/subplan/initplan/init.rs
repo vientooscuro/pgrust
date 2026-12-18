@@ -18,6 +18,7 @@
 use core::ptr::NonNull;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use gravity_abi::status::ERROR;
 use gravity_kernels::ops::shared::object::entries as abi;
@@ -62,7 +63,7 @@ pub(super) struct InitRt {
     /// The exec param of pair 0; pair `k` is param `first + k` (M8-SUB's B1: an InitPlan's setParams are consecutive).
     pub(super) first: i32,
     /// The members in program order: `p` and its exclusive producers.
-    pub(super) members: Box<[u16]>,
+    pub(super) members: Arc<[u16]>,
     /// The runner's frame while it runs this execution's program (`Live::frame`).
     pub(super) frame: Cell<Option<Frame>>,
     /// D1035 step 2 (V4R-444): the eager Init's one reader (the proto's `peer`, lowerv4 frame/program.rs): at its start the
@@ -278,14 +279,14 @@ pub(crate) fn eager(p: &Proto) -> bool {
 }
 
 /// The Init's members (`p` and its exclusive producers), their slots checked as the members' alone.
-fn members_of(p: &Proto, program: &gravity_program::Program) -> PgResult<Box<[u16]>> {
+fn members_of(p: &Proto, program: &gravity_program::Program) -> PgResult<Arc<[u16]>> {
     let k = p.pipeline as usize;
     let mut members = program.members(k).members;
     // Slot ownership includes the inner runs. Running them here would
     // open correlated function scans before their outer row exists.
     exclusive_slots(program, &members, "nest.initplan")?;
     crate::rerun::retain_direct(program, k, &mut members);
-    Ok(members.into_boxed_slice()) // alloc: Exec
+    Ok(members.into()) // alloc: Program
 }
 
 /// An empty list on `owner` (`None`: uncharged), for the state's lists kept for the execution.
@@ -299,7 +300,7 @@ fn charged<T>(owner: Option<(memledger::Owner, memledger::Kind)>) -> ChargedVec<
 /// One Init proto's cell and state, its handle laid in its word; its `members` when the caller kept them. The state's
 /// lists kept for the execution are charged to `owner` (the execution's prepare owner, `Prepare::owner`; `None`: uncharged).
 #[allow(clippy::too_many_arguments)]
-fn lay(p: &Proto, program: &gravity_program::Program, members: Option<Box<[u16]>>, owner: Option<(memledger::Owner, memledger::Kind)>, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize) -> PgResult<Box<dyn Live>> {
+fn lay(p: &Proto, program: &gravity_program::Program, members: Option<Arc<[u16]>>, owner: Option<(memledger::Owner, memledger::Kind)>, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize) -> PgResult<Box<dyn Live>> {
     let (n, first) = (abi::init_pairs(p.arg) as usize, abi::init_first(p.arg));
     let base = p.words.base as usize;
     if n == 0 || n > MAX_PAIRS || p.words.n != 1 || base >= words.len() || base >= nulls.len() || p.pipeline as usize >= program.pipelines.len() {

@@ -22,6 +22,7 @@
 //! The object lives in the protocol's `Live`, made at each execution's prepare (its handle laid in its word) and dropped at
 //! its end. Created by M8-MEMO-CTE.
 use core::cell::Cell;
+use std::sync::Arc;
 
 use gravity_kernels::ops::shared::object::entries as abi;
 /// The object's head, magic and operation code, for ops/ctescan/raw.rs.
@@ -31,6 +32,7 @@ use types_error::PgResult;
 
 use super::super::{Frame, Live, Prepare, Protocol};
 use crate::glue;
+use crate::runner::AdmitMemo;
 
 pub struct Cte;
 
@@ -39,11 +41,18 @@ pub(crate) const WORDS: usize = core::mem::size_of::<abi::Head>() / 8 + 1;
 /// The proto's `arg` bit (lowerv4 nest/cte.rs `DRAIN`): a data-modifying CTE, drained at the statement's end.
 const DRAIN: u64 = 1 << 32;
 
-pub(crate) struct CteRt {
+/// Only graph topology may survive execution. The handle, pull progress, and held errors belong to a fresh CteRt.
+pub(crate) struct CteLayout {
     /// The pulled set in program order: the CTE's pipeline last.
     members: Box<[u16]>,
     /// with#170 / #171: the members a re-arm runs again (`rearmed`): those of the re-arming set, the CTE's pipeline last.
-    rearmed: Box<[u16]>,
+    /// None means that all members run again.
+    rearmed: Option<Box<[u16]>>,
+    readers: Box<[usize]>,
+}
+
+pub(crate) struct CteRt {
+    layout: Arc<CteLayout>,
     frame: Cell<Option<Frame>>,
     running: Cell<bool>,
     done: Cell<bool>,
@@ -58,9 +67,7 @@ const HELD: i64 = 2;
 struct CteLive {
     _cell: Box<[u64]>,
     rt: Box<CteRt>,
-    /// The CTE's pipeline and its readers (every pipeline reading its slot's life).
     k: usize,
-    readers: Vec<usize>,
     drain: bool,
     /// D2605: the drain rank (the CTE's plan id, `CTE_RANK_SHIFT`): the statement-end drain runs the higher first.
     rank: u16,
@@ -72,7 +79,7 @@ impl Live for CteLive {
     }
 
     fn deferred(&self, pipeline: usize) -> bool {
-        u16::try_from(pipeline).is_ok_and(|p| self.rt.members.contains(&p))
+        u16::try_from(pipeline).is_ok_and(|p| self.rt.layout.members.contains(&p))
     }
 
     fn frame(&self, f: Option<Frame>) {
@@ -80,11 +87,12 @@ impl Live for CteLive {
     }
 
     fn pull_readers(&self, pipeline: usize) -> Option<&[usize]> {
-        (pipeline == self.k && !self.readers.is_empty()).then(|| &self.readers[..])
+        let readers = &self.rt.layout.readers;
+        (pipeline == self.k && !readers.is_empty()).then_some(&readers[..])
     }
 
     fn drain_at_end(&self) -> Option<&[u16]> {
-        self.drain.then_some(&self.rt.members[..])
+        self.drain.then_some(&self.rt.layout.members[..])
     }
 
     fn drain_rank(&self) -> u16 {
@@ -102,7 +110,8 @@ impl Protocol for Cte {
         if p.arg & gravity_program::protos::CTE_FILL_PARALLEL != 0 {
             return Ok(None);
         }
-        lay(p, cx.program, cx.words, cx.nulls, cx.nparams).map(Some)
+        let memo = core::ptr::eq(cx.program, &*cx.admitted.program).then_some(&cx.admitted.memo);
+        lay(p, cx.program, memo, cx.words, cx.nulls, cx.nparams).map(Some)
     }
 }
 
@@ -110,7 +119,7 @@ impl Protocol for Cte {
 pub fn prepare_bare(program: &gravity_program::Program, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize, out: &mut crate::ops::LiveList) -> PgResult<()> {
     let protos = program.v4.as_ref().map_or(&[][..], |d| &d.protos[..]);
     for p in protos.iter().filter(|p| p.kind == ProtoKind::Cte && p.arg & gravity_program::protos::CTE_FILL_PARALLEL == 0) {
-        let l = lay(p, program, words, nulls, nparams)?;
+        let l = lay(p, program, None, words, nulls, nparams)?;
         out.with_vec(|v| v.push(l)); // alloc: Exec charged out
     }
     Ok(())
@@ -146,41 +155,54 @@ pub(crate) fn rearm(rt: &CteRt) -> PgResult<()> {
     rt.held.take();
     rt.done.set(false);
     rt.failed.set(false);
-    super::raw::on_demand(&mut f).rearm_pulled(&rt.rearmed).map_err(glue::pg_error)
+    let members = rt.layout.rearmed.as_deref().unwrap_or(&rt.layout.members);
+    super::raw::on_demand(&mut f).rearm_pulled(members).map_err(glue::pg_error)
 }
 
 /// with#170 / #171: the members of CTE `p`'s pulled set a re-arm runs again: those of a rerun set holding `p` (the term's
 /// set re-arming it), `p` last. A member no rerun set holds (a Hash build over another CTE's store the set's members probe:
 /// lowerv4 ops/ctescan/lower.rs `rearms`' kept member) ran at the first pull and keeps its product, as PG's ExecReScanHashJoin
 /// keeps a one-batch table whose inner reads no changed parameter; with no set holding `p` this is every member.
-fn rearmed(program: &gravity_program::Program, p: usize, members: &[u16]) -> Vec<u16> {
+fn rearmed(program: &gravity_program::Program, p: usize, members: &[u16]) -> Option<Box<[u16]>> {
     let protos = program.v4.as_ref().map_or(&[][..], |d| &d.protos[..]);
     let sets = || protos.iter().filter(|x| x.kind == ProtoKind::Rerun && x.pipeline as usize == p).map(|x| x.words.base);
-    let none = sets().next().is_none();
+    sets().next()?;
     let held = |m: u16| protos.iter().any(|x| x.kind == ProtoKind::Rerun && x.pipeline == m && sets().any(|b| b == x.words.base));
-    members.iter().copied().filter(|&m| none || held(m)).collect() // alloc: Exec
+    Some(members.iter().copied().filter(|&m| held(m)).collect()) // alloc: Program
 }
 
-fn lay(p: &Proto, program: &gravity_program::Program, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize) -> PgResult<Box<dyn Live>> {
+fn layout(program: &gravity_program::Program, pipeline: u16, memo: Option<&AdmitMemo>) -> PgResult<Arc<CteLayout>> {
+    let k = pipeline as usize;
+    let build = || {
+        let members = members(program, k)?;
+        if members.last() != Some(&pipeline) {
+            return Err(bad("nest.cte's pulled set does not end in the CTE's pipeline"));
+        }
+        let rearmed = rearmed(program, k, &members);
+        let readers = program.consumers_of(gravity_program::LifeId(pipeline)).collect(); // alloc: Program
+        Ok(Arc::new(CteLayout { members: members.into_boxed_slice(), rearmed, readers })) // alloc: Program
+    };
+    match memo {
+        Some(memo) => memo.cte(program.pipelines.len(), k, build),
+        None => build(),
+    }
+}
+
+fn lay(p: &Proto, program: &gravity_program::Program, memo: Option<&AdmitMemo>, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize) -> PgResult<Box<dyn Live>> {
     let base = p.words.base as usize;
     let k = p.pipeline as usize;
     if p.words.n != 1 || base >= words.len() || base >= nulls.len() || k >= program.pipelines.len() {
         return Err(bad("nest.cte's declaration is not one handle word over one of the program's pipelines"));
     }
-    let members = members(program, k)?;
-    if members.last() != Some(&p.pipeline) {
-        return Err(bad("nest.cte's pulled set does not end in the CTE's pipeline"));
-    }
-    let rearmed = rearmed(program, k, &members).into_boxed_slice();
-    let rt = Box::new(CteRt { members: members.into_boxed_slice(), rearmed, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None) }); // alloc: Exec
+    let layout = layout(program, p.pipeline, memo)?;
+    let rt = Box::new(CteRt { layout, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None) }); // alloc: Exec
     let mut cell = vec![0u64; WORDS].into_boxed_slice(); // alloc: Exec
     super::raw::lay_head(&mut cell, &rt);
     words[base] = cell.as_ptr() as u64;
     nulls[base] = 0;
     *nparams = (*nparams).max(base + 1);
-    let readers = program.consumers_of(gravity_program::LifeId(p.pipeline)).collect(); // alloc: Exec
     let rank = (p.arg >> gravity_program::protos::CTE_RANK_SHIFT) as u16;
-    Ok(Box::new(CteLive { _cell: cell, rt, k, readers, drain: p.arg & DRAIN != 0, rank })) // alloc: Exec
+    Ok(Box::new(CteLive { _cell: cell, rt, k, drain: p.arg & DRAIN != 0, rank })) // alloc: Exec
 }
 
 /// `OP_CTE_PULL`: the members run on until the CTE pipeline's end took `n` more rows (0) or the CTE ended (1, sticky); a
@@ -205,7 +227,7 @@ pub(super) fn pull(rt: &CteRt, n: u64) -> PgResult<i64> {
     // The frame is the runner's, published on this thread while it runs the program (gravity_parallel `publish`, whose
     // guard takes it back on every exit); this call is inside one of its calls, and nothing else uses the frame while the
     // members run (raw.rs `on_demand`'s contract).
-    let r = super::raw::on_demand(&mut f).pull_members(&rt.members, n.max(1));
+    let r = super::raw::on_demand(&mut f).pull_members(&rt.layout.members, n.max(1));
     rt.running.set(false);
     match r {
         Ok(gravity_driver::Pulled::Done) => {
@@ -258,7 +280,8 @@ mod tests {
     }
 
     fn rt(members: &[u16]) -> CteRt {
-        CteRt { members: members.into(), rearmed: members.into(), frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None) } // alloc: Cold
+        let layout = Arc::new(CteLayout { members: members.into(), rearmed: None, readers: Box::default() }); // alloc: Cold
+        CteRt { layout, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None) } // alloc: Cold
     }
 
     fn with_frame<R>(rt: &CteRt, rec: &mut Rec, f: impl FnOnce(&CteRt) -> R) -> R {
@@ -342,6 +365,21 @@ mod tests {
         let pipes = [build, Pipeline::eligible(0, agg(1), 10).consuming(&[0]), Pipeline::eligible(0, agg(2), 10).consuming(&[1]), read];
         let p = gravity_program::Program::with_pipelines(layout, &sites, &[], WritePlan::SELECT, pipes.map(|p| (p, Code::hand(super::super::raw::test_noop))));
         p.with_v4(V4Descs::new(rerun.iter().map(|&m| Proto::new(ProtoKind::Rerun, m).peer(2).words(0, 1)).collect()))
+    }
+
+    #[test]
+    fn a_cte_layout_shares_only_the_admitted_graph() {
+        let p = program(&[1, 2]);
+        let memo = AdmitMemo::default();
+        let first = layout(&p, 2, Some(&memo)).unwrap();
+        let again = layout(&p, 2, Some(&memo)).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(&*first.members, &[0, 1, 2]);
+        assert_eq!(first.rearmed.as_deref().unwrap(), &[1, 2]);
+        assert_eq!(&*first.readers, &[3]);
+        let nested = layout(&program(&[1]), 2, None).unwrap();
+        assert_eq!(&*nested.members, &[0, 2]);
+        assert!(nested.rearmed.is_none());
     }
 
     /// F7: a rerun member leaves the pull (its owner reruns it); the CTE's pipeline as one is a Bug by name.

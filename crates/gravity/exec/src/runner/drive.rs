@@ -2,6 +2,7 @@
 //! park key / recipe salt, and the table-lane fault arm. Split out of runner.rs (move-only, lane SPLIT 09-23).
 
 use super::*;
+use crate::ops::ctescan::proto::CteLayout;
 
 /// One served execution's census: the completion-tag rows, and the width and section count when it ran parallel sections (0 for a serial run).
 pub struct Ran {
@@ -157,25 +158,29 @@ pub(crate) fn install_held_hooks() {
 struct ArmSwap<'a> {
     a: &'a mut Admitted,
     i: usize,
+    // The arm shares the admission object, but its pipeline numbers and park salt are independent.
+    memo: AdmitMemo,
 }
 
 impl<'a> ArmSwap<'a> {
     fn new(a: &'a mut Admitted, i: usize) -> ArmSwap<'a> {
-        Self::swap(a, i);
-        ArmSwap { a, i }
+        let mut arm = ArmSwap { a, i, memo: AdmitMemo::default() };
+        arm.swap();
+        arm
     }
 
-    fn swap(a: &mut Admitted, i: usize) {
-        let Admitted { program, registry, graph, .. } = a;
-        let arm = &mut graph.as_mut().expect("arms").arms[i];
+    fn swap(&mut self) {
+        let Admitted { program, registry, graph, memo, .. } = self.a;
+        let arm = &mut graph.as_mut().expect("arms").arms[self.i];
         core::mem::swap(program, &mut arm.program);
         core::mem::swap(registry, &mut arm.registry);
+        core::mem::swap(memo, &mut self.memo);
     }
 }
 
 impl Drop for ArmSwap<'_> {
     fn drop(&mut self) {
-        Self::swap(self.a, self.i);
+        self.swap();
     }
 }
 
@@ -515,15 +520,18 @@ fn mix_granule(mix: &mut impl FnMut(u64), r: &gravity_hosts::ops::scan::pgrc::gr
     }
 }
 
+type PipelineSlots<T> = core::cell::RefCell<Vec<Option<T>>>;
+
 /// D3865: what an admission's program and recipes alone decide, worked out at its first execution and kept with it (a
 /// memo-served or shelved admission runs again at every call): its park salt (`park_key`) and a portal's part release
-/// (`pull_release`), and each Init's members by its pipeline (ops initplan `lay`). Each is a function of the admission,
-/// never of the execution, so nothing but the admission keys it.
+/// (`pull_release`), and the immutable Init and CTE layouts by pipeline. Nested programs have their own pipeline numbers
+/// and must never look up a layout in the enclosing admission.
 #[derive(Default)]
 pub(crate) struct AdmitMemo {
     salt: Cell<Option<Option<u64>>>,
     release: core::cell::RefCell<Option<PartRelease>>,
-    members: core::cell::RefCell<Vec<Option<Box<[u16]>>>>,
+    members: PipelineSlots<Arc<[u16]>>,
+    ctes: PipelineSlots<Arc<CteLayout>>,
 }
 
 impl AdmitMemo {
@@ -537,18 +545,26 @@ impl AdmitMemo {
         s
     }
 
-    /// Pipeline `p`'s members as `f` works them out (an error is never kept: the next execution meets it again).
-    pub(crate) fn members(&self, npipelines: usize, p: usize, f: impl FnOnce() -> PgResult<Box<[u16]>>) -> PgResult<Box<[u16]>> {
-        if let Some(m) = self.members.borrow().get(p).and_then(|m| m.as_ref()) {
-            return Ok(m.clone()); // alloc: Exec
+    pub(crate) fn members(&self, npipelines: usize, p: usize, f: impl FnOnce() -> PgResult<Arc<[u16]>>) -> PgResult<Arc<[u16]>> {
+        Self::lookup(&self.members, npipelines, p, f)
+    }
+
+    pub(crate) fn cte(&self, npipelines: usize, p: usize, f: impl FnOnce() -> PgResult<Arc<CteLayout>>) -> PgResult<Arc<CteLayout>> {
+        Self::lookup(&self.ctes, npipelines, p, f)
+    }
+
+    /// Only share immutable storage. A failed construction is retried at the next execution.
+    fn lookup<T: Clone>(slots: &PipelineSlots<T>, npipelines: usize, p: usize, f: impl FnOnce() -> PgResult<T>) -> PgResult<T> {
+        if let Some(m) = slots.borrow().get(p).and_then(Option::as_ref) {
+            return Ok(m.clone());
         }
         let m = f()?;
-        let mut all = self.members.borrow_mut();
+        let mut all = slots.borrow_mut();
         if all.len() < npipelines {
             all.resize(npipelines, None); // alloc: Program
         }
         if let Some(slot) = all.get_mut(p) {
-            *slot = Some(m.clone()); // alloc: Exec
+            *slot = Some(m.clone());
         }
         Ok(m)
     }
@@ -1069,6 +1085,19 @@ mod part_release_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn init_members_share_storage_only_within_one_admission_and_pipeline() {
+        let a = AdmitMemo::default();
+        assert!(a.members(3, 2, || Err(glue::internal("test"))).is_err());
+        let first = a.members(3, 2, || Ok([0u16, 2].into())).unwrap(); // alloc: Cold
+        let other = a.members(3, 1, || Ok([1u16].into())).unwrap(); // alloc: Cold
+        let again = a.members(3, 2, || panic!("rebuilt the same members")).unwrap();
+        assert!(core::ptr::eq(&*first, &*again));
+        assert_eq!(&*other, &[1]);
+        let fresh = AdmitMemo::default().members(3, 2, || Ok([2u16].into())).unwrap(); // alloc: Cold
+        assert_eq!(&*fresh, &[2]);
+    }
 
     /// D4709 (the depot-fetch switch): a statement whose sources are granule sources and a by-rowid fetch site has no
     /// slot-depot salt with the switch off (every run builds its worker slots) and one with it on. The fetch recipe's
