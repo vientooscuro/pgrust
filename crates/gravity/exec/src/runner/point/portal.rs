@@ -49,7 +49,21 @@ mcx::bind!(BoundTy => Bound<'mcx>);
 /// What Bind built: the run, and the out columns.
 struct Bound<'mcx> {
     body: Body<'mcx>,
-    cols: PgVec<'mcx, OutCol>,
+    cols: Columns<'mcx>,
+}
+
+enum Columns<'m> {
+    New(PgVec<'m, OutCol>),
+    Page(std::rc::Rc<pkeep::PageLayout>),
+}
+
+impl Columns<'_> {
+    fn slice(&self) -> &[OutCol] {
+        match self {
+            Self::New(cols) => cols,
+            Self::Page(layout) => &layout.cols,
+        }
+    }
 }
 
 enum Body<'mcx> {
@@ -167,7 +181,12 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
             }
         }
     }
-    open(portal, pstmt, what, params).transpose()
+    let page = match &what {
+        What::Probe(s) if s.page.is_some() => pkeep::PageKey::new(cplan, pstmt),
+        What::Heap(_) => pkeep::PageKey::new(cplan, pstmt),
+        _ => None,
+    };
+    open(portal, pstmt, what, params, page).transpose()
 }
 
 #[cold]
@@ -181,7 +200,7 @@ fn declined(why: &str) -> Option<PgResult<bool>> {
 /// PortalStart's and ExecutorStart's work for the portal, in their order: the snapshot (registered on the portal's owner
 /// and pushed), the permission checks, every entry or the probe initialized; then the portal's descriptor and state.
 /// `Ok(None)`: S1x's relation tests declined it; all of it is undone and Gravity serves the Bind.
-fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: What, params: ParamListHandle) -> PgResult<Option<bool>> {
+fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: What, params: ParamListHandle, page: Option<pkeep::PageKey>) -> PgResult<Option<bool>> {
     let id = memledger::charge::portal_begin_new();
     // the owner ends here on an error below (the portal is not served, so no C4 comes for it)
     let mut c8 = OwnerEnd(Some((memledger::current(), id)));
@@ -192,8 +211,8 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
     let built = snapmgr::PushActiveSnapshot(&snap).and_then(|()| {
         let r = McxOwned::<BoundTy>::try_new(ctx, |mcx| match what {
             What::NoFrom(tlist) => build(mcx, pstmt, tlist, params),
-            What::Probe(s) => build_probe(mcx, pstmt, &s, params),
-            What::Heap(s) => build_heap(mcx, pstmt, &s, params),
+            What::Probe(s) => build_probe(mcx, pstmt, &s, params, page),
+            What::Heap(s) => build_heap(mcx, pstmt, &s, params, page),
         });
         let popped = snapmgr::PopActiveSnapshot();
         r.and_then(|s| popped.map(|()| s))
@@ -211,7 +230,24 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
         declined(why);
         return Ok(None);
     }
-    let desc = built.and_then(|s| execmain_seams::exec_clean_type_from_tl::call(pstmt).map(|d| (s, d)));
+    let desc = built.and_then(|s| {
+        let cached = page.and_then(|_| s.with(|b| match &b.cols {
+            Columns::Page(layout) => layout.desc(),
+            _ => None,
+        }));
+        if let Some(d) = cached {
+            return Ok((s, d));
+        }
+        let d = execmain_seams::exec_clean_type_from_tl::call(pstmt)?;
+        if let Some(key) = page {
+            s.with(|b| {
+                if let Body::Probe(pr) = &b.body {
+                    key.remember(b.cols.slice(), pr.last_attr, &d);
+                }
+            });
+        }
+        Ok((s, d))
+    });
     let (state, desc) = match desc {
         Ok(v) => v,
         Err(e) => {
@@ -314,7 +350,7 @@ fn build<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, tlist: &'static
         cols.push(out_col(te)?);
         states.push(execexpr::exec_init_expr(mcx, Some(te.expr), bind)?.expect("a target entry has an expression"));
     }
-    Ok(Bound { body: Body::NoFrom(states), cols })
+    Ok(Bound { body: Body::NoFrom(states), cols: Columns::New(cols) })
 }
 
 /// S1x: ExecutorStart's part for the probe in the portal's context: the permission checks, the table opened
@@ -323,7 +359,7 @@ fn build<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, tlist: &'static
 /// (`probe::key_gates`, D4541), the out columns, then the scan begun under
 /// the portal's snapshot (the active one, `open` pushed it: es_snapshot) with its keys given to the AM (ExecInitIndexScan's index_rescan; a generic plan's parameter keys
 /// are ExecReScanIndexScan's at the first fetch, with nothing between to tell them apart).
-fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape<'static>, params: ParamListHandle) -> PgResult<Bound<'m>> {
+fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape<'static>, params: ParamListHandle, page: Option<pkeep::PageKey>) -> PgResult<Bound<'m>> {
     super::super::start_checks(pstmt, Cmd::Select, mcx)?;
     let heap = table::table_open(mcx, s.relid, NoLock)?;
     let index = indexam::index_open(mcx, s.scan.indexid, select::index_lockmode(s))?;
@@ -337,10 +373,10 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
     })?;
     let mut scan = match begun {
         Ok(scan) => scan,
-        Err(why) => return Ok(Bound { body: Body::Declined(why), cols: PgVec::new_in(mcx) }),
+        Err(why) => return Ok(Bound { body: Body::Declined(why), cols: Columns::New(PgVec::new_in(mcx)) }),
     };
     let tlist: &'static NodeList<'static> = &s.scan.scan.plan.targetlist;
-    let r = scan_cols(mcx, tlist).and_then(|cols| scan.rescan().map(|()| cols));
+    let r = scan_cols(mcx, tlist, page).and_then(|cols| scan.rescan().map(|()| cols));
     let (cols, last_attr) = match r {
         Ok(cols) => cols,
         Err(e) => {
@@ -353,7 +389,11 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
     Ok(Bound { body: Body::Probe(Probe { tlist, source, page: s.page, last_attr, _heap: heap }), cols })
 }
 
-fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>) -> PgResult<(PgVec<'m, OutCol>, i16)> {
+fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>, page: Option<pkeep::PageKey>) -> PgResult<(Columns<'m>, i16)> {
+    if let Some(layout) = page.and_then(pkeep::PageKey::lookup) {
+        let last_attr = layout.last_attr;
+        return Ok((Columns::Page(layout), last_attr));
+    }
     let mut last_attr = 0;
     let k = tlist.len();
     let mut cols = PgVec::new_in(mcx);
@@ -365,17 +405,17 @@ fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>) -> PgResult<(PgVec<'m, OutC
         }
         cols.push(out_col(te)?);
     }
-    Ok((cols, last_attr))
+    Ok((Columns::New(cols), last_attr))
 }
 
-fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small::Shape<'static>, params: ParamListHandle) -> PgResult<Bound<'m>> {
+fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small::Shape<'static>, params: ParamListHandle, page: Option<pkeep::PageKey>) -> PgResult<Bound<'m>> {
     super::super::start_checks(pstmt, Cmd::Select, mcx)?;
     let heap = table::table_open(mcx, s.relid, NoLock)?;
     let Some(key) = with_params(params, |ps| s.key(&heap, ps)) else {
-        return Ok(Bound { body: Body::Declined("heap or parameter"), cols: PgVec::new_in(mcx) });
+        return Ok(Bound { body: Body::Declined("heap or parameter"), cols: Columns::New(PgVec::new_in(mcx)) });
     };
     let scan = small::Scan::begin(mcx, &heap, s, key)?;
-    let (cols, last_attr) = scan_cols(mcx, s.tlist)?;
+    let (cols, last_attr) = scan_cols(mcx, s.tlist, page)?;
     let source = Some(Source::Heap(scan));
     Ok(Bound { body: Body::Probe(Probe { tlist: s.tlist, source, page: Some(s.count), last_attr, _heap: heap }), cols })
 }
@@ -431,9 +471,9 @@ pub(in crate::runner) fn step(portal: &Portal<'static>, token: u64, max_rows: i6
 /// before the next fetch.
 fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i64, run: Mcx<'_>, wire: &mut gravity_wire::WireNode) -> PgResult<(u64, bool, bool)> {
     state.with_mut_mcx(|mcx, b| {
-        wire.prepare_portal_cols(&b.cols, portal)?;
+        wire.prepare_portal_cols(b.cols.slice(), portal)?;
         wire.reset();
-        let n = b.cols.len();
+        let n = b.cols.slice().len();
         let mut values: PgVec<'_, u64> = PgVec::new_in(run);
         let mut isnull: PgVec<'_, u8> = PgVec::new_in(run);
         values.try_reserve_exact(n).map_err(|_| run.oom(n * 8))?;

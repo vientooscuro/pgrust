@@ -57,6 +57,7 @@ leader_tls::leader_tls! {
 /// The slots, least recently used first out past `ENTRIES`.
 struct Keep {
     slots: [Option<Slot>; ENTRIES],
+    page: Option<Rc<PageLayout>>,
     tick: u64,
     /// REACH: `mcx::memory_short_epoch` when the first slot was filled; every slot goes at the first take that reads another.
     short: u64,
@@ -69,7 +70,7 @@ struct Keep {
 const SWEEP_EVERY_NS: u64 = 1_000_000_000;
 
 impl Keep {
-    const EMPTY: Keep = Keep { slots: [const { None }; ENTRIES], tick: 0, short: 0, swept: 0, sweep_at: 0 };
+    const EMPTY: Keep = Keep { slots: [const { None }; ENTRIES], page: None, tick: 0, short: 0, swept: 0, sweep_at: 0 };
 
     /// skip.rs `sweep`'s for the kept probes (Memory Accounting's DDL check, D4550): when a committed catalog generation moved
     /// since the last sweep and at most once a second, the slots whose reads can never stand again in this database go (a
@@ -99,14 +100,113 @@ impl Keep {
         (n, b)
     }
 
+    fn refresh_epoch(&mut self) -> Option<(usize, usize)> {
+        let short = mcx::memory_short_epoch();
+        if short == self.short {
+            return None;
+        }
+        self.short = short;
+        let dropped = self.clear();
+        (dropped.0 > 0).then_some(dropped)
+    }
+
     fn clear(&mut self) -> (usize, usize) {
-        let mut n = 0;
+        let mut n = usize::from(self.page.take().is_some());
         for s in self.slots.iter_mut() {
             if s.take().is_some() {
                 n += 1;
             }
         }
         (n, BYTES.with(|b| b.replace(0)))
+    }
+}
+
+/// Only an immutable output layout may cross bounded scans. Each portal
+/// still opens its own relations and checks the keys and permissions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct PageKey {
+    cplan: types_portal::CachedPlanHandle,
+    source: u64,
+    generation: i64,
+    root: usize,
+    user: Oid,
+    changes: u64,
+    moves: u64,
+    short: u64,
+}
+
+impl PageKey {
+    pub(super) fn new(cplan: types_portal::CachedPlanHandle, stmt: &PlannedStmt<'_>) -> Option<Self> {
+        if !on() || cplan.is_null() {
+            return None;
+        }
+        let (source, generation, reusable) = plancache::CachedPlanIdentity(cplan);
+        reusable.then(|| Self {
+            cplan, source, generation, root: root_of(stmt), user: miscinit_seams::get_user_id::call(),
+            changes: plancache::PlanCacheInvalCounter(), moves: l2cache::view_moves(), short: mcx::memory_short_epoch(),
+        })
+    }
+
+    fn current(self) -> bool {
+        self.user == miscinit_seams::get_user_id::call() && self.changes == plancache::PlanCacheInvalCounter()
+            && self.moves == l2cache::view_moves() && self.short == mcx::memory_short_epoch()
+    }
+
+    pub(super) fn lookup(self) -> Option<Rc<PageLayout>> {
+        KEEP.try_with(|k| {
+            let mut g = k.try_borrow_mut().ok()?;
+            g.refresh_epoch();
+            let page = g.page.as_ref()?;
+            if !page.key.current() {
+                BYTES.with(|b| b.set(b.get().saturating_sub(page.bytes)));
+                g.page = None;
+                return None;
+            }
+            (page.key == self).then(|| page.clone())
+        }).ok().flatten()
+    }
+
+    pub(super) fn remember(self, cols: &[OutCol], last_attr: i16, desc: &Rc<TupleDescData<'static>>) {
+        use core::mem::{size_of, size_of_val};
+        if cols.len() > 16 || !self.current() || !cols.iter().all(|c| gravity_decompose::effects::builtin_type_io(c.typid).is_some()) {
+            return;
+        }
+        let mut copy = Vec::new(); // alloc: Exec charged to the point memo
+        if copy.try_reserve_exact(cols.len()).is_err() {
+            return;
+        }
+        copy.extend_from_slice(cols);
+        let alloc = size_of::<PageLayout>() + 2 * size_of::<usize>() + copy.capacity() * size_of::<OutCol>();
+        let o = skip::MEMO_OWNER;
+        let held = memledger::Charge::open(o, memledger::charge::release_of(o), memledger::Kind::Region, memledger::charge::Door::Heap, alloc as u64);
+        // The session context accounts for descriptor storage. Count it
+        // against the memo cap too, without a second ledger charge.
+        let bytes = alloc + 2 * size_of::<usize>() + size_of_val(&**desc) + size_of_val(&desc.attrs[..]) + size_of_val(&desc.compact_attrs[..]);
+        let page = Rc::new(PageLayout { key: self, cols: copy, desc: desc.clone(), last_attr, bytes, _held: held }); // alloc: Exec charged above
+        let _ = KEEP.try_with(|k| {
+            if let Ok(mut g) = k.try_borrow_mut() {
+                g.refresh_epoch();
+                let prior = g.page.replace(page).map_or(0, |p| p.bytes);
+                BYTES.with(|b| b.set(b.get().saturating_sub(prior) + bytes));
+            }
+        });
+        skip::trim();
+    }
+}
+
+/// No plan nodes, parameter values, scan state or caller's format codes.
+pub(super) struct PageLayout {
+    key: PageKey,
+    pub cols: Vec<OutCol>,
+    pub last_attr: i16,
+    desc: Rc<TupleDescData<'static>>,
+    bytes: usize,
+    _held: memledger::Charge,
+}
+
+impl PageLayout {
+    pub(super) fn desc(&self) -> Option<Rc<TupleDescData<'static>>> {
+        self.key.current().then(|| self.desc.clone())
     }
 }
 
@@ -394,9 +494,7 @@ fn put_slot(key: PlanKey, root: usize, held: gravity_deps::Held, kept: KeptBox, 
         let Ok(mut g) = k.try_borrow_mut() else {
             return;
         };
-        if g.slots.iter().all(Option::is_none) {
-            g.short = mcx::memory_short_epoch();
-        }
+        g.refresh_epoch();
         let tick = tick.unwrap_or_else(|| {
             g.tick += 1;
             g.tick
@@ -433,11 +531,11 @@ fn take(key: PlanKey, root: usize) -> Option<(gravity_deps::Held, KeptBox, u64)>
         let Ok(mut g) = k.try_borrow_mut() else {
             return (None, None);
         };
+        if let Some(stale) = g.refresh_epoch() {
+            return (None, Some(stale));
+        }
         if g.slots.iter().all(Option::is_none) {
             return (None, None);
-        }
-        if g.short != mcx::memory_short_epoch() {
-            return (None, Some(g.clear()));
         }
         let swept = g.sweep();
         if swept.0 > 0 && reporting() {
@@ -486,5 +584,36 @@ mod tests {
     fn the_victim_is_the_least_recently_used_slot() {
         assert_eq!(victim([5u64, 2, 9].into_iter()), 1);
         assert_eq!(victim([7u64].into_iter()), 0);
+    }
+
+    #[test]
+    fn pressure_releases_the_page_without_invalidating_its_reader() {
+        use super::{PageKey, PageLayout, Rc, TupleDescData, BYTES, KEEP};
+        let key = PageKey {
+            cplan: types_portal::CachedPlanHandle(1), source: 2, generation: 3, root: 4,
+            user: 5, changes: 6, moves: 7, short: mcx::memory_short_epoch().wrapping_sub(1),
+        };
+        let m = mcx::session_root("PageLayoutTest").mcx();
+        let desc = Rc::new(TupleDescData {
+            natts: 0, tdtypeid: 0, tdtypmod: -1, tdrefcount: -1, constr: None,
+            attrs: mcx::PgVec::new_in(m), compact_attrs: mcx::PgVec::new_in(m),
+        });
+        let reader = Rc::new(PageLayout {
+            key, cols: Vec::new(), last_attr: 0, desc: desc.clone(), bytes: 256, _held: memledger::Charge::NONE,
+        });
+        KEEP.with(|cell| {
+            let mut keep = cell.borrow_mut();
+            keep.page = Some(reader.clone());
+            keep.short = key.short;
+            BYTES.with(|b| b.set(reader.bytes));
+            assert!(key.lookup().is_none());
+            assert_eq!(super::bytes(), reader.bytes);
+        });
+        assert!(key.lookup().is_none());
+        assert_eq!(super::bytes(), 0);
+        assert_eq!(Rc::strong_count(&reader), 1);
+        assert!(Rc::ptr_eq(&reader.desc, &desc));
+        drop(reader);
+        assert_eq!(Rc::strong_count(&desc), 1);
     }
 }
