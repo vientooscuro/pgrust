@@ -1919,6 +1919,17 @@ impl MemoryContext {
         )
     }
 
+    /// A root using the usual small keeper and reset policy. Limit the
+    /// doubling step for write-once copies to bound unused tail space.
+    pub fn new_start_small_capped(name: &'static str, max: usize) -> Self {
+        let max = max.clamp(ALLOCSET_SMALL_MAXSIZE, aset::MAX_BLOCK_SIZE);
+        Self::with_backend(
+            name,
+            Backend::Aset(core::cell::UnsafeCell::new(aset::AllocSet::new_small(max))),
+            None,
+        )
+    }
+
     /// A root context whose first block holds `init` bytes: a write-once
     /// copy of known size fits one block.
     pub fn new_sized(name: &'static str, init: usize) -> Self {

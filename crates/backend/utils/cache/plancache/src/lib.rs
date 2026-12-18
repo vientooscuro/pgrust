@@ -203,6 +203,14 @@ fn leak_ctx(name: &'static str) -> *mut MemoryContext {
 // arena is recopied into a context sized to its tree.
 const COMPACT_MIN_BYTES: usize = 64 * 1024;
 
+// Copies accumulate monotonically. Use smaller growth steps to improve
+// the odds that the first copy meets the existing compaction threshold.
+// Scale up for larger inputs to avoid unbounded runs of tiny blocks.
+fn copy_context(name: &'static str, hint: usize) -> *mut MemoryContext {
+    let max = (hint / 32).next_power_of_two();
+    Box::into_raw(Box::new(MemoryContext::new_start_small_capped(name, max)))
+}
+
 fn compact_into<T>(
     old: *mut MemoryContext,
     name: &'static str,
@@ -220,7 +228,7 @@ fn compact_into<T>(
     let used = if copied_once {
         old_stats.arena_footprint.saturating_sub(old_stats.free_bytes)
     } else {
-        let probe = leak_ctx(name);
+        let probe = copy_context(name, footprint);
         let first = match copy(ctx_mcx(probe)) {
             Ok(first) => first,
             Err(err) => {
@@ -1481,11 +1489,12 @@ fn BuildCachedPlan(
     if !with_source(h, |src| src.is_valid) {
         RevalidateCachedQuery(h, queryEnv, false)?;
     }
-    let (query_list, query_string, cursor_options, requires_snapshot) = with_source(h, |src| {
-        (src.query_list, src.query_string, src.cursor_options, src.requires_snapshot)
+    let (query_list, query_string, cursor_options, requires_snapshot, hint) = with_source(h, |src| {
+        let hint = if src.query_ctx.is_null() { usize::MAX } else { ctx_ref(src.query_ctx).subtree_used() };
+        (src.query_list, src.query_string, src.cursor_options, src.requires_snapshot, hint)
     });
 
-    let plan_ctx = leak_ctx("CachedPlan");
+    let plan_ctx = copy_context("CachedPlan", hint);
     ctx_ref(plan_ctx).set_ident(Some(ident_prefix(query_string)));
     let result = build_stmt_list(
         ctx_mcx(plan_ctx),
