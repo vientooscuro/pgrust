@@ -561,15 +561,15 @@ fn statement_start() {
 fn dispatch_message<'mcx>(
     mcx: Mcx<'mcx>,
     firstchar: i32,
-    input_message: &mut StringInfo<'mcx>,
+    mut message: StringInfo<'mcx>,
     state: &mut LoopState,
 ) -> PgResult<()> {
+    let input_message = &mut message;
     match firstchar {
         x if x == pqmsg::QUERY => {
             statement_start();
 
-            let query_string = read_query_string(mcx, input_message)?;
-            pqformat::pq_getmsgend(input_message)?;
+            let query_string = read_query_string(mcx, message, None)?;
 
             if walsender_seams::am_walsender() {
                 walsender_query(mcx, query_string)?;
@@ -586,16 +586,8 @@ fn dispatch_message<'mcx>(
             statement_start();
 
             let stmt_name = extended_query::owned_msg_string(mcx, input_message)?;
-            let query_string = read_query_string(mcx, input_message)?;
-            let num_params = pqformat::pq_getmsgint(input_message, 2)? as usize;
-            let mut param_types: PgVec<'_, types_core::Oid> = PgVec::new_in(mcx);
-            param_types
-                .try_reserve_exact(num_params)
-                .map_err(|_| mcx.oom(num_params))?;
-            for _ in 0..num_params {
-                param_types.push(pqformat::pq_getmsgint(input_message, 4)?);
-            }
-            pqformat::pq_getmsgend(input_message)?;
+            let mut param_types = PgVec::new_in(mcx);
+            let query_string = read_query_string(mcx, message, Some(&mut param_types))?;
 
             extended_query::exec_parse_message(
                 mcx,
@@ -782,25 +774,48 @@ fn dispatch_message<'mcx>(
     Ok(())
 }
 
-// Query and Parse both need the text after the message cursor advances.
-// Only unconverted, verified UTF-8 can skip a second validation (D4481).
-fn read_query_string<'mcx>(mcx: Mcx<'mcx>, msg: &mut StringInfo<'_>) -> PgResult<&'mcx str> {
-    let s = pqformat::pq_getmsgstring(mcx, msg)?;
-    let utf8_verified = matches!(s, pqformat::PqString::Borrowed(_)) && mbutils::client_to_server_verifies_utf8();
-    let mut v: PgVec<'mcx, u8> = PgVec::new_in(mcx);
-    mcx::vec_append_bytes(&mut v, s.as_bytes())?;
-    let slice: &'mcx mut [u8] = v.leak();
-    if utf8_verified {
-        debug_assert!(core::str::from_utf8(slice).is_ok());
-        // SAFETY: the bytes are a copy of a string pg_verify_mbstr(PG_UTF8, ..) accepted (see
-        // mbutils::client_to_server_verifies_utf8); that UTF-8 is a subset of what core::str accepts.
-        return Ok(unsafe { core::str::from_utf8_unchecked(slice) });
+// Read the query and its optional Parse suffix together, so the caller can
+// borrow the verified SQL directly from the message through execution.
+fn read_query_string<'mcx>(
+    mcx: Mcx<'mcx>,
+    mut msg: StringInfo<'mcx>,
+    param_types: Option<&mut PgVec<'mcx, types_core::Oid>>,
+) -> PgResult<&'mcx str> {
+    let start = msg.cursor;
+    let (len, converted) = match pqformat::pq_getmsgstring(mcx, &mut msg)? {
+        pqformat::PqString::Borrowed(bytes) => {
+            if !mbutils::client_to_server_verifies_utf8() {
+                core::str::from_utf8(bytes).map_err(|_| crate::non_utf8_query_error())?;
+            }
+            (bytes.len(), None)
+        }
+        pqformat::PqString::Converted(bytes) => {
+            let text = core::str::from_utf8(bytes.leak()).map_err(|_| crate::non_utf8_query_error())?;
+            (0, Some(text))
+        }
+    };
+
+    // A malformed query string must fail before a malformed Parse suffix.
+    if let Some(param_types) = param_types {
+        let count = pqformat::pq_getmsgint(&mut msg, 2)? as usize;
+        param_types.try_reserve_exact(count).map_err(|_| mcx.oom(count))?;
+        for _ in 0..count {
+            param_types.push(pqformat::pq_getmsgint(&mut msg, 4)?);
+        }
     }
-    // Invalid bytes for the database encoding were already rejected by
-    // pq_getmsgstring's pg_client_to_server (pg_verify_mbstr, C-shaped
-    // 22021); reaching here non-UTF8 means the database encoding itself
-    // is one the UTF-8 engine cannot honor.
-    core::str::from_utf8(slice).map_err(|_| crate::non_utf8_query_error())
+    pqformat::pq_getmsgend(&msg)?;
+
+    if let Some(text) = converted {
+        return Ok(text);
+    }
+    // An unnamed simple-query portal can still refer to the SQL in error
+    // recovery, after dispatch has unwound. Retain the input buffer until
+    // MessageContext resets, just as for converted text above.
+    let bytes = &msg.into_vec().leak()[start..start + len];
+    debug_assert!(core::str::from_utf8(bytes).is_ok());
+    // SAFETY: this is the same prefix validated by pg_verify_mbstr(PG_UTF8)
+    // or from_utf8 above. The suffix readers only advance the cursor.
+    Ok(unsafe { core::str::from_utf8_unchecked(bytes) })
 }
 
 // on_proc_exit handler to log end of session (postgres.c log_disconnections).
@@ -1152,7 +1167,7 @@ fn run_one_iteration_inner<'mcx>(mcx: Mcx<'mcx>, state: &mut LoopState) -> PgRes
     let limit_kb = guc_tables::backing::pgrust_statement_mem_limit().max(0) as usize;
     mcx::governor::statement_start(limit_kb << 10, guc_tables::backing::pgrust_memory_cancel_threshold() > 0 || mcx::revoke::enabled());
     mcx::governor::arm(true);
-    let r = dispatch_message(mcx, firstchar, &mut input_message, state);
+    let r = dispatch_message(mcx, firstchar, input_message, state);
     mcx::governor::arm(false);
     mcx::governor::statement_end();
     crate::stmt_trace::probe("cycle.end");
