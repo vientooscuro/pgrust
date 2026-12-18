@@ -92,11 +92,32 @@ fn shape(node: i32, why: &'static str) -> ! {
     crate::refuse!(node, Reason::Shape { why: ShapeWhy(why) })
 }
 
+// A unique index lookup hands on at most one row, either from the
+// index or from the cache. With no expanding step in the inner, both
+// paths can jump to the same block and leave the walk after a match.
+fn shared_lookup(ip: &gravity_decompose::PipelineNode<'_>) -> bool {
+    use gravity_decompose::{Am, Source, catalog::IndexAm};
+    if !matches!(ip.source, Source::Index { am: Am::Heap, iam: IndexAm::Btree, .. }) {
+        return false;
+    }
+    let Some(m) = crate::ops::memoize::lower::at(ip) else { return false };
+    ip.ops.iter().enumerate().all(|(i, op)| match op {
+        Op::Join(JoinDesc::Memo { singlerow: true, ops, nonkey, .. }) => {
+            i == m && nonkey.is_empty() && ops.iter().all(|&op| matches!(op, 94 | 96 | 410))
+        }
+        Op::Project(cols) => cols.iter().all(|n| {
+            let e = n.as_target_entry().map_or(n, |t| t.expr);
+            e.as_var().is_some_and(|v| v.varattno > 0 && gravity_decompose::catalog::typefacts::row_of(v.vartype).is_some())
+        }),
+        _ => false,
+    })
+}
+
 fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech + 'g> {
     let gx = px.gx;
     let p = &gx.pipelines()[k];
     let node = nest_inner::op_node(p, j);
-    let Some(Op::Join(JoinDesc::Nest { jointype, params, qual, unique, .. })) = p.ops.get(j) else { crate::refuse!(node, Reason::Bug { payload: "a nest step over another op" }) };
+    let Some(Op::Join(JoinDesc::Nest { jointype, params, qual, unique, inner: ip, .. })) = p.ops.get(j) else { crate::refuse!(node, Reason::Bug { payload: "a nest step over another op" }) };
     let jt = match *jointype {
         JoinType::JOIN_INNER => Jt::Inner,
         JoinType::JOIN_LEFT => Jt::Left,
@@ -119,7 +140,10 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     // D2709: the first op after the nest past filters, gates and projections (no per-row state between) is a streamed group
     let regroup = p.ops[j + 1..].iter().find(|o| !matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_))).is_some_and(|o| matches!(o, Op::GroupRun(_)));
     let lean = jt == Jt::Left && !regroup && gx.fills_share(k);
-    let inner = nest_inner::make_through(px, k, j, lean);
+    let cached = lean && *unique && qual.is_empty() && gx.graph.stmt.is_some_and(|s| {
+        s.commandType == types_nodes::nodes_enums::CmdType::CMD_SELECT && s.rowMarks.is_nil() && !s.hasModifyingCTE
+    }) && shared_lookup(ip);
+    let inner = nest_inner::make_through(px, k, j, lean && !cached);
     let keep = matches!(p.ops.get(j), Some(Op::Join(JoinDesc::Nest { inner: ip, .. })) if ip.ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Nest { .. }) | Op::SubPlan(_))));
     // D4532: a nest over an eager spool its quiet fill makes whole ahead of the outer widens, and its fill stays in
     // pipeline order (no D2157 wait: every worker reads the record from the outer's first row on)
@@ -129,7 +153,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let single = jt == Jt::Semi || *unique;
     // D3014O: a streamed group after the nest or an inner holding an owner of its own keeps the step serial (widen.rs)
     let wide = spool || super::widen::mark(px, k, j, &inner, lazy.is_some(), regroup, keep);
-    let share = lean && inner.walks_once();
+    let share = lean && (inner.walks_once() || cached && inner.memoized());
     mcx::pg_box_dyn!(mcx, Loop { mcx, node, jt, single, params: ps, qual, ex, inner, offset, held, keep, shape: core::cell::RefCell::new(None), lazy, fill_ahead, regroup, wide, share } => dyn StepMech + 'g)
 }
 
@@ -327,7 +351,11 @@ impl<'g> Loop<'g> {
     fn on_row_shared<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, r: &RowVals, sh: &mut Option<Share<'g>>) -> (Carry<'e>, Option<Value>) {
         let mark = env.hir.mark(b);
         let seen = env.hir.seen();
-        let plain = self.site_free(b, env, r);
+        let plain = if self.inner.memoized() {
+            Some(crate::ops::memoize::fill::lookup_row(b, env, self.node, r))
+        } else {
+            self.site_free(b, env, r)
+        };
         let r = plain.as_ref().unwrap_or(r);
         let types: PgVec<'g, Type> = r.vals.iter().map(|&(v, _)| b.value_type(v)).collect_in(self.mcx);
         let (row2, map) = joined(row, (&r.row.cells, &r.vals, &r.cols), &r.carry, env.mcx);
@@ -357,19 +385,26 @@ impl<'g> Loop<'g> {
         }
         let s = b.iconst(Type::I64, if self.single { SINGLE } else { MATCHED });
         env.store_word(b, self.offset, s);
-        if sh.is_some() {
-            crate::refuse!(self.node, Reason::Bug { payload: "a sharing nest's inner row handed on at two places" });
-        }
-        let mut ktypes: PgVec<'_, Type> = mcx::to_vec_in(&types[..], env.mcx);
-        ktypes.extend_in(core::iter::repeat_n(Type::Bool, types.len() + 1));
-        if mark.is_some() {
-            ktypes.extend_in([Type::Ptr, Type::Ptr]);
-        }
-        ktypes.extend_from_slice_in(&ctypes[..]);
-        let l_cont = b.create_block(&ktypes[..]);
+        let l_cont = if let Some(first) = sh.as_ref() {
+            if !self.inner.memoized() || first.mark != mark.is_some() || first.types != types
+                || first.cells != r.row.cells || first.cols != r.cols
+            {
+                shape(self.node, "a shared lookup with incompatible fill and replay rows");
+            }
+            first.l_cont
+        } else {
+            let mut ktypes: PgVec<'_, Type> = mcx::to_vec_in(&types[..], env.mcx);
+            ktypes.extend_in(core::iter::repeat_n(Type::Bool, types.len() + 1));
+            if mark.is_some() {
+                ktypes.extend_in([Type::Ptr, Type::Ptr]);
+            }
+            ktypes.extend_from_slice_in(&ctypes[..]);
+            let l_cont = b.create_block(&ktypes[..]);
+            *sh = Some(Share { l_cont, cells: mcx::to_vec_in(&r.row.cells[..], self.mcx), types, cols: mcx::to_vec_in(&r.cols[..], self.mcx), seen, mark: mark.is_some() });
+            l_cont
+        };
         let args: PgVec<'_, Value> = r.vals.iter().map(|v| v.0).chain(r.vals.iter().map(|v| v.1.unwrap_or(no))).chain([no]).chain(mark.into_iter().flat_map(|m| [m.0, m.1])).chain(r.carry.params()).collect_in(env.mcx);
         b.br(l_cont, &args);
-        *sh = Some(Share { l_cont, cells: mcx::to_vec_in(&r.row.cells[..], self.mcx), types, cols: mcx::to_vec_in(&r.cols[..], self.mcx), seen, mark: mark.is_some() });
         env.memo.clear();
         b.switch_to(l_join);
         let p = b.block_params(l_join);

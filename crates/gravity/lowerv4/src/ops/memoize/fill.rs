@@ -21,6 +21,29 @@ use crate::frame::stop::Exits;
 use crate::admit::refusal::Reason;
 use crate::rep;
 
+fn replay_cell(cell: Cell, i: usize) -> Cell {
+    Cell { life: CellLife { until: Until::Row, home: CellHome::FrameSlot }, at: At::Value(i as u16), null: Nullable::Maybe, ..cell }
+}
+
+// A heap lookup's first row can still hold lane addresses while a hit
+// carries the stored datums. Feed both to the same continuation as values,
+// keeping the first row's borrowed bytes alive only until that row ends.
+pub(crate) fn lookup_row<'r>(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &RowVals<'r>) -> RowVals<'r> {
+    let mut cells = row.row.cells.clone();
+    let mut vals = row.vals.clone();
+    let mut cx = env.lx(b, node);
+    for (i, (cell, val)) in cells.iter_mut().zip(vals.iter_mut()).enumerate() {
+        if matches!(cell.at, At::Lane(_)) {
+            let tf = crate::step::expr::tf_datum(cell.typid);
+            let (d, null) = rep::datum(&mut cx, rep::CellRef { cell, val: val.0, null: val.1 }, &tf);
+            *val = (d, Some(null));
+        }
+        *cell = replay_cell(*cell, i);
+    }
+    env.memo = cx.memo;
+    RowVals { row: crate::cell::Row { cells }, vals, cols: row.cols.clone(), carry: row.carry.copy_in(*row.vals.allocator()), next: row.next, at: row.at }
+}
+
 impl Memo<'_> {
     /// At the walk's entry: a resume past the row handed on (`skip` 1) clears the stored-row flag, a re-entry keeps it;
     /// then a hit branches to the replay block returned (`[skip, carry..]`, lowered by `replay`), else the site's walk.
@@ -72,7 +95,7 @@ impl Memo<'_> {
             let nw = b.load(Type::I64, rec, 16 * i as i32 + 8);
             let null = b.icmp(IntCond::Ne, nw, env.zero);
             vals.push_in((from_word(b, dw, ty), Some(null)));
-            out.push_in(Cell { life: CellLife { until: Until::Row, home: CellHome::FrameSlot }, at: At::Value(i as u16), null: Nullable::Maybe, ..*cell });
+            out.push_in(replay_cell(*cell, i));
         }
         RowVals { row: crate::cell::Row { cells: out }, vals, cols: mcx::to_vec_in(&cols[..], mcx), carry, next, at: j }
     }
