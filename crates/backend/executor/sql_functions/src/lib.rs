@@ -950,7 +950,11 @@ fn init_execution_state<'mcx>(
     let psrc = cache::query_plansource(entry, state.next_query_index);
     state.next_query_index += 1;
 
-    state.cplan = plancache::GetCachedPlan(psrc, state.params_h, None, QueryEnvHandle::NULL)?;
+    state.cplan = if facts.readonly_func && !facts.returns_set && facts.num_queries == 1 {
+        plancache::GetFunctionPlan(psrc, state.params_h)?
+    } else {
+        plancache::GetCachedPlan(psrc, state.params_h, None, QueryEnvHandle::NULL)?
+    };
     let stmt_list = plancache::CachedPlanStmtList(state.cplan);
 
     let mut lasttages: Option<usize> = None;

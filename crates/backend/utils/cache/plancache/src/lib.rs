@@ -30,7 +30,7 @@ use types_tuple::TupleDescData;
 const REGCLASSOID: Oid = 2205;
 
 mod unnamed;
-pub use unnamed::GetUnnamedPlan;
+pub use unnamed::{GetBoundPlan, GetFunctionPlan};
 
 #[cfg(test)]
 mod tests;
@@ -971,9 +971,8 @@ pub fn plain_read(stmt: &PlannedStmt<'_>) -> bool {
         && stmt.utilityStmt.is_none() && !stmt.hasModifyingCTE && stmt.rowMarks.is_nil()
 }
 
-/// A candidate has one pin for its caller. Only a plan built without
-/// parameter values may supersede the generic plan, and only after its
-/// admission. A custom plan never changes the source's generic choice.
+/// A candidate has one pin for its caller. A generic plan can replace
+/// only a generic plan. A specialization must match the exact binding.
 pub struct AlternativePlan {
     pub handle: CachedPlanHandle,
     replaces: Option<CachedPlanHandle>,
@@ -986,6 +985,9 @@ pub fn GetAlternativePlan(
     disabled: &[&str],
 ) -> PgResult<AlternativePlan> {
     let bound = if replaces.is_some() { ParamListHandle::NULL } else { params };
+    // A bound plan refused at admission should not be built and refused
+    // again on every call. Never put it into an unbound source slot.
+    let replaces = replaces.or_else(|| unnamed::matching_plan(h, bound));
     // Planner settings must not leak into execution, including nested SQL calls.
     let nest = guc::NewGUCNestLevel();
     let planned = (|| {
@@ -1023,7 +1025,9 @@ impl AlternativePlan {
                 return false;
             }
             src.gplan = Some(self.handle);
-            src.generic_cost = cost;
+            if src.binding.is_none() {
+                src.generic_cost = cost;
+            }
             plan_mut(pc, self.handle).refcount += 1;
             true
         });

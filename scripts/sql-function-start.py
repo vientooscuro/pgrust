@@ -1,8 +1,10 @@
 """Choose a runnable SQL function plan before calling any of its expressions."""
+import sys
+
 import psycopg
 
 
-def check(db):
+def check(db, verify_plans=True):
     db.execute("begin")
     db.execute("create temporary table l(id int)")
     db.execute("create temporary table r(id int)")
@@ -34,6 +36,25 @@ def check(db):
         ) b offset 0
     ) t"""
     db.execute("create function pg_temp.g(int) returns int language sql stable as $$" + body + "$$")
+    # The fallback belongs only to this exact argument. The same binding
+    # must not try the rejected plan again on every call.
+    db.execute("prepare bound as select pg_temp.g(3)")
+    db.execute("set local client_min_messages=log")
+    db.execute("set local debug_print_plan=on")
+    plans = []
+    db.add_notice_handler(lambda d: plans.append(True) if 'plan' in (d.message_primary or '').lower() else None)
+    assert db.execute("execute bound", prepare=False).fetchone() == (18947,)
+    if verify_plans:
+        assert len(plans) >= 3, "expected the original and replacement plans"
+    plans.clear()
+    assert db.execute("execute bound", prepare=False).fetchone() == (18947,)
+    if verify_plans:
+        assert not plans, "replanned an admitted specialization"
+    db.execute("set local debug_print_plan=off")
+    assert db.execute("select pg_temp.g(8)").fetchone() == (18952,)
+    assert db.execute("execute bound", prepare=False).fetchone() == (18947,)
+    assert db.execute("show enable_material").fetchone() == ("on",)
+    db.execute("deallocate bound")
     for mode in ("force_generic_plan", "force_custom_plan"):
         db.execute("set local plan_cache_mode = " + mode)
         for arg in (1, None, 6):
@@ -61,5 +82,5 @@ def check(db):
 
 if __name__ == "__main__":
     with psycopg.connect(autocommit=True) as db:
-        check(db)
+        check(db, "--reference" not in sys.argv[1:])
     print("SQL function start checks passed")
