@@ -225,17 +225,18 @@ fn run_parallel(mcx: Mcx<'static>, entry: &mut gravity_driver::Entry, scratch: &
         Receiver::Dest(DestSink::new(mcx, desc, dest))
     };
     let natts = a.program.out.len();
-    // KEY-PREDICTED-ROWS road (b): this statement's estimates (exec admit `bound_all`), not the ones the program was lowered with
-    let predicted = crate::admit::bound_all(&a).iter().filter(|p| p.ends_in == End::Sink).map(|p| p.predicted_rows).max().unwrap_or(0);
-    // rows a parallel pipeline emits (a Sink pipeline over a source, or the join's phases) must be ordered by the drain
-    let hold = a.nsort > 0 && a.program.pipelines.iter().any(|p| p.driving_site >= 0 && p.is_eligible() && (p.ends_in == End::Sink || matches!(p.ends_in, End::Breaker(Breaker { kind: BreakerKind::Materialize, .. }))));
-    // per column its typlen when by reference, 0 by value: a leg copies an image pushed outside its block's region (D470)
-    let typlen: Vec<i16> = a.program.out.iter().map(|c| if c.typbyval { 0 } else { c.typlen }).collect(); // alloc: Cold
-    // the rows the legs hold feed no breaker, and the claim cursors were cut before any slot
-    // owner: both the statement's, or the executing portal's (R3: the read the Node's bind makes, taken before the legs
-    // are built; None outside a statement: uncharged)
     let stmt_owner = gravity_driver::stmt_context().map(|(o, _)| o);
-    let mut legs = LegSink::new(&mut inner, natts, width as usize, (predicted as usize).min(1 << 20), hold, a.nsort > 0, &typlen, stmt_owner);
+    // Every late width decision can only narrow the prepared width. Below two
+    // Section::plan cannot open a worker section, even for a nested producer.
+    let used = plan.widths.iter().copied().max().unwrap_or(0);
+    let mut legs = if used < 2 && a.nsort == 0 {
+        LegSink::leader(&mut inner, natts)
+    } else {
+        let hold = a.nsort > 0 && a.program.pipelines.iter().any(|p| p.driving_site >= 0 && p.is_eligible() && (p.ends_in == End::Sink || matches!(p.ends_in, End::Breaker(Breaker { kind: BreakerKind::Materialize, .. }))));
+        // A worker leg copies by-reference datums outside its block's region (D470).
+        let typlen: Vec<i16> = a.program.out.iter().map(|c| if c.typbyval { 0 } else { c.typlen }).collect(); // alloc: Cold
+        LegSink::new(&mut inner, natts, width as usize, 0, hold, a.nsort > 0, &typlen, stmt_owner)
+    };
     let mut binding = Binding::new(parts, &mut legs);
     crate::phases::mark("sink");
     let stats0 = entry.stats();
@@ -306,7 +307,6 @@ fn run_parallel(mcx: Mcx<'static>, entry: &mut gravity_driver::Entry, scratch: &
         eprintln!("PHASES stmt width={width} us:{} build={} apply={} provision={} zero={} bind={} scatter={:.2}ms/{} refill={:.2}ms/{} t3/thr: read={:.2} fold={:.2} drain={:.2} claims={} pass2/thr: read={:.2} fold={:.2} parts={}/{} convert/thr={:.2}ms/{} tables={}/{}/{} held={}/{}MiB pass2_granules={ag}/{at} exported={ex} exact={}/{} released={} reopened={} private={} cache={}/{}MiB cache_held={}MiB endparts={}/{}/{}/{}/{}/{}/{}/{}/{} endfiles={}/{}MiB/{} at_ceil={} plan_order={}", crate::phases::line(), st.build_us - stats0.build_us, st.apply_us - stats0.apply_us, st.provision_us - stats0.provision_us, st.zero_us - stats0.zero_us, st.bind_us - stats0.bind_us - (st.zero_us - stats0.zero_us), c[0] as f64 / 1e6, c[1], c[2] as f64 / 1e6, c[3], k[0] as f64 / w, k[1] as f64 / w, k[2] as f64 / w, k[3], k2[0] as f64 / w, k2[1] as f64 / w, k2[2], k2[3], cv[0] as f64 / w, cv[1], granule_source::tables_built() - tbl0.0, granule_source::tables_shared() - tbl0.1, gravity_hosts::dict::text_hosts::derived_entries() - tbl0.2, tbl.0, tbl.1 >> 20, hx[0], hx[1], rel.0, rel.1, plan.resolved.part_release_private(), granule_source::part_cache_mib().0, granule_source::part_cache_mib().1, granule_source::part_cache_mib().2, ep[0], ep[1], ep[2], ep[3], ep[4], ep[5], ep[6], ep[7], ep[8], ef[0], ef[1] >> 20, ef[2], gravity_driver::mem::grow::AT_CEILING.load(core::sync::atomic::Ordering::Relaxed) - ceil0, u8::from(super::in_plan_order())); // alloc: Cold
     }
     let cold = if census && sections_before == 0 && pool.sections_run() > 0 { pool.cold_micros() } else { (0, 0) };
-    let used = plan.widths.iter().copied().max().unwrap_or(0);
     let ran = Ran { rows: if cmd.writes() { written } else { legs.through() }, width: if used >= 2 { used } else { 0 }, sections: plan.sections.get(), claims: pool.claims_run() - claims_before, opens: granule_source::registry_opens() - opens_before, granules: { let g = granule_source::granule_census(); [g[0] - granules_before[0], g[1] - granules_before[1], g[2] - granules_before[2], g[3] - granules_before[3], g[4] - granules_before[4]] }, first_touch: if !census { [0; 3] } else { let t = granule_source::first_touch_census(); [t[0] - touch_before[0], t[1] - touch_before[1], t[2] - touch_before[2]] }, cold, spill, p2, io: if !census { [0; 9] } else { let i = granule_source::io_census(); [i[0] - io_before[0], i[1] - io_before[1], i[2] - io_before[2], i[3] - io_before[3], i[4] - io_before[4], i[5] - io_before[5], i[6] - io_before[6], i[7] - io_before[7], granule_source::take_io_depth()] }, dict: if !census { [0; 5] } else { let d = granule_source::dict_census(); [d[0] - dict_before[0], d[1] - dict_before[1], d[2] - dict_before[2], d[3] - dict_before[3], d[4] - dict_before[4]] }, dictent: if !census { [0; 6] } else { let d = granule_source::entry_census(); [d[0] - dictent_before[0], d[1] - dictent_before[1], d[2] - dictent_before[2], d[3] - dictent_before[3], d[4] - dictent_before[4], d[5] - dictent_before[5]] }, elided: if census { granule_source::lane_elided_census() - elided_before } else { 0 }, node: _placed.idx as u8 };
     Ok(ran)
 }

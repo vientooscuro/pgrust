@@ -282,6 +282,11 @@ pub struct LegSink<'a, S: Sink> {
 }
 
 impl<'a, S: Sink> LegSink<'a, S> {
+    /// Unsorted output with no possible worker section goes straight through `forward`.
+    pub(crate) fn leader(inner: &'a mut S, natts: usize) -> Self {
+        Self { inner, natts, legs: ChargedVec::none(), through: 0, stopped: false, hold: false, sorted: false }
+    }
+
     /// `width + 1` legs (their claim buffers grow as rows arrive) (ordinal `width` is the leader's own); `hold` keeps the leader's pushes in its leg too, for a
     /// drain that must order every row (a Sort root over a Sink pipeline). `sorted`: the drain orders the rows, so the legs keep rows; else, when the sink frames
     /// integer columns itself (`wire_format`), the workers' legs frame their rows as they arrive. `typlen`: per output column its
@@ -376,6 +381,11 @@ impl<'a, S: Sink> LegSink<'a, S> {
         let natts = self.natts;
         // C9: on the backend's own abort byte, as `emit`'s
         let mut step = cancelpoll::step_static(crate::glue::abort_u8(), "legs drain: the claims sent");
+        if self.legs.is_empty() {
+            // Keep the final interrupt check even when all pushes went straight to the receiver.
+            step.tick()?;
+            return Ok(0);
+        }
         let before = self.through;
         // the claims' lists and the drain's order, on the legs' owner as the claims are
         let o = self.legs.first().and_then(Leg::owner);
@@ -532,6 +542,30 @@ mod tests {
             }
             Ok(Flow::Continue)
         }
+    }
+
+    #[test]
+    fn a_leader_only_sink_forwards_rows_and_stops_without_worker_buffers() {
+        struct Stop(Keep);
+        impl Sink for Stop {
+            fn push(&mut self, b: BorrowedBatch<'_>) -> Result<Flow> {
+                self.0.push(b)?;
+                Ok(Flow::Stop)
+            }
+        }
+        let mut stop = Stop(Keep(Vec::new(), Vec::new())); // alloc: Cold
+        let mut legs = LegSink::leader(&mut stop, 2);
+        assert!(legs.leg(0).is_none());
+        assert!(legs.ordered());
+        let bytes = *b"abcdefgh";
+        let values = [7u64, bytes.as_ptr() as u64, 8, 0];
+        let batch = BorrowedBatch { natts: 2, rows: 2, values: &values, isnull: &[0, 0, 0, 1], region: &bytes };
+        assert_eq!(legs.push(batch).unwrap(), Flow::Stop);
+        assert_eq!(legs.through(), 2);
+        assert_eq!(legs.buffered(), 0);
+        assert_eq!(legs.drain_ready(&[]).unwrap(), Flow::Stop);
+        assert_eq!(legs.drain(&[]).unwrap(), 0);
+        assert_eq!(stop.0.1, [bytes.to_vec(), Vec::new()]); // alloc: Cold
     }
 
     /// D379: a framed claim is sent `SEND_ROWS` DataRow messages at a time; `message_end` finds the boundary by the messages' own lengths.
