@@ -441,13 +441,21 @@ impl<'g> PagesMech<'g> {
     /// the running offset aligned to its length and advances it; an absent one is NULL (v2 `deform`'s null walk). Returns
     /// `(word, null)` per read column.
     fn null_walk(&self, b: &mut FunctionBuilder<'_>, env: &Env, tup: Value, hoff: Value, p: Part<'_>, rejected: Block) -> (PgVec<'g, (Value, Value)>, Value) {
+        // Only the survivor of this bitmap test can use the known
+        // attribute below. Short rows and host lanes bypass null_walk.
+        let known = p.reject.map(|(attr, fail)| {
+            presence::reject(b, env, tup, attr, fail);
+            attr
+        });
         let data = b.ptr_add(tup, hoff, 1, 0);
         let mut off = match p.off {
             Off::K(0) => env.zero,
             o => as_value(b, o),
         };
         let gate = self.day_gate.filter(|_| p.from == 0 && !p.tail && p.idx.len() == self.cols.len() && !env.masked);
-        let suffix = self.sparse_suffix(p).map(|start| (start, b.create_block(&[Type::I64, Type::Bool])));
+        let suffix = self.sparse_suffix(p)
+            .filter(|_| known.is_none_or(|attr| attr + 1 != p.n))
+            .map(|start| (start, b.create_block(&[Type::I64, Type::Bool])));
         let mut byte = (usize::MAX, env.zero);
         let mut out = mcx::reserved_in(p.idx.len(), self.mcx);
         for (a, &att) in self.walk.iter().enumerate().take(p.n).skip(p.from) {
@@ -506,6 +514,14 @@ impl<'g> PagesMech<'g> {
                     b.int_bin(IntBinOp::Add, aligned, l)
                 }
                 Att::Varlena(align) => {
+                    if known == Some(a) {
+                        let (end, ptr) = step_varlena(b, data, Off::V(off), align);
+                        if read {
+                            out.push_in((b.conv(ConvOp::PtrToInt, Type::I64, ptr), b.bconst(false)));
+                        }
+                        off = end;
+                        continue;
+                    }
                     // No padding or bytes for NULL, even at the end of a page.
                     // Keep the tuple header as the cell's valid, unread pointer.
                     let take = b.create_block(&[]);
@@ -637,9 +653,6 @@ impl<'g> PagesMech<'g> {
         }
         b.br(l_done, &args[..]);
         b.switch_to(l_walk);
-        if let Some((attr, fail)) = p.reject {
-            presence::reject(b, env, tup, attr, fail);
-        }
         let (pairs, off) = self.null_walk(b, env, tup, hoff, p, l_done);
         let mut args = pairs.into_iter().flat_map(|(v, nl)| [v, nl]).collect_in(self.mcx);
         if p.tail {

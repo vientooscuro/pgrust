@@ -66,6 +66,22 @@ def check(db):
     else:
         raise AssertionError("division by zero did not run")
     db.execute("rollback to raises")
+    # Both the guarded datum and the following cell must be decoded at
+    # their true offsets for short, aligned and external varlenas.
+    db.execute("alter table tags alter column token set storage external")
+    sizes = (0, 1, 126, 127, 240, 14001)
+    for i, size in enumerate(sizes):
+        db.execute("""
+            insert into tags(id, category, a, j, token, extra)
+            values (%s, 'z', 'a', 'xyz', repeat('v',%s), %s)
+        """, (2000+i, size, f"after{i}"))
+    db.execute("insert into tags(id,category,token,extra) values(2100,'z',null,'ignored')")
+    for projection in ("token", "token,extra"):
+        rows = db.execute(
+            f"select {projection} from tags where token is not null and category='z' order by id"
+        ).fetchall()
+        count = 1 if projection == "token" else 2
+        assert rows == [("v"*size, f"after{i}")[:count] for i, size in enumerate(sizes)]
     db.execute("rollback")
 
 
