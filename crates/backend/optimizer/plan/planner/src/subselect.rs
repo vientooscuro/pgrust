@@ -1233,7 +1233,7 @@ fn make_subplan_inner<'mcx>(
 
     let final_rel = fetch_final_rel(run);
     let best_path = get_cheapest_fractional_path(run, final_rel, tuple_fraction);
-    if require_lookup && !count_bound::lookup(run, best_path) {
+    if require_lookup && !count_bound::lookup(run, best_path, orig) {
         run.pop_root_discard();
         run.root.plan_params = mcx::PgVec::new_in(mcx);
         return Ok(None);

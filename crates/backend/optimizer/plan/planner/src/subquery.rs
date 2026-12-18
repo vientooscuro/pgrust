@@ -627,7 +627,9 @@ fn preprocess_expression_inner<'mcx>(
         if let Some(q) = where_query {
             expr = crate::subselect::matched_value::rewrite(run, q, expr)?;
         }
-        let bound = if count_page { crate::subselect::count_bound::rewrite(run, rtable, expr)? } else { None };
+        let bound = if let Some(outer) = where_query.filter(|_| count_page) {
+            crate::subselect::count_bound::rewrite(run, outer, expr)?
+        } else { None };
         expr = match bound {
             Some(bound) => bound,
             None => crate::subselect::ss_process_sublinks(run, expr, kind == EXPRKIND_QUAL)?,

@@ -94,6 +94,9 @@ pub(crate) fn indexed_page(run: &crate::run::PlannerRun<'_>) -> PgResult<bool> {
     {
         return Ok(false);
     }
+    if crate::subselect::count_bound::filtered::indexed_page(run) {
+        return Ok(true);
+    }
     if run.glob.subplans.iter().any(|sub| sub.and_then(|n| n.as_agg())
         .and_then(|a| a.plan.lefttree).is_some_and(|c| c.as_bitmap_heap_scan().is_some()))
     {

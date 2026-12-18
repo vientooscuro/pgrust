@@ -1,8 +1,11 @@
-//! A correlated count over an indexed foreign key and a unique lookup.
+//! A correlated count over an indexed foreign key, with a local filter
+//! or a unique lookup.
 //! If fewer than n+1 fact rows have the outer key, at most n rows can
 //! survive the lookup and filters. Otherwise test the original join for
 //! an (n+1)st non-NULL argument. Keep both probes inside CASE so neither
 //! becomes a join that can reorder a page of the outer table.
+
+pub(crate) mod filtered;
 
 use mcx::Mcx;
 use types_core::{BTREE_AM_OID, BOOLOID, INT4OID, INT8OID};
@@ -66,7 +69,7 @@ struct Count<'m> {
     comparison: u32,
 }
 
-fn recognize<'m>(n: Node<'m>) -> Option<Count<'m>> {
+fn recognize<'m>(n: Node<'m>, ordered: bool) -> Option<Count<'m>> {
     let op = n.as_op_expr()?;
     if n.node_tag() != NodeTag::T_OpExpr || op.args.len() != 2 { return None }
     let c = op.args.nth(1).as_const().filter(|c| !c.constisnull)?;
@@ -80,8 +83,8 @@ fn recognize<'m>(n: Node<'m>) -> Option<Count<'m>> {
     if sl.subLinkType != SubLinkType::EXPR_SUBLINK || sl.testexpr.is_some() || sl.subLinkId != 0 { return None }
     let q = sl.subselect.as_query()?;
     if !q.hasAggs || q.hasSubLinks || q.targetList.len() != 1 || q.limitCount.is_some()
-        || q.limitOffset.is_some() || !q.sortClause.is_nil() || q.rtable.len() != 3
-        || q.rteperminfos.len() != 2 || !simple(q)
+        || q.limitOffset.is_some() || !q.sortClause.is_nil() || q.rtable.len() != (if ordered { 1 } else { 3 })
+        || q.rteperminfos.len() != (if ordered { 1 } else { 2 }) || !simple(q)
     {
         return None;
     }
@@ -98,6 +101,12 @@ fn recognize<'m>(n: Node<'m>) -> Option<Count<'m>> {
         _ => return None,
     };
     let f = q.jointree.filter(|f| f.fromlist.len() == 1)?;
+    if ordered {
+        if f.fromlist.nth(0).as_range_tbl_ref()?.rtindex != 1 { return None; }
+        let correlation = filtered::binding(f.quals?)?;
+        let (key, id) = equality(correlation, 1, 1)?;
+        return Some(Count { query: q, arg, correlation, key, id, offset, comparison: op.opno });
+    }
     let join = f.fromlist.nth(0).as_join_expr()?;
     if !matches!(join.jointype, JoinType::JOIN_INNER | JoinType::JOIN_LEFT)
         || join.larg.as_range_tbl_ref()?.rtindex != 1 || join.rarg.as_range_tbl_ref()?.rtindex != 2
@@ -128,10 +137,10 @@ fn indexed(run: &PlannerRun<'_>, r: &RangeTblEntry<'_>, att: i16, primary: bool)
     Ok(None)
 }
 
-fn viable(run: &mut PlannerRun<'_>, count: &Count<'_>) -> PgResult<bool> {
+fn viable(run: &mut PlannerRun<'_>, count: &Count<'_>, owner: &RangeTblEntry<'_>) -> PgResult<bool> {
     let q = count.query;
     let mut rows = 0.0;
-    for i in 0..2 {
+    for i in 0..q.rteperminfos.len() {
         let Some(r) = q.rtable.nth(i).as_range_tbl_entry() else { return Ok(false) };
         if r.rtekind != RTEKind::RTE_RELATION || r.perminfoindex as usize != i + 1 { return Ok(false) }
         let Some(info) = q.rteperminfos.nth(i).as_rte_permission_info() else { return Ok(false) };
@@ -142,12 +151,16 @@ fn viable(run: &mut PlannerRun<'_>, count: &Count<'_>) -> PgResult<bool> {
         let rel = table::table_open(run.mcx, r.relid, NoLock)?;
         // A bare Var may still expand to a throwing expression later.
         let ok = rel.rd_rel.relhasindex && !rel.rd_rel.relhassubclass && !rel.rd_rel.relrowsecurity
+            && (q.rtable.len() != 1 || rel.rd_rel.relam == 2)
             && !rel.rd_att.constr.as_deref().is_some_and(|c| c.has_generated_virtual);
         if i == 0 { rows = f64::from(rel.rd_rel.reltuples) }
         table::table_close(rel, NoLock)?;
         if !ok { return Ok(false) }
     }
     let fact = q.rtable.nth(0).as_range_tbl_entry().unwrap();
+    if q.rtable.len() == 1 {
+        return filtered::viable(run, count, owner, fact, rows);
+    }
     let dim = q.rtable.nth(1).as_range_tbl_entry().unwrap();
     // Avoid paying for a second walk where almost every key would pass.
     let Some(stats) = crate::selfuncs::get_att_stats(run, fact.relid, count.key, false)? else { return Ok(false) };
@@ -172,7 +185,9 @@ fn exists<'m>(m: Mcx<'m>, c: &Count<'m>, upper: bool) -> PgResult<Node<'m>> {
     let (fromlist, quals) = if upper {
         q.rtable = NodeList::make1(m, c.query.rtable.nth(0))?;
         q.rteperminfos = NodeList::make1(m, c.query.rteperminfos.nth(0))?;
-        (NodeList::make1(m, f.fromlist.nth(0).as_join_expr().unwrap().larg)?, Some(c.correlation))
+        let source = f.fromlist.nth(0);
+        let fact = source.as_join_expr().map_or(source, |join| join.larg);
+        (NodeList::make1(m, fact)?, Some(c.correlation))
     } else {
         let mut quals = f.quals;
         if let Some(x) = c.arg {
@@ -192,15 +207,16 @@ fn exists<'m>(m: Mcx<'m>, c: &Count<'m>, upper: bool) -> PgResult<Node<'m>> {
 }
 
 pub(crate) fn page(run: &PlannerRun<'_>, outer: &Query<'_>) -> bool {
-    run.root.query_level == 1 && outer.limitCount.is_some() && outer.rtable.len() == 1 && !outer.hasAggs
-        && outer.sortClause.is_nil() && simple(outer) && costsize::gucs::enable_indexscan()
+    run.root.query_level == 1 && outer.limitCount.is_some() && !outer.hasAggs
+        && ((outer.sortClause.is_nil() && outer.rtable.len() == 1) || outer.sortClause.len() == 1)
+        && costsize::gucs::enable_indexscan()
         && costsize::gucs::enable_indexonlyscan()
 }
 
 // Do not substitute a stopping probe whose inner has to rebuild a hash
 // or sort on each call. In particular a bitmap-fed hash below LIMIT is
 // not a reopenable SubPlan (D1018).
-pub(super) fn lookup(run: &PlannerRun<'_>, path: types_pathnodes::PathId) -> bool {
+pub(super) fn lookup(run: &PlannerRun<'_>, path: types_pathnodes::PathId, sub: &Query<'_>) -> bool {
     use types_pathnodes::{JOIN_INNER, PathNode};
     let root = &run.root;
     let strip = |mut id| {
@@ -210,7 +226,14 @@ pub(super) fn lookup(run: &PlannerRun<'_>, path: types_pathnodes::PathId) -> boo
         Some(id)
     };
     let Some(PathNode::LimitPath(limit)) = strip(path).map(|id| root.path(id)) else { return false };
-    let Some(PathNode::NestPath(n)) = limit.subpath.and_then(strip).map(|id| root.path(id)) else { return false };
+    let input = limit.subpath.and_then(strip).map(|id| root.path(id));
+    if sub.rtable.len() == 1 {
+        let Some(PathNode::IndexPath(i)) = input else { return false };
+        let ceiling = sub.jointree.and_then(|f| f.quals).is_some_and(|q| q.as_op_expr().is_some());
+        return i.path.disabled_nodes == 0 && i.indexclauses.len() == 1
+            && (!ceiling || i.path.pathtype == crate::pathnode::tag16(NodeTag::T_IndexOnlyScan));
+    }
+    let Some(PathNode::NestPath(n)) = input else { return false };
     let indexed = |path: Option<types_pathnodes::PathId>| {
         matches!(path.and_then(strip).map(|id| root.path(id)), Some(PathNode::IndexPath(_)))
     };
@@ -220,27 +243,32 @@ pub(super) fn lookup(run: &PlannerRun<'_>, path: types_pathnodes::PathId) -> boo
 
 pub(crate) fn rewrite<'m>(
     run: &mut PlannerRun<'m>,
-    rtable: &NodeList<'m>,
+    outer: &Query<'m>,
     filter: Node<'m>,
 ) -> PgResult<Option<Node<'m>>> {
     let m = run.mcx;
+    let ordered = !outer.sortClause.is_nil();
     let conjunction = filter.as_bool_expr().filter(|b| b.boolop == BoolExprType::AND_EXPR);
     let (index, count) = if let Some(and) = conjunction {
-        let mut candidates = and.args.iter().enumerate().filter_map(|(i, n)| Some((i, recognize(n)?)));
+        let mut candidates = and.args.iter().enumerate().filter_map(|(i, n)| Some((i, recognize(n, ordered)?)));
         let Some(one) = candidates.next() else { return Ok(None) };
         if candidates.next().is_some() { return Ok(None) }
         for (i, sibling) in and.args.iter().enumerate() {
-            if i != one.0 && (!crate::decorrelate::eager_safe(sibling)? || clauses::contain_volatile_functions(sibling)?) {
+            if i != one.0 && (clauses::contain_volatile_functions(sibling)?
+                || (!crate::decorrelate::eager_safe(sibling)? && !(ordered && filtered::date_test(sibling)?))) {
                 return Ok(None);
             }
         }
         one
-    } else if let Some(count) = recognize(filter) {
+    } else if let Some(count) = recognize(filter, ordered) {
         (0, count)
     } else {
         return Ok(None);
     };
-    let Some(owner) = rtable.nth(0).as_range_tbl_entry() else { return Ok(None) };
+    // Check the full range table and target expressions only when
+    // there is a count that could use the stopping probes.
+    if !simple(outer) || (ordered && !filtered::page(outer)) { return Ok(None); }
+    let Some(owner) = outer.rtable.iter().next().and_then(|n| n.as_range_tbl_entry()) else { return Ok(None) };
     if owner.rtekind != RTEKind::RTE_RELATION { return Ok(None) }
     let rel = table::table_open(run.mcx, owner.relid, NoLock)?;
     let guarded = rel.rd_rel.relrowsecurity || rel.rd_att.constr.as_deref().is_some_and(|c| c.has_generated_virtual);
@@ -250,24 +278,37 @@ pub(crate) fn rewrite<'m>(
     // Before create_plan this simple query can only allocate a parameter
     // and record dependencies. Restore those on rejection as well as the
     // parent planner state restored by pop_root_discard.
-    let params = run.glob.param_exec_types.len();
-    let deps = run.glob.inval_items.len();
-    let relations = run.glob.relation_oids.len();
-    let transient = run.glob.transient_plan;
-    if !viable(run, &count)? { return Ok(None) }
-    let exact = exists(m, &count, false)?;
-    let Some(exact) = super::make_subplan_inner(run, exact.as_sub_link().unwrap(), None, false, true)? else {
-        run.glob.param_exec_types.truncate(params);
-        run.glob.inval_items.truncate(deps);
-        run.glob.relation_oids.truncate(relations);
-        run.glob.transient_plan = transient;
-        return Ok(None);
+    let indexed_probe = |run: &mut PlannerRun<'m>, upper: bool| -> PgResult<Option<Node<'m>>> {
+        let params = run.glob.param_exec_types.len();
+        let deps = run.glob.inval_items.len();
+        let relations = run.glob.relation_oids.len();
+        let transient = run.glob.transient_plan;
+        if !upper && !viable(run, &count, owner)? { return Ok(None); }
+        let sub = exists(m, &count, upper)?;
+        let probe = super::make_subplan_inner(run, sub.as_sub_link().unwrap(), None, false, true)?;
+        if probe.is_none() {
+            run.glob.param_exec_types.truncate(params);
+            run.glob.inval_items.truncate(deps);
+            run.glob.relation_oids.truncate(relations);
+            run.glob.transient_plan = transient;
+        }
+        Ok(probe)
     };
-    let upper = exists(m, &count, true)?;
-    let upper = super::make_subplan(run, upper.as_sub_link().unwrap(), None, false)?;
-    let when = Node::mk(m, CaseWhen { expr: Some(upper), result: Some(exact), location: -1 })?;
-    let case = Node::mk(m, CaseExpr { casetype: BOOLOID, casecollid: 0, arg: None,
-        args: NodeList::make1(m, when)?, defresult: Some(clauses::make_bool_const(m, false, false)?), location: -1 })?;
+    let Some(exact) = indexed_probe(run, false)? else { return Ok(None); };
+    let upper = if ordered {
+        // Keep the exact stopping probe if the ceiling cannot be index-only.
+        indexed_probe(run, true)?
+    } else {
+        let sub = exists(m, &count, true)?;
+        Some(super::make_subplan(run, sub.as_sub_link().unwrap(), None, false)?)
+    };
+    let case = if let Some(upper) = upper {
+        let when = Node::mk(m, CaseWhen { expr: Some(upper), result: Some(exact), location: -1 })?;
+        Node::mk(m, CaseExpr { casetype: BOOLOID, casecollid: 0, arg: None,
+            args: NodeList::make1(m, when)?, defresult: Some(clauses::make_bool_const(m, false, false)?), location: -1 })?
+    } else {
+        exact
+    };
     let Some(and) = conjunction else { return Ok(Some(case)) };
     let mut out = NodeList::nil();
     for (i, n) in and.args.iter().enumerate() {

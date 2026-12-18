@@ -14,25 +14,30 @@ const PROCOID: i32 = 47;
 // cache_syscache TYPEOID: record_plan_type_dependency's cache (setrefs.c:3608).
 const TYPEOID: i32 = cache_syscache::cacheinfo::TYPEOID;
 
+pub(crate) fn const_cstring(c: &types_nodes::primnodes::Const) -> Option<&[u8]> {
+    use types_core::catalog::CSTRINGOID;
+    if c.consttype != CSTRINGOID || c.constisnull || c.constbyval || c.constlen != -2 {
+        return None;
+    }
+    let p = c.constvalue.as_usize() as *const core::ffi::c_char;
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: A non-null cstring Const holds a NUL-terminated image.
+    Some(unsafe { core::ffi::CStr::from_ptr(p) }.to_bytes())
+}
+
 // A single bounded field has the same sign and meaning under every
 // IntervalStyle. Fold only this built-in input during final plan fixing:
 // earlier constant folding could also evaluate a throwing parent before
 // its CASE arm is demanded. The read-only scan walker stays allocation-free.
 fn fixed_interval_input(cv: &types_nodes::primnodes::CoerceViaIO<'_>) -> bool {
-    use types_core::catalog::{CSTRINGOID, INTERVALOID};
+    use types_core::catalog::INTERVALOID;
     if cv.resulttype != INTERVALOID {
         return false;
     }
     let Some(c) = cv.arg.as_const() else { return false };
-    if c.consttype != CSTRINGOID || c.constisnull || c.constbyval || c.constlen != -2 {
-        return false;
-    }
-    let p = c.constvalue.as_usize() as *const core::ffi::c_char;
-    if p.is_null() {
-        return false;
-    }
-    // SAFETY: A non-null cstring Const holds a NUL-terminated image.
-    let bytes = unsafe { core::ffi::CStr::from_ptr(p) }.to_bytes();
+    let Some(bytes) = const_cstring(c) else { return false };
     if bytes.len() > 24 {
         return false;
     }
