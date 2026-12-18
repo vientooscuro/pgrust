@@ -22,6 +22,9 @@
 //!   edge into the value's own block, which the copy's block dominates
 //!   only from the far side).
 
+mod phi_walks;
+
+use phi_walks::PhiWalks;
 use core::cell::Cell;
 use core::hash::Hash;
 use mcx::{pg_vec, reserved_in, GrowIn, Mcx, PgFxHashMap, PgVec};
@@ -1052,6 +1055,8 @@ impl<'s> FnView<'s> {
             let mut in_x: PgVec<(u32, u32)> = filled_in(m, (0, 0), total);
             let mut stack: PgVec<u32> = PgVec::new_in(m);
             let (mut epoch, mut x_epoch, mut cur_x) = (0u32, 0u32, usize::MAX);
+            let mut walks: Option<PhiWalks<'_>> = None;
+            let (mut batch_end, mut work, mut lane) = (0usize, 0usize, 0u64);
             let mut g = 0;
             while g < cands.len() {
                 crate::stop_point(); // D2909: each candidate's region walk can cover the function (O(blocks) per walk)
@@ -1073,32 +1078,64 @@ impl<'s> FnView<'s> {
                         }
                     }
                 }
-                epoch += 1;
-                stack.clear();
-                stack.extend_copy(&self.blocks[x].succs);
-                while let Some(b) = stack.pop() {
-                    let b = b as usize;
-                    if b == target as usize || seen[b] == epoch {
-                        continue;
+                // Small regions only need the scalar walk.
+                // Once repeated walks have covered the graph twice, batch
+                // their reachability queries over the same successors.
+                if g == batch_end && work >= nb.max(256).saturating_mul(2) {
+                    let mut paths = [(0u32, 0u32); 64];
+                    let mut n = 0;
+                    let mut at = g;
+                    while at < cands.len() && n < paths.len() {
+                        let pair = (cands[at].0, cands[at].1);
+                        paths[n] = pair;
+                        n += 1;
+                        at += 1;
+                        while at < cands.len() && (cands[at].0, cands[at].1) == pair {
+                            at += 1;
+                        }
                     }
-                    seen[b] = epoch;
-                    stack.extend_copy(&self.blocks[b].succs);
+                    batch_end = at;
+                    lane = 1;
+                    walks.get_or_insert_with(|| PhiWalks::new(m, nb)).walk(&self.blocks, &paths[..n]);
+                } else if g < batch_end {
+                    lane <<= 1;
+                } else {
+                    batch_end = end;
+                    epoch += 1;
+                    stack.clear();
+                    stack.extend_copy(&self.blocks[x].succs);
+                    while let Some(b) = stack.pop() {
+                        let b = b as usize;
+                        if b == target as usize || seen[b] == epoch {
+                            continue;
+                        }
+                        seen[b] = epoch;
+                        work += 1;
+                        if b == x {
+                            break;
+                        }
+                        stack.extend_copy(&self.blocks[b].succs);
+                    }
                 }
+                let reached = |b: usize| match &walks {
+                    Some(w) => w.reached(b, lane),
+                    None => seen[b] == epoch,
+                };
                 // `p` read in the region, `X` itself included, or in `X` after
                 // `r`'s definition: by an instruction, the terminator, or one
                 // of its edges (a parallel copy `a <- b` reads `b`'s register
                 // at the edge, after `s` would have taken it).
-                if seen[x] != epoch {
+                if !reached(x) {
                     for &(_, _, r, _, p, d) in &cands[g..end] {
                         let k = pidx[p as usize] as usize;
-                        let in_region = reads[reads_begin[k] as usize..reads_begin[k + 1] as usize].iter().any(|&(_, b)| seen[b as usize] == epoch);
+                        let in_region = reads[reads_begin[k] as usize..reads_begin[k + 1] as usize].iter().any(|&(_, b)| reached(b as usize));
                         let after_d = in_x[p as usize].0 == x_epoch && in_x[p as usize].1 > d;
                         if in_region || after_d {
                             continue;
                         }
                         let lo = sources.partition_point(|s| s.0 < r);
                         let hi = sources.partition_point(|s| s.0 <= r);
-                        let found = sources[lo..hi].iter().filter(|s| s.1 as usize == x || seen[s.1 as usize] == epoch).count() as u32;
+                        let found = sources[lo..hi].iter().filter(|s| s.1 as usize == x || reached(s.1 as usize)).count() as u32;
                         if found == edge[r as usize].0 {
                             self.phi_reuse[r as usize] = p;
                         }
