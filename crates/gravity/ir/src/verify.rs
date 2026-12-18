@@ -271,16 +271,13 @@ fn verify_function_dominance(f: &Function, m: Mcx<'_>) -> Result<(), String> { /
         }
         Ok(())
     };
+    let mut operands = [Value(0); 4];
     for &b in rpo.iter() {
         let blk = &f.blocks[b as usize];
         for (ii, inst) in blk.insts.iter().enumerate() {
-            let mut r = Ok(());
-            inst.op.for_each_operand(|v| {
-                if r.is_ok() {
-                    r = check(v, b, ii as u32 + 1, Site::Inst(b as usize, ii));
-                }
-            });
-            r?;
+            for &v in inst.op.operand_list(&mut operands) {
+                check(v, b, ii as u32 + 1, Site::Inst(b as usize, ii))?;
+            }
         }
         let tp = blk.insts.len() as u32 + 1;
         let mut r = Ok(());
