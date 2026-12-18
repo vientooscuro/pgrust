@@ -1118,7 +1118,10 @@ fn pull_up_simple_subquery<'mcx>(
     let rte = rte_node.as_range_tbl_entry().expect("rtable cell");
     let lateral = rte.lateral;
     let shared_sub = rte.subquery.expect("RTE_SUBQUERY has a subquery");
-    if containing_appendrel.is_none() && window_reuses_subquery(parse, varno, shared_sub)? {
+    if containing_appendrel.is_none()
+        && (window_reuses_subquery(parse, varno, shared_sub)?
+            || (!lateral && crate::projected::case_reuses_scalar(mcx, parse, varno, shared_sub)?))
+    {
         return Ok(false);
     }
     // Whether the subroot passes below have work to do: pullable RTEs
