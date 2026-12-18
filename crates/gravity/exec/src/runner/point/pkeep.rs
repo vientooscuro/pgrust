@@ -166,7 +166,7 @@ impl PageKey {
         }).ok().flatten()
     }
 
-    pub(super) fn remember(self, cols: &[OutCol], last_attr: i16, desc: &Rc<TupleDescData<'static>>) {
+    pub(super) fn remember(self, cols: &[OutCol], projection: super::portal::Projection, desc: &Rc<TupleDescData<'static>>) {
         use core::mem::{size_of, size_of_val};
         if cols.len() > 16 || !self.current() || !cols.iter().all(|c| gravity_decompose::effects::builtin_type_io(c.typid).is_some()) {
             return;
@@ -182,7 +182,7 @@ impl PageKey {
         // The session context accounts for descriptor storage. Count it
         // against the memo cap too, without a second ledger charge.
         let bytes = alloc + 2 * size_of::<usize>() + size_of_val(&**desc) + size_of_val(&desc.attrs[..]) + size_of_val(&desc.compact_attrs[..]);
-        let page = Rc::new(PageLayout { key: self, cols: copy, desc: desc.clone(), last_attr, bytes, _held: held }); // alloc: Exec charged above
+        let page = Rc::new(PageLayout { key: self, cols: copy, desc: desc.clone(), projection, bytes, _held: held }); // alloc: Exec charged above
         let _ = KEEP.try_with(|k| {
             if let Ok(mut g) = k.try_borrow_mut() {
                 g.refresh_epoch();
@@ -198,7 +198,7 @@ impl PageKey {
 pub(super) struct PageLayout {
     key: PageKey,
     pub cols: Vec<OutCol>,
-    pub last_attr: i16,
+    pub projection: super::portal::Projection,
     desc: Rc<TupleDescData<'static>>,
     bytes: usize,
     _held: memledger::Charge,
@@ -599,7 +599,7 @@ mod tests {
             attrs: mcx::PgVec::new_in(m), compact_attrs: mcx::PgVec::new_in(m),
         });
         let reader = Rc::new(PageLayout {
-            key, cols: Vec::new(), last_attr: 0, desc: desc.clone(), bytes: 256, _held: memledger::Charge::NONE,
+            key, cols: Vec::new(), projection: Default::default(), desc: desc.clone(), bytes: 256, _held: memledger::Charge::NONE,
         });
         KEEP.with(|cell| {
             let mut keep = cell.borrow_mut();

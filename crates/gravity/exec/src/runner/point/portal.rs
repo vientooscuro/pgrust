@@ -82,8 +82,46 @@ struct Probe<'mcx> {
     tlist: &'static NodeList<'static>,
     source: Option<Source<'mcx>>,
     page: Option<u16>,
-    last_attr: i16,
+    projection: Projection,
     _heap: Relation<'mcx>,
+}
+
+const STACK_COLS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Projection {
+    last_attr: i16,
+    // Zero-based physical positions, with duplicates in output order.
+    attrs: Option<[u16; STACK_COLS]>,
+}
+
+impl Projection {
+    fn new(len: usize) -> Self {
+        Self { last_attr: 0, attrs: (len <= STACK_COLS).then_some([0; STACK_COLS]) }
+    }
+
+    fn record(&mut self, i: usize, te: &types_nodes::primnodes::TargetEntry<'_>) {
+        let Some(var) = te.expr.as_var() else {
+            self.attrs = None;
+            return;
+        };
+        self.last_attr = self.last_attr.max(var.varattno);
+        if te.resjunk || var.varattno <= 0 {
+            self.attrs = None;
+        } else if let Some(map) = &mut self.attrs {
+            map[i] = (var.varattno - 1) as u16;
+        }
+    }
+
+    fn fill(slot: &types_slot::SlotData<'_>, attrs: &[u16], values: &mut [u64], nulls: &mut [u8]) {
+        let base = slot.base();
+        for (i, &att) in attrs.iter().enumerate() {
+            let j = usize::from(att);
+            debug_assert!(j < base.tts_nvalid as usize);
+            values[i] = base.tts_values[j].as_u64();
+            nulls[i] = u8::from(base.tts_isnull[j]);
+        }
+    }
 }
 
 enum Source<'m> {
@@ -242,7 +280,7 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
         if let Some(key) = page {
             s.with(|b| {
                 if let Body::Probe(pr) = &b.body {
-                    key.remember(b.cols.slice(), pr.last_attr, &d);
+                    key.remember(b.cols.slice(), pr.projection, &d);
                 }
             });
         }
@@ -377,7 +415,7 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
     };
     let tlist: &'static NodeList<'static> = &s.scan.scan.plan.targetlist;
     let r = scan_cols(mcx, tlist, page).and_then(|cols| scan.rescan().map(|()| cols));
-    let (cols, last_attr) = match r {
+    let (cols, projection) = match r {
         Ok(cols) => cols,
         Err(e) => {
             let _ = scan.end(mcx);
@@ -386,26 +424,24 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
     };
     let direction = if s.page.is_some() && s.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
     let source = Some(Source::Index { scan, direction, _index: index });
-    Ok(Bound { body: Body::Probe(Probe { tlist, source, page: s.page, last_attr, _heap: heap }), cols })
+    Ok(Bound { body: Body::Probe(Probe { tlist, source, page: s.page, projection, _heap: heap }), cols })
 }
 
-fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>, page: Option<pkeep::PageKey>) -> PgResult<(Columns<'m>, i16)> {
+fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>, page: Option<pkeep::PageKey>) -> PgResult<(Columns<'m>, Projection)> {
     if let Some(layout) = page.and_then(pkeep::PageKey::lookup) {
-        let last_attr = layout.last_attr;
-        return Ok((Columns::Page(layout), last_attr));
+        let projection = layout.projection;
+        return Ok((Columns::Page(layout), projection));
     }
-    let mut last_attr = 0;
     let k = tlist.len();
+    let mut projection = Projection::new(k);
     let mut cols = PgVec::new_in(mcx);
     cols.try_reserve_exact(k).map_err(|_| mcx.oom(k * core::mem::size_of::<OutCol>()))?;
-    for t in tlist.iter() {
+    for (i, t) in tlist.iter().enumerate() {
         let te = t.as_target_entry().expect("checked by shape");
-        if let Some(var) = te.expr.as_var() {
-            last_attr = last_attr.max(var.varattno);
-        }
+        projection.record(i, te);
         cols.push(out_col(te)?);
     }
-    Ok((Columns::New(cols), last_attr))
+    Ok((Columns::New(cols), projection))
 }
 
 fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small::Shape<'static>, params: ParamListHandle, page: Option<pkeep::PageKey>) -> PgResult<Bound<'m>> {
@@ -415,9 +451,9 @@ fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small:
         return Ok(Bound { body: Body::Declined("heap or parameter"), cols: Columns::New(PgVec::new_in(mcx)) });
     };
     let scan = small::Scan::begin(mcx, &heap, s, key)?;
-    let (cols, last_attr) = scan_cols(mcx, s.tlist, page)?;
+    let (cols, projection) = scan_cols(mcx, s.tlist, page)?;
     let source = Some(Source::Heap(scan));
-    Ok(Bound { body: Body::Probe(Probe { tlist: s.tlist, source, page: Some(s.count), last_attr, _heap: heap }), cols })
+    Ok(Bound { body: Body::Probe(Probe { tlist: s.tlist, source, page: Some(s.count), projection, _heap: heap }), cols })
 }
 
 /// The portal's parameters as a slice (none: empty).
@@ -476,8 +512,11 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
         let n = b.cols.slice().len();
         let mut values: PgVec<'_, u64> = PgVec::new_in(run);
         let mut isnull: PgVec<'_, u8> = PgVec::new_in(run);
-        values.try_reserve_exact(n).map_err(|_| run.oom(n * 8))?;
-        isnull.try_reserve_exact(n).map_err(|_| run.oom(n))?;
+        let direct = matches!(&b.body, Body::Probe(pr) if pr.page.is_some() && pr.projection.attrs.is_some());
+        if !direct {
+            values.try_reserve_exact(n).map_err(|_| run.oom(n * 8))?;
+            isnull.try_reserve_exact(n).map_err(|_| run.oom(n))?;
+        }
         match &mut b.body {
             Body::NoFrom(states) => {
                 // ExecResult's CHECK_FOR_INTERRUPTS at its first call
@@ -503,6 +542,8 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                 let mut rows = 0u64;
                 if let Some(remaining) = &mut pr.page {
                     let mut scratch = None;
+                    let mut packed = [0; STACK_COLS];
+                    let mut nulls = [0; STACK_COLS];
                     loop {
                         // A protocol row count suspends even when it coincides
                         // with the limit. Do not fetch beyond the SQL page.
@@ -517,18 +558,24 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                             return Ok((rows, true, true));
                         };
                         // Deform the projected prefix once, only after the row passed its scan key.
-                        if pr.last_attr > 0 {
-                            exectuples::slot_getsomeattrs(slot, i32::from(pr.last_attr));
+                        if pr.projection.last_attr > 0 {
+                            exectuples::slot_getsomeattrs(slot, i32::from(pr.projection.last_attr));
                         }
-                        select::project(pr.tlist, slot, &mut values, &mut isnull);
-                        if !wire.try_send_page_row(&values, &isnull)? {
+                        let (row_values, row_nulls) = if let Some(attrs) = &pr.projection.attrs {
+                            Projection::fill(slot, &attrs[..n], &mut packed, &mut nulls);
+                            (&packed[..n], &nulls[..n])
+                        } else {
+                            select::project(pr.tlist, slot, &mut values, &mut isnull);
+                            (&values[..], &isnull[..])
+                        };
+                        if !wire.try_send_page_row(row_values, row_nulls)? {
                             // A wide value or an output function uses per-row storage.
                             let row = scratch.get_or_insert_with(|| {
                                 let row = mcx::MemoryContext::new_bump("GravityPageRow");
                                 row.set_owner(memledger::charge::context().0);
                                 row
                             });
-                            wire.send_row_in(&values, &isnull, row.mcx())?;
+                            wire.send_row_in(row_values, row_nulls, row.mcx())?;
                             row.reset();
                         }
                         *remaining -= 1;
@@ -636,4 +683,41 @@ impl Drop for OwnerEnd {
 #[cold]
 fn missing() -> Box<PgError> {
     Box::new(PgError::error("point path: an Execute of a point portal whose state is gone").with_sqlstate(types_error::ERRCODE_INTERNAL_ERROR)) // alloc: Cold
+}
+
+#[cfg(test)]
+#[test]
+fn mapped_page_preserves_nulls_and_repeated_attributes() {
+    use types_nodes::{primnodes::TargetEntry, Node};
+    let ctx = mcx::MemoryContext::new("PageProjectionTest");
+    let m = ctx.mcx();
+    let entry = |att, resjunk| TargetEntry {
+        expr: Node::mk_var(m, 1, att, types_core::INT4OID, -1, 0, 0).unwrap(),
+        resno: 1, resname: None, ressortgroupref: 0, resorigtbl: 0, resorigcol: 0, resjunk,
+    };
+    let mut mapping = Projection::new(4);
+    for (i, att) in [3, 1, 3, 2].into_iter().enumerate() {
+        mapping.record(i, &entry(att, false));
+    }
+    let desc = std::rc::Rc::new(tupdesc::CreateTemplateTupleDesc(m, 3).unwrap());
+    let mut slot = exectuples::make_tuple_table_slot(m, types_slot::TupleSlotKind::Virtual, Some(desc));
+    let b = slot.base_mut();
+    b.tts_nvalid = 3;
+    b.tts_values[0] = datum::Datum::from_i32(11);
+    b.tts_values[2] = datum::Datum::from_i32(33);
+    b.tts_isnull.copy_from_slice(&[false, true, false]);
+    b.mark_not_empty();
+    let mut values = [0; 4];
+    let mut nulls = [0; 4];
+    Projection::fill(&slot, &mapping.attrs.unwrap()[..4], &mut values, &mut nulls);
+    assert_eq!(&values[..3], &[33, 11, 33]);
+    assert_eq!(nulls, [0, 0, 0, 1]);
+    assert_eq!(mapping.last_attr, 3);
+
+    assert!(Projection::new(STACK_COLS + 1).attrs.is_none());
+    for te in [entry(1, true), entry(0, false)] {
+        let mut rejected = Projection::new(1);
+        rejected.record(0, &te);
+        assert!(rejected.attrs.is_none());
+    }
 }
