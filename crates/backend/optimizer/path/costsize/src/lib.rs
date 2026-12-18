@@ -3228,6 +3228,28 @@ fn append_nonpartial_cost(
     costarr[max_index]
 }
 
+// A row count clamped to one is not proof that a page reaches
+// the following arm. Recognize SELECT without FROM, both before
+// and after pull-up substitutes an RTE_RESULT for the empty FROM.
+fn singleton_append_arm(run: &PlannerRun<'_>, rel_id: RelId) -> bool {
+    use types_nodes::parsenodes::RTEKind;
+
+    let rel = run.root.rel(rel_id);
+    if rel.relid == 0 || !rel.baserestrictinfo.is_empty() {
+        return false;
+    }
+    if rel.rtekind == RTEKind::RTE_RESULT as u32 {
+        return true;
+    }
+    rel.rtekind == types_pathnodes::RTE_SUBQUERY
+        && run.rte(rel.relid as usize).subquery.is_some_and(|q| {
+            q.jointree.is_some_and(|jt| jt.fromlist.is_nil() && jt.quals.is_none())
+                && q.setOperations.is_none() && !q.hasTargetSRFs && !q.hasAggs
+                && q.havingQual.is_none() && q.groupingSets.is_nil()
+                && q.limitCount.is_none() && q.limitOffset.is_none()
+        })
+}
+
 pub fn cost_append(run: &mut PlannerRun<'_>, path_id: types_pathnodes::PathId) {
     let (subpaths, parallel_aware, pathkeys_empty) = match run.root.path(path_id) {
         types_pathnodes::PathNode::AppendPath(a) => (
@@ -3296,9 +3318,30 @@ pub fn cost_append(run: &mut PlannerRun<'_>, path_id: types_pathnodes::PathId) {
     let mut startup = 0.0;
     let mut total = 0.0;
     if pathkeys_empty {
-        startup = run.root.path(subpaths[0]).base().startup_cost;
+        // Linear page costing spreads a later arm's entire startup
+        // across its rows. A serial UNION ALL with singleton arms at
+        // its head must pay that startup to get past the prefix.
+        let mut prefix = match run.root.path(path_id) {
+            PathNode::AppendPath(a) if (1.0..=256.0).contains(&run.root.limit_tuples)
+                && a.path.param_info.is_none() && a.first_partial_path as usize == subpaths.len()
+                && run.parse().sortClause.is_nil() && (run.parse().setOperations.is_some()
+                    || (a.limit_tuples > 0.0
+                        && run.root.rel(a.path.parent).rtekind == types_pathnodes::RTE_SUBQUERY)) =>
+            {
+                run.root.limit_tuples
+            }
+            _ => 1.0,
+        };
         for &sp in subpaths.iter() {
             let s = run.root.path(sp).base();
+            if prefix > 0.0 {
+                startup += s.startup_cost;
+                prefix = if prefix > 1.0 && s.rows == 1.0 && singleton_append_arm(run, s.parent) {
+                    prefix - 1.0
+                } else {
+                    0.0
+                };
+            }
             rows += s.rows;
             disabled += s.disabled_nodes;
             total += s.total_cost;

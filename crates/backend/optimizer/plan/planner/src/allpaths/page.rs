@@ -8,7 +8,7 @@ use crate::run::PlannerRun;
 // When differently typed arms need coercions, UNION ALL retains a
 // separate planning level. No set operation that merges or removes
 // duplicates can pass a page estimate to its children.
-fn union_all(tree: Node<'_>) -> bool {
+pub(crate) fn union_all(tree: Node<'_>) -> bool {
     let mut pending = vec![tree];
     while let Some(node) = pending.pop() {
         if node.as_range_tbl_ref().is_some() {
@@ -44,7 +44,10 @@ pub(crate) fn estimate(run: &PlannerRun<'_>, rel: RelId, rti: usize, sub: &Query
         || sub.hasRecursive || sub.hasAggs || sub.hasWindowFuncs || sub.hasTargetSRFs
         || !sub.distinctClause.is_nil() || !sub.groupClause.is_nil() || !sub.groupingSets.is_nil()
         || sub.havingQual.is_some()
-        || (sub.sortClause.is_nil() && !sub.rtable.iter().any(|n| {
+        || (sub.sortClause.is_nil() && !sub.jointree.is_some_and(|j| {
+            j.fromlist.len() == 1 && j.fromlist.nth(0).as_join_expr()
+                .is_some_and(|j| j.jointype == types_nodes::JoinType::JOIN_LEFT)
+        }) && !sub.rtable.iter().any(|n| {
             n.as_range_tbl_entry().is_some_and(|r| matches!(r.rtekind, RTEKind::RTE_SUBQUERY | RTEKind::RTE_CTE))
         }))
     {
@@ -94,11 +97,6 @@ pub(crate) fn projection_safe(run: &PlannerRun<'_>) -> PgResult<bool> {
         return Ok(false);
     }
     let Some(jt) = q.jointree.filter(|f| f.fromlist.len() == 1) else { return Ok(false) };
-    // Between an ordered input and UNION ALL a filter can discard
-    // every early row, invalidating the estimate for that input.
-    if q.sortClause.is_nil() && jt.quals.is_some_and(|n| n.as_list().is_none_or(|l| !l.is_nil())) {
-        return Ok(false);
-    }
     let mut n = jt.fromlist.nth(0);
     while let Some(j) = n.as_join_expr() {
         let Some(r) = j.rarg.as_range_tbl_ref() else { return Ok(false) };
@@ -115,8 +113,25 @@ pub(crate) fn projection_safe(run: &PlannerRun<'_>) -> PgResult<bool> {
         }
         n = j.larg;
     }
-    if n.as_range_tbl_ref().is_none() {
-        return Ok(false);
+    let Some(driver) = n.as_range_tbl_ref() else { return Ok(false) };
+    if q.sortClause.is_nil() {
+        if let Some(qual) = jt.quals.filter(|n| n.as_list().is_none_or(|l| !l.is_nil())) {
+            // A filter above the lookup could discard every early row.
+            // A restriction on a plain driving table is already included
+            // in its row count before any of these LEFT joins.
+            let rte = q.rtable.nth(driver.rtindex as usize - 1).as_range_tbl_entry().expect("lookup rte");
+            if rte.rtekind != RTEKind::RTE_RELATION || rte.relkind != b'r'
+                || rte.tablesample.is_some() || !rte.securityQuals.is_nil()
+                || !crate::decorrelate::eager_safe(qual)? || clauses::contain_exec_params(qual)?
+                || clauses::contain_volatile_functions(qual)?
+            {
+                return Ok(false);
+            }
+            let refs = vars::pull_varnos(run.mcx, qual)?;
+            if refs.num_members() != 1 || !refs.is_member(driver.rtindex as i32) {
+                return Ok(false);
+            }
+        }
     }
     for cell in q.targetList.iter() {
         let expr = cell.as_target_entry().expect("target entry").expr;

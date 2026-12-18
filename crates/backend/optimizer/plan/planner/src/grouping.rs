@@ -32,7 +32,15 @@ pub fn grouping_planner<'mcx>(
     }
     run.root.tuple_fraction = tuple_fraction;
 
-    if parse.setOperations.is_some() {
+    if let Some(tree) = parse.setOperations {
+        // A local LIMIT over a serial UNION ALL has the same row demand
+        // as a validated page inherited through an outer projection.
+        if (1.0..=256.0).contains(&limit_tuples) && parse.sortClause.is_nil()
+            && !parse.hasRecursive && !parse.hasModifyingCTE && !parse.hasRowSecurity
+            && parse.rowMarks.is_nil() && crate::allpaths::page::union_all(tree)
+        {
+            run.root.limit_tuples = limit_tuples;
+        }
         // A validated page above a UNION ALL may arrive through a join.
         // Keep low-startup alternatives for its arms in that case too.
         if tuple_fraction == 0.0 && run.root.limit_tuples > 0.0 {
