@@ -473,6 +473,19 @@ fn install_proc_candidates() {
                     v.push(cand(9002, 9999, &[23], InvalidOid, 0));
                     v.push(cand(9003, PG_CATALOG_NAMESPACE, &[23, 23], InvalidOid, 0));
                 }
+                "shadow" | "shadow_large" => {
+                    v.push(cand(9100, NS_S1, &[23], InvalidOid, 0));
+                    v.push(cand(9101, NS_PUBLIC, &[20], InvalidOid, 0));
+                    v.push(cand(9102, NS_PUBLIC, &[23], InvalidOid, 0));
+                    v.push(cand(9103, NS_PUBLIC, &[1007], 23, 0));
+                    v.push(cand(9104, NS_PUBLIC, &[25], InvalidOid, 0));
+                    v.push(cand(9105, NS_S1, &[25], InvalidOid, 0));
+                    if proname == "shadow_large" {
+                        for i in 0..3 {
+                            v.push(cand(9120 + i, 9999, &[500 + i], InvalidOid, 0));
+                        }
+                    }
+                }
                 "vf" => {
                     v.push(cand(9004, PG_CATALOG_NAMESPACE, &[2277], 2283, 0));
                 }
@@ -539,6 +552,24 @@ fn install_proc_candidates() {
             })
         });
     });
+}
+
+#[test]
+fn function_shadowing_keeps_reverse_acceptance_order() {
+    install_fakes();
+    install_proc_candidates();
+    let ctx = MemoryContext::new("shadowing");
+    for (path, expected) in [
+        ("public, s1", [9104, 9102, 9101]),
+        ("s1, public", [9105, 9101, 9100]),
+    ] {
+        set_search_path(path);
+        for name in ["shadow", "shadow_large"] {
+            let choices =
+                crate::FuncnameGetCandidates(ctx.mcx(), &[name], 1, &[], true, true).unwrap();
+            assert_eq!(choices.iter().map(|c| c.oid).collect::<Vec<_>>(), expected);
+        }
+    }
 }
 
 #[test]

@@ -617,7 +617,7 @@ impl<'mcx> NodeWalker<'mcx> for CheckParamResolution<'_, '_, 'mcx> {
 
 pub fn check_variable_parameters<'mcx>(
     pstate: &ParseState<'_, 'mcx>,
-    query: &'mcx Query<'mcx>,
+    query: &Query<'mcx>,
     encoding: pg_enc,
 ) -> PgResult<()> {
     let parstate = pstate
@@ -651,6 +651,6 @@ impl<'mcx> NodeWalker<'mcx> for HasExternParam {
     }
 }
 
-pub fn query_contains_extern_params<'mcx>(query: &'mcx Query<'mcx>) -> PgResult<bool> {
+pub fn query_contains_extern_params<'mcx>(query: &Query<'mcx>) -> PgResult<bool> {
     query_tree_walker(query, &mut HasExternParam, 0)
 }

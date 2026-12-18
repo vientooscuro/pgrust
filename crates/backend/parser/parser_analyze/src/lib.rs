@@ -191,19 +191,8 @@ pub fn parse_analyze_varparams<'a, 'mcx>(
         pstate.p_queryEnv = Some(unsafe { queryenvironment::hold::resolve(query_env) });
     }
 
-    let query = transformTopLevelStmt(mcx, &mut pstate, parse_tree)?;
-
-    // check_variable_parameters walks &'mcx nodes; park the Query in the
-    // arena for the walk, then move it back out of the (dead) slot.
-    let slot: *mut Query<'mcx> = mcx::leak_in(mcx::alloc_in(mcx, query)?);
-    // SAFETY: the walk's shared borrows end before the take; the arena slot
-    // is reachable only through `slot`.
-    parser_small1::check_variable_parameters(
-        &pstate,
-        unsafe { &*slot },
-        mbutils::GetDatabaseEncoding(),
-    )?;
-    let mut query = mem::take(unsafe { &mut *slot });
+    let mut query = transformTopLevelStmt(mcx, &mut pstate, parse_tree)?;
+    parser_small1::check_variable_parameters(&pstate, &query, mbutils::GetDatabaseEncoding())?;
 
     if tap_post_parse_analyze::is_installed() && queryjumble::IsQueryIdEnabled() {
         let js = queryjumble::JumbleQuery(mcx, &mut query)?;
@@ -521,7 +510,7 @@ fn transformCreateTableAsStmt<'mcx>(
     }
     let into_node = stmt.into.expect("CreateTableAsStmt.into");
     let inner = stmt.query.expect("CreateTableAsStmt has a query");
-    let mut query = transformStmt(mcx, pstate, inner)?;
+    let query = transformStmt(mcx, pstate, inner)?;
     if is_matview {
         let matview_err = |msg: &'static str| {
             elog::ereport(types_error::ERROR)
@@ -543,14 +532,7 @@ fn transformCreateTableAsStmt<'mcx>(
         // A materialized view can't be defined with bound parameters
         // (analyze.c:3215): PARAM_EXTERN reaches here through the extended
         // protocol's Parse parameter types and SPI/PL/pgSQL EXECUTE ... USING.
-        // query_contains_extern_params walks &'mcx nodes; park the Query in
-        // the arena for the walk, then move it back out of the (dead) slot.
-        let slot: *mut Query<'mcx> = mcx::leak_in(mcx::alloc_in(mcx, query)?);
-        // SAFETY: the walk's shared borrows end before the take; the arena
-        // slot is reachable only through `slot`.
-        let has_extern = parser_small1::query_contains_extern_params(unsafe { &*slot })?;
-        query = mem::take(unsafe { &mut *slot });
-        if has_extern {
+        if parser_small1::query_contains_extern_params(&query)? {
             return Err(matview_err(
                 "materialized views may not be defined using bound parameters",
             )

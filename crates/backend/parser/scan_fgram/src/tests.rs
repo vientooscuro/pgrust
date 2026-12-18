@@ -153,6 +153,42 @@ fn delimited_identifiers() {
 }
 
 #[test]
+fn plain_identifiers_keep_their_input_span_and_quoted_boundaries() {
+    let input = "ab_09 \"Éx\" \"a\"\"b\" LastZ".as_bytes();
+    let mut sc = Scanner::new(input, test_ctx().mcx(), ScannerSettings::default());
+    for (start, end, expected, borrowed) in [
+        (0, 5, "ab_09", Some(0usize)),
+        (6, 11, "Éx", Some(7)),
+        (12, 18, "a\"b", None),
+        (19, 24, "lastz", None),
+    ] {
+        let tok = lex(&mut sc).unwrap();
+        assert_eq!((tok.token, tok.location, sc.tok_end()), (tokens::IDENT, start, end));
+        let CoreVal::Str(value) = tok.value.get() else { panic!("identifier expected") };
+        assert_eq!(value, expected.as_bytes());
+        if let Some(offset) = borrowed {
+            assert_eq!(value.as_ptr(), input[offset..].as_ptr());
+        }
+    }
+    assert_eq!(lex(&mut sc).unwrap().token, YY_NULL);
+    let id = "x".repeat(types_core::fmgr::NAMEDATALEN as usize - 1);
+    assert_eq!(lex_all(&format!("\"{id}\""))[0].1, format!("={id}"));
+    assert_eq!(lex_all(&format!("\"{id}x\""))[0].1, format!("={id}"));
+    assert_eq!(lex_all(&format!("{id}x"))[0].1, format!("={id}"));
+    assert!(lex_err("\"\"").message().starts_with("zero-length delimited identifier"));
+    assert!(lex_err("\"a\"\"").message().starts_with("unterminated quoted identifier"));
+
+    let settings = ScannerSettings { encoding: wchar::PG_LATIN1, ..ScannerSettings::default() };
+    let mut sc = Scanner::new(b"A\xc9Z \"A\xc9Z\"", test_ctx().mcx(), settings);
+    for expected in [b"a\xc9z", b"A\xc9Z"] {
+        let CoreVal::Str(value) = lex(&mut sc).unwrap().value.get() else {
+            panic!("identifier expected")
+        };
+        assert_eq!(value, expected);
+    }
+}
+
+#[test]
 fn bit_and_hex_strings() {
     assert_eq!(lex_all("B'101'")[0], (tokens::BCONST, "=b101".into(), 0));
     assert_eq!(lex_all("X'1F'")[0], (tokens::XCONST, "=x1F".into(), 0));

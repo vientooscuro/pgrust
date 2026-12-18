@@ -458,7 +458,7 @@ fn query_with_param<'mcx>(
     mcx: mcx::Mcx<'mcx>,
     paramtype: Oid,
     paramkind: ParamKind,
-) -> &'mcx types_nodes::parsenodes::Query<'mcx> {
+) -> types_nodes::parsenodes::Query<'mcx> {
     use types_nodes::{Node, NodeList};
     let param = Node::mk(
         mcx,
@@ -473,11 +473,10 @@ fn query_with_param<'mcx>(
     )
     .unwrap();
     let te = Node::mk_target_entry(mcx, param, 1, None, false).unwrap();
-    let query = types_nodes::parsenodes::Query {
+    types_nodes::parsenodes::Query {
         targetList: NodeList::from_slice(mcx, &[te]).unwrap(),
         ..Default::default()
-    };
-    Node::mk_mut(mcx, query).unwrap().seal_ref()
+    }
 }
 
 #[test]
@@ -492,13 +491,13 @@ fn check_variable_parameters_passes_and_flags_mismatch() {
 
     // No params generated: vacuous.
     let q = query_with_param(mcx, INT4OID, ParamKind::PARAM_EXTERN);
-    check_variable_parameters(&pstate, q, PG_UTF8).unwrap();
+    check_variable_parameters(&pstate, &q, PG_UTF8).unwrap();
 
     carrier.param_types.borrow_mut().push(INT4OID);
-    check_variable_parameters(&pstate, q, PG_UTF8).unwrap();
+    check_variable_parameters(&pstate, &q, PG_UTF8).unwrap();
 
     let mismatched = query_with_param(mcx, TEXTOID, ParamKind::PARAM_EXTERN);
-    let err = check_variable_parameters(&pstate, mismatched, PG_UTF8).unwrap_err();
+    let err = check_variable_parameters(&pstate, &mismatched, PG_UTF8).unwrap_err();
     assert_eq!(err.sqlstate(), ERRCODE_AMBIGUOUS_PARAMETER);
 }
 
@@ -531,14 +530,13 @@ fn check_variable_parameters_rejects_unknown_paramno() {
         )
         .unwrap();
         let te = Node::mk_target_entry(mcx, param, 1, None, false).unwrap();
-        let query = types_nodes::parsenodes::Query {
+        types_nodes::parsenodes::Query {
             targetList: NodeList::from_slice(mcx, &[te]).unwrap(),
             ..Default::default()
-        };
-        Node::mk_mut(mcx, query).unwrap().seal_ref()
+        }
     };
-    check_variable_parameters(&pstate, q, PG_UTF8).unwrap();
-    let err = check_variable_parameters(&pstate, two, PG_UTF8).unwrap_err();
+    check_variable_parameters(&pstate, &q, PG_UTF8).unwrap();
+    let err = check_variable_parameters(&pstate, &two, PG_UTF8).unwrap_err();
     assert_eq!(err.sqlstate(), ERRCODE_UNDEFINED_PARAMETER);
 }
 
@@ -547,9 +545,9 @@ fn query_contains_extern_params_distinguishes_kinds() {
     let ctx = MemoryContext::new("t");
     let mcx = ctx.mcx();
     let with_extern = query_with_param(mcx, INT4OID, ParamKind::PARAM_EXTERN);
-    assert!(query_contains_extern_params(with_extern).unwrap());
+    assert!(query_contains_extern_params(&with_extern).unwrap());
     let with_exec = query_with_param(mcx, INT4OID, ParamKind::PARAM_EXEC);
-    assert!(!query_contains_extern_params(with_exec).unwrap());
+    assert!(!query_contains_extern_params(&with_exec).unwrap());
 }
 
 #[test]

@@ -639,7 +639,7 @@ fn buildRelationAliases<'mcx>(
     let mut next_alias = 0usize;
     let mut numdropped = 0usize;
 
-    let mut eref_colnames = NodeList::nil();
+    let mut eref_colnames = NodeList::with_capacity(mcx, maxattrs)?;
     // C rebuilds alias->colnames in place (empty strings inserted for dropped
     // columns); the raw-tree Alias is immutable here, so a rebuilt copy goes
     // on the RTE instead — content matches C's post-rebuild state.
@@ -1950,7 +1950,7 @@ pub fn buildVarFromNSColumn<'mcx>(
 pub fn addRangeTableEntryForJoin<'mcx>(
     mcx: Mcx<'mcx>,
     pstate: &mut ParseState<'_, 'mcx>,
-    colnames: &NodeList<'mcx>,
+    colnames: NodeList<'mcx>,
     nscolumns: PgVec<'mcx, ParseNamespaceColumn>,
     jointype: types_nodes::JoinType,
     nummergedcols: i32,
@@ -1965,21 +1965,23 @@ pub fn addRangeTableEntryForJoin<'mcx>(
         return Err(too_many_join_columns());
     }
 
-    let (aliasname, mut eref_colnames) = match alias {
-        Some(a) => (a.aliasname, a.colnames.clone_in(mcx)?),
-        None => (Some("unnamed_join"), NodeList::nil()),
+    // Both callers finish building the JOIN column list before handing
+    // it over. Override just the alias prefix in this owned list.
+    let mut eref_colnames = colnames;
+    let aliasname = if let Some(a) = alias {
+        let n = a.colnames.len();
+        if n > eref_colnames.len() {
+            return Err(too_many_join_aliases(
+                a.aliasname.unwrap_or(""),
+                eref_colnames.len(),
+                n,
+            ));
+        }
+        eref_colnames.as_mut_slice()[..n].copy_from_slice(a.colnames.as_slice());
+        a.aliasname
+    } else {
+        Some("unnamed_join")
     };
-    let numaliases = eref_colnames.len();
-    for i in numaliases..colnames.len() {
-        eref_colnames.lappend(mcx, colnames.nth(i))?;
-    }
-    if numaliases > colnames.len() {
-        return Err(too_many_join_aliases(
-            aliasname.unwrap_or(""),
-            colnames.len(),
-            numaliases,
-        ));
-    }
     let eref = Node::mk_mut(
         mcx,
         Alias {

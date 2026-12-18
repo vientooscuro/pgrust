@@ -438,6 +438,39 @@ pub fn CreateCachedPlan(
     query_string: &str,
     commandTag: CommandTag,
 ) -> PgResult<CachedPlanSourceHandle> {
+    create_raw_plan(raw_parse_tree, query_string, commandTag, leak_ctx("CachedPlanQuery"))
+}
+
+/// An extended-protocol Parse needs two trees: the one analysis may mutate
+/// and a pristine tree for revalidation. Parse into the query arena directly
+/// so the source only has to copy the raw tree once.
+pub fn ParseCachedPlan(
+    query_string: &str,
+    parse: impl for<'q> FnOnce(Mcx<'q>) -> PgResult<(Option<RawStmt<'q>>, CommandTag)>,
+    complete: impl FnOnce(CachedPlanSourceHandle, Option<&RawStmt<'static>>) -> PgResult<()>,
+) -> PgResult<CachedPlanSourceHandle> {
+    let query_ctx = leak_ctx("CachedPlanQuery");
+    let (raw, tag) = match parse(ctx_mcx(query_ctx)) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            reclaim_ctx(query_ctx);
+            return Err(e);
+        }
+    };
+    let h = create_raw_plan(raw.as_ref(), query_string, tag, query_ctx)?;
+    if let Err(e) = complete(h, raw.as_ref()) {
+        DropCachedPlan(h);
+        return Err(e);
+    }
+    Ok(h)
+}
+
+fn create_raw_plan(
+    raw_parse_tree: Option<&RawStmt<'_>>,
+    query_string: &str,
+    commandTag: CommandTag,
+    query_ctx: *mut MemoryContext,
+) -> PgResult<CachedPlanSourceHandle> {
     let flags = match raw_parse_tree {
         Some(raw) => (
             parser_analyze::stmt_requires_parse_analysis(raw),
@@ -446,7 +479,7 @@ pub fn CreateCachedPlan(
         ),
         None => (false, false, false),
     };
-    create_cached_plan_flags(raw_parse_tree, None, flags, query_string, commandTag)
+    create_cached_plan_flags(raw_parse_tree, None, flags, query_string, commandTag, query_ctx)
 }
 
 pub fn CreateOneShotCachedPlan(
@@ -465,7 +498,7 @@ pub fn CreateCachedPlanForQuery(
     commandTag: CommandTag,
 ) -> PgResult<CachedPlanSourceHandle> {
     let reval = parser_analyze::query_requires_rewrite_plan(analyzed);
-    create_cached_plan_flags(None, Some(analyzed), (reval, reval, false), query_string, commandTag)
+    create_cached_plan_flags(None, Some(analyzed), (reval, reval, false), query_string, commandTag, leak_ctx("CachedPlanQuery"))
 }
 
 fn create_cached_plan_flags(
@@ -474,21 +507,21 @@ fn create_cached_plan_flags(
     (requires_reval, requires_snapshot, is_xact_exit_stmt): (bool, bool, bool),
     query_string: &str,
     commandTag: CommandTag,
+    query_ctx: *mut MemoryContext,
 ) -> PgResult<CachedPlanSourceHandle> {
     rearm_after_exit_teardown();
     let source_ctx = leak_ctx("CachedPlanSource");
-    let query_ctx = leak_ctx("CachedPlanQuery");
-    let mcx = ctx_mcx(source_ctx);
-    let qs = mcx::slice_borrow_in(mcx, query_string.as_bytes())?;
-    let query_string: &'static str = core::str::from_utf8(qs).expect("query_string is UTF-8");
-    // plancache.c:223: MemoryContextSetIdentifier(source_context,
-    // plansource->query_string).
-    ctx_ref(source_ctx).set_ident(Some(ident_prefix(query_string)));
     let bail = |e| {
         reclaim_ctx(query_ctx);
         reclaim_ctx(source_ctx);
         e
     };
+    let mcx = ctx_mcx(source_ctx);
+    let qs = mcx::slice_borrow_in(mcx, query_string.as_bytes()).map_err(bail)?;
+    let query_string: &'static str = core::str::from_utf8(qs).expect("query_string is UTF-8");
+    // plancache.c:223: MemoryContextSetIdentifier(source_context,
+    // plansource->query_string).
+    ctx_ref(source_ctx).set_ident(Some(ident_prefix(query_string)));
     let raw_parse_tree = match raw_parse_tree {
         Some(raw) => match copy_raw_stmt_in(mcx, raw) {
             Ok(r) => Some(r),

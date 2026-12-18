@@ -1112,9 +1112,14 @@ pub fn FuncnameGetCandidatesExtended<'mcx>(
 
     let raw = syscache_seams::lookup_pg_proc_name_candidates::call(mcx, funcname)?;
     let mut result: mcx::PgVec<'mcx, FuncCandidate<'mcx>> = mcx::PgVec::new_in(mcx);
+    // Only large overload sets need a separate signature index. With a
+    // short list, search the accepted candidates backwards: a new candidate
+    // with the same signature replaces the map's most recent entry.
+    let small = raw.len() <= 8;
+    let capacity = if small { 0 } else { raw.len() };
     let mut by_sig: mcx::PgFxHashMap<'mcx, mcx::PgBox<'mcx, [Oid]>, usize> =
-        mcx::PgFxHashMap::with_capacity_and_hasher_in(raw.len(), Default::default(), mcx);
-    let mut removed: mcx::PgVec<'mcx, bool> = mcx::vec_with_capacity_in(mcx, raw.len())?;
+        mcx::PgFxHashMap::with_capacity_and_hasher_in(capacity, Default::default(), mcx);
+    let mut removed: mcx::PgVec<'mcx, bool> = mcx::vec_with_capacity_in(mcx, capacity)?;
     let mut any_special = false;
     let mtn = my_temp_namespace();
     for cand in raw {
@@ -1235,20 +1240,21 @@ pub fn FuncnameGetCandidatesExtended<'mcx>(
         }
 
         let effective_nargs = pronargs.max(nargs);
-        let mut args = mcx::vec_with_capacity_in(mcx, effective_nargs as usize)?;
-        match &argnumbers {
-            // C: re-order the argument types into the call's logical order.
-            Some(nums) => {
+        let mut args = if argnumbers.is_none() && !include_out_arguments && !variadic {
+            // The name lookup already copied these types into the caller's arena.
+            cand.proargtypes
+        } else {
+            let mut args = mcx::vec_with_capacity_in(mcx, effective_nargs as usize)?;
+            if let Some(nums) = &argnumbers {
+                // C: re-order the argument types into the call's logical order.
                 for j in 0..pronargs as usize {
                     args.push(proargtypes[nums[j] as usize]);
                 }
+            } else {
+                args.extend_from_slice(proargtypes);
             }
-            None => {
-                for &a in proargtypes.iter() {
-                    args.push(a);
-                }
-            }
-        }
+            args
+        };
         let nvargs = if variadic {
             // C: expand the variadic slot into N copies of the element type.
             args.truncate(pronargs as usize - 1);
@@ -1277,7 +1283,12 @@ pub fn FuncnameGetCandidatesExtended<'mcx>(
         // an undecidable pair ambiguous (oid = InvalidOid, new one dropped).
         let sig = &new.args[..(new.nargs - new.ndargs) as usize];
         if !result.is_empty() && (any_special || namespace_id.is_none()) {
-            if let Some(&prev) = by_sig.get(sig) {
+            let prev = if small {
+                result.iter().rposition(|p| &p.args[..(p.nargs - p.ndargs) as usize] == sig)
+            } else {
+                by_sig.get(sig).copied()
+            };
+            if let Some(prev) = prev {
                 let preference = if pathpos != result[prev].pathpos {
                     pathpos - result[prev].pathpos
                 } else if variadic && result[prev].nvargs == 0 {
@@ -1290,24 +1301,32 @@ pub fn FuncnameGetCandidatesExtended<'mcx>(
                 if preference > 0 {
                     continue;
                 } else if preference < 0 {
-                    removed[prev] = true;
+                    if small {
+                        result.remove(prev);
+                    } else {
+                        removed[prev] = true;
+                    }
                 } else {
                     result[prev].oid = InvalidOid;
                     continue;
                 }
             }
         }
-        let mut key = mcx::vec_with_capacity_in(mcx, sig.len())?;
-        key.extend_from_slice(sig);
-        by_sig.insert(key.into_boxed_slice(), result.len());
+        if !small {
+            let mut key = mcx::vec_with_capacity_in(mcx, sig.len())?;
+            key.extend_from_slice(sig);
+            by_sig.insert(key.into_boxed_slice(), result.len());
+            removed.push(false);
+        }
         result.push(new);
-        removed.push(false);
     }
-    let mut i = 0;
-    result.retain(|_| {
-        i += 1;
-        !removed[i - 1]
-    });
+    if !small {
+        let mut i = 0;
+        result.retain(|_| {
+            i += 1;
+            !removed[i - 1]
+        });
+    }
     // C prepends; head-first order = reverse acceptance order.
     result.reverse();
     Ok(result)

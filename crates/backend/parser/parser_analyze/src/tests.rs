@@ -1471,6 +1471,29 @@ mod from_where {
         assert_eq!((rv.varno, rv.varattno), (2, 1));
     }
 
+    #[test]
+    fn join_alias_prefix_preserves_using_and_nullability() {
+        install();
+        let ctx = MemoryContext::new("t");
+        let mcx = ctx.mcx();
+        let q = analyze_sql(mcx, "select * from (t a left join t b using (x)) as j(k, p)").unwrap();
+        let j = q.rtable.nth(2).as_range_tbl_entry().unwrap();
+        let names = |a: &types_nodes::Alias<'_>| {
+            a.colnames.iter().map(|n| n.as_string().unwrap().sval.to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(j.alias.unwrap()), ["k", "p"]);
+        assert_eq!(names(j.eref.unwrap()), ["k", "p", "y"]);
+        assert_eq!(j.joinmergedcols, 1);
+        assert_eq!(j.joinleftcols.as_slice(), [1, 2]);
+        assert_eq!(j.joinrightcols.as_slice(), [1, 2]);
+        let rhs = j.joinaliasvars.nth(2).as_var().unwrap();
+        assert_eq!((rhs.varno, rhs.varattno), (2, 2));
+        assert!(rhs.varnullingrels.is_member(3));
+        let bad = analyze_sql(mcx, "select * from (t a join t b using (x)) j(k, p, q, r)")
+            .map(|_| ()).unwrap_err();
+        assert_eq!(bad.sqlstate(), types_error::ERRCODE_INVALID_COLUMN_REFERENCE);
+    }
+
     // Query shape asserted against C 18.3 for
     // `SELECT t.x FROM t JOIN t u ON t.x = u.x` over t(x int4, y text).
     #[test]

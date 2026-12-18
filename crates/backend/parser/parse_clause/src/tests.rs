@@ -1527,3 +1527,35 @@ fn window_validation_error_locations() {
         assert_eq!(location.lineno, expected_line);
     }
 }
+
+#[test]
+fn join_columns_skip_dropped_and_merged_but_keep_hidden() {
+    let ctx = MemoryContext::new("t");
+    let mcx = ctx.mcx();
+    let ps = make_parsestate(mcx, None);
+    let mut names = NodeList::nil();
+    let mut input = Vec::new();
+    for (i, name) in ["k", "", "v", "u", "s", "h", "z"].into_iter().enumerate() {
+        names.lappend(mcx, Node::mk_string(mcx, name).unwrap()).unwrap();
+        input.push(parser_small1::ParseNamespaceColumn {
+            p_varno: 1,
+            p_varattno: i as i16 + 1,
+            p_vartype: INT4OID,
+            p_dontexpand: name == "h",
+            ..Default::default()
+        });
+    }
+    let mut cols = types_nodes::list::IntList::with_capacity(mcx, names.len()).unwrap();
+    cols.lappend(mcx, 1).unwrap();
+    let mut out = NodeList::with_capacity(mcx, names.len()).unwrap();
+    let mut vars = NodeList::with_capacity(mcx, names.len()).unwrap();
+    let mut ns = mcx::PgVec::new_in(mcx);
+    crate::extractRemainingColumns(
+        mcx, &ps, &input, &names, &mut cols, &mut out, &mut vars, &mut ns,
+    ).unwrap();
+    assert_eq!(cols.as_slice(), [1, 3, 4, 5, 6, 7]);
+    assert_eq!(out.len(), 5);
+    assert_eq!(out.nth(3).as_string().unwrap().sval, "h");
+    assert!(ns[3].p_dontexpand);
+    assert_eq!(vars.nth(3).as_var().unwrap().varattno, 6);
+}

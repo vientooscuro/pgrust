@@ -267,12 +267,15 @@ fn transformJoinExpr<'mcx>(
 
     let l_count = l_colnames.len();
     let r_count = r_colnames.len();
-    let mut res_colnames = NodeList::nil();
-    let mut res_colvars = NodeList::nil();
+    // A USING pair produces one output. Dropped columns can leave
+    // unused capacity, but only extracted columns count towards length.
+    let count = (l_count + r_count).saturating_sub(using_clause.len());
+    let mut res_colnames = NodeList::with_capacity(mcx, count)?;
+    let mut res_colvars = NodeList::with_capacity(mcx, count)?;
     let mut res_nscolumns: mcx::PgVec<'mcx, parser_small1::ParseNamespaceColumn> =
         mcx::vec_with_capacity_in(mcx, l_count + r_count)?;
-    let mut l_colnos = types_nodes::list::IntList::nil();
-    let mut r_colnos = types_nodes::list::IntList::nil();
+    let mut l_colnos = types_nodes::list::IntList::with_capacity(mcx, l_count)?;
+    let mut r_colnos = types_nodes::list::IntList::with_capacity(mcx, r_count)?;
 
     let quals = if !using_clause.is_nil() {
         debug_assert!(j.quals.is_none());
@@ -389,7 +392,7 @@ fn transformJoinExpr<'mcx>(
     let nsitem = parse_relation::addRangeTableEntryForJoin(
         mcx,
         pstate,
-        &res_colnames,
+        res_colnames,
         res_nscolumns,
         j.jointype,
         using_clause.len() as i32,

@@ -11,6 +11,38 @@ use crate::yystype::YYSTYPE;
 
 pub(crate) const YYINITDEPTH: usize = 200;
 
+// For a default reduction of the form A -> B with $$ = $1, sp and the
+// value slot are unchanged. Its only remaining work is the goto on A.
+// Keep the original rule for errors and all other reductions.
+const RULE_ONLY: i16 = i16::MIN;
+static DEFAULTS: [(i16, i16); YYDEFACT.len()] = {
+    let mut out = [(0, RULE_ONLY); YYDEFACT.len()];
+    let mut state = 0;
+    while state < out.len() {
+        let rule = YYDEFACT[state] as usize;
+        if rule != 0 && YYR2[rule] == 1 && DISPATCH[rule] == 1 {
+            let lhs = (YYR1[rule] as i32 - YYNTOKENS) as usize;
+            assert!(YYDEFGOTO[lhs] != RULE_ONLY);
+            out[state] = (YYPGOTO[lhs], YYDEFGOTO[lhs]);
+        } else {
+            assert!(rule <= i16::MAX as usize);
+            out[state].0 = rule as i16;
+        }
+        state += 1;
+    }
+    out
+};
+
+#[inline(always)]
+fn goto_state(top: i32, offset: i16, fallback: i16) -> i32 {
+    let g = offset as i32 + top;
+    if (0..=YYLAST).contains(&g) && YYCHECK[g as usize] as i32 == top {
+        YYTABLE[g as usize] as i32
+    } else {
+        fallback as i32
+    }
+}
+
 pub(crate) struct Parser<'mcx> {
     pub(crate) mcx: Mcx<'mcx>,
     scanbuf: &'mcx [u8],
@@ -336,7 +368,22 @@ impl<'mcx> Parser<'mcx> {
                     continue 'newstate;
                 }
             }
-            rule = YYDEFACT[yystate as usize] as usize;
+            let (action, fallback) = DEFAULTS[yystate as usize];
+            if fallback != RULE_ONLY {
+                debug_assert!(sp >= 1);
+                // SAFETY: one live RHS symbol, no pop or push. Normalize
+                // negative locations exactly as YYLLOC_DEFAULT does.
+                unsafe {
+                    let base = sp - 1;
+                    if stk.loc(base) < -1 {
+                        stk.write_loc(base, -1);
+                    }
+                    yystate = goto_state(stk.state(base) as i32, action, fallback);
+                    stk.write_state(sp, yystate as i16);
+                }
+                continue 'newstate;
+            }
+            rule = action as usize;
             if rule == 0 {
                 return Err(self.syntax_error("syntax error", yylloc));
             }
@@ -431,12 +478,7 @@ impl<'mcx> Parser<'mcx> {
         // SAFETY: state slots 0..=base are live; base + 1 <= cap.
         let state = unsafe {
             let top = stk.state(base) as i32;
-            let g = YYPGOTO[lhs as usize] as i32 + top;
-            let state = if (0..=YYLAST).contains(&g) && YYCHECK[g as usize] as i32 == top {
-                YYTABLE[g as usize] as i32
-            } else {
-                YYDEFGOTO[lhs as usize] as i32
-            };
+            let state = goto_state(top, YYPGOTO[lhs as usize], YYDEFGOTO[lhs as usize]);
             stk.write_state(base + 1, state as i16);
             state
         };

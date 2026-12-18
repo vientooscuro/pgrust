@@ -204,7 +204,7 @@ pub fn pg_analyze_and_rewrite_varparams<'mcx>(
 }
 
 pub fn exec_parse_message<'mcx>(
-    mcx: Mcx<'mcx>,
+    _mcx: Mcx<'mcx>,
     query_string: &str,
     stmt_name: &str,
     param_types: &[Oid],
@@ -262,53 +262,43 @@ pub fn exec_parse_message<'mcx>(
         replace_unnamed_stmt();
     }
 
-    let parsetree_list = pg_parse_query(mcx, query_string)?;
+    let psrc = plancache::ParseCachedPlan(
+        query_string,
+        |mcx| {
+            let parsetree_list = pg_parse_query(mcx, query_string)?;
 
-    if parsetree_list.len() > 1 {
-        return Err(ereport(ERROR)
-            .errcode(ERRCODE_SYNTAX_ERROR)
-            .errmsg("cannot insert multiple commands into a prepared statement")
-            .into_error()
-            .with_error_location(loc(1475, "exec_parse_message"))
-            .into());
-    }
+            if parsetree_list.len() > 1 {
+                return Err(ereport(ERROR)
+                    .errcode(ERRCODE_SYNTAX_ERROR)
+                    .errmsg("cannot insert multiple commands into a prepared statement")
+                    .into_error()
+                    .with_error_location(loc(1475, "exec_parse_message"))
+                    .into());
+            }
 
-    let psrc = if let Some(raw) = parsetree_list.first() {
-        let stmt = raw.stmt.expect("RawStmt has a stmt");
-        if xact::IsAbortedTransactionBlockState() && !IsTransactionExitStmt(Some(stmt)) {
-            return Err(aborted_xact_error("exec_parse_message"));
-        }
+            if let Some(raw) = parsetree_list.first() {
+                let stmt = raw.stmt.expect("RawStmt has a stmt");
+                if xact::IsAbortedTransactionBlockState() && !IsTransactionExitStmt(Some(stmt)) {
+                    return Err(aborted_xact_error("exec_parse_message"));
+                }
 
-        let tag = utility_seams::create_command_tag::call(stmt);
-        let psrc = plancache::CreateCachedPlan(Some(raw), query_string, tag)?;
-
-        let filled = fill_parse_plansource(psrc, raw, query_string, param_types);
-        if let Err(e) = filled {
-            // C leaves the transient plansource to xact-abort cleanup; the
-            // registry has no abort hook, so reclaim here (prepare precedent).
-            plancache::DropCachedPlan(psrc);
-            return Err(e);
-        }
-        // Revalidation is plancache's fixedparams default on the retained raw
-        // tree, with the resolved param types (C's parserSetup == NULL arm).
-        psrc
-    } else {
-        /* Empty input string.  This is legal. */
-        let psrc = plancache::CreateCachedPlan(None, query_string, CMDTAG_UNKNOWN)?;
-        let qmcx = plancache::SourceQueryMcx(psrc);
-        let complete = plancache::CompleteCachedPlan(
-            psrc,
-            PgVec::new_in(qmcx),
-            param_types,
-            CURSOR_OPT_PARALLEL_OK,
-            true,
-        );
-        if let Err(e) = complete {
-            plancache::DropCachedPlan(psrc);
-            return Err(e);
-        }
-        psrc
-    };
+                let tag = utility_seams::create_command_tag::call(stmt);
+                Ok((Some(*raw), tag))
+            } else {
+                Ok((None, CMDTAG_UNKNOWN))
+            }
+        },
+        |psrc, raw| match raw {
+            Some(raw) => fill_parse_plansource(psrc, raw, query_string, param_types),
+            None => plancache::CompleteCachedPlan(
+                psrc,
+                PgVec::new_in(plancache::SourceQueryMcx(psrc)),
+                param_types,
+                CURSOR_OPT_PARALLEL_OK,
+                true,
+            ),
+        },
+    )?;
 
     check_for_interrupts()?;
 
@@ -369,7 +359,7 @@ fn finish_parse_message(
 
 fn fill_parse_plansource(
     psrc: CachedPlanSourceHandle,
-    raw: &RawStmt<'_>,
+    raw: &RawStmt<'static>,
     query_string: &str,
     param_types: &[Oid],
 ) -> PgResult<()> {
@@ -381,17 +371,10 @@ fn fill_parse_plansource(
     }
 
     let outcome = (|| -> PgResult<()> {
-        // C analyzes the message-arena raw tree in place; here analysis
-        // scribbles query-arena pointers into its input, so the plansource's
-        // retained copy is copied once more into the query arena (no re-lex:
-        // a second lex re-emits scanner warnings C doesn't).
         let qmcx = plancache::SourceQueryMcx(psrc);
-        let reparsed = plancache::CachedPlanRawParseTreeCopy(qmcx, psrc)?
-            .expect("created with a raw tree");
-
         let (query_list, resolved) = pg_analyze_and_rewrite_varparams(
             qmcx,
-            reparsed,
+            raw,
             query_string,
             param_types,
             QueryEnvHandle::NULL,

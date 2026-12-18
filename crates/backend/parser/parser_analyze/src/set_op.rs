@@ -128,7 +128,7 @@ pub(crate) fn transformSetOperationStmt<'mcx>(
     let jnsitem = parse_relation::addRangeTableEntryForJoin(
         mcx,
         pstate,
-        &targetnames,
+        targetnames,
         sortnscolumns,
         JoinType::JOIN_INNER,
         0,

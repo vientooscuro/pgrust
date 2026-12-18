@@ -323,6 +323,20 @@ impl<'mcx> Scanner<'mcx> {
                 Ok(Lex::Continue)
             }
             43 => {
+                // A single xd chunk followed by a closing quote. Doubled quotes,
+                // UIDENT and truncation still need the ordinary literal path.
+                if self.state == State::Xd
+                    && self.literalbuf.is_empty()
+                    && (1..NAMEDATALEN).contains(&self.yyleng())
+                    && self.at(self.pos) == b'"'
+                    && self.at(self.pos + 1) != b'"'
+                {
+                    let ident = self.yytext();
+                    self.state = State::Initial;
+                    self.tok_start = self.pos;
+                    self.pos += 1;
+                    return Ok(self.make(tokens::IDENT, CoreYYSTYPE::Str(ident)));
+                }
                 self.addlit(self.yytext())?;
                 Ok(Lex::Continue)
             }
@@ -413,13 +427,20 @@ impl<'mcx> Scanner<'mcx> {
             }
             71 => {
                 self.set_yylloc();
-                let kwnum = keywords::ScanKeywordLookup(self.yytext(), &keywords::ScanKeywords);
+                let bytes = self.yytext();
+                let kwnum = keywords::ScanKeywordLookup(bytes, &keywords::ScanKeywords);
                 if kwnum >= 0 {
                     return Ok(self.keyword_token(kwnum as usize));
                 }
+                // Single-byte encodings may fold non-ASCII letters via the locale.
+                if bytes.len() < NAMEDATALEN
+                    && bytes.iter().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+                {
+                    return Ok(self.make(tokens::IDENT, CoreYYSTYPE::Str(bytes)));
+                }
                 let ident = parser_small1::downcase_truncate_identifier(
                     self.mcx,
-                    self.yytext(),
+                    bytes,
                     true,
                     self.encoding,
                 )?;
