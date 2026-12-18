@@ -194,8 +194,28 @@ fn words(px: &Px<'_, '_>, (k, j): (usize, usize), inner: usize, escaping: bool) 
         _ => tail,
     };
     let limit = |op: &Op<'_>| crate::frame::iface::limit_bounds(op).is_some() && !crate::frame::iface::limit_with_ties(op);
-    let between = body.iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_) | Op::Lock(_))
-        || limit(op) || (escaping && index_lookup(px, op, true)));
+    let mut crossed_merge = false;
+    let between = body.iter().enumerate().all(|(offset, op)| {
+        if let Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_LEFT, slot, .. }) = op {
+            // A left merge completes every match and the NULL extension
+            // for one outer row before accepting another. Its mark and
+            // restore positions refer only to its independent inner run.
+            // Keep that run by-value and allow a single such hand-off.
+            if !escaping || crossed_merge {
+                return false;
+            }
+            crossed_merge = true;
+            let Some(life) = px.gx.life_of(k, *slot) else { return false };
+            let next = life.0 as usize;
+            let r = &px.gx.pipelines()[next];
+            return next != inner && r.desc.consumes.is_empty() && r.union.is_none()
+                && matches!(r.source, Source::Index { am: gravity_decompose::Am::Heap, .. })
+                && r.ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_)))
+                && words(px, (k, upto + offset), next, false);
+        }
+        matches!(op, Op::Filter(_) | Op::Project(_) | Op::Lock(_))
+            || limit(op) || (escaping && index_lookup(px, op, true))
+    });
     let copies = match crate::frame::iface::end_breaker(px.gx, k) {
         None => crate::frame::iface::ends_in_sink(px.gx, k),
         Some(kind) => matches!(kind, BreakerKind::Sort | BreakerKind::TopK | BreakerKind::Materialize | BreakerKind::HashBuild),
