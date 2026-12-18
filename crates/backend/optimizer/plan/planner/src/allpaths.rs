@@ -3,6 +3,7 @@
 
 pub(crate) mod page;
 mod page_order;
+pub(crate) use page_order::safe_text;
 
 use types_error::PgResult;
 use types_nodes::parsenodes::RTEKind;

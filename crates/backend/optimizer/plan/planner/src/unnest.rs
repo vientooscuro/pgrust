@@ -22,6 +22,7 @@
 //! reach it, as in PostgreSQL, and may read the outer level; an outer reference inside an aggregate is refused.
 
 mod lateral;
+pub(crate) mod probe;
 
 use core::cell::Cell;
 

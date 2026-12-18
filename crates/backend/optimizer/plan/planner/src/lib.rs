@@ -382,6 +382,7 @@ pub fn standard_planner<'mcx>(
     // `?` exit (C: the resource owner's relcache release).
     let alternative = decorrelate::alternative(mcx, parse)?;
     let (unnested, restricted) = unnest::alternatives(mcx, parse)?;
+    let (unnested, probe) = unnest::probe::offer(mcx, parse, unnested)?;
     let union = groupingsets_union::alternative(mcx, parse)?;
     let force_union = union.is_some() && gucs::gravity_groupingsets_rewrite() == guc_tables::consts::GRAVITY_GS_REWRITE_FORCE;
     let mut partition_directory: Option<partdesc::PartitionDirectory<'mcx>> = None;
@@ -424,7 +425,8 @@ pub fn standard_planner<'mcx>(
         }
         None => (&mut *run_owner, best_path),
     };
-    let (mut run, best_path) = match unnested.filter(|_| !indexed_page) {
+    let order = probe.and_then(|p| p.order(run, best_path, true));
+    let (mut run, best_path) = match unnested.filter(|_| !indexed_page && (probe.is_none() || order.is_some())) {
         Some(u) => match plan_query(
             unnest_owner.insert(mcx::ArenaForget::new(PlannerRun::new(mcx))),
             &mut unnest_directory,
@@ -436,7 +438,9 @@ pub fn standard_planner<'mcx>(
             Err(e) => return Err(e),
             Ok(unnest_path) => {
                 let unnest_run = unnest_owner.as_deref_mut().expect("the unnested form's run was built above");
-                if crate::gravity_width_cost::cheaper(unnest_run, unnest_path, run, best_path, tuple_fraction) {
+                if crate::gravity_width_cost::cheaper(unnest_run, unnest_path, run, best_path, tuple_fraction)
+                    && probe.is_none_or(|p| p.order(unnest_run, unnest_path, false) == order)
+                {
                     (unnest_run, unnest_path)
                 } else {
                     (run, best_path)

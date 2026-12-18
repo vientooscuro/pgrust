@@ -106,7 +106,7 @@ pub(super) fn computable<'mcx>(run: &PlannerRun<'mcx>, target: PtId, expr: Node<
     !q.hasRowSecurity && !q.hasModifyingCTE
         && !q.hasTargetSRFs && q.rowMarks.is_nil() && crate::analyzejoins::builtin_ordering(q)
         && match family {
-            TEXT_BTREE_FAMILY => safe(run, Some(target), expr, 64),
+            TEXT_BTREE_FAMILY => safe(Some((run, target)), expr, 64),
             INTEGER_BTREE_FAMILY => priority(run, target, expr),
             _ => false,
         }
@@ -131,19 +131,23 @@ fn priority<'m>(run: &PlannerRun<'m>, target: PtId, expr: Node<'m>) -> bool {
     }
     let col = op.args.nth(0);
     let var = col.as_relabel_type().map_or(col, |r| r.arg);
-    var.as_var().is_some() && safe(run, Some(target), var, 1)
+    var.as_var().is_some() && safe(Some((run, target)), var, 1)
 }
 
-pub(super) fn text_projection<'mcx>(run: &PlannerRun<'mcx>, expr: Node<'mcx>) -> bool {
-    safe(run, None, expr, 64)
+pub(super) fn text_projection<'mcx>(_run: &PlannerRun<'mcx>, expr: Node<'mcx>) -> bool {
+    safe_text(expr)
 }
 
-fn safe<'mcx>(run: &PlannerRun<'mcx>, target: Option<PtId>, expr: Node<'mcx>, depth: u8) -> bool {
+pub(crate) fn safe_text(expr: Node<'_>) -> bool {
+    safe(None, expr, 64)
+}
+
+fn safe<'mcx>(target: Option<(&PlannerRun<'mcx>, PtId)>, expr: Node<'mcx>, depth: u8) -> bool {
     // Bound the extra work during join enumeration for deeply nested keys.
     if depth == 0 {
         return false;
     }
-    let check = |n| safe(run, target, n, depth - 1);
+    let check = |n| safe(target, n, depth - 1);
     match expr.node_tag() {
         NodeTag::T_Const => true,
         NodeTag::T_Var => {
@@ -151,7 +155,7 @@ fn safe<'mcx>(run: &PlannerRun<'mcx>, target: Option<PtId>, expr: Node<'mcx>, de
             // The same base column before and after an outer join may have
             // different nulling relations. Require the exact projected Var.
             v.varlevelsup == 0 && v.varattno > 0 && v.vartype < types_core::catalog::FirstNormalObjectId
-                && target.is_none_or(|pt| run.root.pathtarget(pt).exprs.iter().any(|&id| {
+                && target.is_none_or(|(run, pt)| run.root.pathtarget(pt).exprs.iter().any(|&id| {
                     types_nodes::equal(*run.root.expr_node(id), expr)
                 }))
         }
