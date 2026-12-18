@@ -23,7 +23,7 @@ pub mod word;
 
 use gravity_fn::{NullableDatum, Region};
 use gravity_ir::builder::FunctionBuilder;
-use gravity_ir::Value;
+use gravity_ir::{Type, Value};
 use mcx::{GrowIn, Mcx, PgVec};
 use types_core::Oid;
 use types_error::PgResult;
@@ -147,6 +147,21 @@ impl<'a> RowRefs<'a> {
 
     pub fn record(scan: ColsRef<'a>, consts: &'a [Value], consts_null: &'a [Value], rec: Value, aggs: &'a [AggCell], region: Option<Value>, scratch: Mcx<'a>) -> RowRefs<'a> {
         RowRefs { scan, inner: ColsRef::None, outer: ColsRef::None, consts, consts_null, region, cells: None, shreds: &[], codes: &[], tables: &[], rec: Some(rec), aggs, word_root: false, whole: None, ctx: None, col_raises: &[], lazy: None, late: &[], scratch }
+    }
+}
+
+/// One projection row's lazy scalar result. The validity tag is reset
+/// on each row. A by-reference datum never escapes its original row.
+#[derive(Clone, Copy)]
+pub struct SharedCall(Value);
+
+impl SharedCall {
+    pub fn start(b: &mut FunctionBuilder<'_>) -> Self {
+        let slot = b.declare_stack_slot(24, 8);
+        let addr = b.stack_addr(slot);
+        let zero = b.iconst(Type::I64, 0);
+        b.store(addr, 0, zero);
+        Self(addr)
     }
 }
 
@@ -466,9 +481,15 @@ impl<'mcx> Compiled<'mcx> {
 
     /// `emit` of the subtree at `node` (a per-code body swept over a one-column row holding the entry's image).
     pub fn emit_at(&self, f: &mut FunctionBuilder<'_>, row: &RowRefs<'_>, node: NodeId) -> Result<Lowered, EmitError> {
+        self.emit_sharing(f, row, node, &[])
+    }
+
+    /// Only share scalar calls proved equivalent over this projection's input.
+    pub fn emit_sharing(&self, f: &mut FunctionBuilder<'_>, row: &RowRefs<'_>, node: NodeId, calls: &[(NodeId, SharedCall)]) -> Result<Lowered, EmitError> {
         let plan = plan(&self.prog, self.root, row.scratch).map_err(|_| EmitError::Unsupported(Kind::Const))?;
         let pc = if row.codes.is_empty() { PerCodePlan::new_in(row.scratch) } else { crate::percode::analyze(&self.prog, self.root, row.codes, row.scratch)? };
         let mut em = scalar::Em::new(&self.prog, f, row, &plan, pc, self.root);
+        em.shared = calls;
         em.node(node)
     }
 

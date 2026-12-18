@@ -171,6 +171,7 @@ pub struct Em<'e, 'b, 'mcx> {
     /// D3930: `has_host` per node, once (0 not asked yet, 1 no, 2 yes): each call asks it of its operands, so asked afresh a
     /// left-deep chain's walk was quadratic in its depth.
     host_memo: PgVec<'e, core::cell::Cell<u8>>,
+    pub(super) shared: &'e [(NodeId, super::SharedCall)],
 }
 
 impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
@@ -181,7 +182,7 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         let word_at = super::prim::datetime::word_node(p, root);
         let width = host::cell_width(p);
         let host_memo = mcx::vec_elem_in(row.scratch, core::cell::Cell::new(0), p.nodes.len());
-        Em { p, b, row, plan, pc, casetest: None, domainval: None, vars: PgVec::new_in(row.scratch), depth: 0, root, word_at, t, f, zero, word_of: None, width, host_memo }
+        Em { p, b, row, plan, pc, casetest: None, domainval: None, vars: PgVec::new_in(row.scratch), depth: 0, root, word_at, t, f, zero, word_of: None, width, host_memo, shared: &[] }
     }
 
     /// Site `site`'s cell in `cells` (`host::cell_size` of the program's width apart).
@@ -401,6 +402,37 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         Ok(Lowered { value: ps[0], valid: ps[1], err: ps[2] })
     }
 
+    // Cache at the point of first demand, including inside a CASE arm.
+    // 0 means unfilled, 1 is SQL NULL and 2 is a non-null result.
+    fn shared_call(&mut self, site: SiteId, addr: Value) -> Result<Lowered, EmitError> {
+        let tag = self.b.load(Type::I64, addr, 0);
+        let empty = self.b.icmp(IntCond::Eq, tag, self.zero);
+        let fill = self.b.create_block(&[]);
+        let read = self.b.create_block(&[]);
+        let join = self.b.create_block(&[Type::I64, Type::Bool, Type::I64]);
+        let two = self.b.iconst(Type::I64, 2);
+        self.b.cond_br(empty, (fill, &[]), (read, &[]));
+        self.b.switch_to(fill);
+        self.depth += 1;
+        let args = self.args(site)?;
+        let r = self.call(site, &args, false)?;
+        self.depth -= 1;
+        let one = self.b.iconst(Type::I64, 1);
+        let ready = self.b.select(r.valid, two, one);
+        self.b.store(addr, 8, r.value);
+        self.b.store(addr, 16, r.err);
+        self.b.store(addr, 0, ready);
+        self.b.br(join, &[r.value, r.valid, r.err]);
+        self.b.switch_to(read);
+        let value = self.b.load(Type::I64, addr, 8);
+        let valid = self.b.icmp(IntCond::Eq, tag, two);
+        let err = self.b.load(Type::I64, addr, 16);
+        self.b.br(join, &[value, valid, err]);
+        self.b.switch_to(join);
+        let p = self.b.block_params(join);
+        Ok(Lowered { value: p[0], valid: p[1], err: p[2] })
+    }
+
     pub fn node(&mut self, id: NodeId) -> Result<Lowered, EmitError> {
         crate::stack_check();
         // D3033: an operand the caller computed once at its hoist scope (`RowRefs::late`), its held raise read here
@@ -448,6 +480,9 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
                 // B2-31: a word root's integer cast is its argument's word (`datetime::word_node`)
                 if self.row.word_root && id == self.root && self.word_at.1 {
                     return self.node(self.word_at.0);
+                }
+                if let Some(&(_, slot)) = self.shared.iter().find(|s| s.0 == id) {
+                    return self.shared_call(n.site, slot.0);
                 }
                 let args = self.args(n.site)?;
                 self.call(n.site, &args, self.row.word_root && id == self.word_at.0)

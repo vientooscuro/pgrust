@@ -5,6 +5,8 @@
 //! as a key alone is its per-entry Fp128 (step/percode_key.rs), its representative column carried hidden when dropped. A projection over a joined row
 //! collapses it: the steps after it read only the new cells (`env.inner` cleared for them). Budget 250 lines.
 //! Owner M1-STEP.
+mod shared;
+
 use gravity_decompose::ops::shared::srf::SrfPlace;
 use gravity_decompose::Op;
 use gravity_ir::builder::FunctionBuilder;
@@ -50,6 +52,7 @@ pub(crate) struct Entry {
 
 pub(crate) struct Project<'g> {
     pub entries: PgVec<'g, Entry>,
+    shared: PgVec<'g, shared::Use>,
     pub node: i32,
     /// Every entry is a Var or a Const (through RelabelType): nothing computed that could raise (`keeps_rows`).
     pub plain: bool,
@@ -231,7 +234,12 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     for (a, typid) in crate::ops::scan::pgrc::strategies::octet_lane::lane_cols(px, k, j) {
         entries.push_in(Entry { ex: None, out: ExprOut { rep: Rep::Word { bytes: 8 }, typid, life: ExprLife::Row }, fwd: Some(a), fam: None, srf: None, early: None, inner: None });
     }
-    mcx::pg_box_dyn!(px.mcx(), Project { entries, node, plain: all_plain, fams } => dyn StepMech + 'g)
+    let shared = if all_plain || ret || srf.is_some() || fams.is_some() {
+        PgVec::new_in(mcx)
+    } else {
+        shared::find(px, &entries)
+    };
+    mcx::pg_box_dyn!(px.mcx(), Project { entries, node, plain: all_plain, fams, shared } => dyn StepMech + 'g)
 }
 
 impl<'g> StepMech for Project<'g> {
@@ -255,7 +263,13 @@ impl<'g> StepMech for Project<'g> {
         let mut vals = mcx::reserved_in(self.entries.len(), mcx);
         let mut cols = mcx::reserved_in(self.entries.len(), mcx);
         let fv = self.fams.as_ref().map_or_else(|| PgVec::new_in(mcx), |f| crate::ops::agg::trans::strategies::finals_cse::emit(b, env, row, f));
-        for e in self.entries.iter() {
+        let slots = shared::start(b, mcx, &self.shared);
+        let mut at_call = 0;
+        for (index, e) in self.entries.iter().enumerate() {
+            let begin = at_call;
+            while self.shared.get(at_call).is_some_and(|u| u.entry == index) {
+                at_call += 1;
+            }
             let at = cells.len() as u16;
             if let Some(cr) = e.fwd.and_then(|a| row.col(a)).or_else(|| e.inner.and_then(|(a, d)| row.inner_col(env, a).filter(|c| d || env.linked(c.val)))) {
                 let rep = match (e.inner, cr.cell.rep) {
@@ -306,7 +320,11 @@ impl<'g> StepMech for Project<'g> {
                 let one = srf_row(env, self.node, i);
                 env.aggs.replace(one)
             });
-            let (v, valid) = crate::step::expr::emit(b, env, self.node, row, ex);
+            let (v, valid) = if at_call == begin {
+                crate::step::expr::emit(b, env, self.node, row, ex)
+            } else {
+                crate::step::expr::emit_shared(b, env, self.node, row, ex, &slots[begin..at_call])
+            };
             if let Some(a) = outer {
                 env.aggs = a;
             }

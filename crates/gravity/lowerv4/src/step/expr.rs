@@ -563,7 +563,7 @@ fn with_refs<T>(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &Row
 /// `[value, valid, err]` of `f` over the row; for a per-code expression whose read met a faulting or NULL entry (the
 /// `TABLE` raise bit, only where PG evaluates that root) the whole expression again over the rendered columns, cold, so
 /// its value, NULL and error are PG's. An error word that is a constant without the bit has no cold path and no join.
-fn emit3(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &RowVals, id: ExId, f: Emit3) -> [Value; 3] {
+fn emit3(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &RowVals, id: ExId, f: &Emit3<'_>) -> [Value; 3] {
     crate::admit::refusal::check_interrupts(node); // D231, D2909: each expression's emission is a cancel point
     let held = &env.placed(id).held;
     if held.len() >= 2 {
@@ -573,10 +573,10 @@ fn emit3(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &RowVals, i
     emit_row(b, env, node, row, id, f)
 }
 
-type Emit3 = fn(&Compiled<'_>, &mut FunctionBuilder<'_>, &RowRefs<'_>) -> Result<[Value; 3], EmitError>;
+type Emit3<'a> = dyn Fn(&Compiled<'_>, &mut FunctionBuilder<'_>, &RowRefs<'_>) -> Result<[Value; 3], EmitError> + 'a;
 
 /// `emit3` without the held result: every evaluation of it runs `f`.
-fn emit_row(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &RowVals, id: ExId, f: Emit3) -> [Value; 3] {
+fn emit_row(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &RowVals, id: ExId, f: &Emit3<'_>) -> [Value; 3] {
     let sites = crate::step::expr_ext::sites(b, env, node, row, id, value3);
     let fast = with_refs(b, env, node, row, id, false, &sites[..], |b, c, refs| f(c, b, refs)).unwrap_or_else(|e| shape(node, emit_what(e)));
     if plan_of(env, id).is_none() || b.const_of(fast[2]).is_some_and(|(_, e)| e & raise::bit(raise::TABLE) == 0) {
@@ -621,21 +621,29 @@ pub(crate) fn emit(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &
     (value, valid)
 }
 
+pub(crate) fn emit_shared(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &RowVals, id: ExId, calls: &[(gravity_expr::NodeId, gravity_expr::emit::SharedCall)]) -> (Value, Value) {
+    let [value, valid, err] = emit3(b, env, node, row, id, &|c, b, refs| {
+        c.emit_sharing(b, refs, c.root, calls).map(|l| [l.value, l.valid, l.err])
+    });
+    raise_if(b, env, row, err);
+    (value, valid)
+}
+
 /// `[value, valid, err]` of the expression over the row, the raise word not yet taken.
 fn value3(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &RowVals, id: ExId) -> [Value; 3] {
-    emit3(b, env, node, row, id, |c, b, refs| c.emit(b, refs).map(|l| [l.value, l.valid, l.err]))
+    emit3(b, env, node, row, id, &|c, b, refs| c.emit(b, refs).map(|l| [l.value, l.valid, l.err]))
 }
 
 /// The predicate over the row: true only when the value is true and not NULL.
 pub(crate) fn pred(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &RowVals, id: ExId) -> Value {
-    let [cond, valid, err] = emit3(b, env, node, row, id, |c, b, refs| c.emit_pred(b, refs).map(|p| [p.cond, p.valid, p.err]));
+    let [cond, valid, err] = emit3(b, env, node, row, id, &|c, b, refs| c.emit_pred(b, refs).map(|p| [p.cond, p.valid, p.err]));
     raise_if(b, env, row, err);
     b.int_bin(IntBinOp::And, cond, valid)
 }
 
 /// `pred` without the raise (road `mask.rows`, frame/mask_rows.rs): `(cond AND valid, err)`, the caller decides the row.
 pub(crate) fn pred_err(b: &mut FunctionBuilder<'_>, env: &mut Env, node: i32, row: &RowVals, id: ExId) -> (Value, Value) {
-    let [cond, valid, err] = emit3(b, env, node, row, id, |c, b, refs| c.emit_pred(b, refs).map(|p| [p.cond, p.valid, p.err]));
+    let [cond, valid, err] = emit3(b, env, node, row, id, &|c, b, refs| c.emit_pred(b, refs).map(|p| [p.cond, p.valid, p.err]));
     (b.int_bin(IntBinOp::And, cond, valid), err)
 }
 
