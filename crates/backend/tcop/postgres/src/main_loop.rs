@@ -568,12 +568,7 @@ fn dispatch_message<'mcx>(
         x if x == pqmsg::QUERY => {
             statement_start();
 
-            let query_string: &'mcx str = {
-                let s = pqformat::pq_getmsgstring(mcx, input_message)?;
-                let verified =
-                    matches!(s, pqformat::PqString::Borrowed(_)) && mbutils::client_to_server_verifies_utf8();
-                leak_str_in(mcx, s.as_bytes(), verified)?
-            };
+            let query_string = read_query_string(mcx, input_message)?;
             pqformat::pq_getmsgend(input_message)?;
 
             if walsender_seams::am_walsender() {
@@ -591,7 +586,7 @@ fn dispatch_message<'mcx>(
             statement_start();
 
             let stmt_name = extended_query::owned_msg_string(mcx, input_message)?;
-            let query_string = extended_query::owned_msg_string(mcx, input_message)?;
+            let query_string = read_query_string(mcx, input_message)?;
             let num_params = pqformat::pq_getmsgint(input_message, 2)? as usize;
             let mut param_types: PgVec<'_, types_core::Oid> = PgVec::new_in(mcx);
             param_types
@@ -604,7 +599,7 @@ fn dispatch_message<'mcx>(
 
             extended_query::exec_parse_message(
                 mcx,
-                query_string.as_str(),
+                query_string,
                 stmt_name.as_str(),
                 &param_types,
             )?;
@@ -787,11 +782,13 @@ fn dispatch_message<'mcx>(
     Ok(())
 }
 
-// `utf8_verified`: pg_client_to_server already verified these bytes as UTF-8 and handed them back unconverted
-// (mbutils::client_to_server_verifies_utf8), so the copy skips its own check (D4481).
-fn leak_str_in<'mcx>(mcx: Mcx<'mcx>, bytes: &[u8], utf8_verified: bool) -> PgResult<&'mcx str> {
+// Query and Parse both need the text after the message cursor advances.
+// Only unconverted, verified UTF-8 can skip a second validation (D4481).
+fn read_query_string<'mcx>(mcx: Mcx<'mcx>, msg: &mut StringInfo<'_>) -> PgResult<&'mcx str> {
+    let s = pqformat::pq_getmsgstring(mcx, msg)?;
+    let utf8_verified = matches!(s, pqformat::PqString::Borrowed(_)) && mbutils::client_to_server_verifies_utf8();
     let mut v: PgVec<'mcx, u8> = PgVec::new_in(mcx);
-    mcx::vec_append_bytes(&mut v, bytes)?;
+    mcx::vec_append_bytes(&mut v, s.as_bytes())?;
     let slice: &'mcx mut [u8] = v.leak();
     if utf8_verified {
         debug_assert!(core::str::from_utf8(slice).is_ok());

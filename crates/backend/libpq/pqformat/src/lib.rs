@@ -315,8 +315,8 @@ impl PqString<'_, '_> {
 fn scan_cstring_len(funcname: &'static str, msg: &StringInfo<'_>) -> PgResult<usize> {
     let bytes = msg.as_bytes();
     let cursor = msg.cursor;
-    match bytes.get(cursor..).and_then(|r| r.iter().position(|&b| b == 0)) {
-        Some(slen) => Ok(slen),
+    match bytes.get(cursor..).and_then(|r| core::ffi::CStr::from_bytes_until_nul(r).ok()) {
+        Some(s) => Ok(s.to_bytes().len()),
         None => Err(protocol_violation(funcname, "invalid string in message")),
     }
 }
