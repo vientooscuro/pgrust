@@ -326,7 +326,33 @@ impl<'g, 'p> Gx<'g, 'p> {
             }
             ps[root].ops.iter().any(|op| matches!(op, Op::Project(cols) if cols.len() >= 1 << (BUDGET - weight)))
         };
-        let shared = (weight >= BUDGET || (weight >= 2 && wide_page()))
+        // A unique LEFT nest without a post-join filter emits one row per
+        // input. A small, literal page cannot amortize compiling a second
+        // copy of the projections, even for a single lookup.
+        let short_lookup_page = || {
+            let Some(stmt) = self.graph.stmt else { return false };
+            if stmt.commandType != types_nodes::CmdType::CMD_SELECT || stmt.hasModifyingCTE
+                || !stmt.rowMarks.is_nil() || !stmt.planTree.is_some_and(|n| n.as_limit().is_some())
+            {
+                return false;
+            }
+            let mut bounded = false;
+            for op in ps[root].ops.iter().rev() {
+                match op {
+                    Op::Limit { count, offset, ties: None } if !bounded => {
+                        if !gravity_decompose::ops::page_rows(*count, *offset, false).is_some_and(|rows| rows <= 64) {
+                            return false;
+                        }
+                        bounded = true;
+                    }
+                    Op::Project(_) => {}
+                    Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT, unique: true, .. }) if bounded => return true,
+                    _ => return false,
+                }
+            }
+            false
+        };
+        let shared = (weight >= BUDGET || (weight >= 2 && (wide_page() || short_lookup_page())))
             && !ps.iter().any(|p| p.ops.iter().any(|op| matches!(op, Op::Write(w) if w.cmd == Cmd::Merge)));
         crate::memo::write(key, |m| m.shared_fills.push((root, shared))); // alloc: Program
         shared
