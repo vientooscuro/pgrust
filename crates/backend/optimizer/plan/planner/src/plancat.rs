@@ -1,7 +1,7 @@
 //! plancat.c slice: get_relation_info for plain heap relations with btree
 //! indexes, estimate_rel_size, has_unique_index, restriction_selectivity.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 use mcx::{slice_borrow_in, slice_in, vec_from_elem_in, Mcx, PgVec};
 use types_core::xact::TransactionIdPrecedes;
@@ -13,7 +13,6 @@ use types_rel::{NoLock, Relation, RELKIND_RELATION};
 use types_tuple::htup::FirstLowInvalidHeapAttributeNumber;
 use types_tuple::tupdesc::{ATTNULLABLE_UNKNOWN, ATTNULLABLE_VALID};
 
-use crate::relnode::{relids_singleton, relids_union};
 use crate::run::PlannerRun;
 
 const INDOPTION_DESC: i16 = 1 << 0;
@@ -82,7 +81,7 @@ pub fn get_relation_info<'mcx>(
         r.reltablespace = relation.rd_rel.reltablespace;
         debug_assert!(r.max_attr >= r.min_attr);
         let span = (r.max_attr - r.min_attr + 1) as usize;
-        r.attr_needed = PgVec::new_in(mcx);
+        r.attr_needed = mcx::pgvec_exact_in(mcx, span)?;
         for _ in 0..span {
             r.attr_needed.push(crate::relnode::relids_empty());
         }
@@ -96,9 +95,11 @@ pub fn get_relation_info<'mcx>(
             debug_assert!(attr.attnullability != ATTNULLABLE_UNKNOWN);
             if attr.attnullability == ATTNULLABLE_VALID {
                 debug_assert!(!attr.attisdropped);
-                let nn = relids_singleton(mcx, (i + 1) as u32);
-                let cur = crate::relnode::relids_take(&mut run.root.rel_mut(rel).notnullattnums);
-                run.root.rel_mut(rel).notnullattnums = relids_union(mcx, &cur, &nn);
+                types_pathnodes::relids::relids_add_member_mut(
+                    mcx,
+                    &mut run.root.rel_mut(rel).notnullattnums,
+                    (i + 1) as u32,
+                );
             }
         }
     }
@@ -137,6 +138,7 @@ pub fn get_relation_info<'mcx>(
             relcache_seams::relation_get_index_list::call(mcx, relation_object_id)?;
         let lmode = run.rte(varno as usize).rellockmode;
 
+        indexinfos = mcx::pgvec_exact_in(mcx, indexoidlist.len())?;
         for &indexoid in indexoidlist.iter() {
             let index_rel = indexam::index_open(mcx, indexoid, lmode)?;
             let ind = index_rel
@@ -200,17 +202,18 @@ pub fn get_relation_info<'mcx>(
                 indexam::index_close(index_rel, NoLock)?;
                 return Err(err);
             }
-            // canreturn spans all columns (plancat.c index_can_return loop);
-            // opfamily/opcintype are key-column-only. Each array is built at its
-            // exact length and frozen into the context (D4561 step 2).
+            // The immutable OID and flag slices each share one allocation.
+            // Within these two buffers, only collation and canreturn cover INCLUDE columns.
             let (ncols, nkeys) = (ncolumns as usize, nkeycolumns as usize);
+            let ordered = am_is_btree && !is_partitioned_index;
+            let width = ncols.saturating_add(nkeys.saturating_mul(2));
             let mut indexkeys = mcx::pgvec_exact_in(mcx, ncols)?;
-            let mut indexcollations = mcx::pgvec_exact_in(mcx, ncols)?;
-            let mut canreturn = mcx::pgvec_exact_in(mcx, ncols)?;
+            let mut oids = mcx::pgvec_exact_in(mcx, width)?;
+            let mut flags = mcx::pgvec_exact_in(mcx, if ordered { width } else { ncols })?;
             for i in 0..ncols {
                 indexkeys.push(ind.indkey[i] as i32);
-                indexcollations.push(index_rel.rd_indcollation.get(i).copied().unwrap_or(0));
-                canreturn.push(match am_kind {
+                oids.push(index_rel.rd_indcollation.get(i).copied().unwrap_or(0));
+                flags.push(match am_kind {
                     types_relscan::IndexAmKind::Btree => btcanreturn(),
                     types_relscan::IndexAmKind::Gist => {
                         gist::gistcanreturn(&index_rel, i as i32 + 1)
@@ -222,16 +225,18 @@ pub fn get_relation_info<'mcx>(
                 });
             }
             info.indexkeys = mcx::freeze(indexkeys);
-            info.indexcollations = mcx::freeze(indexcollations);
-            info.canreturn = mcx::freeze(canreturn);
-            let mut opfamily = mcx::pgvec_exact_in(mcx, nkeys)?;
-            let mut opcintype = mcx::pgvec_exact_in(mcx, nkeys)?;
-            for i in 0..nkeys {
-                opfamily.push(index_rel.rd_opfamily[i]);
-                opcintype.push(index_rel.rd_opcintype[i]);
+            oids.extend_from_slice(&index_rel.rd_opfamily[..nkeys]);
+            oids.extend_from_slice(&index_rel.rd_opcintype[..nkeys]);
+            let (collations, operators) = mcx::freeze(oids).split_at(ncols);
+            info.indexcollations = collations;
+            (info.opfamily, info.opcintype) = operators.split_at(nkeys);
+            if ordered {
+                let options = &index_rel.rd_indoption[..nkeys];
+                flags.extend(options.iter().map(|&v| v & INDOPTION_DESC != 0));
+                flags.extend(options.iter().map(|&v| v & INDOPTION_NULLS_FIRST != 0));
             }
-            info.opfamily = mcx::freeze(opfamily);
-            info.opcintype = mcx::freeze(opcintype);
+            let (canreturn, sort_flags) = mcx::freeze(flags).split_at(ncols);
+            info.canreturn = canreturn;
             info.relam = relam;
             // Per-AM IndexAmRoutine flags (bt/hash/gin/gist/brin handlers);
             // a partitioned index has no AM (C NULLifies these fields).
@@ -254,39 +259,33 @@ pub fn get_relation_info<'mcx>(
                 // amcanorder arm: a non-ordering AM leaves the sort vectors
                 // empty (C's NULL sortopfamily).
                 if am_is_btree {
-                    let mut sortopfamily = mcx::pgvec_exact_in(mcx, nkeys)?;
-                    let mut reverse_sort = mcx::pgvec_exact_in(mcx, nkeys)?;
-                    let mut nulls_first = mcx::pgvec_exact_in(mcx, nkeys)?;
-                    for i in 0..nkeys {
-                        let opt = index_rel.rd_indoption[i];
-                        sortopfamily.push(info.opfamily[i]);
-                        reverse_sort.push(opt & INDOPTION_DESC != 0);
-                        nulls_first.push(opt & INDOPTION_NULLS_FIRST != 0);
-                    }
-                    info.sortopfamily = mcx::freeze(sortopfamily);
-                    info.reverse_sort = mcx::freeze(reverse_sort);
-                    info.nulls_first = mcx::freeze(nulls_first);
+                    info.sortopfamily = info.opfamily;
+                    (info.reverse_sort, info.nulls_first) = sort_flags.split_at(nkeys);
                 }
             }
 
-            let exprs = execindexing::RelationGetIndexExpressions(mcx, &index_rel)?;
-            let mut indexprs = mcx::pgvec_exact_in(mcx, exprs.len())?;
-            for e in exprs.iter() {
-                if varno != 1 {
-                    change_var_nodes(e, varno as i32)?;
+            if ind.indexprs_src.is_some() {
+                let exprs = execindexing::RelationGetIndexExpressions(mcx, &index_rel)?;
+                let mut indexprs = mcx::pgvec_exact_in(mcx, exprs.len())?;
+                for e in exprs.iter() {
+                    if varno != 1 {
+                        change_var_nodes(e, varno as i32)?;
+                    }
+                    indexprs.push(run.intern_expr(e));
                 }
-                indexprs.push(run.intern_expr(e));
+                info.indexprs = mcx::freeze(indexprs);
             }
-            info.indexprs = mcx::freeze(indexprs);
-            let preds = execindexing::RelationGetIndexPredicate(mcx, &index_rel)?;
-            let mut indpred = mcx::pgvec_exact_in(mcx, preds.len())?;
-            for e in preds.iter() {
-                if varno != 1 {
-                    change_var_nodes(e, varno as i32)?;
+            if ind.indpred_src.is_some() {
+                let preds = execindexing::RelationGetIndexPredicate(mcx, &index_rel)?;
+                let mut indpred = mcx::pgvec_exact_in(mcx, preds.len())?;
+                for e in preds.iter() {
+                    if varno != 1 {
+                        change_var_nodes(e, varno as i32)?;
+                    }
+                    indpred.push(run.intern_expr(e));
                 }
-                indpred.push(run.intern_expr(e));
+                info.indpred = mcx::freeze(indpred);
             }
-            info.indpred = mcx::freeze(indpred);
 
             // build_index_tlist (plancat.c); system attrs are unreachable in
             // an index key.
@@ -317,12 +316,9 @@ pub fn get_relation_info<'mcx>(
             info.indextlist = mcx::freeze(indextlist);
             check_index_expressions_consumed(indexpr_next, info.indexprs.len())?;
 
-            info.indrestrictinfo = RefCell::new(PgVec::new_in(mcx));
-            info.predOK = Cell::new(false);
             info.unique = ind.indisunique;
             info.nullsnotdistinct = ind.indnullsnotdistinct;
             info.immediate = ind.indimmediate;
-            info.hypothetical = false;
 
             if is_partitioned_index {
                 info.pages = 0;
@@ -349,8 +345,10 @@ pub fn get_relation_info<'mcx>(
                 });
             }
             indexam::index_close(index_rel, NoLock)?;
-            indexinfos.insert(0, &*mcx::forget_box_in(mcx, info)?);
+            indexinfos.push(&*mcx::forget_box_in(mcx, info)?);
         }
+        // Reverse once to preserve lcons order without shifting every prior index.
+        indexinfos.reverse();
     }
     run.root.rel_mut(rel).indexlist = indexinfos;
 

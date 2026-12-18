@@ -411,7 +411,7 @@ seam_core::seam!(
         run: &'a mut PlannerRun<'mcx>,
         index: &'a IndexOptInfo<'mcx>,
         scandir: ScanDirection,
-    ) -> PgResult<mcx::PgVec<'mcx, PathKey>>
+    ) -> PgResult<Option<mcx::PgVec<'mcx, PathKey>>>
 );
 
 seam_core::seam!(

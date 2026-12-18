@@ -3,6 +3,8 @@
 
 use fp_contract::fmadd;
 use datum::Datum;
+
+mod slot_compare;
 use syscache_seams::{PgStatisticBundle, PgStatisticSlotData};
 use types_core::Oid;
 use types_error::PgResult;
@@ -149,6 +151,9 @@ pub(crate) fn op_test(
     varonleft: bool,
 ) -> PgResult<bool> {
     let (a0, a1) = if varonleft { (slot_value, constval) } else { (constval, slot_value) };
+    if let Some(value) = slot_compare::compare(opproc, a0, a1) {
+        return Ok(value);
+    }
     Ok(types_fmgr::function_call2_coll_in(opproc, collation, mcx, a0, a1)?.as_bool())
 }
 
@@ -164,6 +169,9 @@ pub(crate) fn op_test_raw(
     varonleft: bool,
 ) -> PgResult<bool> {
     let (a0, a1) = if varonleft { (slot_value, constval) } else { (constval, slot_value) };
+    if let Some(value) = slot_compare::compare(opproc, a0, a1) {
+        return Ok(value);
+    }
     let mut fcinfo = types_fmgr::LocalFcinfo::<2>::fresh(collation);
     // SAFETY: `mcx` outlives this single call.
     unsafe { fcinfo.set_result_mcx(mcx) };
@@ -5058,11 +5066,11 @@ fn get_stats_slot_range(
         match range {
             None => *range = Some((v, v)),
             Some((tmin, tmax)) => {
-                if types_fmgr::function_call2_coll_in(opproc, collation, smcx, v, *tmin)?.as_bool()
+                if op_test(smcx, opproc, collation, v, *tmin, true)?
                 {
                     *tmin = v;
                 }
-                if types_fmgr::function_call2_coll_in(opproc, collation, smcx, *tmax, v)?.as_bool()
+                if op_test(smcx, opproc, collation, *tmax, v, true)?
                 {
                     *tmax = v;
                 }

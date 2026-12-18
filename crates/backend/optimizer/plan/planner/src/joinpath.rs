@@ -699,6 +699,9 @@ fn match_unsorted_outer<'mcx>(
         }
     }
 
+    // Reuse only the inner rescan estimate across alternative outer orders.
+    // A long list still gets the same paths and the usual uncached costing.
+    let mut estimates = [crate::costsize::MemoRescan::default(); 4];
     // the outer and inner rels' lists are read in place, as C does: the paths made here go to joinrel's lists
     for k in 0..run.root.rel(outerrel).pathlist.len() {
         let mut outerpath = run.root.rel(outerrel).pathlist[k];
@@ -719,11 +722,11 @@ fn match_unsorted_outer<'mcx>(
         let merge_pathkeys = build_join_pathkeys(run, joinrel, jointype, &outer_pathkeys)?;
         if save_jointype == JOIN_UNIQUE_INNER {
             let ict = inner_cheapest_total.expect("checked above");
-            try_nestloop_path(run, joinrel, outerpath, ict, &merge_pathkeys, jointype, inner_unique, sjinfo, restrictlist, param_source_rels, semifactors)?;
+            try_nestloop_path(run, joinrel, outerpath, ict, &merge_pathkeys, jointype, inner_unique, sjinfo, restrictlist, param_source_rels, semifactors, None)?;
         } else if nestjoin_ok {
             for c in 0..run.root.rel(innerrel).cheapest_parameterized_paths.len() {
                 let innerpath = run.root.rel(innerrel).cheapest_parameterized_paths[c];
-                try_nestloop_path(run, joinrel, outerpath, innerpath, &merge_pathkeys, jointype, inner_unique, sjinfo, restrictlist, param_source_rels, semifactors)?;
+                try_nestloop_path(run, joinrel, outerpath, innerpath, &merge_pathkeys, jointype, inner_unique, sjinfo, restrictlist, param_source_rels, semifactors, None)?;
                 if let Some(mpath) = get_memoize_path(
                     run,
                     innerrel,
@@ -734,11 +737,11 @@ fn match_unsorted_outer<'mcx>(
                     inner_unique,
                     restrictlist,
                 )? {
-                    try_nestloop_path(run, joinrel, outerpath, mpath, &merge_pathkeys, jointype, inner_unique, sjinfo, restrictlist, param_source_rels, semifactors)?;
+                    try_nestloop_path(run, joinrel, outerpath, mpath, &merge_pathkeys, jointype, inner_unique, sjinfo, restrictlist, param_source_rels, semifactors, estimates.get_mut(c))?;
                 }
             }
             if let Some(mp) = matpath {
-                try_nestloop_path(run, joinrel, outerpath, mp, &merge_pathkeys, jointype, inner_unique, sjinfo, restrictlist, param_source_rels, semifactors)?;
+                try_nestloop_path(run, joinrel, outerpath, mp, &merge_pathkeys, jointype, inner_unique, sjinfo, restrictlist, param_source_rels, semifactors, None)?;
             }
         }
         if save_jointype == JOIN_UNIQUE_OUTER {
@@ -1097,12 +1100,10 @@ fn paraminfo_get_equal_hashops<'mcx>(
     let mut operators: PgVec<'mcx, u32> = PgVec::new_in(mcx);
     let mut binary_mode = false;
 
-    let ppi_clauses: PgVec<'mcx, RinfoId> =
-        match &run.root.path(inner_path).base().param_info {
-            Some(pi) => crate::relnode::pgvec_clone_shallow(mcx, &pi.ppi_clauses),
-            None => PgVec::new_in(mcx),
-        };
-    for &rid in ppi_clauses.iter() {
+    let nclauses = run.root.path(inner_path).base().param_info.as_ref()
+        .map_or(0, |pi| pi.ppi_clauses.len());
+    for i in 0..nclauses {
+        let rid = run.root.path(inner_path).base().param_info.as_ref().expect("counted").ppi_clauses[i];
         let clause = *run.root.expr_node(run.root.rinfo(rid).clause);
         let Some(opexpr) = clause.as_op_expr().filter(|o| o.args.len() == 2) else {
             return Ok(None);
@@ -1178,9 +1179,11 @@ fn get_memoize_path<'mcx>(
     if run.root.rel(run.root.path(outer_path).base().parent).rows < 2.0 {
         return Ok(None);
     }
-    let ph_lateral_vars = {
+    let ph_lateral_vars = if run.root.hasLateralRTEs && !run.root.placeholder_list.is_empty() {
         let inner_relids = crate::relnode::relids_copy(run.mcx, &run.root.rel(innerrel).relids);
         extract_lateral_vars_from_phvs(run, &inner_relids)?
+    } else {
+        PgVec::new_in(run.mcx)
     };
     let has_ppi_clauses = run
         .root
@@ -1204,14 +1207,11 @@ fn get_memoize_path<'mcx>(
     // Unique joins skip to the next outer tuple on the first match; singlerow
     // caching only works when the whole join condition is parameterized.
     if inner_unique {
-        let serials = {
-            let Some(pi) = &run.root.path(inner_path).base().param_info else {
-                return Ok(None);
-            };
-            crate::relnode::relids_copy(run.mcx, &pi.ppi_serials)
+        let Some(pi) = &run.root.path(inner_path).base().param_info else {
+            return Ok(None);
         };
         for &rid in restrictlist {
-            if !crate::relnode::relids_is_member(run.root.rinfo(rid).rinfo_serial, &serials) {
+            if !crate::relnode::relids_is_member(run.root.rinfo(rid).rinfo_serial, &pi.ppi_serials) {
                 return Ok(None);
             }
         }
@@ -1293,6 +1293,7 @@ fn try_nestloop_path<'mcx>(
     restrictlist: &[RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
+    estimate: Option<&mut crate::costsize::MemoRescan>,
 ) -> PgResult<()> {
     use crate::relnode::{
         relids_copy, relids_difference, relids_is_empty, relids_is_member, relids_is_subset,
@@ -1325,6 +1326,8 @@ fn try_nestloop_path<'mcx>(
         debug_assert!(!relids_overlap(outer_paramrels, innerrelids));
         let required_outer = if relids_is_empty(inner_paramrels) {
             relids_copy(mcx, outer_paramrels)
+        } else if relids_is_empty(outer_paramrels) && relids_is_subset(inner_paramrels, outerrelids) {
+            crate::relnode::relids_empty()
         } else {
             let u = relids_union(mcx, outer_paramrels, inner_paramrels);
             let d = relids_difference(mcx, &u, outerrelids);
@@ -1358,7 +1361,9 @@ fn try_nestloop_path<'mcx>(
         }
     }
 
-    let workspace = initial_cost_nestloop(run, jointype, inner_unique, outer_path, inner_path)?;
+    let workspace = crate::costsize::initial_cost_nestloop_cached(
+        run, jointype, inner_unique, outer_path, inner_path, estimate,
+    )?;
 
     if add_path_precheck(run, joinrel, workspace.disabled_nodes, workspace.startup_cost, workspace.total_cost, pathkeys, &required_outer) {
         let path = create_nestloop_path(

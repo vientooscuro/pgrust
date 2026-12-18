@@ -43,6 +43,7 @@ struct MemoBlock<'mcx> {
     aclmask: core::cell::RefCell<PgMemoMap<'mcx, (Oid, Oid, u64, bool), u64>>,
     amop_by_op: core::cell::RefCell<PgMemoMap<'mcx, (Oid, u8, Oid), Option<PgAmopShape>>>,
     amop_member: core::cell::RefCell<PgMemoMap<'mcx, (Oid, Oid, Oid, i16), Oid>>,
+    last_sort_eq: core::cell::Cell<Option<(Oid, Oid, Oid)>>,
     amop_members: core::cell::RefCell<
         PgMemoMap<'mcx, Oid, &'mcx PgVec<'mcx, PgAmopMemberShape>>,
     >,
@@ -52,7 +53,7 @@ struct MemoBlock<'mcx> {
 // Arena-leaked via forget_box_in: drop glue never runs; every member is
 // arena-backed or Copy, so the run's arena reset reclaims everything.
 mcx::forget_safe_struct!(
-    MemoBlock<'_> { op_shape, aclmask, amop_by_op, amop_member, amop_members, mergejoin_opfamilies },
+    MemoBlock<'_> { op_shape, aclmask, amop_by_op, amop_member, last_sort_eq, amop_members, mergejoin_opfamilies },
 );
 
 fn memos<'mcx>(run: &PlannerRun<'mcx>) -> PgResult<&'mcx MemoBlock<'mcx>> {
@@ -69,6 +70,7 @@ fn memos<'mcx>(run: &PlannerRun<'mcx>) -> PgResult<&'mcx MemoBlock<'mcx>> {
             aclmask: core::cell::RefCell::new(PgMemoMap::new_in(run.mcx)),
             amop_by_op: core::cell::RefCell::new(PgMemoMap::new_in(run.mcx)),
             amop_member: core::cell::RefCell::new(PgMemoMap::new_in(run.mcx)),
+            last_sort_eq: core::cell::Cell::new(None),
             amop_members: core::cell::RefCell::new(PgMemoMap::new_in(run.mcx)),
             mergejoin_opfamilies: core::cell::RefCell::new(PgMemoMap::new_in(run.mcx)),
         },
@@ -201,6 +203,31 @@ pub fn get_op_opfamily_strategy(
         Some(amop) => amop.amopstrategy as i32,
         None => 0,
     })
+}
+
+/// Forward and backward index paths usually ask for the same equality
+/// operator. Retain only the last built-in pair in this planner run. EC
+/// membership, collation and direction are resolved anew for each path.
+pub fn sort_equality_op(run: &PlannerRun<'_>, family: Oid, input: Oid) -> PgResult<Oid> {
+    use types_core::catalog::FirstUnpinnedObjectId;
+
+    let resolve = || {
+        crate::amop::get_opfamily_member_for_cmptype(family, input, input, crate::COMPARE_EQ)
+    };
+    if amop_memo_disabled() || family >= FirstUnpinnedObjectId || input >= FirstUnpinnedObjectId {
+        return resolve();
+    }
+    let last = &memos(run)?.last_sort_eq;
+    if let Some((of, ty, op)) = last.get() {
+        if of == family && ty == input {
+            return Ok(op);
+        }
+    }
+    let op = resolve()?;
+    if op != InvalidOid && op < FirstUnpinnedObjectId {
+        last.set(Some((family, input, op)));
+    }
+    Ok(op)
 }
 
 pub fn get_opfamily_member(

@@ -27,7 +27,11 @@ fn lookup_chain<'mcx>(
     inputs: &[RelId],
 ) -> PgResult<Option<RelId>> {
     let root = &run.root;
-    if inputs.len() < 5
+    if inputs.len() < 3
+        // A small range can be cheaper to join as a unit than to probe
+        // one row at a time. Keep full enumeration for these short trees.
+        || (inputs.len() < 5 && root.rel(inputs[0]).rows > 1.0
+            && root.rel(inputs[0]).rows < root.limit_tuples)
         || root.limit_tuples <= 0.0
         || root.limit_tuples > 256.0
         || root.join_info_list.len() < inputs.len() - 1

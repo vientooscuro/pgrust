@@ -3821,7 +3821,60 @@ pub fn initial_cost_nestloop(
     outer_path: PathId,
     inner_path: PathId,
 ) -> PgResult<JoinCostWorkspace> {
-    let (inner_rescan_start, inner_rescan_total) = cost_rescan(run, inner_path)?;
+    initial_cost_nestloop_cached(run, jointype, inner_unique, outer_path, inner_path, None)
+}
+
+// Local to match_unsorted_outer. Index path inputs and relation statistics
+// are fixed there, but the expected probe count may change with the outer.
+#[derive(Clone, Copy, Default)]
+pub struct MemoRescan {
+    prior: Option<(PathId, u64, NodeId)>,
+    entries: u32,
+    costs: (f64, f64),
+}
+
+impl MemoRescan {
+    fn estimate(&mut self, run: &mut PlannerRun<'_>, path: PathId) -> PgResult<(f64, f64)> {
+        let (index, calls, expr) = match run.root.path(path) {
+            PathNode::MemoizePath(mp) if mp.param_exprs.len() == 1 =>
+                (mp.subpath.expect("Memoize subpath"), mp.calls.to_bits(), mp.param_exprs[0]),
+            _ => return cost_rescan(run, path),
+        };
+        let key = *run.root.expr_node(expr);
+        if !matches!(run.root.path(index), PathNode::IndexPath(_))
+            || !key.as_var().is_some_and(|v| {
+                v.varlevelsup == 0 && v.varattno > 0 && v.varnullingrels.is_empty()
+            })
+        {
+            return cost_rescan(run, path);
+        }
+        if let Some((last, probes, old)) = self.prior {
+            if index == last && calls == probes && types_nodes::equal(*run.root.expr_node(old), key) {
+                let PathNode::MemoizePath(mp) = run.root.path_mut(path) else { unreachable!() };
+                mp.est_entries = self.entries;
+                return Ok(self.costs);
+            }
+        }
+        self.costs = cost_rescan(run, path)?;
+        let PathNode::MemoizePath(mp) = run.root.path(path) else { unreachable!() };
+        self.entries = mp.est_entries;
+        self.prior = Some((index, calls, expr));
+        Ok(self.costs)
+    }
+}
+
+pub fn initial_cost_nestloop_cached(
+    run: &mut PlannerRun<'_>,
+    jointype: u32,
+    inner_unique: bool,
+    outer_path: PathId,
+    inner_path: PathId,
+    estimate: Option<&mut MemoRescan>,
+) -> PgResult<JoinCostWorkspace> {
+    let (inner_rescan_start, inner_rescan_total) = match estimate {
+        Some(slot) => slot.estimate(run, inner_path)?,
+        None => cost_rescan(run, inner_path)?,
+    };
     let outer = run.root.path(outer_path).base();
     let inner = run.root.path(inner_path).base();
     let mut disabled_nodes = if gucs::enable_nestloop() { 0 } else { 1 };

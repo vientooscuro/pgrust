@@ -1,6 +1,8 @@
 //! indxpath.c: index path generation over restriction, join, and
 //! EC-derived clauses; SAOP/boolean/RowCompare matching included.
 
+mod unused;
+
 use mcx::PgVec;
 use types_error::PgResult;
 use types_nodes::{Node, NodeTag};
@@ -24,6 +26,19 @@ impl<'mcx> IndexClauseSet<'mcx> {
         IndexClauseSet {
             nonempty: false,
             indexclauses,
+        }
+    }
+
+    fn reset(&mut self, mcx: mcx::Mcx<'mcx>, ncols: usize) {
+        self.indexclauses.truncate(ncols);
+        if self.nonempty {
+            for column in self.indexclauses.iter_mut() {
+                column.clear();
+            }
+            self.nonempty = false;
+        }
+        for _ in self.indexclauses.len()..ncols {
+            self.indexclauses.push(PgVec::new_in(mcx));
         }
     }
 }
@@ -157,13 +172,24 @@ pub fn create_index_paths<'mcx>(run: &mut PlannerRun<'mcx>, rel: RelId) -> PgRes
     let mut bitindexpaths: PgVec<'mcx, PathId> = PgVec::new_in(mcx);
     let mut bitjoinpaths: PgVec<'mcx, PathId> = PgVec::new_in(mcx);
     let mut joinorclauses: PgVec<'mcx, RinfoId> = PgVec::new_in(mcx);
+    // Each emitted path owns its clauses. Reuse only the scratch lists for
+    // restriction, join and EC matches across indexes of this relation.
+    let mut rclauseset = IndexClauseSet::new(mcx, 0);
+    let mut jclauseset = IndexClauseSet::new(mcx, 0);
+    let mut eclauseset = IndexClauseSet::new(mcx, 0);
+    let columns = unused::Columns::for_rel(run, rel);
     let nindexes = run.root.rel(rel).indexlist.len();
     for idx in 0..nindexes {
         let index = run.root.rel(rel).indexlist[idx];
         if !index.indpred.is_empty() && !index.predOK.get() {
             continue;
         }
-        let mut rclauseset = IndexClauseSet::new(mcx, index.nkeycolumns as usize);
+        if let Some(keys) = &columns {
+            if keys.unused(run, rel, index)? {
+                continue;
+            }
+        }
+        rclauseset.reset(mcx, index.nkeycolumns as usize);
         match_restriction_clauses_to_index(run, &index, &mut rclauseset)?;
         get_index_paths(run, rel, &index, &rclauseset, &mut bitindexpaths)?;
 
@@ -174,10 +200,10 @@ pub fn create_index_paths<'mcx>(run: &mut PlannerRun<'mcx>, rel: RelId) -> PgRes
         }
 
         // "Loose" join clauses not absorbed into ECs.
-        let mut jclauseset = IndexClauseSet::new(mcx, index.nkeycolumns as usize);
+        jclauseset.reset(mcx, index.nkeycolumns as usize);
         match_join_clauses_to_index(run, rel, &index, &mut jclauseset, &mut joinorclauses)?;
 
-        let mut eclauseset = IndexClauseSet::new(mcx, index.nkeycolumns as usize);
+        eclauseset.reset(mcx, index.nkeycolumns as usize);
         match_eclass_clauses_to_index(run, &index, &mut eclauseset)?;
 
         if jclauseset.nonempty || eclauseset.nonempty {
@@ -585,8 +611,8 @@ fn match_join_clauses_to_index<'mcx>(
     clauseset: &mut IndexClauseSet<'mcx>,
     joinorclauses: &mut PgVec<'mcx, RinfoId>,
 ) -> PgResult<()> {
-    let joininfo = types_pathnodes::relids::pgvec_clone_shallow(run.mcx, &run.root.rel(rel).joininfo);
-    for &rid in joininfo.iter() {
+    for i in 0..run.root.rel(rel).joininfo.len() {
+        let rid = run.root.rel(rel).joininfo[i];
         if !join_clause_is_movable_to(run, rid, rel) {
             continue;
         }
@@ -660,8 +686,7 @@ fn match_restriction_clauses_to_index<'mcx>(
     index: &IndexOptInfo<'mcx>,
     clauseset: &mut IndexClauseSet<'mcx>,
 ) -> PgResult<()> {
-    let clauses = index.indrestrictinfo.borrow().clone();
-    for &rinfo in clauses.iter() {
+    for &rinfo in index.indrestrictinfo.borrow().iter() {
         match_clause_to_index(run, rinfo, index, clauseset)?;
     }
     Ok(())
@@ -1909,6 +1934,7 @@ fn build_index_paths<'mcx>(
     let index_is_ordered = !index.sortopfamily.is_empty();
     let mut orderbyclauses: PgVec<'mcx, types_pathnodes::NodeId> = PgVec::new_in(mcx);
     let mut orderbyclausecols: PgVec<'mcx, i32> = PgVec::new_in(mcx);
+    let mut missing_lead = false;
     let useful_pathkeys: PgVec<'mcx, types_pathnodes::PathKey> =
         if index_is_ordered && pathkeys_possibly_useful {
             let index_pathkeys = planner_seams::build_index_pathkeys::call(
@@ -1916,7 +1942,12 @@ fn build_index_paths<'mcx>(
                 index,
                 types_pathnodes::ForwardScanDirection,
             )?;
-            planner_seams::truncate_useless_pathkeys::call(run, rel, &index_pathkeys)?
+            if let Some(keys) = index_pathkeys {
+                planner_seams::truncate_useless_pathkeys::call(run, rel, &keys)?
+            } else {
+                missing_lead = true;
+                PgVec::new_in(mcx)
+            }
         } else if index.amcanorderbyop && pathkeys_possibly_useful {
             // A prefix match of query_pathkeys still allows incremental sort
             // over the partially sorted output (C build_index_paths step 2).
@@ -2012,14 +2043,20 @@ fn build_index_paths<'mcx>(
                 pathnode::add_partial_path(run, rel, ipath);
             }
         }
+    } else if missing_lead {
+        // No path was costed or added. The same leading key still lacks
+        // an EC, so reversing sort direction cannot produce pathkeys.
+        return Ok(result);
     }
 
     if backward_arm {
-        let index_pathkeys = planner_seams::build_index_pathkeys::call(
+        let Some(index_pathkeys) = planner_seams::build_index_pathkeys::call(
             run,
             index,
             types_pathnodes::BackwardScanDirection,
-        )?;
+        )? else {
+            return Ok(result);
+        };
         let useful_pathkeys =
             planner_seams::truncate_useless_pathkeys::call(run, rel, &index_pathkeys)?;
         if !useful_pathkeys.is_empty() {
@@ -2082,53 +2119,35 @@ fn check_index_only(run: &PlannerRun<'_>, rel: RelId, index: &IndexOptInfo<'_>) 
     // checked against returnable index columns.
     // C reads the reltarget, not attr_needed: attr_needed is never computed
     // for inheritance child rels.
+    use nodes_core::NodeWalker;
     let r = run.root.rel(rel);
-    let mut needed: mcx::PgVec<'_, i16> = mcx::PgVec::new_in(run.mcx);
+    let mut coverage = Coverage { relid: r.relid as i32, index, covered: true };
     let target = r.pathtarget_id.expect("baserel has a reltarget");
-    let exprs =
-        types_pathnodes::relids::pgvec_clone_shallow(run.mcx, &run.root.pathtarget(target).exprs);
-    let relid = r.relid as i32;
-    for &eid in exprs.iter() {
-        collect_varattnos(run, *run.root.expr_node(eid), relid, &mut needed);
+    for &eid in run.root.pathtarget(target).exprs.iter() {
+        coverage.visit(*run.root.expr_node(eid)).expect("index coverage walk is infallible");
     }
-    let r = run.root.rel(rel);
     for &rid in index.indrestrictinfo.borrow().iter() {
         let clause = *run.root.expr_node(run.root.rinfo(rid).clause);
-        collect_varattnos(run, clause, r.relid as i32, &mut needed);
+        coverage.visit(clause).expect("index coverage walk is infallible");
     }
-    needed.sort_unstable();
-    needed.dedup();
-
-    for attno in needed {
-        if attno == 0 {
-            return false;
-        }
-        let mut found = false;
-        for c in 0..index.ncolumns as usize {
-            if index.indexkeys[c] == attno as i32 && index.canreturn[c] {
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return false;
-        }
-    }
-    true
+    coverage.covered
 }
 
-// pull_varattnos_walker (var.c) over a flat attno vec instead of a Bitmapset
-// (check_index_only sorts/dedups after the walk).
-struct CollectVarattnos<'a, 'v> {
+// Coverage is a conjunction. Repeated references need no deduplication.
+// Keep walking after an uncovered column for the usual stack checks.
+struct Coverage<'a, 'm> {
     relid: i32,
-    out: &'a mut mcx::PgVec<'v, i16>,
+    index: &'a IndexOptInfo<'m>,
+    covered: bool,
 }
 
-impl<'mcx> nodes_core::NodeWalker<'mcx> for CollectVarattnos<'_, '_> {
-    fn visit(&mut self, node: Node<'mcx>) -> types_error::PgResult<bool> {
+impl<'m> nodes_core::NodeWalker<'m> for Coverage<'_, '_> {
+    fn visit(&mut self, node: Node<'m>) -> types_error::PgResult<bool> {
         if let Some(v) = node.as_var() {
-            if v.varno == self.relid && v.varlevelsup == 0 {
-                self.out.push(v.varattno);
+            if self.covered && v.varno == self.relid && v.varlevelsup == 0 {
+                self.covered = v.varattno != 0 && (0..self.index.ncolumns as usize).any(|c| {
+                    self.index.indexkeys[c] == v.varattno as i32 && self.index.canreturn[c]
+                });
             }
             return Ok(false);
         }
@@ -2138,17 +2157,6 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for CollectVarattnos<'_, '_> {
         );
         nodes_core::expression_tree_walker(node, self)
     }
-}
-
-fn collect_varattnos(
-    _run: &PlannerRun<'_>,
-    node: Node<'_>,
-    relid: i32,
-    out: &mut mcx::PgVec<'_, i16>,
-) {
-    use nodes_core::NodeWalker;
-    let mut w = CollectVarattnos { relid, out };
-    w.visit(node).expect("collect_varattnos walk is infallible");
 }
 
 // Sub-RestrictInfo for one OR arm. C divergence: make_restrictinfo here never

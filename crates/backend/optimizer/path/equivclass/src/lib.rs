@@ -1932,9 +1932,7 @@ where
 
         let rel_relids = relids_copy(mcx, &run.root.rel(rel).relids);
         let mut cur_em: Option<EmId> = None;
-        let candidates = ec_members_for_relids(run, cur_ec, &rel_relids);
-        for m in 0..candidates.len() {
-            let em_id = candidates[m];
+        for em_id in ec_members_iter(run, cur_ec, &rel_relids) {
             if relids_equal(&run.root.em(em_id).em_relids, &rel_relids)
                 && callback(run, rel, cur_ec, em_id)?
             {

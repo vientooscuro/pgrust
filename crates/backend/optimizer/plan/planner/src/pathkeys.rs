@@ -295,9 +295,7 @@ fn make_pathkey_from_sortinfo<'mcx>(
     create_it: bool,
 ) -> PgResult<Option<PathKey>> {
     let cmptype = if reverse_sort { COMPARE_GT } else { COMPARE_LT };
-    let equality_op = lsyscache::amop::get_opfamily_member_for_cmptype(
-        opfamily, opcintype, opcintype, COMPARE_EQ,
-    )?;
+    let equality_op = lsyscache::run_memo::sort_equality_op(run, opfamily, opcintype)?;
     if equality_op == 0 {
         return Err(Box::new(types_error::PgError::error(format!(
             "missing operator {COMPARE_EQ}({opcintype},{opcintype}) in opfamily {opfamily}"
@@ -373,15 +371,17 @@ pub fn make_pathkey_from_sortinfo_existing<'mcx>(
 }
 
 // build_index_pathkeys (pathkeys.c): key columns of an ordered (btree) index;
-// caller runs truncate_useless_pathkeys.
+// caller runs truncate_useless_pathkeys. None means the first plain key
+// has no EC in either direction. Some(empty) can have side effects such as
+// registering a canonical pathkey for a constant EC.
 pub fn build_index_pathkeys<'mcx>(
     run: &mut PlannerRun<'mcx>,
     index: &types_pathnodes::IndexOptInfo<'mcx>,
     scandir: types_pathnodes::ScanDirection,
-) -> PgResult<PgVec<'mcx, PathKey>> {
+) -> PgResult<Option<PgVec<'mcx, PathKey>>> {
     let mut retval: PgVec<'mcx, PathKey> = PgVec::new_in(run.mcx);
     if index.sortopfamily.is_empty() {
-        return Ok(retval);
+        return Ok(Some(retval));
     }
     for i in 0..index.nkeycolumns as usize {
         let indexkey = *run.root.expr_node(index.indextlist[i]);
@@ -420,11 +420,20 @@ pub fn build_index_pathkeys<'mcx>(
                 if crate::indxpath::indexcol_is_bool_constant_for_query(run, index, i)? {
                     continue;
                 }
+                if i == 0
+                    && index.relam == types_core::BTREE_AM_OID
+                    && index.indexkeys[0] > 0
+                    && index.sortopfamily[0] < types_core::catalog::FirstUnpinnedObjectId
+                    && index.opcintype[0] < types_core::catalog::FirstUnpinnedObjectId
+                    && index.opcintype[0] != types_core::catalog::BOOLOID
+                {
+                    return Ok(None);
+                }
                 break;
             }
         }
     }
-    Ok(retval)
+    Ok(Some(retval))
 }
 
 // build_partition_pathkeys (pathkeys.c): ordering induced by the partition
@@ -1088,9 +1097,8 @@ fn pathkeys_useful_for_merging(
         {
             matched = true;
         } else {
-            let joininfo =
-                crate::relnode::pgvec_clone_shallow(run.mcx, &run.root.rel(rel).joininfo);
-            for &rid in joininfo.iter() {
+            for i in 0..run.root.rel(rel).joininfo.len() {
+                let rid = run.root.rel(rel).joininfo[i];
                 if run.root.rinfo(rid).mergeopfamilies.is_empty() {
                     continue;
                 }

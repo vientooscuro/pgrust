@@ -390,14 +390,17 @@ pub(crate) fn scan_pg_index_shapes<'mcx>(
     let mut out: PgVec<'mcx, PgIndexListShape> = PgVec::new_in(mcx);
     while let Some(tup) = genam::systable_getnext(smcx, &mut scan)? {
         let td = rel.descr();
+        // indkey is the first variable-length attribute. Keep the ordinary
+        // missing-column and null checks on any incomplete prefix.
+        let row = crate::CatalogRow::new(td, tup, Anum_pg_index_indkey - 1);
         let shape = PgIndexListShape {
-            indexrelid: req(td, tup, Anum_pg_index_indexrelid)?.as_oid(),
-            indislive: req(td, tup, Anum_pg_index_indislive)?.as_bool(),
-            indisunique: req(td, tup, Anum_pg_index_indisunique)?.as_bool(),
-            indisprimary: req(td, tup, Anum_pg_index_indisprimary)?.as_bool(),
-            indimmediate: req(td, tup, Anum_pg_index_indimmediate)?.as_bool(),
-            indisvalid: req(td, tup, Anum_pg_index_indisvalid)?.as_bool(),
-            indisreplident: req(td, tup, Anum_pg_index_indisreplident)?.as_bool(),
+            indexrelid: row.req(Anum_pg_index_indexrelid)?.as_oid(),
+            indislive: row.req(Anum_pg_index_indislive)?.as_bool(),
+            indisunique: row.req(Anum_pg_index_indisunique)?.as_bool(),
+            indisprimary: row.req(Anum_pg_index_indisprimary)?.as_bool(),
+            indimmediate: row.req(Anum_pg_index_indimmediate)?.as_bool(),
+            indisvalid: row.req(Anum_pg_index_indisvalid)?.as_bool(),
+            indisreplident: row.req(Anum_pg_index_indisreplident)?.as_bool(),
             has_indpred: !crate::getattr(td, tup, Anum_pg_index_indpred).1,
         };
         if shape.indislive && shape.indisvalid {
