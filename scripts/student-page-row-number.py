@@ -2,6 +2,45 @@
 import psycopg
 
 
+def check_numeric(db):
+    db.execute("begin")
+    try:
+        db.execute("set local work_mem = '64kB'")
+        db.execute("set local max_parallel_workers_per_gather = 0")
+        db.execute("create temporary table prices(i int, price numeric, label text)")
+        db.execute("""
+            insert into prices
+            select i, case i%8 when 0 then null when 1 then '-Infinity'::numeric
+                            when 2 then -1.25 when 3 then -1.250 when 4 then 2.5
+                            when 5 then 'Infinity'::numeric when 6 then 'NaN'::numeric else 2.50 end,
+                   repeat(i::text, 40)
+            from generate_series(1,1600) g(i)
+        """)
+        db.execute("analyze prices")
+        query = """select i,price,label,row_number() over(order by price desc nulls last,i)
+                   from prices order by price desc nulls last,i"""
+        plan = db.execute("explain (analyze, timing off, summary off, buffers, format json) " + query).fetchone()[0][0]["Plan"]
+        assert plan["Node Type"] == "WindowAgg" and plan["Plans"][0]["Node Type"] == "Sort"
+        assert plan["Temp Written Blocks"] > 0
+        ranks = [5, 4, 3, 3, 2, 1, 0, 2]
+        values = ["None", "-Infinity", "-1.25", "-1.250", "2.5", "Infinity", "NaN", "2.50"]
+        ids = sorted(range(1,1601), key=lambda i: (ranks[i%8], i))
+        expected = [(i, values[i%8], str(i)*40, n) for n, i in enumerate(ids, 1)]
+        got = [(i, str(v), s, n) for i, v, s, n in db.execute(query)]
+        assert got == expected
+        got = db.execute("""
+            with ranked as materialized (
+                select i, row_number() over(order by price desc nulls last,i) as n,
+                       case when i=6 then (select count(*) from prices) else i*2 end as v
+                from prices
+            )
+            select i,n,v from ranked order by n limit 9
+        """).fetchall()
+        assert got == [(i, n, 1600 if i == 6 else i*2) for n, i in enumerate(ids[:9], 1)]
+    finally:
+        db.execute("rollback")
+
+
 def check(db):
     db.execute("begin")
     db.execute("set local work_mem = '64kB'")
@@ -138,3 +177,4 @@ def check(db):
 if __name__ == "__main__":
     with psycopg.connect(autocommit=True) as conn:
         check(conn)
+        check_numeric(conn)

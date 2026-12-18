@@ -807,7 +807,7 @@ fn sorted_number<'p>(b: &Builder<'p, '_>, open: &Open<'p>, w: &'p WindowAgg<'p>,
     if !w.plan.targetlist.iter().all(|e| e.as_target_entry().is_some_and(|te| simple(te.expr)))
         || !w.plan.initPlan.iter().all(local)
         || order.iter().any(|key| !matches!((key.typid, key.opno),
-        (21, 94) | (23, 96) | (20, 410) | (1082, 1093) | (1114, 2060) | (1184, 1320)))
+        (21, 94) | (23, 96) | (20, 410) | (1082, 1093) | (1114, 2060) | (1184, 1320) | (1700, 1752)))
     {
         return false;
     }
