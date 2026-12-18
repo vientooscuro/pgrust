@@ -115,6 +115,30 @@ pub fn asc_initcap<'mcx>(mcx: Mcx<'mcx>, buff: &[u8]) -> PgResult<PgVec<'mcx, u8
     Ok(out)
 }
 
+// A short mapped value fits in a local buffer in the common case.
+// Always use the selected provider, including for ASCII in a non-C locale.
+pub(super) fn lower_image<'mcx>(
+    mcx: Mcx<'mcx>, buff: &[u8], collid: Oid,
+) -> PgResult<super::Varlena<'mcx>> {
+    let locale = locale_for(collid, "lower()")?;
+    if locale.ctype_is_c {
+        let n = nul_pos(buff);
+        let mut out = super::image_with_capacity(mcx, super::VARHDRSZ + n)?;
+        mcx::vec_append_bytes(&mut out, &buff[..n])?;
+        out[super::VARHDRSZ..].make_ascii_lowercase();
+        return Ok(super::Varlena::from_image(out));
+    }
+    let mut local = [0u8; 128];
+    if buff.len() < local.len() {
+        let n = pg_locale::pg_strlower(mcx, &mut local, buff, locale)?;
+        if n < local.len() {
+            return super::text_result(mcx, &local[..nul_pos(&local[..n])]);
+        }
+    }
+    let mapped = pg_case(mcx, buff, locale, pg_locale::pg_strlower)?;
+    super::text_result(mcx, &mapped)
+}
+
 pub fn str_tolower<'mcx>(mcx: Mcx<'mcx>, buff: &[u8], collid: Oid) -> PgResult<PgVec<'mcx, u8>> {
     let locale = locale_for(collid, "lower()")?;
     if locale.ctype_is_c {

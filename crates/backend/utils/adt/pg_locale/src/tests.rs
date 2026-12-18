@@ -793,3 +793,34 @@ fn a_claim_carries_the_database_ctype_and_puts_the_threads_back() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn short_lower_libc_workspace_does_not_grow_the_call_context() {
+    mbutils::SetDatabaseEncoding(6).unwrap();
+    let Some(lt) = ["C.UTF-8", "C.utf8", "en_US.UTF-8"].iter()
+        .find_map(|s| libc_locale::make_libc_collator(s, s).ok()) else {
+        eprintln!("no UTF-8 libc locale available");
+        return;
+    };
+    let loc = PgLocale { lt, ctype_is_c: false, ..C_LOCALE };
+    let ctx = MemoryContext::new_bump("libc lowercase");
+    let mut dst = [0xa5; 65];
+    for (src, expected) in [
+        (b"".as_slice(), b"".as_slice()),
+        (b"Mixed\0TAIL", b"mixed"),
+        ("ПРИВЕТ Ä".as_bytes(), "привет ä".as_bytes()),
+        (&[b'A'; 63], &[b'a'; 63]),
+    ] {
+        dst.fill(0xa5);
+        let n = pg_strlower(ctx.mcx(), &mut dst, src, &loc).unwrap();
+        assert_eq!(&dst[..n], expected);
+        assert_eq!(dst[n], 0);
+        assert_eq!(dst[n + 1], 0xa5);
+        let mut short = [0xa5; 63];
+        assert_eq!(pg_strlower(ctx.mcx(), &mut short[..n], src, &loc).unwrap(), n);
+        assert_eq!(short, [0xa5; 63]);
+    }
+    assert_eq!(ctx.used(), 0, "libc case buffers retained until reset");
+    let err = pg_strlower(ctx.mcx(), &mut dst, b"x\xff", &loc).unwrap_err();
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_CHARACTER_NOT_IN_REPERTOIRE);
+}

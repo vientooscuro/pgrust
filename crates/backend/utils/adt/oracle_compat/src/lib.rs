@@ -121,7 +121,7 @@ fn case_result<'mcx>(
 }
 
 pub fn lower<'mcx>(mcx: Mcx<'mcx>, s: &[u8], collid: Oid) -> PgResult<Varlena<'mcx>> {
-    case_result(mcx, s, collid, casemap::str_tolower)
+    casemap::lower_image(mcx, s, collid)
 }
 
 pub fn upper<'mcx>(mcx: Mcx<'mcx>, s: &[u8], collid: Oid) -> PgResult<Varlena<'mcx>> {

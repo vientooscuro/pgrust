@@ -567,13 +567,26 @@ fn invalid_multibyte_for_locale() -> Box<PgError> {
         .into()
 }
 
+// Keep short case conversions out of the caller's allocation context.
+// The slices passed to libc retain their original limits, including NUL.
+const CASE_STACK: usize = 64;
+
 // char2wchar (pg_locale_libc.c): libc wchar_t, not pg_wchar; ereports on
 // invalid input via pg_verifymbstr.
 fn char2wchar(to: &mut [wchar_t], from: &[u8], lt: LibcLocale) -> PgResult<usize> {
     if to.is_empty() {
         return Ok(0);
     }
-    let str_nul = cstr_bytes(from)?;
+    let mut local;
+    let owned;
+    let str_nul = if from.len() < CASE_STACK {
+        local = [0u8; CASE_STACK];
+        local[..from.len()].copy_from_slice(from);
+        &local[..=from.len()]
+    } else {
+        owned = cstr_bytes(from)?;
+        &owned[..]
+    };
     // SAFETY: str_nul is NUL-terminated; mbstowcs_l writes at most to.len().
     let result = unsafe {
         mbstowcs_l(
@@ -630,9 +643,17 @@ fn case_libc_mb(
         return Err(oom());
     }
     let lt = locale.lt;
-    let mut workspace: mcx::PgVec<'_, wchar_t> = mcx::vec_with_capacity_in(mcx, src.len() + 1)?;
-    workspace.resize(src.len() + 1, 0);
-    char2wchar(&mut workspace, src, lt)?;
+    let mut local_chars;
+    let mut chars;
+    let workspace: &mut [wchar_t] = if src.len() < CASE_STACK {
+        local_chars = [0; CASE_STACK];
+        &mut local_chars[..=src.len()]
+    } else {
+        chars = mcx::vec_with_capacity_in(mcx, src.len() + 1)?;
+        chars.resize(src.len() + 1, 0);
+        &mut chars
+    };
+    char2wchar(workspace, src, lt)?;
 
     let mut curr_char = 0usize;
     let mut wasalnum = false;
@@ -661,9 +682,17 @@ fn case_libc_mb(
     }
 
     let max_size = curr_char * mbutils::pg_database_encoding_max_length() as usize;
-    let mut result: mcx::PgVec<'_, u8> = mcx::vec_with_capacity_in(mcx, max_size + 1)?;
-    result.resize(max_size + 1, 0);
-    let result_size = wchar2char(&mut result, &workspace, lt);
+    let mut local_bytes;
+    let mut bytes;
+    let result: &mut [u8] = if max_size < CASE_STACK * 4 {
+        local_bytes = [0; CASE_STACK * 4];
+        &mut local_bytes[..=max_size]
+    } else {
+        bytes = mcx::vec_with_capacity_in(mcx, max_size + 1)?;
+        bytes.resize(max_size + 1, 0);
+        &mut bytes
+    };
+    let result_size = wchar2char(result, workspace, lt);
     // wcstombs failure would mean the towlower output can't re-encode.
     debug_assert!(result_size != usize::MAX);
 

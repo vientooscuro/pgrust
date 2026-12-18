@@ -401,3 +401,18 @@ fn ascii_invalid_multibyte_rejected() {
     assert_eq!(ascii("€".as_bytes()).unwrap(), 0x20AC);
     assert_eq!(ascii("🚀".as_bytes()).unwrap(), 0x1F680);
 }
+
+#[test]
+fn short_lower_keeps_only_the_result_image() {
+    utf8();
+    let ctx = MemoryContext::new("lower result");
+    let reference = MemoryContext::new("result image");
+    for input in [b"".as_slice(), b"AbC\0D", "ÄВВA".as_bytes(), &[b'Z'; 63]] {
+        let mut expected = input.split(|&c| c == 0).next().unwrap().to_vec();
+        expected.make_ascii_lowercase();
+        let out = lower(ctx.mcx(), input, C_COLLATION_OID).unwrap();
+        let image = text_result(reference.mcx(), &expected).unwrap();
+        assert_eq!(out.as_bytes(), image.as_bytes());
+    }
+    assert_eq!(ctx.peak(), reference.peak(), "temporary lowercase image allocation");
+}
