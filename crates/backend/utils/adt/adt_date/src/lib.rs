@@ -610,16 +610,13 @@ pub fn timestamptz_date(timestamp: TimestampTz) -> PgResult<DateADT> {
     if timestamp < MIN_TIMESTAMP {
         return Err(timestamp_out_of_range());
     }
-    let fixed = tz::with_session_timezone(|zone| {
-        let zone = zone?;
-        let mut offset = 0;
-        (zone.state.leapcnt == 0 && tz::pg_get_timezone_offset(zone, &mut offset)).then_some(offset)
-    });
-    if let Some(offset) = fixed {
-        // UTC offsets are whole seconds. Add them after dividing, since a
-        // local wall time near END_TIMESTAMP can overflow the timestamp word.
-        let local_seconds = timestamp.div_euclid(USECS_PER_SEC) + offset;
-        return Ok(local_seconds.div_euclid(i64::from(SECS_PER_DAY)) as DateADT);
+    // Offsets are whole seconds. Floor before looking up the zone so a
+    // fractional second just before a transition still uses the old offset.
+    let seconds = timestamp.div_euclid(USECS_PER_SEC);
+    let unix = seconds + i64::from(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * i64::from(SECS_PER_DAY);
+    if let Some(offset) = tz::with_session_timezone(|zone| tz::local_offset_at(unix, zone?)) {
+        // Adding the offset in microseconds could overflow near END_TIMESTAMP.
+        return Ok((seconds + offset).div_euclid(i64::from(SECS_PER_DAY)) as DateADT);
     }
     let mut tm = pg_tm::default();
     let mut fsec: fsec_t = 0;

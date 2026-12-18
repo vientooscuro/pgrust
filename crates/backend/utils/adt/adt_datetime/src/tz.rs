@@ -160,6 +160,19 @@ pub fn DetermineTimeZoneAbbrevOffset(tm: &mut pg_tm, abbr: &[u8], tzp: &PgTz) ->
     zone_offset
 }
 
+/// Offset east of UTC at a Unix second, including historical transitions
+/// and recurring rules. A leap-aware clock also needs timesub's correction.
+pub fn local_offset_at(t: i64, zone: &PgTz) -> Option<i64> {
+    if zone.state.leapcnt != 0 {
+        return None;
+    }
+    match localtime::pg_next_dst_boundary(t, zone) {
+        NextDstBoundary::NoTransition { before_gmtoff, .. } => Some(before_gmtoff),
+        NextDstBoundary::Boundary(next) => Some(next.before_gmtoff),
+        NextDstBoundary::Overflow => None,
+    }
+}
+
 #[allow(non_snake_case)]
 pub fn pg_get_timezone_offset(tzp: &PgTz, gmtoff: &mut i64) -> bool {
     match localtime::pg_get_timezone_offset(tzp) {

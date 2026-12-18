@@ -197,6 +197,41 @@ fn timestamp_day_casts_match_calendar_at_boundaries() {
 }
 
 #[test]
+fn timestamp_day_casts_follow_zone_transitions() {
+    gmt_session();
+    let epoch = i64::from(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * i64::from(SECS_PER_DAY);
+    for name in ["Europe/Moscow", "America/New_York", "Pacific/Apia"] {
+        let zone = tz::pg_tzset(name.as_bytes()).unwrap().unwrap();
+        tz::set_session_timezone(Some(zone.clone()));
+        let transitions = &zone.state.ats[..zone.state.timecnt as usize];
+        assert!(!transitions.is_empty());
+        for &unix in transitions {
+            let Some(t) = unix.checked_sub(epoch).and_then(|s| s.checked_mul(USECS_PER_SEC)) else { continue };
+            if !(MIN_TIMESTAMP..adt_timestamp::END_TIMESTAMP).contains(&t) {
+                continue;
+            }
+            for ts in [t - 1, t, t + 1] {
+                let mut tm = pg_tm::default();
+                let mut fsec = 0;
+                let mut offset = 0;
+                timestamp2tm(ts, Some(&mut offset), &mut tm, &mut fsec, None, Some(&zone)).unwrap();
+                assert_eq!(timestamptz_date(ts).unwrap(), date2j(tm.tm_year, tm.tm_mon, tm.tm_mday) - POSTGRES_EPOCH_JDATE, "{name} at {ts}");
+            }
+        }
+    }
+
+    // A leap-aware clock needs timesub's correction even at zero offset.
+    let gmt = tz::pg_tzset(b"GMT").unwrap().unwrap();
+    let mut state = gmt.state.clone();
+    state.leapcnt = 1;
+    state.lsis[0].ls_trans = epoch - 1;
+    state.lsis[0].ls_corr = 1;
+    tz::set_session_timezone(Some(tz::PgTzRef::new(tz::PgTz::new(b"leap", state))));
+    assert_eq!(timestamptz_date(0).unwrap(), -1);
+    tz::set_session_timezone(Some(gmt));
+}
+
+#[test]
 fn date_timestamp_conversions() {
     gmt_session();
     let d = d_in("2024-06-15");
