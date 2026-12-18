@@ -4,6 +4,7 @@
 //! Bind of the same Parse. Never retain pointers into the caller.
 
 use super::*;
+use types_core::catalog::{NUMERICOID, TEXTARRAYOID};
 use types_core::{
     BOOLOID, BYTEAOID, CHAROID, DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID, OIDOID,
     TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, VARCHAROID,
@@ -30,7 +31,7 @@ fn binding(params: ParamListHandle) -> Option<Vec<u8>> {
                 | FLOAT8OID | DATEOID | TIMEOID | TIMESTAMPOID | TIMESTAMPTZOID => {
                     key.extend_from_slice(&p.value.as_u64().to_ne_bytes());
                 }
-                TEXTOID | VARCHAROID | BYTEAOID => {
+                TEXTOID | VARCHAROID | BYTEAOID | TEXTARRAYOID | NUMERICOID => {
                     let ptr = p.value.as_usize() as *const u8;
                     // SAFETY: The caller owns these non-null datums
                     // through this call. Only read ordinary 4B-U images.
@@ -43,7 +44,8 @@ fn binding(params: ParamListHandle) -> Option<Vec<u8>> {
                     if key.len() + data.len() > 4096 {
                         return None;
                     }
-                    // The image includes the length, including for empty text.
+                    // Retain the length and complete flat image, including
+                    // array dimensions, bounds, null bitmap and numeric scale.
                     key.extend_from_slice(data);
                 }
                 _ => return None,

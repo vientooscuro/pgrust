@@ -41,6 +41,18 @@ def check(db):
         res = pg.exec_params(b"select $1", [value], [oid], [fmt])
         assert tuples(res) == [(expected,)] and res.ftype(0) == oid
 
+    # Array bounds, nulls and numeric scale all survive specialization.
+    bind = b"select $1::text[], $2::numeric"
+    for pair in [(b"{}", b"1"), (b"{}", b"1"), (b"{a,NULL}", b"1.0"),
+                 (b"{a,NULL}", b"1.00"), (b"{a,b}", b"1.00"),
+                 (b"[2:3]={a,b}", b"1.00"), (b"{{a,b}}", b"-1.20"),
+                 (None, b"NaN"), (b"{NULL}", None), (b"{" + b"a" * 4100 + b"}", b"0")]:
+        assert tuples(pg.exec_params(bind, list(pair))) == [pair]
+    wire = struct.pack("!iiiiii", 1, 1, 25, 2, 1, 1) + b"a" + struct.pack("!i", -1)
+    for _ in range(2):
+        res = pg.exec_params(bind, [wire, b"1.50"], [1009, 1700], [1, 0])
+        assert tuples(res) == [(b"{a,NULL}", b"1.50")]
+
     by_text = b"select id from slot_items where t = $1"
     for value, expected in [(b"a", b"1"), (b"c", b"2"), (b"c", b"2")]:
         assert tuples(pg.exec_params(by_text, [value])) == [(expected,)]
