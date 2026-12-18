@@ -82,13 +82,12 @@ pub fn mapped_cached_for_page(
     let cap = if derived { sited_cap(program, rows, sites).unwrap_or(cap) } else { cap };
     let alternative = if derived && rows != u64::MAX && rows > cap {
         page.and_then(|estimate| estimate())
-            .and_then(|charges| sited_cap(program, rows, &charges))
-            .filter(|&limit| rows <= limit)
+            .and_then(|charges| page_cap(ir_lines(program), rows, &charges))
     } else {
         None
     };
     let cap = alternative.unwrap_or(cap);
-    if cap != 0 && rows <= cap {
+    if alternative.is_some() || cap != 0 && rows <= cap {
         if let Some(h) = cache::lookup_keyed(key, entries) {
             return Ok(h);
         }
@@ -256,10 +255,39 @@ fn sited_rows(lines: u64, rows: u64, sites: &[(u32, u64)]) -> Option<u64> {
     Some(gravity_program::cost::compile::tier0_rows_running(lines, lines as f64 - saved.min(lines as f64)))
 }
 
+/// The interpreter's minimum cost is per row *visited*. If each IR
+/// line belongs to a separately priced page entry, use the busiest entry
+/// instead of a filtered relation's total row count for that floor. This
+/// applies only to bounded page estimates, whose entries never overlap.
+/// A partial map or a broad inner retains the ordinary whole-scan price.
+fn page_cap(lines: u64, rows: u64, charges: &[(u32, u64)]) -> Option<u64> {
+    let plain = gravity_program::cost::compile::tier0_rows(lines);
+    if lines != 0 && charges.iter().all(|&(_, read)| read <= plain)
+        && charges.iter().map(|&(n, _)| u64::from(n)).sum::<u64>() == lines
+    {
+        return Some(plain);
+    }
+    sited_rows(lines, rows, charges).filter(|&cap| rows <= cap)
+}
+
 #[cfg(test)]
 mod sited {
-    use super::sited_rows;
+    use super::{page_cap, sited_rows};
     use gravity_program::cost::compile::tier0_rows;
+
+    #[test]
+    fn a_fully_priced_page_pays_the_floor_only_for_visited_rows() {
+        let lines = 32_000;
+        let rel = 100_000;
+        let cap = tier0_rows(lines);
+        let page = [(30_000, cap), (2_000, 1)];
+        assert!(sited_rows(lines, rel, &page).unwrap() < rel);
+        assert_eq!(page_cap(lines, rel, &page), Some(cap));
+        assert_eq!(page_cap(lines, rel, &page[..1]), None);
+        assert_eq!(page_cap(lines, rel, &[(30_000, cap + 1), (2_000, 1)]), None);
+        assert_eq!(page_cap(lines, rel, &[(30_000, 1), (2_000, u64::MAX)]), None);
+        assert_eq!(page_cap(lines, rel, &[]), None);
+    }
 
     #[test]
     fn a_projection_over_few_rows_raises_the_cap() {

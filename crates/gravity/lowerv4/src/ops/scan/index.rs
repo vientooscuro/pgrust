@@ -31,7 +31,39 @@ pub(crate) fn index_fetch(gx: &crate::graph::Gx<'_, '_>, am: Am, relid: u32) -> 
 pub(crate) const ROWS: Table = Table { kinds: &[(KindId::SrcIndex, &SourceMaker(make))], ..crate::ops::NONE };
 
 struct Index<'g> {
+    one_body: bool,
     rd: Reader<'g>,
+}
+
+/// A small ordered page cannot amortize compiling a second copy of a
+/// wide join projection. Keep the general loop, including its per-row
+/// null and selection checks. No page size is used to stop the scan.
+fn single_loop(gx: &crate::graph::Gx<'_, '_>, k: usize) -> bool {
+    use gravity_decompose::{Op, ops::page_rows};
+    if k != gx.graph.root as usize || gx.graph.recheck { return false; }
+    let p = &gx.pipelines()[k];
+    if !matches!(p.desc.ends_in, gravity_program::End::Sink) || p.desc.is_eligible() { return false; }
+    let Some(stmt) = gx.graph.stmt else { return false };
+    if stmt.commandType != types_nodes::CmdType::CMD_SELECT || stmt.hasModifyingCTE || !stmt.rowMarks.is_nil()
+        || !stmt.planTree.is_some_and(|t| t.as_limit().is_some())
+    {
+        return false;
+    }
+    let mut page = false;
+    let mut wide = false;
+    for op in p.ops.iter().rev() {
+        match op {
+            Op::Limit { count, offset, ties: None } if !page => {
+                if !page_rows(*count, *offset, false).is_some_and(|r| r <= 64) { return false; }
+                page = true;
+            }
+            Op::Project(cols) => wide |= cols.len() >= 64,
+            Op::Join(_) => return page && wide,
+            Op::SubPlan(_) if page => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
@@ -91,8 +123,9 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     // the RowId lane after the attributes: the host's N-row windows, each row's heap tid (V4R-55)
     s.add_lane(LaneDesc::rowid(), false);
     let rd = Reader::new(px, &s, *relid, node, Some(slots), ctid.then_some(CTID_AT));
+    let one_body = single_loop(gx, k);
     px.set_site(k, s);
-    mcx::pg_box_dyn!(px.mcx(), Index { rd } => dyn SourceMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Index { rd, one_body } => dyn SourceMech + 'g)
 }
 
 impl SourceMech for Index<'_> {
@@ -115,6 +148,9 @@ impl SourceMech for Index<'_> {
     /// N heap rows per window (the host's `IosBatch`, V4R-55): no selection, and nulls only where a lane has a bitmap.
     fn next_window(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, l_eof: Block) -> Win {
         let (cursor, end) = self.rd.window(b, env, l_eof);
+        if self.one_body {
+            return Win { cursor, end, facts: WinConds::default() };
+        }
         let w = self.rd.vals();
         Win { cursor, end, facts: WinConds { nonulls: self.rd.nonulls(b), nosel: Some(w.sel_null), ..WinConds::default() } }
     }

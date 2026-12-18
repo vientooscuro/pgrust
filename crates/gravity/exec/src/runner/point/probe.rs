@@ -207,6 +207,29 @@ impl<'m> Scan<'m> {
         Ok(Scan { scan, slot, keys })
     }
 
+    /// The portal has checked a single int4 key in the btree integer family.
+    /// The first outer row supplies its value, just like a runtime scan key.
+    pub(super) fn begin_join_i32(mcx: Mcx<'m>, heap: &Relation<'m>, index: &Relation<'m>) -> PgResult<Self> {
+        let mut sk = ScanKeyData::empty();
+        sk.sk_attno = 1;
+        sk.sk_strategy = BT_EQUAL as StrategyNumber;
+        sk.sk_subtype = types_core::INT4OID;
+        fmgr_core::fmgr_info_into(types_core::fmgr::F_INT4EQ, &mut sk.sk_func)?;
+        let mut keys = PgVec::new_in(mcx);
+        keys.try_reserve_exact(1).map_err(|_| mcx.oom(core::mem::size_of::<ScanKeyData>()))?;
+        keys.push(sk);
+        let slot = tableam::table_slot_create(mcx, heap)?;
+        let scan = indexam::index_beginscan(mcx, heap, index, snapmgr::GetActiveSnapshot(), 1, 0)?;
+        Ok(Self { scan, slot, keys })
+    }
+
+    pub(super) fn seek_join_i32(&mut self, mcx: Mcx<'m>, key: i32) -> PgResult<bool> {
+        self.keys[0].sk_argument = Datum::from_i32(key);
+        self.rescan()?;
+        self.next(mcx)
+    }
+
+
     /// The slot is of `heap`'s row type (its descriptor the relation's own): a kept scan serves only such a statement or
     /// portal (pkeep.rs: a relcache entry rebuilt since the scan was made has another descriptor).
     pub(super) fn fits(&self, heap: &Relation<'m>) -> bool {

@@ -130,3 +130,21 @@ pub(super) fn lay_image(binding: &mut Binding<'_>, p: &[u64], n: &[u8]) {
         binding.parts.param_nulls = &*(n as *const [u8]);
     }
 }
+
+/// Convert a bounded lookup's built-in type output into a row-owned text datum.
+pub(super) fn lookup_text(row: Mcx<'_>, func: types_core::Oid, d: u64) -> types_error::PgResult<u64> {
+    // These output functions all allocate their NUL-terminated result in row.
+    // textin instead returns a pointer into its FmgrInfo's reusable buffer.
+    assert!(matches!(func, 39 | 43 | 461 | 215 | 1702 | 1085 | 1144 | 1313 | 1151));
+    let value = fmgr_core::oid_function_call1_coll_in(func, 0, row, datum::Datum::from_u64(d))?;
+    // SAFETY: the whitelisted strict output functions return a live cstring.
+    // Copy it before the row context can be reset.
+    let bytes = unsafe { std::ffi::CStr::from_ptr(value.as_usize() as *const _) }.to_bytes();
+    let size = datum::varlena::VARHDRSZ + bytes.len();
+    mcx::check_alloc_size(size)?;
+    let mut image = mcx::PgVec::new_in(row);
+    image.try_reserve_exact(size).map_err(|_| row.oom(size))?;
+    image.extend_from_slice(&datum::varlena::set_varsize_4b(size));
+    image.extend_from_slice(bytes);
+    Ok(image.leak().as_ptr() as u64)
+}

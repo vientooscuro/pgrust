@@ -1736,42 +1736,38 @@ impl<'s> FnView<'s> {
         def_inst
     }
 
-    /// Skip pure instructions whose result nothing uses: the lowerer builds
-    /// constants and conversions it then folds away (a Datum constant
-    /// truncated to its width, a null flag OR'd with `false`), and TPDE
-    /// would materialize each of them. Iterates to a fixpoint so an operand
-    /// that only fed a dead instruction goes too.
+    /// Remove pure instructions after their last use disappears. Edge
+    /// arguments count as uses, as do operands renamed to another value.
     fn eliminate_dead(&mut self, func: &Function) {
-        loop {
-            let uses = self.uses_snapshot();
-            let mut dead = PgVec::new_in(self.mcx);
-            for (ii, vi) in self.insts.iter().enumerate() {
-                if self.fused[ii] {
-                    continue;
-                }
-                let VInst::Op { block, idx } = *vi else { continue };
-                let r = self.results[ii];
-                if r == u32::MAX || uses[r as usize] != 0 {
-                    continue;
-                }
-                let pure = matches!(
-                    func.blocks[block as usize].insts[idx as usize].op,
-                    Op::Const { .. } | Op::IntBin { .. } | Op::IntOvf { .. } | Op::IntUn { .. } | Op::Icmp { .. } | Op::FloatBin { .. } | Op::FloatUn { .. } | Op::Fcmp { .. } | Op::Conv { .. } | Op::Select { .. } | Op::Load { .. } | Op::LoadZext { .. } | Op::StackAddr { .. } | Op::PtrAdd { .. } | Op::Crc32c { .. } | Op::AddHi { .. }
-                        | Op::VecLoad { .. } | Op::VecBin { .. } | Op::VecShift { .. } | Op::VecCmp { .. } | Op::VecSelect { .. } | Op::VecReduceAdd { .. } | Op::VecMovmask { .. } | Op::VecSplat { .. } | Op::VecExtract { .. } | Op::VecInsert { .. } | Op::VecWiden { .. } | Op::VecNarrow { .. }
-                );
-                if pure {
-                    dead.push_hot(ii as u32);
-                }
-            }
-            self.uses = uses;
-            if dead.is_empty() {
-                return;
-            }
-            for ii in dead {
-                self.fused[ii as usize] = true;
-                self.clear_operands(ii);
+        let mut uses = self.uses_snapshot();
+        let defs = self.defs_snapshot(true);
+        let mut work = PgVec::new_in(self.mcx);
+        for (v, &i) in defs.iter().enumerate() {
+            if i != u32::MAX && uses[v] == 0 {
+                work.push_hot(i);
             }
         }
+        while let Some(i) = work.pop() {
+            let VInst::Op { block, idx } = self.insts[i as usize] else { continue };
+            if !matches!(
+                func.blocks[block as usize].insts[idx as usize].op,
+                Op::Const { .. } | Op::IntBin { .. } | Op::IntOvf { .. } | Op::IntUn { .. } | Op::Icmp { .. } | Op::FloatBin { .. } | Op::FloatUn { .. } | Op::Fcmp { .. } | Op::Conv { .. } | Op::Select { .. } | Op::Load { .. } | Op::LoadZext { .. } | Op::StackAddr { .. } | Op::PtrAdd { .. } | Op::Crc32c { .. } | Op::AddHi { .. }
+                    | Op::VecLoad { .. } | Op::VecBin { .. } | Op::VecShift { .. } | Op::VecCmp { .. } | Op::VecSelect { .. } | Op::VecReduceAdd { .. } | Op::VecMovmask { .. } | Op::VecSplat { .. } | Op::VecExtract { .. } | Op::VecInsert { .. } | Op::VecWiden { .. } | Op::VecNarrow { .. }
+            ) {
+                continue;
+            }
+            for &arg in self.inst_operands(i) {
+                let v = self.rename.get(arg as usize).copied().unwrap_or(arg) as usize;
+                uses[v] -= 1;
+                if uses[v] == 0 && defs[v] != u32::MAX {
+                    work.push_hot(defs[v]);
+                }
+            }
+            self.fused[i as usize] = true;
+            self.clear_operands(i);
+        }
+        self.def_inst = defs;
+        self.uses = uses;
     }
 
     /// Fuse `Icmp`/`Fcmp` (and a small constant right operand) into the

@@ -20,7 +20,7 @@ pub(super) struct Shape<'p> {
     pub relid: Oid,
     pub tlist: &'p NodeList<'p>,
     pub count: u16,
-    attno: i16,
+    pub(super) attno: i16,
     key: Value<'p>,
 }
 
@@ -34,6 +34,16 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>, params: &[ParamExternData]) -> Opti
         return None;
     }
     let (relid, _) = select::plain_relation(p, scan).ok()?;
+    let (_, count @ 1..=256) = select::fixed_limit(root, params)? else { return None };
+    if !plan.targetlist.iter().all(|t| t.as_target_entry().is_some_and(select::entry)) {
+        return None;
+    }
+    filtered(scan, relid, count as u16)
+}
+
+pub(super) fn filtered<'p>(scan: &'p types_nodes::plannodes::Scan<'p>, relid: Oid, count: u16) -> Option<Shape<'p>> {
+    let plan = &scan.plan;
+    if plan.qual.len() != 1 { return None; }
     let qual = plan.qual.nth(0);
     // DistinctExpr and NullIfExpr share OpExpr's layout, not its semantics.
     if qual.node_tag() != NodeTag::T_OpExpr {
@@ -44,7 +54,7 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>, params: &[ParamExternData]) -> Opti
         return None;
     }
     let col = op.args.nth(0).as_var()?;
-    if col.vartype != INT4OID || col.varno != 1 || col.varlevelsup != 0 || col.varattno <= 0 {
+    if col.vartype != INT4OID || col.varno != scan.scanrelid as i32 || col.varlevelsup != 0 || col.varattno <= 0 {
         return None;
     }
     let arg = op.args.nth(1);
@@ -53,11 +63,7 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>, params: &[ParamExternData]) -> Opti
         Some(_) => return None,
         None => Value::Param(arg.as_param().filter(|p| p.paramkind == ParamKind::PARAM_EXTERN && p.paramtype == INT4OID)?),
     };
-    let (_, count @ 1..=256) = select::fixed_limit(root, params)? else { return None };
-    if !plan.targetlist.iter().all(|t| t.as_target_entry().is_some_and(select::entry)) {
-        return None;
-    }
-    Some(Shape { relid, tlist: &plan.targetlist, count: count as u16, attno: col.varattno, key })
+    Some(Shape { relid, tlist: &plan.targetlist, count, attno: col.varattno, key })
 }
 
 impl Shape<'_> {
@@ -79,7 +85,7 @@ impl Shape<'_> {
 pub(super) struct Scan<'m> {
     mcx: Mcx<'m>,
     desc: Option<tableam::TableScanDesc<'m>>,
-    slot: SlotData<'m>,
+    pub(super) slot: SlotData<'m>,
     attno: i32,
     key: i32,
 }
@@ -87,11 +93,32 @@ pub(super) struct Scan<'m> {
 impl<'m> Scan<'m> {
     pub(super) fn begin(mcx: Mcx<'m>, heap: &Relation<'m>, s: &Shape<'_>, key: i32) -> PgResult<PgBox<'m, Self>> {
         gravity_expr::nodes::func::execute_gate(F_INT4EQ)?;
-        let slot = tableam::table_slot_create(mcx, heap)?;
-        let scan = Self { mcx, desc: None, slot, attno: i32::from(s.attno), key };
-        let mut scan = PgBox::try_new_in(scan, mcx).map_err(|_| mcx.oom_boxed(core::mem::size_of::<Self>()))?;
+        Self::begin_checked(mcx, heap, s.attno, key)
+    }
+
+    // For joins, the plan-wide gate walk covers this expression as well.
+    pub(super) fn begin_checked(mcx: Mcx<'m>, heap: &Relation<'m>, attno: i16, key: i32) -> PgResult<PgBox<'m, Self>> {
+        let mut scan = Self::pending(mcx, heap, attno, key)?;
         scan.desc = Some(tableam::table_beginscan(mcx, heap, Some(snapmgr::GetActiveSnapshot()), 0, PgVec::new_in(mcx))?);
         Ok(scan)
+    }
+
+    pub(super) fn pending(mcx: Mcx<'m>, heap: &Relation<'m>, attno: i16, key: i32) -> PgResult<PgBox<'m, Self>> {
+        let slot = tableam::table_slot_create(mcx, heap)?;
+        let scan = Self { mcx, desc: None, slot, attno: i32::from(attno), key };
+        PgBox::try_new_in(scan, mcx).map_err(|_| mcx.oom_boxed(core::mem::size_of::<Self>()))
+    }
+
+    /// A unique sequential inner opens only on the first non-null key.
+    pub(super) fn seek(&mut self, heap: &Relation<'m>, key: i32) -> PgResult<bool> {
+        self.key = key;
+        if let Some(desc) = &mut self.desc {
+            exectuples::exec_clear_tuple(&mut self.slot, self.mcx);
+            tableam::table_rescan(self.mcx, desc, None)?;
+        } else {
+            self.desc = Some(tableam::table_beginscan(self.mcx, heap, Some(snapmgr::GetActiveSnapshot()), 0, PgVec::new_in(self.mcx))?);
+        }
+        Ok(self.next()?.is_some())
     }
 
     pub(super) fn next(&mut self) -> PgResult<Option<&mut SlotData<'m>>> {
@@ -101,6 +128,7 @@ impl<'m> Scan<'m> {
             if !tableam::table_scan_getnextslot(self.mcx, desc, ScanDirection::ForwardScanDirection, &mut self.slot)? {
                 return Ok(None);
             }
+            if self.attno == 0 { return Ok(Some(&mut self.slot)); }
             let mut null = false;
             let v = exectuples::slot_getattr(&mut self.slot, self.attno, &mut null);
             if !null && v.as_i32() == self.key {

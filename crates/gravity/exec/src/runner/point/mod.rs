@@ -34,6 +34,7 @@ use crate::inputs::knobs::seam::{point_path, point_write, POINT_PATH_OFF};
 mod delete;
 mod hosts;
 mod keep;
+mod lookup;
 mod nofrom;
 mod one_join;
 mod out;

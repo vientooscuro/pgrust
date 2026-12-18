@@ -689,7 +689,24 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
         true => {
             let sites: PgVec<'_, i16> = pipelines.iter().map(|p| p.driving_site).collect_in(plan_mcx);
             let runs: PgVec<'_, (usize, usize)> = px.protos.iter().filter(|p| p.kind == ProtoKind::Arms).map(|p| (p.pipeline as usize, (p.pipeline as usize).saturating_add(p.arg as usize))).collect_in(plan_mcx);
-            crate::frame::twin::fold(&mut ir, &fs, &mut bounded, &sites, &runs, node, plan_mcx)
+            let mut shared = crate::frame::twin::fold(&mut ir, &fs, &mut bounded, &sites, &runs, node, plan_mcx);
+            if let Some(site) = words.filter(|_| {
+                fs.len() == pipelines.len() && !gx.graph.recheck && sides.is_empty() && gx.graph.stmt.is_some_and(|stmt|
+                    stmt.commandType == types_nodes::CmdType::CMD_SELECT && !stmt.hasModifyingCTE && stmt.rowMarks.is_nil())
+                    && px.protos.iter().any(|p| p.kind == ProtoKind::Cte)
+            }) {
+                let mut members: PgVec<'_, usize> = pipelines.iter().enumerate().filter_map(|(k, p)| {
+                    if p.driving_site >= 0 || p.is_eligible() || p.post || ir.func(fs[k]).blocks.len() <= 1 { return None; }
+                    let part = gx.pipelines().get(p.rows_of as usize)?;
+                    matches!(&part.source, gravity_decompose::Source::Breaker { .. }).then_some(k)
+                }).collect_in(plan_mcx);
+                if members.len() > 1 {
+                    shared.extend_in(crate::frame::twin::cells::fold(
+                        &mut ir, &fs, &mut bounded, &mut members, site, node, plan_mcx,
+                    ));
+                }
+            }
+            shared
         }
         false => PgVec::new_in(plan_mcx),
     };

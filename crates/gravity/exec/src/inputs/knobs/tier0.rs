@@ -304,12 +304,13 @@ impl Walk<'_, '_, '_> {
 
     /// Only the outer index can skip rows. Every subsequent left join
     /// produces one row per input. This is a cost hint, never a demand cap.
-    fn page_driver(&self, mut node: Node<'_>, page: u64, budget: u64) -> Option<(u32, u64)> {
+    fn page_driver(&self, mut node: Node<'_>, page: u64, budget: u64) -> Option<(u32, u64, Vec<(u32, u64)>)> {
         use gravity_decompose::catalog::rows::probe_rows;
         use types_nodes::jointype::JoinType;
         let facts = gravity_hosts::facts::RelcacheFacts::new(self.mcx);
         let mut lookups = 0;
         let mut largest = page;
+        let mut ranges = Vec::new(); // alloc: Cold
         loop {
             let p = node.as_plan()?;
             if let Some(join) = node.as_nest_loop() {
@@ -321,7 +322,9 @@ impl Walk<'_, '_, '_> {
                     right = right.as_plan()?.lefttree?;
                 }
                 let read = if let Some(scan) = right.as_seq_scan() {
-                    self.scan_rows(scan.scan.scanrelid).0
+                    let count = self.scan_rows(scan.scan.scanrelid).0;
+                    ranges.push((scan.scan.scanrelid, count.max(1))); // alloc: Cold
+                    count
                 } else if right.as_index_scan().is_some() || right.as_index_only_scan().is_some() {
                     probe_rows(&facts, right)?
                 } else {
@@ -348,7 +351,8 @@ impl Walk<'_, '_, '_> {
                 } else {
                     page
                 };
-                return (read <= budget).then_some((id, largest.max(read)));
+                ranges.sort_unstable_by_key(|&(id, _)| id);
+                return (read <= budget).then_some((id, largest.max(read), ranges));
             }
         }
     }
@@ -390,11 +394,13 @@ pub(crate) fn page_sites(
         }
     }
     let walk = Walk { pstmt, mcx };
+    let point = || walk.point_sites(outer, graph, lowered, budget)
+        .or_else(|| walk.equality_sites(outer, graph, lowered, budget));
     if limit.plan.initPlan.len() != pstmt.subplans.len() || !graph.reruns.is_empty() {
-        return walk.point_sites(outer, graph, lowered, budget);
+        return point();
     }
-    let Some((driver, reads)) = walk.page_driver(outer, page, budget) else {
-        return walk.point_sites(outer, graph, lowered, budget);
+    let Some((driver, reads, ranges)) = walk.page_driver(outer, page, budget) else {
+        return point();
     };
     let mut charges = Vec::new(); // alloc: Cold
     let mut inits = vec![None; graph.pipelines.len()]; // alloc: Cold
@@ -427,7 +433,12 @@ pub(crate) fn page_sites(
             Source::Range { scanrelid, .. } if inits[p.rows_of as usize] == Some(u32::from(*scanrelid)) => {
                 walk.scan_rows(u32::from(*scanrelid)).0.max(p.predicted_rows)
             }
-            Source::Range { .. } => continue,
+            // Auxiliary ranges in the lookup chain: allow a full scan
+            // per candidate, even when a materialized inner runs once.
+            Source::Range { scanrelid, .. } => {
+                let Ok(i) = ranges.binary_search_by_key(&u32::from(*scanrelid), |&(id, _)| id) else { continue };
+                ranges[i].1.saturating_mul(reads).max(p.predicted_rows).max(p.build_rows)
+            }
             _ => return None,
         };
         let lines = lowered.ir.func(entry).blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
@@ -438,8 +449,8 @@ pub(crate) fn page_sites(
 
 impl<'p> Walk<'_, 'p, '_> {
     /// A one-row driving probe with a scalar aggregate on the inner side.
-    /// Price that aggregate's scan at the full ordinary row estimate, even
-    /// though the rest of the statement reads only one row per lookup.
+    /// Price the aggregate's residual scan independently. If no frequency
+    /// is available, it keeps the full ordinary row estimate.
     fn point_sites(
         &self,
         root: Node<'p>,
@@ -470,7 +481,8 @@ impl<'p> Walk<'_, 'p, '_> {
                     if agg.aggstrategy != gravity_decompose::ops::shared::agg::AGG_PLAIN || !agg.groupingSets.is_nil() {
                         return None;
                     }
-                    let scan = agg.plan.lefttree?.as_index_scan()?;
+                    let source = agg.plan.lefttree?;
+                    let scan = source.as_index_scan()?;
                     let p = &scan.scan.plan;
                     // rows_read includes the whole relation for a
                     // non-point index scan with a residual predicate.
@@ -478,18 +490,19 @@ impl<'p> Walk<'_, 'p, '_> {
                         return None;
                     }
                     scalars += 1;
-                    scans.push((p.plan_node_id, u64::MAX)); // alloc: Cold
+                    let read = self.equality_rows(source).unwrap_or(u64::MAX);
+                    scans.push((p.plan_node_id, read, true)); // alloc: Cold
                 } else if let Some(scan) = right.as_seq_scan() {
                     let read = self.scan_rows(scan.scan.scanrelid).0;
                     if !j.join.inner_unique || read > budget {
                         return None;
                     }
-                    scans.push((scan.scan.plan.plan_node_id, read.max(1))); // alloc: Cold
+                    scans.push((scan.scan.plan.plan_node_id, read.max(1), false)); // alloc: Cold
                 } else {
                     if !j.join.inner_unique || probe_rows(&facts, right)? != 1 {
                         return None;
                     }
-                    scans.push((right.as_plan()?.plan_node_id, 1)); // alloc: Cold
+                    scans.push((right.as_plan()?.plan_node_id, 1, false)); // alloc: Cold
                 }
                 left = plan.lefttree?;
             }
@@ -498,12 +511,12 @@ impl<'p> Walk<'_, 'p, '_> {
             {
                 return None;
             }
-            scans.push((left.as_plan()?.plan_node_id, 1)); // alloc: Cold
+            scans.push((left.as_plan()?.plan_node_id, 1, false)); // alloc: Cold
         }
         if scalars == 0 {
             return None;
         }
-        scans.sort_unstable_by_key(|&(id, _)| id);
+        scans.sort_unstable_by_key(|&(id, _, _)| id);
         if scans.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return None;
         }
@@ -513,17 +526,17 @@ impl<'p> Walk<'_, 'p, '_> {
             if p.pass_of != u16::MAX || q.union.is_some() || !matches!(&q.source, Source::Range { .. } | Source::Index { .. }) {
                 return None;
             }
-            let idx = scans.binary_search_by_key(&q.node_id, |&(id, _)| id).ok()?;
-            let (_, rows) = scans[idx];
+            let idx = scans.binary_search_by_key(&q.node_id, |&(id, _, _)| id).ok()?;
+            let (_, rows, scalar) = scans[idx];
             if rows == 0 {
                 return None;
             }
             scans[idx].1 = 0;
-            if rows == u64::MAX {
+            if scalar {
                 // A broad inner must have its own entry. Never discount the
                 // outer entry when it contains this scan's loop as well.
                 scalars = scalars.checked_sub(1)?;
-                continue;
+                if rows == u64::MAX { continue; }
             }
             let lines = lowered.ir.func(entry).blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
             charges.push((u32::try_from(lines).ok()?, rows.max(p.predicted_rows).max(p.build_rows))); // alloc: Cold
@@ -532,8 +545,127 @@ impl<'p> Walk<'_, 'p, '_> {
     }
 }
 
+/// Largest equality bucket observed by ANALYZE, reserving another bucket
+/// for skew. This is only a cost estimate. A count used to bound execution
+/// (or to stop scanning) cannot be derived from sampled frequencies.
+fn peak_bucket(tuples: f32, pages: i32, now: u64, freq: f32, nd: f32, plan: f64) -> Option<u64> {
+    if !tuples.is_finite() || tuples <= 0.0 || pages <= 0 || now != pages as u64
+        || !(freq > 0.0 && freq <= 1.0) || !nd.is_finite() || nd == 0.0 || nd < -1.0
+        || !plan.is_finite() || plan <= 0.0
+    {
+        return None;
+    }
+    let t = f64::from(tuples);
+    let d = if nd < 0.0 { -f64::from(nd) * t } else { f64::from(nd) };
+    let rows = plan.max(t * f64::from(freq)).max(t / d.max(1.0));
+    Some((2.0 * rows).ceil() as u64)
+}
+
+impl<'p> Walk<'_, 'p, '_> {
+    /// Leading-key equality in both forms of the index condition. Only
+    /// the column frequency is needed, never a parameter or an MCV value.
+    fn equality_rows(&self, node: Node<'p>) -> Option<u64> {
+        use types_nodes::primnodes::INDEX_VAR;
+        const MCV: i16 = 1;
+        if !syscache_seams::lookup_pg_statistic_bundle::is_installed() { return None; }
+        let s = node.as_index_scan()?;
+        if s.indexqual.len() != 1 || s.indexqualorig.len() != 1 || s.scan.plan.qual.is_nil() { return None; }
+        let mut attno = 0;
+        for (key, tree) in [(true, &s.indexqual), (false, &s.indexqualorig)] {
+            let op = tree.nth(0).as_op_expr()?;
+            if op.opno != 96 || op.opfuncid != 65 || op.inputcollid != 0 || op.args.len() != 2 { return None; }
+            let v = op.args.nth(0).as_var()?;
+            let rhs = op.args.nth(1);
+            if v.varlevelsup != 0 || v.varattno <= 0 || v.vartype != types_core::INT4OID
+                || !(rhs.as_param().is_some_and(|p| p.paramtype == types_core::INT4OID)
+                    || rhs.as_const().is_some_and(|c| c.consttype == types_core::INT4OID && !c.constisnull))
+            {
+                return None;
+            }
+            if key {
+                if v.varno != INDEX_VAR || v.varattno != 1 { return None; }
+            } else {
+                if i64::from(v.varno) != i64::from(s.scan.scanrelid) { return None; }
+                attno = v.varattno;
+            }
+        }
+        let ix = (s.scan.scanrelid as usize).checked_sub(1)?;
+        let relid = self.pstmt.rtable.iter().nth(ix)?.as_range_tbl_entry()?.relid;
+        let r = table::table_open(self.mcx, relid, NoLock).ok()?;
+        gravity_deps::note_stats(relid);
+        let (tuples, pages, heap) = (r.rd_rel.reltuples, r.rd_rel.relpages, r.rd_rel.relam == HEAP_TABLE_AM_OID);
+        let _ = r.close(NoLock);
+        if !heap { return None; }
+        let now = gravity_hosts::ops::scan::heap_source::nblocks(self.mcx, relid).ok()?;
+        let b = syscache_seams::lookup_pg_statistic_bundle::call(self.mcx, relid, attno, false).ok().flatten()?;
+        let slot = b.slots.iter().find(|k| k.kind == MCV)?;
+        let freq = slot.numbers().ok()?.iter().copied().reduce(f32::max)?;
+        peak_bucket(tuples, pages, now, freq, b.stadistinct, s.scan.plan.plan_rows)
+    }
+
+    /// A single residual-bearing equality lookup in a chain of point
+    /// probes. The other probes return at most one row even before their
+    /// filters. Thus the estimated bucket is read once. Charge every
+    /// function for its full size, including rows filtered out before a
+    /// sort or lateral LIMIT. An unrelated subplan must never be discounted.
+    fn equality_sites(&self, mut node: Node<'p>, graph: &gravity_decompose::PipelineGraph<'_>,
+                      lowered: &gravity_lower::Lowered, budget: u64) -> Option<Vec<(u32, u64)>> {
+        use gravity_decompose::{Source, catalog::rows::{max_rows, probe_rows}, ops::{limit_bounds, page_rows}};
+        use types_nodes::{jointype::JoinType::{JOIN_INNER, JOIN_LEFT}, nodes_enums::LimitOption};
+        if !self.pstmt.subplans.is_nil() || node.as_nest_loop().is_none() { return None; }
+        let facts = gravity_hosts::facts::RelcacheFacts::new(self.mcx);
+        let mut candidate = None;
+        while let Some(j) = node.as_nest_loop() {
+            let p = node.as_plan()?;
+            if !matches!(j.join.jointype, JOIN_INNER | JOIN_LEFT) { return None; }
+            let mut right = p.righttree?;
+            if let Some(l) = right.as_limit() {
+                let (count, offset) = limit_bounds(l);
+                if page_rows(count, offset, l.limitOption != LimitOption::LIMIT_OPTION_COUNT)? != 1 { return None; }
+                right = l.plan.lefttree?;
+                if let Some(sort) = right.as_sort() { right = sort.plan.lefttree?; }
+            }
+            if !(right.as_index_scan().is_some() || right.as_index_only_scan().is_some()) { return None; }
+            if probe_rows(&facts, right) != Some(1) && candidate.replace(right).is_some() { return None; }
+            node = p.lefttree?;
+        }
+        let mut floor = 1;
+        if let Some(scan) = node.as_seq_scan() {
+            if max_rows(&facts, self.pstmt, node)? > 1 { return None; }
+            floor = self.scan_rows(scan.scan.scanrelid).0;
+        } else if !(node.as_index_scan().is_some() || node.as_index_only_scan().is_some())
+            || probe_rows(&facts, node) != Some(1) && candidate.replace(node).is_some()
+        {
+            return None;
+        }
+        let rows = floor.max(self.equality_rows(candidate?)?);
+        if rows > budget { return None; }
+        let mut charges = Vec::with_capacity(lowered.funcs.len()); // alloc: Cold
+        for (&entry, p) in lowered.funcs.iter().zip(lowered.descs.pipelines.iter()) {
+            let q = graph.pipelines.get(p.rows_of as usize)?;
+            if p.pass_of != u16::MAX || q.union.is_some() || !matches!(&q.source, Source::Range { .. } | Source::Index { .. }) { return None; }
+            let lines = lowered.ir.func(entry).blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
+            charges.push((u32::try_from(lines).ok()?, rows.max(p.predicted_rows).max(p.build_rows))); // alloc: Cold
+        }
+        Some(charges)
+    }
+}
+
 #[cfg(test)]
 mod page_sites_tests {
+    #[test]
+    fn equality_cost_guards_stale_or_skewed_buckets() {
+        use super::peak_bucket;
+        assert_eq!(peak_bucket(1024.0, 8, 8, 0.03125, -0.5, 1.0), Some(64));
+        assert_eq!(peak_bucket(1024.0, 8, 8, 0.03125, 8.0, 1.0), Some(256));
+        assert_eq!(peak_bucket(1024.0, 8, 8, 0.03125, -0.5, 49.5), Some(99));
+        assert_eq!(peak_bucket(1024.0, 8, 8, 0.625, -0.25, 1.0), Some(1280));
+        assert_eq!(peak_bucket(1024.0, 8, 9, 0.03125, -0.5, 1.0), None);
+        assert_eq!(peak_bucket(1024.0, 8, 8, 0.0, -0.5, 1.0), None);
+        assert_eq!(peak_bucket(1024.0, 8, 8, f32::NAN, -0.5, 1.0), None);
+        assert_eq!(peak_bucket(1024.0, 8, 8, 0.03125, 0.0, 1.0), None);
+    }
+
     use super::filtered_prefix;
 
     #[test]

@@ -16,8 +16,7 @@
 //!   reports): a parameter of its own, each arm's value passed by its stub.
 //!
 //! Every arm of a group differs from the first at the same instructions, else the group ends before it. Pipelines outside
-//! an `Arms` run, arms with no twin beside them, and every program with EXPLAIN ANALYZE's counters keep their IR byte for
-//! byte.
+//! an `Arms` run are handled independently by `cells` for materialized CTEs. Instrumented programs keep their IR.
 use gravity_abi::ctx::{hdr, site_off};
 use gravity_abi::SITE_SIZE;
 use gravity_ir::{BasicBlock, Block, CloneIn, Func, Function, Instruction, IrStr, Mint, Op, Program, Terminator, Type, Value};
@@ -25,6 +24,8 @@ use gravity_ir::{BasicBlock, Block, CloneIn, Func, Function, Instruction, IrStr,
 use mcx::{CollectIn, GrowIn, Mcx, PgVec};
 
 use crate::admit::refusal::check_interrupts;
+
+pub(crate) mod cells;
 
 /// What a parameter accounts for at one instruction of the first arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

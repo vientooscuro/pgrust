@@ -23,6 +23,8 @@ use crate::rep;
 use crate::end::output as end_output;
 use crate::end::output::Col;
 
+mod wide;
+
 pub(crate) const ROWS: crate::ops::Table = crate::ops::Table { kinds: &[(KindId::EndSink, &EndMaker(make))], ..crate::ops::NONE };
 
 pub(crate) struct Sink<'g> {
@@ -143,19 +145,35 @@ impl EndMech for Sink<'_> {
         let dv = b.ptr_add(vals, cell, 8, 0);
         let dn = b.ptr_add(nulls, cell, 1, 0);
         let t = b.bconst(true);
+        let compact = refs.len() >= 8;
         let mut r = 0;
-        for (k, (c, &(d, valid))) in self.cols.iter().zip(ds.iter()).enumerate() {
-            if c.byref.is_some() {
-                let n0 = b.num_blocks();
-                byref::store(b, o, dv, dn, k as i32, refs[r], per[r]);
-                bounded_since(b, env, n0);
-                r += 1;
-                continue;
+        for (chunk, cols) in self.cols.chunks(64).enumerate() {
+            let first = chunk * 64;
+            let mask = if compact { wide::mask(cols) } else { 0 };
+            for (j, c) in cols.iter().enumerate() {
+                let k = first + j;
+                let (mut d, valid) = ds[k];
+                if c.byref.is_some() {
+                    if mask == 0 {
+                        let n0 = b.num_blocks();
+                        byref::store(b, o, dv, dn, k as i32, refs[r], per[r]);
+                        bounded_since(b, env, n0);
+                        r += 1;
+                        continue;
+                    }
+                    d = b.select(valid, d, env.zero);
+                    r += 1;
+                }
+                b.store(dv, (k * 8) as i32, d);
+                let nv = b.int_bin(IntBinOp::Xor, valid, t);
+                let byte = b.conv(ConvOp::Zext, Type::I8, nv);
+                b.store(dn, k as i32, byte);
             }
-            b.store(dv, (k * 8) as i32, d);
-            let nv = b.int_bin(IntBinOp::Xor, valid, t);
-            let byte = b.conv(ConvOp::Zext, Type::I8, nv);
-            b.store(dn, k as i32, byte);
+            if mask != 0 {
+                let n0 = b.num_blocks();
+                wide::copy(b, o, dv, dn, first as i32, mask);
+                bounded_since(b, env, n0);
+            }
         }
         let count2 = b.int_bin(IntBinOp::Add, count, env.one);
         b.store(o, out::COUNT as i32, count2);

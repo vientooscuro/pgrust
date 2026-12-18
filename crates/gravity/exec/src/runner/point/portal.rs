@@ -41,7 +41,7 @@ use super::nofrom::{bound_result, runs_sql, RUNS_SQL};
 use super::out::out_col;
 use super::run::with_run;
 use super::select::{self, Shape, Verdict};
-use super::{one_join, pkeep, probe, report, reporting, runtime_refusal, small, strict_error, POINT_BIT};
+use super::{lookup, one_join, pkeep, probe, report, reporting, runtime_refusal, small, strict_error, POINT_BIT};
 use crate::inputs::knobs::seam::{point_path, POINT_PATH_OFF, POINT_PATH_STRICT};
 
 mcx::bind!(BoundTy => Bound<'mcx>);
@@ -67,12 +67,14 @@ impl Columns<'_> {
 }
 
 enum Body<'mcx> {
+    Empty,
     /// S0b: each entry's ExprState over the portal's parameters (copied into the portal's context, where the states read
     /// them).
     NoFrom(PgVec<'mcx, PgBox<'mcx, execexpr::ExprState<'mcx>>>),
     /// S1x: the probe, from ExecInitIndexScan to ExecEndIndexScan.
     Probe(Probe<'mcx>),
     OneJoin(one_join::Scan<'mcx>),
+    Lookup(lookup::Scan<'mcx>),
     /// S1x: a table or index S1 declines, or a key with no value (`select::relation_refusal`): nothing is served.
     Declined(&'static str),
 }
@@ -141,10 +143,12 @@ impl<'m> Source<'m> {
 
 /// What C1 serves.
 enum What {
+    Empty(&'static NodeList<'static>),
     NoFrom(&'static NodeList<'static>),
     Probe(Shape<'static>),
     Heap(small::Shape<'static>),
     OneJoin(one_join::Shape<'static>),
+    Lookup(lookup::Shape<'static>),
 }
 
 /// What a served portal runs: its own state (freed at the drop), or a kept probe (pkeep.rs, pgrust.point_portal_keep: given
@@ -187,17 +191,19 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     }
     let stmts = plancache::CachedPlanStmtList(cplan);
     let [pstmt] = stmts else { return None };
-    let classify = |ps: &[ParamExternData]| match bound_result(pstmt, ps) {
+    let classify = |ps: &[ParamExternData]| closed_result(pstmt, ps).map(What::Empty).or_else(|| match bound_result(pstmt, ps) {
         Some(tlist) => Some(What::NoFrom(tlist)),
         None => match select::shape(pstmt, ps) {
-            Verdict::Not => small::shape(pstmt, ps).map(What::Heap).or_else(|| one_join::shape(pstmt, ps).map(What::OneJoin)),
+            Verdict::Not => small::shape(pstmt, ps).map(What::Heap)
+                .or_else(|| one_join::shape(pstmt, ps).map(What::OneJoin))
+                .or_else(|| lookup::shape(pstmt, ps).map(What::Lookup)),
             Verdict::Declined(why) => {
                 declined(why);
                 None
             }
             Verdict::Take(s) => Some(What::Probe(s)),
         },
-    };
+    });
     let what = if !params.is_null() && pstmt.planTree.is_some_and(|n| n.as_limit().is_some())
         && !types_portal::params::is_fetch_hooked(params)
     {
@@ -239,6 +245,104 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     open(portal, pstmt, what, params, page).transpose()
 }
 
+/// A childless Result with a single, constant one-time gate. No scan is
+/// opened and no target can run. A false conjunct after another expression
+/// is insufficient: that earlier expression might raise or have effects.
+fn closed_result<'p>(p: &PlannedStmt<'p>, ps: &[ParamExternData]) -> Option<&'p NodeList<'p>> {
+    use types_nodes::nodes_enums::{CmdType, LimitOption};
+    let limit = p.planTree?.as_limit()?;
+    let mut node = limit.plan.lefttree?;
+    if node.as_result().is_none() && node.as_sort().is_none() {
+        return None;
+    }
+    if p.commandType != CmdType::CMD_SELECT || p.utilityStmt.is_some() || !p.canSetTag || p.hasReturning || p.hasModifyingCTE
+        || p.parallelModeNeeded || !p.rowMarks.is_nil() || !p.subplans.is_nil() || !p.paramExecTypes.is_nil()
+        || !p.resultRelations.is_nil() || !p.partPruneInfos.is_nil()
+    {
+        return None;
+    }
+    // Limit runs before its child. Only use bounds already known for this
+    // portal. A generic plan can hit a different path on the next Bind.
+    let bound = |n: types_nodes::Node<'_>| {
+        let Some(c) = n.as_const() else {
+            return Some(select::bound_param(n, types_core::INT8OID, ps)?.as_i64());
+        };
+        (c.consttype == types_core::INT8OID && c.constbyval && c.constlen == 8 && !c.constisnull).then(|| c.constvalue.as_i64())
+    };
+    if limit.limitOption != LimitOption::LIMIT_OPTION_COUNT || bound(limit.limitCount?)? <= 0
+        || limit.limitOffset.is_some_and(|n| bound(n) != Some(0))
+        || !limit.plan.qual.is_nil() || limit.plan.righttree.is_some() || !limit.plan.initPlan.is_nil()
+    {
+        return None;
+    }
+    loop {
+        let plan = node.as_plan()?;
+        if plan.righttree.is_some() || !plan.initPlan.is_nil() || !plan.qual.is_nil() {
+            return None;
+        }
+        if let Some(r) = node.as_result() {
+            if let Some(gate) = r.resconstantqual {
+                let c = if let Some(l) = gate.as_list() {
+                    if l.len() != 1 { return None; }
+                    l.nth(0).as_const()?
+                } else {
+                    gate.as_const()?
+                };
+                if plan.lefttree.is_some() || c.consttype != types_core::BOOLOID || !c.constbyval || c.constlen != 1
+                    || (!c.constisnull && c.constvalue.as_bool())
+                {
+                    return None;
+                }
+                break;
+            }
+        } else {
+            // Only known, noncollatable ordering operators. A user-defined
+            // sort support procedure may have work to do at initialization.
+            let sort = node.as_sort()?;
+            let n = usize::try_from(sort.numCols).ok()?;
+            if sort.gravity_rewrite.is_some() || n == 0 || sort.sortColIdx.len() != n || sort.sortOperators.len() != n
+                || sort.collations.len() != n || sort.nullsFirst.len() != n || sort.collations.iter().any(|&c| c != 0)
+            {
+                return None;
+            }
+            let src = &plan.lefttree?.as_plan()?.targetlist;
+            for (&idx, &op) in sort.sortColIdx.iter().zip(sort.sortOperators) {
+                if idx <= 0 || idx as usize > src.len() { return None; }
+                let te = src.nth(idx as usize - 1).as_target_entry()?;
+                let typ = gravity_expr::nodes::func::expr_type(te.expr);
+                if !matches!((typ, op), (23, 97 | 521) | (20, 412 | 413) | (1082, 1095 | 1097) | (1114, 2062 | 2064) | (1184, 1322 | 1324)) {
+                    return None;
+                }
+            }
+        }
+        node = plan.lefttree?;
+    }
+    let cols = &limit.plan.targetlist;
+    for t in cols.iter() {
+        let te = t.as_target_entry()?;
+        if !te.resjunk && (super::out::cstring(te) || te.resname.is_some_and(|n| n.len() >= gravity_program::program::NAME_LEN)) {
+            return None;
+        }
+    }
+    Some(cols)
+}
+
+fn open_empty<'m>(mcx: Mcx<'m>, pstmt: &PlannedStmt<'_>, tlist: &NodeList<'_>) -> PgResult<Bound<'m>> {
+    super::super::start_checks(pstmt, Cmd::Select, mcx)?;
+    // Never compiling a target must not omit ExecutorStart's EXECUTE checks.
+    super::super::start_gates::plan_gates(pstmt, None)?;
+    let mut cols = PgVec::new_in(mcx);
+    let k = tlist.len();
+    cols.try_reserve_exact(k).map_err(|_| mcx.oom(k * core::mem::size_of::<OutCol>()))?;
+    for t in tlist.iter() {
+        let te = t.as_target_entry().expect("checked by closed_result");
+        if !te.resjunk {
+            cols.push(out_col(te)?);
+        }
+    }
+    Ok(Bound { body: Body::Empty, cols: Columns::New(cols) })
+}
+
 #[cold]
 fn declined(why: &str) -> Option<PgResult<bool>> {
     if reporting() {
@@ -260,9 +364,14 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
     let snap = snapmgr::RegisterSnapshotOnOwner(&snapmgr::GetTransactionSnapshot()?, owner)?;
     let built = snapmgr::PushActiveSnapshot(&snap).and_then(|()| {
         let r = McxOwned::<BoundTy>::try_new(ctx, |mcx| match what {
+            What::Empty(tlist) => open_empty(mcx, pstmt, tlist),
             What::NoFrom(tlist) => build(mcx, pstmt, tlist, params),
             What::Probe(s) => build_probe(mcx, pstmt, &s, params, page),
             What::Heap(s) => build_heap(mcx, pstmt, &s, params, page),
+            What::Lookup(s) => match with_params(params, |ps| lookup::Scan::begin(mcx, pstmt, &s, ps))? {
+                Some(scan) => Ok(Bound { body: Body::Lookup(scan), cols: scan_cols(mcx, s.tlist, None)?.0 }),
+                None => Ok(Bound { body: Body::Declined("lookup inputs"), cols: Columns::New(PgVec::new_in(mcx)) }),
+            },
             What::OneJoin(s) => match one_join::Scan::begin(mcx, pstmt, &s)? {
                 Some(scan) => Ok(Bound { body: Body::OneJoin(scan), cols: scan_cols(mcx, s.tlist, None)?.0 }),
                 None => Ok(Bound { body: Body::Declined("hash build or heap"), cols: Columns::New(PgVec::new_in(mcx)) }),
@@ -548,16 +657,21 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
         let mut values: PgVec<'_, u64> = PgVec::new_in(run);
         let mut isnull: PgVec<'_, u8> = PgVec::new_in(run);
         let direct = matches!(&b.body, Body::Probe(pr) if pr.page.is_some() && pr.projection.attrs.is_some());
-        if !direct {
+        if !direct && !matches!(&b.body, Body::Empty) {
             // A binary tree of depth d uses at most d extra stack slots.
             let n = match &b.body {
                 Body::OneJoin(s) if s.computed => n + one_join::MAX_DEPTH,
+                Body::Lookup(_) => n + lookup::MAX_DEPTH,
                 _ => n,
             };
             values.try_reserve_exact(n).map_err(|_| run.oom(n * 8))?;
             isnull.try_reserve_exact(n).map_err(|_| run.oom(n))?;
         }
         match &mut b.body {
+            Body::Empty => {
+                cancelpoll::interrupts::check()?;
+                Ok((0, true, true))
+            }
             Body::NoFrom(states) => {
                 // ExecResult's CHECK_FOR_INTERRUPTS at its first call
                 cancelpoll::interrupts::check()?;
@@ -625,15 +739,25 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                     rows += 1;
                 }
             }
-            Body::OneJoin(scan) => {
-                let mut scratch = scan.computed.then(page_row_context);
+            body @ (Body::OneJoin(_) | Body::Lookup(_)) => {
+                let (computed, remaining) = match body {
+                    Body::OneJoin(scan) => (scan.computed, scan.remaining),
+                    Body::Lookup(scan) => (scan.computed, scan.remaining),
+                    _ => unreachable!(),
+                };
+                let mut scratch = computed.then(page_row_context);
                 let mut rows = 0u64;
                 loop {
                     if max_rows > 0 && rows == max_rows as u64 {
-                        return Ok((rows, false, scan.remaining == 0));
+                        return Ok((rows, false, rows == u64::from(remaining)));
                     }
                     let row = scratch.as_ref().map_or(run, |s| s.mcx());
-                    if !scan.next(row, &mut values, &mut isnull)? {
+                    let has_row = match body {
+                        Body::OneJoin(scan) => scan.next(row, &mut values, &mut isnull)?,
+                        Body::Lookup(scan) => scan.next(row, &mut values, &mut isnull)?,
+                        _ => unreachable!(),
+                    };
+                    if !has_row {
                         return Ok((rows, true, true));
                     }
                     send_page_row(wire, &mut scratch, &values, &isnull)?;

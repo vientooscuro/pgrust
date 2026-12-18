@@ -89,3 +89,23 @@ pub(super) fn update_refusal(mcx: Mcx<'_>, heap: &Relation<'_>, set: &[i16]) -> 
     }
     Ok(None)
 }
+
+/// The join's row estimate alone cannot justify a single match. Check
+/// the primary key again at Bind under the plan's existing table lock.
+pub(super) fn single_i32_key(heap: &Relation<'_>, filter: i16) -> PgResult<bool> {
+    const INT4_BTREE_OPS: types_core::Oid = 1978;
+    use types_core::{InvalidOid, BTREE_AM_OID, INT4OID};
+    let Some(a) = heap.rd_att.attrs.get(filter as usize - 1) else { return Ok(false) };
+    if a.attisdropped || a.atttypid != INT4OID || !a.attbyval || a.attlen != 4 {
+        return Ok(false);
+    }
+    let pk = || heap.rd_indexlist.borrow().as_ref().filter(|l| !l.ispkdeferrable && l.pkindex != InvalidOid).map(|l| l.pkindex);
+    let Some(oid) = pk() else { return Ok(false) };
+    let Some(index) = relcache_seams::relation_id_get_relation::call(oid)? else { return Ok(false) };
+    let valid = index.rd_rel.relam == BTREE_AM_OID && index.rd_index.as_ref().is_some_and(|i| {
+        i.indrelid == heap.rd_id && i.indisprimary && i.indisunique && i.indimmediate && i.indisready && i.indisvalid
+            && !i.indcheckxmin && !i.has_indpred && i.indexprs_src.is_none() && i.indpred_src.is_none()
+            && i.indnkeyatts == 1 && i.indkey0() == filter
+    });
+    Ok(valid && syscache_seams::pg_index_indclass_element::call(oid, 0)? == Some(INT4_BTREE_OPS) && pk() == Some(oid))
+}

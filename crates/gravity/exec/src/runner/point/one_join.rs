@@ -3,7 +3,7 @@
 //! forward heap order. Only the unmatched build tuple can follow the probes.
 use datum::Datum;
 use mcx::{Mcx, PgBox, PgVec};
-use types_core::{fmgr::F_INT4EQ, InvalidOid, Oid, BOOLOID, BTREE_AM_OID, INT4OID, TEXTOID};
+use types_core::{fmgr::F_INT4EQ, InvalidOid, Oid, BOOLOID, INT4OID, TEXTOID};
 use types_error::PgResult;
 use types_nodes::jointype::JoinType;
 use types_nodes::list::NodeList;
@@ -23,7 +23,6 @@ const TEXTCAT: Oid = 1258;
 const TEXT_CONCAT: Oid = 654;
 pub(super) const MAX_DEPTH: usize = 4;
 const INT4_EQ: Oid = 96;
-const INT4_BTREE_OPS: Oid = 1978;
 
 struct Input<'p> {
     scan: &'p Seq<'p>,
@@ -208,25 +207,6 @@ impl Shape<'_> {
     }
 }
 
-// The hash build side's row estimate and inner_unique alone say nothing
-// about how many rows its filter allows. Recheck the actual constraint on
-// every Bind under the plan's table lock, without keeping a relcache entry.
-fn single_build(heap: &Relation<'_>, filter: i16) -> PgResult<bool> {
-    let Some(a) = heap.rd_att.attrs.get(filter as usize - 1) else { return Ok(false) };
-    if a.attisdropped || a.atttypid != INT4OID || !a.attbyval || a.attlen != 4 {
-        return Ok(false);
-    }
-    let pk = || heap.rd_indexlist.borrow().as_ref().filter(|l| !l.ispkdeferrable && l.pkindex != InvalidOid).map(|l| l.pkindex);
-    let Some(oid) = pk() else { return Ok(false) };
-    let Some(index) = relcache_seams::relation_id_get_relation::call(oid)? else { return Ok(false) };
-    let valid = index.rd_rel.relam == BTREE_AM_OID && index.rd_index.as_ref().is_some_and(|i| {
-        i.indrelid == heap.rd_id && i.indisprimary && i.indisunique && i.indimmediate && i.indisready && i.indisvalid
-            && !i.indcheckxmin && !i.has_indpred && i.indexprs_src.is_none() && i.indpred_src.is_none()
-            && i.indnkeyatts == 1 && i.indkey0() == filter
-    });
-    Ok(valid && syscache_seams::pg_index_indclass_element::call(oid, 0)? == Some(INT4_BTREE_OPS) && pk() == Some(oid))
-}
-
 struct Side<'m> {
     mcx: Mcx<'m>,
     desc: Option<tableam::TableScanDesc<'m>>,
@@ -293,7 +273,7 @@ impl<'m> Scan<'m> {
         super::super::start_checks(p, gravity_program::Cmd::Select, mcx)?;
         let outer = table::table_open(mcx, s.outer.relid, NoLock)?;
         let inner = table::table_open(mcx, s.inner.relid, NoLock)?;
-        if !s.outer.accepts(&outer) || !s.inner.accepts(&inner) || !single_build(&inner, s.filter)? {
+        if !s.outer.accepts(&outer) || !s.inner.accepts(&inner) || !rel::single_i32_key(&inner, s.filter)? {
             return Ok(None);
         }
         if !rel::small_walk(&inner)? || !rel::small_walk(&outer)? {
