@@ -4,6 +4,8 @@
 
 #[allow(dead_code)]
 mod common;
+#[path = "common/publication.rs"]
+mod publication;
 
 use common::{Case, Reader, Reference};
 use std::{
@@ -747,7 +749,7 @@ fn complete_mapper_images_match_compiled_upstream_and_native_add_executes() {
         .attempt("native-permissions-budget", permissions_and_budget)
         .unwrap_or(0);
     let publication = failures
-        .attempt("native-publication-rounds", native_publication_rounds)
+        .attempt("native-publication-rounds", || publication::native_publication_rounds(48))
         .unwrap_or_default();
     failures.attempt("complete-execution-floors", || {
         assert_eq!(native_rust, 384);
@@ -773,7 +775,7 @@ fn complete_mapper_images_match_compiled_upstream_and_native_add_executes() {
         "TPDE_ELF_MAPPER_PUBLICATION PASS rounds=48 pages=4 functions={} calls={} explicit_maintenance={}",
         publication.0,
         publication.1,
-        u8::from(!cfg!(target_os = "linux"))
+        u8::from(cfg!(target_arch = "aarch64"))
     );
     println!("TPDE_ELF_MAPPER_PUBLICATION_REUSE base_reuses={}", publication.2);
     println!("TPDE_ELF_MAPPER_LIFECYCLE PASS successful_maps=3 relocation_refusals=1 reuse_after_failure=1 implicit_eh=1 repeated_reset=1");
@@ -833,76 +835,6 @@ fn native_lifecycle() -> usize {
     assert!(mapper.get_mapped_range().is_none());
     assert_eq!(native_rust, 384);
     native_rust
-}
-
-/// Fresh code on several pages, written into the RW mapping and published
-/// by `mprotect` alone (no explicit maintenance on Linux), executed, then
-/// replaced at the same addresses by different code: a stale instruction
-/// line would return the previous round's constant.
-fn native_publication_rounds() -> (usize, usize, usize) {
-    const ROUNDS: usize = 48;
-    const PAGES: usize = 4;
-    const INPUTS: [(u64, u64); 3] = [(1, 2), (u64::MAX, 7), (0x5555_aaaa, 0x1234)];
-    let context = mcx::MemoryContext::new_bump("mapper-native-publication");
-    // SAFETY: this sysconf key has no pointer or ownership preconditions.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-    assert!(page.is_power_of_two());
-    let reg = |index| tpde_disarm::GReg::new(index).unwrap();
-    let (r0, r1, r2, lr) = (reg(0), reg(1), reg(2), reg(30));
-    let mut mapper = ElfMapper::new(context.mcx()).unwrap();
-    let mut calls = 0;
-    let mut functions = 0;
-    let mut reuses = 0;
-    let mut previous = None;
-    for round in 0..ROUNDS {
-        let mut case = Case::new(context.mcx(), Architecture::Aarch64);
-        case.section(SectionKind::EHFrame, true);
-        let text = case.section(SectionKind::Text, true);
-        let mut symbols = Vec::new();
-        for index in 0..PAGES {
-            let name = format!("publication.{round}.{index}");
-            let symbol = case.symbol(1, SymBinding::Global, name.as_bytes());
-            let section = case.asm.get_section_mut(text).unwrap();
-            let target = index * page;
-            let padding = vec![0u8; target - section.size() as usize];
-            section.write(&padding[..]).unwrap();
-            let constant = ((round * PAGES + index) & 0xffff) as u64;
-            let words = [
-                tpde_disarm::de64_MOVZx(r2.into(), constant),
-                tpde_disarm::de64_ADDx(r0.into(), r0.into(), r1.into()),
-                tpde_disarm::de64_ADDx(r0.into(), r0.into(), r2.into()),
-                tpde_disarm::de64_RET(lr.into()),
-            ];
-            for word in words {
-                assert_ne!(word, 0);
-                section.write(&word).unwrap();
-            }
-            case.asm.sym_def(symbol, text, target as u64, 16).unwrap();
-            symbols.push((symbol, constant));
-            functions += 1;
-        }
-        // SAFETY: the EH section is empty and terminated; every body is a verified MOVZ/ADD/ADD/RET sequence with no imports.
-        assert!(unsafe { mapper.map(&mut case.asm, |_| 0) }.unwrap());
-        let base = mapper.get_mapped_range().unwrap().address();
-        reuses += usize::from(previous == Some(base));
-        previous = Some(base);
-        for (symbol, constant) in symbols {
-            let function = mapper.get_sym_addr(symbol).unwrap();
-            for (a, b) in INPUTS {
-                // SAFETY: the mapped body has the two-u64 ABI and only computes a + b + constant.
-                let value = unsafe { function.call2_u64(a, b) };
-                assert_eq!(
-                    value,
-                    a.wrapping_add(b).wrapping_add(constant),
-                    "round {round} constant {constant:#x} at {base:#x}"
-                );
-                calls += 1;
-            }
-        }
-    }
-    mapper.reset();
-    assert!(reuses >= 1, "no mapping address was reused across rounds");
-    (functions, calls, reuses)
 }
 
 fn permissions_and_budget() -> usize {

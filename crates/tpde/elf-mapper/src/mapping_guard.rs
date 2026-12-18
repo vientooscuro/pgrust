@@ -54,11 +54,9 @@ impl<'m> ElfMapper<'m> {
             self.image.reset();
             return Ok(false);
         }
-        // Code is written only into this fresh RW mapping and published by the
-        // RW -> RX `protect` below, never into executable pages: on Linux the
-        // kernel syncs I/D caches when it installs a user-executable PTE
-        // (`__sync_cache_and_tags` -> `__sync_icache_dcache`), as upstream
-        // relies on; elsewhere `[0, code_end)` is maintained explicitly.
+        // The arena can reuse previously executable pages. A permission
+        // flip alone need not synchronize the instruction cache again for
+        // an already published page. Flush the rewritten code before RX.
         platform::publish_code(mapping.pointer, self.image.code_end());
         let permissions = self.image.permissions();
         let protected = permissions.windows(2).all(|window| {
@@ -542,9 +540,9 @@ mod platform {
             libc::munmap(pointer.as_ptr().cast(), size);
         }
     }
-    #[cfg(any(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(target_arch = "x86_64")]
     pub fn publish_code(_: NonNull<u8>, _: usize) {}
-    #[cfg(all(target_arch = "aarch64", not(target_os = "linux")))]
+    #[cfg(target_arch = "aarch64")]
     pub fn publish_code(pointer: NonNull<u8>, size: usize) {
         let start = pointer.as_ptr() as usize;
         let end = start + size;
