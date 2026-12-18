@@ -51,6 +51,8 @@ pub fn make_one_rel<'mcx>(
     crate::joinrels::make_rel_from_joinlist(run, joinlist)
 }
 
+mod group_outer;
+
 // Offer the requested order as soon as the preserved input can supply
 // all keys. A key from a nullable lookup may only appear after the join.
 // The limit is a costing hint only: later filters can reject any prefix.
@@ -59,10 +61,11 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, needs_drai
     use types_pathnodes::{JOIN_LEFT, RELOPT_JOINREL};
 
     let root = &run.root;
-    let keys = &root.sort_pathkeys;
+    let grouped = root.limit_tuples < 0.0 && !root.group_pathkeys.is_empty() && group_outer::eligible(run, rel)?;
+    let keys = if grouped { &root.group_pathkeys } else { &root.sort_pathkeys };
     let input = root.rel(rel);
     let short_estimate = root.limit_tuples >= input.rows;
-    if root.limit_tuples <= 0.0 || keys.is_empty() || root.join_info_list.is_empty()
+    if (!grouped && root.limit_tuples <= 0.0) || keys.is_empty() || root.join_info_list.is_empty()
         || (short_estimate && input.reloptkind != RELOPT_JOINREL)
     {
         return Ok(());
@@ -163,6 +166,9 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, needs_drai
         (old.disabled_nodes, old.total_cost) <= (new.disabled_nodes, new.total_cost)
     });
     run.root.rel_mut(rel).pathlist.insert(at, sorted);
+    if grouped {
+        group_outer::cost_windows(run, rel)?;
+    }
     Ok(())
 }
 
