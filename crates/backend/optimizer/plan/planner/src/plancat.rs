@@ -34,11 +34,54 @@ pub(super) fn btree_height(mcx: Mcx<'_>, index: &IndexOptInfo<'_>) -> PgResult<i
     // get_relation_info retained the index lock. Only paths that make it
     // to btcostestimate need the metapage, once per IndexOptInfo.
     let rel = indexam::index_open(mcx, index.indexoid, NoLock)?;
-    let height = nbtree::bt_getrootheight(&rel);
+    let height = cost_tree_height(index, &rel);
     indexam::index_close(rel, NoLock)?;
     let height = height?;
     index.tree_height.set(height);
     Ok(height)
+}
+
+// Costing only. A valid internal root requires at least three blocks:
+// metadata, root, and a child. Use a fresh fork size at the ordinary
+// deferred-open point; a concurrent split after it is the same timing
+// window as growth immediately after reading the fast level.
+// Do not prime rd_amcache from this inference. The first scan must still
+// read and validate the real metadata, including magic and version.
+fn cost_tree_height(index: &IndexOptInfo<'_>, rel: &Relation<'_>) -> PgResult<i32> {
+    use types_core::catalog::FirstNormalObjectId;
+    use types_core::InvalidSubTransactionId;
+    if matches!(index.pages, 1 | 2)
+        && index.relam == types_core::BTREE_AM_OID
+        && !index.hypothetical
+        && index.indexprs.is_empty()
+        && index.indpred.is_empty()
+        && rel.rd_id == index.indexoid && rel.rd_id >= FirstNormalObjectId
+        && rel.rd_rel.relkind == types_rel::RELKIND_INDEX
+        && rel.rd_rel.relam == types_core::BTREE_AM_OID
+        && !rel.rd_rel.relispartition && !rel.rd_rel.relisshared
+        && rel.is_permanent() && !is_system_relation(rel)
+        && rel.rd_isvalid.get() && rel.rd_amcache.get().is_none()
+        && rel.rd_createSubid.get() == InvalidSubTransactionId
+        && rel.rd_newRelfilelocatorSubid.get() == InvalidSubTransactionId
+        && rel.rd_firstRelfilelocatorSubid.get() == InvalidSubTransactionId
+        && rel.rd_droppedSubid.get() == InvalidSubTransactionId
+        && rel.rd_index.as_ref().is_some_and(|i| {
+            i.indexrelid == rel.rd_id && i.indrelid >= FirstNormalObjectId
+                && i.indisvalid && i.indisready && !i.indcheckxmin
+                && !i.has_indpred && i.indexprs_src.is_none()
+        })
+        && miscinit::IsNormalProcessingMode()
+        && !types_rel::reindex::ReindexIsProcessingIndex(index.indexoid)
+        && !transam_xlog_seams::recovery_in_progress::call()
+        && !xact_seams::is_in_parallel_mode::call()
+        && bufmgr_seams::relation_get_number_of_blocks_in_fork::call(
+            rel,
+            types_core::ForkNumber::MAIN_FORKNUM,
+        )? == index.pages
+    {
+        return Ok(0);
+    }
+    nbtree::bt_getrootheight(rel)
 }
 
 fn relkind_has_table_am(relkind: u8) -> bool {
