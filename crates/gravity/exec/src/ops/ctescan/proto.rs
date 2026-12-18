@@ -127,17 +127,8 @@ pub fn prepare_bare(program: &gravity_program::Program, words: &mut [u64], nulls
 /// members, they ran at its first call, ahead of the term's first row, and the build again at the wait, over its
 /// feeder's table already freed (D4103's 'unsupported execution (kind 2)').
 pub(crate) fn members(program: &gravity_program::Program, p: usize) -> PgResult<Vec<u16>> {
-    let protos = program.v4.as_ref().map_or(&[][..], |d| &d.protos[..]);
-    let holds_p = |x: &Proto| protos.iter().any(|y| y.kind == ProtoKind::Rerun && y.words.base == x.words.base && y.pipeline as usize == p);
-    let rerun = |q: usize| protos.iter().any(|x| x.kind == ProtoKind::Rerun && x.pipeline as usize == q && !holds_p(x));
-    if rerun(p) {
-        return Err(bad(&format!("Bug: nest.cte's pipeline {p} is a rerun set's member (W8-RECURSE F7)"))); // alloc: Cold
-    }
-    // a lazy build precedes its probe (lowerv4 frame/program.rs), so the walk ends
-    let waits = |q: usize| core::iter::successors(Some(q), |&x| usize::try_from(program.pipelines[x].lazy_for).ok().filter(|&r| r > x && r < program.pipelines.len())).skip(1).any(rerun);
-    let mut m: Vec<u16> = program.members(p).members.into_iter().filter(|&q| !rerun(q as usize) && !waits(q as usize)).collect(); // alloc: Exec
-    m.sort_unstable();
-    m.dedup();
+    let mut m = program.members(p).members;
+    crate::rerun::retain_direct(program, p, &mut m);
     Ok(m)
 }
 

@@ -43,6 +43,21 @@ mod raw;
 
 pub struct Rerun;
 
+/// A nested rescan must run under the row that supplied its parameters.
+/// Keep the producer in the outer run only when its set owns that run too.
+/// Lazy builds waiting on a nested producer run with their probe (D4189).
+pub(crate) fn retain_direct(program: &gravity_program::Program, p: usize, members: &mut Vec<u16>) {
+    let protos = program.v4.as_ref().map_or(&[][..], |d| &d.protos[..]);
+    if members.len() == 1 || !protos.iter().any(|x| x.kind == ProtoKind::Rerun) {
+        return;
+    }
+    let holds_p = |x: &Proto| protos.iter().any(|y| y.kind == ProtoKind::Rerun && y.words.base == x.words.base && y.pipeline as usize == p);
+    let rerun = |q: usize| protos.iter().any(|x| x.kind == ProtoKind::Rerun && x.pipeline as usize == q && !holds_p(x));
+    // a lazy build precedes its probe (lowerv4 frame/program.rs), so the walk ends
+    let waits = |q: usize| core::iter::successors(Some(q), |&x| usize::try_from(program.pipelines[x].lazy_for).ok().filter(|&r| r > x && r < program.pipelines.len())).skip(1).any(rerun);
+    members.retain(|&q| !rerun(q as usize) && !waits(q as usize));
+}
+
 /// The words of a set's object, a layout fact (not a capacity): the head (magic, op), then the state's address.
 const WORDS: usize = core::mem::size_of::<abi::Head>() / 8 + 1;
 

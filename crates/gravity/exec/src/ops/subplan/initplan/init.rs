@@ -279,9 +279,13 @@ pub(crate) fn eager(p: &Proto) -> bool {
 
 /// The Init's members (`p` and its exclusive producers), their slots checked as the members' alone.
 fn members_of(p: &Proto, program: &gravity_program::Program) -> PgResult<Box<[u16]>> {
-    let members = program.members(p.pipeline as usize).members.into_boxed_slice(); // alloc: Exec
+    let k = p.pipeline as usize;
+    let mut members = program.members(k).members;
+    // Slot ownership includes the inner runs. Running them here would
+    // open correlated function scans before their outer row exists.
     exclusive_slots(program, &members, "nest.initplan")?;
-    Ok(members)
+    crate::rerun::retain_direct(program, k, &mut members);
+    Ok(members.into_boxed_slice()) // alloc: Exec
 }
 
 /// An empty list on `owner` (`None`: uncharged), for the state's lists kept for the execution.
