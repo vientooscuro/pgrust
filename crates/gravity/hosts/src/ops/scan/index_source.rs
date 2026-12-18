@@ -818,8 +818,20 @@ pub struct IndexSource {
 #[derive(Default)]
 struct LastPoint {
     enabled: bool,
+    descriptor: PointDescriptor,
     stamp: Option<(i32, types_core::CommandId, types_core::SubTransactionId)>,
     points: points::Points,
+}
+
+/// Only a descriptor reset by a prior seek with no AM read since then
+/// can postpone copying another int4 key. A used scan may hold pins or
+/// pending killed items and must be reset at the very next ordinary seek.
+#[derive(Default, PartialEq, Eq)]
+enum PointDescriptor {
+    #[default]
+    Used,
+    Reset,
+    Pending,
 }
 
 impl LastPoint {
@@ -992,6 +1004,7 @@ impl IndexSource {
         let enabled = LastPoint::enabled(&self.recipe, &heap, &index, &snapshot);
         self.repeat = LastPoint {
             enabled,
+            descriptor: PointDescriptor::Used,
             stamp: None,
             points: if enabled && self.batched {
                 points::Points::new(&self.recipe.attnos, &heap)
@@ -1093,6 +1106,11 @@ impl IndexSource {
             }
         }
         self.repeat.stamp = None;
+        if self.repeat.descriptor == PointDescriptor::Pending {
+            let scan = self.scan.as_mut().expect("bound");
+            indexam::index_rescan(scan, Some(&self.keys[..1]), None).map_err(crate::stash)?;
+        }
+        self.repeat.descriptor = PointDescriptor::Used;
         loop {
             let (scan, slot) = (self.scan.as_mut().expect("bound"), self.slot.as_mut().expect("bound"));
             let got = match (self.am.as_mut(), self.recipe.am.as_ref()) {
@@ -1354,7 +1372,15 @@ impl Source for IndexSource {
             w.rewind();
             &w.orderby[..]
         });
-        indexam::index_rescan(scan, keys, orderbys.filter(|o| !o.is_empty())).map_err(crate::stash)?;
+        if self.repeat.descriptor == PointDescriptor::Used {
+            indexam::index_rescan(scan, keys, orderbys.filter(|o| !o.is_empty())).map_err(crate::stash)?;
+            if self.repeat.enabled {
+                self.repeat.descriptor = PointDescriptor::Reset;
+            }
+        } else {
+            debug_assert!(self.repeat.enabled && n == 1 && orderbys.is_none());
+            self.repeat.descriptor = PointDescriptor::Pending;
+        }
         if let Some(b) = self.batch.as_mut() {
             b.rewind();
         }
