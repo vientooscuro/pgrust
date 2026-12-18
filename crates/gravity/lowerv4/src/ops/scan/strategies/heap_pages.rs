@@ -934,7 +934,8 @@ impl<'g> SourceMech for PagesMech<'g> {
         if !fast && !p.idx.is_empty() {
             p.reject = self.check.filter(|test| match test {
                 Check::Present(i) => *i < p.n,
-                Check::Top(_) => !early,
+                // On a split decode, only a key in the first part is ready.
+                Check::Top(key) => key.attr < p.n && self.reads(p, key.attr),
             }).map(|test| (test, b.create_block(&[])));
         }
         let row = self.row_of(b, env, j, carry, next, p);

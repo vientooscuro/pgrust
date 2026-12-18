@@ -659,6 +659,9 @@ impl<'g> EndMech for TopEnd<'g> {
     }
 
     fn fetch_bound(&self) -> Option<crate::face::end::FetchBound> {
+        if self.fetch.is_none() {
+            return self.project_bound(self.node);
+        }
         let (cols, true) = self.fetch.as_ref()? else { return None };
         let bound = self.bound?;
         let key = self.run.shape.keys.first()?;
