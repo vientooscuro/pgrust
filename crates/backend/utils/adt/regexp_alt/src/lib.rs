@@ -34,6 +34,8 @@ use ::types_error::{PgError, PgResult, ERRCODE_INVALID_REGULAR_EXPRESSION};
 pub use guc_tables::consts::{REGEX_ENGINE_AUTO, REGEX_ENGINE_RE2, REGEX_ENGINE_SPENCER};
 
 mod classify;
+#[cfg(any(have_re2, test))]
+mod similar;
 /// The pattern program both tiers run: the per-row tier here (before RE2) and the dictionary path.
 pub use gravity_dict::regexp::program;
 pub use classify::{classify as classify_pattern, re2_compatible, Classification, Compat};
@@ -72,15 +74,20 @@ fn re2_error(message: &str) -> PgError {
 pub type GroupSpan = (i64, i64);
 
 #[derive(Clone)]
+#[cfg_attr(not(have_re2), allow(dead_code))]
+enum MatchProgram {
+    Full(Rc<program::Program>),
+    Contains(Rc<program::Program>),
+}
+
+#[derive(Clone)]
 pub struct Re2Pattern {
     // Debug elides the compiled automaton.
     #[allow(dead_code)]
     inner: Rc<re2::Re2Re>,
     capture_safe: bool,
-    // The pattern program (program.rs): compiled once at auto-dispatch time
-    // for CaptureSafe patterns inside the program subset, consulted first by
-    // exec.
-    program: Option<Rc<program::Program>>,
+    // Compiled once at auto-dispatch time, consulted first by exec.
+    program: Option<MatchProgram>,
     // D3121: compiled from a translated pattern (\s \m \M), so it runs only
     // over an ASCII subject (subject_ok).
     ascii_subject: bool,
@@ -138,10 +145,15 @@ impl Re2Pattern {
     // past the start falls through to the RE2 arm — the program can refuse,
     // never answer differently.
     pub fn exec(&self, hay: &[u8], start: usize, out: &mut [GroupSpan]) -> bool {
-        if let Some(prog) = &self.program {
-            if let Some(matched) = prog.exec(hay, start, out) {
-                return matched;
-            }
+        let prog = match &self.program {
+            Some(MatchProgram::Full(p)) => Some(p),
+            // Removing the anchors changes offsets and the meaning of a
+            // nonzero start. Leave all span and resume calls to RE2.
+            Some(MatchProgram::Contains(p)) if start == 0 && out.is_empty() => Some(p),
+            _ => None,
+        };
+        if let Some(matched) = prog.and_then(|p| p.exec(hay, start, out)) {
+            return matched;
         }
         #[cfg(have_re2)]
         {
@@ -315,9 +327,13 @@ fn compile_auto(
     // belt-and-suspenders — the subset guarantees it.
     // A translated pattern (D3121) is outside the program subset.
     let program = if capture_safe && !needs_longest && !ascii_subject {
-        program::Program::compile(pattern)
-            .filter(|p| p.ngroups() == inner.ngroups())
-            .map(Rc::new)
+        if let Some(p) = similar::compile(pattern) {
+            Some(MatchProgram::Contains(Rc::new(p)))
+        } else {
+            program::Program::compile(pattern)
+                .filter(|p| p.ngroups() == inner.ngroups())
+                .map(|p| MatchProgram::Full(Rc::new(p)))
+        }
     } else {
         None
     };
@@ -451,6 +467,11 @@ pub fn dispatch(pattern: &[u8], cflags: i32, subject: &[u8]) -> PgResult<Option<
         return Ok(None);
     }
     let forced = engine == REGEX_ENGINE_RE2;
+    // Workers keep this cache across claims. A different database may
+    // have a different encoding than the one that admitted the pattern.
+    if !forced && mbutils::GetDatabaseEncoding() != wchar::PG_UTF8 {
+        return Ok(None);
+    }
     let verdict = match cache_get(pattern, cflags, forced) {
         Some(v) => v,
         None => {
