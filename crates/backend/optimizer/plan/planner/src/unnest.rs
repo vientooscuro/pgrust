@@ -314,10 +314,18 @@ impl<'a, 'mcx> Lv<'a, 'mcx> {
             return Ok(None);
         }
         // The wrapper runs where the SubLink was, once per outer row reaching it, so neither mode checks it; strict
-        // also holds the aggregates' arguments to eager safety, contained only their FILTERs.
+        // also holds the aggregates' arguments to eager safety. For a page,
+        // a grouped COUNT(expr) can evaluate an argument beyond the last
+        // outer key. Keep its errors at the original probe even in contained
+        // mode, without relaxing the merge's run-ahead check (D1236).
         let filters_safe = match self.p.m {
             Mode::Strict => level_below_safe(sub)? && agg_inputs_safe(te.expr, true)?,
-            Mode::Contained => level_below_safe(sub)? && !has_sublink(te.expr)? && agg_inputs_safe(te.expr, false)?,
+            Mode::Contained => {
+                const COUNT_ANY: Oid = 2147;
+                let ordered_count = self.q.limitCount.is_some() && !self.q.sortClause.is_nil()
+                    && te.expr.as_aggref().is_some_and(|a| a.aggfnoid == COUNT_ANY);
+                level_below_safe(sub)? && !has_sublink(te.expr)? && agg_inputs_safe(te.expr, ordered_count)?
+            }
         };
         if !filters_safe || !outer_ctes_safe(sub, self.chain)? {
             return Ok(None);
