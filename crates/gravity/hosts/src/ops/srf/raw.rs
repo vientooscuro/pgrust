@@ -145,3 +145,21 @@ pub(super) unsafe fn rewind_of(h: *mut StoreHead, _ctx: *mut Ctx, ptr: u32) -> R
 pub(super) unsafe fn param_of(h: *mut StoreHead, _ctx: *mut Ctx, id: u32, value: u64, flags: u64, changed: bool) -> Result<(), ()> {
     (*(h as *mut ScanStore)).param(id, value, flags, changed).map_err(gravity_fn::stash_error)
 }
+
+/// Only inspect expanded or plain array headers. Toasted and short values
+/// keep their normal detoast and validation path.
+pub(super) fn empty_array(value: datum::Datum, element: u32) -> bool {
+    // SAFETY: the caller resolved the argument of unnest(anyarray) to a live
+    // non-null parameter of its planned type. No pointer escapes this read.
+    unsafe {
+        if let Some(h) = arrayfuncs::expanded_array(value) {
+            return (*h).ndims == 0 && (*h).element_type == element;
+        }
+        let p = value.as_u64() as *const u8;
+        if *p & 3 != 0 || arrayfuncs::arr_size(core::slice::from_raw_parts(p, 4)) != 16 {
+            return false;
+        }
+        let header = core::slice::from_raw_parts(p, 16);
+        arrayfuncs::arr_ndim(header) == 0 && arrayfuncs::arr_elemtype(header) == element
+    }
+}

@@ -21,6 +21,7 @@ pub fn eligible(dest: CommandDest, eflags: i32) -> bool {
 pub fn run(qd: &mut QueryDesc, count: u64, dest: &mut DestReceiver<'_>) -> PgResult<()> {
     let snap_ptr: *const std::rc::Rc<types_snapshot::SnapshotData<'static>> = qd.snapshot.as_ref().expect("a served statement has a snapshot");
     let params = qd.params;
+    let plain = qd.instrument_options == 0 && qd.eflags & (EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK | EXEC_FLAG_REWIND) == 0;
     let serve: &mut Serve = qd.serve.as_mut().expect("serving");
     if count != 0 {
         return Err(crate::runner::refused("entry: a bounded run of a parallel program (completion runs only)"));
@@ -31,6 +32,9 @@ pub fn run(qd: &mut QueryDesc, count: u64, dest: &mut DestReceiver<'_>) -> PgRes
     let (home, hosted, cmd, cid) = (serve.home, serve.host_busy(), serve.cmd, serve.cid()); // D2355
     let mcx = serve.mcx();
     let r = crate::admit::reentry::enter(Some(crate::admit::reentry::built), Some(home), hosted, |b, depth| -> PgResult<()> {
+        if plain && matches!(*dest, DestReceiver::SpiPrintTup) && serve.empty_unnest(b, params, dest)? {
+            return Ok(());
+        }
         let amcx = b.admit_mcx();
         let nw = key_words(&serve.a);
         let (mut kparams, mut knulls) = (vec![0u64; nw], vec![0u8; nw]); // alloc: Exec

@@ -409,6 +409,25 @@ impl Serve {
         }
     }
 
+    // Query startup (including EXECUTE permissions) has already run. A
+    // complete SPI scalar need not open a pull adapter for an empty unnest.
+    #[inline(never)]
+    pub(super) fn empty_unnest(&mut self, b: &mut crate::Backend, params: types_portal::ParamListHandle, dest: &mut DestReceiver<'_>) -> PgResult<bool> {
+        let (Some(ps), Some(td)) = (self.a.pstmt, self.tupdesc.as_ref()) else { return Ok(false) };
+        if td.natts != 1 || self.cmd != Cmd::Select || self.sent != 0 || self.named_cursor || self.report.is_some() || b.reporting() {
+            return Ok(false);
+        }
+        let Some(value) = gravity_hosts::ops::srf::empty::scalar(ps, params, self.mcx())? else {
+            return Ok(false);
+        };
+        DestSink::new(self.mcx(), td.clone(), dest).send_row(&[value.as_u64()], &[0])?;
+        self.sent = 1;
+        self.es_processed = 1;
+        self.rows = 1;
+        self.complete_step(b, false, false)?;
+        Ok(true)
+    }
+
     /// One executor_run step inside the statement's level (`reentry::enter`): the open at the first, the pull, the close at
     /// the end (D622: split out so a nested statement's step runs with its grants handed, `runner::hand`).
     #[allow(clippy::too_many_arguments)]
@@ -416,6 +435,10 @@ impl Serve {
         let amcx = b.admit_mcx();
         self.via = if depth > 0 { VIA_NESTED } else if self.rearmed { VIA_REARMED } else { VIA };
         if !self.run.is_open() {
+            if count == 0 && !instrumented && !rewindable && matches!(*dest, DestReceiver::SpiPrintTup)
+                && self.empty_unnest(b, params, dest)? {
+                return Ok(());
+            }
             self.open(&mut b.entry, super::raw::snapshot(snap_ptr), params, amcx)?;
             // D2701: a rewindable run of a program marked `soft_rewind` keeps the emit's input slots for its rewind
             self.soft = rewindable && self.producers.is_some() && soft_rewind(&self.a);
