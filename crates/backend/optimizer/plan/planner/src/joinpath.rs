@@ -29,6 +29,8 @@ pub use types_pathnodes::{is_outer_join, SemiAntiJoinFactors};
 use crate::pathkeys::get_cheapest_parallel_safe_total_inner;
 use crate::run::PlannerRun;
 
+mod ordered_probe;
+
 // PATH_PARAM_BY_PARENT (joinpath.c): paths parameterized by a parent rel
 // count as parameterized by any of its children during partitionwise joins.
 pub(crate) fn path_param_by_parent(run: &PlannerRun<'_>, path: PathId, rel: RelId) -> bool {
@@ -1285,6 +1287,9 @@ fn try_nestloop_path<'mcx>(
             &required_outer,
             semifactors,
         )?;
+        if jointype == JOIN_INNER && inner_unique && !pathkeys.is_empty() {
+            ordered_probe::cost_startup(run, path, restrictlist)?;
+        }
         crate::pathnode::add_path(run, joinrel, path);
     }
     Ok(())
