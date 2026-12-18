@@ -54,6 +54,35 @@ fn drain_when_posted() {
     ProcessTimeoutInterrupt();
 }
 
+// Use our own waiter as the timer's. A zero-duration park observes a
+// latched unpark without relying on scheduling or elapsed wall time.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn a_later_deadline_keeps_the_timer_asleep() {
+    use waiter::ParkResult::{Notified, TimedOut};
+    let _serial = setup_thread(9020);
+    let shared = TimerShared {
+        slots: Mutex::new(HashMap::new()),
+        timer_waker: AtomicU64::new(waiter::current_handle().as_u64()),
+        next_scan_ns: AtomicU64::new(0),
+    };
+    let arm = |ns, abort: Option<u64>| {
+        install_timer(&shared, Deadline::at_ns(ns), false, abort.map(Deadline::at_ns));
+        let pending = waiter::park_timeout(Duration::ZERO);
+        let slots = shared.slots.lock().unwrap();
+        let slot = &slots[&globals::MyProcPid()];
+        assert_eq!(slot.deadline, Some(Deadline::at_ns(ns)));
+        assert_eq!(slot.abort_at.map(|(d, _)| d.as_ns()), abort);
+        pending
+    };
+    assert_eq!(arm(100, None), Notified, "untimed park");
+    shared.next_scan_ns.store(100, O::Relaxed);
+    assert_eq!(arm(200, None), TimedOut, "later replacement");
+    assert_eq!(arm(100, None), TimedOut, "equal deadline");
+    assert_eq!(arm(99, None), Notified, "earlier deadline");
+    assert_eq!(arm(200, Some(98)), Notified, "earlier abort");
+}
+
 #[test]
 fn register_enable_fire_after() {
     let _serial = setup_thread(9001);

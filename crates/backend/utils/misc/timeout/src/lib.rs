@@ -151,6 +151,9 @@ struct TimerShared {
     // The timer thread's packed waiter::WakerHandle word (0 until the thread
     // publishes it). Armers unpark through this instead of a Condvar notify.
     timer_waker: AtomicU64,
+    // Published by the timer thread and read by armers under the slots
+    // lock. Zero means the thread may park without a deadline.
+    next_scan_ns: AtomicU64,
 }
 
 fn timer() -> &'static TimerShared {
@@ -159,6 +162,7 @@ fn timer() -> &'static TimerShared {
         let shared: &'static TimerShared = Box::leak(Box::new(TimerShared {
             slots: Mutex::new(HashMap::new()),
             timer_waker: AtomicU64::new(0),
+            next_scan_ns: AtomicU64::new(0),
         }));
         // PERMIT-S5 (P3 census row 16): the timer thread spawns through the
         // pgsync::thread child-registering wrapper — under the permit
@@ -182,10 +186,9 @@ fn timer() -> &'static TimerShared {
 fn timer_thread(shared: &'static TimerShared) -> ! {
     loop {
         // Dekker discipline (waiter::current_handle doc): publish the waker
-        // handle BEFORE scanning, then scan, then park. An armer inserts its
-        // slot and THEN unparks — so either its insert is seen by this scan,
-        // or its unpark hits the just-published handle and the park below
-        // returns immediately (unparks are latched). No arm can be lost.
+        // handle BEFORE scanning, then scan, then park. A new deadline
+        // that precedes our planned rescan is either seen under the slots
+        // lock or causes a latched unpark of the just-published handle.
         shared
             .timer_waker
             .store(waiter::current_handle().as_u64(), Ordering::SeqCst);
@@ -216,6 +219,9 @@ fn timer_thread(shared: &'static TimerShared) -> ! {
                 }
             }
         }
+        // A replacement or cancellation can leave us waking early. Only
+        // the timer thread can move this bound later, on its next scan.
+        shared.next_scan_ns.store(nearest.map_or(0, |dl| dl.as_ns()), Ordering::Relaxed);
         drop(slots);
         if fired {
             continue;
@@ -300,16 +306,20 @@ fn abort_class(id: TimeoutId) -> bool {
 
 fn arm_timer(delay: Duration, abort: bool, abort_after: Option<Duration>) {
     let shared = timer();
+    let deadline = Deadline::after(delay);
+    let abort_at = abort_after.map(Deadline::after);
+    DUE_NS.with(|c| c.set(if abort { deadline.as_ns().max(1) } else { abort_at.map_or(0, |dl| dl.as_ns().max(1)) }));
+    set_armed(Some(deadline));
+    install_timer(shared, deadline, abort, abort_at);
+}
+
+fn install_timer(shared: &TimerShared, deadline: Deadline, abort: bool, abort_at: Option<Deadline>) {
     let posted = POSTED.with(|p| {
         p.borrow()
             .as_ref()
             .map(Arc::clone)
             .expect("timeout: InitializeTimeouts has not run in this backend")
     });
-    let deadline = Deadline::after(delay);
-    let abort_at = abort_after.map(Deadline::after);
-    DUE_NS.with(|c| c.set(if abort { deadline.as_ns().max(1) } else { abort_at.map_or(0, |dl| dl.as_ns().max(1)) }));
-    set_armed(Some(deadline));
     let mut slots = shared.slots.lock().unwrap();
     slots.insert(
         globals::MyProcPid(),
@@ -323,6 +333,12 @@ fn arm_timer(delay: Duration, abort: bool, abort_after: Option<Duration>) {
             alarm: alarm(),
         },
     );
+    // Never suppress the timer itself. Avoid only the wake and full
+    // registry scan when a timed park already ends by both deadlines.
+    let scan = shared.next_scan_ns.load(Ordering::Relaxed);
+    if scan != 0 && scan <= deadline.as_ns() && abort_at.is_none_or(|dl| scan <= dl.as_ns()) {
+        return;
+    }
     drop(slots);
     // Insert-then-unpark (see the timer_thread Dekker note). A 0 word
     // (thread not yet published) is a Stale no-op — the thread's first scan
