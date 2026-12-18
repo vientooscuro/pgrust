@@ -88,6 +88,11 @@ pub(crate) fn form(px: &Px<'_, '_>, inner: usize) -> Option<Form> {
     let once = !gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(k as u16)) || r.pipelines.contains(&(inner as u16)));
     let material = p.ops.iter().any(|op| matches!(op, Op::Join(JoinDesc::Spool)));
     let quiet = !crate::effects::visible::merge::may_act_but(gx, k, j, Some(*slot));
+    if kinds && once && material && !exact && !scan && gx.run_arms(inner).is_empty()
+        && crate::face::pull::unnested(gx, k) && merge_lookup(px, inner) && words(px, (k, j), inner, true)
+    {
+        return Form::grows();
+    }
     if !(kinds && scan && plain && once) {
         return None;
     }
@@ -120,6 +125,47 @@ pub(crate) fn form(px: &Px<'_, '_>, inner: usize) -> Option<Form> {
         crate::effects::visible::pull::calm(px, inner)
     };
     calm.then(Form::grows).flatten()
+}
+
+// A unique merge lookup can pause after any driving row. Its independent
+// index run has its own pull handle, so the parent never drains it as an
+// ordinary producer. Material copies text before either run can move.
+fn merge_lookup(px: &Px<'_, '_>, inner: usize) -> bool {
+    use crate::effects::visible::union::{calm_in, steps_calm};
+    use gravity_decompose::Am;
+    const INTEGER_OPS: u32 = 1976;
+
+    let gx = px.gx;
+    let p = &gx.pipelines()[inner];
+    let Source::Index { am: Am::Heap, keys, recheck, .. } = &p.source else { return false };
+    let calm = |x| calm_in(gx, x);
+    if p.union.is_some() || p.desc.consumes.len() != 1 || !matches!(p.ops.last(), Some(Op::Join(JoinDesc::Spool)))
+        || !keys.iter().all(|k| calm(k.value) && (k.opno == 0 || gravity_decompose::effects::builtin_oper(k.opno).is_some()))
+        || !recheck.iter().all(calm)
+    {
+        return false;
+    }
+    let mut lookup = None;
+    for op in p.ops.iter() {
+        match op {
+            Op::Filter(x) if calm(*x) => (),
+            Op::Project(l) if l.iter().all(calm) => (),
+            Op::Join(JoinDesc::Spool) => (),
+            Op::Join(JoinDesc::Merge {
+                slot, jointype: JoinType::JOIN_LEFT | JoinType::JOIN_INNER,
+                unique: true, clauses, families, qual, ..
+            }) if lookup.is_none() && !families.is_empty() && families.iter().all(|&f| f == INTEGER_OPS)
+                && clauses.iter().chain(qual.iter()).all(calm) => lookup = gx.life_of(inner, *slot),
+            _ => return false,
+        }
+    }
+    let Some(life) = lookup else { return false };
+    let child = life.0 as usize;
+    let scan = &gx.pipelines()[child];
+    child < inner && scan.desc.consumes.is_empty() && scan.union.is_none()
+        && matches!(scan.source, Source::Index { am: Am::Heap, .. })
+        && scan.ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_)))
+        && steps_calm(gx, scan) && matches!(form(px, child), Some(Form::Grows(_)))
 }
 
 /// No pointer into a merge run may survive the next pull. The lookup
@@ -174,7 +220,18 @@ fn words(px: &Px<'_, '_>, (k, j): (usize, usize), inner: usize, escaping: bool) 
     let Some(cols) = q.ops.iter().rev().find_map(|op| if let Op::Project(l) = op { Some(*l) } else { None }) else { return false };
     let Some(Op::Join(JoinDesc::Merge { clauses, qual, .. })) = p.ops.get(j) else { return false };
     let upto = p.ops[j + 1..].iter().position(|op| matches!(op, Op::Project(_))).map_or(p.ops.len(), |i| j + 2 + i);
-    if !p.ops[j + 1..upto].iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_))) {
+    // A scalar subquery fed by outer words cannot retain an inner
+    // image. Its result is consumed by this row's projection.
+    let scalar = |op: &Op<'_>| {
+        use gravity_decompose::ops::shared::subplan::{SubForm, SubLink, SubSite};
+        let Op::SubPlan(d) = op else { return false };
+        escaping && d.site == SubSite::Row && d.link == SubLink::Expr && matches!(d.form, SubForm::Nested { .. })
+            && d.test.is_none() && !d.conditional && d.args.iter().all(|n| n.as_var().is_some_and(|v| {
+                v.varno == types_nodes::primnodes::OUTER_VAR
+                    && gravity_decompose::catalog::typefacts::facts_of(px.gx.facts, v.vartype).is_some_and(|tf| tf.byval)
+            }))
+    };
+    if !p.ops[j + 1..upto].iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_)) || scalar(op)) {
         return false;
     }
     let mut after = p.ops[j + 1..upto].iter().filter_map(|op| match op { Op::Filter(n) if !escaping => Some(mcx::pg_vec![in mcx; *n]), Op::Project(l) => Some(l.iter().collect_in(mcx)), _ => None }).flatten();
