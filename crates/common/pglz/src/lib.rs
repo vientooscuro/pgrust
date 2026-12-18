@@ -52,6 +52,9 @@ pub fn pglz_decompress(
     dest: &mut [MaybeUninit<u8>],
     check_complete: bool,
 ) -> Option<usize> {
+    // The ninth bit reaches bit zero after exactly eight tokens, when
+    // every original control bit has been consumed.
+    const GROUP_END: u16 = 1 << 8;
     let mut sp = source.as_ptr();
     // SAFETY: one-past-the-end pointers of live slices.
     let srcend = unsafe { sp.add(source.len()) };
@@ -62,13 +65,28 @@ pub fn pglz_decompress(
     while sp < srcend && dp < destend {
         // SAFETY: sp < srcend.
         let mut ctrl = unsafe {
-            let c = *sp;
+            let c = u16::from(*sp) | GROUP_END;
             sp = sp.add(1);
             c
         };
 
-        let mut ctrlc = 0;
-        while ctrlc < 8 && sp < srcend && dp < destend {
+        // A zero control byte introduces up to eight literal bytes. Keep
+        // the tail on the checked path for a short source or prefix read.
+        // SAFETY: sp and dp are in their respective slices or one past.
+        if ctrl == GROUP_END
+            && unsafe { srcend.offset_from(sp) } >= 8
+            && unsafe { destend.offset_from(dp) } >= 8
+        {
+            // SAFETY: both slices have eight bytes left and are disjoint.
+            unsafe {
+                core::ptr::copy_nonoverlapping(sp, dp, 8);
+                sp = sp.add(8);
+                dp = dp.add(8);
+            }
+            continue;
+        }
+
+        while sp < srcend && dp < destend {
             if ctrl & 1 != 0 {
                 // C reads both tag bytes (and the extension byte) before its
                 // sp > srcend overrun check; check first instead — the corrupt
@@ -131,7 +149,9 @@ pub fn pglz_decompress(
             }
 
             ctrl >>= 1;
-            ctrlc += 1;
+            if ctrl == 1 {
+                break;
+            }
         }
     }
 

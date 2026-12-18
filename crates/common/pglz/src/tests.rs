@@ -46,6 +46,24 @@ fn decompresses_match_stream() {
 }
 
 #[test]
+fn control_groups_end_after_the_eighth_literal_or_match() {
+    // Eight literals, seven literals and a final match at distance one,
+    // then a new control byte and one literal.
+    let encoded = b"\x00abcdefgh\x80ijklmno\x00\x01\x00p";
+    let expected = b"abcdefghijklmnoooop";
+    assert_eq!(decompress(encoded, expected.len(), true).unwrap(), expected);
+    for n in 0..expected.len() {
+        assert_eq!(decompress(encoded, n, false).unwrap(), &expected[..n]);
+        assert!(decompress(encoded, n, true).is_none());
+    }
+    for end in 0..encoded.len() {
+        assert!(decompress(&encoded[..end], expected.len(), true).is_none());
+    }
+    // Partial reads still reject a truncated tag they actually reach.
+    assert!(decompress(&encoded[..18], expected.len(), false).is_none());
+}
+
+#[test]
 fn incomplete_decompression_is_corrupt_only_when_checked() {
     assert_eq!(decompress(&[0, b'a'], 2, true), None);
     assert_eq!(decompress(&[0, b'a'], 2, false).unwrap(), b"a");
