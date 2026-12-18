@@ -468,15 +468,19 @@ fn make_end<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn EndMech + 'g
     if fetch.is_none() {
         run.shape = coded(px, k, sd, cols, &run.shape, heads(px, &top).is_some());
     }
-    if let (true, Some(br), true) = (run.resident, breaker_of(&px.gx.pipelines()[k].desc), union_arm.is_none_or(|i| i == 0)) {
-        res::declare(px, k, br.slot, (!run.shape.var()).then_some((run.shape.spec, 2 * run.shape.keys.len() as u16)));
-    }
     let exact = run.shape.var() && run.shape.keys.iter().any(|key| key.user);
     // ROW-TOPN: a top (not a union's arm, whose arms continue one run) whose first key's word is the constant keeps
     // PostgreSQL's heap too (`heap_key`). A claim-driven one is served serial (its comparator binds the pipeline to the
     // leader, frame/mechs.rs M6-HOSTED), so its steps share the leader's heaps, as an exact top's do
     let heap = !ties && (exact || run.shape.var() && union_arm.is_none() && heap_key(&run.shape));
+    let sparse = run.pg_sort && run.resident && crate::ops::sort::lower::sparse_top(px, k);
     run.pg_sort &= !heap && !exact && sd.presorted == 0;
+    if sparse && !run.pg_sort {
+        px.serial.push(k); // alloc: Program
+    }
+    if let (true, Some(br), true) = (run.resident, breaker_of(&px.gx.pipelines()[k].desc), union_arm.is_none_or(|i| i == 0)) {
+        res::declare_for(px, k, br.slot, (!run.shape.var()).then_some((run.shape.spec, 2 * run.shape.keys.len() as u16)), sparse && run.pg_sort);
+    }
     let bound = if exact || heap || run.pg_sort && ties { None } else { Bound::of(px, k) };
     // a bounded incremental sort: the stop (V4R-179; PM2: over any deterministic prefix, WITH TIES too, where no row before
     // the sort can raise; errorhold: without WITH TIES where one may, under a recheck licence); else the top reads every

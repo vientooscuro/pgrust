@@ -189,6 +189,24 @@ pub(crate) fn make_end_over<'g>(px: &mut Px<'g, '_>, k: usize, keys: &[SortKey],
 /// read no row. Refused by name, never an empty answer.
 pub(crate) const WIDE_KEPT_LATE: &str = "a wide group emit kept on the leader after its row sort or top chose to take section ends (D3024 (b): a pool-unsafe call made past the end)";
 
+/// A direct filtered heap scan below a final row limit. The runner can
+/// choose its width from this execution's row estimates. Ordered consumers,
+/// incremental sorts and WITH TIES retain the single input stream.
+pub(super) fn sparse_top(px: &Px<'_, '_>, k: usize) -> bool {
+    use gravity_decompose::catalog::Am;
+    use gravity_decompose::ops::shared::sort::SortForm;
+    let p = &px.gx.pipelines()[k];
+    px.ident(k) == k && px.gx.graph.root as usize == k + 1
+        && px.gx.end_need(k) == KindId::RunsTopkRows
+        && matches!(p.source, Source::Range { am: Am::Heap, .. })
+        && p.ops.iter().any(|o| matches!(o, Op::Filter(_)))
+        && p.ops.iter().all(|o| match o {
+            Op::Filter(_) | Op::Project(_) => true,
+            Op::Sort(d) => d.presorted == 0 && matches!(d.form, SortForm::TopK { ties: false, .. }),
+            _ => false,
+        })
+}
+
 impl RunEnd {
     /// D3024 (b): the run of a wide emit the leader keeps (table/emit_group.rs `kept_on_leader`): its pipeline runs site-less in
     /// one call with no section end, so this end puts and seals the last run itself (`finish`), as a serial producer's, and
@@ -224,7 +242,7 @@ impl RunEnd {
         } else {
             0
         };
-        if exact || pg_sort {
+        if exact || pg_sort && !(arm.resident && sparse_top(px, k)) {
             px.serial.push(k); // alloc: Program
         }
         let Arm { keylane, natural, resident, .. } = arm;

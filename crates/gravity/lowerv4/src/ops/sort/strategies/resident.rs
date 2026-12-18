@@ -92,7 +92,14 @@ pub(crate) fn grow(b: &mut FunctionBuilder<'_>) -> HostFn {
 
 /// The resident merge's protocol for producer `k` into `slot`: a fixed row names its spec and key words.
 pub(crate) fn declare(px: &mut Px<'_, '_>, k: usize, slot: u8, fixed: Option<(u64, u16)>) {
-    let p = Proto::new(ProtoKind::SortMerge, k as u16).slot(slot);
+    declare_for(px, k, slot, fixed, false)
+}
+
+/// Only a final, filtered row top names its driving heap site. The runner
+/// uses it to keep the single input stream when the page would be cut.
+pub(crate) fn declare_for(px: &mut Px<'_, '_>, k: usize, slot: u8, fixed: Option<(u64, u16)>, sparse: bool) {
+    let site = if sparse { crate::frame::px::DRAFT_SITE } else { -1 };
+    let p = Proto::new(ProtoKind::SortMerge, k as u16).slot(slot).site(site);
     px.declare_proto(match fixed {
         Some((spec, nkey)) => p.arg(spec).peer(nkey),
         None => p,

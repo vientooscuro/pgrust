@@ -675,7 +675,19 @@ impl RunnerPlan {
             dense_of[p] = d;
             rows_of[p] = r;
             if pipe.is_eligible() {
-                widths[p] = w;
+                // A filtered client top may be dominated by scanning many
+                // blocks for a handful of hits. With an expected page cut,
+                // use one stream to replay PostgreSQL's bounded heap.
+                let sparse = w >= 2 && matches!(pipe.ends_in, End::Breaker(Breaker { kind: BreakerKind::Sort, .. }))
+                    && protos.iter().any(|q| q.kind == gravity_program::protos::ProtoKind::SortMerge
+                        && q.pipeline as usize == p && q.site == pipe.driving_site);
+                widths[p] = if sparse {
+                    let input = crate::admit::bound(a, p).map_or(0, |d| d.end_rows);
+                    let output = crate::admit::bound(a, p + 1).map_or(0, |d| d.end_rows);
+                    if input > 0 && input <= output { w } else { 1 }
+                } else {
+                    w
+                };
             }
             if p == 0 {
                 dense = d;
