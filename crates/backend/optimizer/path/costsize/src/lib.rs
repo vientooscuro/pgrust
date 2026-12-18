@@ -1964,6 +1964,95 @@ pub fn compute_bitmap_pages(
     (pages_fetched, index_total_cost, tuples_fetched)
 }
 
+// A composite bitmap under a correlated scalar aggregate can narrow an
+// existing equality scan. The TIDs are then a subset of the same prefix.
+// Recover a conservative locality estimate from the one-key scan, whose
+// I/O cost already accounts for the leading column's heap correlation.
+fn prefix_bitmap_io(
+    run: &PlannerRun<'_>, rel: RelId, bitmapqual: PathId, io: f64, random: f64, seq: f64,
+) -> PgResult<f64> {
+    let PathNode::IndexPath(ip) = run.root.path(bitmapqual) else { return Ok(io) };
+    let Some(idx) = ip.indexinfo else { return Ok(io) };
+    let parse = run.parse();
+    if ip.path.pathtype != tag16(NodeTag::T_IndexScan) || ip.path.param_info.is_some()
+        || !ip.path.pathkeys.is_empty() || ip.indexclauses.len() < 2
+        || idx.relam != types_core::BTREE_AM_OID || !idx.indpred.is_empty() || !idx.indexprs.is_empty()
+        || !parse.hasAggs || !parse.groupClause.is_nil() || !parse.groupingSets.is_nil()
+        || parse.rtable.len() != 1 || !parse.sortClause.is_nil() || parse.hasTargetSRFs
+        || parse.limitCount.is_some() || parse.limitOffset.is_some() || run.root.limit_tuples > 0.0
+    {
+        return Ok(io);
+    }
+    // Changing heap visitation order is observable for array_agg or
+    // string_agg, even when the query leaves that order unspecified.
+    if parse.targetList.len() != 1 || parse.havingQual.is_some() || parse.hasWindowFuncs
+        || parse.hasSubLinks || parse.hasRowSecurity
+    {
+        return Ok(io);
+    }
+    let Some(agg) = parse.targetList.nth(0).as_target_entry().and_then(|e| e.expr.as_aggref()) else {
+        return Ok(io);
+    };
+    const COUNT_STAR: u32 = 2803;
+    const COUNT_ANY: u32 = 2147;
+    let count = match (agg.aggfnoid, agg.aggstar, agg.args.len()) {
+        (COUNT_STAR, true, 0) => true,
+        (COUNT_ANY, false, 1) => agg.args.nth(0).as_target_entry().is_some_and(|e| {
+            e.expr.as_const().is_some() || e.expr.as_var().is_some()
+        }),
+        _ => false,
+    };
+    if !count || agg.agglevelsup != 0 || agg.aggfilter.is_some() || !agg.aggorder.is_nil()
+        || !agg.aggdistinct.is_nil() || !agg.aggdirectargs.is_nil()
+    {
+        return Ok(io);
+    }
+    let key = &ip.indexclauses[0];
+    let Some(rid) = key.rinfo else { return Ok(io) };
+    if key.indexcol != 0 || key.lossy || !ip.indexclauses.iter().skip(1).any(|c| c.indexcol > 0 && !c.lossy) {
+        return Ok(io);
+    }
+    let base = run.root.rel(rel);
+    let clause = *run.root.expr_node(run.root.rinfo(rid).clause);
+    let Some(c) = pgrc_zonequal::column_operands(clause, base.relid as i32) else { return Ok(io) };
+    if !c.other.as_param().is_some_and(|p| pgrc_correlated_param(run, p))
+        || lsyscache::run_memo::get_op_opfamily_strategy(run, c.opno, idx.opfamily[0])?
+            != lsyscache::BTEqualStrategyNumber as i32
+    {
+        return Ok(io);
+    }
+    // Index paths precede bitmap path construction. A missing or pruned
+    // prefix path gives us no evidence for a discount.
+    let mut best = io;
+    // bounded("candidate-paths: one pass over the base relation's surviving non-bitmap paths")
+    for &id in base.pathlist.iter() {
+        let PathNode::IndexPath(p) = run.root.path(id) else { continue };
+        let Some(ix) = p.indexinfo else { continue };
+        if p.path.pathtype != tag16(NodeTag::T_IndexScan) || p.path.param_info.is_some()
+            || p.path.parallel_workers != 0 || p.indexclauses.len() != 1
+            || p.indexclauses[0].indexcol != 0 || p.indexclauses[0].rinfo != Some(rid) || p.indexclauses[0].lossy
+            || p.indexselectivity <= ip.indexselectivity || ix.nkeycolumns != 1
+            || ix.relam != idx.relam || !ix.indpred.is_empty() || !ix.indexprs.is_empty()
+            || ix.indexkeys[0] != idx.indexkeys[0] || ix.opfamily[0] != idx.opfamily[0]
+            || ix.indexcollations[0] != idx.indexcollations[0]
+        {
+            continue;
+        }
+        let tuples = clamp_row_est(p.indexselectivity * base.tuples);
+        let pages = index_pages_fetched(run, tuples, base.pages, ix.pages as f64);
+        let max_cost = pages * random;
+        let min_cost = fused::index_min_io_cost((p.indexselectivity * base.pages as f64).ceil(), random, seq);
+        // The non-index part still contains CPU and target costs. Leaving
+        // them in only reduces the inferred weight of the clustered case.
+        let upper = p.path.total_cost - p.indextotalcost;
+        if min_cost < io && max_cost > min_cost && upper < max_cost {
+            let weight = ((max_cost - upper) / (max_cost - min_cost)).min(1.0);
+            best = best.min(fmadd(weight, min_cost - io, io));
+        }
+    }
+    Ok(best)
+}
+
 // cost_bitmap_heap_scan (costsize.c); loop_count > 1 rides the join lane.
 pub fn cost_bitmap_heap_scan(
     run: &mut PlannerRun<'_>,
@@ -2019,6 +2108,11 @@ pub fn cost_bitmap_heap_scan(
     // other heap keeps C's term.
     let (io_pages, io_per_page) = if run.root.rel(rel).amflags & types_pathnodes::AMFLAG_PGRCOLUMNAR != 0 {
         (1.0, pgrc_index_fetch_cost(run, rel, path_id, tuples_fetched, false))
+    } else if !run.suspended_roots.is_empty() && loop_count == 1.0 && parallel_workers == 0
+        && pages_fetched >= 2.0 && rows > 1.0 && spc_random_page_cost > spc_seq_page_cost
+    {
+        let io = prefix_bitmap_io(run, rel, bitmapqual, pages_fetched * cost_per_page, spc_random_page_cost, spc_seq_page_cost)?;
+        (1.0, io)
     } else {
         (pages_fetched, cost_per_page)
     };
