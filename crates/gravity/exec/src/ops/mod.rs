@@ -206,7 +206,17 @@ pub trait Live {
 
 /// The milestone implementation of `kind`, if it has landed.
 pub fn protocol(kind: ProtoKind) -> Option<&'static dyn Protocol> {
-    PROTOCOLS.iter().flat_map(|l| l.iter()).copied().find(|p| p.kind() == kind)
+    type Registry = [Option<&'static dyn Protocol>; ProtoKind::ALL.len()];
+    static BY_KIND: pgsync::OnceLock<Registry> = pgsync::OnceLock::new();
+    let table = BY_KIND.get_or_init(|| {
+        // ProtoKind and ALL come from the same dense list. Keep the first registration for each kind.
+        let mut table: Registry = [None; ProtoKind::ALL.len()];
+        for &p in PROTOCOLS.iter().flat_map(|l| l.iter()) {
+            table[p.kind() as usize].get_or_insert(p);
+        }
+        table
+    });
+    table[kind as usize]
 }
 
 /// The v4 protocols of one execution (empty for a program that declares none).
@@ -215,6 +225,8 @@ pub struct State {
     lives: memledger::ChargedVec<Box<dyn Live>>,
     /// rearm E2: each live's `answers`, read once at the prepare.
     asks: memledger::ChargedVec<u16>,
+    /// Combined answers let absent questions skip the per-pipeline walk.
+    mask: u16,
     /// M8 (RT-1): the frame `set_frame` published last.
     frame: core::cell::Cell<Option<Frame>>,
     /// memsig E-pub: the owner the prepare charged (`Prepare::owner`), kept for what the execution builds later on its
@@ -239,9 +251,13 @@ impl State {
                 lives.with_vec(|v| v.push(l)); // alloc: Exec charged cx.owner
             }
         }
-        let mut asks = cx.charged_vec();
-        asks.with_vec(|v| v.extend(lives.iter().map(|l| l.answers()))); // alloc: Exec charged cx.owner
-        Ok(State { lives, asks, frame: core::cell::Cell::new(None), owner: cx.owner })
+        Ok(Self::with_lives(lives, cx.charged_vec(), cx.owner))
+    }
+
+    fn with_lives(lives: LiveList, mut asks: memledger::ChargedVec<u16>, owner: Option<(memledger::Owner, memledger::Kind)>) -> Self {
+        let mut mask = ask::NONE;
+        asks.with_vec(|v| v.extend(lives.iter().map(|l| l.answers()).inspect(|&a| mask |= a))); // alloc: Exec charged owner
+        Self { lives, asks, mask, frame: core::cell::Cell::new(None), owner }
     }
 
     /// An empty `ChargedVec` on the owner this execution's prepare charged (`Prepare::charged_vec`'s, kept past the
@@ -255,7 +271,8 @@ impl State {
 
     /// rearm E2: the lives that answer question `q` (`ask`), in declaration order.
     fn asked(&self, q: u16) -> impl Iterator<Item = &dyn Live> + '_ {
-        self.lives.iter().zip(self.asks.iter()).filter(move |(_, &a)| a & q != 0).map(|(l, _)| &**l)
+        let masks = if self.answered(q) { &self.asks[..] } else { &[] };
+        self.lives.iter().zip(masks).filter(move |(_, &a)| a & q != 0).map(|(l, _)| &**l)
     }
 
     pub fn claims_for(&self, pipeline: usize) -> Option<&dyn MorselSource> {
@@ -348,7 +365,7 @@ impl State {
 
     /// Whether any live answers question `q` (`ask`).
     pub fn answered(&self, q: u16) -> bool {
-        self.asks.iter().any(|&a| a & q != 0)
+        self.mask & q != 0
     }
 
     /// M8 (RT-1): publish `f` to every protocol (the runner's frame while it runs the program, `None` after); the frame
@@ -365,7 +382,7 @@ impl State {
     /// decided so far: the runner marks them `Exec::run_empty` before they start, so the driver never opens them (an arm
     /// that streams into the sink has no producer arm to consult `pruned_whole`).
     pub fn pruned_emits(&self, program: &Program, from: usize) -> u64 {
-        if self.lives.is_empty() {
+        if !self.answered(ask::PRUNED) {
             return 0;
         }
         (from..program.pipelines.len().min(64)).filter(|&p| gravity_driver::is_emit(program, p) && self.pruned_whole(p)).fold(0, |m, p| m | 1 << p)
@@ -443,6 +460,46 @@ pub fn nested_members(program: &Program, sections: bool) -> Vec<bool> {
         if !grew {
             return nested;
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn every_protocol_keeps_its_declared_slot_and_registration() {
+        for (slot, &kind) in ProtoKind::ALL.iter().enumerate() {
+            assert_eq!(kind as usize, slot);
+            let first = PROTOCOLS.iter().flat_map(|l| l.iter()).copied().find(|p| p.kind() == kind);
+            assert_eq!(protocol(kind).map(|p| p.kind()), first.map(|p| p.kind()));
+        }
+    }
+
+    #[test]
+    fn answer_mask_keeps_matching_lives_in_declaration_order() {
+        struct Item(u16, u16);
+        impl Live for Item {
+            fn answers(&self) -> u16 {
+                self.0
+            }
+            fn drain_rank(&self) -> u16 {
+                self.1
+            }
+        }
+        let mut lives = LiveList::none();
+        for (i, mask) in [ask::FRAME, ask::NONE, ask::LATE, ask::FRAME | ask::LATE].into_iter().enumerate() {
+            lives.with_vec(|v| v.push(Box::new(Item(mask, i as u16)))); // alloc: Cold
+        }
+        let state = State::with_lives(lives, memledger::ChargedVec::none(), None);
+        assert!(!state.answered(ask::PULL_READERS | ask::PRUNED));
+        assert!(state.answered(ask::PULL_READERS | ask::FRAME));
+        assert!(state.asked(ask::END).next().is_none());
+        let hits = |q| state.asked(q).map(|l| l.drain_rank()).collect::<Vec<_>>(); // alloc: Cold
+        assert_eq!(hits(ask::FRAME), [0, 3]);
+        assert_eq!(hits(ask::LATE), [2, 3]);
+        assert_eq!(hits(ask::FRAME | ask::LATE), [0, 2, 3]);
+        assert!(!State::default().answered(ask::ALL));
     }
 }
 
