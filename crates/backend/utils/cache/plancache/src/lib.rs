@@ -81,6 +81,7 @@ struct CachedPlanSource {
     reanalyze: Option<(ReanalyzeFn, i32)>,
     post_rewrite: Option<(PostRewriteFn, i32)>,
     query_list: &'static [Query<'static>],
+    planner_locks: Option<&'static [(Oid, i32)]>,
     relation_oids: &'static [Oid],
     inval_items: &'static [(i32, u32)],
     search_path: Option<SearchPathMatcher<'static>>,
@@ -269,6 +270,7 @@ fn compact_query_arena(h: CachedPlanSourceHandle) -> PgResult<()> {
             with_source(h, |src| {
                 src.query_ctx = compacted;
                 src.query_list = c.query_list;
+                src.planner_locks = None;
                 src.relation_oids = c.relation_oids;
                 src.inval_items = c.inval_items;
                 src.search_path = c.search_path;
@@ -501,6 +503,7 @@ fn create_cached_plan_flags(
             reanalyze: None,
             post_rewrite: None,
             query_list: &[],
+            planner_locks: None,
             relation_oids: &[],
             inval_items: &[],
             search_path: None,
@@ -585,6 +588,7 @@ pub fn CompleteCachedPlan(
     let rewrite_row_security = guc_tables::backing::row_security();
     with_source(h, |src| {
         src.query_list = query_list;
+        src.planner_locks = None;
         src.depends_on_rls = depends_on_rls;
         src.rewrite_role_id = rewrite_role_id;
         src.rewrite_row_security = rewrite_row_security;
@@ -875,11 +879,11 @@ pub fn TryLockCachedQuery(h: CachedPlanSourceHandle) -> PgResult<bool> {
         return Ok(false);
     }
     let queries = with_source(h, |src| src.query_list);
-    AcquirePlannerLocks(queries, true)?;
+    AcquirePlannerLocks(h, queries, true)?;
     if CachedPlanSourceIsValid(h) {
         return Ok(true);
     }
-    AcquirePlannerLocks(queries, false)?;
+    AcquirePlannerLocks(h, queries, false)?;
     Ok(false)
 }
 
@@ -1056,11 +1060,11 @@ fn RevalidateCachedQuery(
     }
 
     if let Some(query_list) = with_source(h, |src| src.is_valid.then_some(src.query_list)) {
-        AcquirePlannerLocks(query_list, true)?;
+        AcquirePlannerLocks(h, query_list, true)?;
         if with_source(h, |src| src.is_valid) {
             return Ok(());
         }
-        AcquirePlannerLocks(query_list, false)?;
+        AcquirePlannerLocks(h, query_list, false)?;
     }
 
     let (reanalyze, post_rewrite, raw_parse_tree, analyzed_parse_tree) = with_source(h, |src| {
@@ -1076,6 +1080,7 @@ fn RevalidateCachedQuery(
         let src = source_mut(pc, h);
         src.is_valid = false;
         src.query_list = &[];
+        src.planner_locks = None;
         src.relation_oids = &[];
         src.inval_items = &[];
         src.search_path = None;
@@ -1170,6 +1175,7 @@ fn RevalidateCachedQuery(
         let src = source_mut(pc, h);
         src.query_ctx = new_qctx;
         src.query_list = query_list;
+        src.planner_locks = None;
         src.relation_oids = relation_oids;
         src.inval_items = inval_items;
         src.search_path = Some(search_path);
@@ -1561,7 +1567,48 @@ fn cached_plan_cost(stmt_list: &[PlannedStmt<'_>], include_planner: bool) -> f64
     result
 }
 
-fn AcquirePlannerLocks(query_list: &[Query<'static>], acquire: bool) -> PgResult<()> {
+// Nested SubLinks require a walk of the entire expression tree, twice
+// for a repeated unnamed Parse/Bind. Record only the requests, in the
+// original order and with repeats. The slice belongs to the query arena.
+fn planner_lock_targets(
+    h: CachedPlanSourceHandle,
+    query: &Query<'static>,
+) -> PgResult<&'static [(Oid, i32)]> {
+    if let Some(locks) = with_source(h, |src| src.planner_locks) {
+        return Ok(locks);
+    }
+    let mcx = SourceQueryMcx(h);
+    let mut targets = PgVec::new_in(mcx);
+    visit_query_locks(query, &mut |rte| {
+        targets.try_reserve(1).map_err(|_| mcx.oom(core::mem::size_of::<(Oid, i32)>()))?;
+        targets.push((rte.relid, rte.rellockmode));
+        Ok(())
+    })?;
+    let locks = mcx::vec_borrow_in(mcx, targets)?;
+    with_source(h, |src| src.planner_locks = Some(locks));
+    Ok(locks)
+}
+
+fn AcquirePlannerLocks(
+    h: CachedPlanSourceHandle,
+    query_list: &[Query<'static>],
+    acquire: bool,
+) -> PgResult<()> {
+    if let [query] = query_list {
+        if query.commandType == CmdType::CMD_SELECT
+            && (query.hasSubLinks || !query.cteList.is_nil())
+            && with_source(h, |src| src.is_saved)
+        {
+            for &(relid, mode) in planner_lock_targets(h, query)? {
+                if acquire {
+                    lmgr::LockRelationOid(relid, mode)?;
+                } else {
+                    lmgr::UnlockRelationOid(relid, mode)?;
+                }
+            }
+            return Ok(());
+        }
+    }
     for query in query_list {
         if query.commandType == CmdType::CMD_UTILITY {
             let contained = query
@@ -1611,16 +1658,23 @@ fn lock_relation(rte: &RangeTblEntry<'_>, acquire: bool) -> PgResult<()> {
 }
 
 fn ScanQueryForLocks(query: &Query<'static>, acquire: bool) -> PgResult<()> {
+    visit_query_locks(query, &mut |rte| lock_relation(rte, acquire))
+}
+
+fn visit_query_locks(
+    query: &Query<'static>,
+    visit: &mut impl FnMut(&RangeTblEntry<'static>) -> PgResult<()>,
+) -> PgResult<()> {
     debug_assert!(query.commandType != CmdType::CMD_UTILITY);
     for rte_node in query.rtable.iter() {
         let rte = rte_node.as_range_tbl_entry().expect("rtable holds RangeTblEntry");
         match rte.rtekind {
-            RTEKind::RTE_RELATION => lock_relation(rte, acquire)?,
+            RTEKind::RTE_RELATION => visit(rte)?,
             RTEKind::RTE_SUBQUERY => {
                 if rte.relid != InvalidOid {
-                    lock_relation(rte, acquire)?;
+                    visit(rte)?;
                 }
-                ScanQueryForLocks(rte.subquery.expect("RTE_SUBQUERY has subquery"), acquire)?;
+                visit_query_locks(rte.subquery.expect("RTE_SUBQUERY has subquery"), visit)?;
             }
             _ => {}
         }
@@ -1628,10 +1682,10 @@ fn ScanQueryForLocks(query: &Query<'static>, acquire: bool) -> PgResult<()> {
     for cte_node in &query.cteList {
         let cte = cte_node.as_common_table_expr().expect("cteList cell");
         let ctequery = cte.ctequery.and_then(|n| n.as_query()).expect("analyzed CTE query");
-        ScanQueryForLocks(ctequery, acquire)?;
+        visit_query_locks(ctequery, visit)?;
     }
     if query.hasSubLinks {
-        walk_sublink_queries(query, &mut |sub| ScanQueryForLocks(sub, acquire))?;
+        walk_sublink_queries(query, &mut |sub| visit_query_locks(sub, visit))?;
     }
     Ok(())
 }
