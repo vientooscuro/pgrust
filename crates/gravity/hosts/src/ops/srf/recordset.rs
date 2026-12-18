@@ -32,6 +32,10 @@ fn simple_key(expr: Node<'_>) -> bool {
 
 const MAX_COLS: usize = 16;
 
+// pg_qsort uses stable insertion for fewer than seven elements.
+pub(super) const MAX_ROWS: usize = 6;
+const MAX_KEYS: usize = 3;
+
 pub struct Row {
     pub values: [u64; MAX_COLS],
     pub nulls: [u8; MAX_COLS],
@@ -40,6 +44,7 @@ pub struct Row {
 pub enum Fetch {
     Empty,
     One(Row),
+    Few(Vec<Row>),
 }
 
 fn eligible(ps: &'static PlannedStmt<'static>, params: ParamListHandle) -> Option<(&'static types_nodes::plannodes::Sort<'static>, usize)> {
@@ -123,7 +128,7 @@ pub fn fetch(
     if n == 0 {
         return Ok(Some(Fetch::Empty));
     }
-    if count <= 1 || desc.natts <= 0 || desc.natts as usize > MAX_COLS || desc.attrs.len() < desc.natts as usize
+    if count <= n as u64 || desc.natts <= 0 || desc.natts as usize > MAX_COLS || desc.attrs.len() < desc.natts as usize
         || sort.gravity_rewrite.is_some()
         || !sort.sortOperators.iter().all(|&oid| matches!(oid, 97 | 521 | 412 | 413 | 1322 | 1324))
     {
@@ -134,6 +139,7 @@ pub fn fetch(
     if !supported_projection(fscan) { return Ok(None) }
     let projected = &fscan.scan.plan.targetlist;
     let mut attrs = [0; MAX_COLS];
+    let mut types = [0; MAX_COLS];
     let mut len = 0;
     for item in sort.plan.targetlist.iter() {
         let te = item.as_target_entry().expect("checked target");
@@ -147,10 +153,77 @@ pub fn fetch(
             return Ok(None);
         }
         attrs[len] = v.varattno as usize - 1;
+        types[len] = v.vartype;
         len += 1;
     }
     if len != desc.natts as usize { return Ok(None) }
-    let mut row = Row { values: [0; MAX_COLS], nulls: [1; MAX_COLS] };
-    super::store::one_projected(ps, scan, params, env, &attrs[..len], desc, &mut row)?;
-    Ok(Some(Fetch::One(row)))
+    let blank = || Row { values: [0; MAX_COLS], nulls: [1; MAX_COLS] };
+    if n == 1 {
+        let mut row = blank();
+        super::store::projected_rows(ps, scan, params, env, &attrs[..len], &types[..len], core::slice::from_mut(&mut row))?;
+        return Ok(Some(Fetch::One(row)));
+    }
+    // Include resjunk sort keys in the private tail, never in the SPI descriptor.
+    // Complete validation before the first call into the executor.
+    let k = sort.sortColIdx.len();
+    if !(1..=MAX_KEYS).contains(&k) || len + k > MAX_COLS || sort.numCols != k as i32
+        || sort.sortOperators.len() != k || sort.collations.len() != k || sort.nullsFirst.len() != k
+    {
+        return Ok(None);
+    }
+    for (j, &att) in sort.sortColIdx.iter().enumerate() {
+        if att <= 0 || att as usize > projected.len() { return Ok(None); }
+        let pos = att as usize - 1;
+        let Some(te) = projected.nth(pos).as_target_entry() else { return Ok(None) };
+        if te.resno != att { return Ok(None); }
+        let ty = if let Some(v) = te.expr.as_var() {
+            if v.varcollid != 0 { return Ok(None); }
+            v.vartype
+        } else if let Some(c) = te.expr.as_case_expr() {
+            c.casetype
+        } else {
+            return Ok(None);
+        };
+        if !matches!((ty, sort.sortOperators[j]),
+            (INT4OID, 97 | 521) | (INT8OID, 412 | 413) | (TIMESTAMPTZOID, 1322 | 1324))
+        {
+            return Ok(None);
+        }
+        attrs[len + j] = pos;
+        types[len + j] = ty;
+    }
+    let mut rows = mcx::std_vec_with_capacity("gravity_hosts", n)?; // alloc: Exec
+    rows.resize_with(n, blank);
+    super::store::projected_rows(ps, scan, params, env, &attrs[..len + k], &types[..len + k], &mut rows)?;
+    cancelpoll::interrupts::check()?;
+    order(&mut rows, len, sort.sortOperators, sort.nullsFirst);
+    Ok(Some(Fetch::Few(rows)))
+}
+
+/// As in pg_qsort for n < 7, only exchange strictly inverted pairs.
+/// NULL placement is absolute, independent of the direction of the key.
+fn order(rows: &mut [Row], start: usize, ops: &[u32], first: &[bool]) {
+    let after = |a: &Row, b: &Row| {
+        for (j, &op) in ops.iter().enumerate() {
+            let i = start + j;
+            let (an, bn) = (a.nulls[i] != 0, b.nulls[i] != 0);
+            if an != bn { return an != first[j]; }
+            if an { continue; }
+            let (x, y) = (a.values[i], b.values[i]);
+            let cmp = if matches!(op, 97 | 521) {
+                (x as i32).cmp(&(y as i32))
+            } else {
+                (x as i64).cmp(&(y as i64))
+            };
+            if !cmp.is_eq() { return cmp.is_gt() != matches!(op, 521 | 413 | 1324); }
+        }
+        false
+    };
+    for i in 1..rows.len() {
+        let mut j = i;
+        while j > 0 && after(&rows[j - 1], &rows[j]) {
+            rows.swap(j - 1, j);
+            j -= 1;
+        }
+    }
 }

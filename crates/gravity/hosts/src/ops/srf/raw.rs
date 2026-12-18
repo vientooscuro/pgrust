@@ -119,6 +119,18 @@ impl Fixed {
     }
 }
 
+/// Only self-contained numeric constants can be copied by image past
+/// the end of the plan pin. External images include indirect pointers.
+pub(super) fn copy_inline_numeric(mcx: Mcx<'_>, value: datum::Datum) -> PgResult<Option<datum::Datum>> {
+    let p = value.as_usize() as *const u8;
+    // SAFETY: the caller checked a non-null numeric Const with length -1.
+    // Its cached plan is pinned for the duration of this read.
+    if p.is_null() || unsafe { types_tuple::varatt::varatt_is_1b_e(p) } {
+        return Ok(None);
+    }
+    Ok(Some(datum::Datum::from_u64(copy(mcx, p, -1)?)))
+}
+
 /// A by-reference datum's bytes in the reader's region (a varlena whole, toast pointer included; a cstring with its NUL).
 pub(super) fn copy(mcx: Mcx<'_>, p: *const u8, attlen: i16) -> PgResult<u64> {
     // SAFETY: `p` is a live datum of the column's type in the slot; `d` holds `n` bytes (8-aligned: `alloc_bytes`).
@@ -164,7 +176,7 @@ pub(super) fn empty_array(value: datum::Datum, element: u32) -> bool {
     }
 }
 
-/// A plain inline root [] or [value]. The first word includes all the
+/// A short inline JSON array. The first word includes all the
 /// type bits, so JSONB scalars are not singletons. Element decoding stays
 /// with the original jsonb_to_recordset, including non-object errors.
 pub(super) fn small_jsonb_array(value: datum::Datum) -> Option<usize> {
@@ -190,8 +202,10 @@ pub(super) fn small_jsonb_array(value: datum::Datum) -> Option<usize> {
         }
         match p.add(offset).cast::<u32>().read_unaligned() {
             JB_FARRAY if len == 4 => Some(0),
-            x if x == JB_FARRAY + 1 && len >= 8 => Some(1),
-            _ => None,
+            x => {
+                let n = x.checked_sub(JB_FARRAY)? as usize;
+                ((1..=super::recordset::MAX_ROWS).contains(&n) && len >= 4 + n * 4).then_some(n)
+            }
         }
     }
 }

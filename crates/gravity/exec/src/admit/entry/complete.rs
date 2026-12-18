@@ -32,7 +32,7 @@ pub fn run(qd: &mut QueryDesc, count: u64, dest: &mut DestReceiver<'_>) -> PgRes
     let (home, hosted, cmd, cid) = (serve.home, serve.host_busy(), serve.cmd, serve.cid()); // D2355
     let mcx = serve.mcx();
     let r = crate::admit::reentry::enter(Some(crate::admit::reentry::built), Some(home), hosted, |b, depth| -> PgResult<()> {
-        if plain && matches!(*dest, DestReceiver::SpiPrintTup) && serve.empty_unnest(b, params, dest)? {
+        if plain && matches!(*dest, DestReceiver::SpiPrintTup | DestReceiver::SpiScalar { .. }) && serve.empty_unnest(b, params, dest)? {
             return Ok(());
         }
         let amcx = b.admit_mcx();

@@ -435,6 +435,15 @@ fn _SPI_execute_plan(
                 plancache::GetCachedPlan(psrc, options.params, None, crate::current_query_env())?;
             held_cplan = Some(cplan);
             let stmt_list = plancache::CachedPlanStmtList(cplan);
+            if let Some(receiver @ DestReceiver::SpiScalar { .. }) = dest.as_deref_mut() {
+                if plan.sources.len() != 1 || stmt_list.len() != 1 || !stmt_list[0].canSetTag
+                    || stmt_list[0].commandType != CmdType::CMD_SELECT
+                    || stmt_list[0].utilityStmt.is_some() || stmt_list[0].subplans.len() != 1
+                    || options.tcount != 0
+                {
+                    *receiver = DestReceiver::SpiPrintTup;
+                }
+            }
             let query_string = plancache::CachedPlanQueryString(psrc);
 
             if snapshot.is_none()
@@ -714,7 +723,12 @@ fn _SPI_pquery(
     with_current(|c| c.processed = execmain_seams::query_desc_es_processed::call(qd));
 
     if (res == SPI_OK_SELECT || stmt.hasReturning) && dest.mydest() == CommandDest::Spi {
-        if _SPI_checktuples() {
+        let mismatch = if matches!(dest, DestReceiver::SpiScalar { value: Some(_), .. }) {
+            !with_current(|c| c.processed == 1 && c.tuptable.is_none()).unwrap_or(false)
+        } else {
+            _SPI_checktuples()
+        };
+        if mismatch {
             return Err(ereport(ERROR)
                 .errmsg_internal("consistency check on SPI tuple count failed")
                 .into_error()

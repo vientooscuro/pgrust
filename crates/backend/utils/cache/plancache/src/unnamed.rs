@@ -94,7 +94,7 @@ pub fn GetBoundPlan(
     // After five custom builds the standard estimator can amortize a
     // generic plan over changing bindings. Do not displace a matching
     // specialization or pay to serialize values for a generic plan.
-    let custom = choose_custom_plan(h, params);
+    let custom = choose_custom_plan(h, params, false);
     if !custom && with_source(h, |s| s.binding.is_none()) {
         return normal_plan();
     }

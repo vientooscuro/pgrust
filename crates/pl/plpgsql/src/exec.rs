@@ -2906,7 +2906,17 @@ impl<'a> Estate<'a> {
             return Ok(r);
         }
 
-        let rc = self.exec_run_select(expr, 0)?;
+        self.exec_eval_spi_scalar(expr)
+    }
+
+    // The receiver stays out of the frame of the common simple path.
+    #[inline(never)]
+    fn exec_eval_spi_scalar(&mut self, expr: &PlExpr) -> PgResult<(Datum, bool, Oid, i32)> {
+        let mut receiver = tcop_dest::DestReceiver::SpiScalar {
+            mcx: self.eval_ctx.mcx(),
+            value: None,
+        };
+        let rc = self.exec_run_select(expr, 0, Some(&mut receiver))?;
         if rc != spi::SPI_OK_SELECT {
             return Err(Box::new(
                 elog::ereport(ERROR)
@@ -2915,6 +2925,10 @@ impl<'a> Estate<'a> {
                     .errcontext_msg(format!("query: {}", expr.query))
                     .into_error(),
             ));
+        }
+        if let tcop_dest::DestReceiver::SpiScalar { value: Some((v, ty, typmod)), .. } = receiver {
+            debug_assert!(self.eval_tuptable.is_none() && self.eval_processed == 1);
+            return Ok((Datum::from_u64(v), false, ty, typmod));
         }
         let tuptab = self.eval_tuptable.expect("exec_run_select stored tuptable");
         let (natts, rettype, rettypmod) = spi::tuptable_with(tuptab, |t| {
@@ -3381,8 +3395,13 @@ impl<'a> Estate<'a> {
     }
 
     // C exec_run_select: non-SELECT is 42601. RETURN QUERY is not this helper.
-    fn exec_run_select(&mut self, expr: &PlExpr, maxtuples: i64) -> PgResult<i32> {
-        let rc = self.exec_spi_plan(expr, maxtuples, false)?;
+    fn exec_run_select(
+        &mut self,
+        expr: &PlExpr,
+        maxtuples: i64,
+        dest: Option<&mut tcop_dest::DestReceiver<'_>>,
+    ) -> PgResult<i32> {
+        let rc = self.exec_spi_plan_dest(expr, maxtuples, false, dest)?;
         if rc != spi::SPI_OK_SELECT {
             let msg = if rc == spi::SPI_OK_SELINTO {
                 "query is SELECT INTO, but it should be plain SELECT"
@@ -3403,15 +3422,6 @@ impl<'a> Estate<'a> {
     // C: SPI_execute_plan_extended with options.params = setup_param_list
     // (hooked) and options.must_return_tuples per the statement (RETURN
     // QUERY passes true, pl_exec.c exec_stmt_return_query).
-    fn exec_spi_plan(
-        &mut self,
-        expr: &PlExpr,
-        maxtuples: i64,
-        must_return_tuples: bool,
-    ) -> PgResult<i32> {
-        self.exec_spi_plan_dest(expr, maxtuples, must_return_tuples, None)
-    }
-
     fn exec_spi_plan_dest(
         &mut self,
         expr: &PlExpr,
@@ -3955,7 +3965,7 @@ impl<'a> Estate<'a> {
             }
             PlStmt::Perform { expr, .. } => {
                 self.ensure_plan(expr, CURSOR_OPT_PARALLEL_OK)?;
-                let _ = self.exec_run_select(expr, 0)?;
+                let _ = self.exec_run_select(expr, 0, None)?;
                 let found = self.eval_processed != 0;
                 self.exec_set_found(found);
                 self.exec_eval_cleanup();

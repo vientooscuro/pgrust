@@ -29,6 +29,7 @@ use types_tuple::TupleDescData;
 
 const REGCLASSOID: Oid = 2205;
 
+mod pl_fixed;
 mod unnamed;
 pub use unnamed::{GetBoundPlan, GetFunctionPlan};
 
@@ -205,21 +206,37 @@ const COMPACT_MIN_BYTES: usize = 64 * 1024;
 fn compact_into<T>(
     old: *mut MemoryContext,
     name: &'static str,
+    copied_once: bool,
     copy: impl Fn(Mcx<'static>) -> PgResult<T>,
 ) -> PgResult<Option<(*mut MemoryContext, T)>> {
-    let footprint = ctx_ref(old).stats().arena_footprint;
+    let old_stats = ctx_ref(old).stats();
+    let footprint = old_stats.arena_footprint;
     if footprint < COMPACT_MIN_BYTES {
         return Ok(None);
     }
-    let probe = leak_ctx(name);
-    let measured = copy(ctx_mcx(probe)).map(|first| {
+    // The statement arena already holds only copies of the final
+    // plans. Its live bytes are the measurement. Analysis, in contrast,
+    // leaves scratch nodes in the query arena, so copy that tree once.
+    let used = if copied_once {
+        old_stats.arena_footprint.saturating_sub(old_stats.free_bytes)
+    } else {
+        let probe = leak_ctx(name);
+        let first = match copy(ctx_mcx(probe)) {
+            Ok(first) => first,
+            Err(err) => {
+                reclaim_ctx(probe);
+                return Err(err);
+            }
+        };
         let st = ctx_ref(probe).stats();
         let used = st.arena_footprint.saturating_sub(st.free_bytes);
+        if used.saturating_mul(5) / 4 < footprint && st.arena_footprint <= used + used / 8 + 2048 {
+            return Ok(Some((probe, first)));
+        }
         drop(first);
+        reclaim_ctx(probe);
         used
-    });
-    reclaim_ctx(probe);
-    let used = measured?;
+    };
     if used.saturating_mul(5) / 4 >= footprint {
         return Ok(None);
     }
@@ -250,7 +267,7 @@ fn compact_query_arena(h: CachedPlanSourceHandle) -> PgResult<()> {
         return Ok(());
     }
     let matcher = with_source(h, |src| src.search_path.take());
-    let copied = compact_into(query_ctx, "CachedPlanQuery", |m| {
+    let copied = compact_into(query_ctx, "CachedPlanQuery", false, |m| {
         let mut v: PgVec<'static, Query<'static>> = PgVec::new_in(m);
         v.try_reserve_exact(query_list.len()).map_err(|_| m.oom(query_list.len()))?;
         for q in query_list {
@@ -917,6 +934,21 @@ pub fn GetCachedPlan(
     owner: Option<ResourceOwner>,
     queryEnv: QueryEnvHandle,
 ) -> PgResult<CachedPlanHandle> {
+    get_cached_plan(h, boundParams, owner, queryEnv, false)
+}
+
+/// SPI cursor parameters are copied to the portal, so their provenance
+/// cannot be recovered from a PL fetch hook on the copy.
+pub fn GetCachedSpiCursorPlan(
+    h: CachedPlanSourceHandle, params: ParamListHandle, env: QueryEnvHandle,
+) -> PgResult<CachedPlanHandle> {
+    get_cached_plan(h, params, None, env, true)
+}
+
+fn get_cached_plan(
+    h: CachedPlanSourceHandle, boundParams: ParamListHandle, owner: Option<ResourceOwner>,
+    queryEnv: QueryEnvHandle, spi_cursor: bool,
+) -> PgResult<CachedPlanHandle> {
     let is_saved = with_source(h, |src| {
         assert!(src.is_complete, "GetCachedPlan: incomplete plansource");
         src.is_saved
@@ -940,7 +972,7 @@ pub fn GetCachedPlan(
     }
     RevalidateCachedQuery(h, queryEnv, true)?;
 
-    let mut customplan = choose_custom_plan(h, boundParams);
+    let mut customplan = choose_custom_plan(h, boundParams, spi_cursor);
     let mut plan: Option<CachedPlanHandle> = None;
 
     if !customplan {
@@ -961,7 +993,7 @@ pub fn GetCachedPlan(
             });
             plan = Some(built);
             // A losing generic plan is kept but not executed.
-            customplan = choose_custom_plan(h, boundParams);
+            customplan = choose_custom_plan(h, boundParams, spi_cursor);
         }
     }
 
@@ -1445,7 +1477,7 @@ fn BuildCachedPlan(
         }
         mcx::vec_borrow_in(m, v)
     };
-    let (plan_ctx, stmt_list) = match compact_into(plan_ctx, "CachedPlan", copy_stmts) {
+    let (plan_ctx, stmt_list) = match compact_into(plan_ctx, "CachedPlan", true, copy_stmts) {
         Ok(Some((compacted, list))) => {
             ctx_ref(compacted).set_ident(Some(ident_prefix(query_string)));
             reclaim_ctx(plan_ctx);
@@ -1585,7 +1617,7 @@ fn copy_query_in(mcx: Mcx<'static>, q: &Query<'static>) -> PgResult<Query<'stati
     copyfuncs::copy_query(mcx, q)
 }
 
-fn choose_custom_plan(h: CachedPlanSourceHandle, boundParams: ParamListHandle) -> bool {
+fn choose_custom_plan(h: CachedPlanSourceHandle, boundParams: ParamListHandle, spi_cursor: bool) -> bool {
     if with_source(h, |src| src.is_oneshot) {
         return true;
     }
@@ -1610,7 +1642,10 @@ fn choose_custom_plan(h: CachedPlanSourceHandle, boundParams: ParamListHandle) -
             return true;
         }
         if src.num_custom_plans < 5 {
-            return true;
+            // A saved PL array expression with only one possible scan
+            // cannot amortize five rounds of parameter specialization.
+            // This is below both the explicit GUC and cursor overrides.
+            return !pl_fixed::prefer(src, boundParams, spi_cursor);
         }
         let avg_custom_cost = src.total_custom_cost / src.num_custom_plans as f64;
         if src.generic_cost < avg_custom_cost {

@@ -11,14 +11,18 @@ use types_portal::{params, ParamListHandle};
 enum Output<'m> {
     Rows(&'m FunctionScan<'m>, &'m Sort<'m>, Oid, Datum),
     Array(Oid),
-    Default(Datum),
+    Default(Datum, bool),
 }
 
 fn only_vars(plan: &Plan<'_>) -> bool {
     plan.targetlist.iter().all(|t| t.as_target_entry().is_some_and(|t| t.expr.as_var().is_some()))
 }
 
-fn resolve<'m>(ps: &PlannedStmt<'m>, params: ParamListHandle) -> Option<Output<'m>> {
+fn resolve<'m>(
+    ps: &PlannedStmt<'m>,
+    params: ParamListHandle,
+    expected: Option<(Oid, bool)>,
+) -> Option<Output<'m>> {
     if ps.subplans.len() != 1 || ps.hasModifyingCTE || !ps.rowMarks.is_nil() || params.is_null() {
         return None;
     }
@@ -88,10 +92,20 @@ fn resolve<'m>(ps: &PlannedStmt<'m>, params: ParamListHandle) -> Option<Output<'
             if fallback.constisnull || fallback.consttype != sum.aggtype || param.paramtype != sum.aggtype {
                 return None;
             }
-            (&agg.plan, param, Output::Default(fallback.constvalue))
+            if expected.is_some() && !fallback.constbyval
+                && (fallback.constlen != -1 || fallback.consttype != types_core::catalog::NUMERICOID)
+            {
+                return None;
+            }
+            (&agg.plan, param, Output::Default(fallback.constvalue, fallback.constbyval))
         }
         _ => return None,
     };
+    if let Some((oid, byval)) = expected {
+        if oid != result.paramtype || byval != matches!(&out, Output::Default(_, true)) {
+            return None;
+        }
+    }
     if result.paramkind != ParamKind::PARAM_EXEC
         || Some(result.paramid) != init.setParam.iter().next()
         || p.righttree.is_some()
@@ -168,13 +182,25 @@ fn resolve<'m>(ps: &PlannedStmt<'m>, params: ParamListHandle) -> Option<Output<'
 }
 
 pub fn scalar(ps: &PlannedStmt<'_>, params: ParamListHandle, mcx: Mcx<'_>) -> PgResult<Option<Datum>> {
-    match resolve(ps, params) {
+    scalar_in(ps, params, mcx, None)
+}
+
+/// A direct PL result outlives the plan pin. Array constructors already
+/// place their images in mcx. Copy a pass-by-reference fallback there too.
+pub fn scalar_in(
+    ps: &PlannedStmt<'_>,
+    params: ParamListHandle,
+    mcx: Mcx<'_>,
+    expected: Option<(Oid, bool)>,
+) -> PgResult<Option<Datum>> {
+    match resolve(ps, params, expected) {
         Some(Output::Rows(scan, sort, elem, value)) => super::singleton::sorted(mcx, scan, sort, params, elem, value),
         Some(Output::Array(elem)) => {
             let image = arrayfuncs::construct_empty_array(mcx, elem)?;
             Ok(Some(Datum::from_u64(image.leak().as_ptr() as u64)))
         }
-        Some(Output::Default(d)) => Ok(Some(d)),
+        Some(Output::Default(d, false)) if expected.is_some() => super::raw::copy_inline_numeric(mcx, d),
+        Some(Output::Default(d, _)) => Ok(Some(d)),
         None => Ok(None),
     }
 }

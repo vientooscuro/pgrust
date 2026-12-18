@@ -414,13 +414,33 @@ impl Serve {
     #[inline(never)]
     pub(super) fn empty_unnest(&mut self, b: &mut crate::Backend, params: types_portal::ParamListHandle, dest: &mut DestReceiver<'_>) -> PgResult<bool> {
         let (Some(ps), Some(td)) = (self.a.pstmt, self.tupdesc.as_ref()) else { return Ok(false) };
-        if td.natts != 1 || self.cmd != Cmd::Select || self.sent != 0 || self.named_cursor || self.report.is_some() || b.reporting() {
-            return Ok(false);
+        if let DestReceiver::SpiScalar { mcx, value } = dest {
+            // Only a fresh uninstrumented scalar invocation postpones startup.
+            let result = if !b.reporting() {
+                let a = &td.attrs[0];
+                gravity_hosts::ops::srf::empty::scalar_in(ps, params, *mcx, Some((a.atttypid, a.attbyval)))?
+            } else {
+                None
+            };
+            let Some(result) = result else {
+                *dest = DestReceiver::SpiPrintTup;
+                dest.startup(types_nodes::nodes_enums::CmdType::CMD_SELECT as i32, td)?;
+                self.started = true;
+                return Ok(false);
+            };
+            self.started = true;
+            let a = &td.attrs[0];
+            gravity_driver::ahead_trace::sent();
+            *value = Some((result.as_u64(), a.atttypid, a.atttypmod));
+        } else {
+            if td.natts != 1 || self.cmd != Cmd::Select || self.sent != 0 || self.named_cursor || self.report.is_some() || b.reporting() {
+                return Ok(false);
+            }
+            let Some(value) = gravity_hosts::ops::srf::empty::scalar(ps, params, self.mcx())? else {
+                return Ok(false);
+            };
+            DestSink::new(self.mcx(), td.clone(), dest).send_row(&[value.as_u64()], &[0])?;
         }
-        let Some(value) = gravity_hosts::ops::srf::empty::scalar(ps, params, self.mcx())? else {
-            return Ok(false);
-        };
-        DestSink::new(self.mcx(), td.clone(), dest).send_row(&[value.as_u64()], &[0])?;
         self.sent = 1;
         self.es_processed = 1;
         self.rows = 1;
@@ -442,6 +462,16 @@ impl Serve {
                 self.es_processed = 1;
                 self.rows = 1;
             }
+            Some(Fetch::Few(rows)) => {
+                let n = td.natts as usize;
+                let mut sink = DestSink::new(self.mcx(), td.clone(), dest);
+                for row in &rows {
+                    sink.send_row(&row.values[..n], &row.nulls[..n])?;
+                }
+                self.sent = rows.len() as u64;
+                self.es_processed = self.sent;
+                self.rows = self.sent;
+            }
         }
         Ok(true)
     }
@@ -453,7 +483,7 @@ impl Serve {
         let amcx = b.admit_mcx();
         self.via = if depth > 0 { VIA_NESTED } else if self.rearmed { VIA_REARMED } else { VIA };
         if !self.run.is_open() {
-            // Run a zero- or one-row recordset through the normal SPI fetch
+            // Run a short recordset through the normal SPI fetch
             // only when the whole cursor fits before the suspension point.
             if self.named_cursor && count > 0 && !instrumented && !rewindable && self.sent == 0
                 && self.cmd == Cmd::Select && matches!(*dest, DestReceiver::SpiPrintTup)
@@ -461,7 +491,7 @@ impl Serve {
                 && self.short_recordset(params, count, dest)? {
                 return self.complete_step(b, false, false);
             }
-            if count == 0 && !instrumented && !rewindable && matches!(*dest, DestReceiver::SpiPrintTup)
+            if count == 0 && !instrumented && !rewindable && matches!(*dest, DestReceiver::SpiPrintTup | DestReceiver::SpiScalar { .. })
                 && self.empty_unnest(b, params, dest)? {
                 return Ok(());
             }
@@ -980,8 +1010,29 @@ pub fn executor_run(qd: &mut QueryDesc, direction: ScanDirection, count: u64, de
     let send = serve.tupdesc.is_some();
     // v5 errorhold: the plan-order run into a receiver the failed licensed run started skips a second startup
     if let Some(td) = serve.tupdesc.as_deref().filter(|_| !started) {
-        dest.startup(operation, td)?;
-        serve.started = true;
+        // This route still goes through the normal ExecutorStart, permission
+        // checks, run scope, snapshot and finish. On a miss empty_unnest
+        // starts the SPI tuptable before any ordinary producer can run.
+        let direct = matches!(*dest, DestReceiver::SpiScalar { value: None, .. })
+            && count == 0 && !ScanDirectionIsNoMovement(direction) && !instrumented
+            && qd.eflags & (EXEC_FLAG_REWIND | types_slot::EXEC_FLAG_MARK | types_slot::EXEC_FLAG_BACKWARD) == 0
+            && !serve.done && !serve.run.is_open() && serve.sent == 0 && serve.report.is_none()
+            && serve.cmd == Cmd::Select && !serve.named_cursor && td.natts == 1 && !td.attrs[0].attisdropped
+            && serve.a.pstmt.is_some_and(|ps| {
+                // Rechecks expect an already-started SPI tuple table when
+                // they replay an unsent error in plan order.
+                ps.subplans.len() == 1 && ps.planTree.is_some_and(|n| n.as_result().is_some())
+                    && !crate::runner::rechecks(&serve.a, ps)
+            });
+        if !direct {
+            if matches!(*dest, DestReceiver::SpiScalar { .. }) {
+                *dest = DestReceiver::SpiPrintTup;
+            }
+            dest.startup(operation, td)?;
+            serve.started = true;
+        }
+    } else if matches!(*dest, DestReceiver::SpiScalar { .. }) {
+        *dest = DestReceiver::SpiPrintTup;
     }
     // D3039: a portal's first run that takes every row (count 0: EXECUTE, a protocol Execute without max_rows, an EXPLAIN
     // ANALYZE's run), before the adapter opened, of a parallel program no named cursor reads or rewinds, runs as a completion run does

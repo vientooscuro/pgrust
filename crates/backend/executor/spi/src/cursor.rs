@@ -166,7 +166,7 @@ fn cursor_open_internal(
 
         let params = cursor_params(&portal, caller_params)?;
 
-        let cplan = plancache::GetCachedPlan(psrc, params, None, crate::current_query_env())?;
+        let cplan = plancache::GetCachedSpiCursorPlan(psrc, params, crate::current_query_env())?;
         let stmt_slice = plancache::CachedPlanStmtList(cplan);
         // SAFETY: the cplan refcount taken by GetCachedPlan pins stmt_slice
         // until PortalDrop releases it (prepare.c precedent).

@@ -382,44 +382,46 @@ fn stale(plan: Node<'_>, d: &types_tuple::TupleDescData<'_>) -> bool {
     bad
 }
 
-/// A forward-only scan producing exactly one row still runs the executor's
-/// SRF and projection. Only checked, by-value columns leave the scan state.
-pub(super) fn one_projected(
+/// Read a complete short recordset through the executor's SRF and
+/// projection. Only checked, by-value columns leave the scan state.
+pub(super) fn projected_rows(
     pstmt: &'static PlannedStmt<'static>,
     plan: Node<'static>,
     params: ParamListHandle,
     env: QueryEnvHandle,
     attrs: &[usize],
-    output: &types_tuple::TupleDescData<'_>,
-    row: &mut super::recordset::Row,
+    types: &[u32],
+    rows: &mut [super::recordset::Row],
 ) -> PgResult<()> {
     let mut run = Run::start(pstmt, plan, params, env, &[])?;
     debug_assert!(!run.bare);
     run.with(|node, es| {
-        cancelpoll::interrupts::check()?;
-        if !node.scan_next(es)? {
-            return Err(bug("gravity: singleton recordset returned no row"));
-        }
-        let ix = node.ss_mut().ss_ScanTupleSlot;
-        let Some(out) = execscan::lane_scan_accept(node.ss_mut(), es, ix)? else {
-            return Err(bug("gravity: unfiltered recordset rejected its row"));
-        };
-        let slot = es.slot_mut(out);
         let width = attrs.iter().copied().max().unwrap_or(0) + 1;
-        let Some(desc) = slot.base().tts_tupleDescriptor.as_deref().filter(|d| d.natts >= width as i32) else {
-            return Err(bug("gravity: recordset projection lost a column"));
-        };
-        for (j, &i) in attrs.iter().enumerate() {
-            if desc.attrs[i].attisdropped || !desc.attrs[i].attbyval || desc.attrs[i].atttypid != output.attrs[j].atttypid {
-                return Err(bug("gravity: recordset projection changed type"));
+        for row in rows {
+            cancelpoll::interrupts::check()?;
+            if !node.scan_next(es)? {
+                return Err(bug("gravity: short recordset ended early"));
             }
-        }
-        exectuples::slot_getsomeattrs(slot, width as i32);
-        let base = slot.base();
-        for (j, &i) in attrs.iter().enumerate() {
-            if !base.tts_isnull[i] {
-                row.values[j] = base.tts_values[i].as_usize() as u64;
-                row.nulls[j] = 0;
+            let ix = node.ss_mut().ss_ScanTupleSlot;
+            let Some(out) = execscan::lane_scan_accept(node.ss_mut(), es, ix)? else {
+                return Err(bug("gravity: unfiltered recordset rejected its row"));
+            };
+            let slot = es.slot_mut(out);
+            let Some(desc) = slot.base().tts_tupleDescriptor.as_deref().filter(|d| d.natts >= width as i32 && d.attrs.len() >= width) else {
+                return Err(bug("gravity: recordset projection lost a column"));
+            };
+            for (j, &i) in attrs.iter().enumerate() {
+                if desc.attrs[i].attisdropped || !desc.attrs[i].attbyval || desc.attrs[i].atttypid != types[j] {
+                    return Err(bug("gravity: recordset projection changed type"));
+                }
+            }
+            exectuples::slot_getsomeattrs(slot, width as i32);
+            let base = slot.base();
+            for (j, &i) in attrs.iter().enumerate() {
+                if !base.tts_isnull[i] {
+                    row.values[j] = base.tts_values[i].as_usize() as u64;
+                    row.nulls[j] = 0;
+                }
             }
         }
         Ok(())

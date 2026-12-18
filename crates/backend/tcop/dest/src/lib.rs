@@ -28,6 +28,9 @@ pub enum DestReceiver<'mcx> {
     PrintTup(printtup::DrPrinttup<'mcx>),  // printtup_create_DR(Remote|RemoteExecute)
     PrintSimple(printtup::printsimple::DrPrintsimple), // printsimpleDR (DestRemoteSimple)
     SpiPrintTup,                           // spi_printtupDR shell; callbacks in spi.c
+    // A PL expression can receive one non-null scalar in its evaluation
+    // context. All other plans use the regular SPI receiver and tuple count.
+    SpiScalar { mcx: mcx::Mcx<'mcx>, value: Option<(u64, types_core::Oid, i32)> },
     Tuplestore(tstore_receiver::DrTstore<'mcx>), // CreateTuplestoreDestReceiver (tstoreReceiver.c)
     IntoRel(createas_seams::IntoRelState<'mcx>), // CreateIntoRelDestReceiver (createas.c)
     CopyOut(copy_seams::CopyDestState),    // CreateCopyDestReceiver (copyto.c)
@@ -45,7 +48,7 @@ impl<'mcx> DestReceiver<'mcx> {
             DestReceiver::DebugTup(dr) => dr.receive_slot(slot),
             DestReceiver::PrintTup(dr) => dr.receive_slot(slot),
             DestReceiver::PrintSimple(dr) => dr.receive_slot(slot),
-            DestReceiver::SpiPrintTup => spi_seams::spi_printtup::call(slot),
+            DestReceiver::SpiPrintTup | DestReceiver::SpiScalar { .. } => spi_seams::spi_printtup::call(slot),
             DestReceiver::Tuplestore(dr) => dr.receive_slot(slot),
             DestReceiver::IntoRel(state) => createas_seams::intorel_receive::call(state, slot),
             DestReceiver::CopyOut(state) => copy_seams::copy_dest_receive::call(state, slot),
@@ -65,7 +68,7 @@ impl<'mcx> DestReceiver<'mcx> {
             DestReceiver::DebugTup(dr) => dr.startup(operation, typeinfo),
             DestReceiver::PrintTup(dr) => dr.startup(operation, typeinfo),
             DestReceiver::PrintSimple(dr) => dr.startup(operation, typeinfo),
-            DestReceiver::SpiPrintTup => spi_seams::spi_dest_startup::call(operation, typeinfo),
+            DestReceiver::SpiPrintTup | DestReceiver::SpiScalar { .. } => spi_seams::spi_dest_startup::call(operation, typeinfo),
             DestReceiver::Tuplestore(dr) => dr.startup(operation, typeinfo),
             DestReceiver::IntoRel(state) => {
                 createas_seams::intorel_startup::call(state, operation, typeinfo)
@@ -83,6 +86,7 @@ impl<'mcx> DestReceiver<'mcx> {
         match self {
             DestReceiver::DoNothing
             | DestReceiver::SpiPrintTup
+            | DestReceiver::SpiScalar { .. }
             | DestReceiver::CopyOut(_)
             | DestReceiver::SqlFunction(_) => Ok(()),
             DestReceiver::DebugTup(dr) => {
@@ -119,7 +123,7 @@ impl<'mcx> DestReceiver<'mcx> {
             DestReceiver::DebugTup(_) => CommandDest::Debug,
             DestReceiver::PrintTup(dr) => dr.mydest,
             DestReceiver::PrintSimple(_) => CommandDest::RemoteSimple,
-            DestReceiver::SpiPrintTup => CommandDest::Spi,
+            DestReceiver::SpiPrintTup | DestReceiver::SpiScalar { .. } => CommandDest::Spi,
             DestReceiver::Tuplestore(_) => CommandDest::Tuplestore,
             DestReceiver::IntoRel(_) => CommandDest::IntoRel,
             DestReceiver::CopyOut(_) => CommandDest::CopyOut,
