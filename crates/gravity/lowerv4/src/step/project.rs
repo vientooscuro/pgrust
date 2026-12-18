@@ -237,7 +237,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let shared = if all_plain || ret || srf.is_some() || fams.is_some() {
         PgVec::new_in(mcx)
     } else {
-        shared::find(px, &entries)
+        shared::find(px, k, list, &entries)
     };
     mcx::pg_box_dyn!(px.mcx(), Project { entries, node, plain: all_plain, fams, shared } => dyn StepMech + 'g)
 }
