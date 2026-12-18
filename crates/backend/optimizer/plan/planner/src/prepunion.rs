@@ -185,6 +185,7 @@ fn build_setop_child_paths<'mcx>(
 
     crate::costsize::set_subquery_size_estimates(run, rel)?;
 
+    let page = run.root.limit_tuples;
     let idx = run.root.rel(rel).subroot_idx.expect("subquery rel has a subroot");
     run.swap_with_rel_subroot(idx);
     let mut candidates: PgVec<'mcx, ChildCandidate> = PgVec::new_in(run.mcx);
@@ -213,10 +214,16 @@ fn build_setop_child_paths<'mcx>(
             .expect("subquery final rel has a cheapest path");
         let setop_pathkeys = run.root.setop_pathkeys;
         let limittuples = run.root.limit_tuples;
+        // Only a streaming UNION ALL arm can inherit the same page.
+        // Preserve the total-cost path as well, in case the parent
+        // chooses a plan that consumes the entire append.
+        let early = (page > 0.0 && page == limittuples && !want_sorted && !want_num_groups
+            && run.parse().limitCount.is_none() && run.parse().limitOffset.is_none())
+            .then(|| crate::pathnode::get_cheapest_fractional_path(run, final_rel, page));
         let paths =
             crate::relnode::pgvec_clone_shallow(run.mcx, &run.root.rel(final_rel).pathlist);
         for &subpath in paths.iter() {
-            if subpath == cheapest {
+            if subpath == cheapest || Some(subpath) == early {
                 candidates.push(ChildCandidate {
                     pid: subpath,
                     info: child_info(run, subpath),
@@ -387,6 +394,8 @@ fn generate_union_paths<'mcx>(
     }
 
     let mut cheapest_pathlist: PgVec<'mcx, PathId> = PgVec::new_in(mcx);
+    let page = run.root.limit_tuples;
+    let mut early_paths = (op.all && page > 0.0).then(|| PgVec::new_in(mcx));
     let mut ordered_pathlist: PgVec<'mcx, PathId> = PgVec::new_in(mcx);
     let mut partial_pathlist: PgVec<'mcx, PathId> = PgVec::new_in(mcx);
     let mut partial_paths_valid = true;
@@ -395,6 +404,9 @@ fn generate_union_paths<'mcx>(
     for &(rel, _, _) in rellist.iter() {
         cheapest_pathlist
             .push(run.root.rel(rel).cheapest_total_path.expect("union child has cheapest path"));
+        if let Some(paths) = &mut early_paths {
+            paths.push(crate::pathnode::get_cheapest_fractional_path(run, rel, page));
+        }
         if try_sorted {
             let paths =
                 crate::relnode::pgvec_clone_shallow(mcx, &run.root.rel(rel).pathlist);
@@ -434,6 +446,7 @@ fn generate_union_paths<'mcx>(
     }
     run.root.rel_mut(result_rel).consider_startup = run.root.tuple_fraction > 0.0;
 
+    let early_paths = early_paths.filter(|paths| *paths != cheapest_pathlist);
     let apath = crate::pathnode::create_append_path(
         run,
         result_rel,
@@ -543,6 +556,13 @@ fn generate_union_paths<'mcx>(
         }
     } else {
         add_path(run, result_rel, apath);
+        if let Some(paths) = early_paths {
+            let early = crate::pathnode::create_append_path(
+                run, result_rel, paths, PgVec::new_in(mcx), PgVec::new_in(mcx),
+                &crate::relnode::RELIDS_UNSET, 0, false, -1.0,
+            )?;
+            add_path(run, result_rel, early);
+        }
         if let Some(g) = gpath {
             add_path(run, result_rel, g);
         }

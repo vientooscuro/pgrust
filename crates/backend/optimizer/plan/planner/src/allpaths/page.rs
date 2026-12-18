@@ -93,10 +93,12 @@ pub(crate) fn projection_safe(run: &PlannerRun<'_>) -> PgResult<bool> {
     if run.root.hasLateralRTEs || run.suspended_roots.iter().any(|p| !p.root.plan_params.is_empty()) {
         return Ok(false);
     }
-    if q.sortClause.is_nil() {
-        return Ok(true);
-    }
     let Some(jt) = q.jointree.filter(|f| f.fromlist.len() == 1) else { return Ok(false) };
+    // Between an ordered input and UNION ALL a filter can discard
+    // every early row, invalidating the estimate for that input.
+    if q.sortClause.is_nil() && jt.quals.is_some_and(|n| n.as_list().is_none_or(|l| !l.is_nil())) {
+        return Ok(false);
+    }
     let mut n = jt.fromlist.nth(0);
     while let Some(j) = n.as_join_expr() {
         let Some(r) = j.rarg.as_range_tbl_ref() else { return Ok(false) };
@@ -118,7 +120,11 @@ pub(crate) fn projection_safe(run: &PlannerRun<'_>) -> PgResult<bool> {
     }
     for cell in q.targetList.iter() {
         let expr = cell.as_target_entry().expect("target entry").expr;
-        if !crate::decorrelate::eager_safe(expr)? || clauses::contain_volatile_functions(expr)? {
+        // An unsorted arm keeps its projection above all lookups.
+        // Also admit pure text formatting on those joined columns.
+        let safe = crate::decorrelate::eager_safe(expr)?
+            || (q.sortClause.is_nil() && super::page_order::text_projection(run, expr));
+        if !safe || clauses::contain_volatile_functions(expr)? {
             return Ok(false);
         }
     }

@@ -33,6 +33,11 @@ pub fn grouping_planner<'mcx>(
     run.root.tuple_fraction = tuple_fraction;
 
     if parse.setOperations.is_some() {
+        // A validated page above a UNION ALL may arrive through a join.
+        // Keep low-startup alternatives for its arms in that case too.
+        if tuple_fraction == 0.0 && run.root.limit_tuples > 0.0 {
+            run.root.tuple_fraction = run.root.limit_tuples;
+        }
         let current_rel = crate::prepunion::plan_set_operations(run)?;
         assert_eq!(parse.commandType, CmdType::CMD_SELECT);
         let fixed = postprocess_setop_tlist(run, run.processed_tlist(), &parse.targetList)?;
@@ -138,9 +143,12 @@ pub fn grouping_planner<'mcx>(
     } else if run.root.limit_tuples > 0.0 && parse.limitCount.is_none() && parse.limitOffset.is_none()
         && crate::allpaths::page::projection_safe(run)?
     {
-        // Inherited from set_subquery_pathlist for join-path costing only.
-        // Keep the local limit_tuples, count and offset untouched: they
-        // govern actual top-N plans and the subquery's own LIMIT.
+        // Keep paths with a small startup cost for the enclosing page.
+        // The local limit_tuples, count and offset still govern this
+        // subquery's own LIMIT.
+        if tuple_fraction == 0.0 {
+            run.root.tuple_fraction = run.root.limit_tuples;
+        }
         run.root.limit_tuples
     } else {
         limit_tuples
