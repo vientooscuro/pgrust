@@ -62,6 +62,13 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
     {
         return;
     }
+    // A correlated SubPlan has to restart this sort for each outer row.
+    // Gravity cannot restart a pipeline feeding a join below that limit.
+    // The parent collects correlations while planning its child, before
+    // outer_params is finalized when the child's root is popped.
+    if run.suspended_roots.iter().any(|parent| !parent.root.plan_params.is_empty()) {
+        return;
+    }
     let preserved = match input.reloptkind {
         RELOPT_BASEREL => root.join_info_list.iter().all(|sj| {
             sj.jointype == JOIN_LEFT && !relids_overlap(&sj.min_righthand, &input.relids)
