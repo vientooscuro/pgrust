@@ -18,6 +18,8 @@ use crate::pathnode::get_cheapest_fractional_path;
 use crate::planmain::fetch_final_rel;
 use crate::run::PlannerRun;
 
+mod cte_columns;
+
 // Convert top-level ANY/EXISTS sublinks into SEMI/ANTI JoinExprs stacked into
 // the jointree. New nodes are freshly built here, so the post-hoc fixups
 // mirror C's in-place writes on exclusively-owned nodes.
@@ -904,7 +906,7 @@ pub fn ss_process_sublinks<'mcx>(
     expr: Node<'mcx>,
     is_qual: bool,
 ) -> PgResult<Node<'mcx>> {
-    let mut lookups = mcx::PgVec::new_in(run.mcx);
+    let mut lookups = cte_columns::Lookups::new(run.mcx, expr);
     Ok(process_sublinks_mutator(run, expr, is_qual, &mut lookups)?.unwrap_or(expr))
 }
 
@@ -1028,7 +1030,7 @@ fn process_sublinks_mutator<'mcx>(
     run: &mut PlannerRun<'mcx>,
     node: Node<'mcx>,
     is_top_qual: bool,
-    lookups: &mut mcx::PgVec<'mcx, (LookupKey, Node<'mcx>, Param)>,
+    lookups: &mut cte_columns::Lookups<'mcx>,
 ) -> PgResult<Option<Node<'mcx>>> {
     let mcx = run.mcx;
     if node.node_tag() == NodeTag::T_SubLink {
@@ -1040,17 +1042,22 @@ fn process_sublinks_mutator<'mcx>(
         };
         let lookup = scalar_lookup(sl)?;
         if let Some(key) = lookup {
-            if let Some((_, _, param)) = lookups.iter().find(|(k, q, _)| {
+            if let Some((_, _, param)) = lookups.seen.iter().find(|(k, q, _)| {
                 *k == key && types_nodes::equal(*q, sl.subselect)
             }) {
                 return Ok(Some(Node::mk(mcx, *param)?));
             }
         }
+        if matches!(lookup, Some(LookupKey::Cte(_))) {
+            if let Some(param) = lookups.combine(run, sl)? {
+                return Ok(Some(param));
+            }
+        }
         let result = make_subplan(run, sl, testexpr, is_top_qual)?;
-        if let Some(key) = lookup.filter(|_| lookups.len() < 128) {
+        if let Some(key) = lookup.filter(|_| lookups.seen.len() < 128) {
             if let Some(p) = result.as_param().filter(|p| p.paramkind == ParamKind::PARAM_EXEC) {
                 if !clauses::contain_mutable_functions(sl.subselect)? {
-                    lookups.push((key, sl.subselect, *p));
+                    lookups.seen.push((key, sl.subselect, *p));
                 }
             }
         }
