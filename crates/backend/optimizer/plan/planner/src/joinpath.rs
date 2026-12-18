@@ -692,7 +692,7 @@ fn match_unsorted_outer<'mcx>(
         );
     } else if nestjoin_ok && gucs::enable_material() {
         if let Some(ict) = inner_cheapest_total {
-            if !exec_materializes_output(run.root.path(ict).base().pathtype) {
+            if can_materialize_inner(run, ict)? {
                 matpath = Some(create_material_path(run, innerrel, ict));
             }
         }
@@ -836,7 +836,7 @@ fn consider_parallel_nestloop<'mcx>(
         && gucs::enable_material()
         && run.root.path(inner_cheapest_total).base().parallel_safe
         && !path_param_by_rel(run, inner_cheapest_total, outerrel)
-        && !exec_materializes_output(run.root.path(inner_cheapest_total).base().pathtype)
+        && can_materialize_inner(run, inner_cheapest_total)?
     {
         matpath = Some(create_material_path(run, innerrel, inner_cheapest_total));
     }
@@ -924,6 +924,55 @@ fn consider_parallel_mergejoin<'mcx>(
         )?;
     }
     Ok(())
+}
+
+// A bitmap scan keyed by a parent query must be rebound on a lateral
+// rescan. Gravity cannot replay its optional nest-loop spool (D1108).
+// The parent has already collected plan_params while planning this child.
+fn can_materialize_inner(run: &mut PlannerRun<'_>, inner: PathId) -> PgResult<bool> {
+    use types_nodes::primnodes::ParamKind;
+    use types_pathnodes::PathNode;
+
+    let root = &run.root;
+    if exec_materializes_output(root.path(inner).base().pathtype) {
+        return Ok(false);
+    }
+    let PathNode::BitmapHeapPath(bitmap) = root.path(inner) else {
+        return Ok(true);
+    };
+    if run.suspended_roots.is_empty() || bitmap.path.param_info.is_some() {
+        return Ok(true);
+    }
+    let Some(PathNode::IndexPath(index)) = bitmap.bitmapqual.map(|id| root.path(id)) else {
+        return Ok(true);
+    };
+    let bound = index
+        .indexclauses
+        .iter()
+        .filter_map(|ic| ic.rinfo)
+        .filter_map(|id| root.expr_node(root.rinfo(id).clause).as_op_expr())
+        .any(|expr| {
+            expr.args.iter().filter_map(|n| n.as_param()).any(|p| {
+                p.paramkind == ParamKind::PARAM_EXEC
+                    && run.suspended_roots.iter().any(|s| {
+                        s.root
+                            .plan_params
+                            .iter()
+                            .any(|&id| s.root.planner_param_item(id).paramId == p.paramid)
+                    })
+            })
+        });
+    let rel = bitmap.path.parent;
+    if !bound || reltarget_contains_volatile(run, rel)? {
+        return Ok(true);
+    }
+    for i in 0..run.root.rel(rel).baserestrictinfo.len() {
+        let rid = run.root.rel(rel).baserestrictinfo[i];
+        if crate::pushdown::rinfo_contains_volatile(run, rid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // ExecMaterializesOutput (execAmi.c:636): Material, FunctionScan,
