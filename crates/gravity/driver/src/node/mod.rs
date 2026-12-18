@@ -1462,6 +1462,9 @@ impl Node {
     fn open_pipeline_once(&mut self, p: usize, share: Share, images: u32) -> Result<()> {
         self.stale_site_words(p)?;
         self.rerun_reader_check(p)?;
+        if !self.workers.is_empty() && p + 1 == self.program.pipelines.len() {
+            self.make_spool_room(p);
+        }
         let mut partials = self.consumed_ptrs(p)?;
         partials.own = match self.program.pipelines[p].breaker() {
             Some(b) => {
@@ -1483,6 +1486,37 @@ impl Node {
         self.inner.fill_base = core::ptr::null_mut();
         self.inner.set_partials(partials);
         Ok(())
+    }
+
+    /// A section folds or spills its partials before detaching its workers. Reclaim idle shares
+    /// for the final emit before a small spool has to map its first temp file past the grant.
+    fn make_spool_room(&mut self, p: usize) {
+        use gravity_program::{cost::runtime::SPOOL_COPY_CHUNK, protos::ProtoKind, End};
+        if self.program.pipelines[p].ends_in != End::Sink || self.is_nested() {
+            return;
+        }
+        let Some(stmt) = self.inner.stmt() else { return };
+        let Some(v) = self.program.v4.as_deref() else { return };
+        let room = stmt.left();
+        if !stmt.admitted() || room >= crate::mem::grant::ARENA_ALLOWANCE {
+            return;
+        }
+        let spools = v.protos.iter().filter(|x| x.kind == ProtoKind::Spool).count();
+        // A deferred reader can fill an earlier spool. Allow one copy chunk and as much room
+        // for initial records per spool, bounded by the existing leader arena allowance.
+        let need = (2 * SPOOL_COPY_CHUNK as u64 * spools as u64).min(crate::mem::grant::ARENA_ALLOWANCE);
+        if room < need {
+            // bounded("small-fixed: at most SLOTS worker slots, no active claim")
+            for worker in self.workers.iter_mut().rev() {
+                if worker.binding.is_some() || worker.warm.is_some() || worker.busy.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                worker.release_share();
+                if stmt.left() >= need {
+                    break;
+                }
+            }
+        }
     }
 
     /// The statement's end: every region the Node holds (slots, arena chunks, the workers') to the free list, the lives dropped.
