@@ -242,7 +242,19 @@ crate::hook_variants! {
     }
 }
 
+/// The worker's first sort key in the input projection of a fetch top.
+#[derive(Clone, Copy)]
+pub struct FetchBound {
+    pub column: usize,
+    pub desc: bool,
+    pub nulls_first: bool,
+    pub slot: crate::face::consts::RtSlot,
+    pub word: i32,
+}
+
 pub trait EndMech {
+    fn fetch_bound(&self) -> Option<FetchBound> { None }
+
     /// The JIT map's name of this mechanism (frame/jit.rs): its type's.
     fn mech_name(&self) -> &'static str {
         core::any::type_name::<Self>()

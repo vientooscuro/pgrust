@@ -634,6 +634,22 @@ impl<'g> TopEnd<'g> {
 }
 
 impl<'g> EndMech for TopEnd<'g> {
+    fn fetch_bound(&self) -> Option<crate::face::end::FetchBound> {
+        let (cols, true) = self.fetch.as_ref()? else { return None };
+        let bound = self.bound?;
+        let key = self.run.shape.keys.first()?;
+        if self.stop.is_some() || self.arm || key.user || key.proc != 0 || key.tail != 0 {
+            return None;
+        }
+        Some(crate::face::end::FetchBound {
+            column: *cols.get(key.col as usize)? as usize,
+            desc: key.desc,
+            nulls_first: key.nulls_first,
+            slot: bound.slot,
+            word: bound.word,
+        })
+    }
+
     /// D3990: the run's append copies the row; the bound is armed from the run's rows. A top that stops at a prefix change
     /// (`stop`) keeps the previous row's prefix pairs in its words, so it is left out.
     fn copies_row(&self) -> bool {

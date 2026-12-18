@@ -27,6 +27,7 @@ use core::cell::{Cell as Once, RefCell};
 use gravity_abi::ctx::{lane, site_off};
 use gravity_abi::site::site;
 mod date_guard;
+mod top_bound;
 mod presence;
 
 use gravity_abi::BreakerKind;
@@ -74,6 +75,12 @@ struct PageCol {
     cell: Cell,
 }
 
+#[derive(Clone, Copy)]
+enum Check {
+    Present(usize),
+    Top(top_bound::Key),
+}
+
 /// The cells one call makes: the walk's attributes `from..n` stepped over from offset `off`, the `cols` indices `idx`
 /// (ascending) read; `tail`: its joins also carry the offset after attribute `n` (`row_early`'s, where `row_late` goes on).
 #[derive(Clone, Copy)]
@@ -83,7 +90,7 @@ struct Part<'a> {
     from: usize,
     off: Off,
     tail: bool,
-    reject: Option<(usize, Block)>,
+    reject: Option<(Check, Block)>,
 }
 
 /// The window's values the rows read (loaded once per window).
@@ -104,7 +111,7 @@ struct PWin<'g> {
 
 pub(crate) struct PagesMech<'g> {
     day_gate: Option<date_guard::Gate>,
-    required: Option<usize>,
+    check: Option<Check>,
     cols: PgVec<'g, PageCol>,
     walk: PgVec<'g, Att>,
     /// decode.late: the leading filter ops (0: every cell at the row's start), the walk's length they read and the `cols`
@@ -231,7 +238,7 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, s: &SiteDesc, relid: u32, 
     let required = if day_gate.is_none() && !ctid && !set && !tableoid {
         presence::plan(px, k, &walk[..], &cols[..])
     } else { None };
-    Some(mcx::pg_box_dyn!(mcx, PagesMech { day_gate, required, cols, walk, late_at, early, all, first, rest, mcx, early_fast: Once::new(false), early_off: Once::new(Off::K(0)), last_fast: Once::new(false), natts, node, off, ctid, set, tableoid, reverse, hosts: Once::new(None), win: RefCell::new(None) } => dyn SourceMech + 'g))
+    Some(mcx::pg_box_dyn!(mcx, PagesMech { day_gate, check: required.map(Check::Present), cols, walk, late_at, early, all, first, rest, mcx, early_fast: Once::new(false), early_off: Once::new(Off::K(0)), last_fast: Once::new(false), natts, node, off, ctid, set, tableoid, reverse, hosts: Once::new(None), win: RefCell::new(None) } => dyn SourceMech + 'g))
 }
 
 /// decode.late: pipeline `k`'s leading filter ops and the last attribute their quals read, when every column they read is
@@ -443,15 +450,16 @@ impl<'g> PagesMech<'g> {
     fn null_walk(&self, b: &mut FunctionBuilder<'_>, env: &Env, tup: Value, hoff: Value, p: Part<'_>, rejected: Block) -> (PgVec<'g, (Value, Value)>, Value) {
         // Only the survivor of this bitmap test can use the known
         // attribute below. Short rows and host lanes bypass null_walk.
-        let known = p.reject.map(|(attr, fail)| {
+        let known = if let Some((Check::Present(attr), fail)) = p.reject {
             presence::reject(b, env, tup, attr, fail);
-            attr
-        });
+            Some(attr)
+        } else { None };
         let data = b.ptr_add(tup, hoff, 1, 0);
         let mut off = match p.off {
             Off::K(0) => env.zero,
             o => as_value(b, o),
         };
+        let part_check = p.reject;
         let gate = self.day_gate.filter(|_| p.from == 0 && !p.tail && p.idx.len() == self.cols.len() && !env.masked);
         let suffix = self.sparse_suffix(p)
             .filter(|_| known.is_none_or(|attr| attr + 1 != p.n))
@@ -495,7 +503,13 @@ impl<'g> PagesMech<'g> {
                         let rel = b.select(present, aligned, env.zero);
                         let base = b.select(present, data, tup);
                         let p = b.ptr_add(base, rel, 1, 0);
-                        out.push_in((load_word(b, p, len), absent));
+                        let value = load_word(b, p, len);
+                        if let Some((Check::Top(key), fail)) = part_check {
+                            if key.attr == a {
+                                key.check(b, env, value, absent, len, fail);
+                            }
+                        }
+                        out.push_in((value, absent));
                     }
                     let l = b.iconst(Type::I64, len as i64);
                     b.int_bin(IntBinOp::Add, aligned, l)
@@ -818,6 +832,12 @@ fn null_bit(b: &mut FunctionBuilder<'_>, env: &Env, i: Value, valid: Value, vnul
 }
 
 impl<'g> SourceMech for PagesMech<'g> {
+    fn fetch_bound(&mut self, px: &Px<'_, '_>, k: usize, bound: crate::face::end::FetchBound) {
+        if self.check.is_none() {
+            self.check = top_bound::plan(px, k, bound, self).map(Check::Top);
+        }
+    }
+
     /// D824: a lazy build's probe sees the rows in PG's order (the build runs at the first).
     fn in_order(&mut self) {
         self.reverse = false;
@@ -912,7 +932,10 @@ impl<'g> SourceMech for PagesMech<'g> {
         // null bitmap. Only that general body can reject from a bitmap.
         let fast = env.escape.is_some() && env.body.nonulls && env.body.page_full;
         if !fast && !p.idx.is_empty() {
-            p.reject = self.required.filter(|&i| i < p.n).map(|i| (i, b.create_block(&[])));
+            p.reject = self.check.filter(|test| match test {
+                Check::Present(i) => *i < p.n,
+                Check::Top(_) => !early,
+            }).map(|test| (test, b.create_block(&[])));
         }
         let row = self.row_of(b, env, j, carry, next, p);
         (row, p.reject.map(|(_, fail)| fail))

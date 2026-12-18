@@ -323,6 +323,9 @@ pub trait SourceMech {
     /// D824 (V4R-298): the pipeline's row order is observable (a lazy build runs at the first row to reach its probe): a
     /// source that may walk a window out of order (heap.pages' reversed walk under a plain aggregate) walks it forward.
     fn in_order(&mut self) {}
+
+    /// A direct producer may reject rows it proves are beyond this bound.
+    fn fetch_bound(&mut self, _px: &Px<'_, '_>, _k: usize, _bound: crate::face::end::FetchBound) {}
     /// D2561: before the code, on graph pipeline `k`'s source when a later call reads the array it gathers (a group sort's
     /// emit, form G, read by the top's drain) in a program that runs a nested pipeline: keep that array past its call (pinned).
     /// `false`: the source cannot, and the frame refuses the program.

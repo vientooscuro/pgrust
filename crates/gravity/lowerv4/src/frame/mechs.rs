@@ -37,6 +37,11 @@ impl<'g> Mechs<'g> {
     /// rows, claims) from `src`'s and the rest (end, slots, lives) from its own graph pipeline's.
     pub(crate) fn shaped(px: &mut Px<'g, '_>, src: usize, k: usize, mut source: PgBox<'g, dyn SourceMech + 'g>, steps: PgVec<'g, PgBox<'g, dyn StepMech + 'g>>, end: PgBox<'g, dyn EndMech + 'g>) -> Mechs<'g> {
         let shape = px.after_of(k);
+        if src == k && shape == k {
+            if let Some(cut) = end.fetch_bound() {
+                source.fetch_bound(px, k, cut);
+            }
+        }
         if px.lazy.iter().any(|l| l.1 == k) {
             source.in_order();
         }
