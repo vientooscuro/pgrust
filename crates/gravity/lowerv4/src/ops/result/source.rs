@@ -50,9 +50,9 @@ impl SourceMech for ResultRow {
         let l_win = b.create_block(&[]);
         b.cond_br(past, (l_eof, &[env.zero]), (l_win, &[]));
         b.switch_to(l_win);
-        let t = b.iconst(Type::I64, 1);
-        let facts = WinConds { nonulls: Some(t), nosel: Some(t), ..WinConds::default() };
-        Win { cursor: pos, end: env.one, facts }
+        // At most one row. Constant lane guards would lower the entire
+        // continuation twice even though the source has no lane array.
+        Win { cursor: pos, end: env.one, facts: WinConds::default() }
     }
 
     fn row<'e>(&self, _b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, _win: &Win, j: Value, carry: Carry<'e>, next: Value) -> RowVals<'e> {

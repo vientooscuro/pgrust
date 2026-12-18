@@ -32,6 +32,7 @@ pub(crate) const ROWS: Table = Table { kinds: &[(KindId::SrcIndex, &SourceMaker(
 
 struct Index<'g> {
     one_body: bool,
+    skip_blocks: bool,
     rd: Reader<'g>,
 }
 
@@ -56,6 +57,35 @@ fn costly_projection(cols: &types_nodes::list::NodeList<'_>) -> bool {
     false
 }
 
+/// An unfiltered root page made only of projections and unique LEFT
+/// lookups needs at most count + offset visible outer rows. Keep the
+/// general body for them. This changes no limit, fetch or rescan.
+fn lookup_page(gx: &crate::graph::Gx<'_, '_>, k: usize) -> bool {
+    use gravity_decompose::{Op, catalog::IndexAm, join::JoinDesc};
+    use types_nodes::jointype::JoinType;
+
+    let p = &gx.pipelines()[k];
+    if !matches!(&p.source, Source::Index { am: Am::Heap, iam: IndexAm::Btree, only: false, .. }) {
+        return false;
+    }
+    // single_loop has already found a unique literal limit above
+    // at least one join. A post-join filter, SRF or nested limit can
+    // consume arbitrarily many input rows for the same short output.
+    let mut page = false;
+    let mut joins = 0;
+    for op in p.ops.iter() {
+        match op {
+            Op::Project(_) => {}
+            Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT, unique: true, .. }) if !page => {
+                joins += 1;
+            }
+            Op::Limit { ties: None, .. } if !page => page = true,
+            _ => return false,
+        }
+    }
+    page && joins > 0
+}
+
 /// A small ordered page cannot amortize compiling a second copy of a
 /// wide join projection. Keep the general loop, including its per-row
 /// null and selection checks. No page size is used to stop the scan.
@@ -78,11 +108,56 @@ fn single_loop(gx: &crate::graph::Gx<'_, '_>, k: usize) -> bool {
                 page = true;
             }
             Op::Project(_) => {}
-            Op::Join(_) => return page && p.ops[i + 1..].iter().any(|op| {
+            Op::Join(_) => return page && (p.ops[i + 1..].iter().any(|op| {
                 matches!(op, Op::Project(cols) if costly_projection(cols))
-            }),
+            }) || lookup_page(gx, k)),
             Op::SubPlan(_) if page => {}
             _ => return false,
+        }
+    }
+    false
+}
+
+/// A serial btree feeding a short page through many LEFT lookups can
+/// otherwise compile the whole chain both for a block of hits and for
+/// its tail. Page size is only a cost signal: a sort can request every
+/// input, and the row path retains the complete key, filter and order.
+fn joined_loop(gx: &crate::graph::Gx<'_, '_>, k: usize) -> bool {
+    use gravity_decompose::{Op, catalog::IndexAm, join::JoinDesc};
+    use types_nodes::jointype::JoinType;
+
+    if gx.graph.recheck || k == gx.graph.root as usize || gx.pipelines().owner_of(k).is_some() {
+        return false;
+    }
+    let p = &gx.pipelines()[k];
+    if p.desc.is_eligible() || !matches!(p.desc.ends_in, gravity_program::End::Breaker(_)) {
+        return false;
+    }
+    let Source::Index { am: Am::Heap, iam: IndexAm::Btree, only: false, keys, .. } = &p.source else { return false };
+    let Some(stmt) = gx.graph.stmt else { return false };
+    if stmt.commandType != types_nodes::CmdType::CMD_SELECT || stmt.hasModifyingCTE || !stmt.rowMarks.is_nil() {
+        return false;
+    }
+    let Some(lim) = stmt.planTree.and_then(|t| t.as_limit()) else { return false };
+    let (count, offset) = gravity_decompose::ops::limit_bounds(lim);
+    let ties = lim.limitOption == types_nodes::nodes_enums::LimitOption::LIMIT_OPTION_WITH_TIES;
+    if !gravity_decompose::ops::page_rows(count, offset, ties).is_some_and(|r| r <= 64) {
+        return false;
+    }
+    // Preserve vector filtering for an unkeyed scan before its first
+    // lookup. Count each LEFT nest as the two probes in fills_share.
+    let mut weight = 0;
+    for op in p.ops.iter() {
+        match op {
+            Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT, .. }) => {
+                weight += 2;
+                if weight >= gravity_program::cost::compile::FILL_SHARE_MIN_PROBES {
+                    return true;
+                }
+            }
+            Op::Project(_) => {}
+            _ if weight == 0 && keys.is_empty() => return false,
+            _ => {}
         }
     }
     false
@@ -145,9 +220,10 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     // the RowId lane after the attributes: the host's N-row windows, each row's heap tid (V4R-55)
     s.add_lane(LaneDesc::rowid(), false);
     let rd = Reader::new(px, &s, *relid, node, Some(slots), ctid.then_some(CTID_AT));
-    let one_body = single_loop(gx, k);
+    let joined = joined_loop(gx, k);
+    let one_body = joined || single_loop(gx, k);
     px.set_site(k, s);
-    mcx::pg_box_dyn!(px.mcx(), Index { rd, one_body } => dyn SourceMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Index { rd, one_body, skip_blocks: joined } => dyn SourceMech + 'g)
 }
 
 impl SourceMech for Index<'_> {
@@ -178,6 +254,7 @@ impl SourceMech for Index<'_> {
     }
 
     fn word_win<'e>(&self, _b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, _win: &Win) -> Option<WordWin<'e>> {
+        if self.skip_blocks { return None; }
         self.rd.word_win(env.mcx)
     }
 

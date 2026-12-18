@@ -169,7 +169,6 @@ impl SourceMech for Drain<'_, '_> {
         env.zero
     }
     fn next_window(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, _l_eof: Block) -> Win {
-        let t = b.iconst(Type::I64, 1);
         // the record's sentinel counts every folded row: a row-count slot from 0, else the implicit count from the 1 abi's
         // Rec::open stores (its `Opened` validity: at least 2)
         let end = match self.empty_no_row {
@@ -182,7 +181,9 @@ impl SourceMech for Drain<'_, '_> {
             }
             false => env.one,
         };
-        Win { cursor: env.zero, end, facts: WinConds { nonulls: Some(t), nosel: Some(t), ..WinConds::default() } }
+        // At most one row. Constant lane guards would lower the entire
+        // continuation twice even though the source has no lane array.
+        Win { cursor: env.zero, end, facts: WinConds::default() }
     }
     fn row<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, _win: &Win, j: Value, carry: Carry<'e>, next: Value) -> RowVals<'e> {
         let rec = record_at(b, env, &self.layout, Some(self.at));
