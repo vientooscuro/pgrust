@@ -1,8 +1,9 @@
 //! A bounded Hash Right Join whose build input is restricted by a single
 //! immediate int4 primary key. With at most one build tuple, probe order is
 //! forward heap order. Only the unmatched build tuple can follow the probes.
+use datum::Datum;
 use mcx::{Mcx, PgBox, PgVec};
-use types_core::{fmgr::F_INT4EQ, InvalidOid, Oid, BOOLOID, BTREE_AM_OID, INT4OID};
+use types_core::{fmgr::F_INT4EQ, InvalidOid, Oid, BOOLOID, BTREE_AM_OID, INT4OID, TEXTOID};
 use types_error::PgResult;
 use types_nodes::jointype::JoinType;
 use types_nodes::list::NodeList;
@@ -17,6 +18,9 @@ use types_slot::SlotData;
 
 use super::{out, rel, select};
 
+const TEXTCAT: Oid = 1258;
+const TEXT_CONCAT: Oid = 654;
+pub(super) const MAX_DEPTH: usize = 4;
 const INT4_EQ: Oid = 96;
 const INT4_BTREE_OPS: Oid = 1978;
 
@@ -33,6 +37,7 @@ pub(super) struct Shape<'p> {
     filter: i16,
     value: i32,
     count: u16,
+    steps: usize,
 }
 
 fn var<'p>(n: Node<'p>, source: i32) -> Option<&'p Var<'p>> {
@@ -140,13 +145,15 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Option<Shape<'p>> {
     if filter.vartype != INT4OID || c.consttype != INT4OID || !c.constbyval || c.constlen != 4 || c.constisnull || plan.targetlist.is_nil() {
         return None;
     }
-    let s = Shape { tlist: &plan.targetlist, outer, inner, filter: filter.varattno, value: c.constvalue.as_i32(), count: count as u16 };
+    let mut s = Shape { tlist: &plan.targetlist, outer, inner, filter: filter.varattno, value: c.constvalue.as_i32(), count: count as u16, steps: 0 };
     for (i, n) in s.tlist.iter().enumerate() {
         let te = n.as_target_entry()?;
         if te.resjunk || te.resno as usize != i + 1 || te.resname.is_some_and(|name| name.len() >= gravity_program::program::NAME_LEN) {
             return None;
         }
-        s.column(te.expr)?;
+        let mut steps = 0;
+        s.project(te.expr, 0, &mut |_| steps += 1)?;
+        s.steps += steps;
         if out::cstring(te) {
             return None;
         }
@@ -158,15 +165,41 @@ enum Column {
     Outer(i16),
     Inner(i16),
     Constant(u64, bool),
+    TextCat(Oid),
 }
 
 impl Shape<'_> {
-    fn column(&self, n: Node<'_>) -> Option<Column> {
-        match n.as_var() {
-            Some(v) if v.varno == OUTER_VAR => Some(Column::Outer(self.outer.attribute(v)?)),
-            Some(v) if v.varno == INNER_VAR => Some(Column::Inner(self.inner.attribute(v)?)),
-            _ => n.as_const().map(|c| Column::Constant(c.constvalue.as_u64(), c.constisnull)),
-        }
+    // Emit both sides before their operator. A null on one side must not
+    // suppress evaluation of a nested concatenation on the other side.
+    fn project(&self, n: Node<'_>, depth: usize, emit: &mut impl FnMut(Column)) -> Option<()> {
+        let op = if let Some(v) = n.as_var() {
+            match v.varno {
+                OUTER_VAR => Column::Outer(self.outer.attribute(v)?),
+                INNER_VAR => Column::Inner(self.inner.attribute(v)?),
+                _ => return None,
+            }
+        } else if let Some(c) = n.as_const() {
+            Column::Constant(c.constvalue.as_u64(), c.constisnull)
+        } else {
+            if depth == MAX_DEPTH || n.node_tag() != NodeTag::T_OpExpr {
+                return None;
+            }
+            let op = n.as_op_expr()?;
+            if op.opno != TEXT_CONCAT || op.opfuncid != TEXTCAT || op.opretset
+                || op.opresulttype != TEXTOID || op.args.len() != 2
+            {
+                return None;
+            }
+            for arg in op.args.iter() {
+                if gravity_expr::nodes::func::expr_type(arg) != TEXTOID {
+                    return None;
+                }
+                self.project(arg, depth + 1, emit)?;
+            }
+            Column::TextCat(op.inputcollid)
+        };
+        emit(op);
+        Some(())
     }
 }
 
@@ -247,6 +280,7 @@ pub(super) struct Scan<'m> {
     key: Option<i32>,
     matched: bool,
     pub remaining: u16,
+    pub computed: bool,
 }
 
 impl<'m> Scan<'m> {
@@ -263,17 +297,18 @@ impl<'m> Scan<'m> {
         let outer = Side::new(mcx, outer, s.outer.key)?;
         let inner = Side::new(mcx, inner, s.inner.key)?;
         super::super::start_gates::plan_gates(p, None)?;
-        let mut columns = mcx::vec_with_capacity_in(mcx, s.tlist.len())?;
+        let mut columns = mcx::vec_with_capacity_in(mcx, s.steps)?;
         for n in s.tlist.iter() {
             let te = n.as_target_entry().expect("checked by shape");
-            columns.push(s.column(te.expr).expect("checked by shape"));
+            s.project(te.expr, 0, &mut |op| columns.push(op)).expect("checked by shape");
         }
         Ok(Some(Self {
+            computed: s.steps > s.tlist.len(),
             outer, inner, columns, filter: s.filter, value: s.value, started: false, key: None, matched: false, remaining: s.count,
         }))
     }
 
-    pub(super) fn next(&mut self, values: &mut PgVec<'_, u64>, nulls: &mut PgVec<'_, u8>) -> PgResult<bool> {
+    pub(super) fn next(&mut self, row: Mcx<'_>, values: &mut PgVec<'_, u64>, nulls: &mut PgVec<'_, u8>) -> PgResult<bool> {
         if self.remaining == 0 {
             cancelpoll::interrupts::check()?;
             return Ok(false);
@@ -315,6 +350,21 @@ impl<'m> Scan<'m> {
                 Column::Outer(_) => (0, true),
                 Column::Inner(att) => self.inner.value(att),
                 Column::Constant(d, null) => (d, null),
+                Column::TextCat(coll) => {
+                    let rhs = values.pop().expect("right argument");
+                    let lhs = values.pop().expect("left argument");
+                    let right_null = nulls.pop().expect("right null flag");
+                    let left_null = nulls.pop().expect("left null flag");
+                    if (left_null | right_null) != 0 {
+                        (0, true)
+                    } else {
+                        let mut f = fmgr_core::fmgr_info(TEXTCAT)?;
+                        let d = fmgr_core::function_call2_coll_in(
+                            &mut f, coll, row, Datum::from_u64(lhs), Datum::from_u64(rhs),
+                        )?;
+                        (d.as_u64(), false)
+                    }
+                }
             };
             values.push(d);
             nulls.push(u8::from(null));

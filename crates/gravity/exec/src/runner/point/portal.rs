@@ -509,16 +509,20 @@ pub(in crate::runner) fn step(portal: &Portal<'static>, token: u64, max_rows: i6
     Ok(Some(at_end.then(|| gravity_wire::completion(Cmd::Select, rows))))
 }
 
+fn page_row_context() -> mcx::MemoryContext {
+    let row = mcx::MemoryContext::new_bump("GravityPageRow");
+    row.set_owner(memledger::charge::context().0);
+    row
+}
+
 #[inline]
 fn send_page_row(wire: &mut gravity_wire::WireNode, scratch: &mut Option<mcx::MemoryContext>, row_values: &[u64], row_nulls: &[u8]) -> PgResult<()> {
     if !wire.try_send_page_row(row_values, row_nulls)? {
-        // A wide value or an output function uses per-row storage.
-        let row = scratch.get_or_insert_with(|| {
-            let row = mcx::MemoryContext::new_bump("GravityPageRow");
-            row.set_owner(memledger::charge::context().0);
-            row
-        });
+        let row = scratch.get_or_insert_with(page_row_context);
         wire.send_row_in(row_values, row_nulls, row.mcx())?;
+    }
+    // A computed value can also be sent by the direct encoder.
+    if let Some(row) = scratch {
         row.reset();
     }
     Ok(())
@@ -538,6 +542,11 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
         let mut isnull: PgVec<'_, u8> = PgVec::new_in(run);
         let direct = matches!(&b.body, Body::Probe(pr) if pr.page.is_some() && pr.projection.attrs.is_some());
         if !direct {
+            // A binary tree of depth d uses at most d extra stack slots.
+            let n = match &b.body {
+                Body::OneJoin(s) if s.computed => n + one_join::MAX_DEPTH,
+                _ => n,
+            };
             values.try_reserve_exact(n).map_err(|_| run.oom(n * 8))?;
             isnull.try_reserve_exact(n).map_err(|_| run.oom(n))?;
         }
@@ -610,13 +619,14 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                 }
             }
             Body::OneJoin(scan) => {
-                let mut scratch = None;
+                let mut scratch = scan.computed.then(page_row_context);
                 let mut rows = 0u64;
                 loop {
                     if max_rows > 0 && rows == max_rows as u64 {
                         return Ok((rows, false, scan.remaining == 0));
                     }
-                    if !scan.next(&mut values, &mut isnull)? {
+                    let row = scratch.as_ref().map_or(run, |s| s.mcx());
+                    if !scan.next(row, &mut values, &mut isnull)? {
                         return Ok((rows, true, true));
                     }
                     send_page_row(wire, &mut scratch, &values, &isnull)?;

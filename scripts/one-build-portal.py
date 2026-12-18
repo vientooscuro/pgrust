@@ -49,9 +49,28 @@ def check(db):
             assert rows(14, binary) == [(40, "x", "40", 14, 40, 7)]
             assert rows(17, binary) == []
 
+        def texts(key, binary=False):
+            labels = f"""select o.id, o.payload || '/' || i.txt, i.txt || o.payload,
+                         i.txt || '', i.txt || ('Ж' || o.payload)
+                         from {outer} o right join {inner} i on o.key = i.key
+                         where i.id = %s::int limit 3"""
+            return db.execute(labels, (key,), prepare=True, binary=binary).fetchall()
+
+        large = "xy" * 5100
+        for binary in (False, True):
+            assert texts(11, binary) == [
+                (i, f"{i}/" + large, large + str(i), large, large + "Ж" + str(i))
+                if i != 5 else (5, None, None, large, None) for i in (1, 5, 15)
+            ]
+            assert texts(12, binary) == [(None, None, None, "a", None)]
+            assert texts(13, binary) == [(None, None, None, None, None)]
+            assert texts(14, binary) == [(40, "40/x", "x40", "x", "xЖ40")]
+            assert texts(17, binary) == []
+
         db.execute("savepoint before_change")
         db.execute(f"update {inner} set key = 40 where id = 11")
         assert rows(11) == [match(40)]
+        assert texts(11) == [(40, "40/" + large, large + "40", large, large + "Ж40")]
         db.execute("rollback to before_change")
         assert rows(11) == [match(i) for i in (1, 5, 15)]
 
