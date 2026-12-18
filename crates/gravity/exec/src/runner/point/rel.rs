@@ -21,6 +21,18 @@ pub(super) fn table_refusal(heap: &Relation<'_>) -> Option<&'static str> {
     None
 }
 
+/// Decide before table_beginscan, which already counts a scan. These
+/// thresholds are only admission hints. A later extension cannot truncate
+/// the walk or force a retry after its first read.
+pub(super) fn small_walk(heap: &Relation<'_>) -> PgResult<bool> {
+    let buffers = bufmgr_seams::active_buffers_or(init_small::globals::NBuffers()).max(0) as u32;
+    let cap = 64.min(buffers / 4);
+    if heap.rd_rel.relpages > cap as i32 {
+        return Ok(false);
+    }
+    Ok(bufmgr_seams::relation_get_number_of_blocks_in_fork::call(heap, types_core::ForkNumber::MAIN_FORKNUM)? <= cap)
+}
+
 /// `index` is one of `heap`'s.
 pub(super) fn index_of(heap: &Relation<'_>, index: &Relation<'_>) -> bool {
     index.rd_index.as_ref().is_some_and(|f| f.indrelid == heap.rd_id)

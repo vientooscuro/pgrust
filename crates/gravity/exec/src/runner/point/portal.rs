@@ -1,7 +1,7 @@
 //! S0b: the extended protocol's UNNAMED portal over a FROM-less SELECT (S0a's childless Result, `nofrom::bare_result`),
 //! with no Gravity admission; S1x: over S1's point SELECT (`select::shape`: the planner's IndexScan over a unique btree,
 //! its keys constants or, in a generic plan, the portal's parameters), a bounded page over the same kind of index,
-//! or a bounded int4 equality on a small heap.
+//! a bounded int4 equality on a small heap, or a one-row hash build over small heaps.
 //! The plan is the plan cache's (custom or generic).
 //! A named portal keeps Gravity's road (SQL FETCH / CLOSE, PL refcursors, the AWAY machinery reach it).
 //! - Bind (hook C1, runner portal.rs `bind_owned`) is PortalStart + ExecutorStart: the snapshot registered on the
@@ -41,7 +41,7 @@ use super::nofrom::{bare_result, runs_sql, RUNS_SQL};
 use super::out::out_col;
 use super::run::with_run;
 use super::select::{self, Shape, Verdict};
-use super::{pkeep, probe, report, reporting, runtime_refusal, small, strict_error, POINT_BIT};
+use super::{one_join, pkeep, probe, report, reporting, runtime_refusal, small, strict_error, POINT_BIT};
 use crate::inputs::knobs::seam::{point_path, POINT_PATH_OFF, POINT_PATH_STRICT};
 
 mcx::bind!(BoundTy => Bound<'mcx>);
@@ -72,6 +72,7 @@ enum Body<'mcx> {
     NoFrom(PgVec<'mcx, PgBox<'mcx, execexpr::ExprState<'mcx>>>),
     /// S1x: the probe, from ExecInitIndexScan to ExecEndIndexScan.
     Probe(Probe<'mcx>),
+    OneJoin(one_join::Scan<'mcx>),
     /// S1x: a table or index S1 declines, or a key with no value (`select::relation_refusal`): nothing is served.
     Declined(&'static str),
 }
@@ -143,6 +144,7 @@ enum What {
     NoFrom(&'static NodeList<'static>),
     Probe(Shape<'static>),
     Heap(small::Shape<'static>),
+    OneJoin(one_join::Shape<'static>),
 }
 
 /// What a served portal runs: its own state (freed at the drop), or a kept probe (pkeep.rs, pgrust.point_portal_keep: given
@@ -188,7 +190,10 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     let what = match bare_result(pstmt) {
         Some(tlist) => What::NoFrom(tlist),
         None => match select::shape(pstmt) {
-            Verdict::Not => What::Heap(small::shape(pstmt)?),
+            Verdict::Not => match small::shape(pstmt) {
+                Some(s) => What::Heap(s),
+                None => What::OneJoin(one_join::shape(pstmt)?),
+            },
             Verdict::Declined(why) => return declined(why),
             Verdict::Take(s) => What::Probe(s),
         },
@@ -251,6 +256,10 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
             What::NoFrom(tlist) => build(mcx, pstmt, tlist, params),
             What::Probe(s) => build_probe(mcx, pstmt, &s, params, page),
             What::Heap(s) => build_heap(mcx, pstmt, &s, params, page),
+            What::OneJoin(s) => match one_join::Scan::begin(mcx, pstmt, &s)? {
+                Some(scan) => Ok(Bound { body: Body::OneJoin(scan), cols: scan_cols(mcx, s.tlist, None)?.0 }),
+                None => Ok(Bound { body: Body::Declined("hash build or heap"), cols: Columns::New(PgVec::new_in(mcx)) }),
+            },
         });
         let popped = snapmgr::PopActiveSnapshot();
         r.and_then(|s| popped.map(|()| s))
@@ -500,6 +509,21 @@ pub(in crate::runner) fn step(portal: &Portal<'static>, token: u64, max_rows: i6
     Ok(Some(at_end.then(|| gravity_wire::completion(Cmd::Select, rows))))
 }
 
+#[inline]
+fn send_page_row(wire: &mut gravity_wire::WireNode, scratch: &mut Option<mcx::MemoryContext>, row_values: &[u64], row_nulls: &[u8]) -> PgResult<()> {
+    if !wire.try_send_page_row(row_values, row_nulls)? {
+        // A wide value or an output function uses per-row storage.
+        let row = scratch.get_or_insert_with(|| {
+            let row = mcx::MemoryContext::new_bump("GravityPageRow");
+            row.set_owner(memledger::charge::context().0);
+            row
+        });
+        wire.send_row_in(row_values, row_nulls, row.mcx())?;
+        row.reset();
+    }
+    Ok(())
+}
+
 /// The Execute's rows in the portal's formats, each DataRow built in the run context, to `max_rows` (0: all); returns the
 /// rows sent, whether the portal is at its end (the Execute completes) and whether a later Execute has no row. S0b,
 /// ExecResult's projection: the entries in order (their results in the portal's context), one row. S1x, IndexNext: a fetch
@@ -568,16 +592,7 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                             select::project(pr.tlist, slot, &mut values, &mut isnull);
                             (&values[..], &isnull[..])
                         };
-                        if !wire.try_send_page_row(row_values, row_nulls)? {
-                            // A wide value or an output function uses per-row storage.
-                            let row = scratch.get_or_insert_with(|| {
-                                let row = mcx::MemoryContext::new_bump("GravityPageRow");
-                                row.set_owner(memledger::charge::context().0);
-                                row
-                            });
-                            wire.send_row_in(row_values, row_nulls, row.mcx())?;
-                            row.reset();
-                        }
+                        send_page_row(wire, &mut scratch, row_values, row_nulls)?;
                         *remaining -= 1;
                         rows += 1;
                     }
@@ -591,6 +606,20 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                     };
                     select::project(pr.tlist, slot, &mut values, &mut isnull);
                     wire.send_row_in(&values, &isnull, run)?;
+                    rows += 1;
+                }
+            }
+            Body::OneJoin(scan) => {
+                let mut scratch = None;
+                let mut rows = 0u64;
+                loop {
+                    if max_rows > 0 && rows == max_rows as u64 {
+                        return Ok((rows, false, scan.remaining == 0));
+                    }
+                    if !scan.next(&mut values, &mut isnull)? {
+                        return Ok((rows, true, true));
+                    }
+                    send_page_row(wire, &mut scratch, &values, &isnull)?;
                     rows += 1;
                 }
             }
