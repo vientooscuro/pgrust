@@ -1,6 +1,8 @@
 //! orclauses.c: extract single-relation restriction OR clauses from join OR
 //! clauses.
 
+mod lookup;
+
 use types_error::PgResult;
 use types_nodes::{Node, NodeList};
 use types_pathnodes::{RelId, RinfoId, JOIN_INNER, RELOPT_BASEREL};
@@ -26,6 +28,8 @@ pub fn extract_restriction_or_clauses<'mcx>(run: &mut PlannerRun<'mcx>) -> PgRes
             {
                 if let Some(orclause) = extract_or_clause(run, rid, rel)? {
                     consider_new_or_clause(run, rel, orclause, rid)?;
+                } else if let Some(restriction) = lookup::infer(run, rid, rel)? {
+                    consider_new_or_clause(run, rel, restriction, rid)?;
                 }
             }
         }
