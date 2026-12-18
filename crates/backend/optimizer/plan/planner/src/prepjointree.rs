@@ -10,6 +10,33 @@ use types_nodes::parsenodes::{Query, RTEKind, RangeTblEntry};
 use types_nodes::primnodes::{Aggref, FromExpr, TargetEntry, Var};
 use types_nodes::{Node, NodeTag};
 
+// Pull-up would copy a SubLink into both the output and a window
+// argument. Keep the existing projection so lag/lead can read its value
+// without repeating the correlated query for each window expression.
+fn window_reuses_subquery(parse: &Query<'_>, varno: i32, sub: &Query<'_>) -> PgResult<bool> {
+    if !parse.hasWindowFuncs || !sub.hasSubLinks {
+        return Ok(false);
+    }
+    let targets = || parse.targetList.iter().filter_map(|n| n.as_target_entry());
+    for f in targets().filter_map(|te| te.expr.as_window_func()) {
+        for v in f.args.iter().filter_map(|n| n.as_var()) {
+            if v.varlevelsup != 0 || v.varno != varno || v.varattno <= 0
+                || !targets().any(|te| !te.resjunk && te.expr.as_var().is_some_and(|other| {
+                    other.varlevelsup == 0 && other.varno == varno && other.varattno == v.varattno
+                }))
+            {
+                continue;
+            }
+            let Some(te) = sub.targetList.iter().filter_map(|n| n.as_target_entry())
+                .find(|te| !te.resjunk && te.resno == v.varattno) else { continue };
+            if crate::unnest::has_sublink(te.expr)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 // C recurses and mutates in place; here each pull-up rebuilds the jointree
 // functionally (replace the RangeTblRef, substitute Vars in every qual), so
 // the loop re-scans until no pullable subquery reference remains.
@@ -1091,6 +1118,9 @@ fn pull_up_simple_subquery<'mcx>(
     let rte = rte_node.as_range_tbl_entry().expect("rtable cell");
     let lateral = rte.lateral;
     let shared_sub = rte.subquery.expect("RTE_SUBQUERY has a subquery");
+    if containing_appendrel.is_none() && window_reuses_subquery(parse, varno, shared_sub)? {
+        return Ok(false);
+    }
     // Whether the subroot passes below have work to do: pullable RTEs
     // (preprocess_function_rtes / pull_up_subqueries) and relations with
     // virtual generated columns (expand_virtual_generated_columns,

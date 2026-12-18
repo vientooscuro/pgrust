@@ -708,7 +708,7 @@ fn lift_admits<'mcx>(mcx: Mcx<'mcx>, expr: Node<'mcx>) -> PgResult<bool> {
     Ok(w.ok && w.n > 0 && w.n <= 8)
 }
 
-fn has_sublink(node: Node<'_>) -> PgResult<bool> {
+pub(crate) fn has_sublink(node: Node<'_>) -> PgResult<bool> {
     struct W;
     impl<'m> nodes_core::NodeWalker<'m> for W {
         fn visit(&mut self, n: Node<'m>) -> PgResult<bool> {
