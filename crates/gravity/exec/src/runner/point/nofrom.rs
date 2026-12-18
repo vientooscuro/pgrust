@@ -191,7 +191,11 @@ fn pulled_up_result(p: &PlannedStmt<'_>) -> bool {
 }
 
 /// The target list of a childless Result, optionally under a non-trimming limit.
-pub(super) fn bare_result<'p>(p: &PlannedStmt<'p>) -> Option<&'p NodeList<'p>> {
+fn bare_result<'p>(p: &PlannedStmt<'p>) -> Option<&'p NodeList<'p>> {
+    bound_result(p, &[])
+}
+
+pub(super) fn bound_result<'p>(p: &PlannedStmt<'p>, params: &[types_portal::params::ParamExternData]) -> Option<&'p NodeList<'p>> {
     let plain = p.commandType == CmdType::CMD_SELECT && p.utilityStmt.is_none() && p.canSetTag && !p.hasReturning && !p.hasModifyingCTE;
     let empty = p.rowMarks.is_nil() && p.subplans.is_nil() && p.paramExecTypes.is_nil() && p.resultRelations.is_nil();
     let rtable = p.rtable.len() <= 1 && p.rtable.iter().all(|r| r.as_range_tbl_entry().is_some_and(|e| e.rtekind == RTEKind::RTE_RESULT));
@@ -202,7 +206,7 @@ pub(super) fn bare_result<'p>(p: &PlannedStmt<'p>) -> Option<&'p NodeList<'p>> {
     let r = match root.as_result() {
         Some(r) => r,
         None => {
-            let r = super::select::single_row_limit_child(root)?.as_result()?;
+            let r = super::select::single_row_limit_child(root, params)?.as_result()?;
             if p.parallelModeNeeded || !r.plan.targetlist.iter().all(|e| e.as_target_entry().is_some_and(|t| {
                 t.expr.as_const().is_some() || scalar_call(t.expr)
             })) {

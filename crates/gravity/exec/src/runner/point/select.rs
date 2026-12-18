@@ -45,16 +45,32 @@ pub(super) struct Shape<'p> {
 
 /// Caller proves the child can return at most one row. Only a fixed
 /// non-trimming limit with an unchanged output descriptor can be skipped.
-pub(super) fn single_row_limit_child<'p>(root: Node<'p>) -> Option<Node<'p>> {
-    fixed_limit(root).map(|(child, _)| child)
+pub(super) fn single_row_limit_child<'p>(root: Node<'p>, params: &[ParamExternData]) -> Option<Node<'p>> {
+    fixed_limit(root, params).map(|(child, _)| child)
 }
 
-pub(super) fn fixed_limit<'p>(root: Node<'p>) -> Option<(Node<'p>, i64)> {
+// Only the current Bind owns these values. A generic plan can serve different
+// page sizes and keys on every execution, even when its projection is kept.
+pub(super) fn bound_param(n: Node<'_>, typ: Oid, params: &[ParamExternData]) -> Option<datum::Datum> {
+    use types_nodes::primnodes::ParamKind;
+    use types_portal::params::PARAM_FLAG_CONST;
+
+    let p = n.as_param()?;
+    if p.paramkind != ParamKind::PARAM_EXTERN || p.paramtype != typ {
+        return None;
+    }
+    let slot = params.get(usize::try_from(p.paramid).ok()?.checked_sub(1)?)?;
+    (slot.ptype == typ && !slot.isnull && slot.pflags & PARAM_FLAG_CONST != 0).then_some(slot.value)
+}
+
+pub(super) fn fixed_limit<'p>(root: Node<'p>, params: &[ParamExternData]) -> Option<(Node<'p>, i64)> {
     let limit = root.as_limit()?;
     let plan = &limit.plan;
     let child = plan.lefttree?;
     let bound = |n: Node<'_>| {
-        let c = n.as_const()?;
+        let Some(c) = n.as_const() else {
+            return Some(bound_param(n, types_core::INT8OID, params)?.as_i64());
+        };
         (c.consttype == types_core::INT8OID && c.constbyval && c.constlen == 8 && !c.constisnull).then(|| c.constvalue.as_i64())
     };
     let count = bound(limit.limitCount?)?;
@@ -114,13 +130,13 @@ pub(super) fn plain_relation(p: &PlannedStmt<'_>, scan: &types_nodes::plannodes:
 }
 
 /// The statement-level and plan-level test, pointer checks only (the relations' own tests are `relation_refusal`).
-pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Verdict<'p> {
+pub(super) fn shape<'p>(p: &PlannedStmt<'p>, params: &[ParamExternData]) -> Verdict<'p> {
     let Some((scan, count)) = p.planTree.and_then(|root| {
         if let Some(s) = root.as_index_scan() {
             return Some((s, None));
         }
         let s = root.as_limit()?.plan.lefttree?.as_index_scan()?;
-        Some((s, Some(fixed_limit(root)?.1)))
+        Some((s, Some(fixed_limit(root, params)?.1)))
     }) else {
         return Verdict::Not;
     };
@@ -174,7 +190,7 @@ pub(super) fn relation_refusal(heap: &Relation<'_>, index: &Relation<'_>, s: &Sh
 /// Hook B for an index scan statement: `None` leaves it to Gravity, unchanged. `hit`: S5 served the plan from its memo
 /// slot, which keeps the run's pieces (keep.rs `ProbeKept`).
 pub(super) fn serve(pstmt: &PlannedStmt<'_>, dest: &mut DestReceiver<'_>, hit: Option<skip::Hit>) -> Option<PgResult<Option<QueryCompletion>>> {
-    let s = match shape(pstmt) {
+    let s = match shape(pstmt, &[]) {
         Verdict::Not => return None,
         Verdict::Declined(why) => return declined(why),
         Verdict::Take(s) if s.page.is_some() => return None,
@@ -369,7 +385,7 @@ mod tests {
         scan.indexqual = NodeList::make1(mcx, Node::mk(mcx, eq).unwrap()).unwrap();
         let scan = scan.seal();
         stmt.planTree = Some(scan);
-        assert!(matches!(shape(&stmt), Verdict::Take(_)));
+        assert!(matches!(shape(&stmt, &[]), Verdict::Take(_)));
         let mut takes = |n, offset, option, col, name| {
             let mut limit = Node::build::<Limit>(mcx).unwrap();
             limit.plan.lefttree = Some(scan);
@@ -378,7 +394,7 @@ mod tests {
             limit.limitOffset = offset;
             limit.limitOption = option;
             stmt.planTree = Some(limit.seal());
-            matches!(shape(&stmt), Verdict::Take(_))
+            matches!(shape(&stmt, &[]), Verdict::Take(_))
         };
         assert!(takes(count(50), None, LIMIT_OPTION_COUNT, 1, "v"));
         assert!(takes(count(1), Some(count(0)), LIMIT_OPTION_COUNT, 1, "v"));
@@ -390,6 +406,32 @@ mod tests {
         assert!(!takes(count(1), None, LIMIT_OPTION_WITH_TIES, 1, "v"));
         assert!(!takes(count(1), None, LIMIT_OPTION_COUNT, 2, "v"));
         assert!(!takes(count(1), None, LIMIT_OPTION_COUNT, 1, "other"));
+    }
+
+    #[test]
+    fn portal_limit_uses_the_current_bind_only() {
+        let ctx = gravity_driver::mem::root::context("BoundLimitTest", true);
+        let m = ctx.mcx();
+        let param = |id| Node::mk(m, Param { paramid: id, paramtype: INT8OID, ..Param::default() }).unwrap();
+        let mut limit = Node::build::<Limit>(m).unwrap();
+        limit.plan.lefttree = Some(Node::build::<types_nodes::plannodes::Result>(m).unwrap().seal());
+        limit.limitCount = Some(param(2));
+        limit.limitOffset = Some(param(1));
+        limit.limitOption = LIMIT_OPTION_COUNT;
+        let root = limit.seal();
+        let arg = |n| ParamExternData {
+            value: datum::Datum::from_i64(n), isnull: false,
+            pflags: types_portal::params::PARAM_FLAG_CONST, ptype: INT8OID,
+        };
+        let read = |args: &[ParamExternData]| fixed_limit(root, args).map(|(_, n)| n);
+        assert_eq!(read(&[arg(0), arg(1)]), Some(1));
+        assert_eq!(read(&[arg(0), arg(97)]), Some(97));
+        assert_eq!(read(&[arg(0)]), None);
+        assert_eq!(read(&[arg(2), arg(7)]), None);
+        for bad in [arg(0), arg(-1), ParamExternData { isnull: true, ..arg(9) },
+                    ParamExternData { ptype: INT4OID, ..arg(9) }, ParamExternData { pflags: 0, ..arg(9) }] {
+            assert_eq!(read(&[arg(0), bad]), None);
+        }
     }
 
     #[test]
@@ -421,7 +463,7 @@ mod tests {
             limit.limitOffset = off.map(num);
             limit.limitOption = option;
             stmt.planTree = Some(limit.seal());
-            matches!(shape(&stmt), Verdict::Take(_))
+            matches!(shape(&stmt, &[]), Verdict::Take(_))
         };
         assert!(takes(1, 50, None, false, LIMIT_OPTION_COUNT));
         assert!(takes(-1, 1, Some(0), false, LIMIT_OPTION_COUNT));

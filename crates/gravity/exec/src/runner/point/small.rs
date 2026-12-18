@@ -24,7 +24,7 @@ pub(super) struct Shape<'p> {
     key: Value<'p>,
 }
 
-pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Option<Shape<'p>> {
+pub(super) fn shape<'p>(p: &PlannedStmt<'p>, params: &[ParamExternData]) -> Option<Shape<'p>> {
     let root = p.planTree?;
     let scan = &root.as_limit()?.plan.lefttree?.as_seq_scan()?.scan;
     let plan = &scan.plan;
@@ -53,7 +53,7 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Option<Shape<'p>> {
         Some(_) => return None,
         None => Value::Param(arg.as_param().filter(|p| p.paramkind == ParamKind::PARAM_EXTERN && p.paramtype == INT4OID)?),
     };
-    let (_, count @ 1..=256) = select::fixed_limit(root)? else { return None };
+    let (_, count @ 1..=256) = select::fixed_limit(root, params)? else { return None };
     if !plan.targetlist.iter().all(|t| t.as_target_entry().is_some_and(select::entry)) {
         return None;
     }

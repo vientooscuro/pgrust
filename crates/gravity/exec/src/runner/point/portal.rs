@@ -1,4 +1,4 @@
-//! S0b: the extended protocol's UNNAMED portal over a FROM-less SELECT (S0a's childless Result, `nofrom::bare_result`),
+//! S0b: the extended protocol's UNNAMED portal over a FROM-less SELECT (S0a's childless Result, `nofrom::bound_result`),
 //! with no Gravity admission; S1x: over S1's point SELECT (`select::shape`: the planner's IndexScan over a unique btree,
 //! its keys constants or, in a generic plan, the portal's parameters), a bounded page over the same kind of index,
 //! a bounded int4 equality on a small heap, or a one-row hash build over small heaps.
@@ -37,7 +37,7 @@ use types_resowner::ResourceOwner;
 use types_scan::sdir::ScanDirection;
 use types_snapshot::SnapshotData;
 
-use super::nofrom::{bare_result, runs_sql, RUNS_SQL};
+use super::nofrom::{bound_result, runs_sql, RUNS_SQL};
 use super::out::out_col;
 use super::run::with_run;
 use super::select::{self, Shape, Verdict};
@@ -187,17 +187,24 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     }
     let stmts = plancache::CachedPlanStmtList(cplan);
     let [pstmt] = stmts else { return None };
-    let what = match bare_result(pstmt) {
-        Some(tlist) => What::NoFrom(tlist),
-        None => match select::shape(pstmt) {
-            Verdict::Not => match small::shape(pstmt) {
-                Some(s) => What::Heap(s),
-                None => What::OneJoin(one_join::shape(pstmt)?),
-            },
-            Verdict::Declined(why) => return declined(why),
-            Verdict::Take(s) => What::Probe(s),
+    let classify = |ps: &[ParamExternData]| match bound_result(pstmt, ps) {
+        Some(tlist) => Some(What::NoFrom(tlist)),
+        None => match select::shape(pstmt, ps) {
+            Verdict::Not => small::shape(pstmt, ps).map(What::Heap).or_else(|| one_join::shape(pstmt, ps).map(What::OneJoin)),
+            Verdict::Declined(why) => {
+                declined(why);
+                None
+            }
+            Verdict::Take(s) => Some(What::Probe(s)),
         },
     };
+    let what = if !params.is_null() && pstmt.planTree.is_some_and(|n| n.as_limit().is_some())
+        && !types_portal::params::is_fetch_hooked(params)
+    {
+        types_portal::params::with(params, classify)
+    } else {
+        classify(&[])
+    }?;
     // D4547: a FROM-less portal whose entries call a function that may run SQL is Gravity's in every mode (not strict's
     // error: S0a's hook A would not have built its plan either)
     if matches!(what, What::NoFrom(tl) if runs_sql(tl)) {
@@ -393,7 +400,7 @@ fn build<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, tlist: &'static
     states.try_reserve_exact(k).map_err(|_| mcx.oom(k * core::mem::size_of::<usize>()))?;
     cols.try_reserve_exact(k).map_err(|_| mcx.oom(k * core::mem::size_of::<OutCol>()))?;
     for t in tlist.iter() {
-        let te = t.as_target_entry().expect("checked by bare_result");
+        let te = t.as_target_entry().expect("checked by bound_result");
         cols.push(out_col(te)?);
         states.push(execexpr::exec_init_expr(mcx, Some(te.expr), bind)?.expect("a target entry has an expression"));
     }

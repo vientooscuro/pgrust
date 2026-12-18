@@ -12,6 +12,7 @@ use types_nodes::parsenodes::RTEKind;
 use types_nodes::plannodes::{PlannedStmt, Scan as Seq};
 use types_nodes::primnodes::{Var, INNER_VAR, OUTER_VAR};
 use types_nodes::{Node, NodeTag};
+use types_portal::params::ParamExternData;
 use types_rel::{NoLock, Relation, RELKIND_RELATION};
 use types_scan::sdir::ScanDirection;
 use types_slot::SlotData;
@@ -102,7 +103,7 @@ impl Input<'_> {
     }
 }
 
-pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Option<Shape<'p>> {
+pub(super) fn shape<'p>(p: &PlannedStmt<'p>, params: &[ParamExternData]) -> Option<Shape<'p>> {
     let root = p.planTree?;
     let limit = &root.as_limit()?.plan;
     let hj = limit.lefttree?.as_hash_join()?;
@@ -123,7 +124,7 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Option<Shape<'p>> {
     {
         return None;
     }
-    let (_, count @ 1..=256) = select::fixed_limit(root)? else { return None };
+    let (_, count @ 1..=256) = select::fixed_limit(root, params)? else { return None };
     let (a, b) = eq(&hj.hashclauses)?;
     let outer = input(p, left, OUTER_VAR, a, &hj.hashkeys)?;
     let inner = input(p, right, INNER_VAR, b, &hash.hashkeys)?;
@@ -141,11 +142,15 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Option<Shape<'p>> {
     }
     let (col, arg) = eq(&right.plan.qual)?;
     let filter = var(col, right.scanrelid as i32)?;
-    let c = arg.as_const()?;
-    if filter.vartype != INT4OID || c.consttype != INT4OID || !c.constbyval || c.constlen != 4 || c.constisnull || plan.targetlist.is_nil() {
+    let value = match arg.as_const() {
+        Some(c) if c.consttype == INT4OID && c.constbyval && c.constlen == 4 && !c.constisnull => c.constvalue,
+        Some(_) => return None,
+        None => select::bound_param(arg, INT4OID, params)?,
+    };
+    if filter.vartype != INT4OID || plan.targetlist.is_nil() {
         return None;
     }
-    let mut s = Shape { tlist: &plan.targetlist, outer, inner, filter: filter.varattno, value: c.constvalue.as_i32(), count: count as u16, steps: 0 };
+    let mut s = Shape { tlist: &plan.targetlist, outer, inner, filter: filter.varattno, value: value.as_i32(), count: count as u16, steps: 0 };
     for (i, n) in s.tlist.iter().enumerate() {
         let te = n.as_target_entry()?;
         if te.resjunk || te.resno as usize != i + 1 || te.resname.is_some_and(|name| name.len() >= gravity_program::program::NAME_LEN) {
