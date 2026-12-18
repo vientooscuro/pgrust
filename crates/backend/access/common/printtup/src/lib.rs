@@ -221,16 +221,31 @@ impl<'mcx> DrPrinttup<'mcx> {
 
     // C: printtup(); false never returned (C returns true unconditionally).
     pub fn receive_slot(&mut self, slot: &mut SlotData<'mcx>) -> PgResult<bool> {
-        {
-            let desc = slot
-                .base()
-                .tts_tupleDescriptor
-                .as_ref()
-                .expect("printtup: slot without descriptor");
-            let token = Rc::as_ptr(desc) as usize;
-            if self.attrinfo != token || self.nattrs != desc.natts {
-                self.prepare_info(desc, token, desc.natts)?;
-            }
+        let desc = slot
+            .base()
+            .tts_tupleDescriptor
+            .as_ref()
+            .expect("printtup: slot without descriptor");
+        self.prepare_row(desc)?;
+        exectuples::slot_getallattrs(slot);
+        let base = slot.base();
+        self.write_row(|i| (!base.tts_isnull[i]).then(|| base.tts_values[i]))
+    }
+
+    /// An already projected row, with the same lazy output setup as a slot.
+    pub fn receive_values(
+        &mut self,
+        desc: &Rc<TupleDescData<'_>>,
+        value: impl Fn(usize) -> Option<Datum>,
+    ) -> PgResult<bool> {
+        self.prepare_row(desc)?;
+        self.write_row(value)
+    }
+
+    fn prepare_row(&mut self, desc: &Rc<TupleDescData<'_>>) -> PgResult<()> {
+        let token = Rc::as_ptr(desc) as usize;
+        if self.attrinfo != token || self.nattrs != desc.natts {
+            self.prepare_info(desc, token, desc.natts)?;
         }
         // C's pq_sendcountedtext (printtup.c:362) consults the client encoding
         // on every call, so a client_encoding change between the rows of one
@@ -240,9 +255,10 @@ impl<'mcx> DrPrinttup<'mcx> {
         // it); the per-column output-function resolution stays hoisted in
         // prepare_info.
         self.conv_needed = mbutils_seams::server_to_client_conversion_needed::call();
-        exectuples::slot_getallattrs(slot);
+        Ok(())
+    }
 
-        let base = slot.base();
+    fn write_row(&mut self, value: impl Fn(usize) -> Option<Datum>) -> PgResult<bool> {
         let buf = self.buf.as_mut().expect("printtup before printtup_startup");
         let myinfo: &mut [PrinttupAttrInfo] = match &mut self.myinfo {
             Some(v) => &mut v[..],
@@ -255,11 +271,10 @@ impl<'mcx> DrPrinttup<'mcx> {
         pq_sendint16(buf, natts as u16)?;
 
         for i in 0..natts {
-            if base.tts_isnull[i] {
+            let Some(attr) = value(i) else {
                 pq_sendint32(buf, (-1i32) as u32)?;
                 continue;
-            }
-            let attr = base.tts_values[i];
+            };
             let thisState = &mut myinfo[i];
 
             if let (Some(into), false) = (thisState.into, self.conv_needed) {

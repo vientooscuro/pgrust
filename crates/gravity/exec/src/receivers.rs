@@ -91,6 +91,15 @@ impl DestSink {
             self.rows += 1;
             return Ok(true);
         }
+        // A PrintTup receiver reads a matching projection synchronously. Other
+        // receivers may retain or materialize their virtual slot.
+        if values.len() == self.desc.natts as usize && isnull.len() == values.len() {
+            if let DestReceiver::PrintTup(dr) = Self::dest_mut(&mut self.dest) {
+                let keep = dr.receive_values(&self.desc, |i| (isnull[i] == 0).then(|| datum::Datum::from_u64(values[i])))?;
+                self.rows += 1;
+                return Ok(keep);
+            }
+        }
         let (mcx, desc) = (self.mcx, &self.desc);
         let slot = self.slot.get_or_insert_with(|| Box::new(exectuples::make_tuple_table_slot(mcx, TupleSlotKind::Virtual, Some(desc.clone())))); // alloc: Exec
         exectuples::exec_clear_tuple(slot, mcx);

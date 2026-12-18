@@ -411,6 +411,39 @@ fn datarow_binary_and_mixed_formats() {
 }
 
 #[test]
+fn direct_values_match_slot_frames_and_share_attribute_resolution() {
+    let ctx = setup();
+    let mut text = int4_attr(2);
+    text.atttypid = TEXTOID;
+    text.attlen = -1;
+    text.attbyval = false;
+    let desc = make_desc(ctx.mcx(), vec![int4_attr(0), int4_attr(1), text]);
+    let values = [
+        (Datum::from_i32(-42), false),
+        (Datum::null(), true),
+        (Datum::from_usize(b"hello\0".as_ptr() as usize), false),
+    ];
+    let mut slot = make_slot(ctx.mcx(), Rc::clone(&desc), &values);
+    let mut dr = remote_receiver(ctx.mcx(), &[1, 0, 0]);
+    dr.startup(1, &desc).unwrap();
+    for convert in [false, true] {
+        CONVERT.with(|c| c.set(convert));
+        dr.receive_slot(&mut slot).unwrap();
+        assert!(dr.receive_values(&desc, |i| (!values[i].1).then_some(values[i].0)).unwrap());
+    }
+    let frames = sent();
+    assert_eq!(frames[1], frames[2]);
+    assert_eq!(frames[3], frames[4]);
+    assert_ne!(frames[2], frames[4]);
+    assert_eq!(FMGR_INFO_CALLS.with(|c| c.get()), 3);
+
+    let mut invalid = remote_receiver(ctx.mcx(), &[2, 0, 0]);
+    invalid.startup(1, &desc).unwrap();
+    let error = invalid.receive_values(&desc, |_| panic!("read before format validation")).unwrap_err();
+    assert_eq!(error.sqlstate(), ERRCODE_INVALID_PARAMETER_VALUE);
+}
+
+#[test]
 fn attr_info_prepared_once_per_descriptor() {
     let ctx = setup();
     let desc = int4_desc(ctx.mcx(), 2);
