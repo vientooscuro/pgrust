@@ -519,9 +519,15 @@ fn move_cell(c: &OwnerCell, t: &OwnerCell) -> OwnerRow {
         }
     }
     let r = OwnerRow { committed: c.committed.swap(0, Relaxed), reserved: c.reserved.swap(0, Relaxed), uses: c.uses.swap(0, Relaxed) };
-    t.committed.fetch_add(r.committed, Relaxed);
-    t.reserved.fetch_add(r.reserved, Relaxed);
-    t.uses.fetch_add(r.uses, Relaxed);
+    if r.committed != 0 {
+        t.committed.fetch_add(r.committed, Relaxed);
+    }
+    if r.reserved != 0 {
+        t.reserved.fetch_add(r.reserved, Relaxed);
+    }
+    if r.uses != 0 {
+        t.uses.fetch_add(r.uses, Relaxed);
+    }
     r
 }
 
