@@ -83,8 +83,15 @@ pub struct ReadStream<'mcx, D: Copy + Default = (), R: Deref<Target = RelationDa
 
     per_buffer_data: Vec<D>,
 
-    // Read operations that have been started but not waited for yet. Never
-    // reallocated after begin: in-flight IOs point at their op's io_return.
+    // New slots are initialized from these fields, not from an operation
+    // whose io_return may still be in use.
+    smgr: RelFileLocatorBackend,
+    persistence: u8,
+    forknum: ForkNumber,
+    strategy: BufferAccessStrategy,
+
+    // Reserve every slot up front: outstanding IO points into this vector.
+    // A fully cached walk needs only one initialized operation.
     ios: Vec<InProgressIO>,
     oldest_io_index: usize,
     next_io_index: usize,
@@ -215,10 +222,9 @@ fn read_stream_begin_impl<'mcx, D: Copy + Default, R: Deref<Target = RelationDat
     }
 
     let buffers = vec_with(queue_size + queue_overflow as usize, || InvalidBuffer)?;
-    let ios = vec_with(max_ios as usize, || InProgressIO {
-        buffer_index: 0,
-        op: ReadBuffersOperation::new(smgr, persistence, forknum, strategy.clone(), 0),
-    })?;
+    let mut ios = Vec::new();
+    ios.try_reserve_exact(max_ios as usize)
+        .map_err(|_| oom("ReadStream", max_ios as usize * core::mem::size_of::<InProgressIO>()))?;
     let per_buffer_data = if core::mem::size_of::<D>() == 0 {
         Vec::new()
     } else {
@@ -252,6 +258,10 @@ fn read_stream_begin_impl<'mcx, D: Copy + Default, R: Deref<Target = RelationDat
         pending_read_blocknum: InvalidBlockNumber,
         pending_read_nblocks: 0,
         per_buffer_data,
+        smgr,
+        persistence,
+        forknum,
+        strategy,
         ios,
         oldest_io_index: 0,
         next_io_index: 0,
@@ -344,6 +354,15 @@ impl<'mcx, D: Copy + Default, R: Deref<Target = RelationData<'mcx>>> ReadStream<
 
         let mut buffer_index = self.next_buffer_index;
         let io_index = self.next_io_index;
+        if io_index == self.ios.len() {
+            assert!(io_index < self.ios.capacity(), "read stream IO slots must not move");
+            self.ios.push(InProgressIO {
+                buffer_index: 0,
+                op: ReadBuffersOperation::new(
+                    self.smgr, self.persistence, self.forknum, self.strategy.clone(), 0,
+                ),
+            });
+        }
         while self.initialized_buffers < buffer_index + nblocks as usize {
             self.buffers[self.initialized_buffers] = InvalidBuffer;
             self.initialized_buffers += 1;
@@ -634,11 +653,12 @@ impl<'mcx, D: Copy + Default, R: Deref<Target = RelationData<'mcx>>> ReadStream<
     where
         F: FnMut(&mut D) -> PgResult<BlockNumber>,
     {
-        let strategy = self.ios[0].op.strategy.clone();
+        let strategy = self.strategy.clone();
         Ok((self.get_block(cb, None)?, strategy))
     }
 
     pub fn clear_strategy(&mut self) {
+        self.strategy = None;
         for io in self.ios.iter_mut() {
             io.op.strategy = None;
         }

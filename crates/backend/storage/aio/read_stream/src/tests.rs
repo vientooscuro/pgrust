@@ -19,6 +19,7 @@ struct Fake {
     resident: HashSet<BlockNumber>,
     busy: HashSet<BlockNumber>,
     ios: Vec<(BlockNumber, i32)>,
+    pending: HashMap<usize, (BlockNumber, i32)>,
     waits: u32,
     advice: u32,
     max_pins_seen: i32,
@@ -85,6 +86,8 @@ fn fake_start(
         op.blocknum = blocknum;
         op.nblocks = actual as i16;
         op.nblocks_done = 0;
+        let address = std::ptr::addr_of!(op.io_return) as usize;
+        assert!(f.pending.insert(address, (blocknum, actual)).is_none());
         f.ios.push((blocknum, actual));
         Ok(true)
     })
@@ -105,6 +108,8 @@ fn install() {
         });
         bufmgr_seams::wait_read_buffers::set(|op, _rel| {
             with(|f| {
+                let address = std::ptr::addr_of!(op.io_return) as usize;
+                assert_eq!(f.pending.remove(&address), Some((op.blocknum, op.nblocks as i32)));
                 f.waits += 1;
                 for i in 0..op.nblocks as BlockNumber {
                     f.resident.insert(op.blocknum + i);
@@ -201,6 +206,70 @@ fn drain<D: Copy + Default>(stream: &mut ReadStream<'_, D>, blocks: &[BlockNumbe
         bufmgr_seams::release_buffer::call(b).unwrap();
     }
     out
+}
+
+#[test]
+fn cached_reads_initialize_one_io_then_grow_in_place() {
+    use std::{cell::RefCell, rc::Rc};
+    use types_storage::buf::{BufferAccessStrategyData, BufferAccessStrategyType};
+    let hits: Vec<_> = (0..8).collect();
+    let _g = setup(16, 4, &hits);
+    let strategy = Rc::new(RefCell::new(BufferAccessStrategyData {
+        btype: BufferAccessStrategyType::BasBulkread,
+        nbuffers: 4,
+        current: 0,
+        buffers: vec![InvalidBuffer; 4],
+    }));
+    let cx = mcx::MemoryContext::new_wholesale("read stream test");
+    let mut s = read_stream_begin_smgr_relation::<()>(
+        cx.mcx(),
+        READ_STREAM_DEFAULT,
+        Some(strategy.clone()),
+        smgr(),
+        types_core::RELPERSISTENCE_PERMANENT,
+        ForkNumber::MAIN_FORKNUM,
+    ).unwrap();
+    let base = s.ios.as_ptr();
+    assert!(s.ios.capacity() >= 16);
+    assert_eq!(drain(&mut s, &hits), hits);
+    assert_eq!(s.ios.len(), 1);
+    assert!(s.ios[0].op.strategy.is_some());
+
+    s.reset().unwrap();
+    s.clear_strategy();
+    assert_eq!(Rc::strong_count(&strategy), 1);
+    let misses: Vec<_> = (0..72).map(|b| 100 + 3 * b).collect();
+    assert_eq!(drain(&mut s, &misses), misses);
+    assert_eq!(s.ios.len(), 16);
+    assert_eq!(s.ios.as_ptr(), base);
+    assert!(s.ios.iter().all(|io| io.op.strategy.is_none()));
+    assert!(with(|f| f.pending.is_empty()));
+    s.end().unwrap();
+    assert_no_pins();
+}
+
+#[test]
+fn cached_fast_path_can_start_io_and_wrap_the_queue() {
+    let _g = setup(3, 2, &[0, 1, 2]);
+    let mut s = begin::<()>(READ_STREAM_SEQUENTIAL);
+    let mut it = (0..24).into_iter();
+    let mut cb = |_: &mut ()| Ok(it.next().unwrap_or(InvalidBlockNumber));
+    for i in 0..24 {
+        let b = s.next_buffer(&mut cb).unwrap();
+        assert_eq!(b, i + 1);
+        bufmgr_seams::release_buffer::call(b).unwrap();
+        if i == 0 {
+            assert!(s.fast_path);
+        } else if i == 2 {
+            assert_eq!(s.ios_in_progress, 1);
+            assert_eq!(s.ios.len(), 1);
+        }
+    }
+    assert_eq!(s.next_buffer(&mut cb).unwrap(), InvalidBuffer);
+    assert_eq!(s.ios.len(), 3);
+    assert!(with(|f| f.pending.is_empty()));
+    s.end().unwrap();
+    assert_no_pins();
 }
 
 #[test]
@@ -433,6 +502,7 @@ fn callback_error_leaves_batch_mode_and_end_drains() {
     assert!(!IN_BATCH.load(Ordering::Relaxed), "the failed look-ahead left batch mode on");
     assert!(s.state().1 > 0);
     s.end().unwrap();
+    assert!(with(|f| f.pending.is_empty()));
     assert_no_pins();
 }
 
