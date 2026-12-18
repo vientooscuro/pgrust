@@ -7,6 +7,8 @@
 //! For an inner join supplying several values of k, probe with the
 //! selected set instead. The join still matches each row to its own k.
 
+pub(super) mod hierarchy;
+
 use mcx::Mcx;
 use types_core::{Oid, BTREE_AM_OID, INT2OID, INT4OID, INT8OID};
 use types_error::PgResult;
@@ -45,9 +47,8 @@ fn safe_key(run: &PlannerRun<'_>, value: Node<'_>) -> bool {
         })))
 }
 
-// Stay on the preserved spine. A key from a different join or the nullable
-// side of another outer join cannot serve as a base-table restriction.
-fn link<'a>(mut item: Node<'a>, left: i32, right: i32) -> Option<(Node<'a>, Node<'a>, &'a OpExpr<'a>)> {
+// Follow only direct equalities on the preserved spine.
+fn foreign_key<'a>(mut item: Node<'a>, right: i32) -> Option<(Node<'a>, Node<'a>, &'a OpExpr<'a>)> {
     while let Some(j) = item.as_join_expr() {
         if !matches!(j.jointype, JoinType::JOIN_LEFT | JoinType::JOIN_INNER) {
             return None;
@@ -62,9 +63,7 @@ fn link<'a>(mut item: Node<'a>, left: i32, right: i32) -> Option<(Node<'a>, Node
             if column(fk)?.varno == right {
                 core::mem::swap(&mut fk, &mut id);
             }
-            if column(fk)?.varno != left || column(id)?.varno != right
-                || !column(fk)?.varnullingrels.is_empty()
-            {
+            if column(fk)?.varno == right || column(id)?.varno != right {
                 return None;
             }
             return Some((fk, id, eq));
@@ -72,6 +71,13 @@ fn link<'a>(mut item: Node<'a>, left: i32, right: i32) -> Option<(Node<'a>, Node
         item = j.larg;
     }
     None
+}
+
+// The driver itself must not be null-extended.
+fn link<'a>(item: Node<'a>, left: i32, right: i32) -> Option<(Node<'a>, Node<'a>, &'a OpExpr<'a>)> {
+    let pair = foreign_key(item, right)?;
+    let fk = column(pair.0)?;
+    (fk.varno == left && fk.varnullingrels.is_empty()).then_some(pair)
 }
 
 fn plain_table(rte: &RangeTblEntry<'_>) -> bool {
@@ -88,7 +94,7 @@ fn indexed(run: &PlannerRun<'_>, rel: RelId, attno: i16) -> bool {
 fn local_col<'a>(mcx: Mcx<'a>, v: &Var<'a>) -> PgResult<Node<'a>> {
     Node::mk(mcx, Var {
         varno: 1, varnosyn: 1, varattno: v.varattno, varattnosyn: v.varattno,
-        vartype: v.vartype, vartypmod: v.vartypmod, ..Default::default()
+        vartype: v.vartype, vartypmod: v.vartypmod, varcollid: v.varcollid, ..Default::default()
     })
 }
 
@@ -150,20 +156,25 @@ fn key_source<'a>(
     Ok(None)
 }
 
+fn eligible(run: &PlannerRun<'_>, rid: RinfoId) -> bool {
+    let q = run.parse();
+    let ri = run.root.rinfo(rid);
+    q.commandType == CmdType::CMD_SELECT && (q.hasAggs || !q.groupClause.is_nil())
+        && ri.is_pushed_down && ri.security_level == 0 && !q.hasRowSecurity
+        && q.rowMarks.is_nil() && run.root.plan_params.is_empty()
+        && crate::costsize::gucs::enable_bitmapscan()
+}
+
 pub(super) fn infer<'a>(
     run: &mut PlannerRun<'a>,
     rid: RinfoId,
     rel: RelId,
 ) -> PgResult<Option<Node<'a>>> {
-    let q = run.parse();
-    let ri = run.root.rinfo(rid);
-    if q.commandType != CmdType::CMD_SELECT || (!q.hasAggs && q.groupClause.is_nil())
-        || !ri.is_pushed_down || ri.security_level != 0 || q.hasRowSecurity
-        || !q.rowMarks.is_nil() || !run.root.plan_params.is_empty()
-        || !crate::costsize::gucs::enable_bitmapscan()
-    {
+    if !eligible(run, rid) {
         return Ok(None);
     }
+    let q = run.parse();
+    let ri = run.root.rinfo(rid);
     let clause = *run.root.expr_node(ri.clause);
     let args = &clause.as_bool_expr().expect("OR clause").args;
     if args.len() != 2 {

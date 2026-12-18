@@ -23,9 +23,15 @@ pub fn extract_restriction_or_clauses<'mcx>(run: &mut PlannerRun<'mcx>) -> PgRes
         let joininfo = crate::relnode::pgvec_clone_shallow(run.mcx, &run.root.rel(rel).joininfo);
         for &rid in joininfo.iter() {
             let clause = *run.root.expr_node(run.root.rinfo(rid).clause);
-            if clauses::is_orclause(clause)
-                && crate::indxpath::join_clause_is_movable_to(run, rid, rel)
-            {
+            if !clauses::is_orclause(clause) {
+                continue;
+            }
+            // Neither nullable lookup can be filtered on its own. A
+            // derived condition can still restrict their common driver.
+            if let Some((driver, restriction)) = lookup::hierarchy::infer(run, rid, rel)? {
+                consider_new_or_clause(run, driver, restriction, rid)?;
+            }
+            if crate::indxpath::join_clause_is_movable_to(run, rid, rel) {
                 if let Some(orclause) = extract_or_clause(run, rid, rel)? {
                     consider_new_or_clause(run, rel, orclause, rid)?;
                 } else if let Some(restriction) = lookup::infer(run, rid, rel)? {
