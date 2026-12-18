@@ -357,13 +357,22 @@ pub(crate) fn pulled_arm(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// LIMIT's check held), so a union it may take keeps its form.
 pub(crate) fn arms_read(gx: &Gx<'_, '_>, e: usize) -> bool {
     let ps = gx.pipelines();
-    if !gx.graph.partial || e >= ps.len() || crate::pipes::inner_union(gx, e).is_some() || pulled(gx, e) || refill_of(gx, e).is_some() {
+    if !gx.graph.partial && !crate::ops::ctescan::lower::is_cte(gx, e) {
+        return false;
+    }
+    if e >= ps.len() || crate::pipes::inner_union(gx, e).is_some() || pulled(gx, e) || refill_of(gx, e).is_some() {
         return false;
     }
     let Some((slot, _)) = union_of(&ps[e]) else { return false };
     let feeds = crate::rerun::union_join_arms::feeds(gx, e, slot);
     let rerun = gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(e as u16)));
     if feeds.is_empty() || rerun || held(gx, slot, e, &feeds) || union_prune(&ps[e]).is_some_and(|(d, children)| d.exec || feeds.len() != children as usize) {
+        return false;
+    }
+    if union_prune(&ps[e]).is_none() && crate::rerun::inner_arms::cte_feeds(gx, e, &feeds) {
+        return true;
+    }
+    if !gx.graph.partial {
         return false;
     }
     // the emit's rows leave as they are made: at the root, through a CTE's store its pull fills, or (b) into the partition
@@ -529,7 +538,7 @@ fn admit(gx: &Gx<'_, '_>, arena: ArenaRef, k: usize, slot: Option<u8>, node: i32
     }
     let feeds = crate::rerun::union_join_arms::feeds(gx, emit, slot);
     // G2(e), S1u: the Material's reader pulls the arms as PostgreSQL's Material pulls its Append (no arm runs ahead)
-    if pulled(gx, emit) {
+    if pulled(gx, emit) || (crate::ops::ctescan::lower::is_cte(gx, emit) && arms_read(gx, emit)) {
         return (emit, feeds, false);
     }
     // an initial pruning (PostgreSQL's ExecInitAppend, decided once per execution) leaves whole children out: with one

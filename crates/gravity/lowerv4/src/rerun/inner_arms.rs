@@ -282,7 +282,13 @@ fn nest_prune(px: &mut Px<'_, '_>, ik: usize, d: &PruneDesc<'_>, n: usize, node:
 pub(crate) fn pulled<'g>(px: &mut Px<'g, '_>, ik: usize, feeds: &[usize], skips: PgVec<'_, Option<(u16, u32)>>, late: Option<&PruneDesc<'_>>, node: i32) -> PgBox<'g, dyn SourceMech + 'g> {
     let gx = px.gx;
     let mcx = px.mcx();
-    let cols: PgVec<'_, &NodeList<'_>> = feeds.iter().map(|&f| admit_arm(gx, f, node, false)).collect_in(mcx);
+    let cte = crate::ops::ctescan::lower::is_cte(gx, ik);
+    let cols: PgVec<'_, &NodeList<'_>> = feeds.iter().map(|&f| {
+        if cte && cte_arm(gx, f) {
+            return cte_cols(gx, f).unwrap_or_else(|| shape(node, UNION_ARM_BEYOND_FORMS));
+        }
+        admit_arm(gx, f, node, false)
+    }).collect_in(mcx);
     let tfs = types(gx, node, cols[0]);
     if cols[1..].iter().any(|c| types(gx, node, c).iter().map(|t| t.typid).ne(tfs.iter().map(|t| t.typid))) {
         shape(node, UNION_ARM_BEYOND_FORMS);
@@ -326,6 +332,53 @@ fn once(gx: &Gx<'_, '_>, q: usize) -> bool {
 pub(crate) fn cte_arm(gx: &Gx<'_, '_>, f: usize) -> bool {
     let Source::Breaker { slot } = gx.pipelines()[f].source else { return false };
     gx.life_of(f, slot).is_some_and(|l| gx.graph.init_plans.iter().any(|i| i.pipeline == l.0 && matches!(i.link, SubLink::Cte)) && once(gx, l.0 as usize))
+}
+
+/// A CTE arm can drive a lateral table function one row at a time. Its
+/// inner has no breaker or position that a second maker would redeclare.
+/// Gates run when this arm is opened, before the first call.
+fn cte_cols<'p>(gx: &Gx<'_, 'p>, f: usize) -> Option<&'p NodeList<'p>> {
+    let p = &gx.pipelines()[f];
+    let (Op::Append(AppendDesc::Feed { .. }), body) = p.ops.split_last()? else { return None };
+    let Some(Op::Project(cols)) = body.last() else { return None };
+    if !cte_arm(gx, f) || !once(gx, f) {
+        return None;
+    }
+    let mut nested = false;
+    for op in body {
+        match op {
+            Op::Filter(_) | Op::Project(_) | Op::Gate(_) => {}
+            Op::Join(JoinDesc::Nest { jointype: types_nodes::jointype::JoinType::JOIN_INNER, inner, params, .. })
+                if !nested && !params.is_nil() && matches!(inner.source, Source::Const)
+                    && inner.desc.consumes.is_empty()
+                    && matches!(inner.ops.first(), Some(Op::Srf(d)) if matches!(d.place, SrfPlace::From { .. }))
+                    && inner.ops[1..].iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_))) => {
+                nested = true;
+            }
+            _ => return None,
+        }
+    }
+    Some(*cols)
+}
+
+/// Only one-shot, unpruned CTE unions. A store shared by several
+/// readers still owns a single cursor over the ordered arms.
+pub(crate) fn cte_feeds(gx: &Gx<'_, '_>, e: usize, feeds: &[usize]) -> bool {
+    if !crate::ops::ctescan::lower::is_cte(gx, e) || !once(gx, e)
+        || gx.pipelines().iter().any(crate::rerun::inner_arms_index::writes)
+        || !feeds.iter().any(|&f| cte_arm(gx, f))
+    {
+        return false;
+    }
+    let mut types = feeds.iter().map(|&f| {
+        if cte_arm(gx, f) {
+            column_types(gx, cte_cols(gx, f)?)
+        } else {
+            arm_fits(gx, f)
+        }
+    });
+    let Some(Some(first)) = types.next() else { return false };
+    types.all(|t| t.as_ref() == Some(&first))
 }
 
 /// D3789 x D3782: feed `f` is a CteScan arm (`cte_arm`) whose ops S2b streams (`arm_body`, with its hashed probes).
@@ -402,6 +455,10 @@ pub(crate) fn arm_fits<'g>(gx: &Gx<'g, '_>, f: usize) -> Option<PgVec<'g, u32>> 
     if !src || !crate::rerun::inner_arms_index::lone_range(gx, &p.source) || gx.pipelines().iter().any(crate::rerun::inner_arms_index::writes) {
         return None;
     }
+    column_types(gx, cols)
+}
+
+fn column_types<'g>(gx: &Gx<'g, '_>, cols: &NodeList<'_>) -> Option<PgVec<'g, u32>> {
     let mut out = PgVec::new_in(gx.mcx);
     for (i, n) in cols.iter().enumerate() {
         let te = n.as_target_entry().filter(|te| te.resno as usize == i + 1)?;
