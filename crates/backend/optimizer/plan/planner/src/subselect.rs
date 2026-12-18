@@ -916,6 +916,7 @@ pub fn ss_process_sublinks<'mcx>(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LookupKey {
     Column(types_core::Oid, i16),
+    Cte(i16),
     Count(types_core::Oid, usize),
 }
 
@@ -940,10 +941,38 @@ fn column_lookup(sl: &SubLink<'_>) -> Option<LookupKey> {
         return None;
     }
     let r = q.rtable.nth(0).as_range_tbl_entry()?;
+    if r.rtekind == RTEKind::RTE_CTE {
+        return cte_column(sl).map(LookupKey::Cte);
+    }
     let v = q.targetList.nth(0).as_target_entry()?.expr.as_var()?;
     (r.rtekind == RTEKind::RTE_RELATION && r.relkind == b'r'
         && r.tablesample.is_none() && r.securityQuals.is_nil() && v.varlevelsup == 0)
         .then_some(LookupKey::Column(r.relid, v.varattno))
+}
+
+// A bare column read from the same CTE sees a single shared producer.
+// Full Query equality below also checks the name and nesting level.
+fn cte_column(sl: &SubLink<'_>) -> Option<i16> {
+    let q = sl.subselect.as_query()?;
+    if sl.subLinkType != SubLinkType::EXPR_SUBLINK || sl.testexpr.is_some()
+        || q.commandType != types_nodes::CmdType::CMD_SELECT
+        || q.hasAggs || q.hasSubLinks || q.hasTargetSRFs || q.hasWindowFuncs
+        || q.hasModifyingCTE || q.hasForUpdate || q.hasRowSecurity
+        || q.rtable.len() != 1 || q.targetList.len() != 1
+        || !q.rowMarks.is_nil() || !q.cteList.is_nil() || !q.groupClause.is_nil()
+        || !q.groupingSets.is_nil() || q.havingQual.is_some() || q.setOperations.is_some()
+        || q.limitOffset.is_some() || q.limitCount.is_some()
+        || !q.sortClause.is_nil() || !q.distinctClause.is_nil()
+        || q.jointree.is_none_or(|j| j.quals.is_some() || j.fromlist.len() != 1)
+    {
+        return None;
+    }
+    let r = q.rtable.nth(0).as_range_tbl_entry().expect("CTE input");
+    let te = q.targetList.nth(0).as_target_entry().expect("scalar column");
+    let v = te.expr.as_var()?;
+    (r.rtekind == RTEKind::RTE_CTE && r.ctelevelsup > 0 && !r.self_reference
+        && !r.lateral && r.securityQuals.is_nil() && !r.security_barrier
+        && v.varlevelsup == 0 && v.varno == 1 && v.varattno > 0).then_some(v.varattno)
 }
 
 // A count over ordinary tables may use a scalar column of an enclosing
@@ -954,25 +983,7 @@ struct UnsafeCountInput;
 impl<'m> NodeWalker<'m> for UnsafeCountInput {
     fn visit(&mut self, n: Node<'m>) -> PgResult<bool> {
         if let Some(sl) = n.as_sub_link() {
-            let Some(q) = sl.subselect.as_query() else { return Ok(true) };
-            if sl.subLinkType != SubLinkType::EXPR_SUBLINK || sl.testexpr.is_some()
-                || q.commandType != types_nodes::CmdType::CMD_SELECT
-                || q.hasAggs || q.hasSubLinks || q.hasTargetSRFs || q.hasWindowFuncs
-                || q.hasModifyingCTE || q.hasForUpdate || q.hasRowSecurity
-                || q.rtable.len() != 1 || q.targetList.len() != 1
-                || !q.rowMarks.is_nil() || !q.cteList.is_nil() || !q.groupClause.is_nil()
-                || !q.groupingSets.is_nil() || q.havingQual.is_some() || q.setOperations.is_some()
-                || q.limitOffset.is_some() || q.limitCount.is_some()
-                || !q.sortClause.is_nil() || !q.distinctClause.is_nil()
-                || q.jointree.is_none_or(|j| j.quals.is_some() || j.fromlist.len() != 1)
-            {
-                return Ok(true);
-            }
-            let r = q.rtable.nth(0).as_range_tbl_entry().expect("CTE input");
-            let te = q.targetList.nth(0).as_target_entry().expect("scalar column");
-            return Ok(r.rtekind != RTEKind::RTE_CTE || r.ctelevelsup == 0 || r.self_reference
-                || r.lateral || !r.securityQuals.is_nil() || r.security_barrier
-                || te.expr.as_var().is_none_or(|v| v.varlevelsup != 0 || v.varno != 1 || v.varattno <= 0));
+            return Ok(cte_column(sl).is_none());
         }
         if n.as_var().is_some_and(|v| v.varlevelsup != 0)
             || n.as_param().is_some_and(|p| p.paramkind != ParamKind::PARAM_EXTERN)
