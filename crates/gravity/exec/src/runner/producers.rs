@@ -73,6 +73,12 @@ impl Producers {
         self.lease.reservation()
     }
 
+    /// Include every producer and nested section. Late claims can narrow these
+    /// widths, so the current width of a not-yet-started section is not enough.
+    pub(crate) fn widths(&self) -> gravity_driver::Widths<'_> {
+        gravity_driver::Widths::Planned(&self.plan.widths)
+    }
+
     /// D3377 (D2701's soft rewind of an Append's arms): the emits from the execution's next pipeline on that a protocol
     /// pruned whole for this run (D2584), marked again after the rewind cleared their marks (driver `Entry::rewind_emit`):
     /// PostgreSQL's rescan of the Append with no param changed keeps its valid subplans.

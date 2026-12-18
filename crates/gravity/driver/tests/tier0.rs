@@ -119,6 +119,38 @@ fn a_parallel_eligible_pipeline_this_execution_runs_serial_interprets_its_first_
 }
 
 #[test]
+fn pull_open_uses_the_prepared_width_of_every_pipeline() {
+    // A nested producer can start a section even when the emit runs on the leader.
+    for (first, next, rows, promote) in [
+        (&[0, 0][..], &[0, 0][..], 10, false),
+        (&[0, 0], &[4, 0], 10, false),
+        (&[4, 0], &[0, 0], 10, true),
+        (&[0, 4], &[0, 0], 10, true),
+        (&[0], &[0, 0], 10, true),
+        (&[0, 0], &[0, 0], 101, true),
+    ] {
+        let pipelines = [rows, 1].map(|n| {
+            let code = Code::tiered(Code::hand(k_interp), 100, Box::new(|| Ok(Code::hand(k_compiled))));
+            (Pipeline::eligible(-1, End::Sink, n), code)
+        });
+        let layout = Layout { nsites: 0, out_natts: 0, out_rows: 1, scratch_bytes: 0, exec_bytes: 0 };
+        let program = Arc::new(Program::with_pipelines(layout, &[], &[], WritePlan::SELECT, pipelines));
+        let mut entry = Entry::new(4);
+        let mut derive = FakeDerive::new([no_rows; 4]);
+        let flag = AtomicU8::new(0);
+        let mut pull = gravity_driver::PullAdapter::new(0, 1);
+        for (attempt, widths) in [first, next].into_iter().enumerate() {
+            pull.open_at(&mut entry, None, &program, &mut derive, parts(&[], &NULLS, &flag), lease(Grant::of(8 << 20)), Widths::Planned(widths)).unwrap();
+            for i in 0..2 {
+                let tier = program.code_of(i).tier0().unwrap();
+                assert_eq!(tier.promoted(), promote || attempt > 0, "widths={widths:?} rows={rows} attempt={attempt} pipeline={i}");
+            }
+            pull.close(&mut entry, true);
+        }
+    }
+}
+
+#[test]
 fn a_parallel_eligible_pipeline_run_wide_or_over_the_cap_compiles_first() {
     for (i, (rows, w)) in [(1, Widths::Planned(&[4])), (101, Widths::Planned(&[0])), (101, Widths::Serial), (1, Widths::Planned(&[]))].into_iter().enumerate() {
         let (p, ups) = program(rows, true, 100, true);

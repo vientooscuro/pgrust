@@ -346,7 +346,8 @@ impl Serve {
         let key = if s.ident || s.completion { s.key } else { crate::runner::park_key(s.mcx(), &s.a).or(s.key) };
         let run = &mut s.run;
         let lease = s.producers.as_deref().map_or_else(|| crate::runner::unadmitted(1), |p| p.reservation());
-        run.open(entry, key, &s.a.program, &mut s.a.registry, parts, lease).map_err(glue::pg_error)?;
+        let widths = s.producers.as_deref().map_or(gravity_driver::Widths::Declared, |p| p.widths());
+        run.open_at(entry, key, &s.a.program, &mut s.a.registry, parts, lease, widths).map_err(glue::pg_error)?;
         self.bind_runs(params);
         if self.producers.is_some() {
             self.run.set_external_producers(true);

@@ -4,7 +4,7 @@ use gravity_abi::Datum;
 use gravity_program::{PlanKey, Program};
 
 use crate::binding::{Binding, BindingParts};
-use crate::entry::{Entry, Exec, ExecState, Step};
+use crate::entry::{Entry, Exec, ExecState, Step, Widths};
 use crate::mem::budget;
 use crate::node::{Call, Derive};
 use crate::sink::{BorrowedBatch, Flow, Sink};
@@ -235,11 +235,16 @@ impl<'a> PullAdapter<'a> {
     }
 
     pub fn open(&mut self, entry: &mut Entry, key: Option<PlanKey>, program: &Arc<Program>, derive: &mut dyn Derive, parts: BindingParts<'a>, lease: std::rc::Rc<crate::mem::grant::Reservation>) -> Result<()> {
+        self.open_at(entry, key, program, derive, parts, lease, Widths::Declared)
+    }
+
+    /// Like Entry::start_at, decide the tier once for the entire run, including suspended fetches.
+    pub fn open_at(&mut self, entry: &mut Entry, key: Option<PlanKey>, program: &Arc<Program>, derive: &mut dyn Derive, parts: BindingParts<'a>, lease: std::rc::Rc<crate::mem::grant::Reservation>, widths: Widths<'_>) -> Result<()> {
         assert!(self.exec.is_none(), "adapter already open");
         let sink: &'a mut PullBuffer = raw::lend_buffer(&mut self.buf);
         *self.binding = Some(Binding::new(parts, sink));
         let b = self.binding.as_mut().as_mut().expect("binding");
-        match entry.start(key, program, derive, b, lease) {
+        match entry.start_at(key, program, derive, b, lease, widths) {
             Ok(exec) => {
                 self.exec = Some(exec);
                 self.locked.clear();
