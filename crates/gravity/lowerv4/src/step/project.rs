@@ -56,6 +56,8 @@ pub(crate) struct Project<'g> {
     pub node: i32,
     /// Every entry is a Var or a Const (through RelabelType): nothing computed that could raise (`keeps_rows`).
     pub plain: bool,
+    sort_producer: Option<i32>,
+    bound: Option<crate::face::end::FetchBound>,
     /// finals.cse's families: the members' records, emitted once per row before the entries (fold/finals_cse.rs).
     pub fams: Option<crate::ops::agg::trans::strategies::finals_cse::Families<'g>>,
 }
@@ -239,10 +241,21 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     } else {
         shared::find(px, k, list, &entries)
     };
-    mcx::pg_box_dyn!(px.mcx(), Project { entries, node, plain: all_plain, fams, shared } => dyn StepMech + 'g)
+    // Only skip this projection, after all filters. The sort is the very
+    // next step. Functions that can raise or have side effects must run.
+    let sort_producer = (!all_plain && fams.is_none() && srf.is_none()
+        && matches!(p.source, gravity_decompose::Source::Range { .. })
+        && matches!(&p.ops[j + 1..], [Op::Sort(s)] if s.presorted == 0 && s.keys.len() >= 2)
+        && p.ops[..j].iter().all(|op| matches!(op, Op::Filter(_)))
+        && crate::effects::span_quiet(gx, p, j, j + 1, true)).then_some(p.node_id);
+    mcx::pg_box_dyn!(px.mcx(), Project { entries, node, plain: all_plain, fams, shared, sort_producer, bound: None } => dyn StepMech + 'g)
 }
 
 impl<'g> StepMech for Project<'g> {
+    fn end_is(&mut self, end: &dyn crate::face::end::EndMech) {
+        self.bound = self.sort_producer.and_then(|node| end.project_bound(node));
+    }
+
     fn keeps_rows(&self) -> bool {
         self.plain
     }
@@ -255,6 +268,43 @@ impl<'g> StepMech for Project<'g> {
     }
 
     fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>) -> Carry<'e> {
+        if let Some(keep) = self.prefix_passes(b, env, row) {
+            return crate::step::filter::when(b, env, row, keep, &mut |b, env, row| self.project(b, env, row, next));
+        }
+        self.project(b, env, row, next)
+    }
+}
+
+impl Project<'_> {
+    // Reuse the worker's exact bound, including the null tag. Rows tied on
+    // the first key still need the suffix and must reach the normal heap.
+    fn prefix_passes(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals) -> Option<gravity_ir::Value> {
+        use crate::ops::sort::strategies::bound_first::Bound;
+        use crate::rep::word::order::{fold, int_order, Folded};
+        use types_core::catalog::{BOOLOID, DATEOID, INT2OID, INT8OID, TIMESTAMPOID, TIMESTAMPTZOID};
+
+        let cut = self.bound?;
+        let entry = self.entries.get(cut.column)?;
+        let cr = row.col(entry.fwd?)?;
+        let Rep::Word { .. } = cr.cell.rep else { return None };
+        if cr.cell.typid != entry.out.typid || b.value_type(cr.val) != Type::I64
+            || !matches!(entry.out.typid, BOOLOID | INT2OID | INT4OID | INT8OID | DATEOID | TIMESTAMPOID | TIMESTAMPTZOID)
+        {
+            return None;
+        }
+        // Word cells can carry a narrow datum in an eight-byte slot.
+        // The order image depends on the SQL type, not the slot width.
+        let tf = gravity_decompose::catalog::typefacts::row_of(entry.out.typid)?;
+        let signed = tf.image.int_signed()?;
+        let mut cx = env.lx(b, self.node);
+        let (datum, null) = crate::rep::datum(&mut cx, cr, tf);
+        env.memo = cx.memo;
+        let image = int_order(b, datum, tf.typlen, signed);
+        let Folded::Pair(pair) = fold(b, image, Some(null), false, cut.desc, cut.nulls_first) else { unreachable!() };
+        Some(Bound { slot: cut.slot, word: cut.word }.passes(b, env, pair))
+    }
+
+    fn project<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>) -> Carry<'e> {
         // D4005: the entries' lines run once per row the node emits, not per row the statement reads (tier 0's break-even)
         let from = b.pushed();
         let t = b.bconst(true);

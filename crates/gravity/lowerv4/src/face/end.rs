@@ -255,6 +255,9 @@ pub struct FetchBound {
 pub trait EndMech {
     fn fetch_bound(&self) -> Option<FetchBound> { None }
 
+    /// A bound on the first plain column of an immediate top sort.
+    fn project_bound(&self, _producer: i32) -> Option<FetchBound> { None }
+
     /// The JIT map's name of this mechanism (frame/jit.rs): its type's.
     fn mech_name(&self) -> &'static str {
         core::any::type_name::<Self>()

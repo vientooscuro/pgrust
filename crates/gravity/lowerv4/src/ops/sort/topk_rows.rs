@@ -636,6 +636,24 @@ impl<'g> TopEnd<'g> {
 }
 
 impl<'g> EndMech for TopEnd<'g> {
+    fn project_bound(&self, producer: i32) -> Option<crate::face::end::FetchBound> {
+        if self.node != producer || !self.run.pg_sort || self.stop.is_some() || self.fetch.is_some() || self.ties || self.arm {
+            return None;
+        }
+        let bound = self.bound?;
+        let key = self.run.shape.keys.first()?;
+        if key.user || key.proc != 0 || key.tail != 0 {
+            return None;
+        }
+        Some(crate::face::end::FetchBound {
+            column: key.col as usize,
+            desc: key.desc,
+            nulls_first: key.nulls_first,
+            slot: bound.slot,
+            word: bound.word,
+        })
+    }
+
     fn fetch_bound(&self) -> Option<crate::face::end::FetchBound> {
         let (cols, true) = self.fetch.as_ref()? else { return None };
         let bound = self.bound?;
