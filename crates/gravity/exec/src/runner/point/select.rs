@@ -39,11 +39,17 @@ pub(super) struct Shape<'p> {
     pub scan: &'p IndexScan<'p>,
     pub relid: Oid,
     pub lockmode: LOCKMODE,
+    /// Only an unnamed portal owns a bounded walk across multiple rows.
+    pub page: Option<u16>,
 }
 
 /// Caller proves the child can return at most one row. Only a fixed
 /// non-trimming limit with an unchanged output descriptor can be skipped.
 pub(super) fn single_row_limit_child<'p>(root: Node<'p>) -> Option<Node<'p>> {
+    fixed_limit(root).map(|(child, _)| child)
+}
+
+fn fixed_limit<'p>(root: Node<'p>) -> Option<(Node<'p>, i64)> {
     let limit = root.as_limit()?;
     let plan = &limit.plan;
     let child = plan.lefttree?;
@@ -51,7 +57,8 @@ pub(super) fn single_row_limit_child<'p>(root: Node<'p>) -> Option<Node<'p>> {
         let c = n.as_const()?;
         (c.consttype == types_core::INT8OID && c.constbyval && c.constlen == 8 && !c.constisnull).then(|| c.constvalue.as_i64())
     };
-    if limit.limitOption != LimitOption::LIMIT_OPTION_COUNT || bound(limit.limitCount?)? <= 0
+    let count = bound(limit.limitCount?)?;
+    if limit.limitOption != LimitOption::LIMIT_OPTION_COUNT || count <= 0
         || limit.limitOffset.is_some_and(|n| bound(n) != Some(0))
         || plan.righttree.is_some() || !plan.initPlan.is_nil() || !plan.qual.is_nil()
     {
@@ -80,16 +87,18 @@ pub(super) fn single_row_limit_child<'p>(root: Node<'p>) -> Option<Node<'p>> {
             return None;
         }
     }
-    Some(child)
-}
-
-fn point_scan<'p>(root: Node<'p>) -> Option<&'p IndexScan<'p>> {
-    root.as_index_scan().or_else(|| single_row_limit_child(root)?.as_index_scan())
+    Some((child, count))
 }
 
 /// The statement-level and plan-level test, pointer checks only (the relations' own tests are `relation_refusal`).
 pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Verdict<'p> {
-    let Some(scan) = p.planTree.and_then(point_scan) else {
+    let Some((scan, count)) = p.planTree.and_then(|root| {
+        if let Some(s) = root.as_index_scan() {
+            return Some((s, None));
+        }
+        let (child, n) = fixed_limit(root)?;
+        Some((child.as_index_scan()?, Some(n)))
+    }) else {
         return Verdict::Not;
     };
     let plain = p.commandType == CmdType::CMD_SELECT && p.utilityStmt.is_none() && p.canSetTag && !p.hasReturning && !p.hasModifyingCTE;
@@ -100,18 +109,27 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Verdict<'p> {
     let Some(rte) = (p.rtable.len() == 1).then(|| p.rtable.nth(0).as_range_tbl_entry()).flatten() else {
         return Verdict::Declined("range table");
     };
-    if rte.rtekind != RTEKind::RTE_RELATION || rte.inh || !rte.securityQuals.is_nil() || scan.scan.scanrelid != 1 {
+    if rte.rtekind != RTEKind::RTE_RELATION || rte.inh || rte.tablesample.is_some() || !rte.securityQuals.is_nil() || scan.scan.scanrelid != 1 {
         return Verdict::Declined("range table");
     }
     let plan = &scan.scan.plan;
     let bare = plan.lefttree.is_none() && plan.righttree.is_none() && plan.initPlan.is_nil() && plan.qual.is_nil() && scan.indexorderby.is_nil();
-    if !bare || scan.indexqual.is_nil() {
+    if !bare {
         return Verdict::Declined("plan");
     }
+    let page = if scan.indexqual.is_nil() {
+        let Some(n @ 1..=256) = count else { return Verdict::Declined("unbounded walk") };
+        if !scan.indexqualorig.is_nil() || !scan.indexorderbyorig.is_nil() || !scan.indexorderbyops.is_nil() || !matches!(scan.indexorderdir, 1 | -1) {
+            return Verdict::Declined("index order");
+        }
+        Some(n as u16)
+    } else {
+        None
+    };
     if plan.targetlist.is_nil() || !plan.targetlist.iter().all(|t| t.as_target_entry().is_some_and(entry)) {
         return Verdict::Declined("target list");
     }
-    Verdict::Take(Shape { scan, relid: rte.relid, lockmode: rte.rellockmode })
+    Verdict::Take(Shape { scan, relid: rte.relid, lockmode: rte.rellockmode, page })
 }
 
 /// A target entry S1 projects: a column of the scanned table (not a system column or the whole row) or a constant, with
@@ -131,6 +149,9 @@ pub(super) fn relation_refusal(heap: &Relation<'_>, index: &Relation<'_>, s: &Sh
     if !rel::index_of(heap, index) {
         return Ok(Some("index of another table"));
     }
+    if s.page.is_some() {
+        return Ok(probe::btree_refusal(index));
+    }
     probe::index_refusal(index, &s.scan.indexqual, params, ops)
 }
 
@@ -140,6 +161,7 @@ pub(super) fn serve(pstmt: &PlannedStmt<'_>, dest: &mut DestReceiver<'_>, hit: O
     let s = match shape(pstmt) {
         Verdict::Not => return None,
         Verdict::Declined(why) => return declined(why),
+        Verdict::Take(s) if s.page.is_some() => return None,
         Verdict::Take(s) => s,
     };
     // `strict` raises only where hook A built a plan Gravity would then run (S0a); S1 serves the planner's own plan, so a
@@ -352,5 +374,46 @@ mod tests {
         assert!(!takes(count(1), None, LIMIT_OPTION_WITH_TIES, 1, "v"));
         assert!(!takes(count(1), None, LIMIT_OPTION_COUNT, 2, "v"));
         assert!(!takes(count(1), None, LIMIT_OPTION_COUNT, 1, "other"));
+    }
+
+    #[test]
+    fn portal_page_needs_a_bounded_unfiltered_ordered_scan() {
+        let ctx = gravity_driver::mem::root::context("PortalPageTest", true);
+        let m = ctx.mcx();
+        let target = |source| {
+            let e = TargetEntry { expr: Node::mk_var(m, source, 1, INT4OID, -1, 0, 0).unwrap(),
+                resno: 1, resname: Some("id"), ressortgroupref: 0, resorigtbl: 70_000, resorigcol: 1, resjunk: false };
+            NodeList::make1(m, Node::mk(m, e).unwrap()).unwrap()
+        };
+        let mut rte = Node::build::<RangeTblEntry>(m).unwrap();
+        rte.rtekind = RTEKind::RTE_RELATION;
+        rte.relid = 70_000;
+        let mut stmt = PlannedStmt { commandType: CmdType::CMD_SELECT, canSetTag: true, rtable: NodeList::make1(m, rte.seal()).unwrap(), ..PlannedStmt::default() };
+        let num = |n| Node::mk_const(m, INT8OID, -1, 0, 8, datum::Datum::from_i64(n), false, true).unwrap();
+        let mut takes = |dir, n, off: Option<i64>, filtered, option| {
+            let mut scan = Node::build::<IndexScan>(m).unwrap();
+            scan.scan.scanrelid = 1;
+            scan.indexorderdir = dir;
+            scan.scan.plan.targetlist = target(1);
+            if filtered {
+                scan.scan.plan.qual = NodeList::make1(m, Node::mk_const(m, 16, -1, 0, 1, datum::Datum::from_i64(0), false, true).unwrap()).unwrap();
+            }
+            let mut limit = Node::build::<Limit>(m).unwrap();
+            limit.plan.lefttree = Some(scan.seal());
+            limit.plan.targetlist = target(OUTER_VAR);
+            limit.limitCount = Some(num(n));
+            limit.limitOffset = off.map(num);
+            limit.limitOption = option;
+            stmt.planTree = Some(limit.seal());
+            matches!(shape(&stmt), Verdict::Take(_))
+        };
+        assert!(takes(1, 50, None, false, LIMIT_OPTION_COUNT));
+        assert!(takes(-1, 1, Some(0), false, LIMIT_OPTION_COUNT));
+        assert!(!takes(0, 1, None, false, LIMIT_OPTION_COUNT));
+        assert!(!takes(1, 0, None, false, LIMIT_OPTION_COUNT));
+        assert!(!takes(1, 257, None, false, LIMIT_OPTION_COUNT));
+        assert!(!takes(1, 3, Some(1), false, LIMIT_OPTION_COUNT));
+        assert!(!takes(1, 6, None, true, LIMIT_OPTION_COUNT));
+        assert!(!takes(-1, 7, None, false, LIMIT_OPTION_WITH_TIES));
     }
 }

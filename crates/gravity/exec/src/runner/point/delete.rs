@@ -57,7 +57,7 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Verdict<'p> {
     if !plan.targetlist.iter().all(|t| t.as_target_entry().is_some_and(|te| te.resjunk)) {
         return Verdict::Declined("target list");
     }
-    Verdict::Take(select::Shape { scan, relid: rte.relid, lockmode: rte.rellockmode })
+    Verdict::Take(select::Shape { scan, relid: rte.relid, lockmode: rte.rellockmode, page: None })
 }
 
 /// Hook B for a DELETE: `None` leaves it to Gravity, unchanged. `hit`: S5 served the plan from its memo slot, which keeps

@@ -1,6 +1,7 @@
 //! S0b: the extended protocol's UNNAMED portal over a FROM-less SELECT (S0a's childless Result, `nofrom::bare_result`),
 //! with no Gravity admission; S1x: over S1's point SELECT (`select::shape`: the planner's IndexScan over a unique btree,
-//! its keys constants or, in a generic plan, the portal's parameters). The plan is the plan cache's (custom or generic).
+//! its keys constants or, in a generic plan, the portal's parameters), or a bounded page over the same kind of index.
+//! The plan is the plan cache's (custom or generic).
 //! A named portal keeps Gravity's road (SQL FETCH / CLOSE, PL refcursors, the AWAY machinery reach it).
 //! - Bind (hook C1, runner portal.rs `bind_owned`) is PortalStart + ExecutorStart: the snapshot registered on the
 //!   portal's resource owner, ExecutorStart's checks, every entry's ExprState over the portal's parameters (an EXECUTE
@@ -32,6 +33,7 @@ use types_portal::params::ParamExternData;
 use types_portal::{CachedPlanHandle, ParamListHandle, Portal, QueryCompletion};
 use types_rel::{NoLock, Relation};
 use types_resowner::ResourceOwner;
+use types_scan::sdir::ScanDirection;
 use types_snapshot::SnapshotData;
 
 use super::nofrom::{bare_result, runs_sql, RUNS_SQL};
@@ -64,6 +66,7 @@ enum Body<'mcx> {
 struct Probe<'mcx> {
     tlist: &'static NodeList<'static>,
     scan: Option<probe::Scan<'mcx>>,
+    page: Option<(u16, ScanDirection)>,
     _index: Relation<'mcx>,
     _heap: Relation<'mcx>,
 }
@@ -142,7 +145,7 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     // pgrust.point_portal_keep: a generic plan's probe is kept across its portals (pkeep.rs); a custom plan (no plan key)
     // builds per portal
     if let What::Probe(s) = &what {
-        if pkeep::on() {
+        if s.page.is_none() && pkeep::on() {
             if let Some(key) = crate::glue::plan_key(cplan, 0) {
                 return open_kept(portal, pstmt, s, key, params).transpose();
             }
@@ -339,7 +342,11 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
             return Err(e);
         }
     };
-    Ok(Bound { body: Body::Probe(Probe { tlist, scan: Some(scan), _index: index, _heap: heap }), cols })
+    let page = s.page.map(|n| {
+        let dir = if s.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
+        (n, dir)
+    });
+    Ok(Bound { body: Body::Probe(Probe { tlist, scan: Some(scan), page, _index: index, _heap: heap }), cols })
 }
 
 /// The portal's parameters as a slice (none: empty).
@@ -423,6 +430,31 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
             Body::Probe(pr) => {
                 let scan = pr.scan.as_mut().ok_or_else(missing)?;
                 let mut rows = 0u64;
+                if let Some((remaining, direction)) = &mut pr.page {
+                    // The page shares the session's wire node. Keep a large
+                    // DataRow out of its long-lived buffer.
+                    let mut row = mcx::MemoryContext::new_bump("GravityIndexPageRow");
+                    row.set_owner(memledger::charge::context().0);
+                    loop {
+                        // A protocol row count suspends even when it coincides
+                        // with the limit. Do not fetch beyond the SQL page.
+                        if max_rows > 0 && rows == max_rows as u64 {
+                            return Ok((rows, false, *remaining == 0));
+                        }
+                        if *remaining == 0 {
+                            cancelpoll::interrupts::check()?;
+                            return Ok((rows, true, true));
+                        }
+                        if !scan.next_in(mcx, *direction)? {
+                            return Ok((rows, true, true));
+                        }
+                        select::project(pr.tlist, &mut scan.slot, &mut values, &mut isnull);
+                        wire.send_row_in(&values, &isnull, row.mcx())?;
+                        row.reset();
+                        *remaining -= 1;
+                        rows += 1;
+                    }
+                }
                 loop {
                     if max_rows > 0 && rows == max_rows as u64 {
                         return Ok((rows, false, false));

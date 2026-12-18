@@ -81,24 +81,32 @@ pub(super) fn key_of<'p>(clause: Node<'p>) -> Option<Key<'p>> {
     Some(Key { attno, opno: op.opno, opfuncid: op.opfuncid, collid: op.inputcollid, value })
 }
 
+/// Common AM and catalog checks for point probes and unqualified page walks.
+pub(super) fn btree_refusal(index: &Relation<'_>) -> Option<&'static str> {
+    let Some(form) = index.rd_index.as_ref() else {
+        return Some("not an index");
+    };
+    if index.rd_rel.relam != types_core::BTREE_AM_OID {
+        return Some("not btree");
+    }
+    if !form.indisunique || !form.indimmediate || !form.indisvalid || !form.indisready || form.indcheckxmin {
+        return Some("index not unique, immediate and valid");
+    }
+    if form.has_indpred || form.indexprs_src.is_some() {
+        return Some("partial or expression index");
+    }
+    None
+}
+
 /// Why `index` is not a point probe's for `indexqual` (`None`: it is): a valid, immediate, unique btree with no expression
 /// key and no predicate, each key column under exactly one clause whose operator is the column's opfamily equality, in
 /// a collation the column's (none, the default, C or POSIX), whose value `params` gives (`Value::get`); `ops` gets each
 /// key's strategy and right-hand type.
 pub(super) fn index_refusal(index: &Relation<'_>, indexqual: &NodeList<'_>, params: &[ParamExternData], ops: &mut KeyOps) -> PgResult<Option<&'static str>> {
-    const BTREE_AM_OID: Oid = 403;
-    let Some(form) = index.rd_index.as_ref() else {
-        return Ok(Some("not an index"));
-    };
-    if index.rd_rel.relam != BTREE_AM_OID {
-        return Ok(Some("not btree"));
+    if let Some(why) = btree_refusal(index) {
+        return Ok(Some(why));
     }
-    if !form.indisunique || !form.indimmediate || !form.indisvalid || !form.indisready || form.indcheckxmin {
-        return Ok(Some("index not unique, immediate and valid"));
-    }
-    if form.has_indpred || form.indexprs_src.is_some() {
-        return Ok(Some("partial or expression index"));
-    }
+    let form = index.rd_index.as_ref().expect("btree checked above");
     let nkeys = form.indnkeyatts as usize;
     let mut seen = [false; types_core::fmgr::INDEX_MAX_KEYS as usize];
     if nkeys == 0 || nkeys > seen.len() || indexqual.len() != nkeys {
@@ -210,9 +218,13 @@ impl<'m> Scan<'m> {
     }
 
     pub(super) fn next(&mut self, mcx: Mcx<'m>) -> PgResult<bool> {
+        self.next_in(mcx, ScanDirection::ForwardScanDirection)
+    }
+
+    pub(super) fn next_in(&mut self, mcx: Mcx<'m>, direction: ScanDirection) -> PgResult<bool> {
         // ExecScanFetch's CHECK_FOR_INTERRUPTS before each fetch (a cancel, statement_timeout, a terminate)
         cancelpoll::interrupts::check()?;
-        indexam::index_getnext_slot(mcx, &mut self.scan, ScanDirection::ForwardScanDirection, &mut self.slot)
+        indexam::index_getnext_slot(mcx, &mut self.scan, direction, &mut self.slot)
     }
 
     pub(super) fn end(mut self, mcx: Mcx<'m>) -> PgResult<()> {

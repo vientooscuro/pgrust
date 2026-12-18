@@ -78,7 +78,7 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>, kept: Option<(Oid, Oid)>) -> Verdic
     if !walked && nofrom::runs_sql(&plan.targetlist) {
         return Verdict::Declined(nofrom::RUNS_SQL);
     }
-    Verdict::Take(select::Shape { scan, relid: rte.relid, lockmode: rte.rellockmode })
+    Verdict::Take(select::Shape { scan, relid: rte.relid, lockmode: rte.rellockmode, page: None })
 }
 
 /// The ModifyTable's one list of SET columns (updateColnosLists' first), attnos in the target list's order.
