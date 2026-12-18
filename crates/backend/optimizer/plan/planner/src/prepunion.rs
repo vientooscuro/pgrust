@@ -80,7 +80,9 @@ fn recurse_set_operations<'mcx>(
         let tuple_fraction = run.root.tuple_fraction;
         let sub_parse =
             mcx::leak_in(mcx::alloc_in(run.mcx, crate::subselect::query_cells_copy(run.mcx, subquery)?)?);
+        let page = crate::allpaths::page::estimate(run, rel, rti as usize, sub_parse);
         run.push_root()?;
+        run.root.limit_tuples = page;
         crate::subquery::subquery_planner(run, sub_parse, false, tuple_fraction, parent_op)?;
         let child_tlist = run.processed_tlist();
         let idx = run.pop_root_to_rel_subroot();

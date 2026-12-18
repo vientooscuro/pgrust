@@ -47,6 +47,13 @@ def check(db):
 
     assert db.execute(stmt + page).fetchall() == [expected(i) for i in range(2, 9)]
     assert early(stmt + page)
+    # Different arm types leave the union in the set-operation planner.
+    typed = stmt.replace("select 20001,", "select 20001::smallint,")
+    assert db.execute(typed + page).fetchall() == [expected(i) for i in range(2, 9)]
+    assert early(typed + page)
+    assert not early(typed.replace("union all", "union") + page)
+    assert not early(typed.replace("union all", "except all") + page)
+    assert not early(typed + " order by u.id desc" + page)
     assert not early(stmt)
     assert not early(stmt.replace("order by h.id", "order by l.v") + page)
     assert not early(stmt.replace("l.v from", "l.v + random() from") + page)
