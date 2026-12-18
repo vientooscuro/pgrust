@@ -133,6 +133,13 @@ pub fn grouping_planner<'mcx>(
         || run.root.hasHavingQual
     {
         -1.0
+    } else if run.root.limit_tuples > 0.0 && parse.limitCount.is_none() && parse.limitOffset.is_none()
+        && crate::allpaths::page::projection_safe(run)?
+    {
+        // Inherited from set_subquery_pathlist for join-path costing only.
+        // Keep the local limit_tuples, count and offset untouched: they
+        // govern actual top-N plans and the subquery's own LIMIT.
+        run.root.limit_tuples
     } else {
         limit_tuples
     };

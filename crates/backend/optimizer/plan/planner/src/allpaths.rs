@@ -1,6 +1,8 @@
 //! allpaths.c slice: make_one_rel over a single plain baserel (seqscan +
 //! index paths); other RTE kinds and parallel paths are loud or dead.
 
+pub(crate) mod page;
+
 use types_error::PgResult;
 use types_nodes::parsenodes::RTEKind;
 use types_pathnodes::{JoinlistNode, PathId, PathKey, RelId, RELOPT_BASEREL, RELOPT_OTHER_MEMBER_REL};
@@ -269,8 +271,10 @@ fn set_subquery_pathlist(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> Pg
         run.root.tuple_fraction
     };
 
+    let page = page::estimate(run, rel, rti, sub_parse);
     debug_assert!(run.root.plan_params.is_empty());
     run.push_root()?;
+    run.root.limit_tuples = page;
     crate::subquery::subquery_planner(run, sub_parse, false, tuple_fraction, None)?;
     let idx = run.pop_root_to_rel_subroot();
     run.root.rel_mut(rel).subroot_idx = Some(idx);
