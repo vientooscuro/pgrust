@@ -174,15 +174,31 @@ fn scalar_call(expr: Node<'_>) -> bool {
         })
 }
 
-/// The target list of a plan hook B serves: a SELECT whose plan is a childless Result over at most an RTE_RESULT.
+/// A pulled-up scalar subquery can leave two empty range-table entries.
+/// Keep view OIDs, permissions and security barriers on the regular path.
+fn pulled_up_result(p: &PlannedStmt<'_>) -> bool {
+    use RTEKind::{RTE_RESULT, RTE_SUBQUERY};
+    if p.rtable.len() != 2 || p.dependsOnRole || p.transientPlan || !p.permInfos.is_nil()
+        || !p.relationOids.is_nil() || !p.partPruneInfos.is_nil() || !p.appendRelations.is_nil()
+    {
+        return false;
+    }
+    let Some(a) = p.rtable.nth(0).as_range_tbl_entry() else { return false };
+    let Some(b) = p.rtable.nth(1).as_range_tbl_entry() else { return false };
+    matches!((a.rtekind, b.rtekind), (RTE_SUBQUERY, RTE_RESULT) | (RTE_RESULT, RTE_SUBQUERY))
+        && [a, b].iter().all(|r| r.relid == 0 && r.perminfoindex == 0 && !r.inh && !r.lateral && !r.security_barrier
+            && r.securityQuals.is_nil() && r.subquery.is_none() && r.tablesample.is_none())
+}
+
+/// The target list of a childless Result, optionally under a non-trimming limit.
 pub(super) fn bare_result<'p>(p: &PlannedStmt<'p>) -> Option<&'p NodeList<'p>> {
     let plain = p.commandType == CmdType::CMD_SELECT && p.utilityStmt.is_none() && p.canSetTag && !p.hasReturning && !p.hasModifyingCTE;
     let empty = p.rowMarks.is_nil() && p.subplans.is_nil() && p.paramExecTypes.is_nil() && p.resultRelations.is_nil();
     let rtable = p.rtable.len() <= 1 && p.rtable.iter().all(|r| r.as_range_tbl_entry().is_some_and(|e| e.rtekind == RTEKind::RTE_RESULT));
-    if !(plain && empty && rtable) {
+    let root = p.planTree?;
+    if !(plain && empty && (rtable || root.as_limit().is_some() && pulled_up_result(p))) {
         return None;
     }
-    let root = p.planTree?;
     let r = match root.as_result() {
         Some(r) => r,
         None => {
@@ -334,5 +350,43 @@ mod tests {
         assert!(!accepts(call(INT8ABS, n(7), false, 1), col(INT8OID)));
         let wrong = Node::mk_var(m, OUTER_VAR, 1, INT8OID, 4, 0, 0).unwrap();
         assert!(!accepts(abs(n(7)), wrong));
+    }
+
+    #[test]
+    fn a_limit_can_keep_a_pulled_up_constant_but_not_a_view() {
+        use types_nodes::parsenodes::RTEPermissionInfo;
+        let ctx = gravity_driver::mem::root::context("PulledUpResultTest", true);
+        let m = ctx.mcx();
+        let value = Node::mk_const(m, INT8OID, -1, 0, 8, datum::Datum::from_i64(1), false, true).unwrap();
+        let target = || {
+            let te = TargetEntry { expr: value, resno: 1, resname: Some("v"), ressortgroupref: 0, resorigtbl: 0, resorigcol: 0, resjunk: false };
+            NodeList::make1(m, Node::mk(m, te).unwrap()).unwrap()
+        };
+        let mut result = Node::build::<ResultPlan>(m).unwrap();
+        result.plan.targetlist = target();
+        let child = result.seal();
+        let mut limit = Node::build::<Limit>(m).unwrap();
+        limit.plan.lefttree = Some(child);
+        limit.plan.targetlist = target();
+        limit.limitOption = LIMIT_OPTION_COUNT;
+        limit.limitCount = Some(value);
+        let root = limit.seal();
+        let empty = Node::mk(m, RangeTblEntry { rtekind: RTEKind::RTE_RESULT, ..Default::default() }).unwrap();
+        let wrapper = || RangeTblEntry { rtekind: RTEKind::RTE_SUBQUERY, ..Default::default() };
+        let stmt = |rte| PlannedStmt {
+            commandType: CmdType::CMD_SELECT, canSetTag: true, planTree: Some(root),
+            rtable: NodeList::make2(m, Node::mk(m, rte).unwrap(), empty).unwrap(), ..Default::default()
+        };
+        assert!(bare_result(&stmt(wrapper())).is_some());
+        assert!(bare_result(&stmt(RangeTblEntry { relid: 90001, ..wrapper() })).is_none());
+        assert!(bare_result(&stmt(RangeTblEntry { perminfoindex: 1, ..wrapper() })).is_none());
+        assert!(bare_result(&stmt(RangeTblEntry { security_barrier: true, ..wrapper() })).is_none());
+        assert!(bare_result(&stmt(RangeTblEntry { rtekind: RTEKind::RTE_VALUES, ..wrapper() })).is_none());
+        let mut with_perms = stmt(wrapper());
+        with_perms.permInfos = NodeList::make1(m, Node::mk(m, RTEPermissionInfo::default()).unwrap()).unwrap();
+        assert!(bare_result(&with_perms).is_none());
+        let mut direct = stmt(wrapper());
+        direct.planTree = Some(child);
+        assert!(bare_result(&direct).is_none());
     }
 }
