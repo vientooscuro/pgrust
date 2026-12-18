@@ -10,10 +10,11 @@ use tcop_dest::DestReceiver;
 use types_core::Oid;
 use types_error::PgResult;
 use types_nodes::list::NodeList;
-use types_nodes::nodes_enums::CmdType;
+use types_nodes::nodes_enums::{CmdType, LimitOption};
 use types_nodes::parsenodes::RTEKind;
 use types_nodes::plannodes::{IndexScan, PlannedStmt};
-use types_nodes::primnodes::TargetEntry;
+use types_nodes::primnodes::{TargetEntry, OUTER_VAR};
+use types_nodes::Node;
 use types_portal::params::ParamExternData;
 use types_portal::QueryCompletion;
 use types_rel::{NoLock, Relation, LOCKMODE};
@@ -40,9 +41,53 @@ pub(super) struct Shape<'p> {
     pub lockmode: LOCKMODE,
 }
 
+/// A positive constant LIMIT cannot trim a probe once index_refusal has
+/// proved equality on every key of an immediate unique index. Leave Param
+/// bounds to Gravity: a generic plan can be rebound with another limit.
+fn point_scan<'p>(root: Node<'p>) -> Option<&'p IndexScan<'p>> {
+    if let Some(scan) = root.as_index_scan() {
+        return Some(scan);
+    }
+    let limit = root.as_limit()?;
+    let plan = &limit.plan;
+    let scan = plan.lefttree?.as_index_scan()?;
+    let bound = |n: Node<'_>| {
+        let c = n.as_const()?;
+        (c.consttype == types_core::INT8OID && c.constbyval && c.constlen == 8 && !c.constisnull).then(|| c.constvalue.as_i64())
+    };
+    if limit.limitOption != LimitOption::LIMIT_OPTION_COUNT || bound(limit.limitCount?)? <= 0
+        || limit.limitOffset.is_some_and(|n| bound(n) != Some(0))
+        || plan.righttree.is_some() || !plan.initPlan.is_nil() || !plan.qual.is_nil()
+    {
+        return None;
+    }
+
+    // set_dummy_tlist_references projects the child slots by position.
+    // The portal builds its wire columns from the scan, including labels.
+    let cols = &scan.scan.plan.targetlist;
+    if plan.targetlist.len() != cols.len() {
+        return None;
+    }
+    for (out, src) in plan.targetlist.iter().zip(cols.iter()) {
+        let (out, src) = (out.as_target_entry()?, src.as_target_entry()?);
+        if out.resno != src.resno || out.resname != src.resname || out.resjunk != src.resjunk || out.resorigtbl != src.resorigtbl || out.resorigcol != src.resorigcol {
+            return None;
+        }
+        let same = match (out.expr.as_var(), src.expr.as_var()) {
+            (Some(a), Some(b)) => a.varno == OUTER_VAR && a.varattno == src.resno && a.varlevelsup == 0
+                && a.vartype == b.vartype && a.vartypmod == b.vartypmod && a.varcollid == b.varcollid,
+            _ => out.expr.as_const().is_some() && types_nodes::equal::equal(out.expr, src.expr),
+        };
+        if !same {
+            return None;
+        }
+    }
+    Some(scan)
+}
+
 /// The statement-level and plan-level test, pointer checks only (the relations' own tests are `relation_refusal`).
 pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Verdict<'p> {
-    let Some(scan) = p.planTree.and_then(|n| n.as_index_scan()) else {
+    let Some(scan) = p.planTree.and_then(point_scan) else {
         return Verdict::Not;
     };
     let plain = p.commandType == CmdType::CMD_SELECT && p.utilityStmt.is_none() && p.canSetTag && !p.hasReturning && !p.hasModifyingCTE;
@@ -248,5 +293,62 @@ pub(super) fn project(tlist: &NodeList<'_>, slot: &mut SlotData<'_>, values: &mu
         };
         values.push(v);
         isnull.push(u8::from(null));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types_core::{INT4OID, INT8OID};
+    use types_nodes::nodes_enums::LimitOption::{LIMIT_OPTION_COUNT, LIMIT_OPTION_WITH_TIES};
+    use types_nodes::parsenodes::RangeTblEntry;
+    use types_nodes::plannodes::Limit;
+    use types_nodes::primnodes::{OpExpr, Param, INDEX_VAR};
+
+    #[test]
+    fn point_limit_preserves_unique_probe() {
+        let ctx = gravity_driver::mem::root::context("PointLimitTest", true);
+        let mcx = ctx.mcx();
+        let var = |varno, varattno| Node::mk_var(mcx, varno, varattno, INT4OID, -1, 0, 0).unwrap();
+        let target = |expr, name| {
+            let te = TargetEntry { expr, resno: 1, resname: Some(name), ressortgroupref: 0, resorigtbl: 70_000, resorigcol: 2, resjunk: false };
+            NodeList::make1(mcx, Node::mk(mcx, te).unwrap()).unwrap()
+        };
+        let count = |n| Node::mk_const(mcx, INT8OID, -1, 0, 8, datum::Datum::from_i64(n), false, true).unwrap();
+        let param = |typ| Node::mk(mcx, Param { paramid: 1, paramtype: typ, ..Param::default() }).unwrap();
+        let mut rte = Node::build::<RangeTblEntry>(mcx).unwrap();
+        rte.rtekind = RTEKind::RTE_RELATION;
+        rte.relid = 70_000;
+        rte.rellockmode = 1;
+        let mut stmt = PlannedStmt { commandType: CmdType::CMD_SELECT, canSetTag: true, rtable: NodeList::make1(mcx, rte.seal()).unwrap(), ..PlannedStmt::default() };
+        let mut scan = Node::build::<IndexScan>(mcx).unwrap();
+        scan.scan.scanrelid = 1;
+        scan.scan.plan.targetlist = target(var(1, 2), "v");
+        let args = NodeList::make2(mcx, var(INDEX_VAR, 1), param(INT4OID)).unwrap();
+        let eq = OpExpr { opno: 96, opfuncid: 65, opresulttype: 16, opretset: false, opcollid: 0, inputcollid: 0, args, location: -1 };
+        scan.indexqual = NodeList::make1(mcx, Node::mk(mcx, eq).unwrap()).unwrap();
+        let scan = scan.seal();
+        stmt.planTree = Some(scan);
+        assert!(matches!(shape(&stmt), Verdict::Take(_)));
+        let mut takes = |n, offset, option, col, name| {
+            let mut limit = Node::build::<Limit>(mcx).unwrap();
+            limit.plan.lefttree = Some(scan);
+            limit.plan.targetlist = target(var(OUTER_VAR, col), name);
+            limit.limitCount = Some(n);
+            limit.limitOffset = offset;
+            limit.limitOption = option;
+            stmt.planTree = Some(limit.seal());
+            matches!(shape(&stmt), Verdict::Take(_))
+        };
+        assert!(takes(count(50), None, LIMIT_OPTION_COUNT, 1, "v"));
+        assert!(takes(count(1), Some(count(0)), LIMIT_OPTION_COUNT, 1, "v"));
+        assert!(!takes(count(0), None, LIMIT_OPTION_COUNT, 1, "v"));
+        assert!(!takes(count(-1), None, LIMIT_OPTION_COUNT, 1, "v"));
+        assert!(!takes(count(1), Some(count(1)), LIMIT_OPTION_COUNT, 1, "v"));
+        assert!(!takes(count(1), Some(param(INT8OID)), LIMIT_OPTION_COUNT, 1, "v"));
+        assert!(!takes(param(INT8OID), None, LIMIT_OPTION_COUNT, 1, "v"));
+        assert!(!takes(count(1), None, LIMIT_OPTION_WITH_TIES, 1, "v"));
+        assert!(!takes(count(1), None, LIMIT_OPTION_COUNT, 2, "v"));
+        assert!(!takes(count(1), None, LIMIT_OPTION_COUNT, 1, "other"));
     }
 }
