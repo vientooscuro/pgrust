@@ -1,6 +1,7 @@
 //! `ops::sort` (v5 serial step, landing 5: module lines written by modexit.py).
 pub(crate) mod cut;
 pub(crate) mod polled;
+pub(crate) mod radix;
 pub mod entries;
 pub(crate) mod raw;
 pub(crate) mod rowsort;

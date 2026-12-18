@@ -9,7 +9,7 @@
 use gravity_abi::breaker::SORTRUN_HDR;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{ConvOp, IntBinOp, IntCond, Type, Value};
-use gravity_kernels::ops::sort::entries::RUN_CUT;
+use gravity_kernels::ops::sort::entries::{RUN_CUT, RUN_PG_PREFIX};
 
 use crate::face::consts::{RtConst, RtForm, RtSlot};
 use crate::face::kinds::Face;
@@ -80,7 +80,7 @@ impl Bound {
         b.cond_br(live, (l_live, &[]), (l_done, &[]));
         b.switch_to(l_live);
         let p2 = b.load_zext(Type::I8, run, crate::ops::sort::strategies::natural::PAD2);
-        let bit = b.iconst(Type::I64, RUN_CUT as i64);
+        let bit = b.iconst(Type::I64, (RUN_CUT | RUN_PG_PREFIX) as i64);
         let cut = b.int_bin(IntBinOp::And, p2, bit);
         let cut = b.icmp(IntCond::Ne, cut, env.zero);
         let len = b.load_zext(Type::I32, run, 4);
@@ -110,7 +110,7 @@ impl Bound {
         b.cond_br(live, (l_live, &[]), (l_join, &[no]));
         b.switch_to(l_live);
         let p2 = b.load_zext(Type::I8, run, crate::ops::sort::strategies::natural::PAD2);
-        let bit = b.iconst(Type::I64, RUN_CUT as i64);
+        let bit = b.iconst(Type::I64, (RUN_CUT | RUN_PG_PREFIX) as i64);
         let cut = b.int_bin(IntBinOp::And, p2, bit);
         let cut = b.icmp(IntCond::Ne, cut, env.zero);
         let len = b.load_zext(Type::I32, run, 4);

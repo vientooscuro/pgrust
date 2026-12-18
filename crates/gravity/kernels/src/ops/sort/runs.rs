@@ -24,6 +24,11 @@ pub const RUN_CUT: u8 = 4;
 /// ordered by its comparator under the constant word) holds PostgreSQL's bounded heap (its row indexes in cut.rs `HEAPS`);
 /// cleared when the run is emptied or its heap is ordered.
 pub const RUN_HEAP: u8 = 8;
+/// Use PostgreSQL's tie permutations for a client-visible run in input order.
+pub const RUN_PG_SORT: u8 = 16;
+/// The first n rows are a resumable PostgreSQL heap, root swapped with n-1.
+/// Only the bound at n-1 is ordered. In particular this is not RUN_CUT.
+pub const RUN_PG_PREFIX: u8 = 32;
 /// `RUN_HELD` in `pad[2]` (D1236's held inner, op 14 for runs.sort): the fill raised and the driver holds its error for the
 /// reader's first fetch (exec ops/sort/held.rs stamps it, `len` 0): the run reads empty, and a merge join's first inner
 /// call (or a pull merge's first read of the run's end, D449) raises the held error (`m11_run_held`), as PG's ExecSort

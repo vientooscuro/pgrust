@@ -18,11 +18,11 @@ use crate::contract::Host;
 use crate::host_abi::{bare, cmp_failed, SortSpec};
 use super::entries::{RunShape, DESCRIBED};
 use super::rowsort::{cmp_rows, point_images, reader_of, relaid, spool_pointed, tbl_shape, var_alloc, var_shape, Order, RowCmp, VarShape, CMP_ERR, HEAPS, HEAPS_SWEPT, SPOOL_EMPTY, SPOOL_SPILLED_WHAT};
-use super::cut::{first_n, PgHeap, CUT_EXACT, CUT_LENIENT, CUT_NATURAL, CUT_TIES};
+use super::cut::{first_n, PgHeap, CUT_FINAL, CUT_EXACT, CUT_LENIENT, CUT_NATURAL, CUT_TIES};
 use super::polled::{Poll, Stopped, SORT_RUN};
 use crate::table::emit::{Road, Work};
 use super::runmerge::{RunCur, RunMerge};
-use super::runs::{index, RUN_CUT, RUN_HEAP, RUN_KEYLANE, RUN_ORDERED};
+use super::runs::{index, RUN_CUT, RUN_PG_SORT, RUN_PG_PREFIX, RUN_HEAP, RUN_KEYLANE, RUN_ORDERED};
 
 /// F3 (b): the merge laid at `own` given up before its end (its reader stopped reading and will not resume): each run
 /// reader it holds open closed (a run whose buffer still holds rows; an over run's reader was dropped by its last fill,
@@ -615,7 +615,28 @@ unsafe fn cut(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const
     let (len, rb, base) = ((*run).len as usize, (*run).row_bytes as usize, (*run).row(0) as *mut u8);
     let exact = flags & CUT_EXACT != 0;
     let order = if exact { Order::Exact } else if flags & CUT_LENIENT != 0 { Order::Lenient } else { Order::Images };
-    let idx = if order == Order::Images && (n as usize) < len && n > 0 && nkey > 0 && (*run).pad[2] & (RUN_ORDERED | RUN_KEYLANE) == 0 {
+    let bits = (*run).pad[2];
+    let pg = bits & RUN_PG_SORT != 0 && !exact;
+    let resume = bits & RUN_PG_PREFIX != 0;
+    let seal = flags & CUT_FINAL != 0;
+    // tuplesort switches at 2n+1, or earlier on memory pressure. A
+    // pressure cut above half the run is followed immediately by a put.
+    let heap = pg && flags & CUT_TIES == 0 && n > 0 && n <= len as u64
+        && (resume || (len as u64) > n.saturating_mul(2) || !seal && (len as u64) > n);
+    let pending_heap = heap && !seal && (len as u64) >= n.saturating_mul(2);
+    let idx = if heap {
+        let pending = || !ctx.is_null() && cancel_pending(ctx);
+        let rc = |i: u32, j: u32| cmp(base.add(i as usize * rb), base.add(j as usize * rb)).reverse();
+        let mut idx = match Work::from_fn_on(ctx, n as usize, |i| i as u32, Road::Seal) {
+            Ok(w) => w,
+            Err(e) => return e,
+        };
+        if (PgHeap { rc: &rc }).batch(&mut Poll::new(&pending), &mut idx, len, resume, !pending_heap).is_err() {
+            return CANCELLED;
+        }
+        if CMP_ERR.with(|c| c.get()) { return ERROR; }
+        Some(idx)
+    } else if !pg && order == Order::Images && (n as usize) < len && n > 0 && nkey > 0 && (*run).pad[2] & (RUN_ORDERED | RUN_KEYLANE) == 0 {
         // D4140 (C9's kernel face, polled.rs): the cut's sort polls the statement through the kernels' own check
         let pending = || unsafe { cancel_pending(ctx) };
         // D4373 (b): the index and the sort's scratch are blocks of the grant
@@ -664,15 +685,16 @@ unsafe fn cut(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const
         }
         _ => {}
     }
-    if flags & CUT_NATURAL != 0 {
+    (*run).pad[2] &= !(RUN_PG_PREFIX | RUN_CUT);
+    if pending_heap {
+        (*run).pad[2] &= !RUN_ORDERED;
+    } else if pg || flags & CUT_NATURAL != 0 {
         (*run).pad[2] |= RUN_ORDERED;
     }
     if n > 0 && keep as u64 >= n {
-        (*run).pad[2] |= RUN_CUT; // D508: row n-1 in place, the row walk's bound (exec v4/m3_sort.rs run_bound)
+        (*run).pad[2] |= if pending_heap { RUN_PG_PREFIX } else { RUN_CUT };
         let b = (base.add((n as usize - 1) * rb) as *const [u64; 2]).read_unaligned();
         (out.write(b[0]), out.add(1).write(b[1]));
-    } else {
-        (*run).pad[2] &= !RUN_CUT;
     }
     keep as i64
 }

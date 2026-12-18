@@ -476,7 +476,8 @@ fn make_end<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn EndMech + 'g
     // PostgreSQL's heap too (`heap_key`). A claim-driven one is served serial (its comparator binds the pipeline to the
     // leader, frame/mechs.rs M6-HOSTED), so its steps share the leader's heaps, as an exact top's do
     let heap = !ties && (exact || run.shape.var() && union_arm.is_none() && heap_key(&run.shape));
-    let bound = if exact || heap { None } else { Bound::of(px, k) };
+    run.pg_sort &= !heap && !exact && sd.presorted == 0;
+    let bound = if exact || heap || run.pg_sort && ties { None } else { Bound::of(px, k) };
     // a bounded incremental sort: the stop (V4R-179; PM2: over any deterministic prefix, WITH TIES too, where no row before
     // the sort can raise; errorhold: without WITH TIES where one may, under a recheck licence); else the top reads every
     // row, admitted when no row before the sort can raise (D449)
@@ -586,11 +587,12 @@ impl<'g> TopEnd<'g> {
     /// The cut: the run ordered and kept to its first `n` rows (and their ties); the bound armed when the run held `n`;
     /// the soft cap doubled while a cut leaves more than half of it. A status below zero leaves through `l_exit`. Returns
     /// the rows kept.
-    fn cut(&self, b: &mut FunctionBuilder<'_>, env: &Env) -> Value {
+    fn cut(&self, b: &mut FunctionBuilder<'_>, env: &Env, seal: bool) -> Value {
         let s = &self.run.shape;
         let run = self.run.run(b, env);
         let n = env.load_word(b, self.w_n);
-        let flags = b.iconst(Type::I64, if self.ties { CUT_TIES } else { 0 } | if self.run.natural { CUT_NATURAL } else { 0 });
+        let finish = if seal { gravity_kernels::ops::sort::entries::CUT_FINAL as i64 } else { 0 };
+        let flags = b.iconst(Type::I64, finish | if self.ties { CUT_TIES } else { 0 } | if self.run.natural { CUT_NATURAL } else { 0 });
         let slot = b.declare_stack_slot(16, 8);
         let out = b.stack_addr(slot);
         let r = if s.var() {
@@ -722,7 +724,7 @@ impl<'g> EndMech for TopEnd<'g> {
         let small = b.icmp(IntCond::Slt, n4, least);
         let soft = b.select(small, least, n4);
         // USEROP K7: an exact top WITH TIES is PostgreSQL's full sort (no bound): never cut at the soft cap
-        let soft = if self.exact && self.ties { all } else { soft };
+        let soft = if (self.exact || self.run.pg_sort) && self.ties { all } else { soft };
         env.store_word(b, self.w_soft, soft);
         // D3027 (b): the section end's cut to `n` and its seal by `n` (the cut's flags as the soft cap's, no WITH TIES)
         let flags = if self.run.natural { CUT_NATURAL } else { 0 };
@@ -762,7 +764,7 @@ impl<'g> EndMech for TopEnd<'g> {
         let (at_cap, l_cut, l_store) = (b.icmp(IntCond::Sge, len, soft), b.create_block(&[]), b.create_block(&[]));
         b.cond_br(at_cap, (l_cut, &[]), (l_store, &[]));
         b.switch_to(l_cut);
-        self.cut(b, env);
+        self.cut(b, env, false);
         b.br(l_store, &[]);
         b.switch_to(l_store);
         // a run with no room for the row (its rows at cap, or its var copies at the rows' end): the cut, and a put when the
@@ -773,7 +775,7 @@ impl<'g> EndMech for TopEnd<'g> {
         let c = self.run.append(b, env, row, &mut |b, env, _| {
             let run = self.run.run(b, env);
             let before = b.load_zext(Type::I32, run, 4);
-            let kept = self.cut(b, env);
+            let kept = self.cut(b, env, false);
             let two = b.int_bin(IntBinOp::Add, kept, kept);
             let (more, empty) = (b.icmp(IntCond::Sgt, two, before), b.icmp(IntCond::Eq, before, env.zero));
             let (put, l_put, l_back) = (b.int_bin(IntBinOp::Or, more, empty), b.create_block(&[]), b.create_block(&[]));
@@ -796,14 +798,14 @@ impl<'g> EndMech for TopEnd<'g> {
         if let Some(st) = &self.stop {
             st.replay_end(b, env, self.node);
         }
-        if self.arm {
+        if self.arm || self.run.pg_sort && !self.run.finishing && !self.ties {
             // the run word is written at every open (0): a section-end call's open sealed the run and stored none
             let run = self.run.run(b, env);
             let ri = b.conv(ConvOp::PtrToInt, Type::I64, run);
             let (live, l_cut, l_on) = (b.icmp(IntCond::Ne, ri, env.zero), b.create_block(&[]), b.create_block(&[]));
             b.cond_br(live, (l_cut, &[]), (l_on, &[]));
             b.switch_to(l_cut);
-            self.cut(b, env);
+            self.cut(b, env, true);
             b.br(l_on, &[]);
             b.switch_to(l_on);
         } else if let (Some(bd), false) = (&self.bound, self.exact && self.ties) {
@@ -818,7 +820,7 @@ impl<'g> EndMech for TopEnd<'g> {
             let piled = bd.piled(b, env, run, n);
             b.cond_br(piled, (l_cut, &[]), (l_on, &[]));
             b.switch_to(l_cut);
-            self.cut(b, env);
+            self.cut(b, env, false);
             b.br(l_on, &[]);
             b.switch_to(l_on);
         }
@@ -862,7 +864,7 @@ impl<'g> TopEnd<'g> {
             _ => return 0,
         };
         match soft_cap(n) {
-            _ if self.arm || (self.exact && self.ties) => 0,
+            _ if self.arm || (self.exact || self.run.pg_sort) && self.ties => 0,
             i64::MAX => 0,
             soft => soft as u64,
         }

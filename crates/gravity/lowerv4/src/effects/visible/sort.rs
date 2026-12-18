@@ -116,3 +116,37 @@ pub(crate) fn user_fed(gx: &Gx<'_, '_>, r: usize) -> bool {
         && p.ops[..s].iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_)))
         && d.keys.iter().any(|key| key.compare_fn() && !crate::rep::keylane::c_level_cmp(gx, key.opno))
 }
+
+/// A Sort consumed directly by the result pipeline. There is no new order
+/// for a plain LIMIT, a grouping step, an incremental sort or a union.
+pub(crate) fn client_sort(gx: &Gx<'_, '_>, k: usize) -> bool {
+    let root = gx.graph.root as usize;
+    let Some(Source::Breaker { slot }) = gx.pipelines().get(root).map(|p| &p.source) else { return false };
+    gx.life_of(root, *slot).is_some_and(|l| l.0 as usize == k)
+        && gx.group_at(root).is_none()
+        && gx.pipelines()[k].ops.iter().any(|op| matches!(op, Op::Sort(s) if s.presorted == 0 && !s.keys.is_empty()))
+}
+
+/// An immediate integer primary key is still unique after a filter or
+/// projection of one scan. A join or set-returning step may repeat it.
+pub(crate) fn unique_order(
+    gx: &Gx<'_, '_>, k: usize, keys: &[gravity_decompose::ops::shared::sort::SortKey],
+    tlist: Option<&types_nodes::list::NodeList<'_>>, cols: &types_nodes::list::NodeList<'_>,
+) -> bool {
+    let p = &gx.pipelines()[k];
+    let Some((rti, relid, _)) = p.source.relation() else { return false };
+    if !p.ops.iter().all(|op| matches!(op, Op::Project(_) | Op::Filter(_) | Op::Sort(_))) {
+        return false;
+    }
+    let column = |sk: &gravity_decompose::ops::shared::sort::SortKey| -> Option<i16> {
+        if sk.own_family || sk.per_row { return None; }
+        let c = crate::rep::keylane::key_col(sk, tlist, cols.len())?;
+        let var = cols.nth(c as usize).as_target_entry()?.expr.as_var()?;
+        (var.varno == i32::from(rti) && var.varlevelsup == 0 && var.varattno > 0
+            && matches!(var.vartype, 20 | 21 | 23)).then_some(var.varattno)
+    };
+    let mut atts = keys.iter().filter_map(column);
+    let Some(first) = atts.next() else { return false };
+    let Some((pk, n)) = gx.facts.primary_key(relid) else { return false };
+    n > 0 && pk[..n as usize].iter().all(|&a| first == a || atts.clone().any(|v| v == a))
+}

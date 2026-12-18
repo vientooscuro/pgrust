@@ -11,6 +11,8 @@ use super::polled::{sort_by, Poll, Stopped, SORT_RUN};
 pub const CUT_TIES: u64 = 1;
 /// `flags` bit 1: the cut run keeps `RUN_ORDERED` (road `sort.natural`: the producer's next rows extend a sorted run).
 pub const CUT_NATURAL: u64 = 2;
+/// This run is being sealed. Earlier cuts must retain heap order across batches.
+pub const CUT_FINAL: u64 = 4;
 /// spicmp (USEROP): `sort_cut_res_var`'s own bit, never the caller's: a key's comparator is the user's (`RowCmp::exact`)
 /// under WITH TIES (no bounded heap), so the cut orders the whole run by PostgreSQL's qsort (`runs::index`'s exact road),
 /// as PostgreSQL sorts a WITH TIES input in full, never by std's select / sort, which may panic on a raising comparator.
@@ -68,8 +70,12 @@ impl PgHeap<'_> {
 
     /// `tuplesort_heap_insert`: sift-up (Knuth 5.2.3 exercise 16).
     pub(super) fn insert(&self, h: &mut Vec<u32>, t: u32) {
-        let mut j = h.len();
         h.push(t);
+        self.sift_up(h, t);
+    }
+
+    fn sift_up(&self, h: &mut [u32], t: u32) {
+        let mut j = h.len() - 1;
         while j > 0 {
             let i = (j - 1) >> 1;
             if (self.rc)(t, h[i]).is_ge() || Self::failed() {
@@ -122,15 +128,53 @@ impl PgHeap<'_> {
         h
     }
 
+    /// Replay only new input after a soft cut. Keeping just a sorted top n
+    /// loses the permutation that resolves later ties in tuplesort.c.
+    pub(super) fn batch(&self, poll: &mut Poll<'_>, h: &mut [u32], len: usize, resume: bool, seal: bool) -> Result<(), Stopped> {
+        let n = h.len();
+        debug_assert!(n > 0 && n <= len);
+        if resume {
+            // The first n rows have already been relaid, root last.
+            h.swap(0, n - 1);
+        } else {
+            for i in 0..n {
+                poll.batch(i)?;
+                self.sift_up(&mut h[..=i], i as u32);
+                if Self::failed() { return Ok(()) }
+            }
+        }
+        for i in n..len {
+            poll.batch(i)?;
+            if (self.rc)(i as u32, h[0]).is_gt() && !Self::failed() {
+                self.replace_top(h, n, i as u32);
+            }
+            if Self::failed() { return Ok(()) }
+        }
+        if seal {
+            for end in (1..n).rev() {
+                poll.batch(end)?;
+                self.pop(h, end);
+                if Self::failed() { break; }
+            }
+        } else {
+            h.swap(0, n - 1);
+        }
+        Ok(())
+    }
+
+    fn pop(&self, h: &mut [u32], end: usize) {
+        let top = h[0];
+        let last = h[end];
+        self.replace_top(h, end, last);
+        h[end] = top;
+    }
+
     /// `sort_bounded_heap`: the heap's rows in key order (each delete-top's row to the freed slot at the end).
     pub(super) fn sort(&self, mut h: Vec<u32>) -> Vec<u32> {
         let mut n = h.len();
         while n > 1 && !Self::failed() {
-            let top = h[0];
             n -= 1;
-            let t = h[n];
-            self.replace_top(&mut h, n, t);
-            h[n] = top;
+            self.pop(&mut h, n);
         }
         h
     }
@@ -165,5 +209,31 @@ mod heap_tests {
         }
         let got: Vec<i32> = pg.sort(h).iter().map(|&i| v[i as usize]).collect();
         assert_eq!(got, [0, 1, 2]);
+    }
+
+    #[test]
+    fn bounded_batches_preserve_the_postgres_cutoff() {
+        // The "caps" case in scripts/postgres-sort-order.py, including
+        // a final seal with no new rows and a tie across many soft cuts.
+        let expected = [88, 96, 64, 80, 48, 24, 8, 56, 40, 72, 32, 16, 104];
+        let n = expected.len();
+        let key = |i: u32| (i % 8 != 0).then_some(core::cmp::Reverse((i * 11) % 7));
+        CMP_ERR.with(|c| c.set(false));
+        for chunk in [27, 113, 257, 6811] {
+            let mut rows = Vec::new();
+            let mut poll = Poll::new(&|| false);
+            for start in (1..=6811).step_by(chunk) {
+                rows.extend(start..=(start + chunk as u32 - 1).min(6811));
+                let mut top: Vec<_> = (0..n as u32).collect();
+                let rc = |a: u32, b: u32| key(rows[b as usize]).cmp(&key(rows[a as usize]));
+                PgHeap { rc: &rc }.batch(&mut poll, &mut top, rows.len(), start != 1, false).unwrap();
+                rows = top.iter().map(|&i| rows[i as usize]).collect();
+                assert_eq!(key(rows[n - 1]), rows.iter().copied().map(key).max().unwrap());
+            }
+            let mut top: Vec<_> = (0..n as u32).collect();
+            let rc = |a: u32, b: u32| key(rows[b as usize]).cmp(&key(rows[a as usize]));
+            PgHeap { rc: &rc }.batch(&mut poll, &mut top, n, true, true).unwrap();
+            assert_eq!(top.iter().map(|&i| rows[i as usize]).collect::<Vec<_>>(), expected);
+        }
     }
 }

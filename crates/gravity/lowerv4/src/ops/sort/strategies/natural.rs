@@ -7,7 +7,7 @@
 //! the bit: the SQL leaves their order open. Budget 160 lines. Owner M3-SORT.
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{IntBinOp, IntCond, Type, Value};
-use gravity_kernels::ops::sort::entries::{RUN_KEYLANE, RUN_ORDERED};
+use gravity_kernels::ops::sort::entries::{RUN_KEYLANE, RUN_PG_SORT, RUN_ORDERED};
 
 use crate::frame::env::Env;
 use crate::ops::Table;
@@ -25,8 +25,8 @@ pub(crate) const PAD2: i32 = 14;
 /// The run's `pad[2]` bits at the row being stored at `at` (row `len` of `run`, `rb` bytes a row, `pairs` its key pairs):
 /// set at the first row, `RUN_ORDERED` cleared at a row out of order. `tails[i]`: key `i` has an image tail.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn mark(b: &mut FunctionBuilder<'_>, env: &Env, run: Value, at: Value, len: Value, rb: Value, pairs: &[[Value; 2]], tails: &[bool], keylane: bool, natural: bool) {
-    let bits = if keylane { RUN_KEYLANE } else { 0 } | if natural { RUN_ORDERED } else { 0 };
+pub(crate) fn mark(b: &mut FunctionBuilder<'_>, env: &Env, run: Value, at: Value, len: Value, rb: Value, pairs: &[[Value; 2]], tails: &[bool], keylane: bool, natural: bool, pg_width: Option<u8>) {
+    let bits = if keylane { RUN_KEYLANE } else { 0 } | if natural { RUN_ORDERED } else { 0 } | if pg_width.is_some() { RUN_PG_SORT } else { 0 };
     if bits == 0 {
         return;
     }
@@ -36,6 +36,11 @@ pub(crate) fn mark(b: &mut FunctionBuilder<'_>, env: &Env, run: Value, at: Value
     b.switch_to(l_first);
     let v = b.iconst(Type::I8, bits as i64);
     b.store(run, PAD2, v);
+    if let Some(width) = pg_width {
+        // While filling, pad[0] records the radix width. The seal replaces it with RUN_SEALED.
+        let w = b.iconst(Type::I8, width as i64);
+        b.store(run, PAD2 - 2, w);
+    }
     b.br(l_done, &[]);
     b.switch_to(l_later);
     if natural {

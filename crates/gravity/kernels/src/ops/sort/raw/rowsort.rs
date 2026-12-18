@@ -99,8 +99,15 @@ unsafe fn sorted_index(ctx: *mut Ctx, run: *mut SortRun, cmp: &dyn Fn(*const u8,
     let rb = (*run).row_bytes as usize;
     let base = (*run).row(0);
     let mut idx = Work::from_fn_on(ctx, n, |i| i, road)?;
+    let order = super::runs::run_order((*run).pad[2], order);
     let mut scratch = Work::<usize>::block_on(ctx, polled_scratch(n, order), road)?;
     let pending = || !ctx.is_null() && cancel_pending(ctx);
+    if let Some(width) = super::runs::radix_width(&*run, order) {
+        let key = |i: usize| (base.add(i * rb) as *const [u64; 2]).read_unaligned();
+        super::super::radix::sort(&mut Poll::new(&pending), &mut idx, width, &key, &|a, b| cmp(base.add(a * rb), base.add(b * rb)))
+            .map_err(|Stopped| CANCELLED)?;
+        return Ok(idx);
+    }
     match sort_by_order_polled(&mut Poll::new(&pending), &mut idx, &mut scratch, order, &|a, b| cmp(base.add(a * rb), base.add(b * rb))) {
         Ok(()) => Ok(idx),
         Err(Stopped) => Err(CANCELLED),

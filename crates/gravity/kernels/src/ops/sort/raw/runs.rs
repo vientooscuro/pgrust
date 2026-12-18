@@ -10,7 +10,7 @@ use gravity_abi::ctx::cancel_pending;
 use gravity_abi::status::{CANCELLED, ERROR};
 use gravity_abi::Ctx;
 
-use crate::ops::sort::cut::{CUT_EXACT, CUT_LENIENT, CUT_NATURAL};
+use crate::ops::sort::cut::{CUT_FINAL, CUT_EXACT, CUT_LENIENT, CUT_NATURAL};
 use crate::ops::sort::entries::{RunShape, DESCRIBED};
 use crate::ops::sort::polled::{Poll, Stopped, SORT_RUN};
 use crate::ops::sort::rowsort::{polled_scratch, small_on, sort_by_order, sort_by_order_polled, Order, SMALL_SORT_ROWS};
@@ -19,7 +19,8 @@ use crate::table::emit::{Road, Work};
 use gravity_fn::arena::{Kind, OpArena, Owner};
 use crate::util::spill;
 
-use super::super::runs::{RUN_CUT, RUN_HEAP, RUN_KEYLANE, RUN_ORDERED};
+use super::super::radix;
+use super::super::runs::{RUN_PG_SORT, RUN_PG_PREFIX, RUN_CUT, RUN_HEAP, RUN_KEYLANE, RUN_ORDERED};
 
 /// `RunShape::compact`'s prefetch distance in rows (a row's copies at half of it, once the row's own line came).
 const GATHER_AHEAD: usize = 16;
@@ -66,7 +67,7 @@ crate::contract::host! {
             uncut(run);
             if (*ctx).claim.is_section_end() {
                 let (nkey, spec) = (nkey as usize, SortSpec(spec));
-                let st = match cut_top(run, n, &mut |n, out| super::cut(ctx, run, nkey, &|a, b| cmp_rows(nkey / 2, spec, a, b), None, n, flags & CUT_NATURAL, out)) {
+                let st = match cut_top(run, n, &mut |n, out| super::cut(ctx, run, nkey, &|a, b| cmp_rows(nkey / 2, spec, a, b), None, n, flags & CUT_NATURAL | CUT_FINAL, out)) {
                     0 => match resident_top(ctx, n) {
                         Err(e) => e,
                         Ok(true) => seal(ctx, run, nkey, spec),
@@ -107,7 +108,7 @@ crate::contract::host! {
                 Order::Images => 0,
             };
             CMP_ERR.with(|c| c.set(false));
-            let st = cut_top(run, n, &mut |n, out| super::cut(ctx, run, tbl_shape(tbl).1, &|a, b| cmp.cmp(a, b), Some(v), n, flags & CUT_NATURAL | mode, out));
+            let st = cut_top(run, n, &mut |n, out| super::cut(ctx, run, tbl_shape(tbl).1, &|a, b| cmp.cmp(a, b), Some(v), n, flags & CUT_NATURAL | CUT_FINAL | mode, out));
             if CMP_ERR.with(|c| c.get()) {
                 return cmp_failed("a sort compare failed") as *mut u8;
             }
@@ -125,7 +126,7 @@ crate::contract::host! {
 /// D3027 (b): the section end's cut of a top's run to its first `n` rows, only when it holds more (the seal orders the
 /// rest): 0, or a status below zero.
 unsafe fn cut_top(run: *mut SortRun, n: u64, cut: &mut dyn FnMut(u64, *mut u64) -> i64) -> i64 {
-    if ((*run).len as u64) <= n {
+    if ((*run).len as u64) <= n && ((*run).pad[2] & RUN_PG_SORT == 0 || (*run).len == 0) {
         return 0;
     }
     let mut out = [0u64; 2];
@@ -185,7 +186,7 @@ unsafe fn put_res(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec)
 /// An emptied run holds no cut rows (D508: a stale `RUN_CUT` would name a row no cut ordered).
 unsafe fn uncut(run: *mut SortRun) {
     if (*run).len == 0 {
-        (*run).pad[2] &= !(RUN_CUT | RUN_HEAP);
+        (*run).pad[2] &= !(RUN_CUT | RUN_HEAP | RUN_PG_PREFIX | RUN_PG_SORT);
     }
 }
 
@@ -199,9 +200,14 @@ unsafe fn put_at(ctx: *mut Ctx, run: *mut SortRun, region: i64) -> i64 {
     let st = spill(ctx, SPILL_RUN_PUT, region);
     if st >= 0 {
         (*run).clear();
-        (*run).pad[2] &= !(RUN_CUT | RUN_HEAP);
+        (*run).pad[2] &= !(RUN_CUT | RUN_HEAP | RUN_PG_PREFIX | RUN_PG_SORT);
     }
     st.min(0)
+}
+
+pub(super) fn run_order(bits: u8, order: Order) -> Order {
+    // Lenient uses pg_qsort, including PostgreSQL's presorted check.
+    if bits & RUN_PG_SORT != 0 && order == Order::Images { Order::Lenient } else { order }
 }
 
 /// The run's rows in key order: kept as they are (`RUN_ORDERED`), by key 0's radix (`RUN_KEYLANE`), else compared. D4373:
@@ -242,6 +248,7 @@ unsafe fn order_by(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec
 /// `Err` when the grant refuses it. D4411: the order is a polled step (`sort_by_order_polled`, its scratch a block of the
 /// grant too; key 0's radix ticks per pass and per `SORT_RUN` rows): `Err(CANCELLED)` when the statement's abort is pending.
 pub(crate) unsafe fn index(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, order: Order, road: Road) -> Result<Option<Work<u32>>, i64> {
+    let order = run_order((*run).pad[2], order);
     let exact = order == Order::Exact;
     let (bits, n, rb) = ((*run).pad[2], (*run).len as usize, (*run).row_bytes as usize);
     // a heap top's run holding PostgreSQL's bounded heap (an exact top's, or ROW-TOPN's: lowerv4 topk_rows.rs `heap_key`):
@@ -260,6 +267,11 @@ pub(crate) unsafe fn index(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &
     let mut poll = Poll::new(&pending);
     if exact || bits & RUN_KEYLANE == 0 {
         let mut idx = Work::from_fn_on(ctx, n, |i| i as u32, road)?;
+        if let Some(width) = radix_width(&*run, order) {
+            let key = |i| (row(i) as *const [u64; 2]).read_unaligned();
+            radix::sort(&mut poll, &mut idx, width, &key, &|a, b| cmp(row(a), row(b))).map_err(stopped)?;
+            return Ok(Some(idx));
+        }
         let mut scratch = Work::<u32>::block_on(ctx, polled_scratch(n, order), road)?;
         sort_by_order_polled(&mut poll, &mut idx, &mut scratch, order, &|a, b| cmp(row(a), row(b))).map_err(stopped)?;
         return Ok(Some(idx));
@@ -299,6 +311,14 @@ fn stopped(_: Stopped) -> i64 {
     CANCELLED
 }
 
+// pad[0] carries the leading word width until the run is sealed. An
+// already sorted heap must take its own extraction path at any width.
+pub(super) fn radix_width(run: &SortRun, order: Order) -> Option<u8> {
+    let bits = run.pad[2];
+    (bits & (RUN_PG_SORT | RUN_HEAP) == RUN_PG_SORT && order != Order::Exact
+        && run.len as usize >= radix::MIN_ROWS && matches!(run.pad[0], 32 | 64)).then_some(run.pad[0])
+}
+
 /// A run the small road may order: 2 to `SMALL_SORT_ROWS` rows.
 unsafe fn small_len(run: *const SortRun) -> bool {
     (2..=SMALL_SORT_ROWS).contains(&((*run).len as usize))
@@ -312,7 +332,8 @@ unsafe fn small_len(run: *const SortRun) -> bool {
 #[inline(never)]
 unsafe fn small_index(run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, order: Order, at: &mut [u32; SMALL_SORT_ROWS]) -> Option<usize> {
     let (bits, n, rb) = ((*run).pad[2], (*run).len as usize, (*run).row_bytes as usize);
-    if bits & (RUN_HEAP | RUN_ORDERED) != 0 || nkey == 0 || n < 2 || n > SMALL_SORT_ROWS {
+    let order = run_order(bits, order);
+    if bits & (RUN_HEAP | RUN_ORDERED) != 0 || nkey == 0 || n < 2 || n > SMALL_SORT_ROWS || radix_width(&*run, order).is_some() {
         return None;
     }
     let base = (*run).row(0);
@@ -342,7 +363,7 @@ unsafe fn small_index(run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *c
 #[inline(never)]
 unsafe fn small_index_by(run: *mut SortRun, nkey: usize, rc: &RowCmp, at: &mut [u32; SMALL_SORT_ROWS]) -> Option<usize> {
     let (bits, n) = ((*run).pad[2], (*run).len as usize);
-    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() {
+    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() || radix_width(&*run, rc.order()).is_some() {
         return small_index(run, nkey, &|a, b| rc.cmp(a, b), rc.order(), at);
     }
     if n > SMALL_SORT_ROWS {
@@ -356,7 +377,7 @@ unsafe fn small_index_by(run: *mut SortRun, nkey: usize, rc: &RowCmp, at: &mut [
     }
     // SAFETY: the first `n` heads are written above
     let hs = core::slice::from_raw_parts_mut(heads.as_mut_ptr() as *mut Head, n);
-    sort_by_order(hs, rc.order(), &|x, y| rc.head_cmp(&x, &y, &row));
+    sort_by_order(hs, run_order(bits, rc.order()), &|x, y| rc.head_cmp(&x, &y, &row));
     at[..n].iter_mut().zip(hs.iter()).for_each(|(x, h)| *x = h.i);
     Some(n)
 }
@@ -370,7 +391,7 @@ unsafe fn small_index_by(run: *mut SortRun, nkey: usize, rc: &RowCmp, at: &mut [
 /// `Err(CANCELLED)` when the statement's abort is pending, the heads' bytes given back.
 unsafe fn index_by(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, rc: &RowCmp, road: Road) -> Result<Option<Work<u32>>, i64> {
     let (bits, n) = ((*run).pad[2], (*run).len as usize);
-    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() {
+    if bits & (RUN_ORDERED | RUN_KEYLANE | RUN_HEAP) != 0 || nkey == 0 || n < 2 || !rc.heads_ok() || rc.exact() || radix_width(&*run, rc.order()).is_some() {
         return index(ctx, run, nkey, &|a, b| rc.cmp(a, b), rc.order(), road);
     }
     let heads = gravity_abi::ctx::arena_alloc(ctx, n * core::mem::size_of::<Head>()) as *mut Head;
@@ -381,7 +402,7 @@ unsafe fn index_by(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, rc: &RowCmp, r
     let row = |i: u32| base.add(i as usize * rb);
     let pending = || cancel_pending(ctx);
     let mut poll = Poll::new(&pending);
-    let order = rc.order();
+    let order = run_order(bits, rc.order());
     let ordered = (0..n)
         .try_for_each(|i| {
             poll.batch(i)?;

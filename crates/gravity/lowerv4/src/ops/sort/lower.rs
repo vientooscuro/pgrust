@@ -101,7 +101,9 @@ pub(crate) struct RunEnd {
     pub(crate) shape: Shape,
     node: i32,
     /// The pipeline has section-end calls (`Pipeline::finish`): the last run is the section end's, never `finish`'s.
-    finishing: bool,
+    pub(super) finishing: bool,
+    pub(super) pg_sort: bool,
+    pg_width: u8,
     /// Roads sort.keylane, sort.natural (the run's `pad[2]` marks), sort.resident (the open, the merge's protocol).
     pub(crate) keylane: bool,
     pub(crate) natural: bool,
@@ -203,13 +205,32 @@ impl RunEnd {
         let (node, finishing) = (p.node_id, p.desc.finish || arm.finish);
         // a feeding sort's run orders by PostgreSQL's qsort in arrival order, its rows taken serially in heap order
         let (shape, exact) = crate::ops::sort::exact_feed::shape(px, k, keys, tlist, cols);
-        if exact {
+        // A final Sort over a single input has a reproducible PostgreSQL
+        // permutation. Parallel arrival would change both ties and page membership.
+        let pg_sort = tlist.is_some() && !exact && !shape.keys.is_empty() && union_arm(p).is_none()
+            && (arm.resident || !finishing) && crate::effects::visible::sort::client_sort(px.gx, k)
+            && !crate::effects::visible::sort::unique_order(px.gx, k, keys, tlist, cols);
+        let pg_width = if pg_sort && shape.keys.len() == keys.len() {
+            let key = &shape.keys[0];
+            if key.user || key.proc != 0 || key.tail != 0 || keys[0].own_family || keys[0].per_row {
+                0
+            } else {
+                match shape.cols[key.col as usize].tf.base {
+                    23 | 1082 => 32,          // int4, date
+                    20 | 1114 | 1184 => 64,   // int8, timestamp, timestamptz
+                    _ => 0,
+                }
+            }
+        } else {
+            0
+        };
+        if exact || pg_sort {
             px.serial.push(k); // alloc: Program
         }
         let Arm { keylane, natural, resident, .. } = arm;
-        let keylane = keylane && !exact && shape.keys.len() == keys.len(); // lane_key judged the first key, which a Const key drops
+        let keylane = keylane && !exact && !pg_sort && shape.keys.len() == keys.len(); // lane_key judged the first key, which a Const key drops
         let w_run = px.frame_word(WordKey::Open { face: Face::Runs, k, j: u64::MAX, i: runs_word::END_RUN }) as i32 * 8; // D482
-        RunEnd { shape, node, finishing, keylane, natural, resident, w_run, key_word: KeyWord::Sort }
+        RunEnd { shape, node, finishing, pg_sort, pg_width, keylane, natural, resident, w_run, key_word: KeyWord::Sort }
     }
 
     pub(crate) fn run(&self, b: &mut FunctionBuilder<'_>, env: &Env) -> Value {
@@ -401,7 +422,7 @@ impl RunEnd {
             b.store(at, 16 * i as i32, *flags);
             b.store(at, 16 * i as i32 + 8, *word);
         }
-        crate::ops::sort::strategies::natural::mark(b, env, run, at, len, rb, &pairs, &s.tailed(mcx), self.keylane, self.natural);
+        crate::ops::sort::strategies::natural::mark(b, env, run, at, len, rb, &pairs, &s.tailed(mcx), self.keylane, self.natural, self.pg_sort.then_some(self.pg_width));
         let len1 = b.int_bin(IntBinOp::Add, len, env.one);
         let len32 = b.conv(ConvOp::Trunc, Type::I32, len1);
         b.store(run, 4, len32);
