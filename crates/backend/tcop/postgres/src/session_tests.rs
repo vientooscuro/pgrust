@@ -1005,12 +1005,12 @@ fn unnamed_select_recovers_a_source_after_an_intervening_parse() {
 
 #[test]
 fn unnamed_select_recovers_the_oldest_resident_source() {
-    unnamed_switch(16, 0, 2);
+    unnamed_switch(32, 0, 2);
 }
 
 #[test]
-fn unnamed_select_evicts_before_the_seventeenth_source() {
-    unnamed_switch(17, 0, 1);
+fn unnamed_select_evicts_when_the_slot_limit_is_reached() {
+    unnamed_switch(33, 0, 1);
 }
 
 #[test]
@@ -1026,6 +1026,23 @@ fn unnamed_select_evicts_when_the_shared_budget_is_full() {
 #[test]
 fn unnamed_select_discards_oversized_sources_on_replacement() {
     unnamed_switch(2, 128 * 1024, 1);
+}
+
+#[test]
+fn unnamed_select_recharges_only_inactive_plans_on_reuse() {
+    install_fixtures();
+    let mut input = Vec::new();
+    for k in 0..28 {
+        let sql = format!("select $1 as v{} /*{}*/", k % 7, "x".repeat(96 * 1024));
+        let arg = if k < 21 { b"42" } else { b"43" };
+        input.extend(parse_msg("", &sql, &[INT4OID]));
+        input.extend(bind_msg("", "", &[arg]));
+        input.extend(execute_msg("", 0));
+        input.extend(sync_msg());
+    }
+    let rows = frames(&run_session(input)).into_iter().filter(|(t, _)| *t == b'D').count();
+    assert_eq!(rows, 28);
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 2));
 }
 
 #[test]

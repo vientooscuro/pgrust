@@ -42,13 +42,33 @@ struct Previous {
 
 // The active unnamed statement is always separate. Charge each inactive
 // plan again when parking it: a new binding can change its footprint.
-const INACTIVE: usize = 15;
+const INACTIVE: usize = 31;
 const PLAN_BYTES: usize = 128 * 1024;
 const TOTAL_BYTES: usize = 896 * 1024;
 
+#[derive(Default)]
+struct Recent {
+    slots: VecDeque<Previous>,
+    bytes: usize,
+}
+
+impl Recent {
+    fn remove(&mut self, i: usize) -> Previous {
+        let prev = self.slots.remove(i).expect("resident plan");
+        self.bytes -= prev.bytes;
+        prev
+    }
+
+    fn excess(&mut self) -> Option<CachedPlanSourceHandle> {
+        (self.slots.len() > INACTIVE || self.bytes > TOTAL_BYTES).then(|| self.remove(0).source)
+    }
+}
+
 thread_local! {
     static PREVIOUS: RefCell<Option<Previous>> = const { RefCell::new(None) };
-    static RECENT: RefCell<VecDeque<Previous>> = const { RefCell::new(VecDeque::new()) };
+    static RECENT: RefCell<Recent> = const {
+        RefCell::new(Recent { slots: VecDeque::new(), bytes: 0 })
+    };
 }
 
 pub(super) fn clear() {
@@ -63,7 +83,7 @@ pub(super) fn forget() {
 
 pub(super) fn trim() {
     // Dropping a plan also releases its parked portal. Do it out of borrow.
-    for entry in RECENT.with(RefCell::take) {
+    for entry in RECENT.with(RefCell::take).slots {
         plancache::DropCachedPlan(entry.source);
     }
 }
@@ -79,38 +99,31 @@ pub(super) fn keep(source: CachedPlanSourceHandle) -> bool {
         return false;
     };
     prev.bytes = size;
-    let Some(mut charged) = RECENT.with(|entries| {
-        let mut entries = entries.borrow_mut();
-        if entries.is_empty() && entries.try_reserve_exact(INACTIVE).is_err() {
-            return None;
+    let kept = RECENT.with(|recent| {
+        let mut r = recent.borrow_mut();
+        if r.slots.try_reserve(1).is_err() {
+            return false;
         }
-        Some(size + entries.iter().map(|p| p.bytes).sum::<usize>())
-    }) else { return false };
-    // A single large plan may displace several small ones. Release their
-    // portals with no borrow across the drop.
-    loop {
-        let old = RECENT.with(|entries| {
-            let mut entries = entries.borrow_mut();
-            if entries.len() == INACTIVE || charged > TOTAL_BYTES {
-                entries.pop_front()
-            } else {
-                None
-            }
-        });
-        let Some(old) = old else { break };
-        charged -= old.bytes;
-        plancache::DropCachedPlan(old.source);
+        r.slots.push_back(prev);
+        r.bytes += size;
+        true
+    });
+    // An incoming plan can displace several small ones. Never hold a
+    // cache borrow while releasing a plan and its parked portal.
+    while let Some(old) = RECENT.with(|recent| recent.borrow_mut().excess()) {
+        plancache::DropCachedPlan(old);
     }
-    RECENT.with(|entries| entries.borrow_mut().push_back(prev));
-    true
+    kept
 }
 
 fn restore(sql: &str, declared: &[Oid]) -> Option<CachedPlanSourceHandle> {
-    let found = RECENT.with(|entries| {
-        let mut entries = entries.borrow_mut();
-        let i = entries.iter().rposition(|p| p.sql_len == sql.len() && p.declared == declared
-            && plancache::CachedPlanQueryString(p.source) == sql)?;
-        entries.remove(i)
+    let found = RECENT.with(|recent| {
+        let mut r = recent.borrow_mut();
+        let i = r.slots.iter().rposition(|p| {
+            p.sql_len == sql.len() && p.declared == declared
+                && plancache::CachedPlanQueryString(p.source) == sql
+        })?;
+        Some(r.remove(i))
     })?;
     // No fallible operation between replacing the active slot and installing
     // its new handle. A failed revalidation below discards the new source.
