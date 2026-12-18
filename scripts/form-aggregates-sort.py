@@ -70,6 +70,21 @@ def check(db):
     assert db.execute(projected).fetchall() == [
         (*expected(i), i * 10, (expected(i)[2] or 0) + i) for i in range(2, 9)
     ]
+    # Different arm types avoid Merge Append so the parent lookup
+    # consumes a materialized Append with per-arm counters.
+    materialized = projected.replace("select 20001,", "select 20001::smallint,")
+    obj = db.execute("explain (analyze, timing off, format json) " + materialized).fetchone()[0][0]
+    assert any(n["Node Type"] == "Append" for n in nodes(obj["Plan"]))
+    sort = next(n for n in nodes(obj["Plan"]) if n["Node Type"] == "Sort")
+    assert sort["Actual Rows"] == 8
+
+    # Replacing the first branch with a shorter ordered source still
+    # allows the page to consume the second branch.
+    short = materialized.replace("history h", "(select * from history where id < 5) h")
+    assert db.execute(short).fetchall() == [
+        *((*expected(i), i * 10, (expected(i)[2] or 0) + i) for i in range(2, 5)),
+        (20001, None, None, None, 20001),
+    ]
     db.execute("rollback")
 
 

@@ -228,24 +228,40 @@ fn cap_joined_arm<'p>(b: &Builder<'p, '_>, child: Node<'p>, open: &mut Open<'p>,
     use crate::join::JoinDesc;
     use types_nodes::jointype::JoinType;
 
-    if open.union.is_some() || !matches!(open.source, Source::Range { .. } | Source::Index { .. })
-        || !matches!(open.ops.last(), Some(Op::Project(_)))
+    if open.union.is_some() || !matches!(open.ops.last(), Some(Op::Project(_)))
         || child.as_plan().is_none_or(|p| p.plan_rows <= n as f64)
     {
         return;
     }
-    let mut joined = false;
-    for op in open.ops.iter() {
+    // A parallel top keeps n rows per worker. Its merged output can
+    // still contain workers * n rows. A chain of unique LEFT lookups
+    // with no filters produces exactly one row per sorted input.
+    let sorted = match open.source {
+        Source::Range { .. } | Source::Index { .. } => false,
+        Source::Breaker { slot } if breakers::decl_of(&b.graph, slot)
+            .is_some_and(|d| d.breaker.kind == BreakerKind::TopK) => true,
+        _ => return,
+    };
+    let mut first = None;
+    for (i, op) in open.ops.iter().enumerate() {
         match op {
-            Op::Project(_) | Op::Filter(_) => {}
-            Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, .. }) => joined = true,
+            Op::Project(_) => {}
+            Op::Filter(_) if !sorted => {}
+            Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, unique, .. }) if !sorted || *unique => {
+                first.get_or_insert(i);
+            }
+            Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT, unique: true, .. }) if sorted => {
+                first.get_or_insert(i);
+            }
             _ => return,
         }
     }
-    if !joined || crate::effects::of_plan(&crate::effects::Cx::new(b.stmt, b.facts, b.arena), child).acts {
+    let Some(first) = first else { return };
+    if crate::effects::of_plan(&crate::effects::Cx::new(b.stmt, b.facts, b.arena), child).acts {
         return;
     }
-    open.insert(open.ops.len() - 1, Op::Limit { count: Bound::Const(n), offset: Bound::All, ties: None });
+    let at = if sorted { first } else { open.ops.len() - 1 };
+    open.insert(at, Op::Limit { count: Bound::Const(n), offset: Bound::All, ties: None });
 }
 
 fn map_append<'p>(b: &mut Builder<'p, '_>, a: &'p Append<'p>) -> Result<Open<'p>, Refusal> {
