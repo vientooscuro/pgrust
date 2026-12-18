@@ -80,6 +80,8 @@ pub struct AttrInfo {
     /// emit at W = 16 was 9.5 ms of exactly those on the leader (`memcpy` + `strlen` + `int4out`).
     pub fast: u8,
     pub finfo: FmgrInfo,
+    /// The resolved builtin's direct text renderer, as in printtup.
+    pub into: Option<&'static types_fmgr::OutInto>,
 }
 
 pub struct WireNode {
@@ -516,11 +518,17 @@ impl WireNode {
                         NUMERICOUT if !col.typbyval && col.typlen == -1 => FAST_NUMERIC,
                         _ => fast_of(col.typid),
                     };
-                    AttrInfo { typoutput, typsend: InvalidOid, typisvarlena, format, fast, finfo: fmgr_seams::fmgr_info::call(typoutput)? }
+                    let finfo = fmgr_seams::fmgr_info::call(typoutput)?;
+                    let into = if fast == 0 && col.typbyval && !typisvarlena && fmgr_seams::fmgr_out_into::is_installed() {
+                        fmgr_seams::fmgr_out_into::call(&finfo)
+                    } else {
+                        None
+                    };
+                    AttrInfo { typoutput, typsend: InvalidOid, typisvarlena, format, fast, finfo, into }
                 }
                 1 => {
                     let (typsend, typisvarlena) = lsyscache_seams::get_type_binary_output_info::call(col.typid)?;
-                    AttrInfo { typoutput: InvalidOid, typsend, typisvarlena, format, fast: 0, finfo: fmgr_seams::fmgr_info::call(typsend)? }
+                    AttrInfo { typoutput: InvalidOid, typsend, typisvarlena, format, fast: 0, finfo: fmgr_seams::fmgr_info::call(typsend)?, into: None }
                 }
                 _ => return Err(unsupported_format_code(format)),
             };
@@ -753,6 +761,11 @@ fn put_cols<'b>(attrs: &mut [AttrInfo], natts: usize, conv_needed: bool, buf: &m
             continue;
         }
         if this.format == 0 {
+            if let (Some(into), false) = (this.into, conv_needed) {
+                if raw::put_byval_text(buf, into, attr)? {
+                    continue;
+                }
+            }
             if this.typoutput == JSONBOUT && this.typisvarlena && !conv_needed
                 && this.finfo.is_builtin_body(JSONBOUT) && raw::put_jsonb_text(buf, out, attr)? {
                 continue;

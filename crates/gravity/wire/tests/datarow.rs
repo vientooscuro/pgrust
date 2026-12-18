@@ -84,6 +84,8 @@ enum RowFailure {
 thread_local! {
     static ROW_FAILURE: Cell<Option<RowFailure>> = const { Cell::new(None) };
     static ROW_RESETS: Cell<u32> = const { Cell::new(0) };
+    static OID_BUILTIN: Cell<bool> = const { Cell::new(false) };
+    static OID_OUT_CALLS: Cell<usize> = const { Cell::new(0) };
     static SENT: RefCell<Vec<(u8, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
     static CONVERT: Cell<bool> = const { Cell::new(false) };
     static FMGR_INFO_CALLS: Cell<u32> = const { Cell::new(0) };
@@ -161,6 +163,7 @@ fn int4out_fn(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseD
 
 /// oidout under PostgreSQL's contract: the cstring fresh in the frame's result context (an unarmed frame raises).
 fn oidout_fn(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseData) -> PgResult<Datum> {
+    OID_OUT_CALLS.with(|n| n.set(n.get() + 1));
     if let Some(failure) = ROW_FAILURE.with(Cell::get) {
         let mcx = fcinfo.result_mcx();
         mcx.alloc_bytes(64 * 1024)?;
@@ -249,6 +252,7 @@ fn install() {
             DOMAINOID => Ok((INT4OID, 7)),
             _ => Ok((typid, typmod)),
         });
+        fmgr_seams::fmgr_out_into::set(|f| f.is_builtin_body(OIDOUT).then_some(&OID_INTO));
         fmgr_seams::fmgr_info::set(|oid| {
             FMGR_INFO_CALLS.with(|c| c.set(c.get() + 1));
             match oid {
@@ -258,7 +262,13 @@ fn install() {
                 INT8OUT => Ok(FmgrInfo::new(int4out_fn, INT8OUT, 1, true, false)),
                 BOOLOUT | FLOAT4OUT | FLOAT8OUT => Ok(FmgrInfo::new(int4out_fn, oid, 1, true, false)),
                 TEXTOUT => Ok(FmgrInfo::new(textout_fn, TEXTOUT, 1, true, false)),
-                OIDOUT => Ok(FmgrInfo::new(oidout_fn, OIDOUT, 1, true, false)),
+                OIDOUT => {
+                    let mut f = FmgrInfo::new(oidout_fn, OIDOUT, 1, true, false);
+                    if OID_BUILTIN.with(Cell::get) {
+                        f.set_resolution(types_fmgr::FnKind::Builtin, OIDOUT);
+                    }
+                    Ok(f)
+                }
                 NUMERICOUT => Ok(FmgrInfo::new(numericout_fn, NUMERICOUT, 1, true, false)),
                 JSONBOUT => {
                     let mut f = FmgrInfo::new(jsonbout_fn, JSONBOUT, 1, true, false);
@@ -647,6 +657,61 @@ fn a_by_value_column_whose_output_function_allocates_frames() {
     want.extend_from_slice(&5u32.to_be_bytes());
     want.extend_from_slice(b"16384");
     assert_eq!(take_sent(), vec![(b'D', want)]);
+}
+
+// Exercise the same output contract as date/timestamp, including a bound
+// wider than the result and a failure before the row can be sent.
+static OID_INTO: types_fmgr::OutInto = types_fmgr::OutInto {
+    foid: OIDOUT,
+    bound: |v| match v.as_u32() {
+        0 => None,
+        1 => Some(usize::MAX),
+        _ => Some(129),
+    },
+    render: |v, dst| {
+        if v.as_u32() == 2 {
+            return Err(Box::new(types_error::PgError::error("timestamp out of range").with_sqlstate(types_error::ERRCODE_DATETIME_VALUE_OUT_OF_RANGE)));
+        }
+        let s = v.as_u32().to_string();
+        // SAFETY: 129 bytes reserved by the caller, at most ten digits.
+        unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len()) };
+        Ok(s.len())
+    },
+    chars: None,
+};
+
+#[test]
+fn by_value_output_uses_the_registered_renderer_only_when_it_fits() {
+    install();
+    let col = OutCol::new("oid", OIDOID, -1, 4, true);
+    let p = numeric_program(&[col, col]);
+    let mut node = WireNode::new();
+    OID_BUILTIN.with(|c| c.set(true));
+    node.prepare(&p, None).unwrap();
+    take_sent();
+    for convert in [false, true] {
+        CONVERT.with(|c| c.set(convert));
+        let before = OID_OUT_CALLS.with(Cell::get);
+        for i in 0..50 {
+            node.send_row(&[42, 16384], &[0, u8::from(i % 5 == 0)]).unwrap();
+        }
+        let sent = take_sent();
+        assert_eq!(sent.len(), 50);
+        for (i, row) in sent.into_iter().enumerate() {
+            assert_eq!(row, datarow(&[Some(b"42"), (i % 5 != 0).then_some(&b"16384"[..])]));
+        }
+        assert_eq!(OID_OUT_CALLS.with(Cell::get) - before, if convert { 90 } else { 0 });
+    }
+    CONVERT.with(|c| c.set(false));
+    let before = OID_OUT_CALLS.with(Cell::get);
+    node.send_row(&[0, 1], &[0, 0]).unwrap();
+    assert_eq!(OID_OUT_CALLS.with(Cell::get) - before, 2, "declined and oversized bounds must fall back");
+    assert_eq!(take_sent(), [datarow(&[Some(b"0"), Some(b"1")])]);
+    let err = node.send_row(&[3, 2], &[0, 0]).unwrap_err();
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_DATETIME_VALUE_OUT_OF_RANGE);
+    assert!(take_sent().is_empty());
+    node.send_row(&[3, 4], &[0, 0]).unwrap();
+    assert_eq!(take_sent(), [datarow(&[Some(b"3"), Some(b"4")])]);
 }
 
 #[test]

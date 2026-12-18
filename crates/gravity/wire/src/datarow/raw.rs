@@ -46,6 +46,29 @@ pub(super) fn put_inline_text(buf: &mut StringInfo<'_>, v: u64) -> PgResult<bool
     Ok(true)
 }
 
+/// The resolved renderer reads DateStyle and TimeZone when called, not at Bind.
+pub(super) fn put_byval_text(buf: &mut StringInfo<'_>, into: &types_fmgr::OutInto, attr: Datum) -> PgResult<bool> {
+    let Some(bound) = (into.bound)(attr) else { return Ok(false) };
+    let at = buf.len();
+    // The actual text may still fit when its upper bound would exceed the row limit.
+    if bound >= mcx::MAX_ALLOC_SIZE.saturating_sub(at + 4) {
+        return Ok(false);
+    }
+    pq_sendint32(buf, 0)?;
+    let mut rendered = Ok(0);
+    buf.append_written(bound, |dst| {
+        // SAFETY: append_written reserves bound bytes. Initialize them before a
+        // renderer borrows the destination as a fixed-size date or time buffer.
+        rendered = unsafe {
+            dst.write_bytes(0, bound);
+            (into.render)(attr, dst)
+        };
+        rendered.as_ref().copied().unwrap_or(0)
+    })?;
+    buf.overwrite_fixed(at, (rendered? as u32).to_be_bytes());
+    Ok(true)
+}
+
 /// Render the builtin jsonb_out payload directly after its DataRow length.
 pub(super) fn put_jsonb_text(buf: &mut StringInfo<'_>, out: Mcx<'_>, attr: Datum) -> PgResult<bool> {
     // SAFETY: the row owns a live non-null jsonb image until rendering is
