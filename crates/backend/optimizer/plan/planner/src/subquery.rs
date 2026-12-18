@@ -737,7 +737,13 @@ fn preprocess_qual_conditions<'mcx>(
         fromlist.lappend(run.mcx, preprocess_jointree_quals(run, rtable, jointree, child, has_sublinks)?)?;
     }
     let count_page = has_sublinks && crate::subselect::count_bound::page(run, parse);
-    let quals = preprocess_expression_inner(run, rtable, jointree, f.quals, EXPRKIND_QUAL, has_sublinks, count_page)?;
+    let before = run.glob.subplans.len();
+    let mut quals = preprocess_expression_inner(run, rtable, jointree, f.quals, EXPRKIND_QUAL, has_sublinks, count_page)?;
+    // EXPRKIND_QUAL is shared with JOIN ON, HAVING and DML. Only the
+    // statement's own WHERE can reject its base inputs by this rule.
+    if run.glob.subplans.len() != before {
+        quals = crate::subselect::empty::where_qual(run, parse, &fromlist, quals)?;
+    }
     parse.jointree = Some(alloc_leak_in(
         run.mcx,
         types_nodes::primnodes::FromExpr { fromlist, quals },

@@ -20,6 +20,7 @@ use crate::run::PlannerRun;
 
 pub(crate) mod count_bound;
 mod cte_columns;
+pub(crate) mod empty;
 
 // Convert top-level ANY/EXISTS sublinks into SEMI/ANTI JoinExprs stacked into
 // the jointree. New nodes are freshly built here, so the post-hoc fixups
