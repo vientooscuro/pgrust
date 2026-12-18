@@ -264,6 +264,7 @@ fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>],
     let mut b = pb.define(f);
     let x = stop::exits(&mut b);
     let mut env = Env::new_in(&mut b, core, hir, exs, x, mcx);
+    env.serial = !m.desc.is_eligible();
     env.unstaged = plain.is_some();
     if let Some(j) = plain.flatten() {
         let (l_staged, l_plain, l_past) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));

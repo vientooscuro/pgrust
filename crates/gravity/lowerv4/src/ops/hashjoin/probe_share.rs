@@ -164,12 +164,18 @@ impl Probe<'_> {
         let mut ktypes = mcx::pg_vec![in mcx; Type::I64; nk];
         ktypes.extend_in(std::iter::repeat(Type::Bool).take(nk + 1));
         ktypes.extend_in([Type::I64, Type::I64]);
+        // Only a cacheable filter needs the address and original link
+        // of the matched record. A NULL fill carries two zero words.
+        let cache = self.verdict_step(env).is_some();
+        if cache {
+            ktypes.extend_in([Type::I64, Type::I64]);
+        }
         ktypes.extend_from_slice_in(&ctypes[..]);
         let l_cont = b.create_block(&ktypes[..]);
         let (base, f) = (row.row.cells.len(), b.bconst(false));
         let mut jump = |b: &mut FunctionBuilder<'_>, _: &mut Env<'e, '_>, r: &RowVals| -> Carry<'e> {
             let pay = &r.vals[base..base + nk];
-            let args: PgVec<'_, Value> = pay.iter().map(|v| v.0).chain(pay.iter().map(|v| v.1.unwrap_or(f))).chain([f, next_p, m1]).chain(r.carry.params()).collect_in(mcx);
+            let args: PgVec<'_, Value> = pay.iter().map(|v| v.0).chain(pay.iter().map(|v| v.1.unwrap_or(f))).chain([f, next_p, m1]).chain(cache.then_some([p, link]).into_iter().flatten()).chain(r.carry.params()).collect_in(mcx);
             b.br(l_cont, &args[..]);
             r.carry.copy_in(mcx)
         };
@@ -181,12 +187,19 @@ impl Probe<'_> {
         env.redo_probes.pop();
         let l_after = b.create_block(&ctypes);
         let zero = env.zero;
-        self.fill_to(b, env, &ce, (l_cont, l_after), &|t, c| n_of(nk, zero).chain(n_of(nk + 1, t)).chain([zero, zero]).chain(c.params()).collect_in(mcx));
+        self.fill_to(b, env, &ce, (l_cont, l_after), &|t, c| n_of(nk, zero).chain(n_of(nk + 1, t)).chain([zero, zero]).chain(cache.then_some([zero, zero]).into_iter().flatten()).chain(c.params()).collect_in(mcx));
         b.switch_to(l_cont);
         let ks = mcx::to_vec_in(b.block_params(l_cont), mcx);
         let (tag, np, mk) = (ks[2 * nk], ks[2 * nk + 1], ks[2 * nk + 2]);
         let held = self.held(env, &words, &ks[..], tag);
-        let c = self.rest(b, env, row, next, &ks[..], 3);
+        let saved = env.post_match;
+        if let Some(step) = self.verdict_step(env) {
+            env.post_match = Some(crate::ops::hashjoin::probe::verdict::Verdict {
+                node: self.node, step, addr: ks[2 * nk + 3], link: ks[2 * nk + 4], offset: self.sh.link_off(), fill: Some(tag),
+            });
+        }
+        let c = self.rest(b, env, row, next, &ks[..], if cache { 5 } else { 3 });
+        env.post_match = saved;
         if held {
             env.redo_nests.pop();
             env.redo_probes.pop();

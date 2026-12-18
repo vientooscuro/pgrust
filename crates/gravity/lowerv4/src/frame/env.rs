@@ -213,6 +213,8 @@ pub struct Env<'e, 'p> {
     /// matched record's own image; its payload row is on `redo_nests` under that node), for a write's EvalPlanQual redo in
     /// the IR (epq_ir.rs `Redo::Probe`: the newest version's image against it).
     pub redo_probes: mcx::PgVec<'e, (i32, mcx::PgVec<'e, Value>)>,
+    pub(crate) serial: bool,
+    pub(crate) post_match: Option<crate::ops::hashjoin::probe::verdict::Verdict>,
     /// The row's locator (H28), set by the frame after the source's `row()` when the end is a row op.
     pub loc: Option<crate::face::source::Locator>,
     /// The joined row's INNER_VAR columns (attno `a` is cell `inner[a - 1]` of the row handed on), set by a probe for the
@@ -378,6 +380,8 @@ impl<'e, 'p> Env<'e, 'p> {
             redo_own: mcx::PgVec::new_in(mcx),
             redo_nests: mcx::PgVec::new_in(mcx),
             redo_outers: mcx::PgVec::new_in(mcx),
+            post_match: None,
+            serial: false,
             redo_probes: mcx::PgVec::new_in(mcx),
             loc: None,
             inner: None,

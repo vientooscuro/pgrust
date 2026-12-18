@@ -263,7 +263,18 @@ impl Probe<'_> {
                 crate::ops::hashjoin::build::mark(b, marks, hv.recs, r, self.sh.rec.get());
                 if matches!(self.jt, JoinType::JOIN_RIGHT | JoinType::JOIN_FULL) || self.semi_hands { next(b, env, &row2) } else { carry.copy_in(env.mcx) }
             }
-            _ => next(b, env, &row2),
+            _ => {
+                let saved = env.post_match;
+                if let (Some(step), false, Rec::At(r, link)) = (self.verdict_step(env), self.share, rec) {
+                    let addr = b.conv(gravity_ir::ConvOp::PtrToInt, Type::I64, r);
+                    env.post_match = Some(crate::ops::hashjoin::probe::verdict::Verdict {
+                        node: self.node, step, addr, link, offset: self.sh.link_off(), fill: None,
+                    });
+                }
+                let c = next(b, env, &row2);
+                env.post_match = saved;
+                c
+            }
         };
         if outer {
             env.redo_outers.pop();

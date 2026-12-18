@@ -12,6 +12,8 @@
 //! laid `DBITS` or `DENSE` (each key once) runs the frame's single-row body (V4R-27, `single_guard`): the one record or
 //! none, handed on as a filter would, no chain, no offset word, so no loop header carries the fold's carry.
 //! The build op on the build's own pipeline is an identity step (the end stores the row).
+pub(crate) mod verdict;
+
 use core::cell::Cell as VCell;
 use std::rc::Rc;
 
@@ -127,6 +129,7 @@ pub(crate) struct Probe<'g> {
     /// D3553 (B, probe_share.rs): a LEFT / FULL probe lowers the steps after it once, for its hits and its miss, in a
     /// pipeline stacking `cost::compile::FILL_SHARE_MIN_PROBES` NULL-filling joins or more (`Gx::fills_share`).
     pub(crate) share: bool,
+    pub(crate) post_match: Option<usize>,
     /// D3168 (join.probe.staged, strategies/probe_stage.rs): a probe whose join drops its unmatched rows, keyed by its
     /// source's columns, with none of the per-call or per-row state a block's stages would run ahead of (a lazy or
     /// deferred build, a rerun call's mode or order, EvalPlanQual's word, a kept table's reset, a fill); `sg` its window's
@@ -447,7 +450,9 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let share = fill.is_some_and(|f| f.left) && gx.fills_share(k);
     let quiet = !lazy && !defer && calls.is_none() && order.is_none() && epq.is_none() && reset.is_none() && fill.is_none() && !semi_hands && !*catalog;
     let stages = quiet && k < gx.pipelines().len() && keys.iter().all(|x| matches!(x, KeySrc::Col(..))) && crate::ops::hashjoin::strategies::probe_stage::takes(jt);
-    mcx::pg_box_dyn!(px.mcx(), Probe { sh, keys, qual, node, consumed, unique: *unique, offset, life, hv: VCell::new(None), mult: mult && !lazy, prefix_safe, defer, held, fill, lazy, jt, semi_hands, kept, kv: VCell::new(None), calls, cm: VCell::new(None), order, arm_close, epq, reset, confirmed, ordered, rf, rfl: VCell::new(None), share, stages, sg: VCell::new(None), ahead } => dyn StepMech + 'g)
+    let post_match = (jt == JoinType::JOIN_LEFT && !mult && !*catalog && kept.is_none() && epq.is_none() && calls.is_none()
+        && verdict::eligible(px, k, j, &sh)).then_some(j + 1);
+    mcx::pg_box_dyn!(px.mcx(), Probe { post_match, sh, keys, qual, node, consumed, unique: *unique, offset, life, hv: VCell::new(None), mult: mult && !lazy, prefix_safe, defer, held, fill, lazy, jt, semi_hands, kept, kv: VCell::new(None), calls, cm: VCell::new(None), order, arm_close, epq, reset, confirmed, ordered, rf, rfl: VCell::new(None), share, stages, sg: VCell::new(None), ahead } => dyn StepMech + 'g)
 }
 
 /// D3194: the Join face's frame word (by op) that a probe's row filter sample counts in (0 / 1 unused, 2 / 3
@@ -710,7 +715,7 @@ pub(crate) fn make_swapped<'g>(px: &mut Px<'g, '_>, s: &Swap) -> PgBox<'g, dyn S
     };
     let mut ahead = PgVec::new_in(mcx);
     keep(px, s.build, swapped, &mut ahead);
-    mcx::pg_box_dyn!(mcx, Probe { sh, keys, qual, node, consumed, unique: false, offset, life, hv: VCell::new(None), mult: false, prefix_safe: true, defer: false, held, fill: None, lazy: false, jt: JoinType::JOIN_INNER, semi_hands: false, kept: None, kv: VCell::new(None), calls: None, cm: VCell::new(None), order: None, arm_close: false, epq: None, reset: None, confirmed: 0, ordered: false, rf: None, rfl: VCell::new(None), share: false, stages: false, sg: VCell::new(None), ahead } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(mcx, Probe { post_match: None, sh, keys, qual, node, consumed, unique: false, offset, life, hv: VCell::new(None), mult: false, prefix_safe: true, defer: false, held, fill: None, lazy: false, jt: JoinType::JOIN_INNER, semi_hands: false, kept: None, kv: VCell::new(None), calls: None, cm: VCell::new(None), order: None, arm_close: false, epq: None, reset: None, confirmed: 0, ordered: false, rf: None, rfl: VCell::new(None), share: false, stages: false, sg: VCell::new(None), ahead } => dyn StepMech + 'g)
 }
 
 impl Probe<'_> {

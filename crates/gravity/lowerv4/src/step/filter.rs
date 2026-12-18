@@ -182,7 +182,10 @@ pub(crate) fn quals_then<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>,
         }
     };
     for &q in qs.iter() {
-        let pass = crate::step::expr::pred(b, env, node, row, q);
+        let pass = match env.post_match {
+            Some(m) if qs.len() == 1 && node == m.node && env.step == Some(m.step) => m.test(b, env, row, q),
+            _ => crate::step::expr::pred(b, env, node, row, q),
+        };
         let l_yes = b.create_block(&[]);
         b.cond_br(pass, (l_yes, &[]), (l_fail, fail));
         b.switch_to(l_yes);
