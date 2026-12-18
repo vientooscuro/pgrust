@@ -1436,6 +1436,53 @@ fn numeric_agg_deserialize_errors() {
 }
 
 #[test]
+fn packed_numeric_transition_keeps_no_input_in_the_result_context() {
+    use ::datum::Datum;
+    use ::mcx::MemoryContext;
+    use ::types_fmgr::{AggStateNode, LocalFcinfo};
+    use crate::builtins::{fc_numeric_accum, fc_numeric_avg_accum, ShortNum};
+
+    let ctx = MemoryContext::new("packed-args");
+    let scratch = MemoryContext::new("packed-reference");
+    // The short numeric image can use the entire 126-byte short payload.
+    let full = "9".repeat(248);
+    let inputs = ["-0.000", "0", "-1.200", "1.20", full.as_str(), "NaN", "Infinity", "-Infinity"];
+    for square in [false, true] {
+        let mut agg = AggStateNode::new(MemoryContext::new("packed-aggregate"));
+        let mut actual = NumericAggState::new(square);
+        let mut reference = NumericAggState::new(square);
+        let mut fci = LocalFcinfo::<2>::fresh(0);
+        fci.context = agg.fm_node_ptr();
+        // SAFETY: ctx and actual outlive calls through this frame.
+        unsafe { fci.set_result_mcx(ctx.mcx()) };
+        let before = ctx.used();
+        for v in inputs {
+            let image = n(v);
+            let src = image.payload();
+            let mut arg = ShortNum([0; 128]);
+            assert!(src.len() <= 126);
+            // SAFETY: arg has room for both the header and the payload.
+            unsafe { ::types_tuple::varatt::set_varsize_short(arg.0.as_mut_ptr(), src.len() + 1) };
+            arg.0[1..=src.len()].copy_from_slice(src);
+            fci.set_arg(0, Datum::from_usize(&mut actual as *mut _ as usize));
+            fci.set_arg(1, Datum::from_usize(arg.0.as_ptr() as usize));
+            if square {
+                fc_numeric_accum(None, &mut fci).unwrap();
+            } else {
+                fc_numeric_avg_accum(None, &mut fci).unwrap();
+            }
+            arg.0.fill(0);
+            do_numeric_accum(&mut reference, scratch.mcx(), image.num()).unwrap();
+            assert_eq!(
+                serialize_numeric_state(&mut actual, square),
+                serialize_numeric_state(&mut reference, square),
+            );
+        }
+        assert_eq!(ctx.used(), before, "retained short numeric inputs");
+    }
+}
+
+#[test]
 fn numeric_agg_combine_matches_serial() {
     use ::mcx::MemoryContext;
 

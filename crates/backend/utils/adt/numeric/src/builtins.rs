@@ -560,7 +560,16 @@ fn numeric_accum_common(fcinfo: &mut Fcinfo, calc_sum_x2: bool) -> PgResult<Datu
         // SAFETY: arg1 read guarded by the isnull check; state as
         // fc_int8_avg_accum.
         unsafe {
-            let num = num_arg(fcinfo, 1)?;
+            // Accumulation consumes the input digits before returning.
+            // Keep unaligned short payloads in a single aligned stack slot.
+            let p = fcinfo.arg_ptr(1);
+            let mut buf;
+            let num = if ::types_tuple::varatt::varatt_is_1b(p) && !::types_tuple::varatt::varatt_is_1b_e(p) {
+                buf = ShortNum([0; 128]);
+                num_arg_local(fcinfo, 1, &mut buf)?
+            } else {
+                num_arg(fcinfo, 1)?
+            };
             crate::aggregates::do_numeric_accum(&mut *state, agg_mcx, num)?;
         }
     }
