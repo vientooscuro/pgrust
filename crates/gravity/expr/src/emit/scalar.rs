@@ -912,8 +912,16 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
             }
         }
         let status = match call.how {
-            How::Shim { .. } => {
-                let h = self.b.declare_host_once("gravity_expr::shim", &[Type::Ptr, Type::Ptr], Some(Type::I64), host::shim as *const () as usize, flags);
+            How::Shim { shim, convs, byref } => {
+                let textcat = call.strict && call.nargs == 2 && byref && shim.oid == 1258
+                    && self.p.convs[convs as usize..convs as usize + 2].iter()
+                        .all(|c| c.kind == gravity_fn::ArgKind::P && c.typlen == -1);
+                let (name, addr) = if textcat {
+                    ("gravity_expr::textcat", host::textcat as *const () as usize)
+                } else {
+                    ("gravity_expr::shim", host::shim as *const () as usize)
+                };
+                let h = self.b.declare_host_once(name, &[Type::Ptr, Type::Ptr], Some(Type::I64), addr, flags);
                 self.b.call_host(h, &[cell, region], Some(Type::I64)).unwrap()
             }
             How::Fmgr(_) => {

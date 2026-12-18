@@ -549,6 +549,40 @@ impl Drop for EmitState<'_> {
     }
 }
 
+// Byte copies do not need the aligned scratch image required by numeric
+// and other payload consumers. Leave compressed and external images to the shim.
+#[inline]
+unsafe fn inline_text(p: *const u8) -> Option<gravity_fn::View> {
+    use types_tuple::varatt;
+    if crate::views::varlena_is_plain(p) {
+        Some(gravity_fn::View::of_image(p))
+    } else if varatt::varatt_is_1b(p) && !varatt::varatt_is_1b_e(p) {
+        Some(gravity_fn::View { ptr: p.add(1), len: varatt::varsize_1b(p) as u64 - 1 })
+    } else {
+        None
+    }
+}
+
+gravity_abi::host! {
+    /// # Safety
+    /// As for `shim`, with two live, non-null text datums at a strict textcat site.
+    pub unsafe fn textcat(cell: u64, region: u64) -> u64 {
+        let cp = cell as *mut Cell;
+        guarded(cp, || {
+            let args = Cell::args(cp);
+            let Some(a) = inline_text(args[0] as *const u8) else { return shim_call(cell, region) };
+            let Some(b) = inline_text(args[1] as *const u8) else { return shim_call(cell, region) };
+            let result = gravity_fn::region_payload2(region as *mut Region, a.bytes(), b.bytes());
+            if result.status == gravity_fn::OK {
+                (*cp).out = result.val as usize as i64;
+                STATUS_OK as u64
+            } else {
+                fail(&mut *cp, crate::views::no_space())
+            }
+        })
+    }
+}
+
 gravity_abi::host! {
     /// The tier-B host: the shim over the cell's arguments (views formed in `region`); the status.
     /// # Safety — `cell` is a live `Cell` of an `EmitState` whose program is live; `region` a live `Region`.
@@ -922,6 +956,37 @@ mod tests {
         // SAFETY: the state's one cell, live while `st` is
         unsafe { Cell::args(st.ptr())[..args.len()].copy_from_slice(args) };
         st
+    }
+
+    #[test]
+    fn textcat_uses_only_output_space_for_inline_bytes() {
+        use types_tuple::varatt;
+        #[repr(align(8))]
+        struct Aligned([u8; 16]);
+        let mut short = Aligned([0; 16]);
+        let mut plain = Aligned([0; 16]);
+        // A packed value at an even address has an odd payload. Byte copies do not need alignment.
+        unsafe { varatt::set_varsize_short(short.0.as_mut_ptr(), 4) };
+        short.0[1..4].copy_from_slice(b"abc");
+        plain.0[..4].copy_from_slice(&varatt::set_varsize_4b_word(6).to_ne_bytes());
+        plain.0[4..6].copy_from_slice(b"de");
+        let how = How::Shim { shim: gravity_fn::shim_of(1258).unwrap(), convs: 0, byref: true };
+        let call = Call { funcid: 1258, args: Kids { start: 0, len: 2 }, nargs: 2, strict: true, collation: 100, how, rettype: 25, volatile: false };
+        let convs = [ArgConv { kind: ArgKind::P, typlen: -1 }; 2];
+        let p = short.0.as_ptr() as i64;
+        let q = plain.0.as_ptr() as i64;
+        for (args, expected) in [([p, q], b"abcde".as_slice()), ([q, p], b"deabc"), ([p, p], b"abcabc")] {
+            let mut st = one(2, Cell::head(&call, convs.as_ptr(), core::ptr::null_mut(), 0), &args);
+            let mut buf = Aligned([0; 16]);
+            let n = expected.len() + 4;
+            let mut region = Region::over(&mut buf.0[..n]);
+            // SAFETY: both arguments, the call and the output region outlive the host call.
+            let status = unsafe { super::textcat(st.ptr() as u64, &mut region as *mut Region as u64) };
+            assert_eq!(status as i64, STATUS_OK);
+            assert_eq!(st.cell(0).out, buf.0.as_ptr() as i64);
+            assert_eq!(&buf.0[..4], &varatt::set_varsize_4b_word(n as u32).to_ne_bytes());
+            assert_eq!(&buf.0[4..n], expected);
+        }
     }
 
     #[test]
