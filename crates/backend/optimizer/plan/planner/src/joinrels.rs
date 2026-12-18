@@ -145,6 +145,9 @@ pub fn standard_join_search<'mcx>(
                 crate::allpaths::generate_useful_gather_paths(run, rel, false)?;
             }
             crate::pathnode::set_cheapest(run, rel)?;
+            if lev < levels_needed {
+                crate::allpaths::add_ordered_outer(run, rel);
+            }
         }
     }
 

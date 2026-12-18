@@ -47,21 +47,36 @@ pub fn make_one_rel<'mcx>(
     crate::joinrels::make_rel_from_joinlist(run, joinlist)
 }
 
-// ORDER BY on the preserved side of a left join can be supplied by a sorted
-// scan. Let nested loops compete on startup cost without sorting the wider
-// joined tuples. The limit is a costing hint only: no input rows are dropped.
-fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
+// Offer the requested order as soon as the preserved input can supply
+// all keys. A key from a nullable lookup may only appear after the join.
+// The limit is a costing hint only: later filters can reject any prefix.
+pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
+    use crate::relnode::{relids_equal, relids_is_subset, relids_overlap};
+    use types_pathnodes::{JOIN_LEFT, RELOPT_JOINREL};
+
     let root = &run.root;
     let keys = &root.sort_pathkeys;
-    let base = root.rel(rel);
-    if root.limit_tuples <= 0.0 || root.limit_tuples >= base.rows || keys.is_empty()
-        || base.reloptkind != RELOPT_BASEREL || root.join_info_list.is_empty()
-        || !root.join_info_list.iter().all(|sj| sj.jointype == types_pathnodes::JOIN_LEFT
-            && !crate::relnode::relids_overlap(&sj.min_righthand, &base.relids))
+    let input = root.rel(rel);
+    if root.limit_tuples <= 0.0 || root.limit_tuples >= input.rows || keys.is_empty()
+        || root.join_info_list.is_empty()
     {
         return;
     }
-    let Some(path) = base.cheapest_total_path else { return };
+    let preserved = match input.reloptkind {
+        RELOPT_BASEREL => root.join_info_list.iter().all(|sj| {
+            sj.jointype == JOIN_LEFT && !relids_overlap(&sj.min_righthand, &input.relids)
+        }),
+        RELOPT_JOINREL => root.join_info_list.iter().any(|sj| {
+            sj.jointype == JOIN_LEFT
+                && relids_is_subset(&sj.min_lefthand, &input.relids)
+                && !relids_overlap(&sj.min_righthand, &input.relids)
+        }),
+        _ => false,
+    };
+    if !preserved {
+        return;
+    }
+    let Some(path) = input.cheapest_total_path else { return };
     let scan = root.path(path).base();
     if scan.param_info.is_some() || types_pathnodes::pathkeys_contained_in(keys, &scan.pathkeys) {
         return;
@@ -71,9 +86,21 @@ fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
         let ec = root.ec(id);
         !ec.ec_has_volatile && ec.ec_members.iter().any(|&member| {
             let em = root.em(member);
-            !em.em_is_child && !em.em_is_const
-                && crate::relnode::relids_equal(&em.em_relids, &base.relids)
-                && root.expr_node(em.em_expr).as_var().is_some()
+            let expr = *root.expr_node(em.em_expr);
+            if em.em_is_child || em.em_is_const || expr.as_var().is_none() {
+                return false;
+            }
+            if input.reloptkind == RELOPT_BASEREL {
+                return relids_equal(&em.em_relids, &input.relids);
+            }
+            // Membership alone is insufficient: the projection may have
+            // dropped the column, or the Var may need another nulling join.
+            relids_is_subset(&em.em_relids, &input.relids)
+                && scan.pathtarget_id.is_some_and(|target| {
+                    root.pathtarget(target).exprs.iter().any(|&e| {
+                        types_nodes::equal(*root.expr_node(e), expr)
+                    })
+                })
         })
     }) {
         return;
