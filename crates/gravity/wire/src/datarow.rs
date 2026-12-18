@@ -658,12 +658,17 @@ impl WireNode {
         let send_ctx = self.send_ctx.as_mut().expect("wire node before prepare");
         let natts = self.natts;
         pq_beginmessage_reuse(buf, PQMSG_DATA_ROW);
-        put_cols(attrs, natts, conv_needed, buf, send_ctx.mcx(), values, isnull)?;
-        match self.hold.as_mut() {
-            Some(h) => h.with_vec(|v| frame_into(v, PQMSG_DATA_ROW, buf.as_bytes())), // alloc: Exec charged h.owner()
-            None => pq_endmessage_reuse(buf)?,
-        }
+        let sent = put_cols(attrs, natts, conv_needed, buf, send_ctx.mcx(), values, isnull).and_then(|()| {
+            match self.hold.as_mut() {
+                Some(h) => h.with_vec(|v| frame_into(v, PQMSG_DATA_ROW, buf.as_bytes())), // alloc: Exec charged h.owner()
+                None => pq_endmessage_reuse(buf)?,
+            }
+            Ok(())
+        });
+        // The message and any error own their bytes. A reused node must also
+        // release the output function's scratch space after a failed send.
         send_ctx.reset();
+        sent?;
         self.rows += 1;
         Ok(())
     }

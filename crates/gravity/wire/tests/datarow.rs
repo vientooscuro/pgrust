@@ -72,7 +72,15 @@ const NUMERICOID: Oid = 1700;
 const NUMERICOUT: Oid = 1702;
 const NUMERICSEND: Oid = 2918;
 
+#[derive(Clone, Copy)]
+enum RowFailure {
+    Output,
+    Send,
+}
+
 thread_local! {
+    static ROW_FAILURE: Cell<Option<RowFailure>> = const { Cell::new(None) };
+    static ROW_RESETS: Cell<u32> = const { Cell::new(0) };
     static SENT: RefCell<Vec<(u8, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
     static CONVERT: Cell<bool> = const { Cell::new(false) };
     static FMGR_INFO_CALLS: Cell<u32> = const { Cell::new(0) };
@@ -148,6 +156,14 @@ fn int4out_fn(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseD
 
 /// oidout under PostgreSQL's contract: the cstring fresh in the frame's result context (an unarmed frame raises).
 fn oidout_fn(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseData) -> PgResult<Datum> {
+    if let Some(failure) = ROW_FAILURE.with(Cell::get) {
+        let mcx = fcinfo.result_mcx();
+        mcx.alloc_bytes(64 * 1024)?;
+        mcx.context().register_reset_callback(|| ROW_RESETS.with(|n| n.set(n.get() + 1)));
+        if matches!(failure, RowFailure::Output) {
+            return Err(Box::new(types_error::PgError::error("output failed").with_sqlstate(types_error::ERRCODE_UNTRANSLATABLE_CHARACTER)));
+        }
+    }
     let s = fcinfo.arg(0).as_u32().to_string();
     types_fmgr::out_cstring(fcinfo, s.len() + 1, |b| {
         b[..s.len()].copy_from_slice(s.as_bytes());
@@ -175,6 +191,9 @@ fn install() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         pqcomm_seams::pq_putmessage::set(|msgtype, body| {
+            if matches!(ROW_FAILURE.with(Cell::get), Some(RowFailure::Send)) {
+                return Err(Box::new(types_error::PgError::error("send failed").with_sqlstate(types_error::ERRCODE_CONNECTION_FAILURE)));
+            }
             SENT.with(|s| s.borrow_mut().push((msgtype, body.to_vec())));
             Ok(0)
         });
@@ -573,6 +592,37 @@ fn a_by_value_column_whose_output_function_allocates_frames() {
     want.extend_from_slice(&5u32.to_be_bytes());
     want.extend_from_slice(b"16384");
     assert_eq!(take_sent(), vec![(b'D', want)]);
+}
+
+#[test]
+fn failed_row_releases_the_output_context_and_preserves_the_error() {
+    install();
+    CONVERT.with(|c| c.set(false));
+    let mut node = WireNode::new();
+    node.prepare(&numeric_program(&[OutCol::new("oid", OIDOID, -1, 4, true)]), None).unwrap();
+    take_sent();
+    for (failure, message, code) in [
+        (RowFailure::Output, "output failed", types_error::ERRCODE_UNTRANSLATABLE_CHARACTER),
+        (RowFailure::Send, "send failed", types_error::ERRCODE_CONNECTION_FAILURE),
+    ] {
+        let before = ROW_RESETS.with(Cell::get);
+        ROW_FAILURE.with(|c| c.set(Some(failure)));
+        let err = node.send_row(&[42], &[0]).unwrap_err();
+        ROW_FAILURE.with(|c| c.set(None));
+        assert_eq!(ROW_RESETS.with(Cell::get), before + 1);
+        assert_eq!(err.message(), message);
+        assert_eq!(err.sqlstate(), code);
+        assert_eq!(node.rows(), 0);
+    }
+    node.send_row(&[42], &[0]).unwrap();
+    assert_eq!(take_sent(), [datarow(&[Some(b"42")])]);
+    assert_eq!(node.rows(), 1);
+    node.hold();
+    node.send_row(&[7], &[0]).unwrap();
+    node.send_row(&[123], &[0]).unwrap();
+    assert!(take_sent().is_empty());
+    node.release().unwrap();
+    assert_eq!(take_sent(), [datarow(&[Some(b"7")]), datarow(&[Some(b"123")])]);
 }
 
 /// PostgreSQL 18.6's `numeric::text` for each input (fixtures/numeric_out_pg18.tsv, from `SELECT s, s::numeric::text`): zero at every scale,
