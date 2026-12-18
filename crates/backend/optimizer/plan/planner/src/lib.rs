@@ -17,6 +17,7 @@ pub mod agg_algebra;
 pub mod groupkey_trim;
 pub mod grouping;
 pub mod decorrelate;
+mod projected;
 pub(crate) mod unnest;
 pub mod groupingsets_union;
 pub mod gravity_paths;
@@ -380,6 +381,7 @@ pub fn standard_planner<'mcx>(
     // forgotten run: its relation pins (partdesc.c:472) are released on the
     // success exit (planner.c:624-625) and, by the local's drop, on every
     // `?` exit (C: the resource owner's relcache release).
+    let parse = projected::page(mcx, parse)?.unwrap_or(parse);
     let alternative = decorrelate::alternative(mcx, parse)?;
     let (unnested, restricted) = unnest::alternatives(mcx, parse)?;
     let (unnested, probe) = unnest::probe::offer(mcx, parse, unnested)?;
