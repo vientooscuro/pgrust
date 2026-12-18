@@ -60,6 +60,35 @@ def check(db):
     assert tx_scan["Node Type"] == "Index Scan"
     assert 0 < plan["Local Hit Blocks"] < 500, plan["Local Hit Blocks"]
     assert plan["Temp Written Blocks"] == 0
+
+    # Independent cursors over the same index. Both runs own text cells,
+    # including external values, and the second one must restore on ties.
+    both = """
+        select p.id, d.id, d.note, t.id, t.note
+        from page_owner p
+        join page_doc d on d.owner_id=p.id
+        join page_doc t on t.owner_id=p.id
+        where p.name in ('0','1') order by p.id
+    """
+    db.execute("set local enable_nestloop = off")
+    db.execute("set local enable_material = off")
+
+    def pairs(start, end):
+        return [(i, *d, *t) for i in range(start, end) if i%5 < 2
+                for d in docs[i] for t in docs[i]]
+
+    initial = pairs(1, 90)
+    skipped = len(pairs(1, 2200))
+    assert skipped > 1024
+    for offset, rows in [(0, initial), (skipped, pairs(2200, 2460)), (0, initial)]:
+        result = db.execute(both + " limit %s offset %s", (len(rows), offset), prepare=True)
+        assert Counter(result) == Counter(rows)
+    plan = db.execute(explain + both + " limit 48").fetchone()[0][0]["Plan"]
+    top = plan["Plans"][0]
+    assert top["Node Type"] == "Merge Join" and top["Join Type"] == "Inner"
+    assert top["Plans"][0]["Node Type"] == "Merge Join"
+    assert 0 < plan["Local Hit Blocks"] < 800, plan["Local Hit Blocks"]
+    assert plan["Temp Written Blocks"] == plan["Temp Read Blocks"] == 0
     db.execute("rollback")
 
 
