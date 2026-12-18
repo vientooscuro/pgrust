@@ -53,6 +53,17 @@ def check(db, verify_plans=True):
     db.execute("set local debug_print_plan=off")
     assert db.execute("select pg_temp.g(8)").fetchone() == (18952,)
     assert db.execute("execute bound", prepare=False).fetchone() == (18947,)
+    db.execute("savepoint change_input")
+    db.execute("insert into l values (1)")
+    assert db.execute("execute bound", prepare=False).fetchone() == (18968,)
+    db.execute("insert into r values (0)")
+    try:
+        db.execute("execute bound", prepare=False)
+    except psycopg.errors.DivisionByZero:
+        db.execute("rollback to savepoint change_input")
+    else:
+        raise AssertionError("cached program ignored the new zero divisor")
+    assert db.execute("execute bound", prepare=False).fetchone() == (18947,)
     assert db.execute("show enable_material").fetchone() == ("on",)
     db.execute("deallocate bound")
     for mode in ("force_generic_plan", "force_custom_plan"):

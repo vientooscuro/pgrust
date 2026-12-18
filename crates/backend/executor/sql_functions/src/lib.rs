@@ -1259,9 +1259,7 @@ fn start_alternative(
         &list[0], plancache::CachedPlanQueryString(source), es.snapshot.clone(), None,
         es.dest.as_ref().expect("function receiver").mydest(), state.params_h, QueryEnvHandle::NULL, 0,
     )?;
-    execmain_seams::executor_start::call(es.qd, eflags)?;
-    candidate.admitted();
-    Ok(())
+    candidate.start_executor(|| execmain_seams::executor_start::call(es.qd, eflags))
 }
 
 // postquel_getnext (functions.c:1399).

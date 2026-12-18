@@ -116,6 +116,7 @@ struct CachedPlanSource {
 struct CachedPlan {
     handle_gen: u32,
     source: CachedPlanSourceHandle,
+    admitting_for: Option<CachedPlanHandle>,
     stmt_list: &'static [PlannedStmt<'static>],
     plan_role_id: Oid,
     depends_on_role: bool,
@@ -1010,6 +1011,25 @@ pub fn GetAlternativePlan(
 }
 
 impl AlternativePlan {
+    /// Give ExecutorStart a key for the new generation so it records the
+    /// dependencies needed for reuse. The source still returns the old plan
+    /// during re-entry. Only a successful start can change that slot.
+    pub fn start_executor(self, start: impl FnOnce() -> PgResult<()>) -> PgResult<()> {
+        let Some(old) = self.replaces else { return start() };
+        struct Starting(CachedPlanHandle);
+        impl Drop for Starting {
+            fn drop(&mut self) {
+                with_plan(self.0, |p| p.admitting_for = None);
+            }
+        }
+        with_plan(self.handle, |p| p.admitting_for = Some(old));
+        let guard = Starting(self.handle);
+        start()?;
+        drop(guard);
+        self.admitted();
+        Ok(())
+    }
+
     pub fn admitted(self) {
         let Some(old) = self.replaces else { return };
         let replaced = with_cache(|pc| {
@@ -1433,6 +1453,7 @@ fn BuildCachedPlan(
         let plan = CachedPlan {
             handle_gen: pc.handle_gen,
             source: h,
+            admitting_for: None,
             stmt_list,
             plan_role_id,
             depends_on_role,
@@ -2077,9 +2098,9 @@ pub fn CachedPlanGeneration(cplan: CachedPlanHandle) -> i32 {
 /// Caller must hold a refcount on `cplan`.
 pub fn CachedPlanIdentity(cplan: CachedPlanHandle) -> (u64, i64, bool) {
     with_cache(|pc| {
-        let (source, generation) = {
+        let (source, generation, admitting_for) = {
             let plan = plan_mut(pc, cplan);
-            (plan.source, plan.generation as i64)
+            (plan.source, plan.generation as i64, plan.admitting_for)
         };
         let (idx, gen) = decode(source.0);
         // Gravity keys a retained program by both source and generation.
@@ -2088,7 +2109,8 @@ pub fn CachedPlanIdentity(cplan: CachedPlanHandle) -> (u64, i64, bool) {
             .sources
             .get(idx)
             .and_then(Option::as_ref)
-            .is_some_and(|s| s.handle_gen == gen && s.gplan == Some(cplan));
+            .is_some_and(|s| s.handle_gen == gen && (s.gplan == Some(cplan)
+                || (admitting_for.is_some() && s.is_valid && s.gplan == admitting_for)));
         (source.0, generation, reusable)
     })
 }
