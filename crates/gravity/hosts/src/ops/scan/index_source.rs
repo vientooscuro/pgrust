@@ -808,7 +808,33 @@ pub struct IndexSource {
     batch: Option<crate::ops::scan::index_window::IosBatch>,
     pre: Prefilter,
     pending_miss: Option<i32>,
+    repeat: LastPoint,
     proj: crate::ops::shared::heap_fetch::Proj,
+}
+
+/// Only the existing slot may be used, within this binding's snapshot.
+/// The slot pins its tuple (including varlena images) independently of
+/// the index fetch descriptor. Never save datums outside the slot.
+#[derive(Default)]
+struct LastPoint {
+    enabled: bool,
+    stamp: Option<(i32, types_core::CommandId, types_core::SubTransactionId)>,
+}
+
+impl LastPoint {
+    fn enabled(r: &SiteRecipe, heap: &Relation<'_>, index: &Relation<'_>, snap: &SnapshotData<'_>) -> bool {
+        const INTEGER_OPS: u32 = 1976;
+        r.point && !r.only && r.am.is_none() && r.nkeys == 1 && r.filter.is_none() && r.misses.is_none()
+            && r.keys[0].sk_func.fn_oid == 65 && r.keys[0].sk_subtype == types_core::INT4OID
+            && index.rd_opfamily.first() == Some(&INTEGER_OPS)
+            && index.rd_index.as_ref().is_some_and(|i| i.indimmediate && i.indisvalid && i.indisready
+                && !i.indcheckxmin && !i.has_indpred && i.indkey.first().is_some_and(|&a| a > 0))
+            && heap_am(heap) && r.attnos.iter().all(|&a| a > 0
+                && heap.rd_att.compact_attrs.get(a as usize - 1).is_some_and(|c| !c.attisdropped))
+            && snap.snapshot_type == types_snapshot::SNAPSHOT_MVCC
+            && xact_seams::get_current_sub_transaction_id::is_installed()
+            && xact_seams::isolation_is_serializable::is_installed() && !xact_seams::isolation_is_serializable::call()
+    }
 }
 
 /// The columns past which a projection's deform alone is dear (`copy_dear`).
@@ -875,7 +901,7 @@ impl IndexSource {
         let natts = recipe.natts;
         let am = recipe.am.as_ref().map(|a| crate::ops::scan::index_window::AmWalk::new(a, &scratch));
         let proj = crate::ops::shared::heap_fetch::Proj::of(&recipe.attnos);
-        IndexSource { recipe, keys, rows, heap: None, index: None, parked_heap: None, parked_index: None, scan: None, slot: None, snapshot: None, substituted: None, recheck: false, fcinfo: LocalFcinfo::<2>::new(0), pos: ScanPos::NONE, open: false, bound: false, row: vec![0; natts], row_valid: vec![0; natts], vbuf: vec![0; natts], nbuf: vec![0; natts], cur: Cursor::new(), seek_images: Default::default(), scratch, vm: visibilitymap::VmBuffer::default(), itup_attnums: Vec::new(), itup_names: Vec::new(), image_cols: Vec::new(), name_bufs: Vec::new(), fetched: 0, index_info: None, batched: false, batch: None, am, pre: Prefilter::default(), pending_miss: None, proj } // alloc: Node
+        IndexSource { recipe, keys, rows, heap: None, index: None, parked_heap: None, parked_index: None, scan: None, slot: None, snapshot: None, substituted: None, recheck: false, fcinfo: LocalFcinfo::<2>::new(0), pos: ScanPos::NONE, open: false, bound: false, row: vec![0; natts], row_valid: vec![0; natts], vbuf: vec![0; natts], nbuf: vec![0; natts], cur: Cursor::new(), seek_images: Default::default(), scratch, vm: visibilitymap::VmBuffer::default(), itup_attnums: Vec::new(), itup_names: Vec::new(), image_cols: Vec::new(), name_bufs: Vec::new(), fetched: 0, index_info: None, batched: false, batch: None, am, pre: Prefilter::default(), pending_miss: None, repeat: LastPoint::default(), proj } // alloc: Node
     }
 
     pub fn scratch_used(&self) -> usize {
@@ -962,6 +988,10 @@ impl IndexSource {
         if self.batched && self.batch.is_none() {
             self.batch = Some(crate::ops::scan::index_window::IosBatch::new(&heap, &self.recipe.attnos, self.recipe.row_budget, self.recipe.run.as_ref().map(|r| r.clone())));
         }
+        self.repeat = LastPoint {
+            enabled: LastPoint::enabled(&self.recipe, &heap, &index, &snapshot),
+            stamp: None,
+        };
         self.heap = Some(heap);
         self.index = Some(index);
         self.snapshot = Some(snapshot);
@@ -972,6 +1002,7 @@ impl IndexSource {
     }
 
     fn unbind_pg(&mut self) -> PgResult<()> {
+        self.repeat = LastPoint::default();
         self.flush_fetches();
         self.open = false;
         self.substituted = None;
@@ -1040,6 +1071,21 @@ impl IndexSource {
         // row is a heap fetch, microseconds: a per-unit tick); a heap fetch's own interrupt check runs under its buffer's
         // content lock (held off)
         let mut step = cancelpoll::step("index_source walk: the heap walk's next row");
+        let stamp = self.repeat.enabled.then(|| (
+            self.keys[0].sk_argument.as_i32(),
+            self.snapshot.as_ref().expect("bound").curcid.get(),
+            xact_seams::get_current_sub_transaction_id::call(),
+        ));
+        if stamp.is_some() && stamp == self.repeat.stamp {
+            let slot = self.slot.as_ref().expect("bound");
+            if matches!(slot, SlotData::BufferHeap(s) if types_core::BufferIsValid(s.buffer)) && !slot.base().is_empty() {
+                step.tick()?;
+                self.pos = pos_of(self.recipe.heap, &slot.base().tts_tid);
+                self.open = false;
+                return Ok(true);
+            }
+        }
+        self.repeat.stamp = None;
         loop {
             let (scan, slot) = (self.scan.as_mut().expect("bound"), self.slot.as_mut().expect("bound"));
             let got = match (self.am.as_mut(), self.recipe.am.as_ref()) {
@@ -1064,6 +1110,11 @@ impl IndexSource {
             // D2947: a row of the reorder queue (AmWalk::next: a lossy KNN distance) carries the invalid TID PostgreSQL's
             // ExecForceStoreHeapTuple leaves it, its ctid (4294967295,0) as there
             self.pos = crate::ops::shared::rel::pos_of_any(self.recipe.heap, &slot.base().tts_tid);
+            if stamp.is_some() {
+                // An immediate unique equality has at most one visible heap tuple.
+                self.repeat.stamp = stamp;
+                self.open = false;
+            }
             return Ok(true);
         }
     }
@@ -1344,6 +1395,7 @@ impl Source for IndexSource {
     }
 
     fn refetch(&mut self, values: &mut [Word], isnull: &mut [u8]) -> Result<bool> {
+        self.repeat.stamp = None;
         if !self.pos.is_valid() {
             return Ok(false);
         }
@@ -1356,6 +1408,7 @@ impl Source for IndexSource {
     }
 
     fn substitute(&mut self, pos: ScanPos) {
+        self.repeat = LastPoint::default();
         self.substituted = Some(pos);
         self.recheck = true;
     }
