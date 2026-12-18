@@ -371,6 +371,15 @@ pub trait SourceMech {
     /// H06 b: lane `attno`'s block at `base` as raw ByteFor deltas, only under `WinConds::packed`; `None` masks it decoded.
     fn packed(&self, _b: &mut FunctionBuilder<'_>, _env: &mut Env, _win: &Win, _attno: i16, _base: Value) -> Option<Packed> { None }
     fn row<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, win: &Win, j: Value, carry: Carry<'e>, next: Value) -> RowVals<'e>;
+    /// A straight row with its leading filters still pending. A source
+    /// proving rejection from the row header can leave an empty failure
+    /// block for the frame to rejoin with the unmodified incoming carry.
+    fn filtered_row<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, win: &Win,
+        j: Value, carry: Carry<'e>, next: Value, early: bool) -> (RowVals<'e>, Option<Block>) {
+        let row = if early { self.row_early(b, env, win, j, carry, next) }
+            else { self.row(b, env, win, j, carry, next) };
+        (row, None)
+    }
     /// decode.late in the straight rows (H01 e): the leading steps (the pipeline's leading filters) that read only the cells
     /// `row_early` makes; the frame's chain asks `row_late` for the rest once a row passed them. 0: `row` alone.
     fn late_at(&self) -> usize { 0 }

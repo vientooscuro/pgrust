@@ -17,7 +17,7 @@ pub(super) struct Gate {
     cmp: IntCond,
 }
 
-fn plain(n: Node<'_>, rt: i32) -> bool {
+pub(super) fn plain(n: Node<'_>, rt: i32) -> bool {
     let mut simple = true;
     let known = gravity_decompose::expr::walk(n, &mut |x| {
         simple &= match x.node_tag() {

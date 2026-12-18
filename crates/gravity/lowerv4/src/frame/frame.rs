@@ -1105,11 +1105,26 @@ fn one_row<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, m: &Mechs<'_>
         true => Walk { late: Some((late, &*m.source as &dyn SourceMech, win)), ..w },
         false => Walk { late: None, ..w },
     };
-    let row = match w.late {
-        Some(_) => m.source.row_early(b, env, win, j, carry, next),
-        None => m.source.row(b, env, win, j, carry, next),
+    let (row, rejected) = if w.skip == 0 && w.fill.is_none() && !env.masked && env.post_match.is_none()
+        && !m.steps.is_empty() && m.source.covers() == 0 && !instr::on()
+    {
+        m.source.filtered_row(b, env, win, j, carry, next, w.late.is_some())
+    } else {
+        let row = match w.late {
+            Some(_) => m.source.row_early(b, env, win, j, carry, next),
+            None => m.source.row(b, env, win, j, carry, next),
+        };
+        (row, None)
     };
-    row_chain(b, env, m, x, w, &row, mark)
+    let c = row_chain(b, env, m, x, w, &row, mark);
+    let Some(fail) = rejected else { return c };
+    let types = c.types(&|v| b.value_type(v));
+    let done = b.create_block(&types[..]);
+    b.br(done, &c.params()[..]);
+    b.switch_to(fail);
+    b.br(done, &row.carry.params()[..]);
+    b.switch_to(done);
+    Carry::from_params(b.block_params(done), env.mcx)
 }
 
 /// `one_row` over a row its caller made (road mask.rows: a passing row's cells kept from the mask's pass; `w.late` makes

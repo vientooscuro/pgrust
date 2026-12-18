@@ -27,6 +27,7 @@ use core::cell::{Cell as Once, RefCell};
 use gravity_abi::ctx::{lane, site_off};
 use gravity_abi::site::site;
 mod date_guard;
+mod presence;
 
 use gravity_abi::BreakerKind;
 use gravity_decompose::{Op, Source};
@@ -82,6 +83,7 @@ struct Part<'a> {
     from: usize,
     off: Off,
     tail: bool,
+    reject: Option<(usize, Block)>,
 }
 
 /// The window's values the rows read (loaded once per window).
@@ -102,6 +104,7 @@ struct PWin<'g> {
 
 pub(crate) struct PagesMech<'g> {
     day_gate: Option<date_guard::Gate>,
+    required: Option<usize>,
     cols: PgVec<'g, PageCol>,
     walk: PgVec<'g, Att>,
     /// decode.late: the leading filter ops (0: every cell at the row's start), the walk's length they read and the `cols`
@@ -225,7 +228,10 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, s: &SiteDesc, relid: u32, 
     let day_gate = if late_at == 0 && !ctid && !set && !tableoid {
         date_guard::plan(px, k, &walk[..], &cols[..])
     } else { None };
-    Some(mcx::pg_box_dyn!(mcx, PagesMech { day_gate, cols, walk, late_at, early, all, first, rest, mcx, early_fast: Once::new(false), early_off: Once::new(Off::K(0)), last_fast: Once::new(false), natts, node, off, ctid, set, tableoid, reverse, hosts: Once::new(None), win: RefCell::new(None) } => dyn SourceMech + 'g))
+    let required = if day_gate.is_none() && !ctid && !set && !tableoid {
+        presence::plan(px, k, &walk[..], &cols[..])
+    } else { None };
+    Some(mcx::pg_box_dyn!(mcx, PagesMech { day_gate, required, cols, walk, late_at, early, all, first, rest, mcx, early_fast: Once::new(false), early_off: Once::new(Off::K(0)), last_fast: Once::new(false), natts, node, off, ctid, set, tableoid, reverse, hosts: Once::new(None), win: RefCell::new(None) } => dyn SourceMech + 'g))
 }
 
 /// decode.late: pipeline `k`'s leading filter ops and the last attribute their quals read, when every column they read is
@@ -631,6 +637,9 @@ impl<'g> PagesMech<'g> {
         }
         b.br(l_done, &args[..]);
         b.switch_to(l_walk);
+        if let Some((attr, fail)) = p.reject {
+            presence::reject(b, env, tup, attr, fail);
+        }
         let (pairs, off) = self.null_walk(b, env, tup, hoff, p, l_done);
         let mut args = pairs.into_iter().flat_map(|(v, nl)| [v, nl]).collect_in(self.mcx);
         if p.tail {
@@ -713,25 +722,24 @@ impl<'g> PagesMech<'g> {
     /// Every cell (`row`), the cells the leading filters read (`row_early`) or the rest (`row_late`).
     fn part(&self, which: Option<bool>) -> Part<'_> {
         match which {
-            None => Part { n: self.walk.len(), idx: &self.all[..], from: 0, off: Off::K(0), tail: false },
-            Some(true) => Part { n: self.early, idx: &self.first[..], from: 0, off: Off::K(0), tail: true },
-            Some(false) => Part { n: self.walk.len(), idx: &self.rest[..], from: self.early, off: self.early_off.get(), tail: false },
+            None => Part { reject: None, n: self.walk.len(), idx: &self.all[..], from: 0, off: Off::K(0), tail: false },
+            Some(true) => Part { reject: None, n: self.early, idx: &self.first[..], from: 0, off: Off::K(0), tail: true },
+            Some(false) => Part { reject: None, n: self.walk.len(), idx: &self.rest[..], from: self.early, off: self.early_off.get(), tail: false },
         }
     }
 
     /// Row `j`: every cell (`which` none), or the leading filters' cells (`Some(true)`) with placeholders for the rest.
-    fn row_of<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, j: Value, carry: Carry<'e>, next: Value, which: Option<bool>) -> RowVals<'e> {
+    fn row_of<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, j: Value, carry: Carry<'e>, next: Value, p: Part<'_>) -> RowVals<'e> {
         let w = self.vals();
         let i = self.index(b, env, &w, j);
-        let p = self.part(which);
         // the fast body re-enters the general one at a failing row (frame.rs sets the escape wherever it lowers one)
         let fast = env.escape.filter(|_| env.body.nonulls && env.body.page_full);
-        if which.is_some() {
+        if p.tail {
             self.early_fast.set(fast.is_some());
         }
         self.last_fast.set(fast.is_some());
         let (cells, end) = match fast {
-            None if which.is_some() && p.idx.is_empty() => (PgVec::new_in(self.mcx), Off::K(0)),
+            None if p.tail && p.idx.is_empty() => (PgVec::new_in(self.mcx), Off::K(0)),
             None => {
                 let (cells, end) = self.general(b, env, &w, i, p);
                 (cells, end.map_or(Off::K(0), Off::V))
@@ -739,7 +747,7 @@ impl<'g> PagesMech<'g> {
             Some(_) if self.walk.is_empty() => (PgVec::new_in(self.mcx), Off::K(0)), // a count-only walk reads no tuple
             Some(l_row) => self.checked(b, env, &w, i, l_row, (j, &carry), p),
         };
-        if which.is_some() {
+        if p.tail {
             self.early_off.set(end);
         }
         let mut vals = mcx::pg_vec![in env.mcx; (env.zero, None); self.cols.len()];
@@ -881,7 +889,20 @@ impl<'g> SourceMech for PagesMech<'g> {
     }
 
     fn row<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, _win: &Win, j: Value, carry: Carry<'e>, next: Value) -> RowVals<'e> {
-        self.row_of(b, env, j, carry, next, None)
+        self.row_of(b, env, j, carry, next, self.part(None))
+    }
+
+    fn filtered_row<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, _win: &Win,
+        j: Value, carry: Carry<'e>, next: Value, early: bool) -> (RowVals<'e>, Option<Block>) {
+        let mut p = self.part(early.then_some(true));
+        // A checked fast row already escapes to the general body on a
+        // null bitmap. Only that general body can reject from a bitmap.
+        let fast = env.escape.is_some() && env.body.nonulls && env.body.page_full;
+        if !fast && !p.idx.is_empty() {
+            p.reject = self.required.filter(|&i| i < p.n).map(|i| (i, b.create_block(&[])));
+        }
+        let row = self.row_of(b, env, j, carry, next, p);
+        (row, p.reject.map(|(_, fail)| fail))
     }
 
     fn late_at(&self) -> usize {
@@ -889,7 +910,7 @@ impl<'g> SourceMech for PagesMech<'g> {
     }
 
     fn row_early<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, _win: &Win, j: Value, carry: Carry<'e>, next: Value) -> RowVals<'e> {
-        self.row_of(b, env, j, carry, next, Some(true))
+        self.row_of(b, env, j, carry, next, self.part(Some(true)))
     }
 
     /// The rest of the row's cells where it passed the leading filters, in the body `row_early` chose: the walk goes on
