@@ -26,6 +26,7 @@ use crate::scratch::NodeScratch;
 use crate::ops::scan::index_window::Quals;
 use crate::FilterFn;
 
+mod calendar;
 mod raw;
 use raw::{plain_image, varlena_image};
 
@@ -89,6 +90,8 @@ pub struct SiteRecipe {
     /// so the pre-check only drops rows early: the walk may skip it (`Prefilter`), never the program. D2988: a bitmap leaf's
     /// is its BitmapHeapScan's qual, checked after the recheck (bitmap_source.rs; exec ops/scan/sites.rs `bitmap_prefilter`).
     pub filter: Option<FilterFn>,
+    // Only a bound recipe can share an empty probe, never an admission.
+    misses: Option<Rc<calendar::Misses>>,
     /// oltpfix G1d (D3065): a btree walk over a unique index with an equality key on every key column (no row, array or
     /// null-test key), so one walk yields at most one visible row. Its qual pre-check (`filter`) can drop at most that one
     /// row, so exec's bind arms none (sites.rs `prefilter`), and the recipe parks (`park_salt`).
@@ -219,7 +222,7 @@ pub struct SiteLists {
 impl SiteRecipe {
     /// The recipe as its core and its lists, each field moved (none copied).
     pub fn split(self) -> (SiteCore, SiteLists) {
-        let SiteRecipe { heap, index, index_lockmode, nkeys, keys, natts, attnos, key_heap_attnos, host_keys, host_args, filter, point, copy_dear, plan_node, backward, only, rows, words, am, heap_natts, index_am, heap_fetches, bitmap, row_budget, run_bound, run, worker, leaves, ranges } = self;
+        let SiteRecipe { heap, index, index_lockmode, nkeys, keys, natts, attnos, key_heap_attnos, host_keys, host_args, filter, point, copy_dear, plan_node, backward, only, rows, words, am, heap_natts, index_am, heap_fetches, bitmap, row_budget, run_bound, run, worker, leaves, ranges, misses: _ } = self;
         let core = SiteCore { heap, index, index_lockmode, nkeys, natts, filter, point, copy_dear, plan_node, backward, only, am, heap_natts, index_am, heap_fetches, bitmap, row_budget, run_bound, run, worker, leaves, ranges };
         (core, SiteLists { keys, attnos, key_heap_attnos, host_keys, host_args, rows, words })
     }
@@ -228,7 +231,7 @@ impl SiteRecipe {
     pub fn assemble(core: SiteCore, lists: SiteLists) -> SiteRecipe {
         let SiteCore { heap, index, index_lockmode, nkeys, natts, filter, point, copy_dear, plan_node, backward, only, am, heap_natts, index_am, heap_fetches, bitmap, row_budget, run_bound, run, worker, leaves, ranges } = core;
         let SiteLists { keys, attnos, key_heap_attnos, host_keys, host_args, rows, words } = lists;
-        SiteRecipe { heap, index, index_lockmode, nkeys, keys, natts, attnos, key_heap_attnos, host_keys, host_args, filter, point, copy_dear, plan_node, backward, only, rows, words, am, heap_natts, index_am, heap_fetches, bitmap, row_budget, run_bound, run, worker, leaves, ranges }
+        SiteRecipe { heap, index, index_lockmode, nkeys, keys, natts, attnos, key_heap_attnos, host_keys, host_args, filter, point, copy_dear, plan_node, backward, only, rows, words, am, heap_natts, index_am, heap_fetches, bitmap, row_budget, run_bound, run, worker, leaves, ranges, misses: None }
     }
 }
 
@@ -363,7 +366,7 @@ impl SiteRecipe {
             && rows.is_empty()
             && index.rd_index.as_ref().is_some_and(|i| i.indisunique)
             && (1..=index.indnkeyatts()).all(|a| keys.iter().any(|k| k.sk_attno as i32 == a && k.sk_flags == 0 && k.sk_strategy == eq));
-        Ok(SiteRecipe { heap: heap.rd_id, index: index.rd_id, index_lockmode, nkeys: indexqual.len(), keys, natts: attnos.len(), attnos: attnos.to_vec(), key_heap_attnos, host_keys, host_args, filter: None, point, copy_dear: copy_dear(heap, attnos), plan_node: -1, backward: false, only: false, rows, words, heap_natts: heap.rd_att.natts, index_am: index.rd_rel.relam, am: None, heap_fetches: Arc::default(), bitmap: Arc::default(), row_budget: None, run_bound: Default::default(), run: None, worker: None, leaves: None, ranges: None }) // alloc: Program
+        Ok(SiteRecipe { heap: heap.rd_id, index: index.rd_id, index_lockmode, nkeys: indexqual.len(), keys, natts: attnos.len(), attnos: attnos.to_vec(), key_heap_attnos, host_keys, host_args, filter: None, misses: None, point, copy_dear: copy_dear(heap, attnos), plan_node: -1, backward: false, only: false, rows, words, heap_natts: heap.rd_att.natts, index_am: index.rd_rel.relam, am: None, heap_fetches: Arc::default(), bitmap: Arc::default(), row_budget: None, run_bound: Default::default(), run: None, worker: None, leaves: None, ranges: None }) // alloc: Program
     }
 
 
@@ -804,6 +807,7 @@ pub struct IndexSource {
     batched: bool,
     batch: Option<crate::ops::scan::index_window::IosBatch>,
     pre: Prefilter,
+    pending_miss: Option<i32>,
     proj: crate::ops::shared::heap_fetch::Proj,
 }
 
@@ -871,7 +875,7 @@ impl IndexSource {
         let natts = recipe.natts;
         let am = recipe.am.as_ref().map(|a| crate::ops::scan::index_window::AmWalk::new(a, &scratch));
         let proj = crate::ops::shared::heap_fetch::Proj::of(&recipe.attnos);
-        IndexSource { recipe, keys, rows, heap: None, index: None, parked_heap: None, parked_index: None, scan: None, slot: None, snapshot: None, substituted: None, recheck: false, fcinfo: LocalFcinfo::<2>::new(0), pos: ScanPos::NONE, open: false, bound: false, row: vec![0; natts], row_valid: vec![0; natts], vbuf: vec![0; natts], nbuf: vec![0; natts], cur: Cursor::new(), seek_images: Default::default(), scratch, vm: visibilitymap::VmBuffer::default(), itup_attnums: Vec::new(), itup_names: Vec::new(), image_cols: Vec::new(), name_bufs: Vec::new(), fetched: 0, index_info: None, batched: false, batch: None, am, pre: Prefilter::default(), proj } // alloc: Node
+        IndexSource { recipe, keys, rows, heap: None, index: None, parked_heap: None, parked_index: None, scan: None, slot: None, snapshot: None, substituted: None, recheck: false, fcinfo: LocalFcinfo::<2>::new(0), pos: ScanPos::NONE, open: false, bound: false, row: vec![0; natts], row_valid: vec![0; natts], vbuf: vec![0; natts], nbuf: vec![0; natts], cur: Cursor::new(), seek_images: Default::default(), scratch, vm: visibilitymap::VmBuffer::default(), itup_attnums: Vec::new(), itup_names: Vec::new(), image_cols: Vec::new(), name_bufs: Vec::new(), fetched: 0, index_info: None, batched: false, batch: None, am, pre: Prefilter::default(), pending_miss: None, proj } // alloc: Node
     }
 
     pub fn scratch_used(&self) -> usize {
@@ -1043,6 +1047,7 @@ impl IndexSource {
                 _ => crate::ops::scan::index_window::getnext_slot_polled(&mut step, mcx, scan, dir, slot),
             };
             if !got.map_err(crate::stash)? {
+                self.complete_miss();
                 self.open = false;
                 return Ok(false);
             }
@@ -1055,6 +1060,7 @@ impl IndexSource {
                     continue;
                 }
             }
+            self.pending_miss = None;
             // D2947: a row of the reorder queue (AmWalk::next: a lossy KNN distance) carries the invalid TID PostgreSQL's
             // ExecForceStoreHeapTuple leaves it, its ctid (4294967295,0) as there
             self.pos = crate::ops::shared::rel::pos_of_any(self.recipe.heap, &slot.base().tts_tid);
@@ -1222,6 +1228,7 @@ impl Source for IndexSource {
     }
 
     fn seek(&mut self, keys: &[Word], keys_null: &[u8]) -> Result<()> {
+        self.pending_miss = None;
         let n = self.recipe.nkeys;
         self.pos = ScanPos::NONE;
         if keys.len() < self.recipe.words.len() || keys_null.len() < self.recipe.words.len() {
@@ -1278,7 +1285,9 @@ impl Source for IndexSource {
         if let Some(b) = self.batch.as_mut() {
             b.rewind();
         }
-        self.open = true;
+        // A previous seek may still own a partly consumed page. Even a
+        // known miss must reset that scan and discard its window first.
+        self.open = self.recipe.misses.is_none() || !self.cached_miss();
         Ok(())
     }
 

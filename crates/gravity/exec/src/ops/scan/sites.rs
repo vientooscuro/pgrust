@@ -214,7 +214,7 @@ fn bind(t: &RecipeTpl, reg: &mut HostRegistry, cx: &BindCx<'_>, exprs: &mut shap
         // D1536: an EXPLAIN ANALYZE execution's recipe counts the rows its zone verdicts skip (Rows Removed by Filter)
         // planprod P6-c2: the walk's recipe out of its set's root (`GranuleTpl::bind_copy`, `SiteTpl::bind_copy`)
         RecipeTpl::Granule(r) => reg.push_granule(r.bind_copy().with_verdict_cell().with_skipped_rows(crate::admit::is_instrumented())),
-        RecipeTpl::Index(r) => reg.push(prefilter(r.bind_copy(), cx, exprs)?),
+        RecipeTpl::Index(r) => reg.push(prefilter(r.bind_copy(), cx, exprs, reg)?),
         _ => return Ok(Ok(false)),
     }
     Ok(Ok(true))
@@ -230,17 +230,27 @@ fn bind(t: &RecipeTpl, reg: &mut HostRegistry, cx: &BindCx<'_>, exprs: &mut shap
 /// checks early too: a row the pre-check drops fails the scan's qual, which the scan's count is taken after. Perf: the pre-check is
 /// armed for a qual compiled to one fused compare (execexpr `Kernel::QualScanVarCmpConst`) or a walk whose copy of a row is dear (hosts
 /// `SiteRecipe::copy_dear`); an interpreted qual program costs a checked row more than a few by-value cells' copy saves,
-/// at any drop rate.
-fn prefilter(r: SiteRecipe, cx: &BindCx<'_>, exprs: &mut shapes::KeyExprs) -> types_error::PgResult<SiteRecipe> {
+/// at any drop rate. A leading date-part equality can instead use a necessary time bound, without
+/// executing the remaining quals or evaluating the original expression early on a potentially raising row.
+fn prefilter(mut r: SiteRecipe, cx: &BindCx<'_>, exprs: &mut shapes::KeyExprs, reg: &HostRegistry) -> types_error::PgResult<SiteRecipe> {
     // oltpfix G1d (D3065): a point walk (hosts `SiteRecipe::point`) yields at most one row, which the pre-check could only
     // drop early once: compiling it costs every statement more, and a recipe with a filter never parks
     if r.only || r.filter.is_some() || r.point() {
         return Ok(r);
     }
     let scan = cx.plan.zip(r.plan_node()).and_then(|(p, id)| plan_node(p.planTree, id).or_else(|| p.subplans.iter().find_map(|s| plan_node(s, id))));
-    let Some(qual) = scan.and_then(|n| n.as_index_scan().filter(|s| s.indexid == r.index).map(|s| &s.scan.plan.qual)) else {
+    let Some(index) = scan.and_then(|n| n.as_index_scan().filter(|s| s.indexid == r.index)) else {
         return Ok(r);
     };
+    let qual = &index.scan.plan.qual;
+    if !qual.is_nil() && cx.plan.is_some_and(|p| p.commandType == types_nodes::CmdType::CMD_SELECT
+        && !p.hasModifyingCTE && p.rowMarks.is_nil() && !p.dependsOnRole)
+        && r.calendar_filter(qual, index.scan.scanrelid, reg)
+    {
+        exprs.filters += 1;
+        fires::fire("scan.calendar_filter");
+        return Ok(r);
+    }
     armed(r, qual, cx, exprs)
 }
 

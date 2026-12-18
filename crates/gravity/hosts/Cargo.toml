@@ -10,6 +10,8 @@ name = "gravity_hosts"
 path = "src/lib.rs"
 
 [dependencies]
+adt_timestamp = { path = "../../backend/utils/adt/adt_timestamp" }
+adt_datetime = { path = "../../backend/utils/adt/adt_datetime" }
 # D3887: the abort poll of host loops and the poll-gap probe.
 cancelpoll = { path = "../../_support/cancelpoll" }
 gravity_deps = { path = "../deps" }
@@ -159,12 +161,10 @@ pgrc_read = { path = "../../backend/access/pgrcolumnar/pgrc_read", features = ["
 # the integration-test rig, compiled once as a lib (BD-12): the test files say `use gravity_hosts_rig as common;`
 gravity_hosts_rig = { path = "../hosts_rig" }
 funcapi = { path = "../../backend/utils/fmgr/funcapi" }
-adt_timestamp = { path = "../../backend/utils/adt/adt_timestamp" }
 detoast = { path = "../../backend/access/common/detoast" }
 pgrc_qa = { path = "../../backend/access/pgrcolumnar/pgrc_qa" }
 adt_numeric = { path = "../../backend/utils/adt/numeric" }
 adt_like = { path = "../../backend/utils/adt/like" }
-adt_datetime = { path = "../../backend/utils/adt/adt_datetime" }
 pgtz = { path = "../../backend/timezone/pgtz" }
 regex_core = { path = "../../backend/regex/regex_core" }
 pg_locale = { path = "../../backend/utils/adt/pg_locale" }
