@@ -81,6 +81,7 @@ pub(crate) fn trim_caches_at_idle() -> PgResult<()> {
 #[inline(never)]
 pub(crate) fn IdlePassivate() -> PgResult<()> {
     debug_assert!(!xact::IsTransactionOrTransactionBlock());
+    crate::extended_query::trim_unnamed_plans();
     let plans = plancache::ReleaseIdleGenericPlans();
     catcache::ResetCatalogCaches()?;
     let rels = relcache::PassivateRelationCache()?;

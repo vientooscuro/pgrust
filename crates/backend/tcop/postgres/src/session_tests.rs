@@ -975,6 +975,49 @@ fn unnamed_select_reuses_only_the_matching_custom_plan() {
     assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 2));
 }
 
+fn unnamed_switch(width: usize, padding: usize, expected_custom: i64) {
+    install_fixtures();
+    let mut input = Vec::new();
+    for idx in (0..width).chain([0]) {
+        let mut sql = format!("select $1 as v{idx}");
+        if idx == 0 && padding > 0 {
+            sql.push_str(&format!(" /*{}*/", "x".repeat(padding)));
+        }
+        let arg = if input.is_empty() { b"42" } else { b"43" };
+        input.extend(parse_msg("", &sql, &[INT4OID]));
+        input.extend(bind_msg("", "", &[arg]));
+        input.extend(execute_msg("", 0));
+        input.extend(sync_msg());
+    }
+    let wire = frames(&run_session(input));
+    let rows: Vec<_> = wire.iter().filter(|(t, _)| *t == b'D')
+        .map(|(_, body)| &body[6..]).collect();
+    assert_eq!(rows.len(), width + 1);
+    assert_eq!(rows[0], b"42");
+    assert!(rows[1..].iter().all(|&r| r == b"43"));
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, expected_custom));
+}
+
+#[test]
+fn unnamed_select_recovers_a_source_after_an_intervening_parse() {
+    unnamed_switch(2, 0, 2);
+}
+
+#[test]
+fn unnamed_select_recovers_the_oldest_resident_source() {
+    unnamed_switch(8, 0, 2);
+}
+
+#[test]
+fn unnamed_select_evicts_before_the_ninth_source() {
+    unnamed_switch(9, 0, 1);
+}
+
+#[test]
+fn unnamed_select_discards_oversized_sources_on_replacement() {
+    unnamed_switch(2, 128 * 1024, 1);
+}
+
 #[test]
 fn unnamed_select_costs_a_generic_plan_after_five_different_binds() {
     install_fixtures();

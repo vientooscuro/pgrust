@@ -1,6 +1,6 @@
-//! Repeated unnamed Parse messages need not discard a matching SELECT. The
-//! source still belongs solely to this session's unnamed slot. Every Bind
-//! decodes parameters, revalidates the plan and runs with a fresh snapshot.
+//! Only the current unnamed SELECT is addressable by Bind. A new Parse
+//! can move a recent source back into that slot after checking the exact
+//! SQL and parameter OIDs. Each execution still acquires its own snapshot.
 
 use core::cell::RefCell;
 
@@ -37,12 +37,75 @@ struct Previous {
     env: Environment,
 }
 
+// One current and at most seven inactive sources per session, matching
+// the existing number of retained portals. No tuple data is cached here.
+const INACTIVE: usize = 7;
+const PLAN_BYTES: usize = 128 * 1024;
+
 thread_local! {
     static PREVIOUS: RefCell<Option<Previous>> = const { RefCell::new(None) };
+    static RECENT: RefCell<Vec<Previous>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn clear() {
     PREVIOUS.with(|prev| *prev.borrow_mut() = None);
+}
+
+/// Teardown has already destroyed the plan cache. Never touch its handles.
+pub(super) fn forget() {
+    clear();
+    RECENT.with(|r| drop(r.take()));
+}
+
+pub(super) fn trim() {
+    // Dropping a plan also releases its parked portal. Do it out of borrow.
+    for entry in RECENT.with(RefCell::take) {
+        plancache::DropCachedPlan(entry.source);
+    }
+}
+
+pub(super) fn keep(source: CachedPlanSourceHandle) -> bool {
+    let Some(prev) = PREVIOUS.with(RefCell::take) else { return false };
+    if prev.source != source || xact::IsAbortedTransactionBlockState()
+        || !enabled() || prev.env != Environment::current()
+        || !plancache::CachedPlanFitsIdleSlot(source, PLAN_BYTES)
+    {
+        return false;
+    }
+    let evicted = RECENT.with(|entries| {
+        let mut entries = entries.borrow_mut();
+        if entries.is_empty() && entries.try_reserve_exact(INACTIVE).is_err() {
+            return Err(());
+        }
+        let old = (entries.len() == INACTIVE).then(|| entries.remove(0));
+        entries.push(prev);
+        Ok(old)
+    });
+    match evicted {
+        Ok(old) => {
+            if let Some(old) = old {
+                plancache::DropCachedPlan(old.source);
+            }
+            true
+        }
+        Err(()) => false,
+    }
+}
+
+fn restore(sql: &str, declared: &[Oid]) -> Option<CachedPlanSourceHandle> {
+    let found = RECENT.with(|entries| {
+        let mut entries = entries.borrow_mut();
+        let i = entries.iter().rposition(|p| p.declared == declared
+            && plancache::CachedPlanQueryString(p.source) == sql)?;
+        Some(entries.remove(i))
+    })?;
+    // No fallible operation between replacing the active slot and installing
+    // its new handle. A failed revalidation below discards the new source.
+    super::replace_unnamed_stmt();
+    let source = found.source;
+    PREVIOUS.with(|p| *p.borrow_mut() = Some(found));
+    super::UNNAMED_STMT_PSRC.set(Some(source));
+    Some(source)
 }
 
 fn enabled() -> bool {
@@ -123,15 +186,17 @@ pub(super) fn current(source: CachedPlanSourceHandle) -> bool {
 }
 
 pub(super) fn try_parse(sql: &str, declared: &[Oid]) -> PgResult<bool> {
-    let Some(source) = super::UNNAMED_STMT_PSRC.get() else { return Ok(false) };
-    if xact::IsAbortedTransactionBlockState()
-        || !PREVIOUS.with(|prev| {
-            prev.borrow().as_ref().is_some_and(|p| p.source == source && p.declared == declared)
-        })
-        || plancache::CachedPlanQueryString(source) != sql
-    {
+    if xact::IsAbortedTransactionBlockState() {
         return Ok(false);
     }
+    let current_match = super::UNNAMED_STMT_PSRC.get().filter(|&source| {
+        PREVIOUS.with(|prev| {
+            prev.borrow().as_ref().is_some_and(|p| p.source == source && p.declared == declared)
+        }) && plancache::CachedPlanQueryString(source) == sql
+    });
+    let Some(source) = current_match.or_else(|| restore(sql, declared)) else {
+        return Ok(false);
+    };
 
     // Snapshot acquisition and relation locks can both deliver invalidations.
     // A fresh Parse is free to return a new row descriptor after DDL, unlike
@@ -140,5 +205,6 @@ pub(super) fn try_parse(sql: &str, declared: &[Oid]) -> PgResult<bool> {
     snapmgr::PushActiveSnapshot(&snap)?;
     let ok = current(source) && plancache::TryLockCachedQuery(source)? && current(source);
     snapmgr::PopActiveSnapshot()?;
+    if !ok { clear() }
     Ok(ok)
 }

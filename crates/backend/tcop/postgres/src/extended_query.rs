@@ -52,12 +52,25 @@ thread_local! {
 
 /// D4682: the handle points into the plan cache the last session's teardown dropped (see reset_session_statics).
 pub(crate) fn forget_unnamed_stmt() {
-    repeat::clear();
+    repeat::forget();
     UNNAMED_STMT_PSRC.with(|c| c.set(None));
+}
+
+pub(crate) fn trim_unnamed_plans() {
+    repeat::trim();
+}
+
+fn replace_unnamed_stmt() {
+    if let Some(source) = UNNAMED_STMT_PSRC.take() {
+        if !repeat::keep(source) {
+            plancache::DropCachedPlan(source);
+        }
+    }
 }
 
 pub fn drop_unnamed_stmt() {
     repeat::clear();
+    repeat::trim();
     // Cleared before the drop (C's dangling-pointer paranoia).
     if let Some(psrc) = UNNAMED_STMT_PSRC.take() {
         plancache::DropCachedPlan(psrc);
@@ -242,8 +255,11 @@ pub fn exec_parse_message<'mcx>(
             crate::stmt_trace::probe("p.reuse");
             return finish_parse_message(stmt_name, query_string, save_log_statement_stats, debug_query);
         }
-        drop_unnamed_stmt();
-        reused?;
+        if let Err(e) = reused {
+            drop_unnamed_stmt();
+            return Err(e);
+        }
+        replace_unnamed_stmt();
     }
 
     let parsetree_list = pg_parse_query(mcx, query_string)?;
