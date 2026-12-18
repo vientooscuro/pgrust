@@ -73,11 +73,14 @@ fn ordinary_input(rte: &RangeTblEntry<'_>) -> bool {
         RTEKind::RTE_SUBQUERY => rte.subquery.is_some_and(|q| {
             !rte.inh && !q.hasRowSecurity && !q.hasModifyingCTE && !q.hasForUpdate
                 && q.limitCount.is_none() && q.limitOffset.is_none() && q.havingQual.is_none()
-                && q.setOperations.is_none()
+                && q.setOperations.is_none() && crate::analyzejoins::builtin_ordering(q)
                 && (!q.hasAggs || q.targetList.iter().all(|t| {
                     let x = t.as_target_entry().expect("target list").expr;
                     x.as_var().is_some() || x.as_const().is_some()
-                        || x.as_aggref().is_some_and(|a| matches!(a.aggfnoid, 2147 | 2803))
+                        || x.as_aggref().is_some_and(|a| {
+                            matches!(a.aggfnoid, 2147 | 2803)
+                                && a.aggdistinct.is_nil() && a.aggorder.is_nil()
+                        })
                 }))
                 && q.rtable.iter().all(|n| ordinary_input(n.as_range_tbl_entry().expect("rtable")))
         }),

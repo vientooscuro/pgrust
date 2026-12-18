@@ -80,6 +80,19 @@ def check(db):
         guarded = db.execute("explain (format json) " + nontrivial).fetchone()[0][0]["Plan"]
         assert "lessons" in set(scans(guarded)), test
 
+    # Ordered and distinct counts also invoke comparison code.
+    for argument in ("distinct x.person", "x.person order by x.course"):
+        compared = f"""
+            select p.id from people p
+            left join (activity a left join lateral (
+                select count({argument}) n from registrations x
+                where x.person = a.person group by x.person
+            ) n on true) on a.person = p.id and n.n > 0
+            group by p.id
+        """
+        guarded = db.execute("explain (format json) " + compared).fetchone()[0][0]["Plan"]
+        assert "registrations" in set(scans(guarded)), argument
+
     plan = db.execute("explain (format json) " + query, (None,) * 4).fetchone()[0][0]["Plan"]
     assert set(scans(plan)) == {"people", "registrations"}, list(scans(plan))
     db.execute("rollback")

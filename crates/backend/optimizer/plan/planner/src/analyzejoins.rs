@@ -32,6 +32,16 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for ObservesDuplicates {
     }
 }
 
+// SortGroupClause stores operator OIDs, not expressions. A volatility
+// walk alone therefore cannot rule out user-defined comparison code.
+pub(crate) fn builtin_ordering(q: &Query<'_>) -> bool {
+    use types_core::catalog::FirstNormalObjectId;
+    q.groupClause.iter().chain(q.sortClause.iter()).chain(q.distinctClause.iter()).all(|n| {
+        let op = n.as_sort_group_clause().expect("SortGroupClause cell");
+        op.eqop < FirstNormalObjectId && op.sortop < FirstNormalObjectId
+    })
+}
+
 pub(crate) fn group_hides_duplicates(q: &Query<'_>, has_having: bool) -> PgResult<bool> {
     // Without aggregate transitions, ordinary grouping consumes the set
     // of keys. Extra copies from an unused LEFT input cannot change it.
@@ -43,6 +53,7 @@ pub(crate) fn group_hides_duplicates(q: &Query<'_>, has_having: bool) -> PgResul
         && !q.hasTargetSRFs
         && !q.hasModifyingCTE
         && !has_having
+        && builtin_ordering(q)
         && !nodes_core::query_tree_walker(q, &mut ObservesDuplicates, 0)?)
 }
 
