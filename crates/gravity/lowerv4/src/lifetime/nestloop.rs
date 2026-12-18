@@ -144,6 +144,13 @@ pub(crate) struct InnerForm {
 /// join holds rows across re-opens where PG's rescan would start again: refused by the caller.
 pub(crate) fn reopens(gx: &crate::graph::Gx<'_, '_>, arena: ArenaRef, (k, j): (usize, usize), ik: usize, ip: &PipelineNode<'_>, form: &InnerForm) -> bool {
     let m = form.memo;
+    // A literal limit of one below the cache bounds even a chain of
+    // lookup joins to one stored row. No row tag is needed on resume.
+    let at_most_one = m.is_some_and(|m| ip.ops[..m].iter().rev().find(|op| {
+        !matches!(op, Op::Filter(_) | Op::Project(_))
+    }).and_then(crate::frame::iface::demand).is_some_and(|d| {
+        !d.ties && matches!(d.count, gravity_decompose::Bound::Const(1))
+    }));
     ip.ops.iter().enumerate().all(|(i, op)| match m {
         _ if Some(i) == form.through => true,
         None if i == 0 && matches!(op, Op::Join(JoinDesc::Drain { .. })) => true,
@@ -153,6 +160,9 @@ pub(crate) fn reopens(gx: &crate::graph::Gx<'_, '_>, arena: ArenaRef, (k, j): (u
         _ if matches!(op, Op::Append(_)) => i == 0 && form.arms,
         _ if matches!(op, Op::Window(_)) => form.win && m.is_none_or(|m| i < m),
         None if matches!(op, Op::Join(JoinDesc::Merge { .. })) => crate::ops::mergejoin::nest_inner::ok(gx, ik, i) || crate::ops::mergejoin::nest_refill::ok(gx, ik, i),
+        // A single-match lookup below the fill cannot expand the source
+        // row. It runs on misses only, as do the filters on either side.
+        Some(m) if i < m && matches!(op, Op::Join(JoinDesc::Nest { unique, .. }) if at_most_one || *unique) => true,
         Some(m) => i == m || crate::ops::memoize::lower::row_op(op, i > m),
         None => {
             matches!(op, Op::Filter(_) | Op::Project(_) | Op::Gate(_) | Op::SubPlan(_) | Op::Srf(_) | Op::Join(JoinDesc::Nest { .. }))

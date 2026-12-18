@@ -1407,7 +1407,8 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     // D2798: a publishing lowering takes no front variant (a front hit is the plain program's). C3 S4d: the walk runs under
     // no recording of its own (a memo-filed admission's records it, `graph`): a hit, a simple-protocol statement's steady
     // state, records nothing; a miss walks again under `reads` below.
-    let front = if is_instrumented() || is_publishing() || crate::inputs::knobs::seam::facts_on() || plan_order { None } else { crate::inputs::front::walk(arena, pstmt, None).map(|f| reader_front(f, unsalted)) };
+    let empty = gravity_decompose::ops::empty_page(pstmt);
+    let front = if empty || is_instrumented() || is_publishing() || crate::inputs::knobs::seam::facts_on() || plan_order { None } else { crate::inputs::front::walk(arena, pstmt, None).map(|f| reader_front(f, unsalted)) };
     if let Some((key, nodes, est, shift)) = front.as_ref().and_then(|f| crate::inputs::front::hit_est(f, arena, Some(mcx))) {
         // a program's literal guards (lower key.rs `lit_decide`) decide on this statement's literals here: the front key
         // holds a by-value literal as a word, so a statement whose literal decides otherwise takes the content-key path.
@@ -1463,6 +1464,9 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     let t0 = Instant::now();
     let mut nodes: ArenaVec<Node<'static>> = ArenaVec::new_in(arena);
     let base = gravity_lower::inputs::key::key_and_nodes(&graph, &mut |n| nodes.push(n));
+    // A synthetic empty projection has no original expression nodes in
+    // its key. Its gates and relation pins must belong to this execution.
+    let base = if empty { ContentKey(base.0 ^ 0x7ba8_a4dd_6d75_4cff_8676_fd47_65b0_1fc5) } else { base };
     let base = if unsalted { base } else { salted(base) };
     let key = instrumented_key(published(tier_key(base, plan_names(pstmt, &graph).identity())));
     // KEY-PREDICTED-ROWS road (b): the filed program whose estimate decisions this graph's estimates make alike (`find`)
@@ -1692,7 +1696,11 @@ fn bind(mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamLi
     }
     // the template's merge keys and guards are read through it (`GraphWords::tpl`), shared, not copied
     words.rels_decide = gravity_lower::inputs::key::has_rels(&tpl.guards);
-    words.held = tpl.held.clone();
+    words.held = if gravity_decompose::ops::empty_page(pstmt) {
+        Arc::new(crate::runner::held::plan(pstmt))
+    } else {
+        tpl.held.clone()
+    };
     words.no_proc = tpl.no_proc;
     words.est = est.map(|e| (Arc::as_ptr(&program) as usize, e));
     if let Some(index) = tpl.prune {
@@ -1810,7 +1818,11 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
     // declared before every list made in it, so an early return drops the lists first
     let towner = memledger::charge::statement_owner();
     let mut troot = mcx::SendRoot::new_owned_small(GRAPH_ROOT, towner);
-    let funcs = program_funcs(graph, nodes, pstmt, raw::tpl_list(&mut troot))?;
+    let funcs = if gravity_decompose::ops::empty_page(pstmt) {
+        raw::tpl_list(&mut troot)
+    } else {
+        program_funcs(graph, nodes, pstmt, raw::tpl_list(&mut troot))?
+    };
     let composed = match composed {
         Ok(c) => c,
         // past the word plan's bound whatever step met it first (a by-reference literal's fold, a protocol's words) refuses by it

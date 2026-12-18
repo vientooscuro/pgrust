@@ -238,6 +238,9 @@ fn map_append<'p>(b: &mut Builder<'p, '_>, a: &'p Append<'p>) -> Result<Open<'p>
     let mut starts = ArenaVec::with_capacity_in(a.appendplans.len() + 1, b.arena);
     // D3585: the open run of twin heap scans, its first scan's open (by index) and plan node
     let mut lead: Option<(usize, &'p SeqScan<'p>)> = None;
+    let page = b.limit.filter(|&(q, count, offset, ties)| {
+        q == id && plan.qual.is_nil() && ops::page_rows(count, offset, ties).is_some()
+    });
     for c in a.appendplans.iter() {
         if let Some((i, l)) = lead {
             if let Some(s) = c.as_seq_scan().filter(|s| whole || twin(b, l, s)) {
@@ -247,7 +250,13 @@ fn map_append<'p>(b: &mut Builder<'p, '_>, a: &'p Append<'p>) -> Result<Open<'p>
         }
         starts.push(b.graph.pipelines.len().min(u16::MAX as usize) as u16);
         let pushed = b.graph.pipelines.len();
+        // No arm of UNION ALL can contribute more than the page prefix.
+        let outer = b.limit;
+        if let Some((_, count, offset, ties)) = page {
+            b.limit = ops::page_input(c).map(|q| (q, count, offset, ties));
+        }
         let open = b.plan(c)?;
+        b.limit = outer;
         // D3663: a pruned Append's one run starts at its first child or not at all (its prune's arms are its subplans);
         // D3681: so does a write's
         lead = c.as_seq_scan().filter(|s| group && (!whole || opens.is_empty()) && b.graph.pipelines.len() == pushed && leads(b, &open, s)).map(|s| (opens.len(), s));

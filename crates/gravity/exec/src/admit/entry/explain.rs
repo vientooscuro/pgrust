@@ -107,7 +107,7 @@ fn checks(qd: &mut QueryDesc, pstmt: &'static PlannedStmt<'static>, generic: boo
     let held = crate::runner::held::take(mcx, pstmt, &crate::runner::held::explain_plan(pstmt, generic), qd.params, None)?;
     // the prune getters' answer ("Subplans Removed"): the decision the held relations were taken under
     qd.prune = if generic { None } else { crate::ops::append::prune::decided_initial(pstmt, qd.params).map(Box::new) }; // alloc: Cold
-    match a {
+    match a.filter(|_| !gravity_decompose::ops::empty_page(pstmt) && !gravity_decompose::ops::subplan::unread_ctes(pstmt)) {
         Some(a) => {
             crate::runner::check_gates(a, mcx)?;
             crate::runner::start_gates::init_lookups(pstmt, qd.prune.as_deref())?;

@@ -202,7 +202,11 @@ pub fn permitted(pstmt: &PlannedStmt<'_>) -> PgResult<()> {
 /// extended protocol's bind; each then checks the program's EXECUTE gates where ExecInitNode would (`check_gates`).
 pub fn start_checks(pstmt: &PlannedStmt<'_>, cmd: Cmd, mcx: Mcx<'_>) -> PgResult<()> {
     admit::prevent_write_if_read_only(pstmt, cmd, mcx)?;
-    permitted(pstmt)
+    permitted(pstmt)?;
+    if gravity_decompose::ops::empty_page(pstmt) || gravity_decompose::ops::subplan::unread_ctes(pstmt) {
+        super::start_gates::plan_gates(pstmt, None)?;
+    }
+    Ok(())
 }
 
 /// Admissions this backend has run (tests: a memoized refusal adds none).

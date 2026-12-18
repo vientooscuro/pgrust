@@ -306,7 +306,30 @@ impl<'g, 'p> Gx<'g, 'p> {
         while let Some(o) = ps.owner_of(root) {
             root = o;
         }
-        fill_weight(&ps[root]) >= gravity_program::cost::compile::FILL_SHARE_MIN_PROBES && !ps.iter().any(|p| p.ops.iter().any(|op| matches!(op, Op::Write(w) if w.cmd == Cmd::Merge)))
+        let key = crate::memo::key_of(ps);
+        if let Some(Some(shared)) = crate::memo::read(key, |m| {
+            m.shared_fills.iter().find(|x| x.0 == root).map(|x| x.1)
+        }) {
+            return shared;
+        }
+        const BUDGET: usize = gravity_program::cost::compile::FILL_SHARE_MIN_PROBES;
+        let weight = fill_weight(&ps[root]);
+        // A short page amortizes very little compilation. Charge each
+        // copy of its continuation for the projected columns it carries,
+        // using the same duplication budget as a one-column projection.
+        let wide_page = || {
+            let Some(l) = self.graph.stmt.and_then(|s| s.planTree).and_then(|n| n.as_limit()) else { return false };
+            let (count, offset) = gravity_decompose::ops::limit_bounds(l);
+            let ties = l.limitOption == types_nodes::nodes_enums::LimitOption::LIMIT_OPTION_WITH_TIES;
+            if !gravity_decompose::ops::page_rows(count, offset, ties).is_some_and(|n| n <= 1 << BUDGET) {
+                return false;
+            }
+            ps[root].ops.iter().any(|op| matches!(op, Op::Project(cols) if cols.len() >= 1 << (BUDGET - weight)))
+        };
+        let shared = (weight >= BUDGET || (weight >= 2 && wide_page()))
+            && !ps.iter().any(|p| p.ops.iter().any(|op| matches!(op, Op::Write(w) if w.cmd == Cmd::Merge)));
+        crate::memo::write(key, |m| m.shared_fills.push((root, shared))); // alloc: Program
+        shared
     }
 
     pub fn root_node(&self) -> i32 {

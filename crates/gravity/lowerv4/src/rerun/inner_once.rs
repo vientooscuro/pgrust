@@ -54,6 +54,19 @@ pub(crate) fn kept_run(gx: &crate::graph::Gx<'_, '_>, (k, j, ik): (usize, usize,
     kept.then(|| gravity_decompose::effects::unobservable(gravity_decompose::effects::Effects::NONE)).flatten()
 }
 
+/// A non-parameterized plain aggregate emits one row. Delay its
+/// producers until the first outer row so a throwing expression is
+/// never evaluated on behalf of an empty outer. Materialize no rows
+/// across changes to parameters or volatile input.
+pub(crate) fn delayed_fold(gx: &crate::graph::Gx<'_, '_>, k: usize, j: usize, ik: usize) -> bool {
+    use crate::face::kinds::KindId;
+    if k >= gx.pipelines().len() || gx.source_kind(ik) != KindId::FoldPlain {
+        return false;
+    }
+    let Some(Op::Join(JoinDesc::Nest { facts, params, .. })) = gx.pipelines()[k].ops.get(j) else { return false };
+    facts.invariant && params.is_nil() && crate::effects::waited_fill(facts.raise_free, facts.volatility)
+}
+
 /// D4101 (D1018's kept emit; S3 rkeep ra-hx3/g8-hagg-lat-exists): inner `ik` of op `j` of pipeline `k` reads a keyed
 /// group's emit (a hashed aggregate's, a sorted group's or Unique's; the left group of a set operation, rerun/nestloop.rs
 /// `setop_kept`) that no rerun set refills, under no Memoize. PostgreSQL 18.6 keeps a hashed aggregate's table at a
@@ -69,10 +82,10 @@ pub(crate) fn kept_emit(px: &crate::frame::px::Px<'_, '_>, (k, j, ik): (usize, u
     let gx = px.gx;
     let ps = gx.pipelines();
     let Source::Breaker { slot } = ps[ik].source else { return false };
-    let keyed = matches!(gx.source_kind(ik), KindId::KeyedEmitGroup | KindId::RunsGroup | KindId::RunsUnique);
+    let keyed = matches!(gx.source_kind(ik), KindId::FoldPlain | KindId::KeyedEmitGroup | KindId::RunsGroup | KindId::RunsUnique);
     let producer = gx.life_of(ik, slot).map(|l| l.0 as usize).filter(|&q| q < ps.len());
     keyed
-        && crate::effects::owner_quiet(gx, k, j)
+        && (crate::effects::owner_quiet(gx, k, j) || delayed_fold(gx, k, j, ik))
         && crate::rerun::sets::owner_set(gx, ik).is_none()
         && producer.is_some_and(|q| !crate::rerun::sets::in_owner_set(gx, q))
         && ps.consumed_at(ik, slot).is_some_and(|at| px.consumed(ik, slot) == Some(at))

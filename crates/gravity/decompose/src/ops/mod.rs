@@ -380,6 +380,87 @@ fn bounded<'p>(mut n: Option<Node<'p>>) -> Option<&'p types_nodes::plannodes::Pl
     }
 }
 
+/// A left join with no post-join filter emits at least one row for
+/// each outer row, even if no inner row satisfies the join condition.
+/// Thus no more than count + offset OUTER rows can contribute to the
+/// page. Only a regular sort or an Append can use this extra bound.
+/// Retain the real Limit above the joins for fan-out and OFFSET.
+fn page_input<'p>(mut n: Node<'p>) -> Option<i32> {
+    use types_nodes::jointype::JoinType;
+    loop {
+        let p = n.as_plan()?;
+        if !p.qual.is_nil() {
+            return None;
+        }
+        if n.node_tag() == NodeTag::T_Sort || n.as_append().is_some() {
+            return Some(p.plan_node_id);
+        }
+        if let Some(s) = n.as_subquery_scan() {
+            n = s.subplan?;
+            continue;
+        }
+        let join = n.as_nest_loop().map(|j| &j.join)
+            .or_else(|| n.as_hash_join().map(|j| &j.join));
+        if !join.is_some_and(|j| j.jointype == JoinType::JOIN_LEFT)
+            && !n.as_result().is_some_and(|r| r.resconstantqual.is_none())
+        {
+            return None;
+        }
+        n = p.lefttree?;
+    }
+}
+
+/// The largest prefix a plain positive LIMIT can read from its input.
+pub fn page_rows(count: Bound<'_>, offset: Bound<'_>, ties: bool) -> Option<u64> {
+    let Bound::Const(count) = count else { return None };
+    if ties || count <= 0 {
+        return None;
+    }
+    let offset = match offset {
+        Bound::All => 0,
+        Bound::Const(n) => u64::try_from(n).ok()?,
+        Bound::Expr(_) => return None,
+    };
+    Some(count as u64 + offset)
+}
+
+/// No child of this literal, top-level LIMIT can be pulled. Do not fold
+/// parameters here: a generic plan must work for every future binding.
+/// OFFSET expressions, row locks, pruning and writes still take the full
+/// path, including writes in an otherwise unread WITH query.
+pub fn empty_page(stmt: &types_nodes::plannodes::PlannedStmt<'_>) -> bool {
+    let Some(limit) = stmt.planTree.and_then(|n| n.as_limit()) else { return false };
+    matches!(bound(limit.limitCount), Bound::Const(0))
+        && matches!(bound(limit.limitOffset), Bound::All | Bound::Const(0..=i64::MAX))
+        && limit.limitOption == LimitOption::LIMIT_OPTION_COUNT
+        && limit.plan.qual.is_nil()
+        && stmt.commandType == types_nodes::nodes_enums::CmdType::CMD_SELECT
+        && !stmt.hasModifyingCTE && stmt.rowMarks.is_nil() && stmt.partPruneInfos.is_nil()
+}
+
+/// Keep all output metadata but never evaluate an expression, including
+/// a target that would need a subplan. The original PlannedStmt remains
+/// the source of relation pins and ExecutorStart privilege checks.
+pub(crate) fn empty_result<'p>(
+    b: &Builder<'p, '_>, mcx: mcx::Mcx<'p>, plan: &'p types_nodes::plannodes::Plan<'p>,
+) -> types_error::PgResult<Node<'p>> {
+    use types_nodes::primnodes::TargetEntry;
+    let mut targetlist = NodeList::with_capacity(mcx, plan.targetlist.len())?;
+    for n in plan.targetlist.iter() {
+        let t = n.as_target_entry().expect("plan target entry");
+        let typ = nodes_core::expr_type(t.expr);
+        let (len, byval) = b.facts.type_row(typ).map_or((-1, false), |t| (t.typlen as i32, t.byval));
+        let expr = Node::mk_const(mcx, typ, nodes_core::expr_typmod(t.expr), nodes_core::expr_collation(t.expr),
+            len, datum::Datum::from_i64(0), true, byval)?;
+        targetlist.lappend(mcx, Node::mk(mcx, TargetEntry { expr, ..*t })?)?;
+    }
+    let no = Node::mk_const(mcx, types_core::BOOLOID, -1, 0, 1, datum::Datum::from_bool(false), false, true)?;
+    Node::mk(mcx, ResultPlan {
+        plan: types_nodes::plannodes::Plan { plan_node_id: plan.plan_node_id, targetlist, ..Default::default() },
+        resconstantqual: Some(Node::mk_list(mcx, NodeList::make1(mcx, no)?)?),
+    })
+}
+
 pub fn map_limit<'p>(b: &mut Builder<'p, '_>, l: &'p Limit<'p>) -> Result<Open<'p>, Refusal> {
     let (id, k) = (l.plan.plan_node_id, Kind::Limit);
     let ties = l.limitOption == LimitOption::LIMIT_OPTION_WITH_TIES;
@@ -390,9 +471,11 @@ pub fn map_limit<'p>(b: &mut Builder<'p, '_>, l: &'p Limit<'p>) -> Result<Open<'
     // so through a Result the top kept the first outer row's bound for every rescan; a constant one passes through
     let computed = matches!(count, Bound::Expr(_)) || matches!(offset, Bound::Expr(_));
     let reach = if ties || computed { l.plan.lefttree.and_then(|c| c.as_plan()) } else { bounded(l.plan.lefttree) };
-    b.limit = reach.map(|c| (c.plan_node_id, count, offset, ties));
+    let page = if page_rows(count, offset, ties).is_some() { l.plan.lefttree.and_then(page_input) } else { None };
+    let outer = b.limit;
+    b.limit = page.or_else(|| reach.map(|c| c.plan_node_id)).map(|id| (id, count, offset, ties));
     let mut open = b.child(&l.plan, k)?;
-    b.limit = None;
+    b.limit = outer;
     if !l.plan.qual.is_nil() {
         return Err(Refusal::shape(k, id, "a qual on Limit"));
     }

@@ -28,7 +28,7 @@ use gravity_decompose::ops::modifytable::trig_facts::TRIG_INSERT;
 use gravity_decompose::ops::shared::modifytable::WriteDesc;
 use gravity_program::{ArenaRef, Cmd, LifeId};
 use types_nodes::jointype::JoinType;
-use types_nodes::{Node, NodeList};
+use types_nodes::{Node, NodeList, NodeTag};
 use mcx::{CollectIn, GrowIn, PgBox, PgVec};
 
 use crate::rerun::spool::rec::Rec;
@@ -104,6 +104,54 @@ pub(crate) fn feed_of(p: &PipelineNode<'_>) -> Option<u8> {
     p.ops.iter().find_map(|op| if let Op::Append(AppendDesc::Feed { slot, .. }) = op { Some(*slot) } else { None })
 }
 
+/// A blocking sort pulls the entire input before producing even one row.
+/// Follow only edges that transfer this demand, including an unpruned
+/// Append and the store behind a CTE scan. Seeing one complete reader
+/// suffices since the store is shared. A bounded subquery, a gate or a
+/// join that can abandon its inner must not confer this guarantee.
+fn sorted_input(gx: &Gx<'_, '_>, target: i32, tag: NodeTag) -> bool {
+    use gravity_decompose::rerun::subplan_root;
+    use types_nodes::plannodes::PlannedStmt;
+    fn visit<'p>(stmt: &'p PlannedStmt<'p>, n: Node<'p>, target: (i32, NodeTag), whole: bool, seen: &mut u64) -> bool {
+        crate::stack_check();
+        let Some(p) = n.as_plan() else { return false };
+        if p.plan_node_id == target.0 {
+            return whole && n.node_tag() == target.1;
+        }
+        let next = if n.node_tag() == NodeTag::T_Sort {
+            true
+        } else if let Some(l) = n.as_limit() {
+            let (count, offset) = gravity_decompose::ops::limit_bounds(l);
+            if !bounds_fetch(&count, &offset) || matches!(offset, Bound::Const(v) if v < 0) {
+                return false;
+            }
+            false
+        } else if let Some(s) = n.as_subquery_scan() {
+            return s.subplan.is_some_and(|c| visit(stmt, c, target, whole, seen));
+        } else if n.as_result().is_some_and(|r| r.resconstantqual.is_none()) {
+            whole
+        } else if !whole {
+            return false;
+        } else if let Some(c) = n.as_cte_scan() {
+            let id = c.ctePlanId;
+            let Some(bit) = 1u64.checked_shl(id as u32) else { return false };
+            if *seen & bit != 0 {
+                return false;
+            }
+            *seen |= bit;
+            return subplan_root(stmt, id).is_some_and(|q| visit(stmt, q, target, true, seen));
+        } else if let Some(a) = n.as_append() {
+            return a.part_prune_index < 0 && a.appendplans.iter().any(|q| visit(stmt, q, target, true, seen));
+        } else if n.as_agg().is_some() || n.as_group().is_some() || n.as_material().is_some() || n.as_nest_loop().is_some() {
+            true
+        } else {
+            return false;
+        };
+        p.lefttree.is_some_and(|c| visit(stmt, c, target, next, seen))
+    }
+    !gx.graph.acts && gx.graph.stmt.is_some_and(|stmt| stmt.planTree.is_some_and(|n| visit(stmt, n, (target, tag), false, &mut 0)))
+}
+
 /// Pipeline `p`'s Union op (a settled union's emit): its slot and whether it prunes.
 pub(crate) fn union_of(p: &PipelineNode<'_>) -> Option<(u8, bool)> {
     p.ops.iter().find_map(|op| if let Op::Append(AppendDesc::Union { slot, prune, .. }) = op { Some((*slot, prune.is_some())) } else { None })
@@ -169,11 +217,16 @@ pub(crate) fn refilled(gx: &Gx<'_, '_>, (e, slot, feeds): &(usize, u8, Vec<usize
             && qual.iter().all(|n| crate::effects::raise_free(gx, n))
             && r.pipelines.iter().map(|&m| m as usize).filter(|m| !feeds.contains(m)).all(|m| first(m).is_some_and(|q| matches!(gx.source_kind(q), KindId::RunsSort | KindId::RunsTopkRows)))
     };
+    let sorted = matches!(jointype, JoinType::JOIN_INNER | JoinType::JOIN_LEFT)
+        && !unique
+        && facts.volatility != gravity_decompose::effects::Volatility::Volatile
+        && ip.ops.iter().skip(1).all(|op| matches!(op, Op::Project(_) | Op::Filter(_)))
+        && sorted_input(gx, facts.node, NodeTag::T_NestLoop);
     union_of(ip).is_some_and(|u| !u.1)
         && slot_has(&r.slots, *slot)
-        && feeds.iter().any(|&f| reads(f).is_some())
+        && (sorted || feeds.iter().any(|&f| reads(f).is_some()))
         && feeds.iter().all(|&f| member(f) && reads(f).is_none_or(|s| gx.life_of(f, s).is_some_and(|l| member(l.0 as usize))))
-        && (crate::effects::refill_quiet(facts.raise_free, facts.volatility) || whole())
+        && (sorted || crate::effects::refill_quiet(facts.raise_free, facts.volatility) || whole())
 }
 
 /// D3782 (S2k): the settled union `(emit, slot, feeds)` a nest inner emits under a nest with no NestLoopParam, unpruned,
@@ -524,6 +577,7 @@ fn admit(gx: &Gx<'_, '_>, arena: ArenaRef, k: usize, slot: Option<u8>, node: i32
     let any = any || crate::rerun::union_reads::every_read(gx, emit); // D3261: every CTE reader reads it whole
     let any = any || crate::rerun::union_reads::drained_write(gx, emit, &feeds); // D3499: a data-modifying CTE drains it
     let any = any || crate::rerun::union_reads::written_arms(gx, &feeds); // D4202: every arm reads a data-modifying CTE's store
+    let any = any || sorted_input(gx, crate::rerun::inner::op_node(&ps[emit], 0), NodeTag::T_Append);
     let full = !any && (capped(gx, emit, &feeds) || crate::rerun::union_reads::full_read(gx, emit) || crate::rerun::union_reads::sink_read(gx, emit));
     // `DECISIONS.md` 4 (D) b: no rule admits arms that may raise; where none acts or calls user code, they fill the union
     // ahead of PostgreSQL's pulls unchecked (`Px::ahead_unchecked`, tagged), served to any reader. D1486 (v0.4 refusals):

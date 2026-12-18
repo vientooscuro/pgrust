@@ -751,6 +751,34 @@ impl<'p> Reach<'p, '_> {
         crate::rerun::subplan_root(self.stmt, id).map(|r| (id, r))
     }
 
+    // A nested loop may never request its inner. Follow the outer
+    // spine only, stopping at a gate or a runtime limit or offset.
+    fn pulls_reader(&self, id: i32) -> bool {
+        let mut node = self.stmt.planTree;
+        while let Some(n) = node {
+            let Some(p) = n.as_plan() else { return false };
+            if p.plan_node_id == id {
+                return true;
+            }
+            node = if let Some(limit) = n.as_limit() {
+                let (count, offset) = crate::ops::limit_bounds(limit);
+                if !matches!(count, Bound::All | Bound::Const(1..=i64::MAX))
+                    || !matches!(offset, Bound::All | Bound::Const(0..=i64::MAX))
+                {
+                    return false;
+                }
+                p.lefttree
+            } else if let Some(scan) = n.as_subquery_scan() {
+                scan.subplan
+            } else if n.as_nest_loop().is_some() || n.as_result().is_some_and(|r| r.resconstantqual.is_none()) {
+                p.lefttree
+            } else {
+                return false;
+            };
+        }
+        false
+    }
+
     /// Plan subtree `n` (its children, a SubqueryScan's plan, the plan of a CTE it reads not yet walked) holds a CteScan of
     /// the union.
     fn holds(&self, n: Option<Node<'p>>) -> bool {
@@ -959,6 +987,12 @@ impl<'p> Reach<'p, '_> {
                 // D2212 (Hibernate's jsonb_mergepatch): a recursive union whose seed reads this union whole before its first
                 // row, under a reader that surely pulls it once: read whole there, so its seed needs no pull (E-1 below)
                 let sure = at.early && !at.stop && !at.window && !at.probe && !at.none && !(self.partial && at.top);
+                // A positive top-level limit still requests the first row. A
+                // regular sort or blocking aggregate inside the CTE must
+                // consume its input before it can hand that row to the scan.
+                if !dml && sure && at.top && self.pulls_reader(p.plan_node_id) && self.first_pull_whole(Some(root)) {
+                    return self.enter(id, At { whole: true, ..at });
+                }
                 if let Some(outer) = root.as_recursive_union().filter(|_| !dml && sure && !at.whole) {
                     if self.enter_first_whole(id, outer)? {
                         return Ok(());
@@ -1081,6 +1115,10 @@ impl<'p> Reach<'p, '_> {
             NodeTag::T_NestLoop => {
                 if self.holds(p.lefttree) {
                     self.walk(p.lefttree, at)?;
+                }
+                // Walking the outer may have accounted for a shared CTE.
+                if !self.holds(p.righttree) {
+                    return Ok(());
                 }
                 self.thin = true;
                 return self.walk(p.righttree, At { early: true, whole: false, probe: false, ..at });

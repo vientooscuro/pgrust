@@ -137,6 +137,9 @@ pub(crate) type Replay<'a, 'e> = &'a mut dyn FnMut(&mut FunctionBuilder<'_>, &mu
 
 /// The fill step at the Memoize's place in the inner's chain.
 pub(crate) struct Fill<'g> {
+    // A bounded join can have several expansion cursors but carries
+    // at most one output row per input (lifetime/nestloop::reopens).
+    pub(crate) lookup: bool,
     pub(crate) core: Rc<Core<'g>>,
 }
 
@@ -205,8 +208,10 @@ fn make_parts<'g>(px: &mut Px<'g, '_>, (k, j): (usize, usize), ik: usize, m: usi
     // D1018 tail row 1: one set function below, over a Result's one row (the fill's tag names a set row only while the
     // source row is fixed). The frozen no-widen list is gone (memoize item 8): D2178 / D2179 left it at ROOTFIX-CTE-PARK,
     // D2213 at GAP-D2213-GUARD (a SubPlan refuses a nest inner's site cells by its own name), as D2180 / D2197 / D2194 had
+    let lookup = ip.ops[..m].iter().any(|op| matches!(op, Op::Join(JoinDesc::Nest { .. })));
     match ip.ops[..m].iter().filter(|op| matches!(op, Op::Srf(_))).count() {
         0 => {}
+        1 if lookup => shape(node, "a Memoize fill over both a nested join and a set function"),
         1 if !matches!(ip.source, Source::Const) => shape(node, D_SRF_SRC),
         1 => {}
         _ => shape(node, D_SRF_TWO),
@@ -241,7 +246,7 @@ fn make_parts<'g>(px: &mut Px<'g, '_>, (k, j): (usize, usize), ik: usize, m: usi
     let purge = (*purge && rerun && !every).then(|| word(px, 4));
     let flags = if *binary { abi::MEMO_BINARY } else { 0 } | if *singlerow { abi::MEMO_SINGLEROW } else { 0 };
     let core = Rc::new(Core { mcx: px.mcx(), node, h, keys: ks, flags, ex, state, pend, hit, pos, purge, every, armed: Default::default(), shape: RefCell::new(None) });
-    (Memo { core: core.clone() }, mcx::pg_box_dyn!(px.mcx(), Fill { core } => dyn StepMech + 'g))
+    (Memo { core: core.clone() }, mcx::pg_box_dyn!(px.mcx(), Fill { core, lookup } => dyn StepMech + 'g))
 }
 
 /// D3014 M2: the proto's `arg`, the one key a widened nest's workers compare and hash with functions the leader resolves

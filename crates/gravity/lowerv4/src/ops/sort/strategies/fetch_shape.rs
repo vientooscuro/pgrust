@@ -109,7 +109,12 @@ pub(crate) fn topk_wide(k: usize, p: &PipelineNode<'_>, d: &SortDesc<'_>, input:
         // SRC-26: a fixed-length by-reference column (uuid, interval, macaddr, name: pgrc's Fixed class) the pgrc fetch site
         // publishes as a pointer to its image, as a varlena (hosts pgrc fetch_site.rs); a heap's fetch keeps such a top's
         // row by value
-        site.lanes().iter().find(|x| x.id == LaneId::Attr(v.varattno)).filter(|x| !(heap && matches!(x.rep, Rep::FixedPtr { .. })) && (x.kind != lane::KIND_BYVAL || matches!(x.width, 2 | 4 | 8)))
+        // Heap fetch publishes every by-value attribute as a full Datum,
+        // including one-byte flags used by the filter or projection.
+        site.lanes().iter().find(|x| x.id == LaneId::Attr(v.varattno)).filter(|x| {
+            !(heap && matches!(x.rep, Rep::FixedPtr { .. }))
+                && (x.kind != lane::KIND_BYVAL || matches!(x.width, 2 | 4 | 8) || heap && x.width == 1)
+        })
     };
     let mut lanes: PgVec<'_, _> = PgVec::new_in(mcx);
     for te in l.iter().filter_map(|n| n.as_target_entry()) {
@@ -122,7 +127,7 @@ pub(crate) fn topk_wide(k: usize, p: &PipelineNode<'_>, d: &SortDesc<'_>, input:
     for key in d.keys.iter() {
         match key_entry(key.resno) {
             // USEROP: a CompareFn key compares through its comparator's tail, which the narrow row does not carry
-            Some(e) if lanes[e].kind == lane::KIND_BYVAL && !key.compare_fn() => keyed[e] = true,
+            Some(e) if lanes[e].kind == lane::KIND_BYVAL && lanes[e].width != 1 && !key.compare_fn() => keyed[e] = true,
             _ => return false,
         }
     }

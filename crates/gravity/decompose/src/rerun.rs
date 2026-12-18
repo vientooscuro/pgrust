@@ -1052,6 +1052,22 @@ pub fn declare_rerun(b: &mut Builder<'_, '_>, p0: usize, node_id: i32, plan_id: 
         let (keep, _) = lifetime::kept_hashed(b, p0, &set, params, false).map_err(|why| Refusal::shape(k, node_id, why))?;
         b.graph.kept.extend(keep.iter().copied());
         let changed = lifetime::changed_params(b, &set, params);
+        // A cached input of an inner rescan may still depend on an
+        // enclosing loop. For stable, side-effect-free sorts let the
+        // innermost owner rebuild it with both sets of parameters.
+        for &q in set.iter().filter(|q| !keep.contains(q)) {
+            if !b.graph.kept.contains(&q) {
+                continue;
+            }
+            let Some(&n) = b.closers.get(q as usize) else { continue };
+            if n.node_tag() != NodeTag::T_Sort || !n.as_plan().is_some_and(|p| p.allParam.overlap_list(&changed)) {
+                continue;
+            }
+            let f = of_plan(b.stmt, b.facts, b.arena, n);
+            if f.rescan_stable && f.raise_free && !f.user_call && !f.acts {
+                b.graph.kept.retain(|m| *m != q);
+            }
+        }
         b.graph.reruns.push(Rerun { node_id, plan_id, pipelines: set, slots });
         lifetime::claim_refills(b, p0, (b.graph.reruns.len() - 1) as u16, &changed);
     }

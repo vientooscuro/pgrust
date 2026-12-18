@@ -53,11 +53,41 @@ pub fn map_stmt(b: &mut Builder<'_, '_>) -> Result<(), Refusal> {
     Ok(())
 }
 
+// Rewriting a projection can leave a chain of SELECT CTEs whose
+// only readers are other CTEs in the chain. PostgreSQL initializes
+// these plans (including permission checks), but never pulls a row.
+// Be conservative about nested subplans and keep every modifying CTE.
+pub fn unread_ctes(stmt: &types_nodes::plannodes::PlannedStmt<'_>) -> bool {
+    if stmt.subplans.is_nil() || stmt.hasModifyingCTE || !stmt.rowMarks.is_nil()
+        || !stmt.partPruneInfos.is_nil() || stmt.commandType != types_nodes::CmdType::CMD_SELECT
+    {
+        return false;
+    }
+    let Some(root) = stmt.planTree else { return false };
+    let Some(plan) = root.as_plan() else { return false };
+    let ctes = || plan.initPlan.iter().filter_map(|n| n.as_sub_plan())
+        .filter(|s| s.subLinkType == SubLinkType::CTE_SUBLINK);
+    if ctes().next().is_none() {
+        return false;
+    }
+    let reads = |n| {
+        let mut read = false;
+        crate::rerun::each_node(n, &mut |x| read |= x.node_tag() == NodeTag::T_CteScan);
+        read
+    };
+    !reads(root) && !stmt.subplans.iter().enumerate().any(|(i, n)| {
+        n.is_some_and(|n| !ctes().any(|s| s.plan_id == i as i32 + 1) && reads(n))
+    })
+}
+
 /// `Plan.initPlan`: a CTE's tree is mapped and spooled into a slot every `CteScan` reads; any other
 /// InitPlan is a pipeline run once, its rows folded into the exec parameter `setParam` names.
 pub fn map_init_plans<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> Result<(), Refusal> {
     let plan = node.as_plan().unwrap();
     let id = plan.plan_node_id;
+    let skip_ctes = !plan.initPlan.is_nil()
+        && b.stmt.planTree.and_then(|n| n.as_plan()).is_some_and(|p| core::ptr::eq(p, plan))
+        && unread_ctes(b.stmt);
     for n in plan.initPlan.iter() {
         let s = n.as_sub_plan().ok_or(Refusal::shape(k, id, "an initPlan entry that is not a SubPlan"))?;
         if !s.parParam.is_nil() || !s.args.is_nil() {
@@ -67,6 +97,9 @@ pub fn map_init_plans<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> R
         let root = root_of(b, s.plan_id, Kind::SubPlan, id)?;
         match link {
             SubLink::Cte => {
+                if skip_ctes {
+                    continue;
+                }
                 let cols = crate::facts::demand::cte::cte_cols(b, s.plan_id);
                 b.graph.cte_reads.push(crate::facts::demand::cte::CteRead { plan_id: s.plan_id, cols });
                 let open = b.plan(root)?;

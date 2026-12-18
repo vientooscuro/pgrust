@@ -85,7 +85,13 @@ pub(crate) fn ok(gx: &Gx<'_, '_>, arena: ArenaRef, ik: usize, ip: &PipelineNode<
     let pre_op = |j: usize, op: &Op<'_>, q: &dyn Fn(Node<'_>) -> bool, acts: bool| union_op(j, op) || drain_op(j, op) || quiet_ops(std::slice::from_ref(op), q) || crate::effects::nest_step_quiet(op, q, acts) || crate::effects::srf_quiet(gx, op, &bound) || srf_project(&ip.ops[..i], j, q) || probe_quiet(op, q) && ok(gx, arena, ik, ip, j);
     let pre_by = |q: &dyn Fn(Node<'_>) -> bool, acts: bool| ip.ops[..i].iter().enumerate().all(|(j, op)| pre_op(j, op, q, acts));
     let pre = |q: &dyn Fn(Node<'_>) -> bool| pre_by(q, true);
-    let src = arms || drained || match &ip.source { Source::Range { .. } | Source::Index { .. } | Source::Const => true, Source::Bitmap { plan, recheck, .. } => bitmap_quiet(plan, recheck, &calm), Source::Values { lists, .. } => lists.iter().all(|l| l.as_list().is_some_and(|r| r.iter().all(calm))), _ => false }; // D1762
+    // Reading rows from a completed grouped input has no effects of its
+    // own. Its producer already ran before this left/anti probe opens.
+    let grouped = matches!(jointype, JoinType::JOIN_LEFT | JoinType::JOIN_ANTI)
+        && matches!(ip.source, Source::Breaker { slot } if gx.life_of(ik, slot).is_some_and(|l|
+            super::sets::nest_set(gx, ik).is_some_and(|r| r.pipelines.contains(&l.0))))
+        && matches!(gx.source_kind(ik), crate::face::kinds::KindId::KeyedEmitGroup | crate::face::kinds::KindId::RunsGroup);
+    let src = arms || drained || grouped || match &ip.source { Source::Range { .. } | Source::Index { .. } | Source::Const => true, Source::Bitmap { plan, recheck, .. } => bitmap_quiet(plan, recheck, &calm), Source::Values { lists, .. } => lists.iter().all(|l| l.as_list().is_some_and(|r| r.iter().all(calm))), _ => false }; // D1762
     // D3378 C3 / C4 / C5 (D1910 / D1762): or a probe that walks every probe-side row past PG's build call, as PG's rescans
     // do: D1904's later-call words (probe_calls.rs `nest_rescans`: INNER / SEMI, on either of PG's paths), or a fill type
     // (LEFT / ANTI hand every row on; D1908's keys). Its keys, the filters, gates and projections before it and its VALUES

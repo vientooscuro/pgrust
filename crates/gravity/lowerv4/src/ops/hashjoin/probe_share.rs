@@ -11,9 +11,8 @@
 //! single-row body never fills (`single_guard`). D3818: in a statement that writes or locks rows too: the block keeps the
 //! image and payload row in reach of the EvalPlanQual redo (`Env::redo_probes`, `Env::redo_nests`), the miss tag its
 //! run-time NULL-extended flag (`Filled::At`: the miss's payload NULL, its image words never read).
-//! Only in a pipeline stacking `cost::compile::FILL_SHARE_MIN_PROBES` NULL-filling joins or more (`Gx::fills_share`: LEFT
-//! nests count too, D3776): below it the copies are few and the shared block's parameters cost more per row than the
-//! copies do.
+//! `Gx::fills_share` limits duplication across stacked NULL-filling joins, counting LEFT nests too (D3776)
+//! and the number of projected columns on a short page.
 //! Owner M7-PROBE (D3553, rxcontrib). Budget 200 lines.
 use gravity_expr::emit::hash::{emit_image_eq_at, ImageValues};
 use gravity_ir::builder::FunctionBuilder;

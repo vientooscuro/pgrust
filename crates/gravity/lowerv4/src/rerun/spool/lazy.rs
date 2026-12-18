@@ -53,6 +53,18 @@ fn fill_wait(px: &mut Px<'_, '_>, k: usize, j: usize, ahead: &mut Option<gravity
     let ip = &ps[ik];
     let Source::Breaker { slot } = ip.source else { return None };
     let kf = ip.desc.consumes.iter().position(|&s| s == slot).and_then(|i| ip.desc.consumes_from.get(i)).map(|l| l.0 as usize)?;
+    if crate::rerun::inner_once::delayed_fold(gx, k, j, ik)
+        && crate::rerun::sets::owner_set(gx, ik).is_none()
+    {
+        let Some(consumed) = group(px, k, kf, slot, true, &[]) else {
+            crate::refuse!(ip.node_id, crate::admit::refusal::Reason::Shape {
+                why: crate::admit::refusal::ShapeWhy("a nested aggregate sharing producers outside its first pull"),
+            });
+        };
+        // A plain aggregate consumes all its input before emitting its
+        // single row, including under a cursor or SQL function.
+        return Some(Lazy { consumed });
+    }
     // D3378: a kept sort run whose fill may raise (inner_once.rs `kept_run_lazy`) fills at the first outer row
     if gx.source_kind(ik) == crate::face::kinds::KindId::RunsSort && crate::rerun::inner_once::kept_run(gx, (k, j, ik)).is_none() && crate::rerun::inner_once::kept_run_lazy(gx, (k, j, ik)) {
         return kept_run_wait(px, k, kf, slot);

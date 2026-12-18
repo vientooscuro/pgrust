@@ -39,7 +39,13 @@ pub static KNOBS: &[Knob] = &[
 /// Answers (the rows read, the most any plan node may emit: `u64::MAX` unless every node is bounded), the second the
 /// driver's gate holds each pipeline's prediction to (`gravity_backend::with_row_estimate`).
 pub(crate) fn rows_read(pstmt: &PlannedStmt<'_>, mcx: Mcx<'_>) -> (u64, u64) {
+    if gravity_decompose::ops::empty_page(pstmt) {
+        return (0, 0);
+    }
     let w = Walk { pstmt, mcx };
+    if let Some(rows) = w.lookup_page() {
+        return (rows, rows);
+    }
     let top = w.rows(pstmt.planTree, u64::MAX);
     pstmt.subplans.iter().map(|s| w.rows(s, u64::MAX)).fold((top.most, top.all), |(m, a), r| (m.max(r.most), a.max(r.all)))
 }
@@ -110,6 +116,71 @@ struct Walk<'a, 'p, 'm> {
 }
 
 impl Walk<'_, '_, '_> {
+    // A streaming left lookup emits at least one row per driving
+    // row. Bound the first execution by the requested prefix and
+    // the largest single lookup, not the full driving relation.
+    // A sort, a filter or a join capable of skipping an outer row
+    // needs the ordinary full-tree estimate instead.
+    fn lookup_page(&self) -> Option<u64> {
+        use gravity_decompose::ops::{limit_bounds, page_rows};
+        use types_nodes::{jointype::JoinType, nodes_enums::LimitOption};
+        if !self.pstmt.subplans.is_nil() || !self.pstmt.rowMarks.is_nil()
+            || self.pstmt.commandType != types_nodes::CmdType::CMD_SELECT
+        {
+            return None;
+        }
+        let limit = self.pstmt.planTree?.as_limit()?;
+        let (count, offset) = limit_bounds(limit);
+        let mut rows = page_rows(count, offset, limit.limitOption != LimitOption::LIMIT_OPTION_COUNT)?;
+        let mut n = limit.plan.lefttree?;
+        let facts = gravity_hosts::facts::RelcacheFacts::new(self.mcx);
+        loop {
+            let p = n.as_plan()?;
+            if !p.qual.is_nil() {
+                return None;
+            }
+            if let Some(join) = n.as_nest_loop() {
+                if join.join.jointype != JoinType::JOIN_LEFT {
+                    return None;
+                }
+                let mut inner = p.righttree?;
+                while inner.as_memoize().is_some() || inner.as_material().is_some() {
+                    inner = inner.as_plan()?.lefttree?;
+                }
+                let read = if let Some(scan) = inner.as_seq_scan() {
+                    // An analyzed row estimate is not a bound. Count the
+                    // line pointers only on a one-block heap dimension.
+                    let i = (scan.scan.scanrelid as usize).checked_sub(1)?;
+                    let relid = self.pstmt.rtable.nth(i).as_range_tbl_entry()?.relid;
+                    let r = table::table_open(self.mcx, relid, NoLock).ok()?;
+                    let small = r.rd_rel.relam == HEAP_TABLE_AM_OID && r.rd_rel.relpages <= 1;
+                    let _ = r.close(NoLock);
+                    if !small {
+                        return None;
+                    }
+                    gravity_hosts::ops::scan::heap_source::small_line_pointers(self.mcx, relid, 1).ok()??
+                } else if inner.as_index_scan().is_some() || inner.as_index_only_scan().is_some() {
+                    gravity_decompose::catalog::rows::probe_rows(&facts, inner)?
+                } else {
+                    return None;
+                };
+                rows = rows.max(read);
+                n = p.lefttree?;
+            } else if n.as_result().is_some_and(|r| r.resconstantqual.is_none()) {
+                n = p.lefttree?;
+            } else if let Some(scan) = n.as_subquery_scan() {
+                n = scan.subplan?;
+            } else if n.as_seq_scan().is_some()
+                || n.as_index_scan().is_some_and(|s| s.indexqual.is_nil())
+                || n.as_index_only_scan().is_some_and(|s| s.indexqual.is_nil())
+            {
+                return Some(rows);
+            } else {
+                return None;
+            }
+        }
+    }
+
     /// The rows of the tree under `root` (`Rows`). A node's planned rows are held to its bound (D3867); with no uncounted
     /// relation under it every bound is `u64::MAX` and `most` is the planned rows alone, as before. `tids`: the bound on
     /// the TIDs a bitmap subtree yields, its heap scan's (an index entry names one heap tuple's line pointer).

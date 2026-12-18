@@ -166,7 +166,8 @@ impl StepMech for Fill<'_> {
         let st = env.load_word(b, c.state);
         let fi = b.iconst(Type::I64, FILLING);
         let filling = b.icmp(IntCond::Eq, st, fi);
-        let (pend, tag) = (env.load_word(b, c.pend), row_tag(b, env, c.node));
+        let pend = env.load_word(b, c.pend);
+        let tag = if self.lookup { None } else { row_tag(b, env, c.node) };
         let fresh = if let Some(t) = tag { b.icmp(IntCond::Ne, pend, t) } else { b.icmp(IntCond::Eq, pend, env.zero) };
         let go = b.int_bin(IntBinOp::And, filling, fresh);
         let (l_store, l_on) = (b.create_block(&[]), b.create_block(&[]));

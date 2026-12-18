@@ -119,6 +119,12 @@ impl<'p, 'f> Builder<'p, 'f> {
         }
         let root = self.stmt.planTree.ok_or(Refusal::shape(Kind::Result, STMT_NODE, "no plan tree"))?;
         self.graph.partial = crate::admit::partial_root();
+        if let Some(mcx) = self.alloc.filter(|_| ops::empty_page(self.stmt)) {
+            let plan = root.as_plan().expect("top-level limit");
+            let empty = ops::empty_result(&self, mcx, plan)
+                .map_err(|_| Refusal::shape(Kind::Limit, plan.plan_node_id, "out of memory building an empty projection"))?;
+            return self.run_from(empty);
+        }
         if !self.stmt.subplans.is_nil() {
             subplan::map_stmt(&mut self)?;
         }

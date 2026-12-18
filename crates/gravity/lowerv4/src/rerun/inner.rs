@@ -254,9 +254,9 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
             // a sort's run filled once ahead of the owner, read from its start at every re-open (rerun/inner_once.rs `kept_run`)
             // D3378: or, under a nest, one whose fill may raise, filled at the nest's first outer row (`kept_run_lazy`)
             KindId::RunsSort if rerun.is_none() && m.is_none() && crate::rerun::inner_once::kept(px, (k, j, ik)) => KindId::RunsSort,
-            // D4101: a keyed group's emit (a set operation's left group too) filled once ahead of the owner, gathered again at
-            // every re-open under a quiet owner (rerun/inner_once.rs `kept_emit`)
-            kind @ (KindId::KeyedEmitGroup | KindId::RunsGroup | KindId::RunsUnique) if rerun.is_none() && m.is_none() && crate::rerun::inner_once::kept_emit(px, (k, j, ik)) => kind,
+            // D4101: a kept aggregate or group gathered again at every re-open. A scalar aggregate that may
+            // raise waits for the first outer row (rerun/inner_once.rs `kept_emit`).
+            kind @ (KindId::FoldPlain | KindId::KeyedEmitGroup | KindId::RunsGroup | KindId::RunsUnique) if rerun.is_none() && m.is_none() && crate::rerun::inner_once::kept_emit(px, (k, j, ik)) => kind,
             _ => shape(node, INNER_BEYOND_FORMS),
         },
         ref s => crate::graph::source_kind_of(s, node),
@@ -339,6 +339,7 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     // every re-open as a pipeline's open marks its resume word; a store keeps its own (srf/store_read.rs `from`)
     let pos = match (site, &ip.source) {
         (Some(_), _) | (None, Source::TableFunc { .. } | Source::Named { .. }) => None,
+        (None, Source::Breaker { .. }) if kind == KindId::FoldPlain && rerun.is_none() => Some(px.frame_word(WordKey::Open { face: Face::Nest, k: ik, j: u64::MAX, i: 0 }) as i32 * 8),
         (None, Source::Const | Source::Values { .. }) => Some(px.frame_word(WordKey::Open { face: Face::Nest, k: ik, j: u64::MAX, i: 0 }) as i32 * 8),
         // join#212/213: a RIGHT SEMI / RIGHT ANTI drain over a kept table (drain/source.rs) walks the build's records from
         // the resume position: the inner's own word, back at record 0 at every re-open
