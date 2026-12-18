@@ -163,3 +163,75 @@ pub(super) fn empty_array(value: datum::Datum, element: u32) -> bool {
         arrayfuncs::arr_ndim(header) == 0 && arrayfuncs::arr_elemtype(header) == element
     }
 }
+
+/// Retrieve a named composite from a one-element array. The SPI parameter
+/// owns both a flat image and any expanded element until the row is sent.
+pub(super) fn single_composite(value: datum::Datum, element: u32) -> Option<datum::Datum> {
+    fn flat(img: &[u8], element: u32) -> Option<datum::Datum> {
+        if img.len() < 24
+            || img[0] & 3 != 0
+            || arrayfuncs::arr_elemtype(img) != element
+            || arrayfuncs::arr_ndim(img) != 1
+            || arrayfuncs::arr_dim(img, 0) != 1
+            || arrayfuncs::arr_hasnull(img)
+        {
+            return None;
+        }
+        let item = img.get(arrayfuncs::arr_data_offset(img)..)?;
+        if item.len() < 4 || item[0] & 3 != 0 || arrayfuncs::arr_size(item) > item.len() {
+            return None;
+        }
+        Some(datum::Datum::from_u64(item.as_ptr() as u64))
+    }
+    // SAFETY: the caller checked the non-null argument to unnest(anyarray)
+    // against the live parameter and the named, composite whole-row Var.
+    unsafe {
+        if let Some(p) = arrayfuncs::expanded_array(value) {
+            let h = &*p;
+            if h.ndims != 1 || h.dims[0] != 1 || h.element_type != element || h.typlen != -1 || h.typbyval {
+                return None;
+            }
+            if let Some((items, nulls)) = h.dvalues() {
+                if nulls.is_some_and(|v| v.first() != Some(&false)) {
+                    return None;
+                }
+                return items.first().copied();
+            }
+            return flat(h.fvalue()?, element);
+        }
+        let p = value.as_u64() as *const u8;
+        if *p & 3 != 0 {
+            return None;
+        }
+        let len = arrayfuncs::arr_size(core::slice::from_raw_parts(p, 4));
+        flat(core::slice::from_raw_parts(p, len), element)
+    }
+}
+
+pub(super) fn read_composite(
+    item: datum::Datum,
+    desc: &types_tuple::TupleDescData<'_>,
+    values: &mut [datum::Datum],
+    nulls: &mut [bool],
+) -> bool {
+    use types_tuple::{HeapTupleData, HeapTupleHeaderData, ItemPointerData};
+    // SAFETY: item comes from single_composite. Only a full aligned image
+    // with the current type and attribute count is handed to heap_deform_tuple.
+    let p = item.as_u64() as *const u8;
+    unsafe {
+        if p.is_null() || *p & 3 != 0 || !p.cast::<HeapTupleHeaderData>().is_aligned() {
+            return false;
+        }
+        let len = types_tuple::varatt::varsize_any(p);
+        if len < core::mem::size_of::<HeapTupleHeaderData>() || len > 8192 {
+            return false;
+        }
+        let hdr = &*p.cast::<HeapTupleHeaderData>();
+        if hdr.type_id() != desc.tdtypeid || hdr.natts() as i32 != desc.natts || hdr.typmod() != desc.tdtypmod {
+            return false;
+        }
+        let row = HeapTupleData::from_raw_parts(p, hdr.datum_length(), ItemPointerData::invalid(), 0);
+        types_tuple::heap_deform_tuple(&row, desc, values, nulls);
+    }
+    true
+}

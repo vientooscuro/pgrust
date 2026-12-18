@@ -1,14 +1,15 @@
-//! Empty unnest input to a scalar initplan. The normal executor entry has
+//! Empty or singleton unnest input to a scalar initplan. The normal executor entry has
 //! already checked permissions. Inspect the parameter again on every call.
 use datum::Datum;
 use mcx::Mcx;
 use types_core::Oid;
 use types_error::PgResult;
-use types_nodes::plannodes::{Plan, PlannedStmt};
+use types_nodes::plannodes::{FunctionScan, Plan, PlannedStmt};
 use types_nodes::primnodes::{ParamKind, SubLinkType};
 use types_portal::{params, ParamListHandle};
 
-enum Output {
+enum Output<'m> {
+    One(&'m FunctionScan<'m>, Oid, Datum),
     Array(Oid),
     Default(Datum),
 }
@@ -17,7 +18,7 @@ fn only_vars(plan: &Plan<'_>) -> bool {
     plan.targetlist.iter().all(|t| t.as_target_entry().is_some_and(|t| t.expr.as_var().is_some()))
 }
 
-fn resolve(ps: &PlannedStmt<'_>, params: ParamListHandle) -> Option<Output> {
+fn resolve<'m>(ps: &PlannedStmt<'m>, params: ParamListHandle) -> Option<Output<'m>> {
     if ps.subplans.len() != 1 || ps.hasModifyingCTE || !ps.rowMarks.is_nil() || params.is_null() {
         return None;
     }
@@ -47,7 +48,10 @@ fn resolve(ps: &PlannedStmt<'_>, params: ParamListHandle) -> Option<Output> {
     let (p, result, out) = match init.subLinkType {
         SubLinkType::ARRAY_SUBLINK => {
             let sort = child.as_sort()?;
-            if !only_vars(&sort.plan) {
+            if !only_vars(&sort.plan)
+                || sort.sortOperators.iter().any(|&oid| oid >= types_core::catalog::FirstUnpinnedObjectId)
+                || sort.collations.iter().any(|&oid| oid != 0)
+            {
                 return None;
             }
             (&sort.plan, target.expr.as_param()?, Output::Array(init.firstColType))
@@ -107,8 +111,8 @@ fn resolve(ps: &PlannedStmt<'_>, params: ParamListHandle) -> Option<Output> {
     {
         return None;
     }
-    // No row reaches the sort or the filter. Limit this to plain comparisons
-    // so a nested expression cannot introduce another execution boundary.
+    // Plain comparisons cannot introduce another execution boundary.
+    // For a singleton we additionally check each comparison's function.
     if !fp.qual.iter().all(|q| {
         q.as_op_expr().is_some_and(|op| {
             !op.opretset
@@ -139,13 +143,33 @@ fn resolve(ps: &PlannedStmt<'_>, params: ParamListHandle) -> Option<Output> {
         return None;
     }
     if !slot.isnull && !super::raw::empty_array(slot.value, f.funcresulttype) {
-        return None;
+        let Output::Array(elem) = out else {
+            return None;
+        };
+        if elem < types_core::catalog::FirstNormalObjectId {
+            return None;
+        }
+        let key = p.targetlist.iter().next()?.as_target_entry()?;
+        if key.resjunk {
+            return None;
+        }
+        let v = key.expr.as_var()?;
+        if v.varno != types_nodes::primnodes::OUTER_VAR || v.varattno != 1 || v.vartype != elem {
+            return None;
+        }
+        let te = fp.targetlist.iter().next()?.as_target_entry()?;
+        let row = te.expr.as_var()?;
+        if te.resjunk || row.varno != scan.scan.scanrelid as i32 || row.varattno != 0 || row.vartype != elem || row.varlevelsup != 0 {
+            return None;
+        }
+        return Some(Output::One(scan, elem, slot.value));
     }
     Some(out)
 }
 
 pub fn scalar(ps: &PlannedStmt<'_>, params: ParamListHandle, mcx: Mcx<'_>) -> PgResult<Option<Datum>> {
     match resolve(ps, params) {
+        Some(Output::One(scan, elem, value)) => super::singleton::sorted(mcx, scan, params, elem, value),
         Some(Output::Array(elem)) => {
             let image = arrayfuncs::construct_empty_array(mcx, elem)?;
             Ok(Some(Datum::from_u64(image.leak().as_ptr() as u64)))
