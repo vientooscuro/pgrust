@@ -166,7 +166,17 @@ pub(super) fn bare_result<'p>(p: &PlannedStmt<'p>) -> Option<&'p NodeList<'p>> {
     if !(plain && empty && rtable) {
         return None;
     }
-    let r = p.planTree?.as_result()?;
+    let root = p.planTree?;
+    let r = match root.as_result() {
+        Some(r) => r,
+        None => {
+            let r = super::select::single_row_limit_child(root)?.as_result()?;
+            if p.parallelModeNeeded || !r.plan.targetlist.iter().all(|e| e.as_target_entry().is_some_and(|t| t.expr.as_const().is_some())) {
+                return None;
+            }
+            r
+        }
+    };
     let childless = r.plan.lefttree.is_none() && r.plan.righttree.is_none() && r.resconstantqual.is_none() && r.plan.initPlan.is_nil() && r.plan.qual.is_nil();
     let entries = !r.plan.targetlist.is_nil()
         && r.plan.targetlist.iter().all(|t| t.as_target_entry().is_some_and(|te| !te.resjunk && !cstring(te) && te.resname.is_none_or(|n| n.len() < gravity_program::program::NAME_LEN)));
@@ -244,4 +254,48 @@ fn project<'p: 'm, 'm>(tlist: &NodeList<'p>, mcx: Mcx<'m>, wire: &mut gravity_wi
     // entries raised (pg_terminate_backend(pg_backend_pid()): its own SIGTERM) fires there, before CommandComplete
     cancelpoll::interrupts::check()?;
     Ok(gravity_wire::completion(Cmd::Select, 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types_core::{INT4OID, INT8OID};
+    use types_nodes::nodes_enums::LimitOption::{LIMIT_OPTION_COUNT, LIMIT_OPTION_WITH_TIES};
+    use types_nodes::plannodes::Limit;
+    use types_nodes::primnodes::{OUTER_VAR, Param};
+
+    #[test]
+    fn constant_row_limit_must_preserve_the_row_and_its_descriptor() {
+        let ctx = gravity_driver::mem::root::context("ResultLimitTest", true);
+        let m = ctx.mcx();
+        let n = |v| Node::mk_const(m, INT8OID, -1, 0, 8, datum::Datum::from_i64(v), false, true).unwrap();
+        let col = |t| Node::mk_var(m, OUTER_VAR, 1, t, -1, 0, 0).unwrap();
+        let target = |expr| {
+            let e = TargetEntry { expr, resno: 1, resname: Some("v"), ressortgroupref: 0, resorigtbl: 0, resorigcol: 0, resjunk: false };
+            NodeList::make1(m, Node::mk(m, e).unwrap()).unwrap()
+        };
+        let takes = |src, out, count, offset, option| {
+            let mut result = Node::build::<ResultPlan>(m).unwrap();
+            result.plan.targetlist = target(src);
+            let mut limit = Node::build::<Limit>(m).unwrap();
+            limit.plan.lefttree = Some(result.seal());
+            limit.plan.targetlist = target(out);
+            limit.limitOption = option;
+            limit.limitCount = Some(count);
+            limit.limitOffset = offset;
+            let stmt = PlannedStmt { commandType: CmdType::CMD_SELECT, canSetTag: true,
+                planTree: Some(limit.seal()), ..PlannedStmt::default() };
+            bare_result(&stmt).is_some()
+        };
+        let param = Node::mk(m, Param { paramid: 1, paramtype: INT8OID, ..Param::default() }).unwrap();
+        assert!(takes(n(7), col(INT8OID), n(1), None, LIMIT_OPTION_COUNT));
+        assert!(takes(n(7), n(7), n(50), Some(n(0)), LIMIT_OPTION_COUNT));
+        assert!(!takes(n(7), n(8), n(50), None, LIMIT_OPTION_COUNT));
+        assert!(!takes(n(7), col(INT4OID), n(50), None, LIMIT_OPTION_COUNT));
+        assert!(!takes(n(7), col(INT8OID), n(0), None, LIMIT_OPTION_COUNT));
+        assert!(!takes(n(7), col(INT8OID), n(1), Some(n(1)), LIMIT_OPTION_COUNT));
+        assert!(!takes(n(7), col(INT8OID), n(1), None, LIMIT_OPTION_WITH_TIES));
+        assert!(!takes(n(7), col(INT8OID), param, None, LIMIT_OPTION_COUNT));
+        assert!(!takes(param, col(INT8OID), n(1), None, LIMIT_OPTION_COUNT));
+    }
 }

@@ -41,16 +41,12 @@ pub(super) struct Shape<'p> {
     pub lockmode: LOCKMODE,
 }
 
-/// A positive constant LIMIT cannot trim a probe once index_refusal has
-/// proved equality on every key of an immediate unique index. Leave Param
-/// bounds to Gravity: a generic plan can be rebound with another limit.
-fn point_scan<'p>(root: Node<'p>) -> Option<&'p IndexScan<'p>> {
-    if let Some(scan) = root.as_index_scan() {
-        return Some(scan);
-    }
+/// Caller proves the child can return at most one row. Only a fixed
+/// non-trimming limit with an unchanged output descriptor can be skipped.
+pub(super) fn single_row_limit_child<'p>(root: Node<'p>) -> Option<Node<'p>> {
     let limit = root.as_limit()?;
     let plan = &limit.plan;
-    let scan = plan.lefttree?.as_index_scan()?;
+    let child = plan.lefttree?;
     let bound = |n: Node<'_>| {
         let c = n.as_const()?;
         (c.consttype == types_core::INT8OID && c.constbyval && c.constlen == 8 && !c.constisnull).then(|| c.constvalue.as_i64())
@@ -63,8 +59,8 @@ fn point_scan<'p>(root: Node<'p>) -> Option<&'p IndexScan<'p>> {
     }
 
     // set_dummy_tlist_references projects the child slots by position.
-    // The portal builds its wire columns from the scan, including labels.
-    let cols = &scan.scan.plan.targetlist;
+    // The portal builds its wire columns from the child, including labels.
+    let cols = &child.as_plan()?.targetlist;
     if plan.targetlist.len() != cols.len() {
         return None;
     }
@@ -76,13 +72,19 @@ fn point_scan<'p>(root: Node<'p>) -> Option<&'p IndexScan<'p>> {
         let same = match (out.expr.as_var(), src.expr.as_var()) {
             (Some(a), Some(b)) => a.varno == OUTER_VAR && a.varattno == src.resno && a.varlevelsup == 0
                 && a.vartype == b.vartype && a.vartypmod == b.vartypmod && a.varcollid == b.varcollid,
+            (Some(a), None) => src.expr.as_const().is_some_and(|c| a.varno == OUTER_VAR && a.varattno == src.resno
+                && a.varlevelsup == 0 && a.vartype == c.consttype && a.vartypmod == c.consttypmod && a.varcollid == c.constcollid),
             _ => out.expr.as_const().is_some() && types_nodes::equal::equal(out.expr, src.expr),
         };
         if !same {
             return None;
         }
     }
-    Some(scan)
+    Some(child)
+}
+
+fn point_scan<'p>(root: Node<'p>) -> Option<&'p IndexScan<'p>> {
+    root.as_index_scan().or_else(|| single_row_limit_child(root)?.as_index_scan())
 }
 
 /// The statement-level and plan-level test, pointer checks only (the relations' own tests are `relation_refusal`).
