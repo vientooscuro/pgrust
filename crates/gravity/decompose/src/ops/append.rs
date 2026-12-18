@@ -219,6 +219,35 @@ pub(crate) fn feed<'p>(b: &mut Builder<'p, '_>, open: Open<'p>, slot: Option<u8>
     Ok(slot)
 }
 
+// A union under a nest loop can have to materialize every arm. An
+// individual arm contributes at most count + offset rows, independent
+// of fan-out in joins above it. Stop after the last join and filter and
+// before the final projection. The parent still applies the real offset.
+fn cap_joined_arm<'p>(b: &Builder<'p, '_>, child: Node<'p>, open: &mut Open<'p>, n: i64) {
+    use crate::graph::Bound;
+    use crate::join::JoinDesc;
+    use types_nodes::jointype::JoinType;
+
+    if open.union.is_some() || !matches!(open.source, Source::Range { .. } | Source::Index { .. })
+        || !matches!(open.ops.last(), Some(Op::Project(_)))
+        || child.as_plan().is_none_or(|p| p.plan_rows <= n as f64)
+    {
+        return;
+    }
+    let mut joined = false;
+    for op in open.ops.iter() {
+        match op {
+            Op::Project(_) | Op::Filter(_) => {}
+            Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, .. }) => joined = true,
+            _ => return,
+        }
+    }
+    if !joined || crate::effects::of_plan(&crate::effects::Cx::new(b.stmt, b.facts, b.arena), child).acts {
+        return;
+    }
+    open.insert(open.ops.len() - 1, Op::Limit { count: Bound::Const(n), offset: Bound::All, ties: None });
+}
+
 fn map_append<'p>(b: &mut Builder<'p, '_>, a: &'p Append<'p>) -> Result<Open<'p>, Refusal> {
     let (plan, k) = (&a.plan, Kind::Append);
     let id = plan.plan_node_id;
@@ -241,6 +270,11 @@ fn map_append<'p>(b: &mut Builder<'p, '_>, a: &'p Append<'p>) -> Result<Open<'p>
     let page = b.limit.filter(|&(q, count, offset, ties)| {
         q == id && plan.qual.is_nil() && ops::page_rows(count, offset, ties).is_some()
     });
+    let cap = page.and_then(|(_, count, offset, ties)| ops::page_rows(count, offset, ties))
+        .and_then(|n| i64::try_from(n).ok())
+        .filter(|_| !write && prune.is_none() && a.appendplans.len() > 1
+            && b.stmt.commandType == types_nodes::nodes_enums::CmdType::CMD_SELECT
+            && !b.stmt.hasModifyingCTE && b.stmt.rowMarks.is_nil());
     for c in a.appendplans.iter() {
         if let Some((i, l)) = lead {
             if let Some(s) = c.as_seq_scan().filter(|s| whole || twin(b, l, s)) {
@@ -255,8 +289,11 @@ fn map_append<'p>(b: &mut Builder<'p, '_>, a: &'p Append<'p>) -> Result<Open<'p>
         if let Some((_, count, offset, ties)) = page {
             b.limit = ops::page_input(c).map(|q| (q, count, offset, ties));
         }
-        let open = b.plan(c)?;
+        let mut open = b.plan(c)?;
         b.limit = outer;
+        if let Some(n) = cap {
+            cap_joined_arm(b, c, &mut open, n);
+        }
         // D3663: a pruned Append's one run starts at its first child or not at all (its prune's arms are its subplans);
         // D3681: so does a write's
         lead = c.as_seq_scan().filter(|s| group && (!whole || opens.is_empty()) && b.graph.pipelines.len() == pushed && leads(b, &open, s)).map(|s| (opens.len(), s));
