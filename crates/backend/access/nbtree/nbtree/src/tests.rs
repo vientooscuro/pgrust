@@ -661,6 +661,47 @@ fn metaversion_uses_and_primes_amcache() {
 }
 
 #[test]
+fn int4_read_bounds_match_the_full_comparator() {
+    use crate::search::{bt_binsrch, int4_read_bound, BtScanInsert};
+
+    let _serial = install();
+    let cx = MemoryContext::new("bounds");
+    let rel = index_rel(cx.mcx());
+    let mut frame = crate::fcframe::OrderProcFrame::new();
+    for descending in [false, true] {
+        let mut values = [i32::MIN, -2, -2, -1, 0, 0, 0, 3, i32::MAX];
+        if descending {
+            values.reverse();
+        }
+        let mut leaf = new_page(BTP_LEAF | BTP_ROOT, 0, P_NONE, P_NONE);
+        for (i, v) in values.iter().enumerate() {
+            add_tuple(&mut leaf, tid(i as u32 + 1, 1), *v);
+        }
+        // SAFETY: the aligned leaf stays live and immutable during all probes.
+        let page = unsafe { types_storage::bufpage::PageRef::from_raw(core::ptr::NonNull::from(&*leaf).cast()) };
+        for x in [i32::MIN, -3, -2, -1, 0, 1, 2, 3, 4, i32::MAX] {
+            let mut k = key(1, x, test_int4cmp, BTEqualStrategyNumber);
+            k.sk_func.fn_oid = 351;
+            if descending {
+                k.sk_flags |= types_scan::scankey::SK_BT_DESC;
+            }
+            let mut scan = BtScanInsert::new();
+            scan.push(k);
+            for next in [false, true] {
+                for backward in [false, true] {
+                    scan.nextkey = next;
+                    scan.backward = backward;
+                    let expected = bt_binsrch(&rel, &mut scan, &page, &mut frame).unwrap();
+                    assert_eq!(int4_read_bound(&rel, &mut scan, &page), Some(expected));
+                }
+            }
+            scan.keys_mut()[0].sk_flags |= types_scan::scankey::SK_ISNULL;
+            assert_eq!(int4_read_bound(&rel, &mut scan, &page), None);
+        }
+    }
+}
+
+#[test]
 fn point_lookup_returns_matching_tids() {
     let _serial = install();
     build_single_leaf_index(&[10, 20, 20, 30]);

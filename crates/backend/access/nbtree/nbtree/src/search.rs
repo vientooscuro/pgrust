@@ -178,7 +178,7 @@ pub fn bt_search<R: BtReadRel + ?Sized>(
             if P_ISLEAF(&opaque) {
                 break;
             }
-            let offnum = bt_binsrch(rel, key, &page, frame)?;
+            let offnum = read_bound(rel, key, &page, frame)?;
             // SAFETY: binsrch returns an offset within this page's line array.
             let itup = page_item(&page, unsafe { page.item_id_unchecked(offnum) });
             // SAFETY: pinned+locked page item.
@@ -238,6 +238,80 @@ fn fell_off_the_end<R: BtReadRel + ?Sized>(rel: &R) -> Box<PgError> {
         "fell off the end of index \"{}\"",
         rel.name()
     )))
+}
+
+#[inline]
+fn read_bound<R: BtReadRel + ?Sized>(
+    rel: &R,
+    key: &mut BtScanInsert,
+    page: &PageRef<'_>,
+    frame: &mut OrderProcFrame,
+) -> PgResult<OffsetNumber> {
+    if let Some(off) = int4_read_bound(rel, key, page) {
+        return Ok(off);
+    }
+    bt_binsrch(rel, key, page, frame)
+}
+
+/// On an ordinary int4 probe, dispatch the ordering function and validate
+/// the leading attribute once per page. The insertion path never uses this.
+#[inline]
+pub(super) fn int4_read_bound<R: BtReadRel + ?Sized>(
+    rel: &R,
+    key: &mut BtScanInsert,
+    page: &PageRef<'_>,
+) -> Option<OffsetNumber> {
+    if key.keysz != 1 || key.scantid.is_some() {
+        return None;
+    }
+    let k = &key.keys_mut()[0];
+    if k.sk_attno != 1 || k.sk_func.fn_oid != 351 || k.sk_flags & SK_ISNULL != 0 {
+        return None;
+    }
+    let attr = rel.tupdesc().compact_attrs.first()?;
+    if attr.attlen != 4 || !attr.attbyval || attr.attisdropped || rel.opcintype(0) != types_core::INT4OID {
+        return None;
+    }
+    let x = k.sk_argument.as_i32();
+    let desc = k.sk_flags & SK_BT_DESC != 0;
+    let opaque = page_opaque(page);
+    let leaf = P_ISLEAF(&opaque);
+    let mut low = P_FIRSTDATAKEY(&opaque);
+    let mut high = page.max_offset_number();
+    if high < low {
+        return Some(low);
+    }
+    // Internal pages start with the minus-infinity downlink.
+    low += u16::from(!leaf);
+    high += 1;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let (tuple, len) = page.item_raw(page.item_id(mid));
+        let start = crate::itup::index_info_find_data_offset(0);
+        if (len as usize) < start + 4 {
+            return None;
+        }
+        // SAFETY: item_raw bounds the item on the locked page. The length
+        // check covers the header and the first four bytes after it.
+        let v = unsafe {
+            let info = tuple.add(6).cast::<u16>().read_unaligned();
+            if info & crate::itup::INDEX_NULL_MASK != 0 || (info & INDEX_SIZE_MASK) < (start + 4) as u16 {
+                return None;
+            }
+            tuple.add(start).cast::<i32>().read_unaligned()
+        };
+        // Equality on a pivot can depend on a truncated key or heap TID.
+        if !leaf && v == x {
+            return None;
+        }
+        let precedes = if desc { v > x } else { v < x };
+        if precedes || (v == x && key.nextkey) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    Some(if !leaf || key.backward { low - 1 } else { low })
 }
 
 /// _bt_binsrch: first offset >= (or >, when nextkey) the scan key.
@@ -845,7 +919,7 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
 
     let offnum = {
         let page = leaf.page();
-        bt_binsrch(rel, &mut inskey, &page, &mut ctx.frame)?
+        read_bound(rel, &mut inskey, &page, &mut ctx.frame)?
     };
     ctx.so.currPos.buf = leaf.into_buffer();
 
