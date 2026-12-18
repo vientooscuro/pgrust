@@ -3851,6 +3851,95 @@ fn single_page_extend_grows_heap_like_per_row_inserts() {
     assert_eq!(multi_insert_blocks_after(skip_fsm | hio::HEAP_INSERT_SINGLE_PAGE_EXTEND), 4);
 }
 
+#[test]
+fn single_page_seqscan_defers_stream_until_miss_or_growth() {
+    install_seams();
+    let _serial = serial();
+    let ctx = MemoryContext::new("test");
+    let mcx = ctx.mcx();
+    let oid = fresh_oid();
+    let rel = test_relation(mcx, oid);
+    let page = || build_page(
+        &[
+            Item::Tuple(tuple_image(10, 0, 1)),
+            Item::Tuple(tuple_image(INVISIBLE_XMIN, 0, 2)),
+            Item::Tuple(tuple_image(10, 0, 3)),
+        ],
+        false,
+    );
+    register_table(oid, vec![]);
+    STREAM_READS.lock().unwrap().clear();
+    DIRECT_READS.lock().unwrap().clear();
+    let mut scan = begin_seqscan(mcx, &rel, mvcc_snapshot(mcx));
+    assert!(scan.rs_read_stream.is_none());
+    assert!(collect_vals(&mut scan, ForwardScanDirection).is_empty());
+
+    register_table(oid, vec![page()]);
+    heap_rescan(&mut scan, None, false, false, false, false).unwrap();
+    assert_eq!(collect_vals(&mut scan, ForwardScanDirection), [(0, 1, 1), (0, 3, 3)]);
+    assert_eq!(collect_vals(&mut scan, BackwardScanDirection), [(0, 3, 3), (0, 1, 1)]);
+    assert_eq!(*DIRECT_READS.lock().unwrap(), [0, 0]);
+    assert!(STREAM_READS.lock().unwrap().is_empty());
+    assert!(scan.rs_read_stream.is_none());
+    quiesced();
+
+    register_table(oid, vec![page(), page()]);
+    heap_rescan(&mut scan, None, false, false, false, false).unwrap();
+    assert!(heap_getnext(&mut scan, ForwardScanDirection).unwrap().is_some());
+    assert_eq!(*STREAM_READS.lock().unwrap(), [0, 1]);
+    heap_endscan(scan).unwrap();
+    quiesced();
+
+    register_table(oid, vec![page()]);
+    STREAM_READS.lock().unwrap().clear();
+    COLD.lock().unwrap().push((oid, 0));
+    let mut cold = begin_seqscan(mcx, &rel, mvcc_snapshot(mcx));
+    assert_eq!(collect_vals(&mut cold, BackwardScanDirection), [(0, 3, 3), (0, 1, 1)]);
+    COLD.lock().unwrap().retain(|x| *x != (oid, 0));
+    assert_eq!(*STREAM_READS.lock().unwrap(), [0]);
+    heap_endscan(cold).unwrap();
+    quiesced();
+}
+
+#[test]
+fn single_page_seqscan_releases_pin_on_early_end_or_key_error() {
+    fn fail(
+        _info: Option<&mut ::types_fmgr::FmgrInfo>,
+        _call: &mut ::types_fmgr::FunctionCallInfoBaseData,
+    ) -> PgResult<Datum> {
+        Err(elog_error("scan key failed".to_owned()))
+    }
+    install_seams();
+    let _serial = serial();
+    let ctx = MemoryContext::new("test");
+    let mcx = ctx.mcx();
+    let oid = fresh_oid();
+    register_table(oid, vec![build_page(&[Item::Tuple(tuple_image(10, 0, 3))], true)]);
+    let rel = test_relation(mcx, oid);
+    DIRECT_READS.lock().unwrap().clear();
+    let mut scan = begin_seqscan(mcx, &rel, mvcc_snapshot(mcx));
+    assert!(heap_getnext(&mut scan, ForwardScanDirection).unwrap().is_some());
+    heap_endscan(scan).unwrap();
+    quiesced();
+    let mut key = PgVec::new_in(mcx);
+    key.push(ScanKeyData {
+        sk_flags: 0,
+        sk_attno: 1,
+        sk_strategy: ::types_scan::scankey::BTEqualStrategyNumber,
+        sk_subtype: 0,
+        sk_collation: 0,
+        sk_func: ::types_fmgr::FmgrInfo::new(fail, 65, 2, true, false),
+        sk_argument: Datum::from_i32(42),
+    });
+    let flags = SO_TYPE_SEQSCAN | SO_ALLOW_PAGEMODE;
+    let mut scan = heap_beginscan(mcx, &rel, mvcc_snapshot(mcx), 1, key, None, flags).unwrap();
+    let err = heap_getnext(&mut scan, ForwardScanDirection).err().unwrap();
+    assert_eq!(err.message, "scan key failed");
+    heap_endscan(scan).unwrap();
+    assert_eq!(*DIRECT_READS.lock().unwrap(), [0, 0]);
+    quiesced();
+}
+
 // heapam.c:679 + read_stream.c fast path: a seqscan positioned on its first
 // tuple holds the current block and the stream's one look-ahead block (C:
 // pg_buffercache shows 2 pinned pages); a direction change drops the

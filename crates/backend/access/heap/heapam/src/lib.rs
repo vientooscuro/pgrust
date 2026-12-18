@@ -117,8 +117,8 @@ pub struct HeapScanDescData<'mcx> {
     // The registered handle behind SO_TEMP_SNAPSHOT: rs_snapshot's lifetime is
     // 'mcx-erased, so the 'static Rc UnregisterSnapshot needs is kept here.
     pub rs_temp_snapshot: Option<std::rc::Rc<SnapshotData<'static>>>,
-    // Sequential, TID-range and bitmap scans read through a stream. A bitmap
-    // scan's is begun at its first page that needs it (bitmap.rs).
+    // Bitmap and single-block sequential scans defer the stream until
+    // the first page that needs IO.
     pub rs_read_stream: Option<Box<HeapReadStream<'mcx>>>,
     // D3608: the bitmap page batch met a page that was not resident, so this
     // walk's later pages come from the stream; false again when the walk ends
@@ -907,6 +907,35 @@ fn heap_fetch_next_buffer(scan: &mut HeapScanDescData<'_>, dir: ScanDirection) -
     }
     scan.rs_dir = dir;
 
+    // A serial scan with one resident page has nothing to prefetch.
+    // Leave the walk untouched on a miss so the stream starts at the
+    // same block. A rescan may now see a larger relation.
+    if scan.rs_read_stream.is_none()
+        && !scan.rs_inited
+        && scan.rs_nblocks > 0
+        && scan.rs_numblocks != 0
+        && scan.rs_base.rs_flags & SO_TYPE_SEQSCAN != 0
+        && scan.rs_base.rs_parallel.is_none()
+        && bufmgr_seams::start_read_buffers::is_installed()
+    {
+        if scan.rs_nblocks == 1 && bufmgr_seams::read_buffer_if_valid::is_installed() {
+            let block = heapgettup_initial_block(scan, dir);
+            let buf = bufmgr_seams::read_buffer_if_valid::call(
+                &scan.rs_base.rs_rd,
+                block,
+                scan.rs_strategy.clone(),
+            )?;
+            if let Some(pin) = BufferPin::adopt(buf) {
+                scan.rs_inited = true;
+                scan.rs_prefetch_block = block;
+                scan.rs_cblock = pin.block_number();
+                scan.rs_cbuf = Some(pin);
+                return Ok(());
+            }
+        }
+        begin_seq_stream(*scan.rs_base.rs_key.allocator(), scan)?;
+    }
+
     let buf = match scan.rs_read_stream.take() {
         Some(mut stream) => {
             let r = match &mut *stream {
@@ -1685,19 +1714,30 @@ pub fn heap_beginscan<'mcx>(
     if flags & (SO_TYPE_SEQSCAN | SO_TYPE_TIDRANGESCAN) != 0
         && bufmgr_seams::start_read_buffers::is_installed()
     {
-        scan.rs_read_stream = Some(Box::new(HeapReadStream::Seq(
-            ::read_stream::read_stream_begin_relation(
-                mcx,
-                ::read_stream::READ_STREAM_SEQUENTIAL | ::read_stream::READ_STREAM_USE_BATCHING,
-                scan.rs_strategy.clone(),
-                relation,
-                ForkNumber::MAIN_FORKNUM,
-            )?,
-        )));
+        let defer = flags & SO_TYPE_SEQSCAN != 0
+            && parallel_scan.is_none()
+            && scan.rs_nblocks <= 1
+            && scan.rs_base.rs_flags & SO_ALLOW_SYNC == 0
+            && bufmgr_seams::read_buffer_if_valid::is_installed();
+        if !defer {
+            begin_seq_stream(mcx, &mut scan)?;
+        }
     }
     // A bitmap scan's stream is begun by bitmap.rs at the first page that
     // reads through it (D3608: a page batch over cached pages never does).
     Ok(scan)
+}
+
+fn begin_seq_stream(mcx: Mcx<'_>, scan: &mut HeapScanDescData<'_>) -> PgResult<()> {
+    let stream = ::read_stream::read_stream_begin_relation(
+        mcx,
+        ::read_stream::READ_STREAM_SEQUENTIAL | ::read_stream::READ_STREAM_USE_BATCHING,
+        scan.rs_strategy.clone(),
+        &scan.rs_base.rs_rd,
+        ForkNumber::MAIN_FORKNUM,
+    )?;
+    scan.rs_read_stream = Some(Box::new(HeapReadStream::Seq(stream)));
+    Ok(())
 }
 
 #[cold]
