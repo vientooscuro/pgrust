@@ -1,13 +1,12 @@
 //! Tier 0's asynchronous promotion (C03 / DR-21): a code-cache miss that tier 0 takes hands its module's compile to this
-//! pool, which files it in the process code cache beside the interpreted first run, so the program's next execution
-//! promotes from a hit instead of compiling inline. Nothing waits on the pool but a compile of the same key (cache.rs
-//! `claim`). A full queue, a stopped pool or a thread the OS refuses drops the job: that promotion compiles inline, as every
-//! promotion did before the pool. A failed or panicking compile is counted and logged and leaves the key unfiled.
+//! pool, which files it in the process code cache. Short serial queries may keep interpreting until
+//! the job leaves the pool. Rejected or failed jobs leave normal promotion available, including a
+//! synchronous compile on a miss.
 //! The threads live as long as the server process; `stop` drops what is queued and ends them.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use gravity_ir::{Func, Program};
 use gravity_program::cost::runtime::{COMPILE_POOL_THREADS, COMPILE_QUEUE_MAX};
@@ -18,6 +17,8 @@ use pgsync::{Condvar, Mutex};
 pub const ASYNC_ENV: &str = "PGRUST_GRAVITY_TIER0_ASYNC";
 
 struct Job {
+    // The last strong reference disappears on completion, refusal, queue removal or unwind.
+    _active: Arc<()>,
     program: Arc<Program>,
     entries: Arc<[Func]>,
     /// D3811's fault injection (`crate::TIER0_HOLD_ENV`, read at server start): ms the compile holds its key first.
@@ -58,16 +59,18 @@ fn on() -> bool {
     !matches!(gravity_driver::env::text(ASYNC_ENV).as_deref().map(str::trim), Some("off"))
 }
 
-/// Hand `program`'s module (every entry: one compile serves them all, D230) to the pool; false = not queued. `hold_ms`:
-/// the compile holds the module's key that long first (D3811's fault injection, 0 = none).
-pub(crate) fn submit(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, key: crate::cache::CodeKey) -> bool {
+/// Return a non-owning handle to the queued or running compile. A refused job
+/// leaves the driver's synchronous fallback available on the next execution.
+pub(crate) fn submit(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, key: crate::cache::CodeKey) -> Weak<()> {
     if !on() {
-        return false;
+        return Weak::new();
     }
+    let active = Arc::new(()); // alloc: Program
+    let pending = Arc::downgrade(&active);
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if !q.push(Job { program, entries, hold_ms, key }, COMPILE_QUEUE_MAX) {
+    if !q.push(Job { program, entries, hold_ms, key, _active: active }, COMPILE_QUEUE_MAX) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
-        return false;
+        return Weak::new();
     }
     if q.threads < COMPILE_POOL_THREADS.min(q.running + q.jobs.len()) {
         match pgsync::thread::Builder::new().name("gravity-tier0-compile".into()).spawn(pagegive::pinned(worker)) {
@@ -75,14 +78,14 @@ pub(crate) fn submit(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, 
             Err(_) if q.threads == 0 => {
                 q.jobs.pop_back();
                 DROPPED.fetch_add(1, Ordering::Relaxed);
-                return false;
+                return Weak::new();
             }
             Err(_) => {}
         }
     }
     QUEUED.fetch_add(1, Ordering::Relaxed);
     WAKE.notify_one();
-    true
+    pending
 }
 
 fn worker() {
@@ -189,7 +192,21 @@ mod tests {
         drop(b);
         let program = pb.finish();
         let key = crate::cache::key_of(&program);
-        Job { program: Arc::new(program), entries: vec![f].into(), hold_ms: 0, key }
+        Job { program: Arc::new(program), entries: vec![f].into(), hold_ms: 0, key, _active: Arc::new(()) }
+    }
+
+    #[test]
+    fn clearing_or_rejecting_jobs_ends_their_lifetime() {
+        let mut q = Queue { jobs: VecDeque::new(), threads: 0, running: 0, stopped: false };
+        let accepted = job();
+        let first = Arc::downgrade(&accepted._active);
+        assert!(q.push(accepted, 1));
+        let declined = job();
+        let second = Arc::downgrade(&declined._active);
+        assert!(!q.push(declined, 1));
+        assert_eq!((first.strong_count(), second.strong_count()), (1, 0));
+        q.jobs.clear();
+        assert_eq!(first.strong_count(), 0);
     }
 
     #[test]

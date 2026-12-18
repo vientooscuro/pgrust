@@ -465,8 +465,8 @@ pub struct Entry {
 }
 
 /// H16 (d): a tier-0 program's tier for this execution, decided at its start and never changed inside it.
-/// Its first execution interprets when every pipeline runs serial this execution (`Widths`) and predicts at most the cap's
-/// rows (the knob at the compile); any other execution compiles first, synchronously. A compile that fails
+/// Small serial executions may interpret again while the pool still owns the compile.
+/// Recheck widths and predicted rows on every execution. A compile that fails
 /// interprets this execution and every later one (`Tiered::promote`, counted), never the statement's error: error-vs-value
 /// is WRONG; a resource error PG would raise too (OOM, a cancel) unwinds out of the compile as any ereport does.
 fn settle_tier(program: &Program, widths: Widths<'_>) {
@@ -476,14 +476,14 @@ fn settle_tier(program: &Program, widths: Widths<'_>) {
     let mut pending: Option<(bool, u64, u64)> = None;
     for i in 0..program.pipelines.len() {
         if let Some(t) = program.code_of(i).tier0().filter(|t| !t.settled()) {
-            let (first, cap, bound) = pending.unwrap_or((true, u64::MAX, 0));
-            pending = Some((first && t.runs() == 0, cap.min(t.cap()), bound.max(t.bound())));
+            let (can_interpret, cap, bound) = pending.unwrap_or((true, u64::MAX, 0));
+            pending = Some((can_interpret && (t.runs() == 0 || t.compiling()), cap.min(t.cap()), bound.max(t.bound())));
         }
     }
-    let Some((first, cap, bound)) = pending else { return };
+    let Some((can_interpret, cap, bound)) = pending else { return };
     // D3867: a pipeline's prediction held to the statement's bound (a relation's counted line pointers under PostgreSQL's
     // 10-block guess for a never-analyzed one)
-    let interpret = first && program.pipelines.iter().enumerate().all(|(i, p)| widths.serial(i, p) && p.predicted_rows.min(bound) <= cap);
+    let interpret = can_interpret && program.pipelines.iter().enumerate().all(|(i, p)| widths.serial(i, p) && p.predicted_rows.min(bound) <= cap);
     for i in 0..program.pipelines.len() {
         if let Some(t) = program.code_of(i).tier0() {
             // a failed compile interprets this execution and every later one (never the statement's error)

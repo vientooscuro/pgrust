@@ -50,9 +50,8 @@ fn check_entries(program: &Program, entries: &[Func]) -> PgResult<()> {
 /// n (D230) — and a hit for every later caller; the `Outcome` says which.
 ///
 /// Tier 0 (H16 (d)): with `pgrust.gravity_tier0_rows` non-zero, a miss the interpreter can take hands back
-/// tier-0 codes instead (`Code::tiered`, nothing compiled, nothing cached): the driver interprets the program's first
-/// execution when its pipelines are serial and predict at most that many rows, and compiles through this cache at the
-/// start of any other execution. 0 = every miss compiles here, as before.
+/// tier-0 codes. Serial executions within the cap may interpret on first use and while the pool
+/// compiles. Other executions obtain native code through the cache. Zero compiles immediately.
 pub fn mapped_cached_all(program: &Program, entries: &[Func]) -> PgResult<(Vec<Code>, Outcome)> {
     mapped_cached_keyed(program, entries, None, &[])
 }
@@ -275,23 +274,28 @@ fn tier0_ok(program: &Program) -> Result<(), String> {
 /// One tier-0 code per entry: the interpreter over a copy of the IR now, the whole module compiled through the cache at
 /// the promotion (every entry's `up` compiles it once; the later ones hit). Each code's identity is the IR's content key
 /// and its entry (D303): the program key tells two tier-0 programs of one descriptor shape apart.
-/// The module's compile is handed to the compile pool now (`promote`), so the promotion finds it filed, or waits for its
-/// running compile; not under fault injection (`PGRUST_GRAVITY_TIER0=fail`: the promotion must fail) or with the cache off.
+/// The module's compile is handed to the pool now. Eligible runs interpret until the pool releases its
+/// job. No submission under fault injection (`PGRUST_GRAVITY_TIER0=fail`: the promotion must fail) or with the cache off.
 fn tiered_codes(program: &Program, entries: &[Func], cap: u64, bound: u64, key: cache::CodeKey) -> PgResult<(Vec<Code>, Outcome)> {
     let id = key.0;
     // one copy of the IR for every entry's interpreter and the promotion's compile, on the program caches (it outlives the
     // statement: the codes and the compile pool hold it)
     let shared = std::sync::Arc::new(program.clone_owned(Some(cache::PROGRAM_CACHES))); // alloc: Program
     let all: std::sync::Arc<[Func]> = entries.into(); // alloc: Program
-    if tier0_env() != Tier0Env::Fail && cache::budget_bytes() != 0 {
-        promote::submit(shared.clone(), all.clone(), tier0_hold_ms(), key);
-    }
+    let pending = if tier0_env() != Tier0Env::Fail && cache::budget_bytes() != 0 {
+        let hold = tier0_hold_ms();
+        let job = promote::submit(shared.clone(), all.clone(), hold, key);
+        // D3811 explicitly exercises cancellation while waiting for a held cache key.
+        if hold == 0 { job } else { std::sync::Weak::new() }
+    } else {
+        std::sync::Weak::new()
+    };
     let mut out = Vec::with_capacity(entries.len()); // alloc: Program
     for (i, &f) in entries.iter().enumerate() {
         let t0 = interp_shared(shared.clone(), f, id).map_err(|e| Box::new(PgError::error(e)))?;
         let (p, es) = (shared.clone(), all.clone());
         let up = move || promoted(&p, &es, i, key);
-        out.push(Code::tiered(t0, cap, Box::new(up)).tier0_bound(bound).tier0_module(id).with_identity(id ^ f.0 as u128)); // alloc: Program
+        out.push(Code::tiered(t0, cap, Box::new(up)).tier0_bound(bound).tier0_module(id).tier0_background(pending.clone()).with_identity(id ^ f.0 as u128)); // alloc: Program
     }
     Ok((out, Outcome { lookup: Lookup::Miss, key, bytes: 0, timing: Default::default(), ns: 0 }))
 }

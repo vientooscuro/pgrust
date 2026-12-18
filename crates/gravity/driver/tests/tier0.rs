@@ -39,6 +39,10 @@ fn program(rows: u64, parallel: bool, cap: u64, ok: bool) -> (Arc<Program>, Arc<
 
 /// `program` whose tier-0 code keeps `bound`, the statement's bound on the rows its plan nodes emit (D3867).
 fn program_bounded(rows: u64, parallel: bool, cap: u64, ok: bool, bound: u64) -> (Arc<Program>, Arc<AtomicU32>) {
+    with_compile(rows, parallel, cap, ok, bound, std::sync::Weak::new())
+}
+
+fn with_compile(rows: u64, parallel: bool, cap: u64, ok: bool, bound: u64, pending: std::sync::Weak<()>) -> (Arc<Program>, Arc<AtomicU32>) {
     let ups = Arc::new(AtomicU32::new(0));
     let n = ups.clone();
     let up = move || {
@@ -49,7 +53,7 @@ fn program_bounded(rows: u64, parallel: bool, cap: u64, ok: bool, bound: u64) ->
             Err("gravity_tpde: compilation failed".to_string())
         }
     };
-    let code = Code::tiered(Code::hand(k_interp), cap, Box::new(up)).tier0_bound(bound);
+    let code = Code::tiered(Code::hand(k_interp), cap, Box::new(up)).tier0_bound(bound).tier0_background(pending);
     let pipeline = if parallel { Pipeline::eligible(-1, End::Sink, rows) } else { Pipeline { predicted_rows: rows, ..Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite) } };
     let layout = Layout { nsites: 0, out_natts: 0, out_rows: 1, scratch_bytes: 0, exec_bytes: 0 };
     (Arc::new(Program::with_pipelines(layout, &[], &[], WritePlan::SELECT, [(pipeline, code)])), ups)
@@ -204,4 +208,31 @@ fn a_first_execution_over_the_cap_whose_compile_fails_interprets() {
     let mut entry = Entry::new(4);
     execute(&mut entry, &p).expect("a failed compile is never the statement's error");
     assert_eq!((calls(), ups.load(Ordering::Relaxed)), ((1, 0), 1), "over the cap: the compile failed, the execution interpreted");
+}
+
+#[test]
+fn serial_reuse_does_not_wait_for_an_active_compile() {
+    let job = Arc::new(());
+    let (p, ups) = with_compile(4, false, 100, true, u64::MAX, Arc::downgrade(&job));
+    let mut entry = Entry::new(4);
+    let t = p.code_of(0).tier0().unwrap();
+    for _ in 0..3 {
+        execute(&mut entry, &p).unwrap();
+    }
+    assert_eq!((ups.load(Ordering::Relaxed), t.runs(), t.promoted()), (0, 3, false));
+    drop(job);
+    execute(&mut entry, &p).unwrap();
+    execute(&mut entry, &p).unwrap();
+    assert_eq!((ups.load(Ordering::Relaxed), t.runs(), t.promoted()), (1, 3, true));
+}
+
+#[test]
+fn active_compile_never_bypasses_width_or_row_limits() {
+    let job = Arc::new(());
+    for (rows, parallel) in [(101, false), (1, true)] {
+        let (p, ups) = with_compile(rows, parallel, 100, true, u64::MAX, Arc::downgrade(&job));
+        let mut entry = Entry::new(4);
+        execute(&mut entry, &p).unwrap();
+        assert_eq!(ups.load(Ordering::Relaxed), 1);
+    }
 }

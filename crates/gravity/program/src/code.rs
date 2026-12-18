@@ -13,8 +13,8 @@ pub enum Owner {
     Hand,
     Mapped(Box<dyn Any + Send + Sync>),
     Interp { state: Box<dyn Any + Send + Sync>, run: InterpRun },
-    /// Tier 0 (H16 (d)): a code-cache miss's interpreted code, compiled (`Tiered::promote`) at the start of the program's
-    /// second execution, or at its first when the driver's gate says the statement is not a tier-0 one.
+    /// Tier 0: interpret eligible serial executions through the first use and any pending compile.
+    /// Promotion happens at an execution boundary.
     Tiered(Box<Tiered>),
 }
 
@@ -34,6 +34,8 @@ pub struct Tiered {
     bound: u64,
     /// D4762: the content key of the module `up` compiles (the process code cache's `CodeKey`), 0 = none named.
     module: u128,
+    // The compile job is the sole strong owner, including its time in the queue.
+    background: std::sync::Weak<()>,
     up: Box<dyn Fn() -> Result<Code, String> + Send + Sync>,
 }
 
@@ -154,6 +156,11 @@ impl Tiered {
         self.runs.load(Ordering::Relaxed)
     }
 
+    /// A hint only. Promotion still goes through the code cache after the job ends.
+    pub fn compiling(&self) -> bool {
+        self.background.strong_count() != 0
+    }
+
     pub fn promoted(&self) -> bool {
         self.compiled.get().is_some()
     }
@@ -245,7 +252,7 @@ impl Code {
     /// Tier-0 code over `interp`; `up` compiles (the process code cache) at the promotion; `cap` is the gate's row cap.
     pub fn tiered(interp: Code, cap: u64, up: Box<dyn Fn() -> Result<Code, String> + Send + Sync>) -> Code {
         TIER0_LIVE.store(true, Ordering::Relaxed);
-        let t = Tiered { interp, compiled: OnceLock::new(), failure: OnceLock::new(), runs: AtomicU64::new(0), cap, bound: u64::MAX, module: 0, up };
+        let t = Tiered { interp, compiled: OnceLock::new(), failure: OnceLock::new(), runs: AtomicU64::new(0), cap, bound: u64::MAX, module: 0, background: std::sync::Weak::new(), up };
         Code { entry: interp_identity, bytes: 0, owner: Owner::Tiered(Box::new(t)), id: None, mapping: 0, staged: None } // alloc: Program
     }
 
@@ -253,6 +260,14 @@ impl Code {
     pub fn tier0_bound(mut self, bound: u64) -> Code {
         if let Owner::Tiered(t) = &mut self.owner {
             t.bound = bound;
+        }
+        self
+    }
+
+    /// Share a compile job's lifetime across its entry points without keeping it alive.
+    pub fn tier0_background(mut self, pending: std::sync::Weak<()>) -> Code {
+        if let Owner::Tiered(t) = &mut self.owner {
+            t.background = pending;
         }
         self
     }

@@ -13,7 +13,7 @@ pub static KNOBS: &[Knob] = &[
         name: "pgrust.gravity_tier0_rows",
         kind: Kind::Custom,
         default: "derived (the cost home's break-even for the program's IR: gravity_program::cost::compile)",
-        doc: "a code-cache miss whose pipelines are serial and each predict at most this many rows runs its first execution interpreted and compiles at its second; 0 = off (every miss compiles at once, as before); unset = the rows whose interpretation costs half the compile of the program's IR (a projection's lines counted on the rows its plan node emits)",
+        doc: "a code-cache miss whose pipelines are serial and each predict at most this many rows interprets its first execution and serial repeats within the cap while its asynchronous compile is pending; 0 = off (every miss compiles at once, as before); unset = the rows whose interpretation costs half the compile of the program's IR (a projection's lines counted on the rows its plan node emits)",
     },
     Knob { name: "PGRUST_GRAVITY_TIER0", kind: Kind::Env, default: "unset", doc: "force: every miss the interpreter can take is tier 0 whatever its rows (the agreement run); off: tier 0 off whatever the option says; fail: force, and every promotion's compile fails (fault injection: the code stays interpreted) (read once)" },
     Knob { name: "PGRUST_GRAVITY_TIER0_HOLD_MS", kind: Kind::Env, default: "unset (no hold)", doc: "fault injection (D3811): the compile pool's compile of a module a tier-0 miss hands it holds the module's key this many ms (at most 60000, the cost home's TIER0_HOLD_MAX_MS) before it compiles, so the program's next execution waits for it as for a long compile; server start only (read once)" },
