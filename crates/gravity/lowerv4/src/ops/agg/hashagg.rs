@@ -367,9 +367,7 @@ impl<'p> HashEnd<'_, 'p> {
         let images = self.rec.images(b, env, &self.t);
         let zeroed = core::mem::replace(&mut env.rec_zeroed, true);
         env.rec_window = window;
-        for a in &self.rec.aggs {
-            self.rec.step(b, env, row, a, AccAt::Slot(rec, a.d.slot, images));
-        }
+        self.rec.step_slots(b, env, row, rec, images);
         (env.rec_zeroed, env.rec_window) = (zeroed, None);
         if self.count {
             let m = env.mult.unwrap_or(env.one);

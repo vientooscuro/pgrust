@@ -2,6 +2,8 @@
 //! sources and aggregates; `new`, `counts`, the key image, the argument cells and the row step), with the argument and
 //! step-target types (`Arg`, `Agg`, `AccAt`, `KeyVal`) and `ex_ref` / `ex_val`. A pure move out of keyed/hashagg.rs
 //! (main 09-26), re-exported there; shared with keyed_emit_group, keyed_twopass and runs_topk_groups. Owner M1-KEYED.
+mod calendar;
+
 use gravity_abi::breaker::{KeyKind, RecordLayout, SlotKind};
 use gravity_decompose::ops::shared::agg::{AggDecl, FinalForm, GroupDecl, GroupForm, Register, NONE};
 use gravity_decompose::ops::shared::agg_class::{Class, Trans};
@@ -614,6 +616,11 @@ impl<'g, 'p> GroupRec<'g, 'p> {
     /// `a`'s step over `row` into `acc`, under its FILTER (NULL or false skips the row, and its arguments are not read). An
     /// avg sharing its sum's slot (`share`, D3224 A3) steps its count alone.
     pub fn step(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals, a: &Agg<'p>, acc: AccAt<'_>) {
+        self.step_shared(b, env, row, a, acc, None)
+    }
+
+    fn step_shared(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals, a: &Agg<'p>,
+        acc: AccAt<'_>, site: Option<calendar::Use>) {
         let shared = self.share(a).is_some();
         let acc = if shared { acc } else {
             let Some(acc) = crate::ops::agg::numeric::strategies::num_keyed::step(self, b, env, row, a, acc) else { return };
@@ -621,7 +628,10 @@ impl<'g, 'p> GroupRec<'g, 'p> {
         };
         let Some(ex) = a.filter else {
             self.discard(b, env, row, a);
-            let args = self.args(b, env, row, a);
+            let args = match site {
+                Some(site) => mcx::pg_vec![in env.mcx; calendar::arg(b, env, self.node, row, a, site)],
+                None => self.args(b, env, row, a),
+            };
             match acc {
                 AccAt::Slot(base, slot, images) => self.fold(b, env, a, shared, self.slot(base, slot), &args[..], images),
                 AccAt::Regs(r) => self.fold(b, env, a, shared, Acc::Regs(r), &args[..], None),
