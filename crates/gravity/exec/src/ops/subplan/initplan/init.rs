@@ -16,7 +16,7 @@
 //! arm, and every other pipeline keeps its width. A read on a worker finds no frame: a Bug guard by name, never a value.
 //! Created by M8-RUNTIME.
 use core::ptr::NonNull;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -52,14 +52,8 @@ pub(super) struct InitRt {
     /// `m8_init_copy`'s copies, 8-aligned, alive until the execution's end (D2647: or a rewind's reopened run's end), on the
     /// execution's prepare owner (`Copies`).
     pub(super) copies: RefCell<Copies>,
-    /// D3274: the keyed rechecks' armings (raw.rs `keyed`), innermost last: a write's recheck, then the lock's inside it.
-    /// Each entry is the arming (none when the cell was left alone) and whether another was open below it.
-    /// Kept for the whole execution, so on the execution's prepare owner as it grows.
-    pub(super) keyed: RefCell<ChargedVec<Option<(super::raw::Armed, bool)>>>,
-    /// D3274: the EvalPlanQual states that ran the members again, by (key, nested): such a state's later recheck reads the
-    /// value its parent copies in, until the state ends (`INIT_EPQ_END`, PostgreSQL's EvalPlanQualEnd).
-    /// On the execution's prepare owner, as `keyed`.
-    pub(super) ran: RefCell<ChargedVec<(u32, bool)>>,
+    rechecks: OnceCell<Box<Rechecks>>, // alloc: Exec
+    owner: Option<(memledger::Owner, memledger::Kind)>,
     /// The exec param of pair 0; pair `k` is param `first + k` (M8-SUB's B1: an InitPlan's setParams are consecutive).
     pub(super) first: i32,
     /// The members in program order: `p` and its exclusive producers.
@@ -72,13 +66,44 @@ pub(super) struct InitRt {
     /// D2673: a recheck ran the members again this execution (raw.rs `epq_back`): PostgreSQL's recheck EState evaluates an
     /// InitPlan it armed afresh once, and a later recheck reads the value the statement's run copies in.
     pub(super) epq: Cell<bool>,
-    /// D3272: an IR recheck's arming of this cell (raw.rs `epq`), kept from its arm until its put back.
-    pub(super) armed: RefCell<Option<super::raw::Armed>>,
     /// D2998: an EXISTS InitPlan (`INIT_EXISTS`): each run starts with its cell false (raw.rs `ensure`); a row stores true.
     pub(super) exists: bool,
 }
 
+// Only EvalPlanQual needs the two recheck stacks and the saved
+// arming. Keep them off the read-only InitPlan path.
+pub(super) struct Rechecks {
+    /// D3274: the keyed rechecks' armings (raw.rs `keyed`), innermost last: a write's recheck, then the lock's inside it.
+    /// Each entry is the arming (none when the cell was left alone) and whether another was open below it.
+    /// Kept for the whole execution, so on the execution's prepare owner as it grows.
+    pub(super) keyed: RefCell<ChargedVec<Option<(super::raw::Armed, bool)>>>,
+    /// D3274: the EvalPlanQual states that ran the members again, by (key, nested): such a state's later recheck reads the
+    /// value its parent copies in, until the state ends (`INIT_EPQ_END`, PostgreSQL's EvalPlanQualEnd).
+    /// On the execution's prepare owner, as `keyed`.
+    pub(super) ran: RefCell<ChargedVec<(u32, bool)>>,
+    /// D3272: an IR recheck's arming of this cell (raw.rs `epq`), kept from its arm until its put back.
+    pub(super) armed: RefCell<Option<super::raw::Armed>>,
+}
+
 impl InitRt {
+    fn new(first: i32, members: Arc<[u16]>, reader: Option<usize>, exists: bool, owner: Option<(memledger::Owner, memledger::Kind)>) -> Self {
+        Self {
+            first, members, reader, exists, owner,
+            frame: Cell::new(None),
+            copies: RefCell::new(Copies::new(owner)),
+            epq: Cell::new(false),
+            rechecks: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn rechecks(&self) -> &Rechecks {
+        self.rechecks.get_or_init(|| Box::new(Rechecks { // alloc: Exec
+            armed: RefCell::new(None),
+            keyed: RefCell::new(charged(self.owner)),
+            ran: RefCell::new(charged(self.owner)),
+        }))
+    }
+
     /// D2673: the runner's frame is published (`Live::frame`): a read can run the members now (`ensure`).
     pub(super) fn has_frame(&self) -> bool {
         self.frame.get().is_some()
@@ -311,7 +336,7 @@ fn lay(p: &Proto, program: &gravity_program::Program, members: Option<Arc<[u16]>
         None => members_of(p, program)?,
     };
     let reader = (p.peer != gravity_program::protos::NONE && p.arg & abi::INIT_EAGER != 0).then_some(p.peer as usize);
-    let rt = Box::new(InitRt { first, members, frame: Cell::new(None), copies: RefCell::new(Copies::new(owner)), reader, epq: Cell::new(false), armed: RefCell::new(None), keyed: RefCell::new(charged(owner)), ran: RefCell::new(charged(owner)), exists: p.arg & abi::INIT_EXISTS != 0 }); // alloc: Exec
+    let rt = Box::new(InitRt::new(first, members, reader, p.arg & abi::INIT_EXISTS != 0, owner)); // alloc: Exec
     let nwords = abi::init_pair(n) / 8 + 1;
     let mut cell = vec![0u64; nwords].into_boxed_slice(); // alloc: Exec
     super::raw::lay_cell(&mut cell, n, &rt);
@@ -567,7 +592,7 @@ mod tests {
     }
 
     fn live(paramid: i32, members: &[u16]) -> InitLive {
-        let rt = Box::new(InitRt { first: paramid, members: members.into(), frame: Cell::new(None), copies: RefCell::new(Copies::new(None)), reader: None, epq: Cell::new(false), armed: RefCell::new(None), keyed: RefCell::new(ChargedVec::none()), ran: RefCell::new(ChargedVec::none()), exists: false }); // alloc: Cold
+        let rt = Box::new(InitRt::new(paramid, members.into(), None, false, None)); // alloc: Cold
         let words = abi::init_pair(1) / 8 + 1;
         let mut cell = vec![0u64; words].into_boxed_slice(); // alloc: Cold
         unsafe {
@@ -773,7 +798,7 @@ mod tests {
 
     #[test]
     fn a_multiexpr_cells_param_k_reads_pair_k_and_read_param_runs_the_members_first() {
-        let rt = Box::new(InitRt { first: 10, members: [4u16].into(), frame: Cell::new(None), copies: RefCell::new(Copies::new(None)), reader: None, epq: Cell::new(false), armed: RefCell::new(None), keyed: RefCell::new(ChargedVec::none()), ran: RefCell::new(ChargedVec::none()), exists: false }); // alloc: Cold
+        let rt = Box::new(InitRt::new(10, [4u16].into(), None, false, None)); // alloc: Cold
         let words = abi::init_pair(2) / 8 + 1;
         let mut cell = vec![0u64; words].into_boxed_slice(); // alloc: Cold
         unsafe {

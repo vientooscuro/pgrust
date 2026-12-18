@@ -186,13 +186,14 @@ pub(super) unsafe fn op(h: *mut abi::Head, _ctx: *mut Ctx, code: u64, a: u64, b:
 /// the arming kept in `InitRt::armed` until its put back; nothing when one is kept already or `epq_arm` leaves the cell
 /// alone), else puts it back (`epq_back` of the kept arming; none kept, nothing). 0.
 unsafe fn epq(cell: *mut abi::InitCell, rt: &InitRt, arm: bool) -> i64 {
+    let checks = rt.rechecks();
     if arm {
-        if rt.armed.borrow().is_none() {
+        if checks.armed.borrow().is_none() {
             let a = epq_arm(cell as u64);
-            *rt.armed.borrow_mut() = a;
+            *checks.armed.borrow_mut() = a;
         }
     } else {
-        let a = rt.armed.borrow_mut().take();
+        let a = checks.armed.borrow_mut().take();
         if let Some(a) = a {
             epq_back(a);
         }
@@ -211,30 +212,31 @@ unsafe fn epq(cell: *mut abi::InitCell, rt: &InitRt, arm: bool) -> i64 {
 /// recheck ran the members (`InitRt::ran`); `INIT_EPQ_END` ends the state at the current depth, so its next recheck arms
 /// afresh. 0.
 unsafe fn keyed(cell: *mut abi::InitCell, rt: &InitRt, op: u64, key: u32) -> i64 {
-    let nested = !rt.keyed.borrow().is_empty();
+    let checks = rt.rechecks();
+    let nested = !checks.keyed.borrow().is_empty();
     match op {
         abi::INIT_EPQ_ARM => {
             // the room first, so a refusal leaves the cell as it was (never an arming dropped with its copies)
-            if rt.keyed.borrow_mut().try_reserve(1).is_err() {
+            if checks.keyed.borrow_mut().try_reserve(1).is_err() {
                 return fail("m8_init_epq: no room for a keyed recheck's arming");
             }
-            let a = match rt.ran.borrow().contains(&(key, nested)) {
+            let a = match checks.ran.borrow().contains(&(key, nested)) {
                 true => None,
                 false => arm_cell(cell),
             };
-            if rt.keyed.borrow_mut().push(a.map(|a| (a, nested))).is_err() {
+            if checks.keyed.borrow_mut().push(a.map(|a| (a, nested))).is_err() {
                 return fail("m8_init_epq: no room for a keyed recheck's arming");
             }
         }
         abi::INIT_EPQ_BACK => {
-            let top = rt.keyed.borrow_mut().with_vec(|v| v.pop()).flatten();
+            let top = checks.keyed.borrow_mut().with_vec(|v| v.pop()).flatten();
             if let Some((a, below)) = top {
-                if put_back(a) && rt.ran.borrow_mut().push((key, below)).is_err() {
+                if put_back(a) && checks.ran.borrow_mut().push((key, below)).is_err() {
                     return fail("m8_init_epq: no room for a recheck state's mark");
                 }
             }
         }
-        _ => rt.ran.borrow_mut().with_vec(|v| v.retain(|&e| e != (key, nested))),
+        _ => checks.ran.borrow_mut().with_vec(|v| v.retain(|&e| e != (key, nested))),
     }
     0
 }
