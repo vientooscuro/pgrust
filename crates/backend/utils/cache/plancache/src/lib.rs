@@ -934,6 +934,55 @@ pub fn GetCachedPlan(
     Ok(plan)
 }
 
+/// A candidate has one pin for the portal. Only a plan built without
+/// parameter values may supersede the generic plan, and only after its
+/// admission. A custom plan never changes the source's generic choice.
+pub struct AlternativePlan {
+    pub handle: CachedPlanHandle,
+    replaces: Option<CachedPlanHandle>,
+}
+
+pub fn GetAlternativePlan(
+    h: CachedPlanSourceHandle,
+    params: ParamListHandle,
+    replaces: Option<CachedPlanHandle>,
+) -> PgResult<AlternativePlan> {
+    let bound = if replaces.is_some() { ParamListHandle::NULL } else { params };
+    let handle = BuildCachedPlan(h, bound, QueryEnvHandle::NULL)?;
+    with_cache(|pc| {
+        let saved = source_mut(pc, h).is_saved;
+        let p = plan_mut(pc, handle);
+        p.refcount += 1;
+        p.is_saved = saved;
+    });
+    Ok(AlternativePlan { handle, replaces })
+}
+
+impl AlternativePlan {
+    pub fn admitted(self) {
+        let Some(old) = self.replaces else { return };
+        let replaced = with_cache(|pc| {
+            let p = plan_mut(pc, self.handle);
+            let h = p.source;
+            if !p.is_valid {
+                return false;
+            }
+            let cost = cached_plan_cost(p.stmt_list, false);
+            let src = source_mut(pc, h);
+            if !src.is_valid || src.gplan != Some(old) {
+                return false;
+            }
+            src.gplan = Some(self.handle);
+            src.generic_cost = cost;
+            plan_mut(pc, self.handle).refcount += 1;
+            true
+        });
+        if replaced {
+            ReleaseCachedPlan(old);
+        }
+    }
+}
+
 fn RevalidateCachedQuery(
     h: CachedPlanSourceHandle,
     queryEnv: QueryEnvHandle,

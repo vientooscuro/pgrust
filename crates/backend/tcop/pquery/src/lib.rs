@@ -389,6 +389,25 @@ pub fn PortalStart(
     eflags: i32,
     snapshot: Option<Snapshot>,
 ) -> PgResult<()> {
+    portal_start(portal, params, eflags, snapshot, false).map(|_| ())
+}
+
+pub fn PortalStartBound(
+    portal: &Portal<'static>,
+    params: ParamListHandle,
+) -> PgResult<gravity_entry_seams::BindOutcome> {
+    portal_start(portal, params, 0, None, true)
+}
+
+fn portal_start(
+    portal: &Portal<'static>,
+    params: ParamListHandle,
+    eflags: i32,
+    snapshot: Option<Snapshot>,
+    bound: bool,
+) -> PgResult<gravity_entry_seams::BindOutcome> {
+    use gravity_entry_seams::BindOutcome;
+    let mut retry = None;
     debug_assert_eq!(portal.borrow().status, PORTAL_DEFINED);
 
     run_protected(portal, false, || -> PgResult<()> {
@@ -453,7 +472,21 @@ pub fn PortalStart(
                 };
 
                 let mut qd_owner = QueryDescOwner(query_desc);
-                execmain_seams::executor_start::call(query_desc, myeflags)?;
+                if bound && gravity_entry_seams::start_bound::is_installed() {
+                    if let alt @ BindOutcome::Alternative { .. } =
+                        gravity_entry_seams::start_bound::call(query_desc, myeflags)?
+                    {
+                        // The descriptor never acquired a running executor.
+                        // Release its snapshots under this owner and leave
+                        // the portal defined until its new plan is pinned.
+                        drop(qd_owner);
+                        snapmgr::PopActiveSnapshot()?;
+                        retry = Some(alt);
+                        return Ok(());
+                    }
+                } else {
+                    execmain_seams::executor_start::call(query_desc, myeflags)?;
+                }
 
                 let tup_desc = execmain_seams::query_desc_result_tupdesc::call(query_desc);
                 let mut p = portal.borrow_mut();
@@ -504,9 +537,11 @@ pub fn PortalStart(
         Ok(())
     })?;
 
+    if let Some(alt) = retry {
+        return Ok(alt);
+    }
     portal.borrow_mut().status = PORTAL_READY;
-
-    Ok(())
+    Ok(BindOutcome::Bound(true))
 }
 
 /// No C counterpart: the retained QueryDesc rearms in place of CreateQueryDesc +

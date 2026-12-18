@@ -58,6 +58,7 @@ pub fn init_seams() {
     es::note_cplan_for_query_desc::set(note_cplan_for_query_desc);
     es::release_query_desc::set(release_query_desc);
     es::executor_start::set(executor_start);
+    gravity_entry_seams::start_bound::set(start_bound);
     es::executor_run::set(executor_run);
     es::executor_finish::set(executor_finish);
     es::executor_finish_and_park::set(executor_finish_and_park);
@@ -930,7 +931,25 @@ fn serving(h: QueryDescHandle, marked: bool) -> bool {
     })
 }
 
+/// Parameter-specific plans enter through a QueryDesc instead of the
+/// generic-plan memo. Only the first admission can suggest a replacement.
+fn start_bound(h: QueryDescHandle, eflags: i32) -> PgResult<gravity_entry_seams::BindOutcome> {
+    use gravity_entry_seams::BindOutcome;
+    let mut alternative = None;
+    match start_impl(h, eflags, &mut alternative) {
+        Ok(()) => Ok(BindOutcome::Bound(true)),
+        Err(error) => match alternative {
+            Some(strategy) if !crate::runner::executor_hooks_active() => Ok(BindOutcome::Alternative { strategy, error }),
+            _ => Err(error),
+        },
+    }
+}
+
 fn executor_start(h: QueryDescHandle, eflags: i32) -> PgResult<()> {
+    start_impl(h, eflags, &mut None)
+}
+
+fn start_impl(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_entry_seams::Replan>) -> PgResult<()> {
     counted_leak_check();
     if !is_ours(h) {
         return Err(foreign_error(h));
@@ -945,9 +964,9 @@ fn executor_start(h: QueryDescHandle, eflags: i32) -> PgResult<()> {
     // counted start's and the whole reader's after a declined one (`run_counted`), a plan-order start
     let _zone = with_desc(h, |qd| qd.zoned.then(|| ZoneScope::enter(qd.plannedstmt() as *const PlannedStmt<'static> as usize)));
     let _nested = Nesting::enter(nested_now());
-    let mut r = start_ours(h, eflags);
+    let mut r = start_ours(h, eflags, alternative);
     if r.is_ok() && with_desc(h, unserve_unrestartable) {
-        r = crate::runner::plan_order(|| start_ours(h, eflags));
+        r = crate::runner::plan_order(|| start_ours(h, eflags, &mut None));
     }
     r
 }
@@ -998,7 +1017,7 @@ fn identity_copy(qd: &mut QueryDesc, pstmt: &'static PlannedStmt<'static>) -> Pg
     copy.ok_or_else(|| removed(Road::Cursor, current_of::WHY))
 }
 
-fn start_ours(h: QueryDescHandle, eflags: i32) -> PgResult<()> {
+fn start_ours(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_entry_seams::Replan>) -> PgResult<()> {
     // D3360: ExecInitNode's check: each statement nested in a served one's call takes a level and a stack frame chain, so
     // a recursion ends in PostgreSQL's 54001 here, at any depth
     stack_depth_core::check_stack_depth()?;
@@ -1210,7 +1229,12 @@ fn start_ours(h: QueryDescHandle, eflags: i32) -> PgResult<()> {
         let (mut a, key) = match admitted {
             None if counted_declines(pstmt, None) => return Ok(()),
             None => return Err(crate::glue::internal("gravity_entry: no backend level for the statement")),
-            Some(Err(e)) => return Err(e),
+            Some(Err(e)) => {
+                if !analyze && !plan_order && !identity && !qd.started && qd.state == State::Created {
+                    *alternative = crate::runner::alternative_for(&e);
+                }
+                return Err(e);
+            }
             Some(Ok(Err(_))) if counted_declines(pstmt, None) => return Ok(()),
             Some(Ok(Err(why))) => return Err(crate::runner::refused(&why)),
             Some(Ok(Ok(a))) => a,

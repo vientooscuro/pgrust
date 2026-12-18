@@ -6,8 +6,28 @@ use types_nodes::parsenodes::Query;
 use types_nodes::plannodes::PlannedStmt;
 use types_portal::{CachedPlanHandle, ParamListHandle, Portal, QueryCompletion};
 
+#[derive(Clone, Copy)]
+pub enum Replan {
+    Avoid(&'static [&'static str]),
+    BindParameters,
+}
+
+/// Only a refusal at plan admission can request a different plan.
+/// All errors after admission propagate through PgResult.
+pub enum BindOutcome {
+    Bound(bool),
+    Alternative {
+        strategy: Replan,
+        error: Box<types_error::PgError>,
+    },
+}
+
 seam_core::seam!(
-    pub fn bind<'p>(portal: &'p Portal<'static>, cplan: CachedPlanHandle, params: ParamListHandle) -> PgResult<bool>
+    pub fn bind<'p>(portal: &'p Portal<'static>, cplan: CachedPlanHandle, params: ParamListHandle) -> PgResult<BindOutcome>
+);
+
+seam_core::seam!(
+    pub fn start_bound(h: types_portal::QueryDescHandle, eflags: i32) -> PgResult<BindOutcome>
 );
 
 seam_core::seam!(
@@ -28,6 +48,10 @@ seam_core::seam!(
 
 seam_core::seam!(
     pub fn simple<'s, 'a, 'd, 'mcx>(pstmt: &'s PlannedStmt<'a>, dest: &'d mut DestReceiver<'mcx>) -> PgResult<Option<QueryCompletion>>
+);
+
+seam_core::seam!(
+    pub fn alternative_for<'e>(error: &'e types_error::PgError) -> Option<Replan>
 );
 
 seam_core::seam!(

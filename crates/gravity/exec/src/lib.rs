@@ -836,6 +836,7 @@ pub fn init_seams() {
     gravity_entry_seams::simple::set(runner::simple);
     gravity_entry_seams::simple_refused_at_admission::set(runner::simple_refused_at_admission);
     gravity_entry_seams::note_replanned::set(runner::note_replanned);
+    gravity_entry_seams::alternative_for::set(runner::alternative_for);
     gravity_entry_seams::replan_arm::set(runner::replan_arm);
     gravity_entry_seams::replan_end::set(runner::replan_end);
     gravity_entry_seams::plan_skip::set(runner::plan_skip);

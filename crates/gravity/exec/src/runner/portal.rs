@@ -321,13 +321,47 @@ pub fn once_store(a: &Admitted) -> bool {
     tagged(&a.program) || a.graph.as_ref().is_some_and(|g| g.arms.iter().any(|x| tagged(&x.program)) || g.inits.iter().any(|x| tagged(&x.program)))
 }
 
-/// The served Bind, under the portal's resource owner as PortalStart runs (D3525 / D3526: the snapshot, the relations
-/// `held::take` opens and whatever the admission pins belong to the portal, so a savepoint's end does not release them).
-pub fn bind(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamListHandle) -> PgResult<bool> {
-    pquery::with_portal_owner(portal, || bind_owned(portal, cplan, params))
+/// Both protocols call this only at a refusal from admission. Match the
+/// lowering's diagnostic ids, never errors raised by an executing plan.
+#[cold]
+pub(crate) fn alternative_for(error: &types_error::PgError) -> Option<gravity_entry_seams::Replan> {
+    use gravity_entry_seams::Replan::{Avoid, BindParameters};
+    let why = refusal_of(error)?.strip_prefix("graph: ")?;
+    if why.starts_with("decompose: gravity_decompose: MergeJoin ") {
+        return Some(Avoid(&["enable_mergejoin"]));
+    }
+    let shape = why.strip_prefix("lower: lowerv4: Shape: ")?;
+    let diagnostic = |code| shape.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == code);
+    if diagnostic("D1904") || diagnostic("D2129") || diagnostic("D1036") {
+        Some(Avoid(&["enable_hashjoin"]))
+    } else if diagnostic("D1108") {
+        Some(Avoid(&["enable_material"]))
+    } else if diagnostic("D393") {
+        Some(Avoid(&["enable_hashjoin", "enable_mergejoin"]))
+    } else if shape.starts_with("a column the row does not carry ") {
+        Some(Avoid(&["enable_nestloop", "enable_mergejoin"]))
+    } else if diagnostic("D2223") || diagnostic("D2212") || diagnostic("D1486") {
+        Some(BindParameters)
+    } else {
+        None
+    }
 }
 
-fn bind_owned(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamListHandle) -> PgResult<bool> {
+/// The served Bind, under the portal's resource owner as PortalStart runs (D3525 / D3526: the snapshot, the relations
+/// `held::take` opens and whatever the admission pins belong to the portal, so a savepoint's end does not release them).
+pub fn bind(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamListHandle) -> PgResult<gravity_entry_seams::BindOutcome> {
+    use gravity_entry_seams::BindOutcome;
+    let mut alternative = None;
+    match pquery::with_portal_owner(portal, || bind_owned(portal, cplan, params, &mut alternative)) {
+        Ok(served) => Ok(BindOutcome::Bound(served)),
+        Err(error) => match alternative {
+            Some(strategy) => Ok(BindOutcome::Alternative { strategy, error }),
+            None => Err(error),
+        },
+    }
+}
+
+fn bind_owned(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamListHandle, alternative: &mut Option<gravity_entry_seams::Replan>) -> PgResult<bool> {
     // D3198: an executor-hook module acts on this backend's statements: the portal runs its own strategy, whose executor
     // seams the entry serves with the hooks fired (`execute::executor_hooks_active`)
     if super::execute::executor_hooks_active() {
@@ -368,7 +402,9 @@ fn bind_owned(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamLi
             return Ok(false);
         };
         // a refusal or a full memo (D1789) notes its own fallthrough line
-        let Some(plan_idx) = lookup_or_admit(b, key, cplan, params)? else { return Ok(false) };
+        let Some(plan_idx) = lookup_or_admit(b, key, cplan, params).inspect_err(|e| {
+            *alternative = alternative_for(e);
+        })? else { return Ok(false) };
         let stmts = plancache::CachedPlanStmtList(cplan);
         let Some(pstmt) = stmts.first() else { return Ok(false) };
         // a locking SELECT runs under the Bind-time snapshot (portal_snapshot.rs, as PortalStart's); a write here is an

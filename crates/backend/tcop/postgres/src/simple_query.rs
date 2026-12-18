@@ -658,14 +658,9 @@ fn replan_eligible(p: &PlannedStmt<'_>) -> bool {
         && gravity_entry_seams::simple_refused_at_admission::is_installed()
 }
 
-/// Re-plan and retry: statement `idx` of `query_string`, whose plan Gravity refused at its admission (nothing
-/// ran, nothing reached the client: `first` is that refusal), is planned again under each of `REPLAN_SETTINGS` in turn
-/// and the first plan Gravity admits runs. Only a read-only statement whose answer does not depend on its plan takes
-/// this road: a plain SELECT (no row lock, no data-modifying WITH) that sends at most one row (`one_row`), calls no
-/// VOLATILE function and holds nothing `PlanDependent` names; any other, a statement no setting gets admitted, or one whose other plan raises at run time,
-/// ends in `first`. The statement is parsed and analyzed again from its text (parse
-/// analysis scribbles on its raw tree, and the planner on its Query), under the statement's own snapshot rules; the
-/// settings hold only while it plans (a GUC nest level, rolled back before the run).
+/// Only an admission refusal is retryable. Try a known alternative
+/// first for a plain, plan-independent SELECT. The broader search over
+/// planner settings remains limited to a single aggregate row.
 fn replan_refused<'mcx>(
     mcx: Mcx<'mcx>,
     query_string: &str,
@@ -673,8 +668,20 @@ fn replan_refused<'mcx>(
     receiver: &mut tcop_dest::DestReceiver<'_>,
     first: Box<types_error::PgError>,
 ) -> PgResult<Option<QueryCompletion>> {
-    for &(defaults, settings) in REPLAN_SETTINGS {
-        let plan = match replan_under(mcx, query_string, idx, defaults, settings) {
+    use gravity_entry_seams::{Replan, alternative_for};
+    let targeted = if alternative_for::is_installed() {
+        match alternative_for::call(&first) {
+            Some(Replan::Avoid(methods)) => methods.iter().map(|&name| (name, "off")).collect::<Vec<_>>(), // alloc: Cold
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let direct = (!targeted.is_empty()).then_some((false, targeted.as_slice(), true));
+    let search = REPLAN_SETTINGS.iter().copied().filter(|&(defaults, opts)| defaults || opts != targeted.as_slice())
+        .map(|(defaults, opts)| (defaults, opts, false));
+    for (defaults, settings, known) in direct.into_iter().chain(search) {
+        let plan = match replan_under(mcx, query_string, idx, defaults, settings, known) {
             Ok(Some(plan)) => plan,
             // a statement the road does not take (its text no longer one read-only statement), or a planning error the first
             // plan did not meet: the first refusal is the statement's
@@ -683,9 +690,12 @@ fn replan_refused<'mcx>(
         gravity_entry_seams::replan_arm::call();
         match gravity_entry_seams::simple::call(&plan, receiver) {
             Err(_) if gravity_entry_seams::simple_refused_at_admission::call() => continue,
-            // not offered to Gravity after all (the portal's road would run the first plan), or another plan's run raised: an
-            // error PostgreSQL's plan may not meet (or may meet elsewhere), so the first refusal is the statement's
-            Ok(None) | Err(_) => break,
+            // Once execution begins, preserve its SQLSTATE and never retry.
+            Err(e) => {
+                gravity_entry_seams::replan_end::call(false);
+                return Err(e);
+            }
+            Ok(None) => break,
             r => {
                 // another plan was served: the first plan's refusal line goes
                 gravity_entry_seams::replan_end::call(true);
@@ -713,6 +723,7 @@ fn replan_under<'mcx>(
     idx: usize,
     defaults: bool,
     settings: &[(&str, &str)],
+    known: bool,
 ) -> PgResult<Option<PlannedStmt<'mcx>>> {
     let raw = pg_parse_query(mcx, query_string)?;
     let Some(parsetree) = raw.get(idx) else { return Ok(None) };
@@ -749,8 +760,9 @@ fn replan_under<'mcx>(
         // the order of the rows sent is the plan's (a hash join and a merge join emit one result in two orders; an ORDER
         // BY's ties keep their input order, and equal keys may differ in bytes: numeric 1.0 and 1.00): only a statement
         // that sends at most one row, a plain aggregate's (`PlanDependent` leaves count only), sends PostgreSQL's bytes
-        // whatever plan runs it
-        if !one_row(&query) {
+        // whatever plan runs it. A targeted substitution has already
+        // passed the plan-dependence and volatility checks above.
+        if !known && !one_row(&query) {
             return Ok(None);
         }
         let node = Node::mk(mcx, query)?;

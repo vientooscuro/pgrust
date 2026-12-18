@@ -551,6 +551,110 @@ fn portal_mcx(portal: &Portal<'static>) -> Mcx<'static> {
     ctx.mcx()
 }
 
+fn bind_plan(
+    portal: &Portal<'static>,
+    plan: types_portal::CachedPlanHandle,
+    params: ParamListHandle,
+    retained: bool,
+) -> PgResult<gravity_entry_seams::BindOutcome> {
+    use gravity_entry_seams::BindOutcome;
+    match gravity_entry_seams::bind::call(portal, plan, params)? {
+        BindOutcome::Bound(false) if !retained && matches!(plancache::CachedPlanStmtList(plan), [s] if plain_read(s)) => {
+            pquery::PortalStartBound(portal, params)
+        }
+        other => Ok(other),
+    }
+}
+
+/// A SELECT can have several equivalent physical plans. If Gravity cannot
+/// lower a particular shape, plan the original rewritten query again with
+/// the offending method disabled, or specialize an unknown LIMIT.
+/// No candidate may have started its executor or sent rows.
+#[cold]
+fn bind_alternative(
+    portal: &Portal<'static>,
+    source: CachedPlanSourceHandle,
+    params: ParamListHandle,
+    mut strategy: gravity_entry_seams::Replan,
+    original: Box<types_error::PgError>,
+) -> PgResult<bool> {
+    use gravity_entry_seams::{BindOutcome, Replan};
+    let initial = portal.borrow().cplan;
+    let mut generic = plancache::CachedPlanIsSourceGeneric(initial).then_some(initial);
+    let mut disabled = Vec::new();
+    // One change normally suffices. A different join can itself expose
+    // an unsupported shape, but never enumerate method combinations.
+    for _ in 0..2 {
+        match strategy {
+            Replan::BindParameters => {
+                if generic.take().is_none() || params == ParamListHandle::NULL {
+                    break;
+                }
+            }
+            Replan::Avoid(methods) => {
+                let before = disabled.len();
+                for &name in methods {
+                    if !disabled.contains(&name) {
+                        disabled.push(name);
+                    }
+                }
+                if disabled.len() == before {
+                    break;
+                }
+            }
+        }
+        check_for_interrupts()?;
+        let nest = guc::NewGUCNestLevel();
+        let planned = (|| {
+            for &name in &disabled {
+                guc::set_config_option(
+                    name, Some("off"), types_guc::PGC_USERSET, types_guc::PGC_S_SESSION,
+                    guc::GUC_ACTION_SAVE, true, ERROR, false,
+                )?;
+            }
+            plancache::GetAlternativePlan(source, params, generic)
+        })();
+        guc::AtEOXact_GUC(false, nest);
+        let candidate = planned?;
+        let plan = candidate.handle;
+        let list = plancache::CachedPlanStmtList(plan);
+        if !matches!(list, [s] if plain_read(s)) {
+            plancache::ReleaseCachedPlan(plan);
+            break;
+        }
+        // SAFETY: the new plan is pinned until this portal releases it.
+        // Replace both handles before releasing the old plan. The original
+        // Bind stopped before taking execution resources or setting a token.
+        let stmts = unsafe { pquery::stmt_list::register(list) };
+        let (old_stmts, old_plan) = {
+            let mut p = portal.borrow_mut();
+            let old = (p.stmts, p.cplan);
+            (p.stmts, p.cplan) = (stmts, plan);
+            old
+        };
+        pquery::stmt_list::free(old_stmts);
+        plancache::ReleaseCachedPlan(old_plan);
+        match bind_plan(portal, plan, params, false)? {
+            BindOutcome::Bound(served) => {
+                candidate.admitted();
+                backend_status_seams::pgstat_report_plan_id::call(list[0].planId, false);
+                if gravity_entry_seams::note_replanned::is_installed() {
+                    let reason = if disabled.is_empty() { "custom plan" } else { &disabled.join(" ") };
+                    gravity_entry_seams::note_replanned::call(reason);
+                }
+                return Ok(served);
+            }
+            BindOutcome::Alternative { strategy: next, .. } => strategy = next,
+        }
+    }
+    Err(original)
+}
+
+fn plain_read(stmt: &PlannedStmt<'_>) -> bool {
+    stmt.commandType == CmdType::CMD_SELECT && stmt.canSetTag
+        && stmt.utilityStmt.is_none() && !stmt.hasModifyingCTE && stmt.rowMarks.is_nil()
+}
+
 pub fn exec_bind_message<'mcx>(
     mcx: Mcx<'mcx>,
     input_message: &mut StringInfo<'mcx>,
@@ -929,12 +1033,21 @@ pub fn exec_bind_message<'mcx>(
         // Gravity: if it takes the statement over it records a token on the
         // portal and a result descriptor (so PortalSetResultFormat still
         // populates portal.formats), and the incumbent PortalStart is skipped.
-        if gravity_entry_seams::bind::call(&portal, cplan, params)? {
-            // served by Gravity
-        } else if retained {
-            pquery::PortalStartParked(&portal, params)?;
-        } else {
-            pquery::PortalStart(&portal, params, 0, None)?;
+        let served = match bind_plan(&portal, cplan, params, retained)? {
+            gravity_entry_seams::BindOutcome::Bound(served) => served,
+            gravity_entry_seams::BindOutcome::Alternative { strategy, error } => {
+                if retained || !matches!(plancache::CachedPlanStmtList(cplan), [s] if plain_read(s)) {
+                    return Err(error);
+                }
+                bind_alternative(&portal, psrc, params, strategy, error)?
+            }
+        };
+        if !served {
+            if retained {
+                pquery::PortalStartParked(&portal, params)?;
+            } else {
+                pquery::PortalStart(&portal, params, 0, None)?;
+            }
         }
         crate::stmt_trace::probe("b.portalstart");
 
