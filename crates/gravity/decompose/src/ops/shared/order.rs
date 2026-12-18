@@ -499,3 +499,48 @@ pub fn ordered_as_order(o: &Order, proj: Option<&NodeList<'_>>, want: &Order, k:
     }
     Err(Refusal::shape(k, id, if o.is_known() { other } else { none }))
 }
+
+/// `index_order` removes equality keys so later index columns can provide
+/// the ordering. A merge on just that removed key also sees ordered rows:
+/// every row ties, even when the scan runs backward. Follow only direct
+/// projections and one literal or bind-time parameter. A NULL bind has
+/// no matches under int4eq. Executor parameters can change at rescan.
+fn constant_merge_key(b: &Builder<'_, '_>, p: &Open<'_>, want: &Order) -> bool {
+    let [key] = want.keys() else { return false };
+    let Source::Index { indexid, keys, only, scanrelid, .. } = &p.source else { return false };
+    if p.union.is_some() || want.fams[0] != 0 || !b.facts.index(*indexid).is_some_and(|i| i.btree) {
+        return false;
+    }
+    let mut col = key.col;
+    for op in p.ops.iter().rev() {
+        match op {
+            Op::Filter(_) => {}
+            Op::Project(list) if col.varno == OUTER_VAR && col.attno > 0 && col.attno as usize <= list.len() => {
+                let item = list.nth(col.attno as usize - 1);
+                let Some(v) = item.as_target_entry().and_then(|e| e.expr.as_var()) else { return false };
+                if v.vartype != types_core::INT4OID || v.varlevelsup != 0 { return false }
+                col = Col { varno: v.varno, attno: v.varattno };
+            }
+            _ => return false,
+        }
+    }
+    keys.iter().any(|k| {
+        let source = if *only {
+            Col { varno: INDEX_VAR, attno: k.col as i16 }
+        } else {
+            Col { varno: i32::from(*scanrelid), attno: k.attno }
+        };
+        k.form == KeyForm::Op && k.opno == 96 && k.attno > 0 && k.col > 0 && col == source
+            && b.facts.index_family(*indexid, (k.col - 1) as u8) == 0
+            && (k.value.as_const().is_some_and(|c| c.consttype == types_core::INT4OID && !c.constisnull)
+                || k.value.as_param().is_some_and(|p| p.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXTERN && p.paramtype == types_core::INT4OID))
+    })
+}
+
+pub(crate) fn ordered_merge_input<'p>(b: &Builder<'p, '_>, p: &Open<'p>, want: &Order, k: Kind, id: i32, none: &'static str, other: &'static str) -> Result<(), Refusal> {
+    let order = order_of(b, p);
+    if order.n == 0 && constant_merge_key(b, p, want) {
+        return Ok(());
+    }
+    ordered_as_order(&order, projection(p), want, k, id, none, other)
+}

@@ -480,14 +480,14 @@ fn map_merge_join<'p>(b: &mut Builder<'p, '_>, mj: &'p MergeJoin<'p>) -> Result<
     let outer = plan.lefttree.ok_or(Refusal::shape(k, id, "no outer subtree"))?;
     let (want_outer, want_inner) = (merge_side_order(b.facts, mj, OUTER_VAR, k, id)?, merge_side_order(b.facts, mj, INNER_VAR, k, id)?);
     let inner_open = b.plan(inner)?;
-    crate::ops::shared::order::ordered_as_order(&crate::ops::shared::order::order_of(b, &inner_open), crate::ops::shared::order::projection(&inner_open), &want_inner, k, id, "a merge join's inner with no known order", "a merge join's inner not in the clauses' order")?;
+    crate::ops::shared::order::ordered_merge_input(b, &inner_open, &want_inner, k, id, "a merge join's inner with no known order", "a merge join's inner not in the clauses' order")?;
     let slot = crate::ops::shared::breaker::spool_run(b, inner_open, k, id)?;
     crate::ops::mergejoin::ask_exact(b, inner); // jmerge-0012: an acting scan inner, pulled as PG fetches it
     b.closed_by(inner);
     let probe = b.plan(outer)?;
     let mut probe = crate::ops::shared::breaker::respool(b, probe, k, id)?;
     b.closed_by(outer);
-    crate::ops::shared::order::ordered_as_order(&crate::ops::shared::order::order_of(b, &probe), crate::ops::shared::order::projection(&probe), &want_outer, k, id, "a merge join's outer with no known order", "a merge join's outer not in the clauses' order")?;
+    crate::ops::shared::order::ordered_merge_input(b, &probe, &want_outer, k, id, "a merge join's outer with no known order", "a merge join's outer not in the clauses' order")?;
     crate::ops::shared::breaker::consume(b, &mut probe, slot);
     probe.push(Op::Join(JoinDesc::Merge { slot, jointype: jt, clauses: &mj.mergeclauses, reversals: mj.mergeReversals, nulls_first: mj.mergeNullsFirst, families: mj.mergeFamilies, collations: mj.mergeCollations, qual: &mj.join.joinqual, unique: mj.join.inner_unique, inner_node: inner.as_plan().map_or(STMT_NODE, |p| p.plan_node_id) }));
     ops::filters(&mut probe, &plan.qual);
