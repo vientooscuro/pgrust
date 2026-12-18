@@ -60,7 +60,7 @@ pub fn SPI_execute(src: &str, read_only: bool, tcount: i64) -> PgResult<i32> {
         tcount: tcount as u64,
         ..Default::default()
     };
-    let res = _SPI_execute_plan(&plan, &options, None, None, true, None);
+    let res = _SPI_execute_plan((&plan).into(), &options, None, None, true, None);
     plan::drop_state_sources(&mut plan);
     let res = res?;
 
@@ -103,7 +103,7 @@ pub fn SPI_execute_extended(
         must_return_tuples,
         ..Default::default()
     };
-    let res = _SPI_execute_plan(&plan, &options, None, None, true, dest);
+    let res = _SPI_execute_plan((&plan).into(), &options, None, None, true, dest);
     if !params.is_null() {
         types_portal::params::free(params);
     }
@@ -210,6 +210,24 @@ pub fn SPI_execute_snapshot(
     )
 }
 
+// Keep the normal cached-plan, snapshot, permission and error paths. Only
+// a supplied parameter list can execute without copying the argument types.
+struct Execution<'a> {
+    sources: &'a [(plancache::CachedPlanSourceHandle, usize)],
+    parse_mode: parser_seams::RawParseMode,
+    oneshot: Option<&'a SpiPlanState>,
+}
+
+impl<'a> From<&'a SpiPlanState> for Execution<'a> {
+    fn from(state: &'a SpiPlanState) -> Self {
+        Self {
+            sources: &state.sources,
+            parse_mode: state.parse_mode,
+            oneshot: state.oneshot.then_some(state),
+        }
+    }
+}
+
 enum PlanArgs<'a> {
     Values { values: &'a [Datum], nulls: &'a [bool] },
     List(SpiParamList<'a>),
@@ -231,14 +249,28 @@ fn execute_plan_common(
     if ptr.is_null() || tcount < 0 {
         return Ok(SPI_ERROR_ARGUMENT);
     }
-    let Some(state) = plan::state_snapshot(ptr) else {
-        return Ok(SPI_ERROR_ARGUMENT);
+    let single = match &args {
+        PlanArgs::List(_) => plan::source_info(ptr).filter(|s| !s.oneshot && s.single.is_some()),
+        PlanArgs::Values { .. } => None,
+    };
+    let state;
+    let (execution, nargs, argtypes) = if let Some(info) = &single {
+        let execution = Execution {
+            sources: info.single.as_slice(),
+            parse_mode: info.parse_mode,
+            oneshot: None,
+        };
+        (execution, info.nargs, &[] as &[types_core::Oid])
+    } else {
+        let Some(snapshot) = plan::state_snapshot(ptr) else {
+            return Ok(SPI_ERROR_ARGUMENT);
+        };
+        state = snapshot;
+        ((&state).into(), state.argtypes.len(), state.argtypes.as_slice())
     };
     let bad_args = match &args {
-        PlanArgs::Values { values, nulls } => {
-            state.argtypes.len() != values.len() || values.len() != nulls.len()
-        }
-        PlanArgs::List(l) => !l.params.is_empty() && l.params.len() != state.argtypes.len(),
+        PlanArgs::Values { values, nulls } => nargs != values.len() || values.len() != nulls.len(),
+        PlanArgs::List(l) => !l.params.is_empty() && l.params.len() != nargs,
     };
     if bad_args {
         return Ok(SPI_ERROR_PARAM);
@@ -249,7 +281,7 @@ fn execute_plan_common(
     }
 
     let params = match args {
-        PlanArgs::Values { values, nulls } => convert_params(&state.argtypes, values, nulls, false)?,
+        PlanArgs::Values { values, nulls } => convert_params(argtypes, values, nulls, false)?,
         PlanArgs::List(l) => register_param_list(l)?,
     };
     let options = SpiExecuteOptions {
@@ -260,7 +292,7 @@ fn execute_plan_common(
         tcount: tcount as u64,
     };
     let res =
-        _SPI_execute_plan(&state, &options, snapshot, crosscheck_snapshot, fire_triggers, dest);
+        _SPI_execute_plan(execution, &options, snapshot, crosscheck_snapshot, fire_triggers, dest);
     if !params.is_null() {
         types_portal::params::free(params);
     }
@@ -337,8 +369,8 @@ pub(crate) fn command_tag_of(stmt: &PlannedStmt<'_>) -> types_core::CommandTag {
     }
 }
 
-pub(crate) fn _SPI_execute_plan(
-    plan: &SpiPlanState,
+fn _SPI_execute_plan(
+    plan: Execution<'_>,
     options: &SpiExecuteOptions,
     snapshot: Option<Snapshot>,
     crosscheck_snapshot: Option<Snapshot>,
@@ -378,10 +410,10 @@ pub(crate) fn _SPI_execute_plan(
                 .into());
         }
 
-        for &(psrc, stmt_index) in &plan.sources {
+        for &(psrc, stmt_index) in plan.sources {
             errctx.set_query(plancache::CachedPlanQueryString(psrc));
 
-            if plan.oneshot {
+            if let Some(plan) = plan.oneshot {
                 plan::complete_source(psrc, stmt_index, &plan.argtypes, plan.cursor_options, true)?;
             }
 
@@ -507,7 +539,7 @@ pub(crate) fn _SPI_execute_plan(
                         mcx,
                         stmt,
                         query_string,
-                        !plan.oneshot,
+                        plan.oneshot.is_none(),
                         context,
                         options.params,
                         crate::current_query_env(),

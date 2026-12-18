@@ -468,6 +468,26 @@ pub(crate) fn single_source(ptr: SpiPlanPtr) -> Option<(plancache::CachedPlanSou
     .flatten()
 }
 
+// Copy just the metadata a one-source, already prepared statement needs.
+// The PLANS borrow must end before any callbacks, including nested SPI.
+pub(crate) struct SourceInfo {
+    pub single: Option<(plancache::CachedPlanSourceHandle, usize)>,
+    pub cursor_options: i32,
+    pub parse_mode: RawParseMode,
+    pub nargs: usize,
+    pub oneshot: bool,
+}
+
+pub(crate) fn source_info(ptr: SpiPlanPtr) -> Option<SourceInfo> {
+    with_plan(ptr, |p| SourceInfo {
+        single: (p.sources.len() == 1).then(|| p.sources[0]),
+        cursor_options: p.cursor_options,
+        parse_mode: p.parse_mode,
+        nargs: p.argtypes.len(),
+        oneshot: p.oneshot,
+    })
+}
+
 pub(crate) fn state_snapshot(ptr: SpiPlanPtr) -> Option<SpiPlanState> {
     with_plan(ptr, |p| SpiPlanState {
         sources: p.sources.clone(),

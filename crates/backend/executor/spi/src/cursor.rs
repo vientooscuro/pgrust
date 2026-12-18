@@ -15,7 +15,7 @@ use types_portal::{
 use elog::ereport;
 
 use crate::execute::_SPI_checktuples;
-use crate::plan::{single_source, SpiErrorContext, SpiPlanPtr};
+use crate::plan::{source_info, SpiErrorContext, SpiPlanPtr};
 use crate::{
     set_spi_processed, set_spi_tuptable, with_current, TuptabHandle, _SPI_begin_call,
     _SPI_end_call,
@@ -110,18 +110,18 @@ fn cursor_open_internal(
     caller_params: &[ParamExternData],
     read_only: bool,
 ) -> PgResult<SpiCursor> {
-    let Some(state) = crate::plan::state_snapshot(ptr) else {
+    let Some(state) = source_info(ptr) else {
         panic!("SPI_cursor_open: invalid plan");
     };
-    if single_source(ptr).is_none() {
+    let Some((psrc, _)) = state.single else {
         return Err(ereport(types_error::ERROR)
             .errcode(ERRCODE_INVALID_CURSOR_DEFINITION)
             .errmsg("cannot open multi-query plan as cursor")
             .into_error()
             .with_location("spi.c", 1602, "SPI_cursor_open_internal")
             .into());
-    }
-    let (psrc, cursor_options) = single_source(ptr).expect("checked");
+    };
+    let cursor_options = state.cursor_options;
     if plancache::CachedPlanResultDesc(psrc).is_none() {
         let tag = plancache::CachedPlanCommandTag(psrc);
         let cmdname = if tag == types_portal::CMDTAG_SELECT {
