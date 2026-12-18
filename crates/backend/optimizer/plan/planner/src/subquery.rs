@@ -557,6 +557,18 @@ pub fn preprocess_expression<'mcx>(
     kind: i32,
     has_sublinks: bool,
 ) -> PgResult<Option<Node<'mcx>>> {
+    preprocess_expression_inner(run, rtable, jointree, expr, kind, has_sublinks, false)
+}
+
+fn preprocess_expression_inner<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    rtable: &NodeList<'mcx>,
+    jointree: Option<&'mcx types_nodes::primnodes::FromExpr<'mcx>>,
+    expr: Option<Node<'mcx>>,
+    kind: i32,
+    has_sublinks: bool,
+    count_page: bool,
+) -> PgResult<Option<Node<'mcx>>> {
     let Some(mut expr) = expr else { return Ok(None) };
 
     // C skips flattening only for RTFUNC/VALUES/TABLESAMPLE/TABLEFUNC kinds
@@ -610,7 +622,11 @@ pub fn preprocess_expression<'mcx>(
     // expanding its sublinks, so the copied arguments get both passes at
     // the parent too.
     if has_sublinks {
-        expr = crate::subselect::ss_process_sublinks(run, expr, kind == EXPRKIND_QUAL)?;
+        let bound = if count_page { crate::subselect::count_bound::rewrite(run, rtable, expr)? } else { None };
+        expr = match bound {
+            Some(bound) => bound,
+            None => crate::subselect::ss_process_sublinks(run, expr, kind == EXPRKIND_QUAL)?,
+        };
     }
     if run.root.query_level > 1 {
         expr = crate::subselect::ss_replace_correlation_vars(run, expr)?;
@@ -720,7 +736,8 @@ fn preprocess_qual_conditions<'mcx>(
     for child in &f.fromlist {
         fromlist.lappend(run.mcx, preprocess_jointree_quals(run, rtable, jointree, child, has_sublinks)?)?;
     }
-    let quals = preprocess_expression(run, rtable, jointree, f.quals, EXPRKIND_QUAL, has_sublinks)?;
+    let count_page = has_sublinks && crate::subselect::count_bound::page(run, parse);
+    let quals = preprocess_expression_inner(run, rtable, jointree, f.quals, EXPRKIND_QUAL, has_sublinks, count_page)?;
     parse.jointree = Some(alloc_leak_in(
         run.mcx,
         types_nodes::primnodes::FromExpr { fromlist, quals },

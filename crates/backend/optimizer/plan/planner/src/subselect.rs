@@ -18,6 +18,7 @@ use crate::pathnode::get_cheapest_fractional_path;
 use crate::planmain::fetch_final_rel;
 use crate::run::PlannerRun;
 
+pub(crate) mod count_bound;
 mod cte_columns;
 
 // Convert top-level ANY/EXISTS sublinks into SEMI/ANTI JoinExprs stacked into
@@ -1163,6 +1164,16 @@ fn make_subplan<'mcx>(
     testexpr: Option<Node<'mcx>>,
     is_top_qual: bool,
 ) -> PgResult<Node<'mcx>> {
+    Ok(make_subplan_inner(run, sublink, testexpr, is_top_qual, false)?.expect("unconditional subplan"))
+}
+
+fn make_subplan_inner<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    sublink: &SubLink<'mcx>,
+    testexpr: Option<Node<'mcx>>,
+    is_top_qual: bool,
+    require_lookup: bool,
+) -> PgResult<Option<Node<'mcx>>> {
     let mcx = run.mcx;
     let orig = sublink
         .subselect
@@ -1195,6 +1206,11 @@ fn make_subplan<'mcx>(
 
     let final_rel = fetch_final_rel(run);
     let best_path = get_cheapest_fractional_path(run, final_rel, tuple_fraction);
+    if require_lookup && !count_bound::lookup(run, best_path) {
+        run.pop_root_discard();
+        run.root.plan_params = mcx::PgVec::new_in(mcx);
+        return Ok(None);
+    }
     let plan = create_plan(run, best_path)?;
     run.pop_root_to_subroot();
     // Isolate the params this subplan needs from the current level.
@@ -1266,14 +1282,14 @@ fn make_subplan<'mcx>(
                 )?;
                 run.root.hasAlternativeSubPlans = true;
                 run.glob.has_alternative_subplans = true;
-                return Ok(asplan);
+                return Ok(Some(asplan));
             }
             // Not hashable: abandon the twin. C never planned it (path-level
             // check before create_plan); the extra subroot never registers.
             run.pop_root_discard();
         }
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 fn convert_exists_to_any<'mcx>(
