@@ -9,6 +9,7 @@
 //! reset in place first (`rerun_members`), as a re-armed InitPlan runs (initplan/init.rs).
 //! Created by M8-RUNTIME.
 use core::cell::Cell;
+use std::sync::Arc;
 
 use gravity_program::Program;
 use types_error::PgResult;
@@ -26,25 +27,36 @@ pub(super) const STALE: u8 = 4;
 /// A set's build road: its members (program order; none: built in program order), the runner's frame while it runs the
 /// program (`Live::frame`) and this execution's run state.
 pub(crate) struct Lazy {
-    pub(crate) members: Box<[u16]>,
+    pub(crate) members: Arc<[u16]>,
     pub(crate) frame: Cell<Option<Frame>>,
     pub(super) run: Cell<u8>,
 }
 
 impl Lazy {
     pub(crate) fn new(members: Box<[u16]>) -> Lazy {
+        Self::with_members(if members.is_empty() { Arc::default() } else { members.into() }) // alloc: Exec
+    }
+
+    fn with_members(members: Arc<[u16]>) -> Lazy {
         Lazy { members, frame: Cell::new(None), run: Cell::new(NOT_RUN) }
     }
 
     /// Build pipeline `pipeline`'s LAZY road in `program`: the members and the exclusive-slot wall (m8_init.rs). Every
     /// probe pipeline of a LAZY set runs on the leader (D1035: the lowering pins it, as D1005 pins a lazy build's probe).
-    pub(crate) fn of(program: &Program, pipeline: usize) -> PgResult<Lazy> {
+    pub(crate) fn of(program: &Program, pipeline: usize, memo: Option<&crate::runner::AdmitMemo>) -> PgResult<Lazy> {
         if pipeline >= program.pipelines.len() {
             return Err(bad("a LAZY nest.subplan's build pipeline is not the program's"));
         }
-        let members = program.members(pipeline).members.into_boxed_slice();
-        crate::ops::subplan::initplan::init::exclusive_slots(program, &members, "nest.subplan (LAZY)")?;
-        Ok(Lazy::new(members))
+        let build = || {
+            let members = program.members(pipeline).members;
+            crate::ops::subplan::initplan::init::exclusive_slots(program, &members, "nest.subplan (LAZY)")?;
+            Ok(members.into()) // alloc: Program
+        };
+        let members = match memo {
+            Some(m) => m.subhash(program.pipelines.len(), pipeline, build)?,
+            None => build()?,
+        };
+        Ok(Lazy::with_members(members))
     }
 
     pub(crate) fn deferred(&self, pipeline: usize) -> bool {

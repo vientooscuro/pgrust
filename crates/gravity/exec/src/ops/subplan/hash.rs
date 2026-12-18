@@ -58,8 +58,9 @@ pub struct Bare<'a> {
 }
 
 impl<'a> Bare<'a> {
-    fn of(cx: &'a mut Prepare<'_>) -> Bare<'a> {
-        Bare { program: cx.program, words: &mut *cx.words, nulls: &mut *cx.nulls, nparams: &mut *cx.nparams }
+    fn of(cx: &'a mut Prepare<'_>) -> (Bare<'a>, Option<&'a crate::runner::AdmitMemo>) {
+        let memo = core::ptr::eq(cx.program, &*cx.admitted.program).then_some(&cx.admitted.memo);
+        (Bare { program: cx.program, words: &mut *cx.words, nulls: &mut *cx.nulls, nparams: &mut *cx.nparams }, memo)
     }
 
     /// The handle word `p` declares, checked.
@@ -150,7 +151,8 @@ impl Protocol for SubHash {
     }
 
     fn prepare(&self, p: &Proto, cx: &mut Prepare<'_>) -> PgResult<Option<Box<dyn Live>>> {
-        lay_set(p, &mut Bare::of(cx)).map(Some)
+        let (mut b, memo) = Bare::of(cx);
+        lay_set_with_memo(p, &mut b, memo).map(Some)
     }
 }
 
@@ -168,10 +170,14 @@ pub(crate) fn ahead(p: &Proto) -> bool {
 
 /// SubHash proto `p`'s set, its handle laid (exec's prepare, and the crate rig's `prepare_bare`).
 pub fn lay_set(p: &Proto, b: &mut Bare<'_>) -> PgResult<Box<dyn Live>> {
+    lay_set_with_memo(p, b, None)
+}
+
+fn lay_set_with_memo(p: &Proto, b: &mut Bare<'_>, memo: Option<&crate::runner::AdmitMemo>) -> PgResult<Box<dyn Live>> {
     let base = b.handle(p, "nest.subplan (hashed)")?;
     let lazy = match p.arg & abi::SUBHASH_LAZY {
         0 => crate::ops::subplan::lazy::Lazy::new(Box::default()),
-        _ => crate::ops::subplan::lazy::Lazy::of(b.program, p.pipeline as usize)?,
+        _ => crate::ops::subplan::lazy::Lazy::of(b.program, p.pipeline as usize, memo)?,
     };
     // AHEAD: a LAZY set with one reader (the proto's `peer`) that may build before its first probe
     let ahead = p.arg & abi::SUBHASH_AHEAD != 0;
@@ -190,7 +196,8 @@ impl Protocol for SubHashEpq {
     }
 
     fn prepare(&self, p: &Proto, cx: &mut Prepare<'_>) -> PgResult<Option<Box<dyn Live>>> {
-        lay_twin(p, &mut Bare::of(cx)).map(Some)
+        let (mut b, memo) = Bare::of(cx);
+        lay_twin_with_memo(p, &mut b, memo).map(Some)
     }
 }
 
@@ -198,6 +205,10 @@ impl Protocol for SubHashEpq {
 /// that declares the twin is made after the set's end), its handle laid. Its LAZY road is the statement set's members,
 /// run again (`rerun_members`: each kept slot reset, the scans reopened) at its first probe; it merges nothing.
 pub fn lay_twin(p: &Proto, b: &mut Bare<'_>) -> PgResult<Box<dyn Live>> {
+    lay_twin_with_memo(p, b, None)
+}
+
+fn lay_twin_with_memo(p: &Proto, b: &mut Bare<'_>, memo: Option<&crate::runner::AdmitMemo>) -> PgResult<Box<dyn Live>> {
     let base = b.handle(p, "nest.subplan.epq")?;
     let protos = b.program.v4.as_ref().map_or(&[][..], |d| &d.protos[..]);
     let main = protos.iter().find(|m| m.kind == ProtoKind::SubHash && m.pipeline == p.pipeline).map(|m| m.words.base as usize);
@@ -205,7 +216,7 @@ pub fn lay_twin(p: &Proto, b: &mut Bare<'_>) -> PgResult<Box<dyn Live>> {
     let Some(at) = at.filter(|_| p.arg & abi::SUBHASH_LAZY != 0) else {
         return Err(glue::internal("gravity: nest.subplan.epq: no LAZY SubHash set of its build pipeline laid before it"));
     };
-    let lazy = crate::ops::subplan::lazy::Lazy::of(b.program, p.pipeline as usize)?;
+    let lazy = crate::ops::subplan::lazy::Lazy::of(b.program, p.pipeline as usize, memo)?;
     lazy.run.set(crate::ops::subplan::lazy::STALE);
     let obj = new_set(p.arg & !(abi::SUBHASH_LAZY | abi::SUBHASH_AHEAD), usize::MAX, lazy)?;
     obj.twin_of.set(at);
@@ -275,7 +286,8 @@ impl Protocol for SubResult {
     }
 
     fn prepare(&self, p: &Proto, cx: &mut Prepare<'_>) -> PgResult<Option<Box<dyn Live>>> {
-        lay_result(p, &mut Bare::of(cx)).map(Some)
+        let (mut b, _) = Bare::of(cx);
+        lay_result(p, &mut b).map(Some)
     }
 }
 

@@ -524,13 +524,14 @@ type PipelineSlots<T> = core::cell::RefCell<Vec<Option<T>>>;
 
 /// D3865: what an admission's program and recipes alone decide, worked out at its first execution and kept with it (a
 /// memo-served or shelved admission runs again at every call): its park salt (`park_key`) and a portal's part release
-/// (`pull_release`), and the immutable Init and CTE layouts by pipeline. Nested programs have their own pipeline numbers
+/// (`pull_release`), and immutable subplan layouts by pipeline. Nested programs have their own pipeline numbers
 /// and must never look up a layout in the enclosing admission.
 #[derive(Default)]
 pub(crate) struct AdmitMemo {
     salt: Cell<Option<Option<u64>>>,
     release: core::cell::RefCell<Option<PartRelease>>,
     members: PipelineSlots<Arc<[u16]>>,
+    subhash: PipelineSlots<Arc<[u16]>>,
     ctes: PipelineSlots<Arc<CteLayout>>,
     nested: [core::cell::OnceCell<Box<[bool]>>; 2],
 }
@@ -548,6 +549,11 @@ impl AdmitMemo {
 
     pub(crate) fn members(&self, npipelines: usize, p: usize, f: impl FnOnce() -> PgResult<Arc<[u16]>>) -> PgResult<Arc<[u16]>> {
         Self::lookup(&self.members, npipelines, p, f)
+    }
+
+    /// Hash builds retain the full set. InitPlans keep only the direct producers.
+    pub(crate) fn subhash(&self, npipelines: usize, p: usize, f: impl FnOnce() -> PgResult<Arc<[u16]>>) -> PgResult<Arc<[u16]>> {
+        Self::lookup(&self.subhash, npipelines, p, f)
     }
 
     pub(crate) fn cte(&self, npipelines: usize, p: usize, f: impl FnOnce() -> PgResult<Arc<CteLayout>>) -> PgResult<Arc<CteLayout>> {
@@ -1017,6 +1023,22 @@ mod part_release_tests {
         assert_eq!(local, &[true, false]);
         assert_eq!(memo.nested(&p, true), &[false, false]);
         assert!(core::ptr::eq(local, memo.nested(&p, false)));
+    }
+
+    #[test]
+    fn subhash_reuses_checked_members_but_not_the_build_state() {
+        use crate::ops::subplan::lazy::Lazy;
+        let p = program(1, vec![Pipeline::eligible(0, breaker(BreakerKind::PlainAgg), 1000), emit().consuming_one(0)]); // alloc: Cold
+        let memo = AdmitMemo::default();
+        let init = memo.members(2, 1, || Ok(Arc::from([1u16]))).unwrap(); // alloc: Cold
+        let first = Lazy::of(&p, 1, Some(&memo)).unwrap();
+        assert_eq!(&*first.members, &[0, 1]);
+        assert!(!Arc::ptr_eq(&init, &first.members));
+        let other = Lazy::of(&p, 1, Some(&memo)).unwrap();
+        assert!(Arc::ptr_eq(&first.members, &other.members));
+        assert!(!core::ptr::eq(&first.frame, &other.frame));
+        assert!(!Arc::ptr_eq(&first.members, &Lazy::of(&p, 1, None).unwrap().members));
+        assert!(Lazy::of(&p, 2, Some(&memo)).is_err());
     }
 
     /// D3268 / D3823: a breaker over one granule site (COUNT(*) WHERE url LIKE .., SUM(octet_length(url)) GROUP BY
