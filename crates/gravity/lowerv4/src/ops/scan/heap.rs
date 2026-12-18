@@ -486,40 +486,72 @@ pub(crate) fn load_word(b: &mut FunctionBuilder<'_>, p: Value, w: u8) -> Value {
     b.conv(ConvOp::Sext, Type::I64, v)
 }
 
-/// The offset past a varlena at `data + off` (`att_align_pointer` + `att_addlength_pointer` for `attlen` -1; v2
-/// `step_varlena`): a zero first byte is padding, so the offset aligns to `align` and the header is read there; then
-/// `VARSIZE_ANY` by the header's form (1-byte `len << 1 | 1`, external `0x01` + tag: 18 bytes on disk, 10 in memory, 4-byte
-/// `len << 2`). Called only for present attributes. Returns `(offset past, header address)`.
+/// As in types_tuple::varatt, the short flag is also the external marker.
+pub(crate) fn is_short(b: &mut FunctionBuilder<'_>, header: Value) -> Value {
+    let mask = b.iconst(Type::I64, if cfg!(target_endian = "little") { 1 } else { 0x80 });
+    let bit = b.int_bin(IntBinOp::And, header, mask);
+    let zero = b.iconst(Type::I64, 0);
+    b.icmp(IntCond::Ne, bit, zero)
+}
+
+pub(crate) fn short_len(b: &mut FunctionBuilder<'_>, header: Value) -> Value {
+    let (op, imm) = if cfg!(target_endian = "little") { (IntBinOp::Ushr, 1) } else { (IntBinOp::And, 0x7f) };
+    let arg = b.iconst(Type::I64, imm);
+    b.int_bin(op, header, arg)
+}
+
+/// The offset past a present varlena and its header address
+/// (`att_align_pointer` + `VARSIZE_ANY`).
 pub(crate) fn step_varlena(b: &mut FunctionBuilder<'_>, data: Value, off: Off, align: u8) -> (Value, Value) {
     let zero = b.iconst(Type::I64, 0);
-    let one = b.iconst(Type::I64, 1);
     let o0 = as_value(b, off);
     let p0 = b.ptr_add(data, o0, 1, 0);
     let b0 = b.load_zext(Type::I8, p0, 0);
-    let pad = b.icmp(IntCond::Eq, b0, zero);
-    let oa = align_off(b, off, align as i64);
-    let oa = as_value(b, oa);
-    let o1 = b.select(pad, oa, o0);
-    let p1 = b.ptr_add(data, o1, 1, 0);
-    let hb = b.load_zext(Type::I8, p1, 0);
-    let lo = b.int_bin(IntBinOp::And, hb, one);
-    let short = b.icmp(IntCond::Ne, lo, zero);
-    let (l_1b, l_4b, l_join) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[Type::I64]));
+    // Short headers are unpadded in ordinary tuples. Only a zero first
+    // byte needs alignment and a fresh header, including a zero low byte
+    // in an already aligned 4-byte header.
+    let (o1, p1, hb) = if align <= 1 || matches!(off, Off::K(n) if n % i64::from(align) == 0) {
+        (o0, p0, b0)
+    } else {
+        let pad = b.icmp(IntCond::Eq, b0, zero);
+        let aligned = b.create_block(&[]);
+        let header = b.create_block(&[Type::I64, Type::Ptr, Type::I64]);
+        b.cond_br(pad, (aligned, &[]), (header, &[o0, p0, b0]));
+        b.switch_to(aligned);
+        let oa = align_off(b, off, i64::from(align));
+        let oa = as_value(b, oa);
+        let pa = b.ptr_add(data, oa, 1, 0);
+        let hb = b.load_zext(Type::I8, pa, 0);
+        b.br(header, &[oa, pa, hb]);
+        b.switch_to(header);
+        let args = b.block_params(header);
+        (args[0], args[1], args[2])
+    };
+    let short = is_short(b, hb);
+    let l_1b = b.create_block(&[]);
+    let l_4b = b.create_block(&[]);
+    let l_ext = b.create_block(&[]);
+    b.mark_cold(l_ext);
+    let l_join = b.create_block(&[Type::I64]);
     b.cond_br(short, (l_1b, &[]), (l_4b, &[]));
     b.switch_to(l_1b);
-    let external = b.icmp(IntCond::Eq, hb, one);
+    // Empty text can end on the last byte of a page. Only an external
+    // datum is known to have a tag following a one-byte header.
+    let len_1 = short_len(b, hb);
+    let external = b.icmp(IntCond::Eq, len_1, zero);
+    b.cond_br(external, (l_ext, &[]), (l_join, &[len_1]));
+    b.switch_to(l_ext);
     let tag = b.load_zext(Type::I8, p1, 1);
     let eighteen = b.iconst(Type::I64, 18);
     let ten = b.iconst(Type::I64, 10);
     let ondisk = b.icmp(IntCond::Eq, tag, eighteen);
     let len_e = b.select(ondisk, eighteen, ten);
-    let len_1 = b.int_bin(IntBinOp::Ushr, hb, one);
-    let len = b.select(external, len_e, len_1);
-    b.br(l_join, &[len]);
+    b.br(l_join, &[len_e]);
     b.switch_to(l_4b);
     let h = b.load_zext(Type::I32, p1, 0);
-    let two = b.iconst(Type::I64, 2);
-    let len4 = b.int_bin(IntBinOp::Ushr, h, two);
+    let (op, imm) = if cfg!(target_endian = "little") { (IntBinOp::Ushr, 2) } else { (IntBinOp::And, 0x3fff_ffff) };
+    let arg = b.iconst(Type::I64, imm);
+    let len4 = b.int_bin(op, h, arg);
     b.br(l_join, &[len4]);
     b.switch_to(l_join);
     let len = b.block_params(l_join)[0];

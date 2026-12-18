@@ -44,6 +44,22 @@ def check(db):
     # Walk past short, long and external headers without selecting their contents.
     totals = db.execute("select count(*),sum(tail) from payloads where amount>42").fetchone()
     assert totals == (513, sum(r[7] for r in rows if r[4]>42))
+    # The first tuple on a fresh page ends exactly at the page boundary
+    # (24-byte header, NULL bitmap, seven-byte prefix, one-byte ending).
+    db.execute("create temporary table edge(flag boolean, prefix text, ending text)")
+    db.execute("insert into edge values (null,'abcdef',''), (true,'abcde','')")
+    assert db.execute("select ending from edge").fetchall() == [("",), ("",)]
+    # Force both aligned and padded 4-byte headers with a zero low byte.
+    db.execute("create temporary table wide(flag boolean, prefix text, body text, tail int)")
+    db.execute("alter table wide alter column body set storage plain")
+    db.execute("""
+        insert into wide
+        select null, repeat('a', i), repeat('b', 124), i
+        from generate_series(0,7) as g(i)
+    """)
+    assert db.execute("select body,tail from wide order by tail").fetchall() == [
+        ("b"*124, i) for i in range(8)
+    ]
     db.execute("rollback")
 
 
