@@ -66,7 +66,7 @@ pub struct AggArena {
     /// V4R-375: the keyed groups' homes (kernels `m6_agg_home`), in `HOME_SHARDS` locked shards by the identity words: a
     /// wide arena's workers open homes at once. pglserve (D4601): a shard is made at its first home (`AggArena::shard`);
     /// an unmade one holds no home, no bytes and no charge, so the shards' readers walk the made ones (`AggArena::shards`).
-    homes: Box<[pgsync::OnceLock<Mutex<Homes>>]>, // alloc: Exec
+    homes: pgsync::OnceLock<Box<[pgsync::OnceLock<Mutex<Homes>>]>>, // alloc: Exec
     /// D3062-b: the wide homes' gathered states (the last state of a home's aggregate, combined once; the emit's alone).
     gathered: HashSet<usize>, // alloc: Exec charged AggArena::owner (gathered_charged)
     /// CONVERT (wave 2, H1): the keyed fold's breaker slot owner and its ledger kind, read once from the first home's ctx
@@ -228,21 +228,31 @@ impl AggArena {
         let n = if parallel { width as usize + 1 } else { 1 };
         let slots = (0..n).map(|_| Slot::new(&specs, parallel, &keep)).collect::<PgResult<Vec<_>>>()?; // alloc: Exec
         let head = AggHead { magic: AGG_MAGIC, trans: raw::trans_of, final_: raw::final_of, fold: raw::fold_of, combine: raw::combine_of, combine_keep: raw::combine_keep_of, home: raw::home_of, homes_clear: raw::homes_clear_of, direct: 0, given: 0, stable: 0, wide: 1, gather: raw::gather_of };
-        Ok(Box::new(AggArena { head, specs, slots, parallel, keep, kept, naggs, homes: home_cells(), gathered: HashSet::new(), gathered_charge: Charge::NONE, owner: pgsync::OnceLock::new(), catalog, finals: Vec::new(), streamed: false, handed: false, budget: (crate::inputs::work_mem_kb().max(64) as u64) << 10 })) // alloc: Exec
+        // Plain and streamed aggregates never open a home. In particular
+        // they need no shard scan at the end of each pipeline.
+        let homes = pgsync::OnceLock::new();
+        if !gravity_driver::env::serve_lean() {
+            homes.get_or_init(home_cells);
+        }
+        Ok(Box::new(AggArena { head, specs, slots, parallel, keep, kept, naggs, homes, gathered: HashSet::new(), gathered_charge: Charge::NONE, owner: pgsync::OnceLock::new(), catalog, finals: Vec::new(), streamed: false, handed: false, budget: (crate::inputs::work_mem_kb().max(64) as u64) << 10 })) // alloc: Exec
     }
 
     /// The arena of an Agg whose keyed record holds its states. D3062-b: wide at `width` when parallel (PG's rule) and no
     /// aggregate is an ordered collect (`types_core::quiet::ORDERED_COMBINES`): each home holds a state per worker slot and the gathered one
     /// (`AggHead.wide`), so the folds keep their width; else the V4R-375 arena, serial at width 1.
     pub fn new_keyed(aggrefs: &[&'static Aggref<'static>], kept: &[Oid], width: u16) -> PgResult<Box<AggArena>> {
-        if width > 1 {
-            let mut a = AggArena::new(aggrefs, kept, width)?;
-            if a.parallel && !a.specs.iter().any(|s| types_core::quiet::ordered_combine(s.shape.aggcombinefn)) {
+        let mut a = AggArena::new(aggrefs, kept, width)?;
+        if a.parallel {
+            if a.specs.iter().any(|s| types_core::quiet::ordered_combine(s.shape.aggcombinefn)) {
+                drop(a);
+                a = AggArena::new(aggrefs, kept, 1)?;
+            } else {
                 a.head.wide = a.slots.len() as u64;
-                return Ok(a);
             }
         }
-        AggArena::new(aggrefs, kept, 1)
+        // Allocate the table on the leader before workers open individual shards.
+        a.homes.get_or_init(home_cells);
+        Ok(a)
     }
 
     /// D3062-b: whether each keyed home holds a state per worker (`new_keyed`).
@@ -304,7 +314,9 @@ impl AggArena {
             s.calls = 0;
             s.bytes.store(0, Ordering::Relaxed);
         }
-        self.homes.iter_mut().filter_map(|c| c.get_mut()).for_each(|m| *m.get_mut().unwrap_or_else(|e| e.into_inner()) = Homes::default());
+        if let Some(cells) = self.homes.get_mut() {
+            cells.iter_mut().filter_map(|c| c.get_mut()).for_each(|m| *m.get_mut().unwrap_or_else(|e| e.into_inner()) = Homes::default());
+        }
         self.gathered.clear();
         // the next open's homes take its own slot's owner (a re-open may begin another)
         self.owner = pgsync::OnceLock::new();
@@ -334,12 +346,12 @@ impl AggArena {
 
     /// pglserve (D4601): home shard `i`, made at its first home.
     fn shard(&self, i: usize) -> &Mutex<Homes> {
-        self.homes[i].get_or_init(Mutex::default)
+        self.homes.get_or_init(home_cells)[i].get_or_init(Mutex::default)
     }
 
     /// pglserve (D4601): the home shards made so far (an unmade one holds no home, no bytes and no charge).
     fn shards(&self) -> impl Iterator<Item = &Mutex<Homes>> {
-        self.homes.iter().filter_map(|c| c.get())
+        self.homes.get().into_iter().flat_map(|cells| cells.iter()).filter_map(|c| c.get())
     }
 
     /// CONVERT (wave 2, H1): the homes' owner once a home read it (`raw::home_of`), else None.
