@@ -116,8 +116,25 @@ impl MemoTable {
     ///
     /// # Safety
     /// As `hash`.
+    #[inline]
     pub unsafe fn lookup(&mut self, probe: &[Probe]) -> PgResult<Lookup> {
         self.current = None;
+        // Runs of equal outer keys already have their entry at the LRU
+        // tail. Only bypass hashing for the same word equality as `equal`.
+        if let [Probe { word, null: false, len: 0 }] = probe {
+            if let Some(e) = self.hot.get(self.tail as usize) {
+                if e.word == *word && e.flags & (WORD1 | COMPLETE) == (WORD1 | COMPLETE)
+                    && (self.binary || self.fns.first().is_some_and(|f| f.word_eq))
+                {
+                    self.stats.hits += 1;
+                    return Ok(Lookup::Hit(e.rows as usize as *const u64));
+                }
+            }
+        }
+        self.lookup_hashed(probe)
+    }
+
+    unsafe fn lookup_hashed(&mut self, probe: &[Probe]) -> PgResult<Lookup> {
         let h = self.hash(probe)?;
         if let Some(s) = self.find(h, probe)? {
             self.touch(s);

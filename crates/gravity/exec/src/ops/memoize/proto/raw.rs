@@ -79,10 +79,16 @@ impl MemoRt {
             }
             self.table = Some(MemoTable::new(binary, flags & abi::MEMO_SINGLEROW != 0, self.limit, fns));
         }
-        self.probe.clear();
-        self.probe.extend((0..n).map(|i| Probe { word: key(i, 0), null: key(i, 1) != 0, len: key(i, 2) })); // alloc: Exec (grows at the first lookup only)
         let t = self.table.as_mut().expect("made above");
-        Ok(match t.lookup(&self.probe)? {
+        let probe = |i| Probe { word: key(i, 0), null: key(i, 1) != 0, len: key(i, 2) };
+        let found = if n == 1 {
+            t.lookup(&[probe(0)])?
+        } else {
+            self.probe.clear();
+            self.probe.extend((0..n).map(probe)); // alloc: Exec (grows at the first lookup only)
+            t.lookup(&self.probe)?
+        };
+        Ok(match found {
             Lookup::Hit(at) => at as i64,
             Lookup::Miss { .. } => 0,
         })
