@@ -74,6 +74,7 @@ pub fn subquery_planner<'mcx>(
     run.root.non_recursive_path = None;
     run.root.join_domains.push(JoinDomain::default());
 
+    crate::subselect::folded_lookup::share(run, parse)?;
     if !parse.cteList.is_nil() {
         crate::cte::ss_process_ctes(run, &*parse)?;
     }

@@ -28,7 +28,7 @@ struct Pair<'m> {
     path: [usize; MAX_DEPTH],
 }
 
-fn lookup<'m>(n: Node<'m>, kind: SubLinkType) -> Option<&'m Query<'m>> {
+pub(super) fn lookup<'m>(n: Node<'m>, kind: SubLinkType) -> Option<&'m Query<'m>> {
     let sl = n.as_sub_link()?;
     if sl.subLinkType != kind || sl.subLinkId != 0 || sl.testexpr.is_some() || !sl.operName.is_nil() {
         return None;

@@ -139,7 +139,7 @@ fn repeated_input(expr: Node<'_>, varno: i32) -> Option<i16> {
 
 // Before folding, a small limit literal still has its int4-to-int8 cast.
 // Leave parameter validation and evaluation in the original Limit node.
-fn page_limit(n: Node<'_>) -> bool {
+pub(super) fn page_limit(n: Node<'_>) -> bool {
     if let Some(p) = n.as_param() {
         return p.paramtype == INT8OID
             && p.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXTERN;

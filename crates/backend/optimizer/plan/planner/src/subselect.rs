@@ -20,6 +20,7 @@ use crate::run::PlannerRun;
 
 pub(crate) mod count_bound;
 pub(crate) mod matched_value;
+pub(crate) mod folded_lookup;
 mod cte_columns;
 pub(crate) mod empty;
 
