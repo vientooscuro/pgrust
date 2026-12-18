@@ -137,6 +137,48 @@ pub(super) fn index_refusal(index: &Relation<'_>, indexqual: &NodeList<'_>, para
     Ok(None)
 }
 
+// No output function that could run SQL while the portal snapshot is active.
+pub(super) fn ssi_output(oid: Oid) -> bool {
+    use types_core::catalog::*;
+    matches!(oid, BOOLOID | BYTEAOID | INT2OID | INT4OID | INT8OID | FLOAT4OID
+        | FLOAT8OID | NUMERICOID | TEXTOID | VARCHAROID | BPCHAROID | DATEOID
+        | TIMEOID | TIMESTAMPOID | TIMESTAMPTZOID | INTERVALOID | JSONOID | JSONBOID | UUIDOID)
+}
+
+// Additional checks for serializable reads through the normal heap and
+// B-tree AMs. The caller still verifies table access, index ownership,
+// uniqueness and the scan key contract before starting a scan.
+pub(super) fn ssi_index(heap: &Relation<'_>, index: &Relation<'_>, s: &types_nodes::plannodes::IndexScan<'_>) -> bool {
+    use types_core::INT4OID;
+    const INT4_EQ: Oid = 96;
+    const INTEGER_OPS: Oid = 1976;
+    let Some(form) = index.rd_index.as_ref() else { return false };
+    let col = form.indkey0();
+    if heap.rd_rel.relkind != types_rel::RELKIND_RELATION
+        || heap.rd_rel.relpersistence != types_core::catalog::RELPERSISTENCE_PERMANENT
+        || index.rd_opfamily.first() != Some(&INTEGER_OPS) || index.rd_opcintype.first() != Some(&INT4OID)
+        || form.indnkeyatts != 1 || col <= 0 || !heap.rd_att.attrs.get(col as usize - 1).is_some_and(|a| {
+            !a.attisdropped && a.atttypid == INT4OID && a.attbyval && a.attlen == 4
+        })
+    {
+        return false;
+    }
+    if s.indexqual.is_nil() { return s.indexqualorig.is_nil(); }
+    for (keys, varno, att) in [(&s.indexqual, INDEX_VAR, 1), (&s.indexqualorig, s.scan.scanrelid as i32, col)] {
+        if keys.len() != 1 { return false; }
+        let Some(op) = keys.nth(0).as_op_expr() else { return false };
+        if op.inputcollid != 0 || op.opno != INT4_EQ || op.opfuncid != types_core::fmgr::F_INT4EQ || op.opretset
+            || op.opresulttype != types_core::BOOLOID || op.args.len() != 2
+            || !op.args.nth(0).as_var().is_some_and(|v| {
+                v.varno == varno && v.varattno == att && v.varlevelsup == 0 && v.vartype == INT4OID
+            }) || gravity_expr::nodes::func::expr_type(op.args.nth(1)) != INT4OID
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Every key of `indexqual` (`index_refusal` passed it for the plan) has a value in `params` of the type the plan was made
 /// for (`Value::get`): a kept probe's per-portal half of `index_refusal`'s "parameter" test (pkeep.rs).
 pub(super) fn params_fit(indexqual: &NodeList<'_>, params: &[ParamExternData]) -> bool {
@@ -229,6 +271,14 @@ impl<'m> Scan<'m> {
         self.next(mcx)
     }
 
+    // Even a strict NULL lookup must release the previous B-tree position.
+    // B-tree preprocess rejects this scan key before touching a leaf.
+    pub(super) fn seek_null_join_i32(&mut self, mcx: Mcx<'m>) -> PgResult<bool> {
+        self.keys[0].sk_flags = SK_ISNULL;
+        let result = self.seek_join_i32(mcx, 0);
+        self.keys[0].sk_flags = 0;
+        result
+    }
 
     /// The slot is of `heap`'s row type (its descriptor the relation's own): a kept scan serves only such a statement or
     /// portal (pkeep.rs: a relcache entry rebuilt since the scan was made has another descriptor).

@@ -9,7 +9,7 @@ use types_portal::params::ParamExternData;
 use types_rel::{NoLock, Relation, RELKIND_RELATION};
 use types_scan::sdir::ScanDirection;
 
-use super::{column, inner, probe, rel, scan_relation, select, small, Column, Driver, Inner, Shape};
+use super::{column, inner, ordered, probe, rel, scan_relation, select, small, Column, Driver, Inner, Shape};
 
 fn accepts(heap: &Relation<'_>, scan: &BaseScan<'_>) -> bool {
     if rel::table_refusal(heap).is_some() || heap.rd_rel.relkind != RELKIND_RELATION {
@@ -50,6 +50,7 @@ enum Reader<'m> {
         direction: ScanDirection,
     },
     Heap(PgBox<'m, small::Scan<'m>>),
+    Ordered(PgBox<'m, ordered::Scan<'m>>),
 }
 
 pub(super) struct Input<'m> {
@@ -76,6 +77,7 @@ impl<'m> Input<'m> {
                 if !accepts(&heap, &i.scan.scan) || select::relation_refusal(&heap, &index, i, ps, &mut ops)?.is_some() {
                     return Ok(None);
                 }
+                if s.ssi && !probe::ssi_index(&heap, &index, i.scan) { return Ok(None); }
                 // A missing inner key can force an unbounded walk before
                 // LIMIT. Keep a full index scan on the ordinary path unless
                 // the heap also passes the direct scan size guard.
@@ -83,6 +85,13 @@ impl<'m> Input<'m> {
                 let scan = probe::Scan::begin(mcx, &heap, &index, &i.scan.indexqual, ps, &ops, snapmgr::GetActiveSnapshot())?;
                 let direction = if i.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
                 (heap, Reader::Index { scan: Some(scan), _index: index, direction })
+            }
+            Driver::Heap(base, relid, None) if s.order.is_some() => {
+                let heap = table::table_open(mcx, *relid, NoLock)?;
+                if !accepts(&heap, base) { return Ok(None); }
+                let key = s.order.expect("checked ordered driver");
+                let Some(scan) = ordered::Scan::begin_key(mcx, &heap, key, s.count)? else { return Ok(None) };
+                (heap, Reader::Ordered(scan))
             }
             Driver::Heap(base, relid, filter) => {
                 let heap = table::table_open(mcx, *relid, NoLock)?;
@@ -104,7 +113,7 @@ impl<'m> Input<'m> {
         Ok(Some(input))
     }
 
-    pub(super) fn attach<'p>(mcx: Mcx<'m>, p: &'p PlannedStmt<'p>, node: Node<'p>, level: usize) -> PgResult<Option<Self>> {
+    pub(super) fn attach<'p>(mcx: Mcx<'m>, p: &'p PlannedStmt<'p>, node: Node<'p>, level: usize, ssi: bool) -> PgResult<Option<Self>> {
         let j = node.as_nest_loop().expect("checked nest loop");
         let inner = inner(p, j).expect("checked equality");
         let param = match inner {
@@ -128,7 +137,7 @@ impl<'m> Input<'m> {
         let i = select::Shape { scan, relid, lockmode, page: None };
         let heap = table::table_open(mcx, i.relid, NoLock)?;
         let index = indexam::index_open(mcx, i.scan.indexid, select::index_lockmode(&i))?;
-        if !accepts(&heap, &i.scan.scan) || !unique_key(&heap, &index, scan) {
+        if !accepts(&heap, &i.scan.scan) || !unique_key(&heap, &index, scan) || ssi && !probe::ssi_index(&heap, &index, scan) {
             return Ok(None);
         }
         let scan = probe::Scan::begin_join_i32(mcx, &heap, &index)?;
@@ -136,21 +145,33 @@ impl<'m> Input<'m> {
         Ok(Some(Self::new(mcx, heap, reader, Some(source), memo)))
     }
 
+    pub(super) fn collect_one(&mut self) -> PgResult<bool> {
+        let Reader::Ordered(scan) = &mut self.reader else { unreachable!("expected sorted driver") };
+        self.present = scan.collect_one()?;
+        Ok(self.present)
+    }
+
     pub(super) fn advance(&mut self) -> PgResult<bool> {
         self.present = match &mut self.reader {
             Reader::Heap(scan) => scan.next()?.is_some(),
+            Reader::Ordered(scan) => scan.next()?.is_some(),
             Reader::Index { scan, direction, .. } => scan.as_mut().expect("open scan").next_in(self.mcx, *direction)?,
         };
         Ok(self.present)
     }
 
-    pub(super) fn seek(&mut self, key: Option<i32>) -> PgResult<bool> {
+    pub(super) fn seek(&mut self, key: Option<i32>, ssi: bool) -> PgResult<bool> {
         if self.memo && key == self.last { return Ok(self.present); }
         self.last = key;
         self.present = match key {
             Some(key) => match &mut self.reader {
                 Reader::Index { scan, .. } => scan.as_mut().expect("open scan").seek_join_i32(self.mcx, key)?,
                 Reader::Heap(scan) => scan.seek(&self.heap, key)?,
+                Reader::Ordered(_) => unreachable!("only the driver can be ordered"),
+            },
+            None if ssi => match &mut self.reader {
+                Reader::Index { scan, .. } => scan.as_mut().expect("open scan").seek_null_join_i32(self.mcx)?,
+                Reader::Heap(_) | Reader::Ordered(_) => unreachable!("SSI lookup requires an index"),
             },
             None => false,
         };
@@ -161,6 +182,7 @@ impl<'m> Input<'m> {
         if !self.present { return (0, true); }
         let slot = match &mut self.reader {
             Reader::Heap(scan) => &mut scan.slot,
+            Reader::Ordered(scan) => scan.current(),
             Reader::Index { scan, .. } => &mut scan.as_mut().expect("open scan").slot,
         };
         let mut null = false;

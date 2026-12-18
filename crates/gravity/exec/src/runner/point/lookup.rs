@@ -14,7 +14,7 @@ use types_nodes::{CmdType, Node, NodeTag};
 use types_portal::params::ParamExternData;
 use types_rel::RELKIND_RELATION;
 
-use super::{out, probe, rel, select, small};
+use super::{ordered, out, probe, rel, select, small};
 
 mod builtin;
 mod input;
@@ -38,12 +38,22 @@ enum Driver<'p> {
 }
 
 pub(super) struct Shape<'p> {
+    pub(super) ssi: bool,
     pub tlist: &'p NodeList<'p>,
     root: Node<'p>,
     count: u16,
     driver: Driver<'p>,
+    order: Option<ordered::Key>,
+    // Input slots of a projection the planner postponed until after Sort.
+    sorted_slots: Option<&'p NodeList<'p>>,
     joins: usize,
     steps: usize,
+}
+
+impl Shape<'_> {
+    fn projects_before_sort(&self) -> bool {
+        self.order.is_some() && self.sorted_slots.is_none()
+    }
 }
 
 fn simple(n: Node<'_>) -> Option<()> {
@@ -206,12 +216,40 @@ fn inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>) -> Option<Inner<'p>> {
 
 pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Option<Shape<'p>> {
     let limit = p.planTree?;
-    let mut node = limit.as_limit()?.plan.lefttree?;
+    let output = limit.as_limit()?.plan.lefttree?;
+    let result = output.as_result();
+    let child = if let Some(r) = result {
+        simple(output)?;
+        if !r.plan.qual.is_nil() || r.resconstantqual.is_some() || r.plan.righttree.is_some() {
+            return None;
+        }
+        r.plan.lefttree?
+    } else {
+        output
+    };
+    let sorted = child.node_tag() == NodeTag::T_Sort;
+    let mut node = if sorted { child.as_sort()?.plan.lefttree? } else { child };
     let root = node;
-    let tlist = &root.as_nest_loop()?.join.plan.targetlist;
+    let cols = &root.as_nest_loop()?.join.plan.targetlist;
+    let (tlist, sorted_slots) = if let Some(r) = result {
+        // Every slot below Sort must be a reference. Skipping the losers
+        // must not suppress any projection that could throw or do work.
+        if !sorted || !vars(cols) {
+            return None;
+        }
+        (&r.plan.targetlist, Some(cols))
+    } else {
+        (cols, None)
+    };
+    let ssi = xact::IsolationIsSerializable();
+    if xact::IsolationUsesXactSnapshot() && !ssi
+        || ssi && (sorted || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery())
+    {
+        return None;
+    }
     if p.commandType != CmdType::CMD_SELECT || p.utilityStmt.is_some() || !p.canSetTag || p.hasReturning || p.hasModifyingCTE
         || !p.rowMarks.is_nil() || !p.subplans.is_nil() || !p.resultRelations.is_nil() || !p.partPruneInfos.is_nil()
-        || p.parallelModeNeeded || xact::IsolationUsesXactSnapshot() || snapmgr::HistoricSnapshotActive() || tlist.is_nil()
+        || p.parallelModeNeeded || snapmgr::HistoricSnapshotActive() || tlist.is_nil()
     {
         return None;
     }
@@ -219,11 +257,23 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     simple(limit)?;
     let mut joins = 0;
     while let Some(j) = node.as_nest_loop() {
+        // Sorting the driver first requires exactly one output per row.
+        // inner() also proves uniqueness and excludes post-join filters.
+        if sorted && j.join.jointype != JoinType::JOIN_LEFT {
+            return None;
+        }
         if joins == MAX_LOOKUPS || joins != 0 && !vars(&j.join.plan.targetlist) {
             return None;
         }
         simple(node)?;
-        inner(p, j)?;
+        let rhs = inner(p, j)?;
+        // No memo hits or heap readers. ExecNestLoop's inner_unique takes
+        // just the first visible match, in this exact scan direction.
+        if ssi && (joins >= 4 || j.join.jointype != JoinType::JOIN_LEFT ||
+            !matches!(rhs, Inner::Index { scan, memo: false, .. } if scan.indexorderdir == 1))
+        {
+            return None;
+        }
         joins += 1;
         node = j.join.plan.lefttree?;
     }
@@ -239,18 +289,28 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         }
         Driver::Index(select::Shape { scan: i, relid, lockmode, page })
     } else {
+        if ssi { return None; }
         let scan = &node.as_seq_scan()?.scan;
         if !vars(&scan.plan.targetlist) { return None; }
         let (relid, _) = scan_relation(p, scan)?;
         let filter = if scan.plan.qual.is_nil() { None } else { Some(small::filtered(scan, relid, count as u16)?) };
         Driver::Heap(scan, relid, filter)
     };
-    let mut s = Shape { tlist, root, count: count as u16, driver, joins, steps: 0 };
+    let order = if sorted {
+        if !matches!(driver, Driver::Heap(_, _, None)) { return None; }
+        Some(ordered::key(child, |v| {
+            let key = column(root, joins, v)?;
+            (key.input == 0).then_some(key.att)
+        })?)
+    } else {
+        None
+    };
+    let mut s = Shape { ssi, tlist, root, count: count as u16, driver, order, sorted_slots, joins, steps: 0 };
     let mut tape = project::Tape::count();
     for (i, t) in tlist.iter().enumerate() {
         let te = t.as_target_entry()?;
         if te.resjunk || te.resno as usize != i + 1 || te.resname.is_some_and(|n| n.len() >= gravity_program::program::NAME_LEN)
-            || out::cstring(te)
+            || out::cstring(te) || ssi && !probe::ssi_output(gravity_expr::nodes::func::expr_type(te.expr))
         {
             return None;
         }
@@ -265,12 +325,17 @@ pub(super) struct Scan<'m> {
     steps: PgVec<'m, project::Op<'static>>,
     calls: builtin::Calls<'m>,
     required: u32,
+    check_input: bool,
     pub remaining: u16,
     pub computed: bool,
+    ssi: bool,
 }
 
 impl<'m> Scan<'m> {
     pub(super) fn begin(mcx: Mcx<'m>, p: &'static PlannedStmt<'static>, s: &Shape<'static>, ps: &[ParamExternData]) -> PgResult<Option<Self>> {
+        if s.ssi && snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC {
+            return Ok(None);
+        }
         super::super::start_checks(p, gravity_program::Cmd::Select, mcx)?;
         let mut nodes = [s.root; MAX_LOOKUPS];
         let mut n = s.root;
@@ -281,18 +346,26 @@ impl<'m> Scan<'m> {
         let mut inputs = PgVec::new_in(mcx);
         inputs.try_reserve_exact(s.joins + 1)
             .map_err(|_| mcx.oom((s.joins + 1) * core::mem::size_of::<Input<'_>>()))?;
-        // A small driver counts its scan at begin. Check every inner
-        // first, so a decline cannot double-count the outer scan.
+        // In SSI the driver is always an index. Open all indexes in plan
+        // order, without touching any tuples. The ordinary path defers its
+        // potentially eager heap driver until after the inner checks.
+        if s.ssi {
+            let Some(driver) = Input::driver(mcx, s, ps, false)? else { return Ok(None) };
+            inputs.push(driver);
+        }
         let mut required = 0;
-        for &node in &nodes[..s.joins] {
+        for (i, &node) in nodes[..s.joins].iter().enumerate() {
+            let level = i + 1;
             if node.as_nest_loop().expect("checked join").join.jointype == JoinType::JOIN_INNER {
-                required |= 1u32 << (inputs.len() + 1);
+                required |= 1u32 << level;
             }
-            let Some(inner) = Input::attach(mcx, p, node, inputs.len() + 1)? else { return Ok(None) };
+            let Some(inner) = Input::attach(mcx, p, node, level, s.ssi)? else { return Ok(None) };
             inputs.push(inner);
         }
-        let Some(driver) = Input::driver(mcx, s, ps, required != 0)? else { return Ok(None) };
-        inputs.insert(0, driver);
+        if !s.ssi {
+            let Some(driver) = Input::driver(mcx, s, ps, required != 0)? else { return Ok(None) };
+            inputs.insert(0, driver);
+        }
         super::super::start_gates::plan_gates(p, None)?;
         let mut steps = project::make(mcx, s)?;
         let mut calls = builtin::Calls::new(mcx);
@@ -311,20 +384,41 @@ impl<'m> Scan<'m> {
                 _ => {}
             }
         }
-        Ok(Some(Self { inputs, steps, calls, computed, required, remaining: s.count }))
+        let check_input = s.projects_before_sort() && computed;
+        Ok(Some(Self { inputs, steps, calls, computed, required, check_input, remaining: s.count, ssi: s.ssi }))
+    }
+
+    fn lookup(&mut self) -> PgResult<bool> {
+        for i in 1..self.inputs.len() {
+            let k = self.inputs[i].source.expect("parameterized index");
+            let (d, null) = self.inputs[k.input].read(k.att);
+            let matched = self.inputs[i].seek((!null).then(|| Datum::from_u64(d).as_i32()), self.ssi)?;
+            if !matched && self.required & (1 << i) != 0 { return Ok(false); }
+        }
+        Ok(true)
     }
 
     pub(super) fn next(&mut self, row: Mcx<'_>, values: &mut PgVec<'_, u64>, nulls: &mut PgVec<'_, u8>) -> PgResult<bool> {
-        'outer: loop {
+        if self.check_input {
+            // A Sort above the joins must still raise errors on non-winning
+            // rows. Validate in heap order and replay only the winning keys.
+            // The projection is deterministic, under the same portal snapshot.
+            let mut scratch = super::portal::page_row_context();
+            while self.inputs[0].collect_one()? {
+                cancelpoll::interrupts::check()?;
+                let matched = self.lookup()?;
+                debug_assert!(matched);
+                project::execute(&mut self.inputs, &self.steps, &mut self.calls, scratch.mcx(), values, nulls)?;
+                values.clear();
+                nulls.clear();
+                scratch.reset();
+            }
+            self.check_input = false;
+        }
+        loop {
             cancelpoll::interrupts::check()?;
             if self.remaining == 0 || !self.inputs[0].advance()? { return Ok(false); }
-            for i in 1..self.inputs.len() {
-                let k = self.inputs[i].source.expect("parameterized index");
-                let (d, null) = self.inputs[k.input].read(k.att);
-                let matched = self.inputs[i].seek((!null).then(|| Datum::from_u64(d).as_i32()))?;
-                if !matched && self.required & (1 << i) != 0 { continue 'outer; }
-            }
-            break;
+            if self.lookup()? { break; }
         }
         project::execute(&mut self.inputs, &self.steps, &mut self.calls, row, values, nulls)?;
         self.remaining -= 1;

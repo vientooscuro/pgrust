@@ -20,7 +20,10 @@ pub(super) fn supported(f: &FuncExpr<'_>) -> bool {
             (2024, DATEOID, TIMESTAMPOID)
             | (1178, TIMESTAMPTZOID, DATEOID)
             | (870, TEXTOID, TEXTOID)
-            | (1740, INT4OID, NUMERICOID));
+            | (1740, INT4OID, NUMERICOID)
+            | (1174, DATEOID, TIMESTAMPTZOID)
+            | (317, FLOAT8OID, INT4OID)
+            | (1743, FLOAT8OID, NUMERICOID));
     }
     let second = expr_type(f.args.nth(1));
     // date_part(text,date) is a SQL wrapper, unlike the variants below.

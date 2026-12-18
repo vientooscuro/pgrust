@@ -148,6 +148,7 @@ enum What {
     Empty(&'static NodeList<'static>),
     NoFrom(&'static NodeList<'static>),
     Probe(Shape<'static>),
+    SerializableProbe(Shape<'static>, u16),
     Heap(small::Shape<'static>),
     Ordered(ordered::Shape<'static>),
     OneJoin(one_join::Shape<'static>),
@@ -205,6 +206,28 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
                 declined(why);
                 None
             }
+            Verdict::Take(s) if xact::IsolationIsSerializable() => {
+                if xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery() || snapmgr::HistoricSnapshotActive() {
+                    return None;
+                }
+                let root = pstmt.planTree?;
+                let limit = &root.as_limit()?.plan;
+                let scan = &s.scan.scan.plan;
+                if !pstmt.partPruneInfos.is_nil() || pstmt.rtable.nth(0).as_range_tbl_entry()?.security_barrier
+                    || scan.parallel_aware || scan.async_capable || limit.parallel_aware || limit.async_capable
+                    || !matches!(s.scan.indexorderdir, 1 | -1) || !s.scan.indexorderbyorig.is_nil() || !s.scan.indexorderbyops.is_nil()
+                {
+                    return None;
+                }
+                let count = match s.page {
+                    Some(n) => n,
+                    None => {
+                        let (_, n @ 1..=256) = select::fixed_limit(root, ps)? else { return None };
+                        n as u16
+                    }
+                };
+                Some(What::SerializableProbe(s, count))
+            }
             Verdict::Take(s) => Some(What::Probe(s)),
         },
     });
@@ -223,7 +246,8 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     let why = runtime_refusal(elog::config::where_to_send_output())
         .or_else(|| types_portal::params::defers_to_evaluation(params).then_some("params fetched at evaluation"))
         .or_else(|| LIVE.with(|l| l.borrow().is_some()).then_some("a point portal is live"))
-        .or_else(|| (!matches!(what, What::NoFrom(_)) && xact::IsolationIsSerializable()).then_some("serializable"));
+        .or_else(|| (xact::IsolationIsSerializable() && !matches!(what, What::NoFrom(_) | What::SerializableProbe(..))
+            && !matches!(&what, What::Lookup(s) if s.ssi)).then_some("serializable"));
     if let Some(why) = why {
         // `strict` raises where S0a's hook A would have built the plan (a FROM-less SELECT); S1x serves the planner's
         // own plan, so its decline is a word in the log in every mode, as S1's
@@ -370,7 +394,9 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
         let r = McxOwned::<BoundTy>::try_new(ctx, |mcx| match what {
             What::Empty(tlist) => open_empty(mcx, pstmt, tlist),
             What::NoFrom(tlist) => build(mcx, pstmt, tlist, params),
-            What::Probe(s) => build_probe(mcx, pstmt, &s, params, page),
+            What::Probe(s) => build_probe(mcx, pstmt, &s, params, page, None),
+            // No parked scan or layout. The AM owns SIREADs and conflict checks.
+            What::SerializableProbe(s, count) => build_probe(mcx, pstmt, &s, params, None, Some(count)),
             What::Heap(s) => build_heap(mcx, pstmt, &s, params, page),
             What::Ordered(s) => build_ordered(mcx, pstmt, &s, page),
             What::Lookup(s) => match with_params(params, |ps| lookup::Scan::begin(mcx, pstmt, &s, ps))? {
@@ -521,16 +547,34 @@ fn build<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, tlist: &'static
     Ok(Bound { body: Body::NoFrom(states), cols: Columns::New(cols) })
 }
 
+fn ssi_projection(s: &Shape<'_>, heap: &Relation<'_>) -> bool {
+    s.scan.scan.plan.targetlist.iter().all(|entry| entry.as_target_entry().is_some_and(|te| {
+        if let Some(v) = te.expr.as_var() {
+            v.varattno > 0 && probe::ssi_output(v.vartype)
+                && heap.rd_att.attrs.get(v.varattno as usize - 1).is_some_and(|a| {
+                    !a.attisdropped && a.atttypid == v.vartype && a.atttypmod == v.vartypmod && a.attcollation == v.varcollid
+                })
+        } else {
+            te.expr.as_const().is_some_and(|c| probe::ssi_output(c.consttype))
+        }
+    }))
+}
+
 /// S1x: ExecutorStart's part for the probe in the portal's context: the permission checks, the table opened
 /// (ExecGetRangeTableRelation: AcquireExecutorLocks holds its lock) and the index (ExecInitIndexScan's index_open,
 /// `select::index_lockmode`), S1's tests of them under the portal's parameters, the keys' EXECUTE gates
 /// (`probe::key_gates`, D4541), the out columns, then the scan begun under
 /// the portal's snapshot (the active one, `open` pushed it: es_snapshot) with its keys given to the AM (ExecInitIndexScan's index_rescan; a generic plan's parameter keys
 /// are ExecReScanIndexScan's at the first fetch, with nothing between to tell them apart).
-fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape<'static>, params: ParamListHandle, page: Option<pkeep::PageKey>) -> PgResult<Bound<'m>> {
+fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape<'static>, params: ParamListHandle, page: Option<pkeep::PageKey>, ssi_limit: Option<u16>) -> PgResult<Bound<'m>> {
     super::super::start_checks(pstmt, Cmd::Select, mcx)?;
     let heap = table::table_open(mcx, s.relid, NoLock)?;
     let index = indexam::index_open(mcx, s.scan.indexid, select::index_lockmode(s))?;
+    if ssi_limit.is_some() && (snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC
+        || !probe::ssi_index(&heap, &index, s.scan) || !ssi_projection(s, &heap))
+    {
+        return Ok(Bound { body: Body::Declined("serializable index"), cols: Columns::New(PgVec::new_in(mcx)) });
+    }
     let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
     let begun = with_params(params, |ps| match select::relation_refusal(&heap, &index, s, ps, &mut ops)? {
         Some(why) => Ok(Err(why)),
@@ -552,9 +596,12 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
             return Err(e);
         }
     };
-    let direction = if s.page.is_some() && s.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
+    // Keep Shape.page unset for equality probes until after key validation.
+    // Under SSI even the fetch after a unique hit might visit another version.
+    let remaining = ssi_limit.or(s.page);
+    let direction = if remaining.is_some() && s.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
     let source = Some(Source::Index { scan, direction, _index: index });
-    Ok(Bound { body: Body::Probe(Probe { tlist, source, page: s.page, projection, _heap: heap }), cols })
+    Ok(Bound { body: Body::Probe(Probe { tlist, source, page: remaining, projection, _heap: heap }), cols })
 }
 
 fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>, page: Option<pkeep::PageKey>) -> PgResult<(Columns<'m>, Projection)> {
@@ -641,7 +688,7 @@ pub(in crate::runner) fn step(portal: &Portal<'static>, token: u64, max_rows: i6
     Ok(Some(at_end.then(|| gravity_wire::completion(Cmd::Select, rows))))
 }
 
-fn page_row_context() -> mcx::MemoryContext {
+pub(super) fn page_row_context() -> mcx::MemoryContext {
     let row = mcx::MemoryContext::new_bump("GravityPageRow");
     row.set_owner(memledger::charge::context().0);
     row

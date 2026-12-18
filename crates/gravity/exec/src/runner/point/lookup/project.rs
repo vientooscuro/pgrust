@@ -69,6 +69,12 @@ impl<'p> Tape<'_, '_, 'p> {
         }
         let child = depth + 1;
         if let Some(v) = n.as_var() {
+            let v = if let Some(cols) = s.sorted_slots {
+                if v.varno != super::OUTER_VAR { return None; }
+                super::slot(cols, v)?
+            } else {
+                v
+            };
             self.emit(Op::Read(column(s.root, s.joins, v)?));
         } else if let Some(c) = n.as_const() {
             self.emit(Op::Constant(c.constvalue.as_u64(), c.constisnull));
@@ -138,39 +144,52 @@ impl<'p> Tape<'_, '_, 'p> {
         } else if let Some(io) = n.as_coerce_via_io() {
             if io.resulttype != TEXTOID { return None; }
             let f = builtin::text_output(expr_type(io.arg))?;
+            if s.projects_before_sort() && !matches!(f, 39 | 43 | 461) { return None; }
             self.lower(s, io.arg, child)?;
             self.emit(Op::AsText(f));
         } else if let Some(f) = n.as_func_expr() {
-            if !builtin::supported(f) { return None; }
+            if s.projects_before_sort() || !builtin::supported(f) { return None; }
             for arg in f.args.iter() {
                 self.lower(s, arg, child)?;
             }
             self.emit(Op::Call(f.funcid, f.inputcollid, f.args.len() as u8, 0));
         } else if let Some(a) = n.as_scalar_array_op_expr() {
-            if !builtin::supports_any(a) { return None; }
+            if s.projects_before_sort() || !builtin::supports_any(a) { return None; }
             self.lower(s, a.args.nth(0), child)?;
             self.emit(Op::Any(a, 0));
         } else if n.node_tag() == NodeTag::T_OpExpr {
             let op = n.as_op_expr()?;
             if op.opretset || op.args.len() != 2 { return None; }
+            // Replay may span portal executions. Exclude operators relying
+            // on session state, callbacks or locale-specific behavior.
+            if s.projects_before_sort() && !matches!(op.opfuncid, 1258 | 65 | 144 | 66 | 149 | 147 | 150 | 141 | 181) {
+                return None;
+            }
             // Strict built-ins with no SQL callbacks. Use the original
             // operator function and collation, also for nondeterministic text.
-            let ty = match (op.opno, op.opfuncid, op.opresulttype) {
+            let left = match (op.opno, op.opfuncid, op.opresulttype) {
                 (654, 1258, TEXTOID) | (98, 67, BOOLOID) | (531, 157, BOOLOID) | (1209, 850, BOOLOID) => TEXTOID,
-                (1322, 1154, BOOLOID) | (1328, 1188, INTERVALOID) => TIMESTAMPTZOID,
+                (1322, 1154, BOOLOID) | (1325, 1156, BOOLOID) | (1328, 1188, INTERVALOID)
+                | (1327, 1189, TIMESTAMPTZOID) => TIMESTAMPTZOID,
+                (1332, 1164, BOOLOID) => INTERVALOID,
                 (1096, 1088, BOOLOID) => DATEOID,
-                (1761, 1727, NUMERICOID) => NUMERICOID,
-                (555, 181, INT4OID) | (96, 65, BOOLOID) | (518, 144, BOOLOID) | (97, 66, BOOLOID) | (523, 149, BOOLOID)
+                (1761, 1727, NUMERICOID) | (1760, 1726, NUMERICOID) => NUMERICOID,
+                (514, 141, INT4OID) | (555, 181, INT4OID) | (96, 65, BOOLOID) | (518, 144, BOOLOID) | (97, 66, BOOLOID) | (523, 149, BOOLOID)
                 | (521, 147, BOOLOID) | (525, 150, BOOLOID) => INT4OID,
-                (670, 293, BOOLOID) | (672, 295, BOOLOID) | (673, 296, BOOLOID)
+                (591, 218, types_core::FLOAT8OID) | (670, 293, BOOLOID) | (672, 295, BOOLOID) | (673, 296, BOOLOID)
                 | (674, 297, BOOLOID) | (675, 298, BOOLOID) => types_core::FLOAT8OID,
                 _ => return None,
             };
-            for arg in op.args.iter() {
+            let right = if op.opfuncid == 1189 { INTERVALOID } else { left };
+            for (arg, ty) in op.args.iter().zip([left, right]) {
                 if expr_type(arg) != ty { return None; }
                 self.lower(s, arg, child)?;
             }
-            self.emit(Op::StrictBinary(op.opfuncid, op.inputcollid));
+            if matches!(op.opfuncid, 141 | 218 | 1189 | 1156 | 1164 | 1726) {
+                self.emit(Op::Call(op.opfuncid, op.inputcollid, 2, 0));
+            } else {
+                self.emit(Op::StrictBinary(op.opfuncid, op.inputcollid));
+            }
         } else {
             return None;
         }
