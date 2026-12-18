@@ -45,7 +45,7 @@ fn cmp_word(em: &mut Em<'_, '_, '_>, c: IntCond, x: Value, k: i64) -> Value {
     em.b.conv(ConvOp::Zext, Type::I64, b)
 }
 
-/// The fused form of a compare site, or `None` for the site's own road.
+/// The fused form of a call, or `None` to keep the original site.
 pub(super) fn fused(em: &mut Em<'_, '_, '_>, site: SiteId) -> Result<Option<Lowered>, EmitError> {
     let call = &em.p.sites[site.0 as usize];
     if call.nargs == 1 {
@@ -57,6 +57,12 @@ pub(super) fn fused(em: &mut Em<'_, '_, '_>, site: SiteId) -> Result<Option<Lowe
         return Ok(None);
     }
     let (k0, k1) = (em.p.kids[call.args.start as usize], em.p.kids[call.args.start as usize + 1]);
+    // timestamp[tz] + interval and timestamp[tz] - interval.
+    if matches!(call.funcid, 1189 | 1190 | 2032 | 2033) {
+        if let Some(us) = duration(em, k1, matches!(call.funcid, 1190 | 2033)) {
+            return shift_timestamp(em, k0, us).map(Some);
+        }
+    }
     if let Some(&(_, c)) = NUMERIC_CMP.iter().find(|(o, _)| *o == call.funcid) {
         for (x, k, c) in [(k0, k1, c), (k1, k0, flip(c))] {
             if let (Some((form, ts, _)), Some(k)) = (extract_form(em, x), integral_numeric(em, k)) {
@@ -72,6 +78,54 @@ pub(super) fn fused(em: &mut Em<'_, '_, '_>, site: SiteId) -> Result<Option<Lowe
         }
     }
     Ok(None)
+}
+
+// Only the time field is elapsed microseconds. Calendar days and months
+// (also the infinity sentinels) keep their time-zone-aware implementation.
+// Reading through with_const_bytes keys the compiled code on this image.
+fn duration(em: &Em<'_, '_, '_>, id: NodeId, subtract: bool) -> Option<i64> {
+    let ExprNode::Const(c) = &em.p.nodes[id.0 as usize] else { return None };
+    if c.typ != INTERVALOID || c.is_null() || c.byval || c.typlen != 16 {
+        return None;
+    }
+    crate::percode::with_const_bytes(c, &mut |bytes| {
+        if bytes[8..] != [0; 8] {
+            return None;
+        }
+        let us = i64::from_ne_bytes(bytes[..8].try_into().ok()?);
+        if subtract { us.checked_neg() } else { Some(us) }
+    })
+}
+
+fn shift_timestamp(em: &mut Em<'_, '_, '_>, id: NodeId, us: i64) -> Result<Lowered, EmitError> {
+    fires::fire("expr.timestamp.shift");
+    let ts = em.node(id)?;
+    if us == 0 {
+        return Ok(ts);
+    }
+    // Check the input against the shifted boundary. Both bounds fit for
+    // every signed duration, even when the addition itself would wrap.
+    let (cmp, bound) = if us > 0 {
+        (IntCond::Sge, adt_timestamp::END_TIMESTAMP - us)
+    } else {
+        (IntCond::Slt, adt_timestamp::MIN_TIMESTAMP - us)
+    };
+    let bound = em.b.iconst(Type::I64, bound);
+    let out = em.b.icmp(cmp, ts.value, bound);
+    let lo = em.b.iconst(Type::I64, adt_timestamp::DT_NOBEGIN);
+    let hi = em.b.iconst(Type::I64, adt_timestamp::DT_NOEND);
+    let low = em.b.icmp(IntCond::Eq, ts.value, lo);
+    let high = em.b.icmp(IntCond::Eq, ts.value, hi);
+    let inf = em.or(low, high);
+    let finite = em.not(inf);
+    let live = em.and(finite, ts.valid);
+    let bad = em.and(out, live);
+    let range = super::prim::raise(em.b, bad, gravity_abi::status::raise::TS_RANGE);
+    let err = em.first(ts.err, range);
+    let shift = em.b.iconst(Type::I64, us);
+    let added = em.b.int_bin(IntBinOp::Add, ts.value, shift);
+    let value = em.b.select(inf, ts.value, added);
+    Ok(Lowered { value, valid: ts.valid, err })
 }
 
 /// `extract_timestamp(unit, ts)` / `extract_date(unit, d)` with a unit the integer field form serves: the form, the
