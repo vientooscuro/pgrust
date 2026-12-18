@@ -487,17 +487,17 @@ pub(crate) fn load_word(b: &mut FunctionBuilder<'_>, p: Value, w: u8) -> Value {
 }
 
 /// As in types_tuple::varatt, the short flag is also the external marker.
-pub(crate) fn is_short(b: &mut FunctionBuilder<'_>, header: Value) -> Value {
-    let mask = b.iconst(Type::I64, if cfg!(target_endian = "little") { 1 } else { 0x80 });
-    let bit = b.int_bin(IntBinOp::And, header, mask);
+pub(crate) fn short_header(b: &mut FunctionBuilder<'_>, header: Value) -> (Value, Value) {
+    let marker = b.iconst(Type::I64, if cfg!(target_endian = "little") { 1 } else { 0x80 });
+    let bit = b.int_bin(IntBinOp::And, header, marker);
     let zero = b.iconst(Type::I64, 0);
-    b.icmp(IntCond::Ne, bit, zero)
+    (b.icmp(IntCond::Ne, bit, zero), marker)
 }
 
-pub(crate) fn short_len(b: &mut FunctionBuilder<'_>, header: Value) -> Value {
-    let (op, imm) = if cfg!(target_endian = "little") { (IntBinOp::Ushr, 1) } else { (IntBinOp::And, 0x7f) };
-    let arg = b.iconst(Type::I64, imm);
-    b.int_bin(op, header, arg)
+/// Only on the short branch, where the marker bit is known to be set.
+pub(crate) fn short_len(b: &mut FunctionBuilder<'_>, header: Value, marker: Value) -> Value {
+    let op = if cfg!(target_endian = "little") { IntBinOp::Ushr } else { IntBinOp::Xor };
+    b.int_bin(op, header, marker)
 }
 
 /// The offset past a present varlena and its header address
@@ -527,7 +527,7 @@ pub(crate) fn step_varlena(b: &mut FunctionBuilder<'_>, data: Value, off: Off, a
         let args = b.block_params(header);
         (args[0], args[1], args[2])
     };
-    let short = is_short(b, hb);
+    let (short, marker) = short_header(b, hb);
     let l_1b = b.create_block(&[]);
     let l_4b = b.create_block(&[]);
     let l_ext = b.create_block(&[]);
@@ -537,7 +537,7 @@ pub(crate) fn step_varlena(b: &mut FunctionBuilder<'_>, data: Value, off: Off, a
     b.switch_to(l_1b);
     // Empty text can end on the last byte of a page. Only an external
     // datum is known to have a tag following a one-byte header.
-    let len_1 = short_len(b, hb);
+    let len_1 = short_len(b, hb, marker);
     let external = b.icmp(IntCond::Eq, len_1, zero);
     b.cond_br(external, (l_ext, &[]), (l_join, &[len_1]));
     b.switch_to(l_ext);

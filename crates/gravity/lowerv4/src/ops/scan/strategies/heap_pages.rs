@@ -34,7 +34,7 @@ use gravity_kernels::host_abi as abi;
 use gravity_program::{Home, LaneId as SiteLane, Pipeline, Rep, SiteDesc, Until};
 use mcx::{CollectIn, GrowIn, Mcx, PgBox, PgVec};
 
-use crate::ops::scan::heap::{add_off, align_off, as_value, is_short, load_word, push_ctid, push_tableoid, set_rel, short_len, step_varlena, tid_image, Off, HEAP_HASNULL, LP_OFF_MASK, PAGE_HEADER, T_BITS, T_HOFF};
+use crate::ops::scan::heap::{add_off, align_off, as_value, load_word, push_ctid, push_tableoid, set_rel, short_header, short_len, step_varlena, tid_image, Off, HEAP_HASNULL, LP_OFF_MASK, PAGE_HEADER, T_BITS, T_HOFF};
 use crate::cell::{At, Cell, CellHome, CellLife, Nullable, Row};
 use crate::face::source::{Locator, ReadPlan, SourceMech, WinConds};
 use crate::frame::env::Env;
@@ -354,11 +354,11 @@ impl<'g> PagesMech<'g> {
                     let o = as_value(b, off);
                     let p = b.ptr_add(data, o, 1, 0);
                     let hb = b.load_zext(Type::I8, p, 0);
-                    let short_header = is_short(b, hb);
+                    let (short, marker) = short_header(b, hb);
                     let l_next = b.create_block(&[]);
-                    b.cond_br(short_header, (l_next, &[]), (l_full, &[]));
+                    b.cond_br(short, (l_next, &[]), (l_full, &[]));
                     b.switch_to(l_next);
-                    let len = short_len(b, hb);
+                    let len = short_len(b, hb, marker);
                     least = Some(least.map_or(len, |m| b.int_bin(IntBinOp::Umin, m, len)));
                     if read {
                         out.push_in(b.conv(ConvOp::PtrToInt, Type::I64, p));
