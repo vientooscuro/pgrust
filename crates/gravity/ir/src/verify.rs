@@ -136,7 +136,7 @@ fn verify_function_structure(f: &Function, m: Mcx<'_>) -> Result<(), String> { /
 /// branches there). Within a block the definition must come first (block
 /// parameters are defined at the top). A use of a value nothing defines is
 /// named, never a panic. Flat tables throughout (successors, predecessors,
-/// the dominator tree as preorder intervals): one query per use is two
+/// dominator subtree intervals): one query per use is two
 /// compares, and the only allocations are a handful of vectors per function.
 fn verify_function_dominance(f: &Function, m: Mcx<'_>) -> Result<(), String> { // alloc: Cold
     const NONE: u32 = u32::MAX;
@@ -250,51 +250,11 @@ fn verify_function_dominance(f: &Function, m: Mcx<'_>) -> Result<(), String> { /
             }
         }
     }
-    // The dominator tree as preorder intervals: a dominates b iff
-    // pre[a] <= pre[b] < pre[a] + size[a] (RPO positions throughout).
-    let mut kstart = filled(m, 0u32, n + 1);
-    for b in 1..n {
-        kstart[idom[b] as usize + 1] += 1;
-    }
-    for i in 0..n {
-        kstart[i + 1] += kstart[i];
-    }
-    let mut kids = filled(m, 0u32, n.saturating_sub(1));
-    {
-        let mut fill = PgVec::with_capacity_in(n + 1, m);
-        fill.extend_from_slice(&kstart);
-        for b in 1..n {
-            let d = idom[b] as usize;
-            kids[fill[d] as usize] = b as u32;
-            fill[d] += 1;
-        }
-    }
-    let mut pre = filled(m, 0u32, n);
-    let mut size = filled(m, 1u32, n);
-    {
-        let mut next = 0u32;
-        let mut stack: PgVec<'_, (u32, u32)> = PgVec::with_capacity_in(n, m);
-        if n > 0 {
-            pre[0] = 0;
-            next = 1;
-            stack.push((0, kstart[0]));
-        }
-        while let Some(top) = stack.last_mut() {
-            let (b, i) = *top;
-            if i < kstart[b as usize + 1] {
-                top.1 += 1;
-                let c = kids[i as usize];
-                pre[c as usize] = next;
-                next += 1;
-                stack.push((c, kstart[c as usize]));
-            } else {
-                stack.pop();
-                if let Some(parent) = stack.last() {
-                    size[parent.0 as usize] += size[b as usize];
-                }
-            }
-        }
-    }
+    // The entry is reachable. Both buffers are dead after the idom fixed point.
+    let mut pre = idom;
+    let mut size = pstart;
+    size.truncate(n);
+    dominance_intervals(&mut pre, &mut size);
     let check = |v: Value, block: u32, position: u32, what: Site| -> Result<(), String> { // alloc: Cold
         let (db, dp) = if v.index() < nv { def[v.index()] } else { (NONE, 0) };
         if db == NONE {
@@ -337,6 +297,57 @@ fn verify_function_dominance(f: &Function, m: Mcx<'_>) -> Result<(), String> { /
         }
     }
     Ok(())
+}
+
+/// Convert immediate dominators in reverse postorder into subtree intervals.
+/// Every strict dominator also lies on the DFS path to its descendant, so its
+/// RPO index is smaller. Count descendants bottom up, then give each child a
+/// contiguous range from the right of its parent's remaining range. The
+/// parent's final position is its own preorder number. Sibling order is immaterial.
+fn dominance_intervals(pre: &mut [u32], size: &mut [u32]) {
+    let n = pre.len();
+    size.fill(1);
+    for b in (1..n).rev() {
+        let parent = pre[b] as usize;
+        debug_assert!(parent < b);
+        size[parent] += size[b];
+    }
+    pre[0] = (n - 1) as u32;
+    for b in 1..n {
+        let parent = pre[b] as usize;
+        pre[b] = pre[parent];
+        pre[parent] -= size[b];
+    }
+}
+
+#[test]
+fn dominance_intervals_match_every_parent_chain() {
+    // Each non-root node in RPO can choose any earlier node as its parent.
+    const N: usize = 8;
+    for mut tree in 0..(1..N).product::<usize>() {
+        let mut parent = [0u32; N];
+        for b in 1..N {
+            parent[b] = (tree % b) as u32;
+            tree /= b;
+        }
+        let mut pre = parent;
+        let mut size = [0; N];
+        dominance_intervals(&mut pre, &mut size);
+        for b in 0..N {
+            let mut ancestor = [false; N];
+            let mut at = b;
+            loop {
+                ancestor[at] = true;
+                if at == 0 {
+                    break;
+                }
+                at = parent[at] as usize;
+            }
+            for a in 0..N {
+                assert_eq!(pre[a] <= pre[b] && pre[b] < pre[a] + size[a], ancestor[a]);
+            }
+        }
+    }
 }
 
 /// The check on every program a lowerer emits (`gravity_pipeline_lower`,
