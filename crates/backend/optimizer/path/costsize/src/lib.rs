@@ -1581,6 +1581,33 @@ pub fn expression_returns_set_rows(run: &PlannerRun<'_>, clause: Node<'_>) -> Pg
     Ok(1.0)
 }
 
+// Correlation describes the order of the fetched TIDs. It does not
+// make the heap pages contiguous when membership in a partial index is
+// decided on other columns and the path scans the entire index.
+fn dispersed_partial_scan(run: &PlannerRun<'_>, rel: RelId, path_id: PathId) -> PgResult<bool> {
+    use types_tuple::htup::FirstLowInvalidHeapAttributeNumber as FIRST;
+    let PathNode::IndexPath(ip) = run.root.path(path_id) else {
+        return Ok(false);
+    };
+    let index = ip.indexinfo.as_ref().expect("cost_index indexinfo");
+    if !index.predOK.get()
+        || !ip.path.pathkeys.is_empty() || ip.path.param_info.is_some()
+        || index.relam != types_core::BTREE_AM_OID || !index.amhasgetbitmap
+        || !index.indexprs.is_empty() || index.nkeycolumns <= 0
+        || run.root.limit_tuples > 0.0 || (run.root.tuple_fraction > 0.0 && !run.parse().hasAggs)
+    {
+        return Ok(false);
+    }
+    let varno = run.root.rel(rel).relid as i32;
+    let mut attrs = types_nodes::Bitmapset::empty();
+    for &pred in index.indpred {
+        vars::pull_varattnos(run.mcx, *run.root.expr_node(pred), varno, &mut attrs)?;
+    }
+    Ok(!attrs.is_empty() && !attrs.is_member(-FIRST)
+        && index.indexkeys.iter().take(index.nkeycolumns as usize)
+            .all(|&key| key > 0 && !attrs.is_member(key - FIRST)))
+}
+
 // cost_index (costsize.c).
 pub fn cost_index(
     run: &mut PlannerRun<'_>,
@@ -1588,7 +1615,7 @@ pub fn cost_index(
     loop_count: f64,
     partial_path: bool,
 ) -> PgResult<()> {
-    let (baserel_id, indexonly, index_total_pages, mut cond_sources) = {
+    let (baserel_id, indexonly, index_total_pages, unbounded_partial, mut cond_sources) = {
         let PathNode::IndexPath(ip) = run.root.path(path_id) else {
             panic!("cost_index: not an IndexPath")
         };
@@ -1601,6 +1628,7 @@ pub fn cost_index(
             index.rel.expect("index rel set"),
             ip.path.pathtype == tag16(NodeTag::T_IndexOnlyScan),
             index.pages,
+            !index.indpred.is_empty() && ip.indexclauses.is_empty(),
             sources,
         )
     };
@@ -1707,6 +1735,13 @@ pub fn cost_index(
         pages_fetched = (am.index_selectivity * baserel_pages as f64).ceil();
         if indexonly {
             pages_fetched = (pages_fetched * (1.0 - baserel_allvisfrac)).ceil();
+        } else if unbounded_partial && !partial_path && !qpquals.is_empty()
+            && am.index_correlation != 0.0
+            && rand_heap_pages > pages_fetched && dispersed_partial_scan(run, baserel_id, path_id)?
+        {
+            // Use the distinct-page estimate from the random case, capped
+            // at one visit per page. Ordered visits retain sequential cost.
+            pages_fetched = rand_heap_pages.min(baserel_pages as f64);
         }
         let min_io_cost =
             fused::index_min_io_cost(pages_fetched, spc_random_page_cost, spc_seq_page_cost);
