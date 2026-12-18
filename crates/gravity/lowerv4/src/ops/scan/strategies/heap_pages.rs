@@ -26,6 +26,8 @@ use core::cell::{Cell as Once, RefCell};
 
 use gravity_abi::ctx::{lane, site_off};
 use gravity_abi::site::site;
+mod date_guard;
+
 use gravity_abi::BreakerKind;
 use gravity_decompose::{Op, Source};
 use gravity_ir::builder::{FunctionBuilder, ProgramBuilder};
@@ -99,6 +101,7 @@ struct PWin<'g> {
 }
 
 pub(crate) struct PagesMech<'g> {
+    day_gate: Option<date_guard::Gate>,
     cols: PgVec<'g, PageCol>,
     walk: PgVec<'g, Att>,
     /// decode.late: the leading filter ops (0: every cell at the row's start), the walk's length they read and the `cols`
@@ -219,7 +222,10 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, s: &SiteDesc, relid: u32, 
     let (late_at, early) = late_split(px, k).filter(|&(_, e)| cols.iter().any(|c| c.attno as usize > e) && late_walk(e)).unwrap_or((0, walk.len()));
     let first = all.iter().copied().filter(|&x| cols[x].attno as usize <= early).collect_in(mcx);
     let rest = all.iter().copied().filter(|&x| cols[x].attno as usize > early).collect_in(mcx);
-    Some(mcx::pg_box_dyn!(mcx, PagesMech { cols, walk, late_at, early, all, first, rest, mcx, early_fast: Once::new(false), early_off: Once::new(Off::K(0)), last_fast: Once::new(false), natts, node, off, ctid, set, tableoid, reverse, hosts: Once::new(None), win: RefCell::new(None) } => dyn SourceMech + 'g))
+    let day_gate = if late_at == 0 && !ctid && !set && !tableoid {
+        date_guard::plan(px, k, &walk[..], &cols[..])
+    } else { None };
+    Some(mcx::pg_box_dyn!(mcx, PagesMech { day_gate, cols, walk, late_at, early, all, first, rest, mcx, early_fast: Once::new(false), early_off: Once::new(Off::K(0)), last_fast: Once::new(false), natts, node, off, ctid, set, tableoid, reverse, hosts: Once::new(None), win: RefCell::new(None) } => dyn SourceMech + 'g))
 }
 
 /// decode.late: pipeline `k`'s leading filter ops and the last attribute their quals read, when every column they read is
@@ -428,16 +434,20 @@ impl<'g> PagesMech<'g> {
     /// A tuple with a null bitmap: attribute a is present when bit a - 1 of `t_bits` is set; a present attribute sits at
     /// the running offset aligned to its length and advances it; an absent one is NULL (v2 `deform`'s null walk). Returns
     /// `(word, null)` per read column.
-    fn null_walk(&self, b: &mut FunctionBuilder<'_>, env: &Env, tup: Value, hoff: Value, p: Part<'_>) -> (PgVec<'g, (Value, Value)>, Value) {
+    fn null_walk(&self, b: &mut FunctionBuilder<'_>, env: &Env, tup: Value, hoff: Value, p: Part<'_>, rejected: Block) -> (PgVec<'g, (Value, Value)>, Value) {
         let data = b.ptr_add(tup, hoff, 1, 0);
         let mut off = match p.off {
             Off::K(0) => env.zero,
             o => as_value(b, o),
         };
+        let gate = self.day_gate.filter(|_| p.from == 0 && !p.tail && p.idx.len() == self.cols.len() && !env.masked);
         let suffix = self.sparse_suffix(p).map(|start| (start, b.create_block(&[Type::I64, Type::Bool])));
         let mut byte = (usize::MAX, env.zero);
         let mut out = mcx::reserved_in(p.idx.len(), self.mcx);
         for (a, &att) in self.walk.iter().enumerate().take(p.n).skip(p.from) {
+            if let Some(g) = gate.filter(|g| g.at(a)) {
+                g.emit(b, env, tup, rejected, &out[..], &self.cols[..], &self.walk[..]);
+            }
             if let Some((_, done)) = suffix.filter(|&(start, _)| start == a) {
                 // tuple_cells has already sent physically short rows to
                 // short_cells, so the bitmap covers this last attribute.
@@ -621,7 +631,7 @@ impl<'g> PagesMech<'g> {
         }
         b.br(l_done, &args[..]);
         b.switch_to(l_walk);
-        let (pairs, off) = self.null_walk(b, env, tup, hoff, p);
+        let (pairs, off) = self.null_walk(b, env, tup, hoff, p, l_done);
         let mut args = pairs.into_iter().flat_map(|(v, nl)| [v, nl]).collect_in(self.mcx);
         if p.tail {
             args.push_in(off);
