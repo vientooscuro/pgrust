@@ -34,6 +34,8 @@ use crate::simple_query::{
 };
 use crate::{check_for_interrupts, loc, ResetUsage, ShowUsage};
 
+mod repeat;
+
 mod pqmsg {
     pub const PARSE_COMPLETE: u8 = b'1';
     pub const BIND_COMPLETE: u8 = b'2';
@@ -50,10 +52,12 @@ thread_local! {
 
 /// D4682: the handle points into the plan cache the last session's teardown dropped (see reset_session_statics).
 pub(crate) fn forget_unnamed_stmt() {
+    repeat::clear();
     UNNAMED_STMT_PSRC.with(|c| c.set(None));
 }
 
 pub fn drop_unnamed_stmt() {
+    repeat::clear();
     // Cleared before the drop (C's dangling-pointer paranoia).
     if let Some(psrc) = UNNAMED_STMT_PSRC.take() {
         plancache::DropCachedPlan(psrc);
@@ -228,7 +232,18 @@ pub fn exec_parse_message<'mcx>(
      */
     let is_named = !stmt_name.is_empty();
     if !is_named {
+        let reused = repeat::try_parse(query_string, param_types).and_then(|hit| {
+            if hit {
+                check_for_interrupts()?;
+            }
+            Ok(hit)
+        });
+        if matches!(reused, Ok(true)) {
+            crate::stmt_trace::probe("p.reuse");
+            return finish_parse_message(stmt_name, query_string, save_log_statement_stats);
+        }
         drop_unnamed_stmt();
+        reused?;
     }
 
     let parsetree_list = pg_parse_query(mcx, query_string)?;
@@ -288,9 +303,22 @@ pub fn exec_parse_message<'mcx>(
         }
     } else {
         plancache::SaveCachedPlan(psrc)?;
+        if let Err(err) = repeat::remember(psrc, param_types) {
+            plancache::DropCachedPlan(psrc);
+            return Err(err);
+        }
         UNNAMED_STMT_PSRC.with(|c| c.set(Some(psrc)));
     }
 
+    finish_parse_message(stmt_name, query_string, save_log_statement_stats)
+}
+
+fn finish_parse_message(
+    stmt_name: &str,
+    query_string: &str,
+    save_log_statement_stats: bool,
+) -> PgResult<()> {
+    let is_named = !stmt_name.is_empty();
     xact::CommandCounterIncrement()?;
 
     if elog::config::where_to_send_output() == CommandDest::Remote {
@@ -983,7 +1011,15 @@ pub fn exec_bind_message<'mcx>(
         pqformat::pq_getmsgend(input_message)?;
         crate::stmt_trace::probe("b.params");
 
-        let cplan = plancache::GetCachedPlan(psrc, params, None, QueryEnvHandle::NULL)?;
+        let cplan = if stmt_name.is_empty() && repeat::current(psrc) && !params.is_null() {
+            let (plan, hit) = plancache::GetUnnamedPlan(psrc, params)?;
+            if hit {
+                crate::stmt_trace::probe("b.reuse");
+            }
+            plan
+        } else {
+            plancache::GetCachedPlan(psrc, params, None, QueryEnvHandle::NULL)?
+        };
         crate::stmt_trace::probe("b.plan");
 
         // Retained execution engages only against the shell's own generic plan:

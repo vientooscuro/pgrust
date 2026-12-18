@@ -959,6 +959,40 @@ fn error_field(body: &[u8], code: u8) -> Option<String> {
 }
 
 #[test]
+fn unnamed_select_reuses_only_the_matching_custom_plan() {
+    install_fixtures();
+    let mut input = Vec::new();
+    for value in [b"42", b"42", b"43", b"43"] {
+        input.extend(parse_msg("", "select $1", &[INT4OID]));
+        input.extend(bind_msg("", "", &[value]));
+        input.extend(execute_msg("", 0));
+        input.extend(sync_msg());
+    }
+    let all = frames(&run_session(input));
+    let rows: Vec<_> = all.iter().filter(|(t, _)| *t == b'D')
+        .map(|(_, body)| &body[6..]).collect();
+    assert_eq!(rows, [b"42", b"42", b"43", b"43"]);
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 2));
+}
+
+#[test]
+fn unnamed_select_costs_a_generic_plan_after_five_different_binds() {
+    install_fixtures();
+    let mut input = Vec::new();
+    for arg in b'1'..=b'8' {
+        input.extend(parse_msg("", "select $1", &[INT4OID]));
+        input.extend(bind_msg("", "", &[&[arg]]));
+        input.extend(execute_msg("", 0));
+        input.extend(sync_msg());
+    }
+    let wire = frames(&run_session(input));
+    let rows: Vec<_> = wire.iter().filter(|(t, _)| *t == b'D')
+        .map(|(_, body)| body[6]).collect();
+    assert_eq!(rows, b"12345678");
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (3, 5));
+}
+
+#[test]
 fn extended_query_session_matches_live_pg_trace() {
     install_fixtures();
 

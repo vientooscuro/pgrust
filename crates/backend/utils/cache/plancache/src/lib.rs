@@ -29,6 +29,9 @@ use types_tuple::TupleDescData;
 
 const REGCLASSOID: Oid = 2205;
 
+mod unnamed;
+pub use unnamed::GetUnnamedPlan;
+
 #[cfg(test)]
 mod tests;
 
@@ -83,6 +86,8 @@ struct CachedPlanSource {
     search_path: Option<SearchPathMatcher<'static>>,
     result_desc: Option<Rc<TupleDescData<'static>>>,
     gplan: Option<CachedPlanHandle>,
+    // Some only when the invalidation slot holds a value-specific plan.
+    binding: Option<Vec<u8>>,
     depends_on_rls: bool,
     rewrite_role_id: Oid,
     rewrite_row_security: bool,
@@ -501,6 +506,7 @@ fn create_cached_plan_flags(
             search_path: None,
             result_desc: None,
             gplan: None,
+            binding: None,
             depends_on_rls: false,
             rewrite_role_id: InvalidOid,
             rewrite_row_security: false,
@@ -686,7 +692,10 @@ pub fn ReleaseIdleGenericPlans() -> usize {
 }
 
 fn ReleaseGenericPlan(h: CachedPlanSourceHandle) {
-    let gplan = with_source(h, |src| src.gplan.take());
+    let gplan = with_source(h, |src| {
+        src.binding = None;
+        src.gplan.take()
+    });
     if let Some(plan) = gplan {
         ReleaseCachedPlan(plan);
     }
@@ -752,7 +761,7 @@ pub fn CachedPlanIsSourceGeneric(cplan: CachedPlanHandle) -> bool {
         pc.sources
             .get(idx)
             .and_then(Option::as_ref)
-            .is_some_and(|s| s.handle_gen == gen && s.gplan == Some(cplan))
+            .is_some_and(|s| s.handle_gen == gen && s.binding.is_none() && s.gplan == Some(cplan))
     })
 }
 
@@ -807,7 +816,7 @@ pub fn CachedPlanIsSimplyValid(
         let (src_valid, gplan, path_current) = {
             let src = source_mut(pc, h);
             let current = src.search_path.as_ref().is_some_and(|m| m.generation == active);
-            (src.is_valid, src.gplan, current)
+            (src.is_valid && src.binding.is_none(), src.gplan, current)
         };
         (src_valid && gplan == Some(cplan) && plan_mut(pc, cplan).is_valid, path_current)
     });
@@ -859,6 +868,21 @@ pub fn CachedPlanStmtList(cplan: CachedPlanHandle) -> &'static [PlannedStmt<'sta
     })
 }
 
+/// Reacquire parse-time locks before acknowledging a repeated Parse.
+/// On invalidation the caller must parse anew, allowing type/shape changes.
+pub fn TryLockCachedQuery(h: CachedPlanSourceHandle) -> PgResult<bool> {
+    if CachedPlanSourceRequiresReanalysis(h)? {
+        return Ok(false);
+    }
+    let queries = with_source(h, |src| src.query_list);
+    AcquirePlannerLocks(queries, true)?;
+    if CachedPlanSourceIsValid(h) {
+        return Ok(true);
+    }
+    AcquirePlannerLocks(queries, false)?;
+    Ok(false)
+}
+
 pub fn GetCachedPlan(
     h: CachedPlanSourceHandle,
     boundParams: ParamListHandle,
@@ -882,6 +906,10 @@ pub fn GetCachedPlan(
         );
     }
 
+    // Generic callers never inherit a Bind-specific specialization.
+    if with_source(h, |src| src.binding.is_some()) {
+        ReleaseGenericPlan(h);
+    }
     RevalidateCachedQuery(h, queryEnv, true)?;
 
     let mut customplan = choose_custom_plan(h, boundParams);
@@ -1979,12 +2007,14 @@ pub fn CachedPlanIdentity(cplan: CachedPlanHandle) -> (u64, i64, bool) {
             (plan.source, plan.generation as i64)
         };
         let (idx, gen) = decode(source.0);
-        let generic = pc
+        // Gravity keys a retained program by both source and generation.
+        // Changing a binding always builds a new generation.
+        let reusable = pc
             .sources
             .get(idx)
             .and_then(Option::as_ref)
             .is_some_and(|s| s.handle_gen == gen && s.gplan == Some(cplan));
-        (source.0, generation, generic)
+        (source.0, generation, reusable)
     })
 }
 

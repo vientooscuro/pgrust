@@ -1,0 +1,144 @@
+//! Repeated unnamed Parse messages need not discard a matching SELECT. The
+//! source still belongs solely to this session's unnamed slot. Every Bind
+//! decodes parameters, revalidates the plan and runs with a fresh snapshot.
+
+use core::cell::RefCell;
+
+use plancache::CachedPlanSourceHandle;
+use types_core::{
+    BOOLOID, BPCHAROID, BYTEAOID, CHAROID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID,
+    INTERVALOID, JSONBOID, JSONOID, NUMERICOID, OIDOID, Oid, TEXTOID, UUIDOID, VARCHAROID,
+};
+use types_error::PgResult;
+use types_nodes::{Node, nodes_enums::CmdType, parsenodes::Query};
+
+#[derive(PartialEq)]
+struct Environment {
+    user: (Oid, i32),
+    gucs: u64,
+    catalog: u64,
+    plans: u64,
+}
+
+impl Environment {
+    fn current() -> Self {
+        Self {
+            user: miscinit::GetUserIdAndSecContext(),
+            gucs: guc::store::store_mutation_count(),
+            catalog: l2cache::view_moves(),
+            plans: plancache::PlanCacheInvalCounter(),
+        }
+    }
+}
+
+struct Previous {
+    source: CachedPlanSourceHandle,
+    declared: Vec<Oid>,
+    env: Environment,
+}
+
+thread_local! {
+    static PREVIOUS: RefCell<Option<Previous>> = const { RefCell::new(None) };
+}
+
+pub(super) fn clear() {
+    PREVIOUS.with(|prev| *prev.borrow_mut() = None);
+}
+
+fn enabled() -> bool {
+    guc_tables::vars::plan_cache_mode.read() == guc_tables::consts::PLAN_CACHE_MODE_AUTO
+        && !guc_tables::backing::log_parser_stats()
+        && !guc_tables::backing::log_planner_stats()
+        && !guc_tables::backing::Debug_print_parse()
+        && !guc_tables::backing::Debug_print_rewritten()
+        && !guc_tables::backing::Debug_print_plan()
+}
+
+// A new Parse must re-evaluate input functions such as 'now'::timestamp
+// or 'name'::regclass. Only admit constants with context-free input.
+struct UnsafeLiteral;
+
+impl<'a> nodes_core::NodeWalker<'a> for UnsafeLiteral {
+    fn visit(&mut self, node: Node<'a>) -> PgResult<bool> {
+        if let Some(q) = node.as_query() {
+            return self.visit_query_ref(q);
+        }
+        if let Some(c) = node.as_const() {
+            return Ok(!c.constisnull
+                && !matches!(
+                    c.consttype,
+                    BOOLOID
+                        | BYTEAOID
+                        | CHAROID
+                        | INT2OID
+                        | INT4OID
+                        | INT8OID
+                        | OIDOID
+                        | FLOAT4OID
+                        | FLOAT8OID
+                        | NUMERICOID
+                        | TEXTOID
+                        | BPCHAROID
+                        | VARCHAROID
+                        | JSONOID
+                        | JSONBOID
+                        | UUIDOID
+                        | INTERVALOID
+                ));
+        }
+        nodes_core::expression_tree_walker(node, self)
+    }
+
+    fn visit_query_ref(&mut self, q: &'a Query<'a>) -> PgResult<bool> {
+        nodes_core::query_tree_walker(q, self, 0)
+    }
+}
+
+pub(super) fn remember(source: CachedPlanSourceHandle, declared: &[Oid]) -> PgResult<()> {
+    if !enabled() || declared.len() > 64 || plancache::CachedPlanNumParams(source) > 64 {
+        return Ok(());
+    }
+    let [q] = plancache::CachedPlanQueryList(source) else { return Ok(()) };
+    if q.commandType != CmdType::CMD_SELECT
+        || !q.canSetTag
+        || q.utilityStmt.is_some()
+        || q.hasModifyingCTE
+        || q.hasForUpdate
+        || !q.rowMarks.is_nil()
+        || nodes_core::query_tree_walker(q, &mut UnsafeLiteral, 0)?
+    {
+        return Ok(());
+    }
+    let entry = Previous { source, declared: declared.to_vec(), env: Environment::current() };
+    PREVIOUS.with(|prev| *prev.borrow_mut() = Some(entry));
+    Ok(())
+}
+
+pub(super) fn current(source: CachedPlanSourceHandle) -> bool {
+    PREVIOUS.with(|prev| {
+        prev.borrow()
+            .as_ref()
+            .is_some_and(|p| p.source == source && p.env == Environment::current() && enabled())
+    })
+}
+
+pub(super) fn try_parse(sql: &str, declared: &[Oid]) -> PgResult<bool> {
+    let Some(source) = super::UNNAMED_STMT_PSRC.get() else { return Ok(false) };
+    if xact::IsAbortedTransactionBlockState()
+        || !PREVIOUS.with(|prev| {
+            prev.borrow().as_ref().is_some_and(|p| p.source == source && p.declared == declared)
+        })
+        || plancache::CachedPlanQueryString(source) != sql
+    {
+        return Ok(false);
+    }
+
+    // Snapshot acquisition and relation locks can both deliver invalidations.
+    // A fresh Parse is free to return a new row descriptor after DDL, unlike
+    // the fixed-result reanalysis of an existing prepared statement.
+    let snap = snapmgr::GetTransactionSnapshot()?;
+    snapmgr::PushActiveSnapshot(&snap)?;
+    let ok = current(source) && plancache::TryLockCachedQuery(source)? && current(source);
+    snapmgr::PopActiveSnapshot()?;
+    Ok(ok)
+}
