@@ -75,7 +75,12 @@ pub(crate) fn form(px: &Px<'_, '_>, inner: usize) -> Option<Form> {
     // the sorted group the merge reads as its inner node, streamed over the scan (decompose facts/stream.rs `merge_inner`,
     // D1071: PG's GroupAggregate reads one feed row past each group a fetch takes, that row's arguments run with the next)
     let group = |op: &Op<'_>| matches!(op, Op::GroupRun(i) if gx.graph.streams.get(*i as usize).is_some_and(|g| g.node_id == *inner_node));
-    let plain = p.ops.iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_) | Op::Join(JoinDesc::Spool)) || group(op));
+    // A unique indexed lookup at the root of the inner returns at most
+    // one row per scan row. The nest resumes at the following row after
+    // a pull stops, with no second match or pending NULL extension.
+    let lookup = |op: &Op<'_>| matches!(op, Op::Join(JoinDesc::Nest { facts, .. }) if facts.node == *inner_node)
+        && index_lookup(px, op, false);
+    let plain = p.ops.iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_) | Op::Join(JoinDesc::Spool)) || group(op) || lookup(op));
     let once = !gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(k as u16)) || r.pipelines.contains(&(inner as u16)));
     let material = p.ops.iter().any(|op| matches!(op, Op::Join(JoinDesc::Spool)));
     let quiet = !crate::effects::visible::merge::may_act_but(gx, k, j, Some(*slot));
@@ -85,7 +90,8 @@ pub(crate) fn form(px: &Px<'_, '_>, inner: usize) -> Option<Form> {
     // a group inner node: PG adds no Material over its GroupAggregate (no mark / restore) only where the merge never
     // restores (the path's skip_mark_restore), so no restore re-runs it
     let grouped = p.ops.iter().any(group);
-    if exact && quiet && words(px, (k, j), inner, false) && (material || grouped || distinct_outer(gx, (k, j), clauses, collations)) {
+    let nested = p.ops.iter().any(|op| matches!(op, Op::Join(JoinDesc::Nest { .. })));
+    if exact && !nested && quiet && words(px, (k, j), inner, false) && (material || grouped || distinct_outer(gx, (k, j), clauses, collations)) {
         return Some(Form::Exact);
     }
     // D2846: an Exact ask the first form does not reach (a by-reference column the merge reads, a loud outer, a restore
@@ -98,8 +104,43 @@ pub(crate) fn form(px: &Px<'_, '_>, inner: usize) -> Option<Form> {
     // PG's Material over the scan, or the scan itself (the merge's inner node is the pipeline's source node: PG marks and
     // restores the index scan, its restore re-running calm code to the same rows), or the group streamed over it; never a
     // Sort's run
-    let own = material || grouped || p.node_ops.first().is_some_and(|n| n.node_id == *inner_node);
-    (own && gx.run_arms(inner).is_empty() && crate::face::pull::unnested(gx, k) && crate::effects::visible::pull::calm(px, inner)).then(Form::grows).flatten()
+    let own = material || grouped || nested || p.node_ops.first().is_some_and(|n| n.node_id == *inner_node);
+    if !own || !gx.run_arms(inner).is_empty() || !crate::face::pull::unnested(gx, k) {
+        return None;
+    }
+    // Check all index operators, filters and parameters, including the
+    // embedded scan. Only a held error may be observed during read-ahead.
+    let calm = if nested {
+        crate::effects::visible::union::steps_calm(gx, p)
+    } else {
+        crate::effects::visible::pull::calm(px, inner)
+    };
+    calm.then(Form::grows).flatten()
+}
+
+/// No pointer into a merge run may survive the next pull. The lookup
+/// has only by-value parameters and no dependent pipeline. Downstream
+/// it may memoize its own rows by those values. The pulled side itself
+/// keeps no cache across budget boundaries.
+fn index_lookup(px: &Px<'_, '_>, op: &Op<'_>, downstream: bool) -> bool {
+    let Op::Join(JoinDesc::Nest {
+        jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT,
+        unique: true, inner, params, ..
+    }) = op else { return false };
+    if !matches!(&inner.source, Source::Index { am: gravity_decompose::Am::Heap, keys, .. } if !keys.is_empty())
+        || !inner.desc.consumes.is_empty() || inner.union.is_some() || params.is_nil()
+    {
+        return false;
+    }
+    let byval = |ty| gravity_decompose::catalog::typefacts::facts_of(px.gx.facts, ty).is_some_and(|tf| tf.byval);
+    let param = |n: types_nodes::Node<'_>| n.as_nest_loop_param().and_then(|p| p.paramval.as_var()).is_some_and(|v| byval(v.vartype));
+    params.iter().all(param) && inner.ops.iter().all(|op| match op {
+        Op::Filter(_) | Op::Project(_) => true,
+        Op::Join(JoinDesc::Memo { keys, .. }) if downstream => keys.iter().all(|key| {
+            key.as_param().is_some_and(|p| byval(p.paramtype)) || key.as_var().is_some_and(|v| byval(v.vartype))
+        }),
+        _ => false,
+    })
 }
 
 /// Whether the merge reading inner pipeline `inner`'s run reads no by-reference cell of it (its clauses, join qual,
@@ -149,7 +190,8 @@ fn words(px: &Px<'_, '_>, (k, j): (usize, usize), inner: usize, escaping: bool) 
         _ => tail,
     };
     let limit = |op: &Op<'_>| crate::frame::iface::limit_bounds(op).is_some() && !crate::frame::iface::limit_with_ties(op);
-    let between = body.iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_) | Op::Lock(_)) || limit(op));
+    let between = body.iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_) | Op::Lock(_))
+        || limit(op) || (escaping && index_lookup(px, op, true)));
     let copies = match crate::frame::iface::end_breaker(px.gx, k) {
         None => crate::frame::iface::ends_in_sink(px.gx, k),
         Some(kind) => matches!(kind, BreakerKind::Sort | BreakerKind::TopK | BreakerKind::Materialize | BreakerKind::HashBuild),
