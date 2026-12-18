@@ -33,6 +33,19 @@ pub(super) unsafe fn payload<'a>(p: *const u8) -> Option<&'a [u8]> {
     Some(core::slice::from_raw_parts(d, n))
 }
 
+/// The inline bytes of a non-null FAST_TEXT value when no conversion is needed.
+#[inline]
+pub(super) fn put_inline_text(buf: &mut StringInfo<'_>, v: u64) -> PgResult<bool> {
+    // SAFETY: the datum is a live varlena for the duration of the row send.
+    let Some(s) = (unsafe { payload(v as usize as *const u8) }) else { return Ok(false) };
+    if s.contains(&0) {
+        return Ok(false); // retain the output function's cstring semantics
+    }
+    pq_sendint32(buf, s.len() as u32)?;
+    buf.append_bytes_nt(s)?;
+    Ok(true)
+}
+
 /// The non-null numeric datum `v` of a row being sent, rendered into `out` when the fast path takes it (`put_numeric`).
 #[inline]
 pub(super) fn numeric_text(v: u64, out: &mut [u8]) -> Option<usize> {

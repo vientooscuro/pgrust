@@ -121,8 +121,8 @@ pub const FAST_BOOL: u8 = 1;
 pub const FAST_FLOAT4: u8 = 5;
 pub const FAST_FLOAT8: u8 = 9;
 /// A text-format varlena column whose output function is `textout` / `varcharout` / `bpcharout` (M4-work §C): the inline payload framed from the datum's `(ptr, len)`
-/// behind the int32 length, no cstring, no fmgr call — only in `send_rows` (`WireNode::fast`, never `wire_format`'s legs), and only while no client encoding conversion
-/// is needed; a block holding a compressed or external image goes through `send_row` (the output function detoasts).
+/// behind the int32 length, no cstring or fmgr call when no client conversion is needed. On the row path, only compressed
+/// or external images need the output function to detoast them.
 pub const FAST_TEXT: u8 = 13;
 /// A text-format numeric column (`numeric_out`, V4R-29 num render): a finite image whose scaled integer (value x 10^dscale) has at most
 /// `NUM_DIGITS` digits is written straight into the frame (sign, integer digits, '.', exactly dscale digits: `get_str_from_var`'s
@@ -704,14 +704,18 @@ fn put_cols<'b>(attrs: &mut [AttrInfo], natts: usize, conv_needed: bool, buf: &m
         }
         let attr = Datum::from_u64(values[i]);
         let this = &mut attrs[i];
-        if this.fast == FAST_NUMERIC {
+        if this.fast == FAST_TEXT {
+            if !conv_needed && raw::put_inline_text(buf, values[i])? {
+                continue;
+            }
+        } else if this.fast == FAST_NUMERIC {
             let mut text = [0u8; NUM_MAX];
             if let Some(n) = raw::numeric_text(values[i], &mut text) {
                 pq_sendint32(buf, n as u32)?;
                 buf.append_bytes_nt(&text[..n])?;
                 continue;
             }
-        } else if this.fast != 0 && this.fast != FAST_TEXT {
+        } else if this.fast != 0 {
             // the Datum conventions of DatumGetInt16/32/64 / Bool / Float4 / Float8: the value in the word's low bits (a text column: its output function)
             let mut text = [0u8; FAST_MAX];
             let n = put_fast(this.fast, values[i], &mut text);

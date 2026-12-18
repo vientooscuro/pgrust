@@ -79,8 +79,7 @@ thread_local! {
     static TLIST: RefCell<Vec<pquery_seams::TargetEntrySummary>> = const { RefCell::new(Vec::new()) };
     static OUTBUF: RefCell<[u8; 16]> = const { RefCell::new([0; 16]) };
     static NUMERIC_OUT_CALLS: Cell<u32> = const { Cell::new(0) };
-    /// textout reads its datum as a varlena (the older tests hand it cstrings).
-    static TEXT_VARLENA: Cell<bool> = const { Cell::new(false) };
+    static TEXT_OUT_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The payload of a plain varlena (1-byte or 4-byte header).
@@ -157,10 +156,7 @@ fn oidout_fn(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseDa
 }
 
 fn textout_fn(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseData) -> PgResult<Datum> {
-    if !TEXT_VARLENA.with(Cell::get) {
-        return Ok(fcinfo.arg(0));
-    }
-    // textout over a varlena datum (the blocks the fast text path frames)
+    TEXT_OUT_CALLS.with(|c| c.set(c.get() + 1));
     let s = varlena_payload(fcinfo.arg(0).as_usize() as *const u8).to_vec();
     types_fmgr::out_cstring(fcinfo, s.len() + 1, |b| {
         b[..s.len()].copy_from_slice(&s);
@@ -358,7 +354,8 @@ fn program() -> Program {
     Program::new(PLayout { nsites: 0, out_natts: 3, out_rows: 64, scratch_bytes: 0, exec_bytes: 0 }, &[], &out, WritePlan::SELECT, Code::hand(noop))
 }
 
-static TEXTS: [&[u8]; 3] = [b"alpha\0", b"\0", b"zed zed zed\0"];
+// Short varlena images (one header byte containing twice the total length plus one).
+static TEXTS: [&[u8]; 3] = [b"\x0dalpha", b"\x03", b"\x19zed zed zed"];
 
 fn rows() -> Vec<[(Datum, bool); 3]> {
     vec![
@@ -685,7 +682,6 @@ fn every_fast_kind_frames_unchanged_beside_a_numeric() {
         OutCol::new("t", TEXTOID, -1, -1, false),
         OutCol::new("n", NUMERICOID, -1, -1, false),
     ];
-    TEXT_VARLENA.with(|c| c.set(true));
     let p = numeric_program(&cols);
     let mut node = WireNode::new();
     node.prepare(&p, None).unwrap();
@@ -727,7 +723,29 @@ fn every_fast_kind_frames_unchanged_beside_a_numeric() {
     node.send_rows(&v2, &isnull, rows.len()).unwrap();
     assert_eq!(take_sent(), want2, "a NaN block");
     assert_eq!(NUMERIC_OUT_CALLS.with(Cell::get), c0 + 1, "numeric_out for the NaN only");
-    TEXT_VARLENA.with(|c| c.set(false));
+}
+
+#[test]
+fn inline_text_beside_an_output_function_skips_textout_only_without_conversion() {
+    install();
+    let cols = [OutCol::new("s", TEXTOID, -1, -1, false), OutCol::new("o", OIDOID, -1, 4, true)];
+    let mut node = WireNode::new();
+    node.prepare(&numeric_program(&cols), None).unwrap();
+    take_sent();
+    let mut text = set_varsize_4b(7).to_vec();
+    text.extend_from_slice(b"abc");
+    let values = [TEXTS[0].as_ptr() as u64, 10, text.as_ptr() as u64, 11, 0, 12];
+    for convert in [false, true] {
+        CONVERT.with(|c| c.set(convert));
+        let before = TEXT_OUT_CALLS.with(Cell::get);
+        node.send_rows(&values, &[0, 0, 0, 0, 1, 0], 3).unwrap();
+        assert_eq!(take_sent(), [
+            datarow(&[Some(if convert { b"ALPHA" } else { b"alpha" }), Some(b"10")]),
+            datarow(&[Some(if convert { b"ABC" } else { b"abc" }), Some(b"11")]),
+            datarow(&[None, Some(b"12")]),
+        ]);
+        assert_eq!(TEXT_OUT_CALLS.with(Cell::get) - before, if convert { 2 } else { 0 });
+    }
 }
 
 /// The binary format of a numeric column is untouched: the fast kind is text format's alone, so a binary numeric column reaches its
