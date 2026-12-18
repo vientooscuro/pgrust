@@ -3701,3 +3701,60 @@ fn vacuum_needs_cleanup_reads_the_index_size_only_with_deleted_pages() {
     assert_eq!(NBLOCKS_CALLS.with(Cell::get), before + 1);
     assert_eq!(PINS.with(Cell::get), 0, "no pins leaked");
 }
+
+#[test]
+#[cfg_attr(miri, ignore)] // bulk-insert loop: not Miri-feasible
+fn backward_posting_order_and_dead_hints() {
+    use ::types_scan::sdir::BackwardScanDirection;
+    let _serial = install();
+    build_empty_index(true);
+    let cx = MemoryContext::new("t");
+    let rel = index_rel(cx.mcx());
+    prime_supportinfo(&rel);
+
+    for block in 1..=440 {
+        insert_key(&rel, &rel, 7, tid(block, 1));
+    }
+
+    // Locate an interior member regardless of where dedup capped the posting.
+    let mut scan = begin_scan(cx.mcx(), &rel, &[]);
+    let mut entries = Vec::new();
+    while crate::btgettuple(&mut scan, ForwardScanDirection).unwrap() {
+        entries.push(crate::bt_scan_entry(&scan).unwrap());
+        assert_eq!(scan.xs_heaptid, tid(entries.len() as u32, 1));
+    }
+    crate::btendscan(&mut scan).unwrap();
+    assert_eq!(entries.len(), 440);
+    let middle = entries
+        .windows(3)
+        .position(|w| w[0] == w[1] && w[1] == w[2])
+        .expect("dedup formed a posting")
+        + 1;
+    let posting = entries[middle];
+
+    // A partially dead posting stays visible. Only a complete match may
+    // set LP_DEAD, even when the kill requests arrive in descending order.
+    for kill_all in [false, true] {
+        DIRTY_HINTS.with(|c| c.set(0));
+        let mut scan = begin_scan(cx.mcx(), &rel, &[]);
+        for i in (0..entries.len()).rev() {
+            assert!(crate::btgettuple(&mut scan, BackwardScanDirection).unwrap());
+            assert_eq!(scan.xs_heaptid, tid(i as u32 + 1, 1));
+            if kill_all && i == middle {
+                // Revisit an interior TID so that sorting the kills alone
+                // would leave a duplicate in the middle of the posting.
+                scan.kill_prior_tuple = true;
+                assert!(crate::btgettuple(&mut scan, ForwardScanDirection).unwrap());
+                assert_eq!(scan.xs_heaptid, tid(i as u32 + 2, 1));
+                scan.kill_prior_tuple = false;
+                assert!(crate::btgettuple(&mut scan, BackwardScanDirection).unwrap());
+                assert_eq!(scan.xs_heaptid, tid(i as u32 + 1, 1));
+            }
+            scan.kill_prior_tuple = entries[i] == posting && (kill_all || i != middle);
+        }
+        assert!(!crate::btgettuple(&mut scan, BackwardScanDirection).unwrap());
+        crate::btendscan(&mut scan).unwrap();
+        assert_eq!(DIRTY_HINTS.with(Cell::get), u32::from(kill_all));
+    }
+    assert_eq!(PINS.with(Cell::get), 0, "no pins leaked");
+}

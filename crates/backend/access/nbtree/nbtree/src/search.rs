@@ -1355,13 +1355,18 @@ fn bt_readpage<R: BtReadRel + ?Sized>(
                         item_index -= 1;
                         bt_saveitem(so, item_index, offnum, itup)?;
                     } else {
-                        item_index -= 1;
+                        // Keep posting TIDs in the same physical order as plain
+                        // tuples. A backward scan consumes slots from the end.
+                        let nposting = bt_tuple_get_nposting(itup);
+                        if nposting < 2 || nposting > item_index as usize {
+                            return Err(currtuples_overflow());
+                        }
+                        item_index -= nposting as i32;
                         let tuple_offset = bt_setuppostingitems(so, item_index, offnum, itup)?;
-                        for i in 1..bt_tuple_get_nposting(itup) {
-                            item_index -= 1;
+                        for i in 1..nposting {
                             bt_savepostingitem(
                                 so,
-                                item_index,
+                                item_index + i as i32,
                                 offnum,
                                 bt_tuple_get_posting_n(itup, i),
                                 tuple_offset,
@@ -2034,7 +2039,7 @@ pub(crate) fn bt_gettuple_continue<R: BtReadRel + ?Sized>(
 ) -> PgResult<bool> {
     if kill_prior_tuple {
         // C's killedItems[numKilled++]: _bt_killitems resets numKilled
-        // without truncating, so append here would replay stale indexes.
+        // without clearing the vector, so append would replay stale indexes.
         // The array grows as kills need it (C pallocs MaxTIDsPerBTreePage at
         // the first kill): a point probe kept between statements kills a few.
         if (ctx.so.numKilled as usize) < MaxTIDsPerBTreePage {

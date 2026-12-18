@@ -1744,6 +1744,13 @@ pub(crate) fn bt_killitems<R: BtReadRel + ?Sized>(
 
     so.numKilled = 0;
 
+    // Match each posting in physical TID order, even if the caller
+    // scanned backwards or changed direction on this page.
+    so.killedItems.truncate(num_killed);
+    so.killedItems.sort_unstable();
+    so.killedItems.dedup();
+    let num_killed = so.killedItems.len();
+
     let (buf, owned) = if !so.dropPin {
         debug_assert!(BTScanPosIsPinned(&so.currPos));
         bufmgr::lock_buffer::call(so.currPos.buf, BT_READ)?;
