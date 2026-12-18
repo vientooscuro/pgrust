@@ -86,6 +86,10 @@ pub fn frame_rows_text(out: &mut Vec<u8>, fmt: &WireFormat, values: &[u64], isnu
     out.reserve(total); // alloc: Exec charged by the caller's charge on `out` (WireNode::send_rows: keep_frame fits frame_charge, the session's, to the frame; exec legs: the framed ChargedVec, its room reserved first)
     let base = out.as_mut_ptr();
     let mut len = out.len();
+    // The reserved tail is uninitialized and a narrow last field can
+    // leave less room than the formatter's scratch slice.
+    let mut text = [0u8; FAST_MAX];
+    let mut numeric = [0u8; NUM_MAX];
     // SAFETY: every store lands within the reserved `total` bytes past `len`: a text cell writes exactly its measured payload, every other cell at most its kind's width.
     unsafe {
         for r in 0..rows {
@@ -108,11 +112,14 @@ pub fn frame_rows_text(out: &mut Vec<u8>, fmt: &WireFormat, values: &[u64], isnu
                     core::ptr::copy_nonoverlapping(p, base.add(len + 4), n);
                     n
                 } else if kind == FAST_NUMERIC {
-                    // measured above: the fast path takes every numeric cell of the block, NUM_MAX bytes reserved for each
-                    put_numeric(payload(v as usize as *const u8).unwrap_unchecked(), core::slice::from_raw_parts_mut(base.add(len + 4), NUM_MAX)).unwrap_unchecked()
+                    let n = numeric_text(v, &mut numeric).expect("checked during measurement");
+                    core::ptr::copy_nonoverlapping(numeric.as_ptr(), base.add(len + 4), n);
+                    n
                 } else {
-                    let text = core::slice::from_raw_parts_mut(base.add(len + 4), FAST_MAX);
-                    put_fast(kind, v, text)
+                    let n = put_fast(kind, v, &mut text);
+                    debug_assert!(n <= fast_max(kind));
+                    core::ptr::copy_nonoverlapping(text.as_ptr(), base.add(len + 4), n);
+                    n
                 };
                 core::ptr::copy_nonoverlapping((n as u32).to_be_bytes().as_ptr(), base.add(len), 4);
                 len += 4 + n;
@@ -126,7 +133,7 @@ pub fn frame_rows_text(out: &mut Vec<u8>, fmt: &WireFormat, values: &[u64], isnu
 
 /// `rows` DataRow messages for `values` / `isnull` (row-major, `fmt.natts` per row) appended to `out`: byte for byte what `WireNode::send_row` writes
 /// for text-format integer columns (`'D'`, the int32 length, the int16 column count, then `-1` or the digits' length and the digits). One reserve for
-/// the block's worst case, then raw stores: no per-value capacity checks and no staging array between the formatter and the frame.
+/// the block's worst case, then raw stores with no per-value capacity checks.
 pub fn frame_rows(out: &mut Vec<u8>, fmt: &WireFormat, values: &[u64], isnull: &[u8], rows: usize) {
     let natts = fmt.natts as usize;
     assert!(values.len() >= rows * natts && isnull.len() >= rows * natts);
@@ -134,8 +141,9 @@ pub fn frame_rows(out: &mut Vec<u8>, fmt: &WireFormat, values: &[u64], isnull: &
     out.reserve(rows * frame_row_max(fmt)); // alloc: Exec charged by the caller's charge on `out` (WireNode::send_rows: keep_frame fits frame_charge, the session's, to the frame; exec legs: the framed ChargedVec, its room reserved first)
     let base = out.as_mut_ptr();
     let mut len = out.len();
+    let mut text = [0u8; FAST_MAX];
     // SAFETY: every store lands within the reserved `rows * frame_row_max` bytes past `len`: each row writes at most that row's
-    // maximum, and the length a formatter returns is at most the width `fast_max` counts for its kind (the text slice is `FAST_MAX` wide).
+    // maximum, and only the formatted bytes (at most `fast_max` for that kind) are copied.
     unsafe {
         for r in 0..rows {
             let start = len;
@@ -151,8 +159,10 @@ pub fn frame_rows(out: &mut Vec<u8>, fmt: &WireFormat, values: &[u64], isnull: &
                     continue;
                 }
                 let v = *values.get_unchecked(cell);
-                let text = core::slice::from_raw_parts_mut(base.add(len + 4), FAST_MAX);
-                let n = put_fast(*fmt.kinds.get_unchecked(i), v, text);
+                let kind = *fmt.kinds.get_unchecked(i);
+                let n = put_fast(kind, v, &mut text);
+                debug_assert!(n <= fast_max(kind));
+                core::ptr::copy_nonoverlapping(text.as_ptr(), base.add(len + 4), n);
                 core::ptr::copy_nonoverlapping((n as u32).to_be_bytes().as_ptr(), base.add(len), 4);
                 len += 4 + n;
             }

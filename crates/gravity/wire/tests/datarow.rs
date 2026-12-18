@@ -465,6 +465,25 @@ fn ten_thousand_text_rows_allocate_nothing() {
     assert_eq!(sent_allocs, 64 * (10_000 / 64 + 1), "the capture sink copies every body (one Vec per message), nothing else allocates");
 }
 
+/// No spare bytes follow the last column when each value uses its full width.
+#[test]
+fn narrow_columns_at_the_end_of_a_frame() {
+    install();
+    CONVERT.with(|c| c.set(false));
+    let small = OutCol::new("a", INT2OID, -1, 2, true);
+    let mut node = WireNode::new();
+    node.prepare(&numeric_program(&[small, OutCol::new("b", BOOLOID, -1, 1, true)]), None).unwrap();
+    take_sent();
+    let min = i16::MIN as u64;
+    node.send_rows(&[min, 1, min, 0], &[0; 4], 2).unwrap();
+    assert_eq!(take_sent(), [datarow(&[Some(b"-32768"), Some(b"t")]), datarow(&[Some(b"-32768"), Some(b"f")])]);
+
+    let mut node = WireNode::new();
+    node.prepare(&numeric_program(&[OutCol::new("n", NUMERICOID, -1, -1, false), small]), None).unwrap();
+    node.send_rows(&[0, min, 0, min], &[1, 0, 1, 0], 2).unwrap();
+    assert_eq!(take_sent(), [datarow(&[None, Some(b"-32768")]), datarow(&[None, Some(b"-32768")])]);
+}
+
 /// A framed block (`send_rows`, one `pq_putbytes`) is byte for byte the per-row messages (`send_row`, one `pq_putmessage` each):
 /// int2 / int4 / int8 columns, NULLs, the widest negatives, zero.
 #[test]
