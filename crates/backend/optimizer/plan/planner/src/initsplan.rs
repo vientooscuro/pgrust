@@ -1217,6 +1217,56 @@ fn joinlist_part<'mcx>(mut list: PgVec<'mcx, JoinlistNode<'mcx>>) -> JoinlistNod
     if list.len() == 1 { list.pop().unwrap() } else { JoinlistNode::Sub(list) }
 }
 
+// A pulled-up IN can overflow an otherwise flat left-join list. Group
+// the filter with its driving relation rather than joining every lookup
+// before filtering. Keep both search levels within join_collapse_limit.
+// The SpecialJoinInfo and qual scopes below still govern join legality.
+fn group_page_filter(
+    run: &PlannerRun<'_>,
+    j: &types_nodes::primnodes::JoinExpr<'_>,
+    left: &[JoinlistNode<'_>],
+    right: &[JoinlistNode<'_>],
+) -> bool {
+    if run.root.limit_tuples <= 0.0 || run.root.hasLateralRTEs
+        || !run.parse().rowMarks.is_nil() || run.parse().sortClause.is_nil()
+        || left.len() < 2 || left.len() != crate::gucs::join_collapse_limit() as usize
+        || !left.iter().all(|n| matches!(n, JoinlistNode::Rel(_)))
+    {
+        return false;
+    }
+    let [JoinlistNode::Rel(filter)] = right else { return false };
+    let JoinlistNode::Rel(driver) = left[0] else { return false };
+    let mut node = j.larg;
+    loop {
+        if let Some(f) = node.as_from_expr().filter(|f| f.fromlist.len() == 1) {
+            node = f.fromlist.nth(0);
+        } else if let Some(join) = node.as_join_expr() {
+            if join.jointype != types_nodes::JoinType::JOIN_LEFT
+                || join.rarg.as_range_tbl_ref().is_none()
+            {
+                return false;
+            }
+            node = join.larg;
+        } else {
+            break;
+        }
+    }
+    if !node.as_range_tbl_ref().is_some_and(|r| r.rtindex == driver) {
+        return false;
+    }
+    let Some(quals) = j.quals.and_then(|q| q.as_list()).filter(|q| q.len() == 1) else {
+        return false;
+    };
+    let Some(op) = quals.nth(0).as_op_expr().filter(|op| op.args.len() == 2) else {
+        return false;
+    };
+    let local = |n: Node<'_>| n.as_var().filter(|v| {
+        v.varlevelsup == 0 && v.varnullingrels.is_empty()
+    }).map(|v| v.varno);
+    matches!((local(op.args.nth(0)), local(op.args.nth(1))),
+        (Some(a), Some(b)) if (a == driver && b == *filter) || (a == *filter && b == driver))
+}
+
 fn deconstruct_recurse<'mcx>(
     run: &mut PlannerRun<'mcx>,
     item: Node<'mcx>,
@@ -1373,6 +1423,14 @@ fn deconstruct_recurse<'mcx>(
                         inner_join_rels: relids_copy(mcx, &inner_join_rels),
                         rtindex: 0,
                     });
+                    if group_page_filter(run, j, &l_list, &r_list) {
+                        let mut list = l_list;
+                        let mut pair = PgVec::new_in(mcx);
+                        pair.push(list[0].clone());
+                        pair.extend(r_list);
+                        list[0] = JoinlistNode::Sub(pair);
+                        return Ok((qualscope, inner_join_rels, list));
+                    }
                     Ok((qualscope, inner_join_rels, combine_joinlists(mcx, l_list, r_list)))
                 }
                 types_nodes::JoinType::JOIN_FULL => {
