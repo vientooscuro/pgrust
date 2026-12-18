@@ -136,9 +136,53 @@ impl<'mcx, T: CElem> ArenaVec<'mcx, T> {
     }
 }
 
+// Serialized JSONB object or array, with its varlena header removed.
+// Constructors outside this crate cannot bypass the container checks.
+#[derive(Clone, Copy)]
+pub struct PackedContainer<'a>(pub(crate) &'a [u8]);
+
+// Preserve the ordinary builder's handling of raw scalars, large/deep
+// documents and keys that would need sorting or deduplication. The input
+// is already a detoasted JSONB datum, never unvalidated text.
+pub(crate) fn can_embed(payload: &[u8]) -> PgResult<bool> {
+    fn check(data: &[u8], remaining: u8) -> PgResult<bool> {
+        use crate::iter::{FixedJsonbIterator, WjbToken};
+
+        if remaining == 0 || container_is_scalar(data) || data.len() > JENTRY_OFFLENMASK as usize {
+            return Ok(false);
+        }
+        check_stack_depth_weighted()?;
+        let n = container_size(data) as usize;
+        let max = if container_is_object(data) { JSONB_MAX_PAIRS } else { JSONB_MAX_ELEMS };
+        // The unpacked builder grows from four by doubling. Its final
+        // capacity has to fit even if only one entry occupies the new half.
+        if n.next_power_of_two() > max {
+            return Ok(false);
+        }
+        let mut it = FixedJsonbIterator::<1>::init(data);
+        let mut previous: Option<&[u8]> = None;
+        while let Some((tok, val)) = it.next(true) {
+            match (tok, val) {
+                (WjbToken::Done, _) => return Ok(true),
+                (WjbToken::Key, JsonbItem::String(key)) => {
+                    if previous.is_some_and(|p| !length_compare_jsonb_string(p, key).is_lt()) {
+                        return Ok(false);
+                    }
+                    previous = Some(key);
+                }
+                (_, JsonbItem::Binary(child)) if !check(child, remaining - 1)? => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+    check(payload, 4)
+}
+
 /// Build-side C JsonbValue: arena-slice leaves, Copy, no drop glue.
 #[derive(Clone, Copy)]
 pub enum JsonbValue<'mcx> {
+    Container(PackedContainer<'mcx>),
     Null,
     String(&'mcx [u8]),
     Numeric(&'mcx [u8]),
@@ -448,6 +492,18 @@ fn convert_value(
     match val {
         JsonbValue::Array { .. } => convert_array(buffer, header, val, level),
         JsonbValue::Object { .. } => convert_object(buffer, header, val, level),
+        JsonbValue::Container(PackedContainer(data)) => {
+            // JEntry counts leading padding; offsets inside the aligned
+            // child remain relative to its own data area.
+            let len = data.len() + buffer.pad_to_int();
+            if len > JENTRY_OFFLENMASK as usize {
+                let kind = if container_is_object(data) { "object" } else { "array" };
+                return Err(total_size_error(kind));
+            }
+            buffer.append(data)?;
+            *header = JENTRY_ISCONTAINER | len as u32;
+            Ok(())
+        }
         _ => convert_scalar(buffer, header, val),
     }
 }

@@ -1305,3 +1305,40 @@ fn arena_vec_growth_admits_at_c_struct_sizes() {
     let err = c_buffer_admitted::<JsonbPair>(1 << 24).unwrap_err();
     assert_eq!(err.message(), "invalid memory alloc request size 1207959552");
 }
+
+#[test]
+fn packed_containers_preserve_padding_offsets_and_order() {
+    use crate::build::{can_embed, convert_to_jsonb};
+    use crate::iter::WjbToken;
+    use crate::mutate::JsonbPush;
+
+    setup();
+    let cx = MemoryContext::new("packed");
+    let mcx = cx.mcx();
+    let entries: Vec<_> = (0..36).map(|i| format!(r#""k{i}":{{"v":{i}.125}}"#)).collect();
+    let object = format!("{{{}}}", entries.join(","));
+    let doc = jsonb_image(mcx, object.as_bytes());
+    let payload = mcx::slice_in(mcx, &doc[4..]).unwrap().leak();
+    assert!(can_embed(payload).unwrap());
+    for n in 0..4 {
+        let prefix = "x".repeat(n);
+        let mut ps = JsonbPush::new(mcx).unwrap();
+        ps.push_token(WjbToken::BeginArray).unwrap();
+        ps.push(WjbToken::Elem, JsonbItem::String(mcx::slice_in(mcx, prefix.as_bytes()).unwrap().leak())).unwrap();
+        for _ in 0..34 {
+            ps.push_container(payload).unwrap();
+        }
+        ps.push_token(WjbToken::EndArray).unwrap();
+        let got = convert_to_jsonb(mcx, &ps.finish()).unwrap();
+        let expected = format!(r#"["{prefix}",{}]"#, vec![object.as_str(); 34].join(","));
+        assert_eq!(got.as_slice(), jsonb_image(mcx, expected.as_bytes()));
+    }
+    for src in ["null", "0", "[[[[[{}]]]]]"] {
+        let doc = jsonb_image(mcx, src.as_bytes());
+        assert!(!can_embed(&doc[4..]).unwrap());
+    }
+    let mut bad = jsonb_image(mcx, br#"{"a":1,"b":2}"#);
+    let data = 4 + crate::container::container_base_off(&bad[4..]) as usize;
+    bad[data] = b'z';
+    assert!(!can_embed(&bad[4..]).unwrap());
+}

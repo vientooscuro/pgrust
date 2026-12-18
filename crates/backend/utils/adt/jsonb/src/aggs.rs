@@ -207,10 +207,16 @@ fn jsonb_agg_transfn_worker(
     let mcx = fcinfo.result_mcx();
     let c = flinfo.fn_extra_mut::<AggCats>().expect("cats built on first call");
     let image = if !b.isnull && c.val.category == crate::tojsonb::JsonTypeCategory::Jsonb {
-        // The element is already a canonical image. The normal append
-        // still unwraps a raw scalar and copies every leaf into aggmcx.
         stack_depth::check_stack_depth()?;
-        crate::tojsonb::detoast_image(mcx, b.value)?
+        let image = crate::tojsonb::detoast_image(mcx, b.value)?;
+        let payload = &image[4..];
+        if crate::build::can_embed(payload)? {
+            // The input and detoasted copy die at the next row. Retain
+            // only the aligned container's contents in the group arena.
+            state.push.push_container(copy_static(aggmcx, payload)?)?;
+            return Ok(Datum::from_usize(state as *mut JsonbAggState as usize));
+        }
+        image
     } else {
         elem_image(mcx, b.value, b.isnull, &mut c.val, false)?
     };

@@ -37,6 +37,25 @@ def check(db):
         assert objs == ([{"label": l, "body": v} for l, v in zip(labels[:n], expected)] or None)
     db.execute("deallocate aggregate_test")
 
+    # Exercise both the JEntry stride and a group reset with an input that
+    # changes on every row. One deep value needs the ordinary building path.
+    db.execute("create temporary table wrapped(g int, n int, v jsonb)")
+    db.execute("""insert into wrapped
+        select i / 40, i, jsonb_build_object('x'::text, i, 'nested'::text, '[1,2,3]'::jsonb)
+        from generate_series(0,119) as s(i)""")
+    db.execute("""update wrapped set v='[[[[[{"k":10}]]]]]' where n=80""")
+    query = """select g, jsonb_agg(v order by n), jsonb_agg(jsonb_build_object(
+        'item'::text,v, 'item'::text,jsonb_build_array(v)) order by n)
+        from wrapped group by g order by g"""
+    groups = db.execute(query).fetchall()
+    assert len(groups) == 3
+    for g, values, objects in groups:
+        items = [{"x": i, "nested": [1, 2, 3]} for i in range(g*40, g*40 + 40)]
+        if g == 2:
+            items[0] = [[[[[{"k": 10}]]]]]
+        assert values == items
+        assert objects == [{"item": [v]} for v in items]
+
     db.execute("set local timezone='Europe/Moscow'")
     stamps = db.execute("""select jsonb_build_array(instant, label)
         from values_to_wrap where i<=5 order by i""").fetchall()

@@ -137,6 +137,19 @@ impl<'mcx> JsonbPush<'mcx> {
         Ok(())
     }
 
+    /// Attach a checked container to the root object or array.
+    pub(crate) fn push_container(&mut self, data: &'mcx [u8]) -> PgResult<()> {
+        debug_assert_eq!(self.depth(), 1);
+        debug_assert!(!container_is_scalar(data));
+        let value = JsonbValue::Container(crate::build::PackedContainer(data));
+        if self.in_array() {
+            self.st.push_elem(value)
+        } else {
+            self.st.push_value(value);
+            Ok(())
+        }
+    }
+
     fn push_scalar(&mut self, tok: WjbToken, v: JsonbValue<'mcx>) -> PgResult<()> {
         match tok {
             WjbToken::Value => {

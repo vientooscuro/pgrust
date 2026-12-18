@@ -235,6 +235,8 @@ pub fn datum_to_jsonb_internal<'mcx>(
                 let v = get_ith_value(payload, 0).expect("raw-scalar container");
                 // scalar_jsonb: falls through to the common insert tail.
                 v
+            } else if ps.depth() == 1 && crate::build::can_embed(payload)? {
+                return ps.push_container(payload);
             } else {
                 let mut it = JsonbIterator::init(mcx, payload)?;
                 loop {
