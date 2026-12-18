@@ -1,6 +1,7 @@
 //! S0b: the extended protocol's UNNAMED portal over a FROM-less SELECT (S0a's childless Result, `nofrom::bare_result`),
 //! with no Gravity admission; S1x: over S1's point SELECT (`select::shape`: the planner's IndexScan over a unique btree,
-//! its keys constants or, in a generic plan, the portal's parameters), or a bounded page over the same kind of index.
+//! its keys constants or, in a generic plan, the portal's parameters), a bounded page over the same kind of index,
+//! or a bounded int4 equality on a small heap.
 //! The plan is the plan cache's (custom or generic).
 //! A named portal keeps Gravity's road (SQL FETCH / CLOSE, PL refcursors, the AWAY machinery reach it).
 //! - Bind (hook C1, runner portal.rs `bind_owned`) is PortalStart + ExecutorStart: the snapshot registered on the
@@ -40,7 +41,7 @@ use super::nofrom::{bare_result, runs_sql, RUNS_SQL};
 use super::out::out_col;
 use super::run::with_run;
 use super::select::{self, Shape, Verdict};
-use super::{pkeep, probe, report, reporting, runtime_refusal, strict_error, POINT_BIT};
+use super::{pkeep, probe, report, reporting, runtime_refusal, small, strict_error, POINT_BIT};
 use crate::inputs::knobs::seam::{point_path, POINT_PATH_OFF, POINT_PATH_STRICT};
 
 mcx::bind!(BoundTy => Bound<'mcx>);
@@ -65,16 +66,30 @@ enum Body<'mcx> {
 /// ExecEndIndexScan's index_close, then ExecCloseRangeTableRelations).
 struct Probe<'mcx> {
     tlist: &'static NodeList<'static>,
-    scan: Option<probe::Scan<'mcx>>,
-    page: Option<(u16, ScanDirection)>,
-    _index: Relation<'mcx>,
+    source: Option<Source<'mcx>>,
+    page: Option<u16>,
     _heap: Relation<'mcx>,
+}
+
+enum Source<'m> {
+    Index { scan: probe::Scan<'m>, direction: ScanDirection, _index: Relation<'m> },
+    Heap(PgBox<'m, small::Scan<'m>>),
+}
+
+impl<'m> Source<'m> {
+    fn next(&mut self, mcx: Mcx<'m>) -> PgResult<Option<&mut types_slot::SlotData<'m>>> {
+        match self {
+            Self::Index { scan, direction, .. } => Ok(scan.next_in(mcx, *direction)?.then_some(&mut scan.slot)),
+            Self::Heap(scan) => scan.next(),
+        }
+    }
 }
 
 /// What C1 serves.
 enum What {
     NoFrom(&'static NodeList<'static>),
     Probe(Shape<'static>),
+    Heap(small::Shape<'static>),
 }
 
 /// What a served portal runs: its own state (freed at the drop), or a kept probe (pkeep.rs, pgrust.point_portal_keep: given
@@ -120,7 +135,7 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     let what = match bare_result(pstmt) {
         Some(tlist) => What::NoFrom(tlist),
         None => match select::shape(pstmt) {
-            Verdict::Not => return None,
+            Verdict::Not => What::Heap(small::shape(pstmt)?),
             Verdict::Declined(why) => return declined(why),
             Verdict::Take(s) => What::Probe(s),
         },
@@ -133,7 +148,7 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     let why = runtime_refusal(elog::config::where_to_send_output())
         .or_else(|| types_portal::params::defers_to_evaluation(params).then_some("params fetched at evaluation"))
         .or_else(|| LIVE.with(|l| l.borrow().is_some()).then_some("a point portal is live"))
-        .or_else(|| (matches!(what, What::Probe(_)) && xact::IsolationIsSerializable()).then_some("serializable"));
+        .or_else(|| (!matches!(what, What::NoFrom(_)) && xact::IsolationIsSerializable()).then_some("serializable"));
     if let Some(why) = why {
         // `strict` raises where S0a's hook A would have built the plan (a FROM-less SELECT); S1x serves the planner's
         // own plan, so its decline is a word in the log in every mode, as S1's
@@ -178,6 +193,7 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
         let r = McxOwned::<BoundTy>::try_new(ctx, |mcx| match what {
             What::NoFrom(tlist) => build(mcx, pstmt, tlist, params),
             What::Probe(s) => build_probe(mcx, pstmt, &s, params),
+            What::Heap(s) => build_heap(mcx, pstmt, &s, params),
         });
         let popped = snapmgr::PopActiveSnapshot();
         r.and_then(|s| popped.map(|()| s))
@@ -325,16 +341,7 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
         Err(why) => return Ok(Bound { body: Body::Declined(why), cols: PgVec::new_in(mcx) }),
     };
     let tlist: &'static NodeList<'static> = &s.scan.scan.plan.targetlist;
-    let r = (|| -> PgResult<PgVec<'m, OutCol>> {
-        let k = tlist.len();
-        let mut cols: PgVec<'m, OutCol> = PgVec::new_in(mcx);
-        cols.try_reserve_exact(k).map_err(|_| mcx.oom(k * core::mem::size_of::<OutCol>()))?;
-        for t in tlist.iter() {
-            cols.push(out_col(t.as_target_entry().expect("checked by shape"))?);
-        }
-        scan.rescan()?;
-        Ok(cols)
-    })();
+    let r = scan_cols(mcx, tlist).and_then(|cols| scan.rescan().map(|()| cols));
     let cols = match r {
         Ok(cols) => cols,
         Err(e) => {
@@ -342,11 +349,31 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
             return Err(e);
         }
     };
-    let page = s.page.map(|n| {
-        let dir = if s.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
-        (n, dir)
-    });
-    Ok(Bound { body: Body::Probe(Probe { tlist, scan: Some(scan), page, _index: index, _heap: heap }), cols })
+    let direction = if s.page.is_some() && s.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
+    let source = Some(Source::Index { scan, direction, _index: index });
+    Ok(Bound { body: Body::Probe(Probe { tlist, source, page: s.page, _heap: heap }), cols })
+}
+
+fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>) -> PgResult<PgVec<'m, OutCol>> {
+    let k = tlist.len();
+    let mut cols = PgVec::new_in(mcx);
+    cols.try_reserve_exact(k).map_err(|_| mcx.oom(k * core::mem::size_of::<OutCol>()))?;
+    for t in tlist.iter() {
+        cols.push(out_col(t.as_target_entry().expect("checked by shape"))?);
+    }
+    Ok(cols)
+}
+
+fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small::Shape<'static>, params: ParamListHandle) -> PgResult<Bound<'m>> {
+    super::super::start_checks(pstmt, Cmd::Select, mcx)?;
+    let heap = table::table_open(mcx, s.relid, NoLock)?;
+    let Some(key) = with_params(params, |ps| s.key(&heap, ps)) else {
+        return Ok(Bound { body: Body::Declined("heap or parameter"), cols: PgVec::new_in(mcx) });
+    };
+    let scan = small::Scan::begin(mcx, &heap, s, key)?;
+    let cols = scan_cols(mcx, s.tlist)?;
+    let source = Some(Source::Heap(scan));
+    Ok(Bound { body: Body::Probe(Probe { tlist: s.tlist, source, page: Some(s.count), _heap: heap }), cols })
 }
 
 /// The portal's parameters as a slice (none: empty).
@@ -428,12 +455,12 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                 Ok((1, max_rows != 1, true))
             }
             Body::Probe(pr) => {
-                let scan = pr.scan.as_mut().ok_or_else(missing)?;
+                let source = pr.source.as_mut().ok_or_else(missing)?;
                 let mut rows = 0u64;
-                if let Some((remaining, direction)) = &mut pr.page {
+                if let Some(remaining) = &mut pr.page {
                     // The page shares the session's wire node. Keep a large
                     // DataRow out of its long-lived buffer.
-                    let mut row = mcx::MemoryContext::new_bump("GravityIndexPageRow");
+                    let mut row = mcx::MemoryContext::new_bump("GravityPageRow");
                     row.set_owner(memledger::charge::context().0);
                     loop {
                         // A protocol row count suspends even when it coincides
@@ -445,10 +472,10 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                             cancelpoll::interrupts::check()?;
                             return Ok((rows, true, true));
                         }
-                        if !scan.next_in(mcx, *direction)? {
+                        let Some(slot) = source.next(mcx)? else {
                             return Ok((rows, true, true));
-                        }
-                        select::project(pr.tlist, &mut scan.slot, &mut values, &mut isnull);
+                        };
+                        select::project(pr.tlist, slot, &mut values, &mut isnull);
                         wire.send_row_in(&values, &isnull, row.mcx())?;
                         row.reset();
                         *remaining -= 1;
@@ -459,10 +486,10 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                     if max_rows > 0 && rows == max_rows as u64 {
                         return Ok((rows, false, false));
                     }
-                    if !scan.next(mcx)? {
+                    let Some(slot) = source.next(mcx)? else {
                         return Ok((rows, true, true));
-                    }
-                    select::project(pr.tlist, &mut scan.slot, &mut values, &mut isnull);
+                    };
+                    select::project(pr.tlist, slot, &mut values, &mut isnull);
                     wire.send_row_in(&values, &isnull, run)?;
                     rows += 1;
                 }
@@ -509,7 +536,10 @@ pub(in crate::runner) fn drop_portal(token: u64) {
                 // S1x: ExecEndIndexScan's index_endscan (its error, an AM's own failure, has no caller to reach: C4 runs
                 // from PortalDrop's cleanup), then the relations close with the state
                 let _ = state.with_mut_mcx(|mcx, b| match &mut b.body {
-                    Body::Probe(pr) => pr.scan.take().map_or(Ok(()), |scan| scan.end(mcx)),
+                    Body::Probe(pr) => match pr.source.take() {
+                        Some(Source::Index { scan, _index, .. }) => scan.end(mcx),
+                        _ => Ok(()), // The heap scan releases its slot and ends on drop.
+                    },
                     _ => Ok(()),
                 });
                 drop(state);

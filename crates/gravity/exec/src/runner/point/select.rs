@@ -49,7 +49,7 @@ pub(super) fn single_row_limit_child<'p>(root: Node<'p>) -> Option<Node<'p>> {
     fixed_limit(root).map(|(child, _)| child)
 }
 
-fn fixed_limit<'p>(root: Node<'p>) -> Option<(Node<'p>, i64)> {
+pub(super) fn fixed_limit<'p>(root: Node<'p>) -> Option<(Node<'p>, i64)> {
     let limit = root.as_limit()?;
     let plan = &limit.plan;
     let child = plan.lefttree?;
@@ -90,28 +90,36 @@ fn fixed_limit<'p>(root: Node<'p>) -> Option<(Node<'p>, i64)> {
     Some((child, count))
 }
 
+pub(super) fn plain_relation(p: &PlannedStmt<'_>, scan: &types_nodes::plannodes::Scan<'_>) -> Result<(Oid, LOCKMODE), &'static str> {
+    let plain = p.commandType == CmdType::CMD_SELECT && p.utilityStmt.is_none() && p.canSetTag && !p.hasReturning && !p.hasModifyingCTE;
+    let empty = p.rowMarks.is_nil() && p.subplans.is_nil() && p.paramExecTypes.is_nil() && p.resultRelations.is_nil() && !p.parallelModeNeeded;
+    if !(plain && empty) {
+        return Err("statement");
+    }
+    let Some(rte) = (p.rtable.len() == 1).then(|| p.rtable.nth(0).as_range_tbl_entry()).flatten() else {
+        return Err("range table");
+    };
+    if rte.rtekind != RTEKind::RTE_RELATION || rte.inh || rte.tablesample.is_some() || !rte.securityQuals.is_nil() || scan.scanrelid != 1 {
+        return Err("range table");
+    }
+    Ok((rte.relid, rte.rellockmode))
+}
+
 /// The statement-level and plan-level test, pointer checks only (the relations' own tests are `relation_refusal`).
 pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Verdict<'p> {
     let Some((scan, count)) = p.planTree.and_then(|root| {
         if let Some(s) = root.as_index_scan() {
             return Some((s, None));
         }
-        let (child, n) = fixed_limit(root)?;
-        Some((child.as_index_scan()?, Some(n)))
+        let s = root.as_limit()?.plan.lefttree?.as_index_scan()?;
+        Some((s, Some(fixed_limit(root)?.1)))
     }) else {
         return Verdict::Not;
     };
-    let plain = p.commandType == CmdType::CMD_SELECT && p.utilityStmt.is_none() && p.canSetTag && !p.hasReturning && !p.hasModifyingCTE;
-    let empty = p.rowMarks.is_nil() && p.subplans.is_nil() && p.paramExecTypes.is_nil() && p.resultRelations.is_nil() && !p.parallelModeNeeded;
-    if !(plain && empty) {
-        return Verdict::Declined("statement");
-    }
-    let Some(rte) = (p.rtable.len() == 1).then(|| p.rtable.nth(0).as_range_tbl_entry()).flatten() else {
-        return Verdict::Declined("range table");
+    let (relid, lockmode) = match plain_relation(p, &scan.scan) {
+        Ok(pair) => pair,
+        Err(why) => return Verdict::Declined(why),
     };
-    if rte.rtekind != RTEKind::RTE_RELATION || rte.inh || rte.tablesample.is_some() || !rte.securityQuals.is_nil() || scan.scan.scanrelid != 1 {
-        return Verdict::Declined("range table");
-    }
     let plan = &scan.scan.plan;
     let bare = plan.lefttree.is_none() && plan.righttree.is_none() && plan.initPlan.is_nil() && plan.qual.is_nil() && scan.indexorderby.is_nil();
     if !bare {
@@ -129,12 +137,12 @@ pub(super) fn shape<'p>(p: &PlannedStmt<'p>) -> Verdict<'p> {
     if plan.targetlist.is_nil() || !plan.targetlist.iter().all(|t| t.as_target_entry().is_some_and(entry)) {
         return Verdict::Declined("target list");
     }
-    Verdict::Take(Shape { scan, relid: rte.relid, lockmode: rte.rellockmode, page })
+    Verdict::Take(Shape { scan, relid, lockmode, page })
 }
 
 /// A target entry S1 projects: a column of the scanned table (not a system column or the whole row) or a constant, with
 /// a name the wire's out row holds and a type it has a form for (no cstring, as S0a and the lowering's `col_of`).
-fn entry(te: &TargetEntry<'_>) -> bool {
+pub(super) fn entry(te: &TargetEntry<'_>) -> bool {
     let named = !te.resjunk && te.resname.is_none_or(|n| n.len() < gravity_program::program::NAME_LEN) && !cstring(te);
     let column = te.expr.as_var().is_some_and(|v| v.varno == 1 && v.varattno > 0 && v.varlevelsup == 0);
     named && (column || te.expr.as_const().is_some())

@@ -43,6 +43,7 @@ mod rel;
 mod run;
 mod select;
 mod skip;
+mod small;
 mod update;
 
 /// Hook A: S0's SELECT without FROM (`nofrom`), else S5's point statement (`skip`, pgrust.point_noplan); `Err` hands
