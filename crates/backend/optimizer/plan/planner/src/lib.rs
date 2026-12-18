@@ -18,6 +18,7 @@ pub mod groupkey_trim;
 pub mod grouping;
 pub mod decorrelate;
 mod projected;
+mod bounded_page;
 pub(crate) mod unnest;
 pub mod groupingsets_union;
 pub mod gravity_paths;
@@ -381,6 +382,17 @@ pub fn standard_planner<'mcx>(
     // forgotten run: its relation pins (partdesc.c:472) are released on the
     // success exit (planner.c:624-625) and, by the local's drop, on every
     // `?` exit (C: the resource owner's relcache release).
+    if let Some(plan) = bounded_page::offer(mcx, parse, bound_params)? {
+        let mut owner = mcx::ArenaForget::new(PlannerRun::new(mcx));
+        let run = &mut *owner;
+        run.root.query_level = 1;
+        run.root.command_type = parse.commandType;
+        run.root.parse = run.intern_query(parse);
+        run.glob.bound_params = bound_params;
+        run.glob.max_parallel_hazard = PROPARALLEL_UNSAFE;
+        run.assess_parallel = false;
+        return finalize_plan(mcx, run, plan, &mut None);
+    }
     let parse = projected::page(mcx, parse)?.unwrap_or(parse);
     let alternative = decorrelate::alternative(mcx, parse)?;
     let (unnested, restricted) = unnest::alternatives(mcx, parse)?;
@@ -415,7 +427,7 @@ pub fn standard_planner<'mcx>(
     let best_path = plan_query(&mut run_owner, &mut partition_directory, parse, bound_params, tuple_fraction)?;
     let indexed_page = (alternative.is_some() || unnested.is_some() || restricted.is_some())
         && decorrelate::indexed_page(&run_owner)?;
-    let (mut run, best_path) = match alternative.filter(|_| !indexed_page) {
+    let (run, best_path) = match alternative.filter(|_| !indexed_page) {
         Some(alt) => {
             let alt_owner = alt_owner.insert(mcx::ArenaForget::new(PlannerRun::new(mcx)));
             let alt_path = plan_query(alt_owner, &mut alt_directory, alt, bound_params, tuple_fraction)?;
@@ -428,7 +440,7 @@ pub fn standard_planner<'mcx>(
         None => (&mut *run_owner, best_path),
     };
     let order = probe.and_then(|p| p.order(run, best_path, true));
-    let (mut run, best_path) = match unnested.filter(|_| !indexed_page && (probe.is_none() || order.is_some())) {
+    let (run, best_path) = match unnested.filter(|_| !indexed_page && (probe.is_none() || order.is_some())) {
         Some(u) => match plan_query(
             unnest_owner.insert(mcx::ArenaForget::new(PlannerRun::new(mcx))),
             &mut unnest_directory,
@@ -453,7 +465,7 @@ pub fn standard_planner<'mcx>(
     };
     // the unnested form with a binding's group restricted to the outer level's keys (unnest.rs restriction), costed against
     // the full grouped pass above
-    let (mut run, best_path) = match restricted.filter(|_| !indexed_page) {
+    let (run, best_path) = match restricted.filter(|_| !indexed_page) {
         Some(u) => match plan_query(
             restricted_owner.insert(mcx::ArenaForget::new(PlannerRun::new(mcx))),
             &mut restricted_directory,
@@ -500,7 +512,16 @@ pub fn standard_planner<'mcx>(
         None => (run, best_path),
     };
     crate::gravity_width_cost::trace(run, best_path)?;
-    let mut top_plan = create_plan(&mut run, best_path)?;
+    let top_plan = create_plan(&mut run, best_path)?;
+    finalize_plan(mcx, run, top_plan, &mut partition_directory)
+}
+
+fn finalize_plan<'mcx>(
+    mcx: Mcx<'mcx>,
+    mut run: &mut PlannerRun<'mcx>,
+    mut top_plan: types_nodes::Node<'mcx>,
+    partition_directory: &mut Option<partdesc::PartitionDirectory<'mcx>>,
+) -> PgResult<PlannedStmt<'mcx>> {
 
     // C planner.c:444-451 wraps a SCROLL cursor's plan in Material when
     // !ExecSupportsBackwardScan, so the EXECUTOR can run backwards on demand.

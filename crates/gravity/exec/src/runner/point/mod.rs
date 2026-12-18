@@ -45,6 +45,7 @@ mod rel;
 mod run;
 mod select;
 mod skip;
+mod ordered;
 mod small;
 mod update;
 

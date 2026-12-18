@@ -41,7 +41,7 @@ use super::nofrom::{bound_result, runs_sql, RUNS_SQL};
 use super::out::out_col;
 use super::run::with_run;
 use super::select::{self, Shape, Verdict};
-use super::{lookup, one_join, pkeep, probe, report, reporting, runtime_refusal, small, strict_error, POINT_BIT};
+use super::{lookup, one_join, ordered, pkeep, probe, report, reporting, runtime_refusal, small, strict_error, POINT_BIT};
 use crate::inputs::knobs::seam::{point_path, POINT_PATH_OFF, POINT_PATH_STRICT};
 
 mcx::bind!(BoundTy => Bound<'mcx>);
@@ -130,6 +130,7 @@ impl Projection {
 enum Source<'m> {
     Index { scan: probe::Scan<'m>, direction: ScanDirection, _index: Relation<'m> },
     Heap(PgBox<'m, small::Scan<'m>>),
+    Ordered(PgBox<'m, ordered::Scan<'m>>),
 }
 
 impl<'m> Source<'m> {
@@ -137,6 +138,7 @@ impl<'m> Source<'m> {
         match self {
             Self::Index { scan, direction, .. } => Ok(scan.next_in(mcx, *direction)?.then_some(&mut scan.slot)),
             Self::Heap(scan) => scan.next(),
+            Self::Ordered(scan) => scan.next(),
         }
     }
 }
@@ -147,6 +149,7 @@ enum What {
     NoFrom(&'static NodeList<'static>),
     Probe(Shape<'static>),
     Heap(small::Shape<'static>),
+    Ordered(ordered::Shape<'static>),
     OneJoin(one_join::Shape<'static>),
     Lookup(lookup::Shape<'static>),
 }
@@ -195,6 +198,7 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
         Some(tlist) => Some(What::NoFrom(tlist)),
         None => match select::shape(pstmt, ps) {
             Verdict::Not => small::shape(pstmt, ps).map(What::Heap)
+                .or_else(|| ordered::shape(pstmt, ps).map(What::Ordered))
                 .or_else(|| one_join::shape(pstmt, ps).map(What::OneJoin))
                 .or_else(|| lookup::shape(pstmt, ps).map(What::Lookup)),
             Verdict::Declined(why) => {
@@ -239,7 +243,7 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     }
     let page = match &what {
         What::Probe(s) if s.page.is_some() => pkeep::PageKey::new(cplan, pstmt),
-        What::Heap(_) => pkeep::PageKey::new(cplan, pstmt),
+        What::Heap(_) | What::Ordered(_) => pkeep::PageKey::new(cplan, pstmt),
         _ => None,
     };
     open(portal, pstmt, what, params, page).transpose()
@@ -368,6 +372,7 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
             What::NoFrom(tlist) => build(mcx, pstmt, tlist, params),
             What::Probe(s) => build_probe(mcx, pstmt, &s, params, page),
             What::Heap(s) => build_heap(mcx, pstmt, &s, params, page),
+            What::Ordered(s) => build_ordered(mcx, pstmt, &s, page),
             What::Lookup(s) => match with_params(params, |ps| lookup::Scan::begin(mcx, pstmt, &s, ps))? {
                 Some(scan) => Ok(Bound { body: Body::Lookup(scan), cols: scan_cols(mcx, s.tlist, None)?.0 }),
                 None => Ok(Bound { body: Body::Declined("lookup inputs"), cols: Columns::New(PgVec::new_in(mcx)) }),
@@ -567,6 +572,17 @@ fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>, page: Option<pkeep::PageKey
         cols.push(out_col(te)?);
     }
     Ok((Columns::New(cols), projection))
+}
+
+fn build_ordered<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &ordered::Shape<'static>, page: Option<pkeep::PageKey>) -> PgResult<Bound<'m>> {
+    super::super::start_checks(pstmt, Cmd::Select, mcx)?;
+    let heap = table::table_open(mcx, s.relid, NoLock)?;
+    let Some(scan) = ordered::Scan::begin(mcx, &heap, s)? else {
+        return Ok(Bound { body: Body::Declined("ordered heap"), cols: Columns::New(PgVec::new_in(mcx)) });
+    };
+    let (cols, projection) = scan_cols(mcx, s.tlist, page)?;
+    let source = Some(Source::Ordered(scan));
+    Ok(Bound { body: Body::Probe(Probe { tlist: s.tlist, source, page: Some(s.count), projection, _heap: heap }), cols })
 }
 
 fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small::Shape<'static>, params: ParamListHandle, page: Option<pkeep::PageKey>) -> PgResult<Bound<'m>> {

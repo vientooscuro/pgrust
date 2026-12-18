@@ -18,6 +18,7 @@ fmgr_core = { path = "../../backend/utils/fmgr/fmgr_core" } # runner/point/probe
 lmgr_seams = { path = "../../backend/storage/lmgr/lmgr_seams" } # runner/point/select.rs (pglpoint S1): the index lock the planner took, held
 miscinit_seams = { path = "../../backend/utils/init/miscinit_seams" } # runner/point/skip.rs (pgrust.point_noplan): the role a memo slot is filed for
 gravity_deps = { path = "../deps" }
+heaptuple = { path = "../../backend/access/common/heaptuple" }
 heaptoast = { path = "../../backend/access/heap/heaptoast" }
 numutils = { path = "../../backend/utils/adt/numutils" }
 gravity_abi = { path = "../abi" }

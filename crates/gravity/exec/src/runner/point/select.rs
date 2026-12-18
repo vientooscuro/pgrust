@@ -81,6 +81,11 @@ pub(super) fn fixed_limit<'p>(root: Node<'p>, params: &[ParamExternData]) -> Opt
         return None;
     }
 
+    identity_projection(plan, child)?;
+    Some((child, count))
+}
+
+pub(super) fn identity_projection<'p>(plan: &types_nodes::plannodes::Plan<'p>, child: Node<'p>) -> Option<()> {
     // set_dummy_tlist_references projects the child slots by position.
     // The portal builds its wire columns from the child, including labels.
     let cols = &child.as_plan()?.targetlist;
@@ -101,7 +106,8 @@ pub(super) fn fixed_limit<'p>(root: Node<'p>, params: &[ParamExternData]) -> Opt
                 || (src.expr.as_op_expr().is_some() && child.as_hash_join().is_some())
                 || (child.as_nest_loop().is_some() && (src.expr.as_op_expr().is_some() || src.expr.as_null_test().is_some()
                     || src.expr.as_coalesce_expr().is_some() || src.expr.as_case_expr().is_some() || src.expr.as_bool_expr().is_some()
-                    || src.expr.as_coerce_via_io().is_some() || src.expr.as_func_expr().is_some())) => {
+                    || src.expr.as_coerce_via_io().is_some() || src.expr.as_func_expr().is_some()
+                    || src.expr.as_scalar_array_op_expr().is_some())) => {
                 use gravity_expr::nodes::func::{expr_collation, expr_type, expr_typmod};
                 a.varno == OUTER_VAR && a.varattno == src.resno && a.varlevelsup == 0
                     && a.vartype == expr_type(src.expr) && a.vartypmod == expr_typmod(src.expr) && a.varcollid == expr_collation(src.expr)
@@ -114,7 +120,7 @@ pub(super) fn fixed_limit<'p>(root: Node<'p>, params: &[ParamExternData]) -> Opt
             return None;
         }
     }
-    Some((child, count))
+    Some(())
 }
 
 pub(super) fn plain_relation(p: &PlannedStmt<'_>, scan: &types_nodes::plannodes::Scan<'_>) -> Result<(Oid, LOCKMODE), &'static str> {
