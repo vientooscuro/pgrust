@@ -73,6 +73,16 @@ const TEXT_SET: [(&str, &str, &str); 7] = [
 /// price a row is at most the walk's (base + one compare an element) in every measured case at the leader's rows and the
 /// widest measured (a list's form is chosen without the relation's facts). On the R5 rows: 2, as before.
 pub fn text_set_min() -> Option<usize> {
+    // A server installs its ratios once. Earlier callers still need the reference profile.
+    static MIN: pgsync::OnceLock<Option<usize>> = pgsync::OnceLock::new();
+    if cost_profile::anchor::installed() {
+        *MIN.get_or_init(measured_text_set_min)
+    } else {
+        measured_text_set_min()
+    }
+}
+
+fn measured_text_set_min() -> Option<usize> {
     let mut n = 2usize;
     for w in ends(u16::MAX) {
         for (base, elem, set) in TEXT_SET {
