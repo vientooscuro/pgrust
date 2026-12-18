@@ -26,6 +26,8 @@ struct Entry {
     block: u32,
     off: u16,
     nulls: u8,
+    /// First entry in a bucket only. Occupies padding.
+    hand: u8,
     values: [Word; COLUMNS],
 }
 
@@ -39,14 +41,29 @@ struct Table {
 }
 
 impl Table {
-    fn slot(&mut self, key: i32) -> &mut Entry {
+    fn first(&self, key: i32) -> usize {
         let bits = self.entries.len().trailing_zeros();
-        let index = (key as u32).wrapping_mul(0x9e3779b1) >> (32 - bits);
-        &mut self.entries.as_mut_slice()[index as usize]
+        ((key as u32).wrapping_mul(0x9e3779b1) >> (32 - bits)) as usize & !3
     }
 
-    // Grow only for a site with demonstrated key reuse. A direct-mapped
-    // table can drop all prior entries on resize.
+    fn lookup(&self, key: i32) -> Entry {
+        let first = self.first(key);
+        let slots = self.entries.as_slice();
+        slots[first..first + 4].iter().find(|e| e.off != 0 && e.key == key).copied().unwrap_or_default()
+    }
+
+    /// Replace one of four neighbours in rotation. Use the same buckets
+    /// while sampling: collisions can hide reuse from the admission test.
+    /// Hits never rewrite the cache and no entry grows or moves.
+    fn save(&mut self, entry: Entry) {
+        let first = self.first(entry.key);
+        let slots = self.entries.as_mut_slice();
+        let hand = slots[first].hand;
+        slots[first + hand as usize] = entry;
+        slots[first].hand = (hand + 1) & 3;
+    }
+
+    // Clear the sample when the hash mask changes.
     #[cold]
     fn grow(&mut self) {
         let old = self.entries.len();
@@ -163,11 +180,10 @@ impl Points {
                     entry.values[2] = vals[a as usize - 1].as_u64();
                 }
             }
-            *table.slot(key) = entry;
+            table.save(entry);
             return;
         }
-        let slot = table.slot(key);
-        *slot = Entry { key, block: pos.block, off: pos.off, ..Entry::default() };
+        let mut slot = Entry { key, block: pos.block, off: pos.off, ..Entry::default() };
         // bounded("key-columns: one to three by-value outputs")
         for (i, &a) in attnos.iter().enumerate() {
             let j = a as usize - 1;
@@ -177,6 +193,7 @@ impl Points {
                 slot.values[i] = vals[j].as_u64();
             }
         }
+        table.save(slot);
     }
 }
 
@@ -184,7 +201,7 @@ impl IndexSource {
     pub(super) fn replay_point(&mut self, cells: &mut Cells<'_>) -> Result<bool> {
         let Some(table) = &mut self.repeat.points.table else { return Ok(false) };
         let key = self.keys[0].sk_argument.as_i32();
-        let entry = *table.slot(key);
+        let entry = table.lookup(key);
         if entry.off == 0 || entry.key != key || table.command != self.snapshot.as_ref().expect("bound").curcid.get()
             || table.subxid != xact_seams::get_current_sub_transaction_id::call()
         {
