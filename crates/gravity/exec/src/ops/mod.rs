@@ -144,6 +144,11 @@ pub trait Live {
     fn answers(&self) -> u16 {
         ask::ALL
     }
+    /// A prepared instance can rule out a capability for its whole lifetime.
+    /// Read once, before the first pipeline runs.
+    fn active_answers(&self) -> u16 {
+        self.answers()
+    }
     fn claims_for(&self, _pipeline: usize) -> Option<&dyn MorselSource> {
         None
     }
@@ -219,12 +224,26 @@ pub fn protocol(kind: ProtoKind) -> Option<&'static dyn Protocol> {
     table[kind as usize]
 }
 
+// An execution normally has fewer than 64 lives. Transpose their answers
+// once so a pipeline can visit just its listeners, in declaration order.
+const QUESTIONS: usize = ask::ALL.count_ones() as usize;
+
+enum Answers {
+    Indexed([u64; QUESTIONS]),
+    Linear(memledger::ChargedVec<u16>),
+}
+
+impl Default for Answers {
+    fn default() -> Self {
+        Self::Indexed([0; QUESTIONS])
+    }
+}
+
 /// The v4 protocols of one execution (empty for a program that declares none).
 #[derive(Default)]
 pub struct State {
     lives: memledger::ChargedVec<Box<dyn Live>>,
-    /// rearm E2: each live's `answers`, read once at the prepare.
-    asks: memledger::ChargedVec<u16>,
+    asks: Answers,
     /// Combined answers let absent questions skip the per-pipeline walk.
     mask: u16,
     /// M8 (RT-1): the frame `set_frame` published last.
@@ -256,7 +275,22 @@ impl State {
 
     fn with_lives(lives: LiveList, mut asks: memledger::ChargedVec<u16>, owner: Option<(memledger::Owner, memledger::Kind)>) -> Self {
         let mut mask = ask::NONE;
-        asks.with_vec(|v| v.extend(lives.iter().map(|l| l.answers()).inspect(|&a| mask |= a))); // alloc: Exec charged owner
+        let asks = if lives.len() <= u64::BITS as usize {
+            let mut by_question = [0; QUESTIONS];
+            for (i, live) in lives.iter().enumerate() {
+                let mut flags = live.active_answers() & ask::ALL;
+                mask |= flags;
+                // bounded("small-fixed: at most one bit per Live question")
+                while flags != 0 {
+                    by_question[flags.trailing_zeros() as usize] |= 1u64 << i;
+                    flags &= flags - 1;
+                }
+            }
+            Answers::Indexed(by_question)
+        } else {
+            asks.with_vec(|v| v.extend(lives.iter().map(|l| l.active_answers()).inspect(|&a| mask |= a))); // alloc: Exec charged owner
+            Answers::Linear(asks)
+        };
         Self { lives, asks, mask, frame: core::cell::Cell::new(None), owner }
     }
 
@@ -270,9 +304,34 @@ impl State {
     }
 
     /// rearm E2: the lives that answer question `q` (`ask`), in declaration order.
+    #[inline]
     fn asked(&self, q: u16) -> impl Iterator<Item = &dyn Live> + '_ {
-        let masks = if self.answered(q) { &self.asks[..] } else { &[] };
-        self.lives.iter().zip(masks).filter(move |(_, &a)| a & q != 0).map(|(l, _)| &**l)
+        let mut pending = 0u64;
+        let masks = match &self.asks {
+            Answers::Indexed(ids) => {
+                let mut flags = q & ask::ALL;
+                // OR also deduplicates a live answering several questions.
+                // bounded("small-fixed: at most one bit per Live question")
+                while flags != 0 {
+                    pending |= ids[flags.trailing_zeros() as usize];
+                    flags &= flags - 1;
+                }
+                &[][..]
+            }
+            Answers::Linear(masks) if self.answered(q) => &masks[..],
+            Answers::Linear(_) => &[],
+        };
+        let mut linear = masks.iter().enumerate();
+        core::iter::from_fn(move || {
+            let i = if pending == 0 {
+                linear.find(|(_, &a)| a & q != 0)?.0
+            } else {
+                let i = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                i
+            };
+            Some(&*self.lives[i])
+        })
     }
 
     pub fn claims_for(&self, pipeline: usize) -> Option<&dyn MorselSource> {
@@ -500,6 +559,23 @@ mod dispatch_tests {
         assert_eq!(hits(ask::LATE), [2, 3]);
         assert_eq!(hits(ask::FRAME | ask::LATE), [0, 2, 3]);
         assert!(!State::default().answered(ask::ALL));
+
+        for count in [63, 64, 65, 129] {
+            let mut many = LiveList::none();
+            for i in 0..count {
+                let mask = match i {
+                    0 | 63 | 128 => ask::FRAME | ask::LATE,
+                    62 | 64 => ask::LATE,
+                    _ => ask::NONE,
+                };
+                many.with_vec(|v| v.push(Box::new(Item(mask, i)))); // alloc: Cold
+            }
+            let s = State::with_lives(many, memledger::ChargedVec::none(), None);
+            let hits = |q| s.asked(q).map(|l| l.drain_rank()).collect::<Vec<_>>(); // alloc: Cold
+            assert_eq!(hits(ask::FRAME | ask::LATE), [0, 62, 63, 64, 128].into_iter().filter(|&i| i < count).collect::<Vec<_>>());
+            assert_eq!(hits(ask::FRAME), [0, 63, 128].into_iter().filter(|&i| i < count).collect::<Vec<_>>());
+            assert!(hits(ask::DRAIN).is_empty());
+        }
     }
 }
 

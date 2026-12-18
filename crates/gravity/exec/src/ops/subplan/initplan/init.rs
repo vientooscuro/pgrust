@@ -213,6 +213,10 @@ impl Live for InitLive {
         crate::ops::ask::DEFERRED | crate::ops::ask::FRAME | crate::ops::ask::LATE
     }
 
+    fn active_answers(&self) -> u16 {
+        if self.rt.reader.is_some() { self.answers() } else { self.answers() & !crate::ops::ask::LATE }
+    }
+
     fn deferred(&self, pipeline: usize) -> bool {
         u16::try_from(pipeline).is_ok_and(|p| self.rt.members.binary_search(&p).is_ok())
     }
@@ -521,7 +525,10 @@ mod tests {
 
     #[test]
     fn d1035_an_eager_readers_start_runs_the_members_ahead_and_a_worker_reads_the_pair() {
+        let lazy = live(7, &[0, 1]);
+        assert_eq!(lazy.active_answers(), crate::ops::ask::FRAME | crate::ops::ask::DEFERRED);
         let l = eager(7, &[0, 1], 3);
+        assert_ne!(l.active_answers() & crate::ops::ask::LATE, 0);
         let mut r = Rec::new(None);
         r.wide = true;
         l.frame(Some(frame(&mut r)));

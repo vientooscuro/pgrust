@@ -115,6 +115,10 @@ impl Live for SetLive {
         crate::ops::ask::MERGE | crate::ops::ask::DEFERRED | crate::ops::ask::FRAME | crate::ops::ask::LATE
     }
 
+    fn active_answers(&self) -> u16 {
+        if self.reader.is_some() { self.answers() } else { self.answers() & !crate::ops::ask::LATE }
+    }
+
     fn merge_for(&self, pipeline: usize) -> Option<&dyn gravity_driver::Merge> {
         (pipeline == self.obj.pipeline).then_some(&NoMerge as &dyn gravity_driver::Merge)
     }
@@ -510,7 +514,9 @@ mod tests {
         let ctx: *mut Ctx = core::ptr::null_mut();
         // the reader runs on workers: its start builds the set, and the probe loads the header and runs nothing
         let mut w = lazy_set(&[2, 3]);
+        assert_eq!(w.active_answers() & crate::ops::ask::LATE, 0);
         w.reader = Some(4);
+        assert_ne!(w.active_answers() & crate::ops::ask::LATE, 0);
         let mut b = build(&w, &[7, 9]);
         b.wide = true;
         w.frame(Some(frame(&mut b)));
