@@ -2050,23 +2050,41 @@ pub fn footprint_regions(grant: Grant, program: &gravity_program::Program, width
     footprint_parts(grant, program, width).0
 }
 
+#[derive(Clone, Copy)]
+struct FootprintSlot {
+    held: u64,
+    // The latest producer's last consumer precedes the next producer, so at most one release is due.
+    due: usize,
+    kept: bool,
+}
+
+const INLINE_FOOTPRINT_SLOTS: usize = 16;
+
+// The scratch frame returns before executing any pipeline, including nested SPI calls.
+#[inline(never)]
 fn footprint_parts(grant: Grant, program: &gravity_program::Program, width: u16) -> (u64, u64) {
     use gravity_abi::breaker::Budget;
+    const EMPTY: FootprintSlot = FootprintSlot { held: 0, due: usize::MAX, kept: false };
     let plan = &program.slots;
-    // D4615: this call's scratch (the slots' held bytes and due pipelines, the arms runs) lives in one parentless bump
-    // context, charged to the calling thread's context owner (portal, else statement, else session), dropped on return
-    let scratch = mcx::MemoryContext::new_bump("gravity_footprint"); // alloc: Cold
-    let mut held: mcx::PgVec<'_, u64> = mcx::PgVec::with_capacity_in(plan.nslots(), scratch.mcx()); // alloc: Exec
-    held.resize(plan.nslots(), 0); // alloc: Exec
-    // per slot, the pipeline after which it frees: its latest producer's last consumer (an earlier producer's last consumer
-    // comes before the slot's next producer, so one per slot is due at a time)
-    let mut due: mcx::PgVec<'_, usize> = mcx::PgVec::with_capacity_in(plan.nslots(), scratch.mcx()); // alloc: Exec
-    due.resize(plan.nslots(), usize::MAX); // alloc: Exec
+    let n = plan.nslots();
+    let (mut inline, scratch, mut heap, arms);
+    let slots: &mut [FootprintSlot] = if n <= INLINE_FOOTPRINT_SLOTS && !program.v4.as_deref().is_some_and(|v| v.protos.iter().any(|p| p.kind == gravity_program::protos::ProtoKind::Arms)) {
+        inline = [EMPTY; INLINE_FOOTPRINT_SLOTS];
+        arms = None;
+        &mut inline[..n]
+    } else {
+        // D4615: the bump context charges both the slots and arm runs to the caller for this calculation.
+        scratch = mcx::MemoryContext::new_bump("gravity_footprint"); // alloc: Cold
+        heap = mcx::PgVec::with_capacity_in(n, scratch.mcx()); // alloc: Exec
+        heap.resize(n, EMPTY); // alloc: Exec
+        arms = Some(crate::lives::ArmRuns::of_in(program, scratch.mcx()));
+        &mut heap
+    };
     let (mut leader, mut share_w, mut fixed_w, mut peak) = (0u64, 0u64, 0u64, 0u64);
     let parallel = |pipe: &gravity_program::Pipeline| width >= 2 && pipe.parallel == gravity_program::Parallel::Eligible;
     let mut pinned = arena_allowance(program);
-    let kept = rerun_kept(program);
-    let arms = crate::lives::ArmRuns::of_in(program, scratch.mcx());
+    mark_rerun_kept(program, slots);
+    let continues = |p| arms.as_ref().is_some_and(|a| a.continues(p));
     let images = crate::node::program_images(program);
     let wall = grant.owner_wall_bytes();
     for (p, pipe) in program.pipelines.iter().enumerate() {
@@ -2091,7 +2109,7 @@ fn footprint_parts(grant: Grant, program: &gravity_program::Program, width: u16)
             // every footprint, a 256 MiB pool with four statements in flight, 1 / 4 / 16 MiB): the 78 statements every arm served
             // ran 16204-16600 ms (2.4 %, not monotonic), the bench 2990-3050 ms; refused 15 / 16 / 16, 14 of them in every arm
             // D2845: and at least the records' bound the breaker cost holds, the region its owner phase lays (`own_all`)
-            if pipe.owner.is_some() && !parallel(pipe) && !arms.continues(p) {
+            if pipe.owner.is_some() && !parallel(pipe) && !continues(p) {
                 let bytes = if plan.shared[s] { split.breaker.bytes as u64 + split.images.bytes as u64 } else { plan.bytes[s] as u64 };
                 // D4078: at most the statement's one-owner wall (`Grant::owner_wall`), the region past which its owner
                 // splits (`own_split`) and a chunk the pool refuses is a temp file (D491), never the format's ~4 GiB past it
@@ -2099,10 +2117,10 @@ fn footprint_parts(grant: Grant, program: &gravity_program::Program, width: u16)
             }
             // DR-12 (D285): a parallel owner whose records outgrow the idle leader region pins them past G at their bound
             // (`own_all`), reserved here at the records the breaker cost holds (D365's `held`)
-            if pipe.owner.is_some() && parallel(pipe) && !arms.continues(p) {
+            if pipe.owner.is_some() && parallel(pipe) && !continues(p) {
                 pinned += owner_past_leader(pipe, opened, wall);
             }
-            leader = leader + counted - core::mem::replace(&mut held[s], counted);
+            leader = leader + counted - core::mem::replace(&mut slots[s].held, counted);
             if parallel(pipe) {
                 let worker = if small { start_bytes(split.worker.bytes) } else { split.worker.bytes };
                 match b.budget {
@@ -2111,13 +2129,13 @@ fn footprint_parts(grant: Grant, program: &gravity_program::Program, width: u16)
                 }
             }
             peak = peak.max(leader + (share_w + fixed_w) * width as u64);
-            due[s] = program.last_consumer(p);
+            slots[s].due = program.last_consumer(p);
         }
-        for (s, d) in due.iter_mut().enumerate() {
-            if *d == p {
-                *d = usize::MAX;
-                if !kept[s] {
-                    leader -= core::mem::take(&mut held[s]);
+        for slot in slots.iter_mut() {
+            if slot.due == p {
+                slot.due = usize::MAX;
+                if !slot.kept {
+                    leader -= core::mem::take(&mut slot.held);
                 }
             }
         }
@@ -2135,18 +2153,16 @@ fn footprint_parts(grant: Grant, program: &gravity_program::Program, width: u16)
 /// so the Sort drew past the grant (a fresh zeroed region and a ledger L1 every statement, W8 1.10 vs W0 0.30 ms).
 /// Held to the statement's end as the runtime holds them (`settle_regions`); every slot a member consumes, as `skip_rerun`
 /// keeps them (`every`). A pulled set (`skip_pulled`, freed after its readers) has no Rerun proto and is not counted here.
-fn rerun_kept(program: &gravity_program::Program) -> Vec<bool> {
-    let mut kept = vec![false; program.slots.nslots()]; // alloc: Cold
-    let Some(v4) = program.v4.as_deref() else { return kept };
+fn mark_rerun_kept(program: &gravity_program::Program, slots: &mut [FootprintSlot]) {
+    let Some(v4) = program.v4.as_deref() else { return };
     for m in v4.protos.iter().filter(|x| x.kind == gravity_program::protos::ProtoKind::Rerun).map(|x| x.pipeline as usize) {
         let Some(pipe) = program.pipelines.get(m) else { continue };
         for s in pipe.consumes.iter().copied().chain(pipe.produces()) {
-            if let Some(k) = kept.get_mut(s as usize) {
-                *k = true;
+            if let Some(slot) = slots.get_mut(s as usize) {
+                slot.kept = true;
             }
         }
     }
-    kept
 }
 
 /// D193: the leader arena's room in every statement's footprint: admission's (`mempolicy::admit`).
@@ -3888,6 +3904,33 @@ mod e3b {
             let r = share(&run, 0, grant, w);
             assert!(r.breaker.bytes as u64 >= 64 * MIB, "W{w}: a slot-run spool keeps its floor ({})", r.breaker.bytes);
             assert!(footprint_regions(grant, &spool, w) < footprint_regions(grant, &run, w) / 64, "W{w}: the footprint reserves the floor");
+        }
+    }
+
+    #[test]
+    fn footprint_reuses_slots_and_keeps_rerun_inputs_across_the_inline_boundary() {
+        let bytes = |last: u8, rerun: bool, arms: bool| {
+            let st = Arena::new(1 << 14);
+            let sites = [SiteDesc::range_source(st.handle(), 128, &[1])];
+            let store = |slot| Pipeline::eligible(0, End::Breaker(Breaker { kind: BreakerKind::Materialize, slot, bytes: 0, budget: Budget::Fixed(2 << 20), spill: Spill::Runs }), 10);
+            let drain = |slot| Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming_one(slot);
+            let pipes = [store(0), drain(0), store(last), drain(last), store(0), drain(0)];
+            let mut p = Program::with_pipelines(Layout { nsites: 1, out_natts: 1, out_rows: 64, scratch_bytes: 0, exec_bytes: 0 }, &sites, &[OutCol::new("c", 20, -1, 8, true)], WritePlan::SELECT, pipes.map(|q| (q, Code::hand(noop))));
+            let mut protos = Vec::new(); // alloc: Cold
+            if rerun {
+                protos.push(Proto::new(ProtoKind::Rerun, 1)); // alloc: Cold
+            }
+            if arms {
+                protos.push(Proto::new(ProtoKind::Arms, 2).slot(last).arg(1)); // alloc: Cold
+            }
+            p.set_v4(&V4Descs::new(protos));
+            footprint_regions(Grant::of(64 * MIB), &p, 1)
+        };
+        let one = bytes(1, false, false);
+        assert!(one > 0);
+        for (slot, arms) in [(super::INLINE_FOOTPRINT_SLOTS as u8 - 1, false), (super::INLINE_FOOTPRINT_SLOTS as u8, false), (1, true)] {
+            assert_eq!(bytes(slot, false, arms), one);
+            assert_eq!(bytes(slot, true, arms), 2 * one, "the first reader holds its input beside the second store");
         }
     }
 
