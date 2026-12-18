@@ -789,6 +789,7 @@ pub fn exec_bind_message<'mcx>(
         // C: char **knownTextValues = NULL (allocate on first use).
         let mut known_text_values: Option<Vec<Option<String>>> = None;
 
+        let mut short_text = [0u8; 64];
         for paramno in 0..num_params {
             let frame = BindParamFrame {
                 portal_name: ctx_name,
@@ -835,10 +836,10 @@ pub fn exec_bind_message<'mcx>(
                         lsyscache::typ::getTypeInputInfo(ptype).map_err(pctx)?;
                     let pstring = match raw {
                         None => None,
-                        Some(raw) => Some(client_to_server_cstring(pmcx, raw).map_err(pctx)?),
+                        Some(raw) => Some(client_to_server_cstring(pmcx, raw, &mut short_text).map_err(pctx)?),
                     };
                     let cstr = pstring.as_ref().map(|v| {
-                        CStr::from_bytes_with_nul(v)
+                        CStr::from_bytes_with_nul(v.as_bytes())
                             .expect("client_to_server_cstring NUL-terminates")
                     });
                     let mut finfo = fmgr_seams::fmgr_info::call(typinput).map_err(pctx)?;
@@ -862,8 +863,8 @@ pub fn exec_bind_message<'mcx>(
                     // BuildParamLogString can still include the ellipsis.
                     let maxlen = guc_tables::backing::log_parameter_max_length_on_error();
                     if maxlen != 0 {
-                        if let Some(v) = &pstring {
-                            let s = String::from_utf8_lossy(&v[..v.len() - 1]);
+                        if let Some(v) = cstr {
+                            let s = String::from_utf8_lossy(v.to_bytes());
                             let kept = if maxlen < 0 {
                                 s.into_owned()
                             } else {
@@ -1128,6 +1129,12 @@ pub(crate) fn owned_msg_string<'mcx>(
     mcx: Mcx<'mcx>,
     msg: &mut StringInfo<'_>,
 ) -> PgResult<PgString<'mcx>> {
+    // Empty names in the extended protocol need no encoding conversion.
+    // Require the terminator inside the message, never StringInfo's sentinel.
+    if msg.as_bytes().get(msg.cursor) == Some(&0) {
+        msg.cursor += 1;
+        return Ok(PgString::new_in(mcx));
+    }
     let s = pqformat::pq_getmsgstring(mcx, msg)?;
     // Non-UTF8 here means the string is in a non-UTF8 database encoding the
     // UTF-8 engine cannot honor (see non_utf8_query_error); C would carry
@@ -1137,13 +1144,20 @@ pub(crate) fn owned_msg_string<'mcx>(
     PgString::from_str_in(text, mcx).map_err(Into::into)
 }
 
-// pg_client_to_server + the trailing NUL C scribbles onto the message buffer.
-fn client_to_server_cstring<'mcx>(
+// Keep the terminated input private to this parameter. A later error
+// context copies any text it needs before the next conversion.
+fn client_to_server_cstring<'a, 'mcx>(
     mcx: Mcx<'mcx>,
     raw: &[u8],
-) -> PgResult<PgVec<'mcx, u8>> {
+    scratch: &'a mut [u8],
+) -> PgResult<pqformat::PqString<'a, 'mcx>> {
     let mut v = match mbutils::pg_client_to_server(mcx, raw)? {
         Some(converted) => converted,
+        None if raw.len() < scratch.len() => {
+            scratch[..raw.len()].copy_from_slice(raw);
+            scratch[raw.len()] = 0;
+            return Ok(pqformat::PqString::Borrowed(&scratch[..=raw.len()]));
+        }
         None => {
             let mut v: PgVec<'mcx, u8> = PgVec::new_in(mcx);
             v.try_reserve_exact(raw.len() + 1).map_err(|_| mcx.oom(raw.len() + 1))?;
@@ -1153,7 +1167,7 @@ fn client_to_server_cstring<'mcx>(
     };
     v.try_reserve_exact(1).map_err(|_| mcx.oom(1))?;
     v.push(0);
-    Ok(v)
+    Ok(pqformat::PqString::Converted(v))
 }
 
 pub fn exec_execute_message<'mcx>(
@@ -1516,6 +1530,43 @@ pub fn exec_describe_portal_message<'mcx>(mcx: Mcx<'mcx>, portal_name: &str) -> 
 /// of the named or unnamed source.
 pub fn plan_cache_counts(stmt_name: &str) -> PgResult<(i64, i64)> {
     Ok(plancache::CachedPlanCounts(lookup_plansource(stmt_name)?))
+}
+
+#[cfg(test)]
+mod bind_string_tests {
+    use super::*;
+
+    #[test]
+    fn empty_name_requires_a_terminator_inside_the_message() {
+        let context = MemoryContext::new("portal name");
+        let m = context.mcx();
+        let mut msg = StringInfo::from_vec(mcx::slice_in(m, b"\0name\0\0").unwrap()).unwrap();
+        for (name, pos) in [("", 1), ("name", 6), ("", 7)] {
+            assert_eq!(owned_msg_string(m, &mut msg).unwrap().as_str(), name);
+            assert_eq!(msg.cursor, pos);
+        }
+        let error = owned_msg_string(m, &mut msg).err().unwrap();
+        assert_eq!(error.sqlstate(), types_error::ERRCODE_PROTOCOL_VIOLATION);
+        assert_eq!(msg.cursor, 7);
+    }
+
+    #[test]
+    fn short_text_is_private_and_reterminated_after_a_longer_parameter() {
+        mbutils::SetDatabaseEncoding(mbutils::pg_char_to_encoding("utf8")).unwrap();
+        let context = MemoryContext::new("bind text");
+        let m = context.mcx();
+        let mut scratch = [0x7fu8; 64];
+        for bytes in [&[b'x'; 63][..], b"7", b"", "Текст".as_bytes(), &[b'x'; 64], &[b'x'; 8195]] {
+            let text = client_to_server_cstring(m, bytes, &mut scratch).unwrap();
+            assert_eq!(matches!(text, pqformat::PqString::Borrowed(_)), bytes.len() < 64);
+            assert_ne!(text.as_bytes().as_ptr(), bytes.as_ptr());
+            assert_eq!(CStr::from_bytes_with_nul(text.as_bytes()).unwrap().to_bytes(), bytes);
+        }
+        for bytes in [b"a\xff", b"b\0"] {
+            let error = client_to_server_cstring(m, bytes, &mut scratch).unwrap_err();
+            assert_eq!(error.sqlstate(), types_error::ERRCODE_CHARACTER_NOT_IN_REPERTOIRE);
+        }
+    }
 }
 
 #[cfg(test)]
