@@ -1740,6 +1740,41 @@ fn clause_sides_match_join(
     }
 }
 
+// D393: a streamed append cannot probe a RIGHT hash join when an arm
+// reads a grouped result before probing. Prefer building on the append
+// only if the exact mirror has already survived path pruning.
+fn grouped_probe_has_mirror<'m>(run: &PlannerRun<'m>, joinrel: RelId, outer: PathId, inner: PathId) -> bool {
+    use types_pathnodes::{PathNode, PlannerInfo};
+
+    fn input<'a, 'm>(
+        run: &'a PlannerRun<'m>, mut root: &'a PlannerInfo<'m>, mut id: PathId,
+    ) -> Option<(&'a PlannerInfo<'m>, &'a PathNode<'m>)> {
+        loop {
+            match root.path(id) {
+                PathNode::ProjectionPath(p) => id = p.subpath?,
+                PathNode::SubqueryScanPath(s) => {
+                    let index = root.rel(s.path.parent).subroot_idx?;
+                    root = &run.rel_subroots.get(index)?.root;
+                    id = s.subroot_subpath?;
+                }
+                p => return Some((root, p)),
+            }
+        }
+    }
+
+    let Some((root, PathNode::AppendPath(append))) = input(run, &run.root, outer) else { return false };
+    append.subpaths.len() > 1
+        && run.root.rel(joinrel).pathlist.iter().any(|&id| {
+            matches!(run.root.path(id), PathNode::HashPath(h)
+                if h.jpath.jointype == JOIN_LEFT && h.jpath.outerjoinpath == Some(inner)
+                    && h.jpath.innerjoinpath == Some(outer) && h.jpath.path.disabled_nodes == 0
+                    && h.jpath.path.param_info.is_none())
+        })
+        && append.subpaths.iter().any(|&arm| {
+            matches!(input(run, root, arm), Some((_, PathNode::AggPath(a))) if !a.groupClause.is_empty())
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_hashjoin_path<'mcx>(
     run: &mut PlannerRun<'mcx>,
@@ -1773,6 +1808,11 @@ fn try_hashjoin_path<'mcx>(
         inner_path,
     );
     if !relids_is_empty(&required_outer) && !relids_overlap(&required_outer, param_source_rels) {
+        return Ok(());
+    }
+    if jointype == JOIN_RIGHT && relids_is_empty(&required_outer)
+        && grouped_probe_has_mirror(run, joinrel, outer_path, inner_path)
+    {
         return Ok(());
     }
     let workspace = initial_cost_hashjoin(run, hashclauses, outer_path, inner_path, false);
