@@ -104,7 +104,7 @@ impl<'p> Walk<'_, '_, 'p> {
                 }
                 // a native SRF kind is the source's own loop; only a scalar / other function is a hosted call
                 for f in s.functions.iter() {
-                    if json_call(self.gx.catalog, f.node) {
+                    if !self.p.has(Prop::Jsonb) && json_call(self.gx.catalog, f.node) {
                         self.p.add(Prop::Jsonb);
                     }
                     match f.kind {

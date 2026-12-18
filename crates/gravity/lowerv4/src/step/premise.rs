@@ -24,7 +24,7 @@ impl<'p> Walk<'_, '_, 'p> {
         let mut found: PgVec<'_, Node<'p>> = PgVec::new_in(self.gx.mcx);
         visit(n, &mut |x| found.push_in(x));
         for x in found {
-            if json_call(self.gx.catalog, x) {
+            if !self.p.has(Prop::Jsonb) && json_call(self.gx.catalog, x) {
                 self.p.add(Prop::Jsonb);
             }
             match x.node_tag() {
@@ -184,8 +184,12 @@ pub(crate) fn json_call(cat: &dyn Catalog<'_>, x: Node<'_>) -> bool {
         NodeTag::T_JsonExpr | NodeTag::T_JsonConstructorExpr | NodeTag::T_JsonIsPredicate => return true,
         _ => return false,
     };
-    let polymorphic = fid.is_some_and(|f| f != 0 && cat.func(f).is_ok_and(|f| f.node_arg));
+    // Only a non-JSON result with a JSON input needs the signature.
+    // A function or operator still visits Walk::call for its other properties.
+    if json(x) {
+        return true;
+    }
     let mut arg = false;
-    kids(x, &mut |k| arg |= json(k));
-    json(x) || (arg && !polymorphic)
+    kids(x, &mut |k| arg = arg || json(k));
+    arg && !fid.is_some_and(|f| f != 0 && cat.func(f).is_ok_and(|f| f.node_arg))
 }

@@ -8118,6 +8118,7 @@ dependencies = [
  "funcapi",
  "gravity_abi",
  "gravity_backend",
+ "gravity_deps",
  "gravity_dict",
  "gravity_fn",
  "gravity_ir",

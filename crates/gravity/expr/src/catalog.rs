@@ -161,6 +161,8 @@ pub enum Support {
 }
 
 pub trait Catalog<'mcx> {
+    /// Test or alternate catalogs keep their own lookup semantics.
+    fn builtin_reads(&self) -> Option<BuiltinReads> { None }
     fn func(&self, funcid: Oid) -> PgResult<FuncFacts>;
     fn opcode(&self, opno: Oid) -> PgResult<Oid>;
     fn op_input_types(&self, opno: Oid) -> PgResult<(Oid, Oid)>;
@@ -223,21 +225,36 @@ pub trait Catalog<'mcx> {
 /// through `lsyscache` / `typcache`; text facts from `gravity_fn::collation`.
 pub struct PgCatalog;
 
-impl<'mcx> Catalog<'mcx> for PgCatalog {
-    fn func(&self, funcid: Oid) -> PgResult<FuncFacts> {
+impl PgCatalog {
+    fn read_func(funcid: Oid) -> PgResult<(FuncFacts, bool)> {
         let fi = fmgr_core::fmgr_info(funcid)?;
         let catalog = syscache_seams::lookup_pg_proc_shape::is_installed();
         let volatility = if catalog { lsyscache::func_volatile(funcid).ok().map(|v| v as u8) } else { None };
         let parallel = if catalog { lsyscache::func_parallel(funcid).ok().map(|v| v as u8) } else { None };
         let leakproof = if catalog { lsyscache::get_func_leakproof(funcid).ok() } else { None };
+        let mut complete = false;
         let node_arg = !catalog || !syscache_seams::lookup_pg_proc_signature::is_installed() || {
             let mut cx = mcx::MemoryContext::new_bump("gravity_expr signature"); // alloc: Cold
             let sig = lsyscache::get_func_signature(cx.mcx(), funcid).map(|(_, a)| a.iter().any(|&t| gravity_fn::typesem::expr::node_arg_type(t))).unwrap_or(true);
             cx.reset();
-            sig || lsyscache::get_func_variadictype(funcid).is_ok_and(|v| v == 2276)
+            sig || lsyscache::get_func_variadictype(funcid).is_ok_and(|v| {
+                // An unresolved (late) builtin stub also carries the oid.
+                complete = fi.is_builtin_body(funcid);
+                v == 2276
+            })
         };
         let prolang = if catalog { syscache_seams::lookup_pg_proc_shape::call(funcid).ok().flatten().map(|s| s.prolang) } else { None };
-        Ok(FuncFacts { strict: fi.fn_strict, retset: fi.fn_retset, nargs: fi.fn_nargs, volatility, parallel, node_arg, leakproof, prolang, body: fi.fn_body })
+        Ok((FuncFacts { strict: fi.fn_strict, retset: fi.fn_retset, nargs: fi.fn_nargs, volatility, parallel, node_arg, leakproof, prolang, body: fi.fn_body }, complete))
+    }
+}
+
+impl<'mcx> Catalog<'mcx> for PgCatalog {
+    fn builtin_reads(&self) -> Option<BuiltinReads> {
+        gravity_deps::armed().then(BuiltinReads::default)
+    }
+
+    fn func(&self, funcid: Oid) -> PgResult<FuncFacts> {
+        Self::read_func(funcid).map(|(facts, _)| facts)
     }
 
     fn opcode(&self, opno: Oid) -> PgResult<Oid> {
@@ -357,6 +374,92 @@ impl<'mcx> Catalog<'mcx> for PgCatalog {
             Support::Field { typid, attno } => row(typid)?.and_then(|d| d.attrs.get((attno as usize).checked_sub(1)?).filter(|a| !a.attisdropped).map(|a| a.atttypid)).unwrap_or(0),
         })
     }
+}
+
+/// One graph's successful catalog reads. Every hit checks and replays
+/// the exact dependencies into the current recording, including nested
+/// readers. Only value facts are retained. Nothing can refer to a plan,
+/// a collation, a function call frame, or the next lowering.
+#[derive(Default)]
+pub struct BuiltinReads {
+    entries: core::cell::Cell<Vec<(FuncFacts, gravity_deps::Held)>>,
+}
+
+impl BuiltinReads {
+    fn complete(id: Oid, facts: FuncFacts, signature: bool) -> bool {
+        signature && facts.body == id && facts.prolang == Some(fmgr_core::INTERNAL_LANGUAGE_ID)
+            && facts.strict && !facts.retset && !facts.node_arg
+            && matches!(facts.volatility, Some(b'i' | b's'))
+            && facts.parallel.is_some() && facts.leakproof.is_some()
+    }
+}
+
+impl<'mcx> Catalog<'mcx> for BuiltinReads {
+    fn func(&self, id: Oid) -> PgResult<FuncFacts> {
+        if id == 0 || id >= FIRST_NORMAL_OBJECT_ID || !gravity_deps::armed()
+            || fmgr_core::fmgr_isbuiltin(id).is_none()
+        {
+            return PgCatalog.func(id);
+        }
+        // Never hold a borrow across the dependency check or a catalog
+        // callback. A re-entrant lookup starts with an empty table.
+        let mut entries = self.entries.take();
+        if let Some(pos) = entries.iter().position(|(f, _)| f.body == id) {
+            let (f, read) = &entries[pos];
+            if read.holds() {
+                let answer = *f;
+                if gravity_deps::checking() {
+                    read.check("lowering builtin facts", || {
+                        PgCatalog::read_func(id).is_ok_and(|(now, ok)| ok && now == answer)
+                    });
+                }
+                self.entries.set(entries);
+                return Ok(answer);
+            }
+            entries.swap_remove(pos);
+        }
+        const CAPACITY: usize = 64;
+        if entries.len() == CAPACITY {
+            self.entries.set(entries);
+            return PgCatalog.func(id);
+        }
+        let (result, read) = gravity_deps::Held::fill(|| PgCatalog::read_func(id));
+        if let Ok((facts, signature)) = &result {
+            if Self::complete(id, *facts, *signature) && !read.deps().lagged()
+                && read.deps().iter().any(|dep| match dep {
+                    gravity_deps::Dep::Cat { cache, .. } | gravity_deps::Dep::CatList(cache) =>
+                        gravity_deps::SYSCACHE_RELOIDS.get(cache as usize) == Some(&types_core::catalog::PROCEDURE_RELATION_ID),
+                    _ => false,
+                })
+            {
+                entries.push((*facts, read)); // alloc: Cold
+            }
+        }
+        self.entries.set(entries);
+        result.map(|(f, _)| f)
+    }
+
+    // Keep call, type, collation and operator resolution on the catalog.
+    fn opcode(&self, opno: Oid) -> PgResult<Oid> { PgCatalog.opcode(opno) }
+    fn op_input_types(&self, opno: Oid) -> PgResult<(Oid, Oid)> { PgCatalog.op_input_types(opno) }
+    fn btree_cmp_proc(&self, opfamily: Oid, left: Oid, right: Oid) -> PgResult<Oid> { PgCatalog.btree_cmp_proc(opfamily, left, right) }
+    fn ordering_cmp_proc(&self, opno: Oid) -> PgResult<Oid> { PgCatalog.ordering_cmp_proc(opno) }
+    fn type_eq_opr(&self, typid: Oid) -> PgResult<Oid> { PgCatalog.type_eq_opr(typid) }
+    fn agg_finalfn(&self, aggfnoid: Oid) -> Option<Oid> { PgCatalog.agg_finalfn(aggfnoid) }
+    fn opclass(&self, opclass: Oid) -> PgResult<(Oid, Oid)> { PgCatalog.opclass(opclass) }
+    fn type_facts(&self, typid: Oid) -> PgResult<TypeFacts> { PgCatalog.type_facts(typid) }
+    fn type_cmp_proc(&self, typid: Oid) -> PgResult<Oid> { PgCatalog.type_cmp_proc(typid) }
+    fn base_type(&self, typid: Oid, typmod: &mut i32) -> PgResult<Oid> { PgCatalog.base_type(typid, typmod) }
+    fn domain(&self, typid: Oid) -> PgResult<DomainFacts<'mcx>> { PgCatalog.domain(typid) }
+    fn io(&self, typid: Oid) -> PgResult<IoFacts> { PgCatalog.io(typid) }
+    fn text(&self, collation: Oid) -> PgResult<TextFacts> { PgCatalog.text(collation) }
+    fn tier(&self, funcid: Oid) -> Tier { PgCatalog.tier(funcid) }
+    fn shim(&self, funcid: Oid) -> Option<&'static Shim> { PgCatalog.shim(funcid) }
+    fn enum_members(&self, typid: Oid) -> Option<Vec<(Oid, f32)>> { PgCatalog.enum_members(typid) }
+    fn regex_compiles(&self, pattern: &[u8], icase: bool, collation: Oid) -> bool { PgCatalog.regex_compiles(pattern, icase, collation) }
+    fn hash_key(&self, op: Oid, coll: Oid) -> PgResult<Result<gravity_fn::typesem::KeySem, gravity_fn::typesem::TypeClass>> { PgCatalog.hash_key(op, coll) }
+    fn hash_key_typed(&self, op: Oid, coll: Oid, lt: Oid, rt: Oid) -> PgResult<Result<gravity_fn::typesem::KeySem, gravity_fn::typesem::TypeClass>> { PgCatalog.hash_key_typed(op, coll, lt, rt) }
+    fn support(&self, q: Support) -> PgResult<Oid> { PgCatalog.support(q) }
 }
 
 leader_tls::leader_tls! {

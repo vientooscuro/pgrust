@@ -1060,11 +1060,71 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
         Ok(Lowered { value: self.word(value), valid, err })
     }
 
+    /// Count branches the independent arm guards would already generate.
+    /// Keep a trivial CASE on its select path.
+    fn case_has_branches(&self, whens: &[NodeId], default: Option<NodeId>) -> bool {
+        let mut n = usize::from(default.is_some_and(|d| !trivial(self.p, d)));
+        for pair in whens.chunks_exact(2) {
+            n += usize::from(!trivial(self.p, pair[1]));
+            n += usize::from(self.has_host(pair[0]));
+            if n >= 2 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn case_raise(&mut self, err: Value, exit: gravity_ir::Block) {
+        if matches!(self.b.const_of(err), Some((_, 0))) {
+            return;
+        }
+        let ok = self.b.create_block(&[]);
+        let fresh = self.b.icmp(IntCond::Eq, err, self.zero);
+        self.b.cond_br(fresh, (ok, &[]), (exit, &[self.zero, self.f, err]));
+        self.b.switch_to(ok);
+    }
+
+    /// All taken arms feed one typed row. An error in the test or a WHEN
+    /// reaches the same exit before another condition or result can run.
+    fn case_branches(&mut self, whens: &[NodeId], default: Option<NodeId>, test_err: Value) -> Result<Lowered, EmitError> {
+        let exit = self.b.create_block(&[Type::I64, Type::Bool, Type::I64]);
+        self.case_raise(test_err, exit);
+        for pair in whens.chunks_exact(2) {
+            let cond = self.node(pair[0])?;
+            self.case_raise(cond.err, exit);
+            let yes = self.b.create_block(&[]);
+            let next = self.b.create_block(&[]);
+            let truth = self.truth_of(&cond);
+            let hit = self.and(cond.valid, truth);
+            self.b.cond_br(hit, (yes, &[]), (next, &[]));
+            self.b.switch_to(yes);
+            let value = self.node(pair[1])?;
+            self.b.br(exit, &[value.value, value.valid, value.err]);
+            self.b.switch_to(next);
+        }
+        let value = match default {
+            Some(id) => self.node(id)?,
+            None => self.null(),
+        };
+        self.b.br(exit, &[value.value, value.valid, value.err]);
+        self.b.switch_to(exit);
+        let out = self.b.block_params(exit);
+        Ok(Lowered { value: out[0], valid: out[1], err: out[2] })
+    }
+
     /// D947 (GV-D5): PG evaluates a simple CASE's test before any arm (ExecInitExprRec, T_CaseExpr): its raise is the
     /// CASE's and no arm runs, whether an arm reads the test (the parser's shape) or not (a hand-built plan's).
     fn case(&mut self, id: NodeId, test_err: Value) -> Result<Lowered, EmitError> {
         let ExprNode::Case(c) = &self.p.nodes[id.0 as usize] else { unreachable!() };
         let whens = &self.p.kids[c.whens.start as usize..c.whens.start as usize + c.whens.len as usize];
+        if CaseSelect::on() && self.case_has_branches(whens, c.default) {
+            // A value first loaded inside an arm cannot dominate a later
+            // arm, the default or code after this CASE (see var).
+            self.depth += 1;
+            let result = self.case_branches(whens, c.default, test_err);
+            self.depth -= 1;
+            return result;
+        }
         let mut alive = self.go_fresh(self.t, test_err);
         let mut arms = mcx::reserved_in(whens.len() / 2, self.row.scratch);
         for pair in whens.chunks_exact(2) {

@@ -13,6 +13,7 @@ path = "src/lib.rs"
 # C7 runtime half: its leader-class thread-locals are declared through leader_tls!
 leader_tls = { path = "../../_support/leader_tls" }
 gravity_abi = { path = "../abi" }
+gravity_deps = { path = "../deps" }
 gravity_dict = { path = "../dict" }
 gravity_fn = { path = "../fn" }
 gravity_ir = { path = "../ir" }
