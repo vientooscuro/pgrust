@@ -96,6 +96,36 @@ fn with_px(f: impl FnOnce(&mut Px<'_, '_>)) {
 }
 
 #[test]
+fn checking_filter_columns_does_not_copy_the_scan_site() {
+    use gravity_decompose::{Am, Op};
+    use gravity_lowerv4::frame::iface::expr_face;
+    use gravity_program::{Reason as ProgramReason, SiteDesc};
+
+    let rig = MemoryContext::new("filter columns");
+    let m = rig.mcx();
+    let arena = Arena::new(1 << 18);
+    let a = arena.handle();
+    let attrs: [i16; 32] = core::array::from_fn(|i| i as i16 + 1);
+    let site = SiteDesc::range_source(a, 1, &attrs);
+    let source = Source::Range { site: site.copy_in(a), am: Am::Heap, scanrelid: 1, relid: 1 };
+    let mut pipeline = PipelineNode::new(a, 7, source, Pipeline::serial(-1, End::Sink, ProgramReason::NoDrivingSite));
+    pipeline.ops.push(Op::Filter(Node::mk_var(m, 1, 1, 16, -1, 0, 0).unwrap()));
+    let mut graph = PipelineGraph::new(a);
+    graph.pipelines.push(pipeline);
+    let gx = Gx { graph: &graph, facts: &NoFacts, catalog: &gravity_expr::PgCatalog, over: None, mcx: m };
+    let mut plan = Sequential::new(a);
+    let mut px = Px::new(a, &gx, &mut plan);
+    px.set_site(0, site);
+    let before = a.used();
+    for att in attrs {
+        let column = Node::mk_var(m, 1, att, 16, -1, 0, 0).unwrap();
+        let ex = expr_face(&7i32).0.compile_at(&mut px, (0, 1), column, None, 7);
+        assert!(matches!(&px.ex(ex).prog.nodes[..], [gravity_expr::ExprNode::Var(v)] if v.attno == att));
+    }
+    assert_eq!(a.used() - before, 0);
+}
+
+#[test]
 fn no_expressions_and_shared_expressions_both_assemble() {
     let rig = mcx::MemoryContext::new("GravityPlanRig");
     let cx = MemoryContext::new("core_px");

@@ -804,6 +804,11 @@ impl<'g, 'p> Px<'g, 'p> {
         self.drafts.push((k, s)); // alloc: Program
     }
 
+    pub(crate) fn site(&self, k: usize) -> Option<&SiteDesc> {
+        let k = self.ident(k);
+        self.drafts.iter().find(|d| d.0 == k).map(|d| &d.1)
+    }
+
     pub fn site_mut(&mut self, k: usize) -> Option<&mut SiteDesc> {
         let k = self.ident(k);
         self.drafts.iter_mut().find(|d| d.0 == k).map(|d| &mut d.1)

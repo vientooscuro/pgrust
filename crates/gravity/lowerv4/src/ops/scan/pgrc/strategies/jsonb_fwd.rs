@@ -197,16 +197,18 @@ pub(crate) fn bare_served(gx: &Gx<'_, '_>, k: usize, j: usize, site: &SiteDesc, 
 /// LATE's step check (step/expr.rs, after every rewrite of step `j` of pipeline `k`, its group's arguments and keys at its
 /// end): each OUTER read of a forwarded column jsonb_nums.rs `late` guards sits in the NULL arm of a forwarded lane's CASE
 /// (`rewrite`'s, over a hidden column past the projection's entries); else the step refuses.
-pub(crate) fn check(px: &mut Px<'_, '_>, (k, j): (usize, usize), c: &Compiled<'_>, node: i32) {
+pub(crate) fn check(px: &Px<'_, '_>, (k, j): (usize, usize), c: &Compiled<'_>, node: i32) {
     let gx = px.gx;
     if k >= gx.pipelines().len() || j != gx.pipelines()[k].ops.len() {
         return;
     }
     let Some((_, list)) = feed(gx, k) else { return };
-    let arena = px.arena;
     let mcx = px.mcx();
-    let Some(site) = px.site_mut(k).map(|s| s.copy_in(arena)) else { return };
-    let cols = super::jsonb_nums::late(px, k, &site);
+    let Some(site) = px.site(k) else { return };
+    let cols = super::jsonb_nums::late(px, k, site);
+    if cols == 0 {
+        return;
+    }
     let rs: PgVec<'_, i16> = list.iter().filter_map(|n| n.as_target_entry()).filter(|te| fwd_col(gx, k, te.resno).is_some_and(|a| site.lanes().iter().take(64).enumerate().any(|(l, d)| cols >> l & 1 != 0 && matches!(d.id, gravity_program::LaneId::Attr(x) if x == a)))).map(|te| te.resno).collect_in(mcx);
     if rs.is_empty() {
         return;

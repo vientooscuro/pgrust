@@ -139,10 +139,10 @@ pub(crate) fn late(px: &Px<'_, '_>, k: usize, site: &SiteDesc) -> u64 {
 /// C5 S4: key `e`'s `ex` (`path`: it keys by the path's code lane, step/percode_key.rs `KeyFp::stash`) over pipeline `k`: a
 /// key over a column `late` reads only where the path lane is invalid must take that form (any other reads every row).
 pub(crate) fn keyed(path: bool, px: &mut Px<'_, '_>, k: usize, e: Node<'_>, node: i32, ex: crate::frame::px::ExId) -> crate::frame::px::ExId {
-    let (arena, sr) = (px.arena, px.gx.pipelines()[k].source.relation().map_or(0, |r| r.0 as i32));
-    let Some(site) = px.site_mut(k).map(|s| s.copy_in(arena)).filter(|_| !path) else { return ex };
+    let sr = px.gx.pipelines()[k].source.relation().map_or(0, |r| r.0 as i32);
+    let Some(site) = px.site(k).filter(|_| !path) else { return ex };
     let col = crate::ops::scan::pgrc::strategies::jsonb_lanes::field_in(e.as_target_entry().map_or(e, |te| te.expr), sr, px.mcx()).and_then(|f| site.lanes().iter().take(64).position(|l| l.id == LaneId::Attr(f.0)));
-    if col.is_some_and(|l| late(px, k, &site) >> l & 1 != 0) {
+    if col.is_some_and(|l| late(px, k, site) >> l & 1 != 0) {
         crate::refuse!(node, crate::admit::refusal::Reason::Bug { payload: "a path group key over a late jsonb column that did not key by the path's code lane" });
     }
     ex

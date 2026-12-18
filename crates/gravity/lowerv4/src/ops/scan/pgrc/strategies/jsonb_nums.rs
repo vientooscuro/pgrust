@@ -129,14 +129,16 @@ pub(crate) fn rewrite(px: &mut Px<'_, '_>, (k, j): (usize, usize), c: &mut Compi
 /// LATE's step check (step/expr.rs, after every rewrite of step `j` of pipeline `k`): a column `late` guards is filled
 /// only where a path lane is invalid, so each read of it must sit in the NULL arm of a path lane's CASE (this module's,
 /// jsonb.codes'): reached from the root only under `CASE WHEN <path lane> IS NULL THEN ..`; else the step refuses.
-pub(crate) fn check(px: &mut Px<'_, '_>, (k, j): (usize, usize), c: &Compiled<'_>, node: i32) {
+pub(crate) fn check(px: &Px<'_, '_>, (k, j): (usize, usize), c: &Compiled<'_>, node: i32) {
     if k >= px.gx.pipelines().len() || j == 0 || !row_step(px.gx, k, j) {
         return;
     }
-    let arena = px.arena;
-    let Some(site) = px.site_mut(k).map(|s| s.copy_in(arena)) else { return };
-    let cols = late(px, k, &site);
-    let attnos: PgVec<'_, i16> = guarded_attnos(&site, cols).collect_in(px.mcx());
+    let Some(site) = px.site(k) else { return };
+    let cols = late(px, k, site);
+    if cols == 0 {
+        return;
+    }
+    let attnos: PgVec<'_, i16> = guarded_attnos(site, cols).collect_in(px.mcx());
     if attnos.is_empty() {
         return;
     }
@@ -146,7 +148,7 @@ pub(crate) fn check(px: &mut Px<'_, '_>, (k, j): (usize, usize), c: &Compiled<'_
         ExprNode::Var(v) if scan(v) && attnos.contains(&v.attno) => Some(v.attno),
         _ => None,
     };
-    if bare.is_some_and(|a| super::jsonb_fwd::bare_served(px.gx, k, j, &site, a)) {
+    if bare.is_some_and(|a| super::jsonb_fwd::bare_served(px.gx, k, j, site, a)) {
         return;
     }
     if !under_lanes(c, &|v| scan(v) && attnos.contains(&v.attno), &|v| scan(v) && v.attno >= SHRED_AT, px.mcx()) {
@@ -200,11 +202,11 @@ pub(super) fn under_lanes(c: &Compiled<'_>, target: &dyn Fn(&Var) -> bool, lane:
 
 /// LATE's key check (step/percode_key.rs `compile`): a key over a column `late` guards must have taken the path form
 /// (`stash`), whose NULL lane rows alone read the column; any other form reads every row's image, which is not filled.
-pub(crate) fn keyed(stash: bool, px: &mut Px<'_, '_>, k: usize, e: Node<'_>, node: i32) {
-    let (arena, sr) = (px.arena, px.gx.pipelines()[k].source.relation().map_or(0, |r| r.0 as i32));
-    let Some(site) = px.site_mut(k).map(|s| s.copy_in(arena)).filter(|_| !stash) else { return };
+pub(crate) fn keyed(stash: bool, px: &Px<'_, '_>, k: usize, e: Node<'_>, node: i32) {
+    let sr = px.gx.pipelines()[k].source.relation().map_or(0, |r| r.0 as i32);
+    let Some(site) = px.site(k).filter(|_| !stash) else { return };
     let col = field_in(e.as_target_entry().map_or(e, |te| te.expr), sr, px.mcx()).and_then(|f| site.lanes().iter().take(64).position(|l| l.id == gravity_program::LaneId::Attr(f.0)));
-    if col.is_some_and(|l| late(px, k, &site) >> l & 1 != 0) {
+    if col.is_some_and(|l| late(px, k, site) >> l & 1 != 0) {
         crate::refuse!(node, crate::admit::refusal::Reason::Bug { payload: "a path group key over a late guarded jsonb column that did not key by the path's code lane" });
     }
 }
