@@ -4821,6 +4821,51 @@ fn label_incrementalsort_with_costsize<'mcx>(
     Ok(())
 }
 
+// A second merge can reuse the first merge's outer order without a
+// sort. Preserve its cast as a hidden column too, so setrefs can read
+// the existing sort key through both joins instead of reconstructing
+// an expression in the upper merge clause.
+fn carry_merge_cast<'a>(
+    mcx: ::mcx::Mcx<'a>,
+    outer: Node<'a>,
+    clauses: &NodeList<'a>,
+) -> PgResult<Node<'a>> {
+    use types_nodes::{CoercionForm, JoinType};
+
+    let Some(lower) = outer.as_merge_join() else { return Ok(outer) };
+    if !matches!(lower.join.jointype, JoinType::JOIN_INNER | JoinType::JOIN_LEFT)
+        || clauses.len() != 1 || lower.mergeclauses.len() != 1
+    {
+        return Ok(outer);
+    }
+    let arg = |n: Node<'a>| n.as_op_expr().filter(|c| c.args.len() == 2).map(|c| c.args.nth(0));
+    let Some(key) = arg(clauses.nth(0)) else { return Ok(outer) };
+    let Some(f) = key.as_func_expr() else { return Ok(outer) };
+    if !matches!(f.funcformat, CoercionForm::COERCE_IMPLICIT_CAST | CoercionForm::COERCE_EXPLICIT_CAST)
+        || f.funcretset || f.inputcollid != 0 || f.funccollid != 0 || f.args.len() != 1
+        || !f.args.nth(0).as_var().is_some_and(|v| v.varlevelsup == 0 && v.varattno > 0 && v.varnullingrels.is_empty())
+        || !arg(lower.mergeclauses.nth(0)).is_some_and(|k| types_nodes::equal(key, k))
+    {
+        return Ok(outer);
+    }
+    let plan = &lower.join.plan;
+    let Some(source) = plan.lefttree.and_then(|n| n.as_plan()) else { return Ok(outer) };
+    let projects = |p: &Plan<'_>| p.targetlist.iter().any(|t| {
+        t.as_target_entry().is_some_and(|t| types_nodes::equal(t.expr, key))
+    });
+    if projects(plan) || !projects(source)
+        || plan.targetlist.len() >= types_tuple::htup::MaxTupleAttributeNumber as usize
+        || lsyscache::func_volatile(f.funcid)? != clauses::classify::PROVOLATILE_IMMUTABLE
+        || !crate::decorrelate::eager_safe(key)?
+    {
+        return Ok(outer);
+    }
+    let mut targets = NodeList::from_slice(mcx, plan.targetlist.as_slice())?;
+    let next = targets.len() as i16 + 1;
+    targets.lappend(mcx, Node::mk_target_entry(mcx, key, next, None, true)?)?;
+    change_plan_targetlist(mcx, outer, targets, true)
+}
+
 // create_mergejoin_plan + make_mergejoin (createplan.c), JOIN_INNER arm:
 // otherclauses is NIL; replace_nestloop_params is dead (param_info always
 // None).
@@ -4903,6 +4948,9 @@ fn create_mergejoin_plan<'mcx>(
         &run.root.rel(run.root.path(outer_path).base().parent).relids,
     );
     let mergeclauses = get_switched_clauses(run, &merge_rinfos, &outer_relids)?;
+    if !has_param && outersortkeys.is_empty() {
+        outer_plan = carry_merge_cast(mcx, outer_plan, &mergeclauses)?;
+    }
 
     let outerpathkeys: mcx::PgVec<'mcx, types_pathnodes::PathKey>;
     if !outersortkeys.is_empty() {
