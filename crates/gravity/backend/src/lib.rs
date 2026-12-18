@@ -316,6 +316,11 @@ fn promoted_out(p: &Program, es: &[Func], i: usize, key: cache::CodeKey) -> Resu
     if tier0_env() == Tier0Env::Fail {
         return Err("gravity backend: PGRUST_GRAVITY_TIER0=fail (fault injection)".to_string()); // alloc: Cold
     }
+    // TPDE compiles the entire module, but only this entry needs a mapped
+    // handle. Rebuilding every handle for each promotion is quadratic.
+    // The wasm installation indexes its table by the original entry order.
+    #[cfg(not(target_family = "wasm"))]
+    let (es, i) = (core::slice::from_ref(&es[i]), 0);
     loop {
         match compiled_keyed(key, p, es) {
             Ok((mut c, out)) => return Ok((c.swap_remove(i), out)),

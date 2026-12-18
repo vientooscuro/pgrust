@@ -119,3 +119,35 @@ fn one_ir_keys_one_program_across_its_promotion_and_a_recompile() {
     assert_eq!((recompiled.kind(), o.lookup, call(&recompiled)), ("mapped", Lookup::Hit, 4301));
     assert_eq!(key(recompiled), k_tier, "recompiled after an eviction: the same program key");
 }
+
+#[test]
+fn promotions_keep_distinct_entries_and_reject_missing_functions() {
+    let _cache = cache_lock();
+    force_tier0_inline();
+    let p = parse_program(
+        "(program
+            (fn first ((c ptr)) (i64) (block entry ((c ptr)) (k (const i64 4501)) (return k)))
+            (fn second ((c ptr)) (i64) (block entry ((c ptr)) (k (const i64 4502)) (return k)))
+            (fn third ((c ptr)) (i64) (block entry ((c ptr)) (k (const i64 4503)) (return k))))",
+        &|_| None,
+    ).unwrap_or_else(|e| panic!("{e}"));
+    let entries = [Func(2), Func(0), Func(1), Func(0)];
+    let missing = [Func(1), Func(3)];
+    let reject_missing = || {
+        let error = mapped_cached_all(&p, &missing).err().expect("missing function");
+        assert_eq!(error.sqlstate(), types_error::ERRCODE_INVALID_PARAMETER_VALUE);
+    };
+    reject_missing();
+    let (codes, status) = mapped_cached_all(&p, &entries).unwrap();
+    assert_eq!(status.lookup, Lookup::Miss);
+    for i in [2, 3, 1, 0] {
+        let expected = 4501 + i64::from(entries[i].0);
+        assert_eq!(call(&codes[i]), expected);
+        assert!(codes[i].tier0().unwrap().promote());
+        assert_eq!(call(&codes[i]), expected);
+    }
+    reject_missing();
+    let (cached, status) = mapped_cached_all(&p, &entries).unwrap();
+    assert_eq!(status.lookup, Lookup::Hit);
+    assert_eq!(cached.iter().map(call).collect::<Vec<_>>(), [4503, 4501, 4502, 4501]);
+}
