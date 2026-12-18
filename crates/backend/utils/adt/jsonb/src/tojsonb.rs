@@ -14,7 +14,7 @@ use stack_depth::check_stack_depth;
 use types_core::catalog::{
     FirstNormalObjectId, ANYARRAYOID, ANYCOMPATIBLEARRAYOID, BOOLOID, DATEOID, FLOAT4OID,
     FLOAT8OID, INT2OID, INT4OID, INT8OID, JSONBOID, JSONOID, NUMERICOID, RECORDARRAYOID,
-    TIMESTAMPOID, TIMESTAMPTZOID,
+    TEXTOID, TIMESTAMPOID, TIMESTAMPTZOID,
 };
 use types_core::{InvalidOid, Oid};
 use types_error::{PgError, PgResult, ERRCODE_INVALID_PARAMETER_VALUE};
@@ -116,11 +116,15 @@ fn output_call<'mcx>(
 }
 
 // A detoasted varlena image (4B header) for a by-ref datum.
-fn detoast_datum<'mcx>(mcx: Mcx<'mcx>, val: Datum) -> PgResult<&'mcx [u8]> {
+pub(crate) fn detoast_image<'mcx>(mcx: Mcx<'mcx>, val: Datum) -> PgResult<PgVec<'mcx, u8>> {
     let p = val.as_usize() as *const u8;
     // SAFETY: a live varlena readable through its full VARSIZE_ANY.
     let raw = unsafe { core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p)) };
-    Ok(detoast_seams::detoast_attr::call(mcx, raw)?.leak())
+    detoast_seams::detoast_attr::call(mcx, raw)
+}
+
+fn detoast_datum<'mcx>(mcx: Mcx<'mcx>, val: Datum) -> PgResult<&'mcx [u8]> {
+    Ok(detoast_image(mcx, val)?.leak())
 }
 
 fn varlena_payload(image: &[u8]) -> &[u8] {
@@ -381,6 +385,16 @@ pub fn add_jsonb<'mcx>(
 ) -> PgResult<()> {
     if val_type == InvalidOid {
         return Err(no_input_type());
+    }
+    if val_type == TEXTOID && !is_null {
+        // textout copies the payload to a C string. Keep one owned
+        // image in the builder's context and preserve the C boundary.
+        check_stack_depth()?;
+        let bytes = varlena_payload(detoast_datum(mcx, val)?);
+        let text = core::ffi::CStr::from_bytes_until_nul(bytes)
+            .map_or(bytes, core::ffi::CStr::to_bytes);
+        crate::io::check_string_len_hard(text.len())?;
+        return insert_item(ps, JsonbItem::String(text), key_scalar);
     }
     let mut cat = if is_null {
         ValCategory {
