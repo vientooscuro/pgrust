@@ -2384,7 +2384,7 @@ mod tests {
             functions.push(WinFn { resno: 2, node: f, func: f.as_window_func().expect("a WindowFunc"), kind: WinFnKind::RowNumber, cursor });
             let run_condition: &'static NodeList<'static> = Box::leak(Box::new(NodeList::make1(m, run).expect("run"))); // alloc: Cold
             let (partition, order) = (ArenaVec::new_in(arena.handle()), ArenaVec::new_in(arena.handle()));
-            Op::Window(WindowDesc { winref: 1, partition, order, frame: cursor, functions, natts: 1, run_condition, top: true, tlist: &plan.plan.targetlist, plan, volatile_args: args, volatile_proj: proj, whole: false, arms_capped: false, capped: None })
+            Op::Window(WindowDesc { winref: 1, direct_number: false, partition, order, frame: cursor, functions, natts: 1, run_condition, top: true, tlist: &plan.plan.targetlist, plan, volatile_args: args, volatile_proj: proj, whole: false, arms_capped: false, capped: None })
         };
         let acts = |o: Op<'static>| super::window_acts(&o, &a, &user_op);
         assert!(!acts(win(false, false, quiet_fn, quiet, [Some(quiet), Some(quiet)], 96, 97)), "row_number() OVER (PARTITION BY int4 ORDER BY int4)");
@@ -2426,7 +2426,7 @@ mod tests {
             let run_condition: &'static NodeList<'static> = Box::leak(Box::new(NodeList::make1(m, run).expect("run"))); // alloc: Cold
             let (mut partition, order) = (ArenaVec::new_in(arena.handle()), ArenaVec::new_in(arena.handle()));
             partition.push(EqKey { resno: 1, opno: part, kind: KeyKind::Fp128, typid });
-            WindowDesc { winref: 1, partition, order, frame: cursor, functions, natts: 1, run_condition, top: true, tlist: &plan.plan.targetlist, plan, volatile_args: false, volatile_proj: false, whole: false, arms_capped: false, capped: None }
+            WindowDesc { winref: 1, direct_number: false, partition, order, frame: cursor, functions, natts: 1, run_condition, top: true, tlist: &plan.plan.targetlist, plan, volatile_args: false, volatile_proj: false, whole: false, arms_capped: false, capped: None }
         };
         let quiet = |d: WindowDesc<'static>| super::window_quiet(&d, &q);
         assert!(quiet(win(rank, WinFnKind::RowNumber, fine, None, 96, (23, 0))), "row_number() OVER (PARTITION BY int4 ORDER BY int4)");

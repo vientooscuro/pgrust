@@ -47,6 +47,8 @@ pub struct WinFn<'p> {
 
 pub struct WindowDesc<'p> {
     pub winref: u32,
+    /// One row_number over an already sorted stream. The reader needs only a per-open counter.
+    pub direct_number: bool,
     pub partition: ArenaVec<EqKey>,
     pub order: ArenaVec<EqKey>,
     pub frame: FrameCursor<'p>,
@@ -747,6 +749,74 @@ fn cap_merge<'p>(mut open: Open<'p>, n: i64) -> Open<'p> {
     open
 }
 
+/// A nest or subplan inner needs a rewindable window store (D1018). Only remove
+/// it on a single-reader path from the root or a statement-level CTE producer.
+fn number_once<'p>(b: &Builder<'p, '_>, w: &'p WindowAgg<'p>) -> bool {
+    let Some(root) = b.stmt.planTree else { return false };
+    let reaches = |mut at: Node<'p>| {
+        for _ in 0..16 {
+            let Some(p) = at.as_plan() else { return false };
+            if core::ptr::eq(p, &w.plan) {
+                return true;
+            }
+            if let Some(sub) = at.as_subquery_scan().and_then(|s| s.subplan) {
+                at = sub;
+                continue;
+            }
+            if !(at.as_limit().is_some() || at.as_sort().is_some() || at.as_material().is_some() || at.as_result().is_some()) {
+                return false;
+            }
+            let Some(left) = p.lefttree else { return false };
+            at = left;
+        }
+        false
+    };
+    if reaches(root) {
+        return true;
+    }
+    let Some(plan) = root.as_plan() else { return false };
+    plan.initPlan.iter().filter_map(|n| n.as_sub_plan()).any(|s| {
+        s.subLinkType == types_nodes::primnodes::SubLinkType::CTE_SUBLINK
+            && s.parParam.is_nil() && !b.stmt.rewindPlanIDs.is_member(s.plan_id)
+            && crate::rerun::subplan_root(b.stmt, s.plan_id).is_some_and(reaches)
+    })
+}
+
+/// A single partition, a row-local projection and a full Sort whose reader owns the input
+/// order. There is no peer comparison, frame expression or deferred argument to run.
+fn sorted_number<'p>(b: &Builder<'p, '_>, open: &Open<'p>, w: &'p WindowAgg<'p>, functions: &[WinFn<'p>], order: &[EqKey]) -> bool {
+    let [f] = functions else { return false };
+    if f.kind != WinFnKind::RowNumber || f.func.winfnoid != 3100 || f.func.wintype != 20
+        || f.func.winref != w.winref || !f.func.args.is_nil() || f.func.aggfilter.is_some()
+        || !w.topWindow || w.partNumCols != 0 || order.is_empty()
+        || w.startOffset.is_some() || w.endOffset.is_some() || !w.runCondition.is_nil()
+        || !w.plan.qual.is_nil() || !w.plan.lefttree.is_some_and(|n| n.as_sort().is_some())
+        || open.union.is_some() || !matches!(&open.ops[..], [Op::Project(_)]) || !number_once(b, w)
+    {
+        return false;
+    }
+    // With no qual or run condition, the existing Project evaluates each expression
+    // once on the same row after numbering. Arithmetic may still raise there. Leave
+    // InitPlan parameters lazy and keep user code and attached SubPlans buffered.
+    let local = |n| {
+        let f = crate::rerun::of_expr(b.stmt, b.facts, b.arena, n);
+        !f.acts && !f.may_write && !f.user_call && f.volatility != crate::effects::Volatility::Volatile
+    };
+    let simple = |n: Node<'p>| n.as_var().is_some() || n.as_window_func().is_some()
+        || (!expr::has_subplan(n) && local(n));
+    if !w.plan.targetlist.iter().all(|e| e.as_target_entry().is_some_and(|te| simple(te.expr)))
+        || !w.plan.initPlan.iter().all(local)
+        || order.iter().any(|key| !matches!((key.typid, key.opno),
+        (21, 94) | (23, 96) | (20, 410) | (1082, 1093) | (1114, 2060) | (1184, 1320)))
+    {
+        return false;
+    }
+    let Source::Breaker { slot } = open.source else { return false };
+    let Some(d) = read_decl(b, slot, b.graph.pipelines.len()).filter(|d| d.breaker.kind == BreakerKind::Sort) else { return false };
+    let Some(Op::Sort(sort)) = b.graph.pipelines.get(d.producer as usize).and_then(|p| p.ops.last()) else { return false };
+    sort.presorted == 0 && sort.keys.iter().all(|key| !key.own_family && key.no_proc.is_none() && !key.per_row)
+}
+
 pub fn map<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> Result<Open<'p>, Refusal> {
     let w: &'p WindowAgg<'p> = node.as_window_agg().unwrap();
     let plan = &w.plan;
@@ -849,7 +919,7 @@ pub fn map<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> Result<Open<
             return Err(Refusal::shape(k, id, if all.is_known() { "a WindowAgg over an input not in its partition and order keys' order" } else { "a WindowAgg over an input with no known order" }));
         }
     }
-    // V4R-C: the partition buffer always (PG's tuplestore): lowerv4's window end stores each row with its functions'
+    // V4R-C: for a buffered window, lowerv4's window end stores each row with its functions'
     // argument cells, the window object (hosts v4/m10.rs) reads the rows by position
     let layout = keys_layout(b.arena, partition.iter().map(|x| x.kind));
     // the functions' argument and FILTER SubPlans that raise nothing and call nothing VOLATILE, evaluated per input row by
@@ -886,9 +956,14 @@ pub fn map<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> Result<Open<
     };
     // a WindowAgg straight over an Append (every key pinned or none: no Sort between, held-out rnd-0310) fills its buffer
     // as one pass in the arms' order (`breakers::one_fill`: the union's Materialize form)
-    open = crate::breakers::one_fill(&mut b.graph, r);
-    let slot = crate::ops::shared::breaker::close(b, open, BreakerKind::Materialize, layout, Budget::Share, Spill::Runs, k, id)?;
-    open = crate::ops::shared::breaker::emit(b, id, slot);
+    let direct_number = sorted_number(b, &r, w, &functions, &order);
+    if direct_number {
+        open = r;
+    } else {
+        open = crate::breakers::one_fill(&mut b.graph, r);
+        let slot = crate::ops::shared::breaker::close(b, open, BreakerKind::Materialize, layout, Budget::Share, Spill::Runs, k, id)?;
+        open = crate::ops::shared::breaker::emit(b, id, slot);
+    }
     let run_condition = rewrite(b, w, &funcs, natts, &w.runCondition, k, id)?;
     let (qual, tlist) = (rewrite(b, w, &funcs, natts, &plan.qual, k, id)?, rewrite(b, w, &funcs, natts, &plan.targetlist, k, id)?);
     // D3374: a SubPlan the fill evaluates (`attach_window_args`, an acting one there too) is the fill's, not the cell's: an
@@ -908,7 +983,7 @@ pub fn map<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> Result<Open<
     let volatile_args = funcs.iter().filter_map(|f| f.as_window_func()).any(|f| f.args.iter().any(cell) || f.aggfilter.is_some_and(cell));
     let volatile_proj = tlist.iter().any(vol);
     let whole = crate::facts::window::reads_whole_in(w, one_part || w.partNumCols == 0, peers || w.ordNumCols == 0);
-    open.push(Op::Window(WindowDesc { winref: w.winref, partition, order, frame, functions, natts: natts as u16, run_condition, top: w.topWindow, tlist: &plan.targetlist, plan: w, volatile_args, volatile_proj, whole, arms_capped, capped }));
+    open.push(Op::Window(WindowDesc { winref: w.winref, direct_number, partition, order, frame, functions, natts: natts as u16, run_condition, top: w.topWindow, tlist: &plan.targetlist, plan: w, volatile_args, volatile_proj, whole, arms_capped, capped }));
     ops::filters(&mut open, qual);
     ops::project(&mut open, tlist);
     b.graph.note(k);
@@ -933,7 +1008,7 @@ fn dump_bound(x: FrameBound<'_>, out: &mut dyn Write) -> fmt::Result {
 
 impl WindowDesc<'_> {
     pub fn dump(&self, out: &mut dyn Write) -> fmt::Result {
-        write!(out, "  window ref={}{} partition=", self.winref, if self.top { " top" } else { "" })?;
+        write!(out, "  window ref={}{}{} partition=", self.winref, if self.top { " top" } else { "" }, if self.direct_number { " direct-number" } else { "" })?;
         dump_eq_keys(&self.partition, out)?;
         write!(out, " order=")?;
         dump_eq_keys(&self.order, out)?;

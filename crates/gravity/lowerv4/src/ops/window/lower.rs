@@ -35,7 +35,8 @@ use crate::face::kinds::{Face, KindId};
 use crate::face::step::{ExprMech, StepMech};
 use crate::frame::env::Env;
 use crate::frame::frame::{Next, StepMaker};
-use crate::frame::px::{ExId, Px};
+use crate::frame::open::{Base, OpenWord, OpenWords};
+use crate::frame::px::{ExId, Px, WordKey};
 use crate::frame::row::{Carry, RowVals};
 use crate::graph::Gx;
 use crate::admit::refusal::{Reason, ShapeWhy};
@@ -508,7 +509,44 @@ struct WinStep<'g> {
     ahead: Option<gravity_decompose::effects::Licence>,
 }
 
+/// The full Sort keeps its regular merge, spill and rescan paths. Count output rows
+/// across run and fetch boundaries, restarting only when the reader itself reopens.
+struct SortedNumber {
+    natts: usize,
+    count: i32,
+}
+
+impl StepMech for SortedNumber {
+    fn open_words(&self, w: &mut OpenWords) {
+        w.declare(OpenWord::open("row_number", Base::Words, self.count, Type::I64, 0));
+    }
+
+    fn serial(&self) -> bool {
+        true
+    }
+
+    fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>) -> Carry<'e> {
+        let n = env.load_word(b, self.count);
+        let value = b.int_bin(IntBinOp::Add, n, env.one);
+        env.store_word(b, self.count, value);
+        let mut out = RowVals { row: Row { cells: row.row.cells.clone() }, vals: row.vals.clone(), cols: row.cols.clone(), carry: row.carry.copy_in(*row.vals.allocator()), next: row.next, at: row.at };
+        out.cols.resize_in(self.natts, None);
+        out.cols.push_in(Some(out.row.cells.len() as u16));
+        let life = CellLife { until: Until::Row, home: CellHome::FrameSlot };
+        out.row.cells.push_in(Cell { rep: Rep::Word { bytes: 8 }, typid: 20, num: NumTypmod::NONE, life, at: At::Step { k: 0, col: 0 }, null: Nullable::Never });
+        out.vals.push_in((value, None));
+        next(b, env, &out)
+    }
+}
+
 fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech + 'g> {
+    if let Op::Window(d) = &px.gx.pipelines()[k].ops[j] {
+        if d.direct_number {
+            let natts = d.natts as usize;
+            let count = px.frame_word(WordKey::Open { face: Face::Window, k, j: j as u64, i: 0 }) as i32 * 8;
+            return mcx::pg_box_dyn!(px.mcx(), SortedNumber { natts, count } => dyn StepMech + 'g);
+        }
+    }
     let (d, node) = desc_of(px, k);
     let w = at_of(px, k);
     if j != w {

@@ -1214,7 +1214,7 @@ mod tests {
             let run_condition: &'static NodeList<'static> = Box::leak(Box::new(NodeList::nil())); // alloc: Cold
             let scan = Source::Range { site: SiteDesc::none_in(a), am: Am::Pgrcolumnar, scanrelid: 1, relid: 16384 };
             let mut p = PipelineNode::new(a, 1, scan, Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite));
-            p.push(Op::Window(WindowDesc { winref: 1, partition: ArenaVec::new_in(a), order: ArenaVec::new_in(a), frame: cursor, functions, natts: 1, run_condition, top: true, tlist: &plan.plan.targetlist, plan, volatile_args, volatile_proj: false, whole: false, arms_capped: false, capped: None }));
+            p.push(Op::Window(WindowDesc { winref: 1, direct_number: false, partition: ArenaVec::new_in(a), order: ArenaVec::new_in(a), frame: cursor, functions, natts: 1, run_condition, top: true, tlist: &plan.plan.targetlist, plan, volatile_args, volatile_proj: false, whole: false, arms_capped: false, capped: None }));
             side(p)
         };
         assert_eq!(window(3100, WinFnKind::RowNumber, 96, false), Side::Safe, "row_number() OVER (PARTITION BY int4 ORDER BY int4)");
