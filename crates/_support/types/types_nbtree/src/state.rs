@@ -264,6 +264,14 @@ impl<'mcx> BTArrayScratch<'mcx> {
     }
 }
 
+/// A candidate block for another descent, never a pin or a visibility result.
+#[derive(Clone, Copy, Default)]
+pub struct Int4LeafHint {
+    pub block: BlockNumber,
+    pub low: i32,
+    pub high: i32,
+}
+
 pub struct BTScanOpaqueData<'mcx> {
     pub qual_ok: bool,
     pub numberOfKeys: i32,
@@ -282,6 +290,8 @@ pub struct BTScanOpaqueData<'mcx> {
     pub numKilled: i32,
     pub dropPin: bool,
     pub lsnWithPin: bool,
+    pub int4_misses: u8,
+    pub int4_leaves: [Int4LeafHint; 8],
 
     pub currTuples: Option<PgVec<'mcx, u8>>,
     pub markTuples: Option<PgVec<'mcx, u8>>,
@@ -318,6 +328,8 @@ impl<'mcx> BTScanOpaqueData<'mcx> {
             (&raw mut (*p).numKilled).write(0);
             (&raw mut (*p).dropPin).write(false);
             (&raw mut (*p).lsnWithPin).write(false);
+            (&raw mut (*p).int4_misses).write(0);
+            (&raw mut (*p).int4_leaves).write(Default::default());
             (&raw mut (*p).currTuples).write(None);
             (&raw mut (*p).markTuples).write(None);
             (&raw mut (*p).markItemIndex).write(-1);

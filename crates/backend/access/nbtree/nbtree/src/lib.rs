@@ -398,6 +398,8 @@ pub fn btparkscan(scan: &mut IndexScanDescData<'_>) -> PgResult<()> {
         non_btree_opaque()
     };
 
+    so.int4_misses = 0;
+    so.int4_leaves = Default::default();
     if BTScanPosIsValid(&so.currPos) {
         if so.numKilled > 0 {
             bt_killitems(

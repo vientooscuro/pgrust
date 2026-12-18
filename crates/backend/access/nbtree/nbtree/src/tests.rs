@@ -702,6 +702,57 @@ fn int4_read_bounds_match_the_full_comparator() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
+fn int4_leaf_rescans_recheck_splits_and_forget_parked_blocks() {
+    let _serial = install();
+    build_empty_index(false);
+    let cx = MemoryContext::new("range");
+    let rel = index_rel(cx.mcx());
+    prime_supportinfo(&rel);
+    for k in (2u32..=2000).step_by(2) {
+        insert_key(&rel, &rel, k as i32, tid(k, 1));
+    }
+    assert_eq!(crate::bt_getrootheight(&rel).unwrap(), 1);
+    let keys = |k| [key(1, k, test_int4eq, BTEqualStrategyNumber)];
+    let mut scan = begin_scan(cx.mcx(), &rel, &keys(100));
+    let probe = |scan: &mut IndexScanDescData<'_>, k: i32, found: bool| {
+        crate::btrescan(scan, Some(&keys(k))).unwrap();
+        READS.with(|c| c.set(0));
+        assert_eq!(crate::btgettuple(scan, ForwardScanDirection).unwrap(), found);
+        if found {
+            assert_eq!(ItemPointerGetBlockNumber(&scan.xs_heaptid), k as u32);
+        }
+        READS.with(Cell::get)
+    };
+    assert_eq!(probe(&mut scan, 100, true), 2);
+    assert_eq!(probe(&mut scan, 101, false), 1);
+    assert_eq!(probe(&mut scan, 1400, true), 2);
+    assert_eq!(probe(&mut scan, 110, true), 1);
+    assert_eq!(probe(&mut scan, 2, true), 2, "ambiguous lower boundary");
+
+    // Move a key from the high end of the remembered leaf to a new right sibling.
+    assert_eq!(probe(&mut scan, 600, true), 1);
+    crate::btrescan(&mut scan, None).unwrap();
+    for k in (1u32..600).step_by(2) {
+        insert_key(&rel, &rel, k as i32, tid(k, 1));
+    }
+    assert!(probe(&mut scan, 600, true) >= 2);
+    assert_eq!(probe(&mut scan, 599, true), 1);
+    for k in -32..0 {
+        probe(&mut scan, k, false);
+    }
+    assert_eq!(probe(&mut scan, 599, true), 2, "stop probing after a run of misses");
+    for _ in 0..230 {
+        probe(&mut scan, 599, true);
+    }
+    assert_eq!(probe(&mut scan, 599, true), 1, "sample again after locality changes");
+    crate::btparkscan(&mut scan).unwrap();
+    assert_eq!(probe(&mut scan, 599, true), 2);
+    crate::btendscan(&mut scan).unwrap();
+    assert_eq!(PINS.with(Cell::get), 0, "no pins leaked");
+}
+
+#[test]
 fn point_lookup_returns_matching_tids() {
     let _serial = install();
     build_single_leaf_index(&[10, 20, 20, 30]);

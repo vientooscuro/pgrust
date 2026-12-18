@@ -13,6 +13,7 @@ use types_core::{
 use types_error::{PgError, PgResult};
 use types_fmgr::FmgrInfo;
 use types_nbtree::{
+    Int4LeafHint,
     BTScanOpaqueData, BTScanPosData, BTScanPosInvalidate, BTScanPosIsPinned, BTScanPosIsValid,
     BTScanPosItem, MaxTIDsPerBTreePage, BT_POS_FEW_ITEMS, BTORDER_PROC, BT_READ, P_FIRSTDATAKEY, P_HIKEY, P_IGNORE,
     P_ISDELETED, P_ISLEAF, P_LEFTMOST, P_NONE, P_RIGHTMOST,
@@ -253,14 +254,11 @@ fn read_bound<R: BtReadRel + ?Sized>(
     bt_binsrch(rel, key, page, frame)
 }
 
-/// On an ordinary int4 probe, dispatch the ordering function and validate
-/// the leading attribute once per page. The insertion path never uses this.
 #[inline]
-pub(super) fn int4_read_bound<R: BtReadRel + ?Sized>(
+fn int4_read_key<R: BtReadRel + ?Sized>(
     rel: &R,
     key: &mut BtScanInsert,
-    page: &PageRef<'_>,
-) -> Option<OffsetNumber> {
+) -> Option<(i32, bool)> {
     if key.keysz != 1 || key.scantid.is_some() {
         return None;
     }
@@ -272,8 +270,36 @@ pub(super) fn int4_read_bound<R: BtReadRel + ?Sized>(
     if attr.attlen != 4 || !attr.attbyval || attr.attisdropped || rel.opcintype(0) != types_core::INT4OID {
         return None;
     }
-    let x = k.sk_argument.as_i32();
-    let desc = k.sk_flags & SK_BT_DESC != 0;
+    Some((k.sk_argument.as_i32(), k.sk_flags & SK_BT_DESC != 0))
+}
+
+#[inline]
+fn leading_int4(page: &PageRef<'_>, off: OffsetNumber) -> Option<i32> {
+    let (tuple, len) = page.item_raw(page.item_id(off));
+    let start = crate::itup::index_info_find_data_offset(0);
+    if (len as usize) < start + 4 {
+        return None;
+    }
+    // SAFETY: item_raw bounds the item on the locked page. The length
+    // check covers the header and the first four bytes after it.
+    unsafe {
+        let info = tuple.add(6).cast::<u16>().read_unaligned();
+        if info & crate::itup::INDEX_NULL_MASK != 0 || (info & INDEX_SIZE_MASK) < (start + 4) as u16 {
+            return None;
+        }
+        Some(tuple.add(start).cast::<i32>().read_unaligned())
+    }
+}
+
+/// On an ordinary int4 probe, dispatch the ordering function and validate
+/// the leading attribute once per page. The insertion path never uses this.
+#[inline]
+pub(super) fn int4_read_bound<R: BtReadRel + ?Sized>(
+    rel: &R,
+    key: &mut BtScanInsert,
+    page: &PageRef<'_>,
+) -> Option<OffsetNumber> {
+    let (x, desc) = int4_read_key(rel, key)?;
     let opaque = page_opaque(page);
     let leaf = P_ISLEAF(&opaque);
     let mut low = P_FIRSTDATAKEY(&opaque);
@@ -286,20 +312,7 @@ pub(super) fn int4_read_bound<R: BtReadRel + ?Sized>(
     high += 1;
     while low < high {
         let mid = low + (high - low) / 2;
-        let (tuple, len) = page.item_raw(page.item_id(mid));
-        let start = crate::itup::index_info_find_data_offset(0);
-        if (len as usize) < start + 4 {
-            return None;
-        }
-        // SAFETY: item_raw bounds the item on the locked page. The length
-        // check covers the header and the first four bytes after it.
-        let v = unsafe {
-            let info = tuple.add(6).cast::<u16>().read_unaligned();
-            if info & crate::itup::INDEX_NULL_MASK != 0 || (info & INDEX_SIZE_MASK) < (start + 4) as u16 {
-                return None;
-            }
-            tuple.add(start).cast::<i32>().read_unaligned()
-        };
+        let v = leading_int4(page, mid)?;
         // Equality on a pivot can depend on a truncated key or heap TID.
         if !leaf && v == x {
             return None;
@@ -610,7 +623,20 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
         {
             let mut inskey = BtScanInsert::new();
             inskey.push(boundary_key(rel, 0, key)?);
-            return bt_seek(ctx, dir, &mut inskey, BTEqualStrategyNumber);
+            // Random keys and out-of-range misses rarely amortize a leaf check.
+            // After 16 misses sample again when the counter wraps.
+            let probe = if ctx.so.int4_misses >= 16 {
+                ctx.so.int4_misses = ctx.so.int4_misses.wrapping_add(1);
+                None
+            } else if ScanDirectionIsForward(dir) && ctx.parallel.is_none() {
+                match int4_read_key(rel, &mut inskey) {
+                    Some((x, false)) => Some(x),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            return bt_seek(ctx, dir, &mut inskey, BTEqualStrategyNumber, probe);
         }
     }
 
@@ -852,7 +878,7 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
         inskey.push(boundary_key(rel, i, bkey)?);
     }
 
-    bt_seek(ctx, dir, &mut inskey, strat_total)
+    bt_seek(ctx, dir, &mut inskey, strat_total, None)
 }
 
 #[inline]
@@ -891,11 +917,59 @@ fn boundary_key<R: BtReadRel + ?Sized>(
     })
 }
 
+fn int4_leaf_range(pin: &BufferPin) -> Option<Int4LeafHint> {
+    let page = pin.page();
+    let opaque = page_opaque(&page);
+    if !P_ISLEAF(&opaque) || P_IGNORE(&opaque) || (P_LEFTMOST(&opaque) && P_RIGHTMOST(&opaque)) {
+        return None;
+    }
+    let first = P_FIRSTDATAKEY(&opaque);
+    let last = page.max_offset_number();
+    if first >= last {
+        return None;
+    }
+    let low = leading_int4(&page, first)?;
+    let high = leading_int4(&page, last)?;
+    (low < high).then(|| Int4LeafHint { block: pin.block_number(), low, high })
+}
+
+fn int4_search<R: BtReadRel + ?Sized>(
+    ctx: &mut ScanCtx<'_, '_, R>,
+    inskey: &mut BtScanInsert,
+    x: i32,
+) -> PgResult<Option<BufferPin>> {
+    // The strict lower bound excludes duplicates on the preceding leaf.
+    // Recheck both endpoints under a fresh lock in case of a split or deletion.
+    let covers = |h: &Int4LeafHint| h.low < x && x <= h.high;
+    let hints = &mut ctx.so.int4_leaves;
+    if let Some(i) = hints.iter().position(covers) {
+        let pin = bt_getbuf(ctx.rel, hints[i].block, BT_READ)?;
+        if let Some(range) = int4_leaf_range(&pin).filter(covers) {
+            ctx.so.int4_misses = 0;
+            hints[i] = range;
+            if i != 0 {
+                hints.swap(0, i);
+            }
+            return Ok(Some(pin));
+        }
+        hints[i] = Int4LeafHint::default();
+        bt_relbuf(ctx.rel, pin)?;
+    }
+    ctx.so.int4_misses += 1;
+    let leaf = bt_search(ctx.rel, inskey, &mut ctx.frame)?;
+    if let Some(range) = leaf.as_ref().and_then(int4_leaf_range) {
+        hints.rotate_right(1);
+        hints[0] = range;
+    }
+    Ok(leaf)
+}
+
 fn bt_seek<R: BtReadRel + ?Sized>(
     ctx: &mut ScanCtx<'_, '_, R>,
     dir: ScanDirection,
     inskey: &mut BtScanInsert,
     strat_total: StrategyNumber,
+    probe: Option<i32>,
 ) -> PgResult<bool> {
     let rel = ctx.rel;
     let (heapkeyspace, allequalimage) = bt_metaversion(rel)?;
@@ -933,7 +1007,10 @@ fn bt_seek<R: BtReadRel + ?Sized>(
     }
 
     debug_assert!(ScanDirectionIsBackward(dir) == inskey.backward);
-    let mut leaf = bt_search(rel, inskey, &mut ctx.frame)?;
+    let mut leaf = match probe {
+        Some(x) => int4_search(ctx, inskey, x)?,
+        None => bt_search(rel, inskey, &mut ctx.frame)?,
+    };
 
     if leaf.is_none() {
         debug_assert!(!ctx.so.needPrimScan);
