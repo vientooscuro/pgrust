@@ -2,6 +2,7 @@
 //! index paths); other RTE kinds and parallel paths are loud or dead.
 
 pub(crate) mod page;
+mod page_order;
 
 use types_error::PgResult;
 use types_nodes::parsenodes::RTEKind;
@@ -52,7 +53,7 @@ pub fn make_one_rel<'mcx>(
 // Offer the requested order as soon as the preserved input can supply
 // all keys. A key from a nullable lookup may only appear after the join.
 // The limit is a costing hint only: later filters can reject any prefix.
-pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
+pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, needs_drain: &mut Option<bool>) -> PgResult<()> {
     use crate::relnode::{relids_equal, relids_is_subset, relids_overlap};
     use types_pathnodes::{JOIN_LEFT, RELOPT_JOINREL};
 
@@ -62,14 +63,14 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
     if root.limit_tuples <= 0.0 || root.limit_tuples >= input.rows || keys.is_empty()
         || root.join_info_list.is_empty()
     {
-        return;
+        return Ok(());
     }
     // A correlated SubPlan has to restart this sort for each outer row.
     // Gravity cannot restart a pipeline feeding a join below that limit.
     // The parent collects correlations while planning its child, before
     // outer_params is finalized when the child's root is popped.
     if run.suspended_roots.iter().any(|parent| !parent.root.plan_params.is_empty()) {
-        return;
+        return Ok(());
     }
     let preserved = match input.reloptkind {
         RELOPT_BASEREL => root.join_info_list.iter().all(|sj| {
@@ -83,21 +84,34 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
         _ => false,
     };
     if !preserved {
-        return;
+        return Ok(());
     }
-    let Some(path) = input.cheapest_total_path else { return };
+    let Some(path) = input.cheapest_total_path else { return Ok(()) };
     let scan = root.path(path).base();
     if scan.param_info.is_some() || types_pathnodes::pathkeys_contained_in(keys, &scan.pathkeys) {
-        return;
+        return Ok(());
     }
+    let mut computed = false;
     if !keys.iter().all(|key| {
         let Some(id) = key.pk_eclass else { return false };
         let ec = root.ec(id);
         !ec.ec_has_volatile && ec.ec_members.iter().any(|&member| {
             let em = root.em(member);
             let expr = *root.expr_node(em.em_expr);
-            if em.em_is_child || em.em_is_const || expr.as_var().is_none() {
+            if em.em_is_child || em.em_is_const {
                 return false;
+            }
+            if expr.as_var().is_none() {
+                // prepare_sort_from_pathkeys may pick any computable member.
+                // Keep the proof tied to the expression it will actually add.
+                if ec.ec_members.len() != 1 || !crate::gucs::enable_sort() {
+                    return false;
+                }
+                computed = true;
+                return relids_is_subset(&em.em_relids, &input.relids)
+                    && scan.pathtarget_id.is_some_and(|target| {
+                        page_order::computable(run, target, expr, key.pk_opfamily)
+                    });
             }
             if input.reloptkind == RELOPT_BASEREL {
                 return relids_equal(&em.em_relids, &input.relids);
@@ -112,7 +126,17 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
                 })
         })
     }) {
-        return;
+        return Ok(());
+    }
+    // Stopping after a page can skip volatile calls in a later lookup.
+    // Walk the query only for an otherwise usable computed order.
+    if computed {
+        if needs_drain.is_none() {
+            *needs_drain = Some(page_order::needs_drain(run) || crate::analyzejoins::observes_row_count(run.parse())?);
+        }
+        if *needs_drain == Some(true) {
+            return Ok(());
+        }
     }
     let keys = crate::relnode::pgvec_clone_shallow(run.mcx, keys);
     let sorted = crate::pathnode::create_sort_path(run, rel, path, keys, root.limit_tuples);
@@ -127,6 +151,7 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId) {
         (old.disabled_nodes, old.total_cost) <= (new.disabled_nodes, new.total_cost)
     });
     run.root.rel_mut(rel).pathlist.insert(at, sorted);
+    Ok(())
 }
 
 fn set_base_rel_sizes(run: &mut PlannerRun<'_>) -> PgResult<()> {
@@ -588,8 +613,7 @@ fn set_rel_pathlist(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> PgResul
     }
 
     set_cheapest(run, rel)?;
-    add_ordered_outer(run, rel);
-    Ok(())
+    add_ordered_outer(run, rel, &mut None)
 }
 
 // set_append_rel_size (allpaths.c): size each live child, then aggregate.

@@ -115,9 +115,26 @@ struct Held {
 /// its end ends the re-open's walk inside the hand-on, before the closing row enters the next group, where PG's Limit
 /// stops pulling). A SubPlan's walk never stops inside a hand-on; a join's inner LIMIT there is refused (a stop inside the
 /// hand-on with both the LIMIT's ends and the group's `Held` re-entry trapped: D3733's cursor witness).
-pub(crate) fn group_run(ip: &PipelineNode<'_>, i: usize, sub: bool) -> bool {
+pub(crate) fn group_run(gx: &crate::graph::Gx<'_, '_>, ik: usize, ip: &PipelineNode<'_>, i: usize, sub: bool) -> bool {
+    use types_nodes::jointype::JoinType;
+    let Some(Op::GroupRun(group)) = ip.ops.get(i) else { return false };
     let source = matches!(ip.source, Source::Breaker { .. }) || ip.source.relation().is_some();
-    matches!(ip.ops.get(i), Some(Op::GroupRun(_))) && source && ip.ops.iter().enumerate().all(|(x, o)| x == i || matches!(o, Op::Filter(_) | Op::Project(_)) || sub && x > i && iface::limit_bounds(o).is_some())
+    // With every group key pinned, the only possible result is flushed
+    // at EOF. A stop cannot re-enter a lookup on a group boundary.
+    let pinned = matches!(ip.source, Source::Index { am: gravity_decompose::Am::Heap, .. })
+        && gx.stream(*group as usize).is_some_and(|g| g.empty_no_row && g.set.is_none());
+    source && ip.ops.iter().enumerate().all(|(x, o)| match o {
+        Op::Filter(_) | Op::Project(_) => true,
+        Op::Join(JoinDesc::Nest { unique: true, jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT, inner, .. }) if pinned && x < i => {
+            matches!(&inner.source, Source::Index { am: gravity_decompose::Am::Heap, keys, .. } if !keys.is_empty())
+                && inner.desc.consumes.is_empty() && inner.union.is_none()
+                && inner.ops.iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_)))
+                // Lookup expressions may raise, but run only on rows
+                // demanded by this group, in the original scan order.
+                && crate::effects::visible::union::calm_nest(gx, ik, o)
+        }
+        _ => x == i || sub && x > i && iface::limit_bounds(o).is_some(),
+    })
 }
 
 /// An inner with an op that hands on other than its rows (a LIMIT, a probe, a keeping op) beyond the forms the re-open

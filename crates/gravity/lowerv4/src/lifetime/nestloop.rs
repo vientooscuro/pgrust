@@ -169,7 +169,7 @@ pub(crate) fn reopens(gx: &crate::graph::Gx<'_, '_>, arena: ArenaRef, (k, j): (u
                 || crate::rerun::inner_probe::ok(gx, arena, ik, ip, i)
                 || setop_refilled(gx, ik, ip, i)
                 || setop_kept(gx, (k, j), ik, ip, i)
-                || crate::rerun::inner::group_run(ip, i, form.sub)
+                || crate::rerun::inner::group_run(gx, ik, ip, i, form.sub)
                 || crate::rerun::epq::sub_lock::inner_ok(gx, (k, j), ik, i)
         }
     })

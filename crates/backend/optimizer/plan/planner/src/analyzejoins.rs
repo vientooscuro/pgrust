@@ -32,6 +32,10 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for ObservesDuplicates {
     }
 }
 
+pub(crate) fn observes_row_count(q: &Query<'_>) -> PgResult<bool> {
+    nodes_core::query_tree_walker(q, &mut ObservesDuplicates, 0)
+}
+
 // SortGroupClause stores operator OIDs, not expressions. A volatility
 // walk alone therefore cannot rule out user-defined comparison code.
 pub(crate) fn builtin_ordering(q: &Query<'_>) -> bool {
@@ -54,7 +58,7 @@ pub(crate) fn group_hides_duplicates(q: &Query<'_>, has_having: bool) -> PgResul
         && !q.hasModifyingCTE
         && !has_having
         && builtin_ordering(q)
-        && !nodes_core::query_tree_walker(q, &mut ObservesDuplicates, 0)?)
+        && !observes_row_count(q)?)
 }
 
 pub fn remove_useless_joins<'mcx>(
