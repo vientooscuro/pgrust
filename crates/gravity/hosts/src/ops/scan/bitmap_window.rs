@@ -26,6 +26,7 @@ use types_rel::{Relation, RelationData};
 use types_relscan::IndexScanDescData;
 use types_scan::scankey::{ScanKeyData, SK_ISNULL, SK_SEARCHARRAY};
 use types_slot::SlotData;
+use crate::ops::shared::heap_fetch::{NullTail, Proj};
 use types_snapshot::SnapshotData;
 use types_storage::lock::NoLock;
 use types_tuple::ItemPointerData;
@@ -54,6 +55,7 @@ pub struct PageBatch {
     tids: Vec<ItemPointerData>,
     vals: Vec<Word>,
     nulls: Vec<u8>,
+    tail: Option<NullTail>,
     /// A window's row capacity (`PAGE_ROWS`; a RowId site's `PAGE_ROWS + SPAN_ROWS`) and validity words per lane.
     cap: usize,
     vw: usize,
@@ -111,12 +113,13 @@ impl PageBatch {
 
     fn sized(natts: usize, cap: usize, span: Option<Span>) -> PageBatch {
         let vw = cap.div_ceil(64);
-        PageBatch { lanes: vec![0; natts * cap], valid: vec![0; natts * vw], offs: vec![0; cap], tids: vec![ItemPointerData::invalid(); cap], vals: vec![0; natts], nulls: vec![0; natts], cap, vw, span } // alloc: Node
+        PageBatch { lanes: vec![0; natts * cap], valid: vec![0; natts * vw], offs: vec![0; cap], tids: vec![ItemPointerData::invalid(); cap], vals: vec![0; natts], nulls: vec![0; natts], tail: None, cap, vw, span } // alloc: Node
     }
 
     /// D2988: at a bind, a RowId site's by-reference columns (from `heap`'s descriptor) and whether its windows span pages
     /// (`on`: no LIMIT read-ahead bound, not SERIALIZABLE).
     pub fn arm(&mut self, heap: &RelationData<'_>, attnos: &[i16], on: bool) {
+        self.tail = NullTail::of(Proj::of(attnos), heap, attnos);
         let Some(sp) = self.span.as_mut() else { return };
         // bounded("key-columns: one attlen read per scanned column, at most MaxTupleAttributeNumber (1664) columns")
         for (b, &a) in sp.byref.iter_mut().zip(attnos) {
@@ -181,14 +184,23 @@ impl PageBatch {
                         }
                     }
                 }
-                // D2988: a row the scan's qual drops is deformed only as far as the qual reads, never copied into the window
-                if let Some(f) = p.filter.filter(|_| p.pre.on()) {
-                    if !p.pre.check(f(p.slot))? {
-                        p.counts.add(crate::instr::BitmapCounts::FILTERED, 1);
-                        continue;
+                // The program's Filter still checks all projected rows.
+                // A lossy or rechecked page always takes the original path.
+                if let Some(t) = self.tail.filter(|t| !*p.page_recheck && t.absent(p.slot)) {
+                    t.project(p.slot, attnos, |k, value, null| {
+                        self.vals[k] = value;
+                        self.nulls[k] = null as u8;
+                    });
+                } else {
+                    // D2988: a row the scan's qual drops is deformed only as far as the qual reads, never copied into the window
+                    if let Some(f) = p.filter.filter(|_| p.pre.on()) {
+                        if !p.pre.check(f(p.slot))? {
+                            p.counts.add(crate::instr::BitmapCounts::FILTERED, 1);
+                            continue;
+                        }
                     }
+                    crate::ops::shared::heap_fetch::project(p.slot, attnos, &mut self.vals, &mut self.nulls)?;
                 }
-                crate::ops::shared::heap_fetch::project(p.slot, attnos, &mut self.vals, &mut self.nulls)?;
                 self.tids[rows] = p.slot.base().tts_tid;
                 self.offs[rows] = h.rs_vistuples[i as usize];
                 if let Some(sp) = self.span.as_mut() {

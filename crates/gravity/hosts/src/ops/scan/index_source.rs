@@ -811,6 +811,7 @@ pub struct IndexSource {
     pending_miss: Option<i32>,
     repeat: LastPoint,
     proj: crate::ops::shared::heap_fetch::Proj,
+    tail: Option<crate::ops::shared::heap_fetch::NullTail>,
 }
 
 /// A single pinned slot can serve consecutive probes, even of varlena
@@ -914,7 +915,7 @@ impl IndexSource {
         let natts = recipe.natts;
         let am = recipe.am.as_ref().map(|a| crate::ops::scan::index_window::AmWalk::new(a, &scratch));
         let proj = crate::ops::shared::heap_fetch::Proj::of(&recipe.attnos);
-        IndexSource { recipe, keys, rows, heap: None, index: None, parked_heap: None, parked_index: None, scan: None, slot: None, snapshot: None, substituted: None, recheck: false, fcinfo: LocalFcinfo::<2>::new(0), pos: ScanPos::NONE, open: false, bound: false, row: vec![0; natts], row_valid: vec![0; natts], vbuf: vec![0; natts], nbuf: vec![0; natts], cur: Cursor::new(), seek_images: Default::default(), scratch, vm: visibilitymap::VmBuffer::default(), itup_attnums: Vec::new(), itup_names: Vec::new(), image_cols: Vec::new(), name_bufs: Vec::new(), fetched: 0, index_info: None, batched: false, batch: None, am, pre: Prefilter::default(), pending_miss: None, repeat: LastPoint::default(), proj } // alloc: Node
+        IndexSource { recipe, keys, rows, heap: None, index: None, parked_heap: None, parked_index: None, scan: None, slot: None, snapshot: None, substituted: None, recheck: false, fcinfo: LocalFcinfo::<2>::new(0), pos: ScanPos::NONE, open: false, bound: false, row: vec![0; natts], row_valid: vec![0; natts], vbuf: vec![0; natts], nbuf: vec![0; natts], cur: Cursor::new(), seek_images: Default::default(), scratch, vm: visibilitymap::VmBuffer::default(), itup_attnums: Vec::new(), itup_names: Vec::new(), image_cols: Vec::new(), name_bufs: Vec::new(), fetched: 0, index_info: None, batched: false, batch: None, am, pre: Prefilter::default(), pending_miss: None, repeat: LastPoint::default(), proj, tail: None } // alloc: Node
     }
 
     pub fn scratch_used(&self) -> usize {
@@ -1002,6 +1003,13 @@ impl IndexSource {
             self.batch = Some(crate::ops::scan::index_window::IosBatch::new(&heap, &self.recipe.attnos, self.recipe.row_budget, self.recipe.run.as_ref().map(|r| r.clone())));
         }
         let enabled = LastPoint::enabled(&self.recipe, &heap, &index, &snapshot);
+        self.tail = if self.batched && !self.recipe.only && !enabled
+            && self.recipe.index_am == BTREE_AM_OID && heap_am(&heap)
+        {
+            crate::ops::shared::heap_fetch::NullTail::of(self.proj, &heap, &self.recipe.attnos)
+        } else {
+            None
+        };
         self.repeat = LastPoint {
             enabled,
             descriptor: PointDescriptor::Used,
@@ -1124,7 +1132,10 @@ impl IndexSource {
             }
             step.tick()?;
             // the qual's pre-check before the row's cells are read: a row it drops is deformed only as far as the qual reads
-            if let Some(f) = self.recipe.filter.as_ref().filter(|_| self.pre.on()) {
+            // This optional check would force the slot through the gap.
+            // The program still runs the full Filter on the copied row.
+            if let Some(f) = self.recipe.filter.as_ref().filter(|_| self.pre.on()
+                && (self.recheck || !self.tail.is_some_and(|t| t.absent(slot)))) {
                 if !self.pre.check(f(slot)).map_err(crate::stash)? {
                     // EXPLAIN ANALYZE's Rows Removed by Filter: a row the walk's qual drops never reaches the program's Filter
                     self.recipe.bitmap().add(crate::instr::BitmapCounts::FILTERED, 1);
@@ -1163,6 +1174,11 @@ impl IndexSource {
             return Ok(false);
         }
         let slot = self.slot.as_mut().expect("bound");
+        if let Some(t) = self.tail.filter(|t| t.absent(slot)) {
+            debug_assert!(!track);
+            t.project(slot, &self.recipe.attnos, |k, value, null| cells.put(k, value, null));
+            return Ok(true);
+        }
         let last = self.proj.last();
         if last > 0 {
             exectuples::slot_getsomeattrs(slot, last as i32);

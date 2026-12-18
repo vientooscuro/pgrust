@@ -47,6 +47,63 @@ impl Proj {
     }
 }
 
+/// A single late column separated from a by-value prefix. A physical
+/// NULL there makes even a wide row cheap to copy into an index window.
+#[derive(Clone, Copy)]
+pub(crate) struct NullTail {
+    last: i16,
+    prefix: i16,
+}
+
+impl NullTail {
+    pub(crate) fn of(p: Proj, heap: &types_rel::RelationData<'_>, attnos: &[i16]) -> Option<Self> {
+        const GAP: i16 = crate::ops::scan::index_source::PREFILTER_DEFORM;
+        if !p.plain || p.last <= GAP {
+            return None;
+        }
+        let mut prefix = 0;
+        // bounded("key-columns: one pass over the window projection at bind")
+        for &a in attnos {
+            let attr = heap.rd_att.compact_attrs.get(a as usize - 1)?;
+            if attr.attisdropped || (a != p.last && !attr.attbyval) {
+                return None;
+            }
+            if a != p.last {
+                prefix = prefix.max(a);
+            }
+        }
+        (p.last - prefix > GAP).then_some(Self { last: p.last, prefix })
+    }
+
+    pub(crate) fn absent(self, slot: &SlotData<'_>) -> bool {
+        let SlotData::BufferHeap(h) = slot else { return false };
+        if !types_core::BufferIsValid(h.buffer) || slot.base().is_empty() || slot.base().tts_nvalid >= self.last {
+            return false;
+        }
+        // Short tuples may have a non-null missing default. Leave their
+        // padding, as well as any materialized slots, to the normal path.
+        h.base.tuple.as_ref().is_some_and(|t| {
+            t.t_data().natts() >= self.last as u16 && types_tuple::heap_attisnull(t, i32::from(self.last), None)
+        })
+    }
+
+    pub(crate) fn project(self, slot: &mut SlotData<'_>, attnos: &[i16], mut put: impl FnMut(usize, Word, bool)) {
+        if self.prefix != 0 {
+            exectuples::slot_getsomeattrs(slot, i32::from(self.prefix));
+        }
+        let base = slot.base();
+        // bounded("key-columns: one cell per output column of this index window")
+        for (k, &a) in attnos.iter().enumerate() {
+            if a == self.last {
+                put(k, 0, true);
+            } else {
+                let i = a as usize - 1;
+                put(k, base.tts_values[i].as_u64(), base.tts_isnull[i]);
+            }
+        }
+    }
+}
+
 /// The fetched row's cells by `attnos`: a table column, `ctid` (`SELF_ITEM_POINTER`: the slot's tid) or a V4R-88 system
 /// lane (`XMIN_AT` ..= `CMAX_AT`: C `slot_getsysattr` over the slot's heap tuple, as heap_window.rs fills a page window's).
 pub fn project(slot: &mut SlotData<'_>, attnos: &[i16], values: &mut [Word], isnull: &mut [u8]) -> PgResult<()> {
