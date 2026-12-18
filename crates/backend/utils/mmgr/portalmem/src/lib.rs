@@ -201,6 +201,7 @@ impl DynaOrder {
 // pfrees PortalData into TopPortalContext's freelists; a backend rarely has
 // more than a few portals alive, so a small cap bounds parked keeper blocks.
 const PORTAL_POOL_MAX: usize = 16;
+const UNNAMED_SOURCE_KEEP: usize = 16 * 1024;
 
 struct PortalManager {
     top: &'static MemoryContext,
@@ -216,6 +217,9 @@ struct PortalManager {
     // slots park for overwrite (C's pfree into the TopPortalContext freelist).
     free_contexts: Vec<PgBox<'static, MemoryContext>>,
     free_portals: Vec<Portal<'static>>,
+    // One owned SQL string from a recycled slot. A fresh portal must not
+    // expose it until PortalDefineQuery verifies the new text.
+    unnamed_source: Option<PgVec<'static, u8>>,
     // Parked portal shells, keyed by the CachedPlanSource they executed (the
     // retained execution rebinds only against the same still-valid generic
     // plan). Each shell pins its cplan with a plancache refcount.
@@ -331,6 +335,7 @@ pub fn EnablePortalManager() {
             unnamed_held: false,
             free_contexts: Vec::new(),
             free_portals: Vec::new(),
+            unnamed_source: None,
             parked: Vec::new(),
         }));
     });
@@ -466,6 +471,11 @@ pub fn CreatePortal(name: &str, allowDup: bool, dupSilent: bool) -> PgResult<Por
         let portal = match m.free_portals.pop() {
             Some(slot) if slot.is_unique() => {
                 let mut b = slot.borrow_mut();
+                if data.name.is_empty() && b.name.is_empty() {
+                    b.sourceText = None;
+                    m.unnamed_source = b.sourceTextOwned.take()
+                        .filter(|text| text.capacity() <= UNNAMED_SOURCE_KEEP);
+                }
                 // Retain the formats capacity across slot reuse: the EXECUTE
                 // path rebuilt it per portal (an alloc+free pair per query).
                 let mut formats = core::mem::replace(&mut b.formats, PgVec::new_in(mcx));
@@ -528,7 +538,7 @@ pub fn PortalDefineQuery(
     stmts: StmtListHandle,
     cplan: CachedPlanHandle,
 ) -> PgResult<()> {
-    let mcx: Mcx<'static> = mgr("PortalDefineQuery", |m| m.top.mcx())?;
+    let (mcx, previous) = mgr("PortalDefineQuery", |m| (m.top.mcx(), m.unnamed_source.take()))?;
     let mut p = portal.borrow_mut();
     debug_assert_eq!(p.status, PORTAL_NEW);
     debug_assert!(commandTag != CMDTAG_UNKNOWN || stmts.is_null());
@@ -541,7 +551,12 @@ pub fn PortalDefineQuery(
         Some(s) => Some(PgString::from_str_in(s, mcx)?),
         None => None,
     };
-    let copy = mcx::slice_in(mcx, sourceText.as_bytes())?;
+    // A statement may be closed or replanned before its portal executes.
+    // Reuse only identical owned bytes, never borrow the plan source.
+    let copy = match previous {
+        Some(text) if p.name.is_empty() && text.as_slice() == sourceText.as_bytes() => text,
+        _ => mcx::slice_in(mcx, sourceText.as_bytes())?,
+    };
     // SAFETY: bytes copied from a `&str` are valid UTF-8. The borrow points
     // into `copy`'s heap buffer, which does not move with the PgVec and is
     // freed only when sourceTextOwned is dropped together with sourceText.

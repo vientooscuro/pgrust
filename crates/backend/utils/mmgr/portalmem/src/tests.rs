@@ -841,6 +841,49 @@ fn hold_pinned_portals_survives_portals_created_while_holding() {
 }
 
 #[test]
+fn unnamed_portal_reuses_an_identical_owned_source_after_drop() {
+    setup();
+    let used = || with_mgr(|m| m.top.used()).unwrap();
+    let define = |p: &Portal<'static>, sql: &str| {
+        assert!(p.borrow().sourceText.is_none());
+        assert!(p.borrow().sourceTextOwned.is_none());
+        let before = used();
+        PortalDefineQuery(p, None, sql, CMDTAG_SELECT, StmtListHandle::NULL, CachedPlanHandle::NULL)
+            .unwrap();
+        assert_eq!(p.borrow().sourceText, Some(sql));
+        used().saturating_sub(before)
+    };
+    let cycle = |sql: &str| {
+        let p = CreatePortal("", false, false).unwrap();
+        let added = define(&p, sql);
+        PortalDrop(&p, false).unwrap();
+        added
+    };
+    let sql = format!("select '{}'::text", "a".repeat(4096));
+    let changed = format!("select '{}'::text", "b".repeat(4096));
+    assert!(cycle(&sql) >= sql.len());
+    assert_eq!(cycle(&sql), 0, "repeated bind copied the query again");
+    cycle(&changed);
+    let held = CreatePortal("", false, false).unwrap();
+    define(&held, &changed);
+    PortalDrop(&held, false).unwrap();
+    cycle(&sql);
+    assert_eq!(held.borrow().sourceText, Some(changed.as_str()));
+    let shared = CreatePortal("", false, false).unwrap();
+    // SAFETY: the literal outlives the portal.
+    unsafe {
+        PortalDefineQuerySharedText(&shared, "select 42", CMDTAG_SELECT, StmtListHandle::NULL, CachedPlanHandle::NULL);
+    }
+    assert_eq!(shared.borrow().sourceText, Some("select 42"));
+    assert!(shared.borrow().sourceTextOwned.is_none());
+    PortalDrop(&shared, false).unwrap();
+    drop(shared);
+    let wide = format!("select '{}'::text", "a".repeat(20 * 1024));
+    cycle(&wide);
+    assert!(cycle(&wide) >= wide.len(), "retained an oversized query");
+}
+
+#[test]
 fn define_query_source_copy_is_freed_with_the_portal() {
     setup();
     let text = "PREPARE p1(int) AS SELECT v FROM t1 WHERE id = $1";
