@@ -63,9 +63,11 @@ fn every_site_label_reads_as_before() {
     let mut p = diamond();
     let m = p.mint();
     p.funcs[0].blocks[2].params = m.slice_from(&p.funcs[0].blocks[1].params);
+    assert_eq!(verify(&p), verify_structure(&p));
     got.push(text(verify_structure(&p)));
     let mut p = diamond();
     p.funcs[0].blocks[0].insts[1].result = p.funcs[0].blocks[0].insts[0].result;
+    assert_eq!(verify(&p), verify_structure(&p));
     got.push(text(verify_structure(&p)));
     let mut p = diamond();
     p.funcs[0].blocks[0].insts[2].result = Some(Value(999));

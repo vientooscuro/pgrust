@@ -377,7 +377,7 @@ pub fn verify(program: &Program) -> Result<(), VerifyError> {
 pub fn verify_in(program: &Program, m: Mcx<'_>) -> Result<(), VerifyError> {
     verify_structure_in(program, m)?;
     for f in program.funcs.iter() {
-        verify_function(program, f, m).and_then(|()| verify_function_dominance(f, m)).map_err(|m| VerifyError { func: String::from(f.name.as_str()), message: m })?; // alloc: Cold
+        verify_types(program, f).and_then(|()| verify_function_dominance(f, m)).map_err(|m| VerifyError { func: String::from(f.name.as_str()), message: m })?; // alloc: Cold
     }
     Ok(())
 }
@@ -402,40 +402,13 @@ pub fn verify_dominance(program: &Program) -> Result<(), VerifyError> {
     Ok(())
 }
 
-fn verify_function(p: &Program, f: &Function, m: Mcx<'_>) -> Result<(), String> { // alloc: Cold
-    let nv = f.values.len();
-    let mut defined = filled(m, false, nv);
-    let mut define = |v: Value, what: Site| -> Result<(), String> { // alloc: Cold
-        if v.index() >= nv {
-            return Err(format!("{what}: value v{} out of range", v.0)); // alloc: Cold
-        }
-        if defined[v.index()] {
-            return Err(format!("{what}: value v{} defined twice", v.0)); // alloc: Cold
-        }
-        defined[v.index()] = true;
-        Ok(())
-    };
-    if f.blocks.is_empty() {
-        return Err(String::from("no blocks")); // alloc: Cold
-    }
-    if f.entry.index() >= f.blocks.len() {
-        return Err(String::from("entry block out of range")); // alloc: Cold
-    }
+/// Called only after `verify_structure_in` validated all entry blocks and SSA definitions.
+fn verify_types(p: &Program, f: &Function) -> Result<(), String> { // alloc: Cold
     if !f.blocks[f.entry.index()].params.iter().map(|&v| f.values[v.index()]).eq(f.params.iter().copied()) {
         return Err(String::from("entry block parameters do not match function parameters")); // alloc: Cold
     }
     if f.params.iter().chain(&f.returns).any(|t| t.is_vector()) {
         return Err(String::from("vector types never cross a function boundary")); // alloc: Cold
-    }
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for &v in b.params.iter() {
-            define(v, Site::Params(bi))?;
-        }
-        for (ii, inst) in b.insts.iter().enumerate() {
-            if let Some(r) = inst.result {
-                define(r, Site::Inst(bi, ii))?;
-            }
-        }
     }
     // Types (dominance: `verify_function_dominance`, which `verify` runs after).
     let ty = |v: Value| -> Result<Type, String> { // alloc: Cold
