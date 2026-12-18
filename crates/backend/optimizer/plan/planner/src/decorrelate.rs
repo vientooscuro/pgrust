@@ -733,6 +733,28 @@ pub(crate) fn eager_safe_aggs(node: Node<'_>) -> PgResult<bool> {
     eager_safe_in(node, true)
 }
 
+// Before folding, IN over literal text is an ArrayExpr. Recognize only
+// a bounded, flat list under built-in text equality or inequality. The
+// normal operator checks and the walk of the left argument still apply.
+fn small_text_list(sa: &types_nodes::primnodes::ScalarArrayOpExpr<'_>) -> PgResult<bool> {
+    use types_core::catalog::{TEXTARRAYOID, TEXTOID};
+    if !matches!(sa.opno, 98 | 531) || sa.hashfuncid != 0 || sa.negfuncid != 0
+        || sa.args.len() != 2 || sa.inputcollid == 0
+    {
+        return Ok(false);
+    }
+    let Some(a) = sa.args.nth(1).as_array_expr() else { return Ok(false) };
+    if a.multidims || a.array_typeid != TEXTARRAYOID || a.element_typeid != TEXTOID
+        || a.elements.len() > 32 || !lsyscache::get_collation_isdeterministic(sa.inputcollid)?
+    {
+        return Ok(false);
+    }
+    Ok(a.elements.iter().all(|n| n.as_const().is_some_and(|c| {
+        c.consttype == TEXTOID && !c.constbyval && c.constlen == -1
+            && (c.constisnull || crate::selfuncs::varlena_datum_payload(c.constvalue).len() <= 256)
+    })))
+}
+
 fn eager_safe_in(node: Node<'_>, aggs: bool) -> PgResult<bool> {
     struct W(bool);
     impl<'m> nodes_core::NodeWalker<'m> for W {
@@ -768,6 +790,11 @@ fn eager_safe_in(node: Node<'_>, aggs: bool) -> PgResult<bool> {
                     let leaky = |f| Ok(!(lsyscache::get_func_leakproof(f)? && lsyscache::func_strict(f)?));
                     if nodes_core::check_functions_in_node(n, &mut { leaky })? || !crate::createplan::collation_determinate(n)? {
                         return Ok(true);
+                    }
+                    if let Some(sa) = n.as_scalar_array_op_expr() {
+                        if small_text_list(sa)? {
+                            return self.visit(sa.args.nth(0));
+                        }
                     }
                 }
                 _ => return Ok(true),

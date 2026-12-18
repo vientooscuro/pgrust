@@ -70,22 +70,61 @@ fn ordinary_input(rte: &RangeTblEntry<'_>) -> bool {
     match rte.rtekind {
         RTEKind::RTE_RELATION => matches!(rte.relkind, b'r' | b'p'),
         RTEKind::RTE_JOIN | RTEKind::RTE_RESULT | RTEKind::RTE_GROUP => true,
-        RTEKind::RTE_SUBQUERY => rte.subquery.is_some_and(|q| {
-            !rte.inh && !q.hasRowSecurity && !q.hasModifyingCTE && !q.hasForUpdate
-                && q.limitCount.is_none() && q.limitOffset.is_none() && q.havingQual.is_none()
-                && q.setOperations.is_none() && crate::analyzejoins::builtin_ordering(q)
-                && (!q.hasAggs || q.targetList.iter().all(|t| {
-                    let x = t.as_target_entry().expect("target list").expr;
-                    x.as_var().is_some() || x.as_const().is_some()
-                        || x.as_aggref().is_some_and(|a| {
-                            matches!(a.aggfnoid, 2147 | 2803)
-                                && a.aggdistinct.is_nil() && a.aggorder.is_nil()
-                        })
-                }))
-                && q.rtable.iter().all(|n| ordinary_input(n.as_range_tbl_entry().expect("rtable")))
-        }),
+        RTEKind::RTE_SUBQUERY => !rte.inh && rte.subquery.is_some_and(ordinary_query),
         _ => false,
     }
+}
+
+fn ordinary_query(q: &Query<'_>) -> bool {
+    !q.hasRowSecurity && !q.hasModifyingCTE && !q.hasForUpdate
+        && q.limitCount.is_none() && q.limitOffset.is_none() && q.havingQual.is_none()
+        && q.setOperations.is_none() && crate::analyzejoins::builtin_ordering(q)
+        && (!q.hasAggs || q.targetList.iter().all(|t| {
+            let x = t.as_target_entry().expect("target list").expr;
+            x.as_var().is_some() || x.as_const().is_some()
+                || x.as_aggref().is_some_and(|a| {
+                    matches!(a.aggfnoid, 2147 | 2803)
+                        && a.aggdistinct.is_nil() && a.aggorder.is_nil()
+                })
+        }))
+        && q.rtable.iter().all(|n| ordinary_input(n.as_range_tbl_entry().expect("rtable")))
+}
+
+// By join removal time the ON clauses can be split between the join
+// and the inner scan. Neither may disappear if it could raise, including
+// through a PARAM_EXEC supplied by an InitPlan.
+pub(crate) fn single_input_safe(run: &crate::run::PlannerRun<'_>, id: types_pathnodes::RelId) -> PgResult<bool> {
+    let rel = run.root.rel(id);
+    for &rid in rel.baserestrictinfo.iter().chain(rel.joininfo.iter()) {
+        let expr = *run.root.expr_node(run.root.rinfo(rid).clause);
+        if !crate::decorrelate::eager_safe(expr)? || clauses::contain_exec_params(expr)? {
+            return Ok(false);
+        }
+    }
+    let rte = run.rte(rel.relid as usize);
+    if rte.rtekind == RTEKind::RTE_CTE {
+        if rte.self_reference || !rte.securityQuals.is_nil() {
+            return Ok(false);
+        }
+        // Resolve a parent WITH at the same level as resolve_cte_plan.
+        let up = rte.ctelevelsup as usize;
+        let root = if up == 0 {
+            &run.root
+        } else if up <= run.suspended_roots.len() {
+            &run.suspended_roots[run.suspended_roots.len() - up].root
+        } else {
+            return Ok(false);
+        };
+        let Some(cte) = root.cte_list.iter()
+            .filter_map(|n| n.as_common_table_expr())
+            .find(|c| c.ctename == rte.ctename) else { return Ok(false) };
+        if !crate::cte::cte_plain_select(cte)? {
+            return Ok(false);
+        }
+        let Some(body) = cte.ctequery.and_then(|n| n.as_query()) else { return Ok(false) };
+        return Ok(ordinary_query(body) && crate::cte_or::body_eager_safe(body)?);
+    }
+    Ok(ordinary_input(rte) && rte.subquery.map_or(Ok(true), crate::cte_or::body_eager_safe)?)
 }
 
 pub(super) fn unused_right<'mcx>(

@@ -9,6 +9,7 @@ use types_nodes::{Node, NodeTag};
 use crate::run::PlannerRun;
 
 mod grouped;
+pub(crate) use grouped::single_input_safe;
 
 // Empty FROM becomes a dummy RTE_RESULT + RangeTblRef. C mutates the FromExpr
 // in place; jointree is a shared ref here, so an equivalent one is rebuilt.

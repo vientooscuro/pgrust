@@ -157,9 +157,10 @@ fn join_is_removable<'mcx>(
     }
 
     let joininfo = pgvec_clone_shallow(mcx, &run.root.rel(innerrel).joininfo);
-    if set_only && !joininfo.iter().any(|&rid| {
-        crate::joinrels::rinfo_is_pushed_down(run, rid, &joinrelids)
-    }) {
+    if set_only
+        && !joininfo.iter().any(|&rid| crate::joinrels::rinfo_is_pushed_down(run, rid, &joinrelids))
+        && crate::prep::single_input_safe(run, innerrel)?
+    {
         return Ok(true);
     }
     if !supports_unique {
