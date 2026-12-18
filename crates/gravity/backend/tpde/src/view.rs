@@ -1347,13 +1347,20 @@ impl<'s> FnView<'s> {
     /// pins through the whole function and the second road got none), and
     /// the store at the road's exit / load at its entry per chunk go away.
     fn share_loop_phis(&self, func: &Function, rename: &mut PgVec<'s, u32>) {
+        // A candidate links distinct headers: the outer header lies
+        // outside the inner body. Both headers must define a parameter.
+        if self.loops.iter().filter(|(h, _)| !func.blocks[*h].params.is_empty()).nth(1).is_none() {
+            crate::stop_point();
+            return;
+        }
         let m = self.mcx;
         let nv = func.values.len();
         let nb = func.blocks.len();
         let rn = |rename: &PgVec<u32>, v: usize| rename.get(v).map_or(v, |r| *r as usize);
         let mut param_block = filled_in(m, u32::MAX, nv);
-        for (bi, b) in func.blocks.iter().enumerate() {
-            for p in &b.params {
+        // Only parameters defined by a loop header can be a source.
+        for &(bi, _) in &self.loops {
+            for p in &func.blocks[bi].params {
                 param_block[p.index()] = bi as u32;
             }
         }
@@ -1362,20 +1369,32 @@ impl<'s> FnView<'s> {
         // and the arguments of live edges (a folded `condbr`'s dead arm
         // names values it never moves).
         let mut uses = filled_in(m, 0u32, nv);
-        for b in &self.blocks {
+        let mut read_at: PgVec<(u32, u32)> = PgVec::new_in(m);
+        for (bi, b) in self.blocks.iter().enumerate() {
             for i in b.inst_begin..b.inst_end {
                 for &v in self.inst_operands(i) {
                     if (v as usize) < nv {
-                        uses[rn(rename, v as usize)] += 1;
+                        let q = rn(rename, v as usize);
+                        if param_block[q] != u32::MAX {
+                            uses[q] += 1;
+                            if bi < nb {
+                                read_at.push_hot((q as u32, bi as u32));
+                            }
+                        }
                     }
                 }
             }
         }
         for (bi, b) in func.blocks.iter().enumerate() {
             for (ei, e) in b.term.edges().enumerate() {
-                if live_edge(bi, ei) {
-                    for a in &e.args {
-                        uses[rn(rename, a.index())] += 1;
+                let live = live_edge(bi, ei);
+                for a in &e.args {
+                    let q = rn(rename, a.index());
+                    // The interference test includes even dead edges,
+                    // whereas the emitted use count only includes live ones.
+                    if q < nv && param_block[q] != u32::MAX {
+                        uses[q] += live as u32;
+                        read_at.push_hot((q as u32, bi as u32));
                     }
                 }
             }
@@ -1412,24 +1431,7 @@ impl<'s> FnView<'s> {
             let lo = entry_src.partition_point(|&(v, _)| (v as usize) < q);
             entry_src[lo..].iter().take_while(|&&(v, _)| v as usize == q).filter(|&&(_, bi)| dbody[bi as usize]).count() as u32
         };
-        // D3698: per value, the original blocks reading it (operands of their instructions and the arguments of all their
-        // edges, after renaming), so a candidate's "read inside the body" test reads its readers, not the whole body: a
-        // walk of every body per loop was quadratic in a join chain's nested probe loops.
-        let mut read_at: PgVec<(u32, u32)> = PgVec::new_in(m);
-        for bi in 0..nb {
-            for ii in self.blocks[bi].inst_begin..self.blocks[bi].inst_end {
-                for &v in self.inst_operands(ii) {
-                    if (v as usize) < nv {
-                        read_at.push_hot((rn(rename, v as usize) as u32, bi as u32));
-                    }
-                }
-            }
-            for e in func.blocks[bi].term.edges() {
-                for a in &e.args {
-                    read_at.push_hot((rn(rename, a.index()) as u32, bi as u32));
-                }
-            }
-        }
+        // Index the original blocks reading each candidate after renaming.
         read_at.sort_unstable();
         let read_in = |q: usize, body: &Body| {
             let lo = read_at.partition_point(|&(v, _)| (v as usize) < q);
