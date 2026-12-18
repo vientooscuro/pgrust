@@ -25,6 +25,7 @@ thread_local! {
     static PLANNER_COST: Cell<f64> = const { Cell::new(1.0) };
     static PLAN_CACHE_MODE_VAR: Cell<i32> = const { Cell::new(0) };
     static LOCKS_TAKEN: Cell<u32> = const { Cell::new(0) };
+    static LOCK_TRACE: std::cell::RefCell<Option<Vec<(Oid, i32)>>> = const { std::cell::RefCell::new(None) };
     static PLANNER_DEPENDS_ON_ROLE: Cell<bool> = const { Cell::new(false) };
     static USAGE_TITLES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -91,8 +92,13 @@ fn install() {
         syscache_seams::lookup_pg_namespace_oid_by_name::set(|_| Ok(types_core::InvalidOid));
         syscache_seams::pg_namespace_nspname::set(|_| Ok(None));
         inval_seams::accept_invalidation_messages::set(|| Ok(()));
-        lock_seams::lock_acquire_extended::set(|_, _, _, _, _, _| {
+        lock_seams::lock_acquire_extended::set(|tag, mode, _, _, _, _| {
             LOCKS_TAKEN.with(|c| c.set(c.get() + 1));
+            LOCK_TRACE.with(|trace| {
+                if let Some(requests) = trace.borrow_mut().as_mut() {
+                    requests.push((tag.locktag_field2, mode));
+                }
+            });
             Ok(LOCKACQUIRE_OK)
         });
         lock_seams::lock_release::set(|_, _, _| Ok(true));
@@ -269,6 +275,40 @@ fn generic_plan_built_once_and_warm_hit_reuses_it() {
 
     ReleaseCachedPlan(p1);
     ReleaseCachedPlan(p2);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn saved_join_replays_both_lock_walks_in_order() {
+    install();
+    push_snapshot();
+    let raw = select_raw(test_mcx());
+    let h = CreateCachedPlan(Some(&raw), "select 1", CommandTag::SELECT).unwrap();
+    let mcx = SourceQueryMcx(h);
+    let mut q = select_query(mcx, false);
+    let requests = [(TEST_RELID, 1), (CALL_RELID, 2), (TEST_RELID, 1)];
+    for (relid, mode) in requests {
+        let rte = RangeTblEntry {
+            rtekind: RTEKind::RTE_RELATION, relid, rellockmode: mode, ..Default::default()
+        };
+        q.rtable.lappend(mcx, Node::mk(mcx, rte).unwrap()).unwrap();
+    }
+    let result = RangeTblEntry { rtekind: RTEKind::RTE_RESULT, ..Default::default() };
+    q.rtable.lappend(mcx, Node::mk(mcx, result).unwrap()).unwrap();
+    let mut queries = PgVec::new_in(mcx);
+    queries.push(q);
+    CompleteCachedPlan(h, queries, &[], types_portal::CURSOR_OPT_PARALLEL_OK, true).unwrap();
+    SaveCachedPlan(h).unwrap();
+    let first = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    let expected = requests.repeat(2);
+    for _ in 0..2 {
+        LOCK_TRACE.with(|trace| trace.replace(Some(Vec::new())));
+        let p = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+        assert_eq!(first, p);
+        assert_eq!(LOCK_TRACE.with(|trace| trace.take()).unwrap(), expected);
+        ReleaseCachedPlan(p);
+    }
+    ReleaseCachedPlan(first);
     DropCachedPlan(h);
 }
 

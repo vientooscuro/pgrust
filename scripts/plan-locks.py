@@ -32,6 +32,30 @@ def check(db):
     db.execute("rollback")
     db.execute("deallocate nested")
 
+    # Flattened joins can include multiple entries for the same relation.
+    # The replacement plan must use the new relation even while SQL text
+    # and the prepared statement name stay the same.
+    db.execute("set plan_cache_mode = force_generic_plan")
+    db.execute("""prepare repeated as
+        select a.v + b.v from dep a join dep b on a.v=b.v
+        join root_tbl r on r.id > 0""")
+    for value in (42, 57):
+        if value == 57:
+            db.execute("alter table dep rename to replaced_dep")
+            db.execute("create temporary table dep(v int)")
+            db.execute("insert into dep values (57)")
+        for _ in range(3):
+            db.execute("begin")
+            assert db.execute("execute repeated").fetchone() == (2 * value,)
+            active = db.execute("""select distinct relation::regclass::text from pg_locks
+                where pid=pg_backend_pid() and granted and mode='AccessShareLock'
+                and relation in (select oid from pg_class where relnamespace=pg_my_temp_schema()
+                    and relname in ('root_tbl', 'dep', 'replaced_dep'))""").fetchall()
+            assert {x[0] for x in active} == {"root_tbl", "dep"}, active
+            db.execute("rollback")
+    db.execute("deallocate repeated")
+    db.execute("reset plan_cache_mode")
+
 
 if __name__ == "__main__":
     with psycopg.connect(autocommit=True) as db:

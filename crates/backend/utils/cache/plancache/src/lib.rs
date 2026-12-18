@@ -118,6 +118,7 @@ struct CachedPlan {
     source: CachedPlanSourceHandle,
     admitting_for: Option<CachedPlanHandle>,
     stmt_list: &'static [PlannedStmt<'static>],
+    executor_locks: Option<&'static [(Oid, i32)]>,
     plan_role_id: Oid,
     depends_on_role: bool,
     unnest_mode: i32,
@@ -1329,7 +1330,7 @@ fn reanalyze_fixedparams(
 
 fn CheckCachedPlan(h: CachedPlanSourceHandle) -> PgResult<bool> {
     let user = miscinit::GetUserId();
-    let Some((gplan, mut is_valid, stmt_list)) = with_cache(|pc| {
+    let Some((gplan, mut is_valid, stmt_list, mut locks)) = with_cache(|pc| {
         let src = source_mut(pc, h);
         debug_assert!(src.is_valid);
         let gplan = src.gplan?;
@@ -1341,13 +1342,20 @@ fn CheckCachedPlan(h: CachedPlanSourceHandle) -> PgResult<bool> {
         if plan.is_valid && plan.unnest_mode != guc_tables::backing::pgrust_gravity_unnest() {
             plan.is_valid = false;
         }
-        Some((gplan, plan.is_valid, plan.stmt_list))
+        Some((gplan, plan.is_valid, plan.stmt_list, plan.executor_locks))
     }) else {
         return Ok(false);
     };
 
     if is_valid {
-        AcquireExecutorLocks(stmt_list, true)?;
+        if locks.is_none() {
+            if let [stmt] = stmt_list {
+                if stmt.commandType == CmdType::CMD_SELECT && stmt.rtable.len() >= 4 {
+                    locks = Some(executor_lock_targets(gplan, stmt)?);
+                }
+            }
+        }
+        AcquireExecutorLocks(stmt_list, locks, true)?;
         is_valid = with_cache(|pc| {
             let plan = plan_mut(pc, gplan);
             if plan.is_valid
@@ -1361,7 +1369,7 @@ fn CheckCachedPlan(h: CachedPlanSourceHandle) -> PgResult<bool> {
         if is_valid {
             return Ok(true);
         }
-        AcquireExecutorLocks(stmt_list, false)?;
+        AcquireExecutorLocks(stmt_list, locks, false)?;
     }
 
     ReleaseGenericPlan(h);
@@ -1455,6 +1463,7 @@ fn BuildCachedPlan(
             source: h,
             admitting_for: None,
             stmt_list,
+            executor_locks: None,
             plan_role_id,
             depends_on_role,
             unnest_mode,
@@ -1641,14 +1650,7 @@ fn AcquirePlannerLocks(
             && (query.hasSubLinks || !query.cteList.is_nil())
             && with_source(h, |src| src.is_saved)
         {
-            for &(relid, mode) in planner_lock_targets(h, query)? {
-                if acquire {
-                    lmgr::LockRelationOid(relid, mode)?;
-                } else {
-                    lmgr::UnlockRelationOid(relid, mode)?;
-                }
-            }
-            return Ok(());
+            return apply_lock_targets(planner_lock_targets(h, query)?, acquire);
         }
     }
     for query in query_list {
@@ -1666,7 +1668,54 @@ fn AcquirePlannerLocks(
     Ok(())
 }
 
-fn AcquireExecutorLocks(stmt_list: &[PlannedStmt<'static>], acquire: bool) -> PgResult<()> {
+fn apply_lock_targets(targets: &[(Oid, i32)], acquire: bool) -> PgResult<()> {
+    for &(relid, mode) in targets {
+        if acquire {
+            lmgr::LockRelationOid(relid, mode)?;
+        } else {
+            lmgr::UnlockRelationOid(relid, mode)?;
+        }
+    }
+    Ok(())
+}
+
+fn executor_relations<'a>(
+    stmt: &'a PlannedStmt<'static>,
+) -> impl Iterator<Item = &'static RangeTblEntry<'static>> + 'a {
+    stmt.rtable.iter().filter_map(|node| {
+        let rte = node.as_range_tbl_entry().expect("rtable holds RangeTblEntry");
+        (rte.rtekind == RTEKind::RTE_RELATION
+            || (rte.rtekind == RTEKind::RTE_SUBQUERY && rte.relid != InvalidOid))
+            .then_some(rte)
+    })
+}
+
+// A flattened join can have many more range entries than lock requests.
+// Store the ordered requests in the individual plan's arena on its first
+// reuse. Each execution still takes every lock and rechecks invalidation.
+fn executor_lock_targets(
+    plan: CachedPlanHandle,
+    stmt: &PlannedStmt<'static>,
+) -> PgResult<&'static [(Oid, i32)]> {
+    let mcx = ctx_mcx(with_plan(plan, |p| p.plan_ctx));
+    let mut targets = PgVec::new_in(mcx);
+    for rte in executor_relations(stmt) {
+        targets.try_reserve(1).map_err(|_| mcx.oom(core::mem::size_of::<(Oid, i32)>()))?;
+        targets.push((rte.relid, rte.rellockmode));
+    }
+    let locks = mcx::vec_borrow_in(mcx, targets)?;
+    with_plan(plan, |p| p.executor_locks = Some(locks));
+    Ok(locks)
+}
+
+fn AcquireExecutorLocks(
+    stmt_list: &[PlannedStmt<'static>],
+    locks: Option<&[(Oid, i32)]>,
+    acquire: bool,
+) -> PgResult<()> {
+    if let Some(targets) = locks {
+        return apply_lock_targets(targets, acquire);
+    }
     for stmt in stmt_list {
         if stmt.commandType == CmdType::CMD_UTILITY {
             // Unplanned Query inside EXPLAIN/DECLARE still needs its locks.
@@ -1678,13 +1727,7 @@ fn AcquireExecutorLocks(stmt_list: &[PlannedStmt<'static>], acquire: bool) -> Pg
             }
             continue;
         }
-        for rte_node in stmt.rtable.iter() {
-            let rte = rte_node.as_range_tbl_entry().expect("rtable holds RangeTblEntry");
-            let lockable = rte.rtekind == RTEKind::RTE_RELATION
-                || (rte.rtekind == RTEKind::RTE_SUBQUERY && rte.relid != InvalidOid);
-            if !lockable {
-                continue;
-            }
+        for rte in executor_relations(stmt) {
             lock_relation(rte, acquire)?;
         }
     }
