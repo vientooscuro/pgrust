@@ -146,7 +146,7 @@ impl Calls {
 
 /// The aggregates' specs and whether the arena is parallel at `width` (every aggregate with a combinefn and `PARALLEL
 /// SAFE`, PG's rule, Decision 12); the initconds in `keep`.
-pub(crate) fn specs(aggrefs: &[&'static Aggref<'static>], width: u16, keep: &MemoryContext) -> PgResult<(Vec<Spec>, bool)> {
+pub(crate) fn specs(aggrefs: &[&'static Aggref<'static>], width: u16, keep: &MemoryContext, native: u64) -> PgResult<(Vec<Spec>, bool)> {
     let user = miscinit_seams::get_user_id::call();
     let mut specs = Vec::with_capacity(aggrefs.len()); // alloc: Exec
     let mut parallel = width > 1;
@@ -172,6 +172,15 @@ pub(crate) fn specs(aggrefs: &[&'static Aggref<'static>], width: u16, keep: &Mem
         }
         acl("function", shape.aggtransfn, owner)?;
         let tt = a.aggtranstype;
+        let shared = a.aggtransno >= 0 && aggrefs.iter().filter(|o| o.aggtransno == a.aggtransno).count() > 1;
+        // The native fold still requires the aggregate and its functions'
+        // EXECUTE checks. Only omit private, built-in hosted state.
+        if width <= 1 && native & gravity_kernels::ops::agg::trans::hosted::native_agg_bit(a.aggno) != 0
+            && !shared && !ordered_set && a.aggorder.is_nil() && a.aggdistinct.is_nil()
+            && a.aggfnoid < types_core::catalog::FirstNormalObjectId && tt < types_core::catalog::FirstNormalObjectId
+        {
+            continue;
+        }
         let (translen, transbyval) = gravity_fn::typesem::storage::len_byval(tt)?;
         let initval = match syscache_seams::pg_aggregate_agginitval::call(keep.mcx(), a.aggfnoid)?.ok_or_else(|| lookup_failed("aggregate", a.aggfnoid))? {
             None => NullableDatum::null(),
@@ -203,7 +212,7 @@ pub(crate) fn specs(aggrefs: &[&'static Aggref<'static>], width: u16, keep: &Mem
         }
         let reslen = match gravity_fn::typesem::storage::len_byval(a.aggtype)? { (_, true) => 0, (len, false) => len };
         let resword = lsyscache::typ::getBaseType(a.aggtype)?;
-        specs.push(Spec { a, shape, ninputs: a.aggargtypes.iter().count() - direct.len(), direct, translen, transbyval, initval, reslen, resword, aggref: NonNull::from(a).cast(), distinct, shared: a.aggtransno >= 0 && aggrefs.iter().filter(|o| o.aggtransno == a.aggtransno).count() > 1 }); // alloc: Exec
+        specs.push(Spec { a, shape, ninputs: a.aggargtypes.iter().count() - direct.len(), direct, translen, transbyval, initval, reslen, resword, aggref: NonNull::from(a).cast(), distinct, shared }); // alloc: Exec
     }
     if parallel {
         // ExecInitAgg's combine phase checks the combinefn as the aggregate's owner too

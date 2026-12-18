@@ -8,7 +8,7 @@
 use gravity_abi::breaker::{Breaker, BreakerKind, SlotKind};
 use gravity_driver::{Merge, Partial, Result, State};
 use gravity_hosts::v4::m6::AggArena;
-use gravity_kernels::ops::agg::trans::hosted::{AGG_ORDERED_FED, AGG_PRESORTED_FED, AGG_STREAMED, AGG_WORDS, AGG_W_HEAD};
+use gravity_kernels::ops::agg::trans::hosted::{AGG_NATIVE_MASK, AGG_ORDERED_FED, AGG_PRESORTED_FED, AGG_STREAMED, AGG_WORDS, AGG_W_HEAD};
 use gravity_program::protos::{Proto, ProtoKind};
 use gravity_program::{End, Program};
 use types_error::PgResult;
@@ -62,7 +62,13 @@ impl Protocol for Arena {
         // width 1, so a group's one state advances in input order
         let keyed = cx.program.pipelines.iter().any(|q| q.owner.is_some_and(|d| d.layout.slot_kinds().contains(&SlotKind::AggState)));
         let width = cx.widths.iter().copied().max().unwrap_or(1);
-        let mut arena = if keyed { AggArena::new_keyed(&aggrefs, &kept, width)? } else { AggArena::new(&aggrefs, &kept, width)? };
+        let plain_fed = !keyed && agg.as_agg().is_some_and(|a| a.aggstrategy == AGG_PLAIN && a.groupingSets.is_nil());
+        let mut arena = if keyed {
+            AggArena::new_keyed(&aggrefs, &kept, width)?
+        } else {
+            let native = if plain_fed && width <= 1 { p.arg & AGG_NATIVE_MASK } else { 0 };
+            AggArena::new_with_native(&aggrefs, &kept, width, native)?
+        };
         let wide = arena.wide();
         if p.arg & AGG_PRESORTED_FED != 0 {
             arena.presorted_fed(); // D1596: the Agg fed in its Sort's order (lowerv4 regroup.rs)
@@ -73,7 +79,7 @@ impl Protocol for Arena {
         if p.arg & AGG_STREAMED != 0 && !keyed {
             arena.streamed(); // one open group at a time (lowerv4 group/stream.rs): its context resets at the next group
         }
-        if !keyed && agg.as_agg().is_some_and(|a| a.aggstrategy == AGG_PLAIN && a.groupingSets.is_nil()) {
+        if plain_fed {
             arena.plain_fed(); // D2332: one group per open, each final's image in its aggregate's own buffer
         }
         let plain = agg.as_agg().is_some_and(|a| a.aggstrategy == AGG_PLAIN || !a.groupingSets.is_nil());

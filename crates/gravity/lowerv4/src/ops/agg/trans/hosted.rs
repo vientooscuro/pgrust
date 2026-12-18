@@ -18,7 +18,7 @@ use gravity_decompose::join::JoinDesc;
 use gravity_decompose::{Op, Source};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{Block, ConvOp, HostFlags, IntBinOp, IntCond, Type, Value};
-use gravity_kernels::ops::agg::trans::hosted::{m6_agg_home, m6_agg_home_open, AGG_ORDERED_FED, AGG_STATE_BYTES, AGG_STREAMED, AGG_WORDS, AGG_W_HEAD};
+use gravity_kernels::ops::agg::trans::hosted::{m6_agg_home, m6_agg_home_open, native_agg_bit, AGG_ORDERED_FED, AGG_STATE_BYTES, AGG_STREAMED, AGG_WORDS, AGG_W_HEAD};
 use gravity_program::protos::{Proto, ProtoKind};
 use gravity_program::{ArenaRef, ArenaVec, Pipeline};
 use mcx::{CollectIn, GrowIn, PgVec};
@@ -493,7 +493,17 @@ pub(crate) fn arena_word(px: &mut Px<'_, '_>, k: usize, g: &GroupDecl<'_>) -> u1
     let ordered = crate::effects::ordered_fed(gx, g, &|d: &AggDecl<'_>| still(gx, d)) || crate::effects::ordered_fed_acting(gx, g);
     let fed = fed | u64::from(ordered) * AGG_ORDERED_FED; // presorted ORDER BY aggregates advanced per row
     let fed = fed | u64::from(gx.streams().any(|s| core::ptr::eq(s, g))) * AGG_STREAMED; // one open group at a time (group/stream.rs)
-    let arg = g.node_id as u32 as u64 | g.set.map_or(0, |s| (s.arm as u64 + 1) << 32) | fed;
+    // In a mixed plain group, each fixed ABI slot has its own transition
+    // and final. Only the other aggregates call through the arena.
+    let native = if fed == 0 && g.form == GroupForm::Plain && g.set.is_none() && g.two_pass.is_none() {
+        g.aggs.iter().filter(|d| {
+            d.slot != NONE && matches!(d.trans, Trans::Abi(_)) && matches!(d.mods.split, Split::Simple)
+                && d.mods.distinct == 0 && crate::ops::agg::trans::args::ordered(d) == 0
+        }).fold(0, |bits, d| bits | native_agg_bit(i32::from(d.aggno)))
+    } else {
+        0
+    };
+    let arg = g.node_id as u32 as u64 | g.set.map_or(0, |s| (s.arm as u64 + 1) << 32) | fed | native;
     let base = match px.protos.iter().find(|p| p.kind == ProtoKind::AggArena && p.arg == arg) {
         Some(p) => p.words.base,
         None => {

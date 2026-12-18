@@ -32,6 +32,20 @@ pub const AGG_PRESORTED_FED: u64 = 1 << 62;
 /// (each state's shutdown callbacks run: an ordered-set aggregate's tuplesort_end, ordered_set_shutdown).
 pub const AGG_STREAMED: u64 = 1 << 60;
 
+/// The node and optional (u16 arm + 1) occupy bits 0..49. Bits 49..60
+/// identify simple aggregates folded in ABI slots, by planner aggno.
+/// Higher aggregate numbers keep the full hosted binding.
+const NATIVE_SHIFT: u32 = 49;
+pub const AGG_NATIVE_MASK: u64 = AGG_STREAMED - (1 << NATIVE_SHIFT);
+
+pub const fn native_agg_bit(aggno: i32) -> u64 {
+    if (aggno as u32) < AGG_NATIVE_MASK.count_ones() {
+        1 << (NATIVE_SHIFT + aggno as u32)
+    } else {
+        0
+    }
+}
+
 /// One aggregate's state slot in a record, the carry's spill or a state area (`AGG_STATE_BYTES` at 8-byte alignment): the
 /// transition value, whether it is NULL, PG's `noTransValue` (a strict transfn's first input becomes the state), and
 /// whether the slot holds a state at all, and the aggregate's number (`u32`, the merge's key). A zeroed slot is a group

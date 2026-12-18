@@ -217,8 +217,14 @@ impl AggArena {
     /// does not make it serial: each worker slot keeps its first row's value and the combine keeps the earlier partial's,
     /// an input row's member of the group (a key's members are equal under its equality, X15).
     pub fn new(aggrefs: &[&'static Aggref<'static>], kept: &[Oid], width: u16) -> PgResult<Box<AggArena>> {
+        Self::new_with_native(aggrefs, kept, width, 0)
+    }
+
+    /// A serial plain group can supply the program's native-slot bitmap.
+    /// Keep the full aggregate count for the following kept-column numbers.
+    pub fn new_with_native(aggrefs: &[&'static Aggref<'static>], kept: &[Oid], width: u16, native: u64) -> PgResult<Box<AggArena>> {
         let keep = gravity_driver::mem::root::context("gravity agg arena init", true);
-        let (specs, parallel) = crate::ops::agg::trans::hosted_bind::specs(aggrefs, width, &keep)?;
+        let (specs, parallel) = crate::ops::agg::trans::hosted_bind::specs(aggrefs, width, &keep, native)?;
         // V4R-453: a parallel arena's workers read the catalog facts resolved here; None (a fact a worker cannot be armed
         // with: a row type, a domain, a non-builtin function) runs it serial
         let catalog = if parallel { crate::ops::agg::trans::hosted_catalog::catalog(&specs)?.map(Box::new) } else { None }; // alloc: Exec
