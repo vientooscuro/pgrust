@@ -703,6 +703,56 @@ fn int4_read_bounds_match_the_full_comparator() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn int4_leaf_rescans_refresh_the_right_edge_after_insert_and_split() {
+    let _serial = install();
+    build_empty_index(false);
+    let cx = MemoryContext::new("right edge");
+    let rel = index_rel(cx.mcx());
+    prime_supportinfo(&rel);
+    for k in (2u32..=2000).step_by(2) {
+        insert_key(&rel, &rel, k as i32, tid(k, 1));
+    }
+    // A trailing NULL has no integer endpoint.
+    crate::btinsert(
+        cx.mcx(),
+        &rel,
+        &[Datum::from_i32(0)],
+        &[true],
+        &tid(1, 1),
+        &rel,
+        ::types_nbtree::genam::IndexUniqueCheck::UNIQUE_CHECK_NO,
+        false,
+    )
+    .unwrap();
+    let keys = |k| [key(1, k, test_int4eq, BTEqualStrategyNumber)];
+    let mut scan = begin_scan(cx.mcx(), &rel, &keys(2001));
+    let probe = |scan: &mut IndexScanDescData<'_>, k: i32, found: bool| {
+        crate::btrescan(scan, Some(&keys(k))).unwrap();
+        READS.with(|c| c.set(0));
+        assert_eq!(crate::btgettuple(scan, ForwardScanDirection).unwrap(), found);
+        if found {
+            assert_eq!(ItemPointerGetBlockNumber(&scan.xs_heaptid), k as u32);
+        }
+        READS.with(Cell::get)
+    };
+    assert_eq!(probe(&mut scan, 2001, false), 2);
+    assert_eq!(probe(&mut scan, i32::MAX, false), 1, "upper edge must reuse the locked leaf");
+    assert_eq!(probe(&mut scan, 2000, true), 1);
+    crate::btrescan(&mut scan, None).unwrap();
+    insert_key(&rel, &rel, 2001, tid(2001, 1));
+    assert_eq!(probe(&mut scan, 2001, true), 1);
+    crate::btrescan(&mut scan, None).unwrap();
+    for k in 2002u32..=2700 {
+        insert_key(&rel, &rel, k as i32, tid(k, 1));
+    }
+    assert!(probe(&mut scan, 2700, true) >= 2, "the old block is no longer rightmost");
+    assert_eq!(probe(&mut scan, 2701, false), 1);
+    crate::btendscan(&mut scan).unwrap();
+    assert_eq!(PINS.with(Cell::get), 0);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn int4_leaf_rescans_recheck_splits_and_forget_parked_blocks() {
     let _serial = install();
     build_empty_index(false);

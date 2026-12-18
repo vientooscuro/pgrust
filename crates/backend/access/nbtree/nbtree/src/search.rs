@@ -929,7 +929,10 @@ fn int4_leaf_range(pin: &BufferPin) -> Option<Int4LeafHint> {
         return None;
     }
     let low = leading_int4(&page, first)?;
-    let high = leading_int4(&page, last)?;
+    // Ascending equality probes have no upper fence on the rightmost
+    // leaf, even when the final tuple carries a NULL. A split removes
+    // this property, so establish it again on every locked-page check.
+    let high = if P_RIGHTMOST(&opaque) { i32::MAX } else { leading_int4(&page, last)? };
     (low < high).then(|| Int4LeafHint { block: pin.block_number(), low, high })
 }
 
