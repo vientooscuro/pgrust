@@ -601,6 +601,19 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
     }
     *ctx.xs_nsearches += 1;
 
+    // The first column's only equality is already the whole boundary.
+    // Keep null, row, array and skip scans on the general selection path.
+    if ctx.so.numberOfKeys == 1 && ctx.so.numArrayKeys == 0 {
+        let key = &ctx.so.keyData[0];
+        if key.sk_attno == 1 && key.sk_strategy == BTEqualStrategyNumber
+            && key.sk_flags & !(SK_BT_REQFWD | SK_BT_REQBKWD | SK_BT_DESC | SK_BT_NULLS_FIRST) == 0
+        {
+            let mut inskey = BtScanInsert::new();
+            inskey.push(boundary_key(rel, 0, key)?);
+            return bt_seek(ctx, dir, &mut inskey, BTEqualStrategyNumber);
+        }
+    }
+
     let mut start_keys: [Option<StartKey>; INDEX_MAX_KEYS as usize] =
         [const { None }; INDEX_MAX_KEYS as usize];
     let mut keysz: usize = 0;
@@ -836,36 +849,55 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
             break;
         }
 
-        let sk_func = if bkey.sk_subtype == rel.opcintype(i) || bkey.sk_subtype == 0 {
-            order_procinfo(rel, i + 1)?
-        } else {
-            let cmp_proc = rel.opfamily_proc(
-                rel.opfamily(i),
-                rel.opcintype(i),
-                bkey.sk_subtype,
-                BTORDER_PROC as i16,
-            )?;
-            if cmp_proc == 0 {
-                return Err(missing_cross_type_support_function(
-                    rel,
-                    rel.opcintype(i),
-                    bkey.sk_subtype,
-                    bkey.sk_attno as usize,
-                ));
-            }
-            rel.fmgr_info(cmp_proc)?
-        };
-        inskey.push(ScanKeyData {
-            sk_flags: bkey.sk_flags,
-            sk_attno: bkey.sk_attno,
-            sk_strategy: InvalidStrategy,
-            sk_subtype: bkey.sk_subtype,
-            sk_collation: bkey.sk_collation,
-            sk_func,
-            sk_argument: bkey.sk_argument,
-        });
+        inskey.push(boundary_key(rel, i, bkey)?);
     }
 
+    bt_seek(ctx, dir, &mut inskey, strat_total)
+}
+
+#[inline]
+fn boundary_key<R: BtReadRel + ?Sized>(
+    rel: &R,
+    i: usize,
+    bkey: &ScanKeyData,
+) -> PgResult<ScanKeyData> {
+    let sk_func = if bkey.sk_subtype == rel.opcintype(i) || bkey.sk_subtype == 0 {
+        order_procinfo(rel, i + 1)?
+    } else {
+        let cmp_proc = rel.opfamily_proc(
+            rel.opfamily(i),
+            rel.opcintype(i),
+            bkey.sk_subtype,
+            BTORDER_PROC as i16,
+        )?;
+        if cmp_proc == 0 {
+            return Err(missing_cross_type_support_function(
+                rel,
+                rel.opcintype(i),
+                bkey.sk_subtype,
+                bkey.sk_attno as usize,
+            ));
+        }
+        rel.fmgr_info(cmp_proc)?
+    };
+    Ok(ScanKeyData {
+        sk_flags: bkey.sk_flags,
+        sk_attno: bkey.sk_attno,
+        sk_strategy: InvalidStrategy,
+        sk_subtype: bkey.sk_subtype,
+        sk_collation: bkey.sk_collation,
+        sk_func,
+        sk_argument: bkey.sk_argument,
+    })
+}
+
+fn bt_seek<R: BtReadRel + ?Sized>(
+    ctx: &mut ScanCtx<'_, '_, R>,
+    dir: ScanDirection,
+    inskey: &mut BtScanInsert,
+    strat_total: StrategyNumber,
+) -> PgResult<bool> {
+    let rel = ctx.rel;
     let (heapkeyspace, allequalimage) = bt_metaversion(rel)?;
     inskey.heapkeyspace = heapkeyspace;
     inskey.allequalimage = allequalimage;
@@ -901,14 +933,14 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
     }
 
     debug_assert!(ScanDirectionIsBackward(dir) == inskey.backward);
-    let mut leaf = bt_search(rel, &mut inskey, &mut ctx.frame)?;
+    let mut leaf = bt_search(rel, inskey, &mut ctx.frame)?;
 
     if leaf.is_none() {
         debug_assert!(!ctx.so.needPrimScan);
         if xact::IsolationIsSerializable() {
             let snap = ctx.snapshot.expect("serializable scan has a snapshot");
             rel.predicate_lock_relation(snap)?;
-            leaf = bt_search(rel, &mut inskey, &mut ctx.frame)?;
+            leaf = bt_search(rel, inskey, &mut ctx.frame)?;
         }
         if leaf.is_none() {
             crate::parallel::bt_parallel_done(ctx.so, ctx.parallel);
@@ -919,7 +951,7 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
 
     let offnum = {
         let page = leaf.page();
-        read_bound(rel, &mut inskey, &page, &mut ctx.frame)?
+        read_bound(rel, inskey, &page, &mut ctx.frame)?
     };
     ctx.so.currPos.buf = leaf.into_buffer();
 

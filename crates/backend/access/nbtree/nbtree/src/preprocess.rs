@@ -49,6 +49,16 @@ pub(crate) fn bt_preprocess_keys<R: BtReadRel + ?Sized>(
         return Ok(()); // done if qual-less scan
     }
 
+    // One leading scalar cannot need a skip array. Avoid replacing
+    // the whole per-scan scratch area for every nested-loop probe.
+    if let [key] = input_keys {
+        if key.sk_attno == 1 && key.sk_flags & SK_SEARCHARRAY == 0 {
+            so.skipScan = false;
+            so.arrayScratch.key_map.clear();
+            return prepare_one(so, key, rel.indoption());
+        }
+    }
+
     // the buffers this rebuilds per rescan (C's arrayContext) go back to the scan on every road out, an
     // unmatchable qual and an error included, so the next rescan refills them instead of allocating.
     let mcx = *so.keyData.allocator();
@@ -56,6 +66,23 @@ pub(crate) fn bt_preprocess_keys<R: BtReadRel + ?Sized>(
     let r = preprocess_keys_with(rel, so, input_keys, parallel, &mut scratch);
     so.arrayScratch = scratch;
     r
+}
+
+#[inline]
+fn prepare_one(
+    so: &mut BTScanOpaqueData<'_>,
+    key: &mut ScanKeyData,
+    indoption: &[i16],
+) -> PgResult<()> {
+    so.keyData.clear();
+    ::mcx::pgvec_reserve(&mut so.keyData, 1)?;
+    so.qual_ok = bt_fix_scankey_strategy(key, indoption);
+    so.keyData.push(key.clone());
+    so.numberOfKeys = 1;
+    if key.sk_attno == 1 {
+        bt_mark_scankey_required(&mut so.keyData[0]);
+    }
+    Ok(())
 }
 
 fn preprocess_keys_with<'mcx, R: BtReadRel + ?Sized>(
@@ -93,23 +120,14 @@ fn preprocess_keys_with<'mcx, R: BtReadRel + ?Sized>(
         return Err(keys_out_of_order());
     }
 
+    if number_of_keys == 1 {
+        // A single array may still be present. No array finalization
+        // is needed for this case (nbtpreprocesskeys.c).
+        debug_assert!(!have_arrays || inkeys[0].sk_flags & SK_SEARCHARRAY != 0);
+        return prepare_one(so, &mut inkeys[0], indoption);
+    }
     so.keyData.clear();
     ::mcx::pgvec_reserve(&mut so.keyData, number_of_keys)?;
-
-    if number_of_keys == 1 {
-        if !bt_fix_scankey_strategy(&mut inkeys[0], indoption) {
-            so.qual_ok = false;
-        }
-        so.keyData.push(inkeys[0].clone());
-        so.numberOfKeys = 1;
-        if inkeys[0].sk_attno == 1 {
-            bt_mark_scankey_required(&mut so.keyData[0]);
-        }
-        // C skips _bt_preprocess_array_keys_final on this fast path (misses
-        // only the single-value array transformation).
-        debug_assert!(!have_arrays || so.keyData[0].sk_flags & SK_SEARCHARRAY != 0);
-        return Ok(());
-    }
 
     let mut number_of_equal_cols: usize = 0;
 

@@ -2716,6 +2716,8 @@ fn vacuum_cycleid_registry_roundtrip_over_the_shared_table() {
 // context, the executor's query context, each rescan's arrays stayed until the query ended (C resets arrayContext).
 #[test]
 fn saop_rescans_allocate_nothing_in_a_bump_context() {
+    use ::types_scan::sdir::BackwardScanDirection;
+
     let _serial = install();
     build_single_leaf_index(&[1, 2, 3, 4, 5, 6]);
     let cx = MemoryContext::new_bump("t");
@@ -2753,6 +2755,27 @@ fn saop_rescans_allocate_nothing_in_a_bump_context() {
         assert_eq!(run(&mut scan), vec![11, 14]);
     }
     assert_eq!(cx.used(), used, "2,000 rescans under = ANY allocated in the scan's bump context");
+    // A new equality must forget the last array position without
+    // discarding the buffers needed by the next array rescan.
+    let mut switch = || {
+        let mut single = key(1, 4, test_int4eq, BTEqualStrategyNumber);
+        crate::btrescan(&mut scan, Some(std::slice::from_ref(&single))).unwrap();
+        assert!(crate::btgettuple(&mut scan, BackwardScanDirection).unwrap());
+        assert_eq!(ItemPointerGetBlockNumber(&scan.xs_heaptid), 13);
+        assert!(!crate::btgettuple(&mut scan, BackwardScanDirection).unwrap());
+        single.sk_flags |= ::types_scan::scankey::SK_ISNULL;
+        crate::btrescan(&mut scan, Some(&[single])).unwrap();
+        assert!(run(&mut scan).is_empty());
+        crate::btrescan(&mut scan, Some(&keys)).unwrap();
+        assert_eq!(run(&mut scan), vec![11, 14]);
+    };
+    // The first backwards scan may grow the scan position's item array.
+    switch();
+    let used = cx.used();
+    for _ in 0..200 {
+        switch();
+    }
+    assert_eq!(cx.used(), used, "switching to scalar keys allocated new scratch");
     crate::btendscan(&mut scan).unwrap();
     assert_eq!(PINS.with(Cell::get), 0);
 }
