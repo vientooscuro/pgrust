@@ -723,6 +723,29 @@ pub fn UnregisterSnapshot(snapshot: Option<&Snapshot>) {
     }
 }
 
+// Catalog scans give back their owned registration after dropping their
+// index and heap handles. Reuse one allocation, never its visibility data.
+fn unregister_owned_snapshot(snapshot: Snapshot) {
+    UnregisterSnapshot(Some(&snapshot));
+    if snapshot.copied
+        && snapshot.snapshot_type == SnapshotType::SNAPSHOT_MVCC
+        && snapshot.active_count.get() == 0
+        && snapshot.regd_count.get() == 0
+        && Rc::strong_count(&snapshot) == 1
+        && Rc::weak_count(&snapshot) == 0
+    {
+        with_state(|s| {
+            if s.copy_freelist.is_empty()
+                && std::ptr::eq(snapshot.xip.allocator().context(), s.mcx.context())
+                && std::ptr::eq(snapshot.subxip.allocator().context(), s.mcx.context())
+                && s.copy_freelist.try_reserve(1).is_ok()
+            {
+                recycle_copy_locked(s, snapshot);
+            }
+        });
+    }
+}
+
 pub fn UnregisterSnapshotFromOwner(snapshot: &Snapshot, owner: ResourceOwner) {
     resowner_seams::resource_owner_forget_snapshot::call(owner, snapshot.clone());
     UnregisterSnapshotNoOwner(snapshot);
@@ -1340,7 +1363,7 @@ pub fn init_seams() {
     snapmgr_seams::register_snapshot::set(|snapshot| {
         RegisterSnapshotOnOwner(&snapshot, resowner_seams::current_resource_owner::call())
     });
-    snapmgr_seams::unregister_snapshot::set(|snapshot| UnregisterSnapshot(Some(&snapshot)));
+    snapmgr_seams::unregister_snapshot::set(unregister_owned_snapshot);
     snapmgr_seams::unregister_snapshot_no_owner::set(|snapshot| {
         UnregisterSnapshotNoOwner(&snapshot)
     });

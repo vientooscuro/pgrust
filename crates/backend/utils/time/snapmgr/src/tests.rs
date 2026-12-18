@@ -233,6 +233,56 @@ fn register_unregister_lifecycle() {
 }
 
 #[test]
+fn owned_catalog_copy_reuses_storage_but_not_visibility_or_external_handles() {
+    let _g = test_lock();
+    my_backend();
+    let remembers = REMEMBERED.get();
+    let forgets = FORGOTTEN.get();
+
+    let catalog = GetCatalogSnapshot(1259).unwrap();
+    let first = RegisterSnapshot(Some(&catalog)).unwrap().unwrap();
+    let ptr = Rc::as_ptr(&first);
+    unregister_owned_snapshot(first);
+    assert!(with_state(|s| s.copy_freelist.iter().any(|p| Rc::as_ptr(p) == ptr)));
+    drop(catalog);
+    InvalidateCatalogSnapshot();
+
+    let mut changed = SnapshotData::sentinel(with_state(|s| s.mcx), SnapshotType::SNAPSHOT_MVCC);
+    changed.xmin = 901;
+    changed.xmax = 910;
+    changed.curcid.set(5);
+    changed.xip.push(902);
+    changed.xcnt = 1;
+    changed.subxip.push(903);
+    changed.subxcnt = 1;
+    let changed = Rc::new(changed);
+    let fresh = RegisterSnapshot(Some(&changed)).unwrap().unwrap();
+    assert_eq!(Rc::as_ptr(&fresh), ptr);
+    assert_eq!((fresh.xmin, fresh.xmax, fresh.curcid.get()), (901, 910, 5));
+    assert_eq!(&fresh.xip[..], &[902]);
+    assert_eq!(&fresh.subxip[..], &[903]);
+
+    let other = RegisterSnapshot(Some(&fresh)).unwrap().unwrap();
+    assert_eq!(fresh.regd_count.get(), 2);
+    unregister_owned_snapshot(fresh);
+    assert_eq!(other.regd_count.get(), 1);
+    assert!(with_state(|s| s.copy_freelist.is_empty()));
+    let weak = Rc::downgrade(&other);
+    unregister_owned_snapshot(other);
+    assert!(weak.upgrade().is_none());
+
+    let held = RegisterSnapshot(Some(&changed)).unwrap().unwrap();
+    let external = held.clone();
+    unregister_owned_snapshot(held);
+    assert_eq!(external.regd_count.get(), 0);
+    assert!(with_state(|s| s.copy_freelist.is_empty()));
+    assert_eq!(REMEMBERED.get() - remembers, 4);
+    assert_eq!(FORGOTTEN.get() - forgets, 4);
+    assert!(!HaveRegisteredOrActiveSnapshot());
+    end_xact();
+}
+
+#[test]
 fn catalog_snapshot_registers_and_invalidates() {
     let _g = test_lock();
     my_backend();

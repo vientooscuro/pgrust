@@ -549,19 +549,6 @@ pub(crate) fn missing_support_function<R: BtReadRel + ?Sized>(rel: &R, attno: us
     )))
 }
 
-enum StartKey {
-    Data(usize),
-    // Skip array's low_compare (true) / high_compare (false), by array index.
-    SkipCompare(usize, bool),
-    NotNull(ScanKeyData),
-}
-
-#[derive(Clone, Copy)]
-enum Chosen {
-    Idx(usize),
-    Skip(usize, bool),
-}
-
 /// _bt_first.
 pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
     ctx: &mut ScanCtx<'_, '_, R>,
@@ -640,8 +627,11 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
         }
     }
 
-    let mut start_keys: [Option<StartKey>; INDEX_MAX_KEYS as usize] =
-        [const { None }; INDEX_MAX_KEYS as usize];
+    // Boundary keys borrow the scan or its skip arrays. Only an implied
+    // NOT NULL needs local storage, and it always terminates the prefix.
+    let not_null;
+    let mut start_keys: [Option<&ScanKeyData>; INDEX_MAX_KEYS as usize] =
+        [None; INDEX_MAX_KEYS as usize];
     let mut keysz: usize = 0;
     let mut strat_total: StrategyNumber = BTEqualStrategyNumber;
 
@@ -654,7 +644,7 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
         let mut i = 0usize;
         loop {
             if i >= keys.len() || keys[i].sk_attno != curattr {
-                let mut chosen: Option<Chosen> = bkey.map(Chosen::Idx);
+                let mut chosen = bkey.map(|k| &keys[k]);
                 if let Some(bk) = bkey {
                     if keys[bk].sk_flags & (SK_BT_MINVAL | SK_BT_MAXVAL) != 0 {
                         // Skip array at MINVAL (MAXVAL backwards): position
@@ -672,15 +662,10 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
                             keys[bk].sk_flags & SK_BT_MINVAL == 0
                         });
                         let arr = &ctx.so.arrayKeys[a];
-                        let have = if low {
-                            arr.low_compare.is_some()
+                        chosen = if low {
+                            arr.low_compare.as_ref()
                         } else {
-                            arr.high_compare.is_some()
-                        };
-                        chosen = if have {
-                            Some(Chosen::Skip(a, low))
-                        } else {
-                            None
+                            arr.high_compare.as_ref()
                         };
                         if !arr.null_elem {
                             implies_nn = Some(bk);
@@ -710,7 +695,8 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
                                 BTLessStrategyNumber
                             };
                             strat_total = nn.sk_strategy;
-                            start_keys[keysz] = Some(StartKey::NotNull(nn));
+                            not_null = nn;
+                            start_keys[keysz] = Some(&not_null);
                             keysz += 1;
                             break; // NOT NULL keys use >/< strategy: done
                         }
@@ -718,22 +704,8 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
                     break;
                 }
 
-                let ck: &ScanKeyData = match chosen.expect("checked above") {
-                    Chosen::Idx(k) => &keys[k],
-                    Chosen::Skip(a, low) => {
-                        let arr = &ctx.so.arrayKeys[a];
-                        if low {
-                            arr.low_compare.as_ref()
-                        } else {
-                            arr.high_compare.as_ref()
-                        }
-                        .expect("checked above")
-                    }
-                };
-                start_keys[keysz] = Some(match chosen.expect("checked above") {
-                    Chosen::Idx(k) => StartKey::Data(k),
-                    Chosen::Skip(a, low) => StartKey::SkipCompare(a, low),
-                });
+                let ck = chosen.expect("checked above");
+                start_keys[keysz] = Some(ck);
                 keysz += 1;
 
                 strat_total = ck.sk_strategy;
@@ -798,19 +770,7 @@ pub(crate) fn bt_first<R: BtReadRel + ?Sized>(
     let mut inskey = BtScanInsert::new();
 
     for (i, slot) in start_keys[..keysz].iter().enumerate() {
-        let bkey: &ScanKeyData = match slot.as_ref().expect("filled above") {
-            StartKey::Data(idx) => &ctx.so.keyData[*idx],
-            StartKey::SkipCompare(a, low) => {
-                let arr = &ctx.so.arrayKeys[*a];
-                if *low {
-                    arr.low_compare.as_ref()
-                } else {
-                    arr.high_compare.as_ref()
-                }
-                .expect("chosen skip compare exists")
-            }
-            StartKey::NotNull(nn) => nn,
-        };
+        let bkey = slot.expect("filled above");
         debug_assert!(bkey.sk_attno as usize == i + 1);
 
         if bkey.sk_flags & SK_ROW_HEADER != 0 {

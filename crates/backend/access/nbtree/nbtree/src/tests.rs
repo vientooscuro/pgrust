@@ -924,6 +924,32 @@ fn backward_scan_from_rightmost() {
 }
 
 #[test]
+fn range_rescan_switches_between_explicit_and_implied_boundaries() {
+    let _serial = install();
+    build_single_leaf_index(&[10, 20, 30, 40]);
+    let cx = MemoryContext::new("range boundaries");
+    let rel = index_rel(cx.mcx());
+    prime_supportinfo(&rel);
+    let keys = [key(1, 10, test_int4gt, BTGreaterStrategyNumber)];
+    let mut scan = begin_scan(cx.mcx(), &rel, &keys);
+    let mut seen = Vec::new();
+    // With NULLS LAST the backward scan starts at an implied NOT NULL.
+    while crate::btgettuple(&mut scan, ::types_scan::sdir::BackwardScanDirection).unwrap() {
+        seen.push(ItemPointerGetBlockNumber(&scan.xs_heaptid));
+    }
+    assert_eq!(seen, vec![13, 12, 11]);
+    let newer = [key(1, 20, test_int4gt, BTGreaterStrategyNumber)];
+    crate::btrescan(&mut scan, Some(&newer)).unwrap();
+    seen.clear();
+    while crate::btgettuple(&mut scan, ForwardScanDirection).unwrap() {
+        seen.push(ItemPointerGetBlockNumber(&scan.xs_heaptid));
+    }
+    assert_eq!(seen, vec![12, 13]);
+    crate::btendscan(&mut scan).unwrap();
+    assert_eq!(PINS.with(Cell::get), 0);
+}
+
+#[test]
 fn contradictory_quals_end_scan_without_io() {
     let _serial = install();
     build_single_leaf_index(&[1, 2, 3]);
