@@ -1,5 +1,5 @@
 //! Ordering a preserved input before its lookups may also evaluate a key
-//! on rows rejected by a later filter. Admit only pure text operations
+//! on rows rejected by a later filter. Admit only pure operations
 //! that cannot produce a data-dependent error.
 
 use types_nodes::{Node, NodeTag};
@@ -11,6 +11,8 @@ mod validation;
 pub(super) use validation::preserve;
 
 const TEXT_BTREE_FAMILY: u32 = 1994;
+const INTEGER_BTREE_FAMILY: u32 = 1976;
+const INT4_EQ: u32 = 96;
 const TEXT_EQ: u32 = 98;
 const TEXT_NE: u32 = 531;
 const TEXT_CONCAT: u32 = 654;
@@ -101,9 +103,35 @@ pub(super) fn uncertain_fanout(run: &PlannerRun<'_>, path: PathId) -> types_erro
 
 pub(super) fn computable<'mcx>(run: &PlannerRun<'mcx>, target: PtId, expr: Node<'mcx>, family: u32) -> bool {
     let q = run.parse();
-    family == TEXT_BTREE_FAMILY && !q.hasRowSecurity && !q.hasModifyingCTE
+    !q.hasRowSecurity && !q.hasModifyingCTE
         && !q.hasTargetSRFs && q.rowMarks.is_nil() && crate::analyzejoins::builtin_ordering(q)
-        && safe(run, Some(target), expr, 64)
+        && match family {
+            TEXT_BTREE_FAMILY => safe(run, Some(target), expr, 64),
+            INTEGER_BTREE_FAMILY => priority(run, target, expr),
+            _ => false,
+        }
+}
+
+// A constant priority chosen by a built-in equality on a projected
+// column. Never move a cast, arithmetic or a function from either arm.
+fn priority<'m>(run: &PlannerRun<'m>, target: PtId, expr: Node<'m>) -> bool {
+    let Some(c) = expr.as_case_expr() else { return false };
+    let integer = |n: Node<'_>| n.as_const().is_some_and(|v| v.consttype == types_core::INT4OID);
+    if c.casetype != types_core::INT4OID || c.arg.is_some() || c.args.len() != 1 || !c.defresult.is_some_and(integer) {
+        return false;
+    }
+    let Some(arm) = c.args.nth(0).as_case_when() else { return false };
+    let Some(test) = arm.expr else { return false };
+    let Some(op) = test.as_op_expr() else { return false };
+    if test.node_tag() != NodeTag::T_OpExpr || op.opretset || op.args.len() != 2
+        || !(op.opno == INT4_EQ || (op.opno == TEXT_EQ && op.inputcollid != 0))
+        || !arm.result.is_some_and(integer) || op.args.nth(1).as_const().is_none()
+    {
+        return false;
+    }
+    let col = op.args.nth(0);
+    let var = col.as_relabel_type().map_or(col, |r| r.arg);
+    var.as_var().is_some() && safe(run, Some(target), var, 1)
 }
 
 pub(super) fn text_projection<'mcx>(run: &PlannerRun<'mcx>, expr: Node<'mcx>) -> bool {
