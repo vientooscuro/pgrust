@@ -11,9 +11,34 @@ pub struct Row {
     pub fixed_ns: f64,
 }
 
+struct Table {
+    rows: Vec<Row>,
+    sorted: bool,
+}
+
+impl Table {
+    fn new(rows: Vec<Row>) -> Self {
+        let sorted = rows.is_sorted_by_key(|r| (r.primitive, r.width));
+        Self { rows, sorted }
+    }
+
+    fn at(&self, primitive: &str, width: u32) -> Option<Row> {
+        if !self.sorted {
+            return self.rows.iter().copied().filter(|r| r.primitive == primitive && r.width <= width).max_by_key(|r| r.width);
+        }
+        // The upper bound keeps the last measurement on a tie, as max_by_key does.
+        let end = self.rows.partition_point(|r| (r.primitive, r.width) <= (primitive, width));
+        self.rows[..end].last().copied().filter(|r| r.primitive == primitive)
+    }
+}
+
+fn table() -> &'static Table {
+    static ROWS: pgsync::OnceLock<Table> = pgsync::OnceLock::new(); // alloc: Cold (once per process)
+    ROWS.get_or_init(|| Table::new(TABLE.lines().skip(1).filter_map(parse).collect()))
+}
+
 pub fn rows() -> &'static [Row] {
-    static ROWS: pgsync::OnceLock<Vec<Row>> = pgsync::OnceLock::new(); // alloc: Cold (once a process, the table's ~140 rows)
-    ROWS.get_or_init(|| TABLE.lines().skip(1).filter_map(parse).collect())
+    &table().rows
 }
 
 fn parse(line: &'static str) -> Option<Row> {
@@ -60,7 +85,7 @@ impl Row {
 
 /// The row of `primitive` at the widest measured width at or under `width`, on a host of ratios `r`.
 pub fn at_on(r: &Ratios, primitive: &str, width: u32) -> Option<Row> {
-    rows().iter().copied().filter(|row| row.primitive == primitive && row.width <= width).max_by_key(|row| row.width).map(|row| row.on(r))
+    table().at(primitive, width).map(|row| row.on(r))
 }
 
 /// `at_on` on this host (the installed profile).
@@ -87,5 +112,31 @@ mod tests {
         assert_eq!(at("walk.keyed.walk", 4).map(|r| r.width), Some(2), "a width between two reads the lower");
         assert!(ns("fmgr.hosted.date_in", 0).is_some_and(|v| v > 0.0));
         assert_eq!(ns("no.such.primitive", 0), None);
+    }
+
+    #[test]
+    fn indexed_width_lookup_preserves_measurements_and_ties() {
+        let ratios = Ratios([0.5, 1.25, 0.875, 1., 2., 1.125]);
+        for row in rows() {
+            for width in [0, row.width.saturating_sub(1), row.width, row.width.saturating_add(1), u32::MAX] {
+                let expected = rows().iter().copied().filter(|r| r.primitive == row.primitive && r.width <= width).max_by_key(|r| r.width);
+                assert_eq!(at_on(&ratios, row.primitive, width), expected.map(|r| r.on(&ratios)));
+            }
+        }
+        let row = |primitive, width, ns| Row { primitive, width, ns, fixed_ns: 0.0 };
+        let a = row("a", 0, 1.0);
+        let b = row("b", 2, 2.0);
+        let c = row("b", 2, 3.0);
+        let d = row("b", 8, 4.0);
+        for source in [vec![a, b, c, d], vec![d, b, a, c]] {
+            let data = Table::new(source);
+            assert_eq!(data.at("a", 8), Some(a));
+            assert_eq!(data.at("b", 1), None);
+            assert_eq!(data.at("b", 2), Some(c));
+            assert_eq!(data.at("b", 7), Some(c));
+            assert_eq!(data.at("b", 8), Some(d));
+            assert_eq!(data.at("", 0), None);
+            assert_eq!(data.at("c", 8), None);
+        }
     }
 }
