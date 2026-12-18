@@ -12,7 +12,7 @@ use syscache_seams::PgAggregateShape;
 use types_core::fmgr::AggFnArgTypes;
 use types_core::Oid;
 use types_error::{PgError, PgResult, ERRCODE_INSUFFICIENT_PRIVILEGE};
-use types_fmgr::{AggStateNode, FmgrInfo, LocalFcinfo};
+use types_fmgr::{AggStateNode, FmgrInfo, FunctionCallInfoBaseData, LocalFcinfo};
 use types_nodes::primnodes::{Aggref, AGGKIND_NORMAL, AGGSPLIT_SIMPLE};
 
 mod raw;
@@ -25,8 +25,7 @@ const PROCEDURE_RELATION_ID: Oid = 1255;
 const ENUM_SMALLER: Oid = 3524;
 const ENUM_LARGER: Oid = 3525;
 
-pub(crate) type Frame = LocalFcinfo<100>;
-type Carriers = Vec<Box<AggFnArgTypes>>;
+type Frame = FunctionCallInfoBaseData;
 
 /// One hosted aggregate: a plain (`AGGSPLIT_SIMPLE`, no unsorted ORDER BY but a single-input DISTINCT's, D1210, or an
 /// ordered-set / hypothetical aggregate's WITHIN GROUP, which its transfn sorts, V4R-425) aggregate's catalog shape, the
@@ -61,7 +60,6 @@ pub(crate) struct Calls {
     pub(crate) combine: Option<(FmgrInfo, Box<Frame>)>,
     /// A DISTINCT aggregate's equality functions (each DISTINCT column's eqop).
     pub(crate) eq: Vec<FmgrInfo>, // alloc: Exec
-    pub(crate) _carriers: Carriers,
 }
 
 fn denied(what: &str, f: Oid) -> Box<PgError> {
@@ -88,14 +86,18 @@ fn arg_types(keep: Mcx<'_>, first: Oid, rest: impl Iterator<Item = Oid>) -> &'st
 
 /// `f` bound with build_aggregate_transfn_expr / _finalfn_expr's carrier (`get_fn_expr_argtype`; `variadic`: the
 /// transfn's funcvariadic, the Aggref's aggvariadic, `get_fn_expr_variadic`), its frame of `n`.
-fn bind(f: Oid, rettype: Oid, argtypes: &'static [Oid], coll: Oid, variadic: bool, carriers: &mut Carriers) -> PgResult<(FmgrInfo, Box<Frame>)> {
+fn bind(f: Oid, rettype: Oid, argtypes: &'static [Oid], coll: Oid, variadic: bool, keep: Mcx<'_>) -> PgResult<(FmgrInfo, Box<Frame>)> {
     let mut info = fmgr_core::fmgr_info(f)?;
-    let carrier = Box::new(AggFnArgTypes { rettype, argtypes, variadic, stable: 0, inputcollid: coll }); // alloc: Exec
-    // as above, the carrier's box outlives the FmgrInfo
-    info.fn_expr = Some(raw::fn_expr(&carrier));
-    carriers.push(carrier); // alloc: Exec
-    let mut frame = Box::new(Frame::new(coll)); // alloc: Exec
-    frame.rearm(coll);
+    // Both the descriptor and its OIDs live until all slots have dropped.
+    let carrier = mcx::alloc_leak_in(keep, AggFnArgTypes { rettype, argtypes, variadic, stable: 0, inputcollid: coll })?;
+    info.fn_expr = Some(raw::fn_expr(carrier));
+    // The actual inputs include the transition state and any direct or
+    // extra arguments. A variadic function's catalog arity can differ.
+    let frame: Box<Frame> = match argtypes.len() {
+        0..=2 => Box::new(LocalFcinfo::<2>::fresh(coll)), // alloc: Exec
+        3..=4 => Box::new(LocalFcinfo::<4>::fresh(coll)), // alloc: Exec
+        _ => Box::new(LocalFcinfo::<100>::fresh(coll)), // alloc: Exec
+    };
     Ok((info, frame))
 }
 
@@ -110,22 +112,21 @@ impl Calls {
     fn bind(s: &Spec, keep: Mcx<'_>) -> PgResult<Calls> {
         let (a, tt) = (s.a, s.a.aggtranstype);
         let nd = s.direct.len(); // V4R-425: the direct arguments lead aggargtypes
-        let mut carriers = Vec::new(); // alloc: Exec
         let finalfn = match s.shape.aggfinalfn {
             0 => None,
             f => {
                 let n = if s.shape.aggfinalextra { 1 + a.aggargtypes.iter().count() } else { 1 + nd };
                 let types = arg_types(keep, tt, a.aggargtypes.iter().take(n - 1));
-                let (info, frame) = bind(f, a.aggtype, types, a.inputcollid, false, &mut carriers)?;
+                let (info, frame) = bind(f, a.aggtype, types, a.inputcollid, false, keep)?;
                 Some((info, frame, n))
             }
         };
         let combine = match s.shape.aggcombinefn {
             0 => None,
-            f => Some(bind(f, tt, arg_types(keep, tt, core::iter::once(tt)), a.inputcollid, false, &mut carriers)?),
+            f => Some(bind(f, tt, arg_types(keep, tt, core::iter::once(tt)), a.inputcollid, false, keep)?),
         };
         let types = arg_types(keep, tt, a.aggargtypes.iter().skip(nd)); // build_aggregate_transfn_expr: the aggregated arguments
-        let (mut transfn, trans) = bind(s.shape.aggtransfn, tt, types, a.inputcollid, a.aggvariadic, &mut carriers)?;
+        let (mut transfn, trans) = bind(s.shape.aggtransfn, tt, types, a.inputcollid, a.aggvariadic, keep)?;
         // V4R-453 (D1409): enum_larger / enum_smaller find their enum type by the value's pg_enum row (ENUMOID) on first
         // call and keep it in fn_extra (adt_enum enum_cmp_internal's carrier, an Oid): set here on the leader, from the
         // argument type, so a pool claim never makes that lookup
@@ -139,7 +140,7 @@ impl Calls {
             (f, fr)
         });
         let eq = s.distinct.as_ref().map_or(&[][..], |d| &d.eqfns).iter().map(|&f| fmgr_core::fmgr_info(f)).collect::<PgResult<_>>()?;
-        Ok(Calls { transfn, trans, finalfn, combine, eq, _carriers: carriers })
+        Ok(Calls { transfn, trans, finalfn, combine, eq })
     }
 }
 

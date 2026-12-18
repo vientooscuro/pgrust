@@ -1,5 +1,4 @@
-//! hosted_bind's unsafe (R6 home; its child): the carrier an FmgrInfo reads, widened to its box's life, and the
-//! by-reference initcond / direct-argument copies into the arena's init context. Moved from hosted_bind.rs unchanged.
+//! FmgrInfo expression descriptors and by-reference values in the arena's init context.
 #![allow(unsafe_code)]
 use datum::Datum;
 use types_core::fmgr::{AggFnArgTypes, FnExprErased};
@@ -14,9 +13,9 @@ pub(super) fn static_oids(types: &[Oid]) -> &'static [Oid] {
     unsafe { &*(types as *const [Oid]) }
 }
 
-/// `carrier` as an FmgrInfo's `fn_expr`. The caller keeps the carrier's box alive as long as the FmgrInfo.
+/// The descriptor shares the lifetime of its argument types in `AggArena.keep`.
 pub(super) fn fn_expr(carrier: &AggFnArgTypes) -> FnExprErased {
-    // SAFETY: the caller's contract above: the carrier's box outlives the FmgrInfo.
+    // SAFETY: the arena drops its slots and their FmgrInfo before the init context.
     unsafe { FnExprErased::from_node_ref(carrier) }
 }
 
