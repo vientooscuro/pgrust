@@ -384,12 +384,13 @@ pub(crate) fn scan_pg_index_shapes<'mcx>(
     let smcx = cx.mcx();
     let rel = table::table_open(smcx, INDEX_RELATION_ID, AccessShareLock)?;
     let keys = [oid_key(Anum_pg_index_indrelid, indrelid)];
+    let share = cache_syscache::IndexListScan::begin(INDEXRELID);
     let mut scan =
         genam::systable_beginscan(smcx, &rel, INDEX_INDRELID_INDEX_ID, true, None, &keys)?;
     let mut out: PgVec<'mcx, PgIndexListShape> = PgVec::new_in(mcx);
     while let Some(tup) = genam::systable_getnext(smcx, &mut scan)? {
         let td = rel.descr();
-        out.push(PgIndexListShape {
+        let shape = PgIndexListShape {
             indexrelid: req(td, tup, Anum_pg_index_indexrelid)?.as_oid(),
             indislive: req(td, tup, Anum_pg_index_indislive)?.as_bool(),
             indisunique: req(td, tup, Anum_pg_index_indisunique)?.as_bool(),
@@ -398,7 +399,13 @@ pub(crate) fn scan_pg_index_shapes<'mcx>(
             indisvalid: req(td, tup, Anum_pg_index_indisvalid)?.as_bool(),
             indisreplident: req(td, tup, Anum_pg_index_indisreplident)?.as_bool(),
             has_indpred: !crate::getattr(td, tup, Anum_pg_index_indpred).1,
-        });
+        };
+        if shape.indislive && shape.indisvalid {
+            if let Some(share) = &share {
+                share.observe(tup, shape.indexrelid);
+            }
+        }
+        out.push(shape);
     }
     genam::systable_endscan(smcx, scan)?;
     rel.close(AccessShareLock)?;

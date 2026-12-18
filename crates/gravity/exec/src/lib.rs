@@ -96,6 +96,9 @@ pub struct Backend {
     /// D1789: the key each `plans` slot was filed for, kept while its plan is out for an execution (the slot then reads
     /// `None`): a filing takes only an unowned slot, so a checked-out plan's slot is never given to another key.
     owners: Vec<Option<PlanKey>>,
+    // No owner at or above this boundary. A lent slot can own a plan even
+    // when its Served is absent, and a pinned one survives invalidation.
+    owner_end: usize,
     pub execs: Vec<Option<Box<ExecSlot>>>,
     /// D3547: the exec slots (one bit each, `MAX_EXECS` <= 32) holding a live named portal's SELECT at this level: a
     /// statement started here sends them away first (`runner::send_away`), so a nested level can still FETCH them.
@@ -203,7 +206,7 @@ impl Backend {
         // the seed once per backend (a process the postmaster did not draw for: single-user mode, a rig); a one-word read after the first
         gravity_hosts::dict::text_hosts::fp_seed();
         // PGRUST_GRAVITY_REPORT is read once per backend (a deep level's: once per thread); never per execution.
-        Backend { _held: held, fetch_seen: [0; 2], entry: Entry::new(park_nodes), cache: ProgramCache::new(64 << 20, cached), memo, plans, owners, execs, named_home: 0, next_gen: 1, served: 0, fallthrough: 0, narrow: None, admissions: 0, relowered: 0, graph_arena: None, graph_kept: gravity_driver::Held::NONE, graph_words: HashMap::with_hasher(admit::lean::KeyFold::new()), graph_registry: HashMap::with_hasher(admit::lean::KeyFold::new()), report, victim: 0, admit_ctx, refused_reads: no_reads(), off_refusals: memledger::ChargedVec::new(Some(BACKEND_OWNER), memledger::Kind::Region), plan_scratch: crate::runner::PlanScratch::new() } // alloc: Cold
+        Backend { _held: held, fetch_seen: [0; 2], entry: Entry::new(park_nodes), cache: ProgramCache::new(64 << 20, cached), memo, plans, owners, owner_end: 0, execs, named_home: 0, next_gen: 1, served: 0, fallthrough: 0, narrow: None, admissions: 0, relowered: 0, graph_arena: None, graph_kept: gravity_driver::Held::NONE, graph_words: HashMap::with_hasher(admit::lean::KeyFold::new()), graph_registry: HashMap::with_hasher(admit::lean::KeyFold::new()), report, victim: 0, admit_ctx, refused_reads: no_reads(), off_refusals: memledger::ChargedVec::new(Some(BACKEND_OWNER), memledger::Kind::Region), plan_scratch: crate::runner::PlanScratch::new() } // alloc: Cold
     }
 
     /// D2845: the admission arena's handle, mapped on first use; a refused mapping (an address-space rail: `RLIMIT_AS`, no
@@ -233,7 +236,7 @@ impl Backend {
     /// builds it with its tables' allocations kept and its handle generations going on; its parked Nodes drop before its
     /// plans (D2190), its admission context is reset, or made anew while kept executions share it.
     pub(crate) fn empty_deep(&mut self) {
-        let Backend { _held: _, entry, fetch_seen, cache, memo, plans, owners, execs, named_home, next_gen: _, served, fallthrough, narrow, admissions, relowered, graph_arena, graph_kept, graph_words, graph_registry, report: _, victim, admit_ctx, refused_reads, off_refusals, plan_scratch } = self;
+        let Backend { _held: _, entry, fetch_seen, cache, memo, plans, owners, owner_end, execs, named_home, next_gen: _, served, fallthrough, narrow, admissions, relowered, graph_arena, graph_kept, graph_words, graph_registry, report: _, victim, admit_ctx, refused_reads, off_refusals, plan_scratch } = self;
         entry.empty();
         plan_scratch.drain();
         *fetch_seen = [0; 2];
@@ -241,6 +244,7 @@ impl Backend {
         memo.clear();
         plans.iter_mut().for_each(|p| *p = None);
         owners.iter_mut().for_each(|o| *o = None);
+        *owner_end = 0;
         execs.iter_mut().for_each(|e| *e = None);
         *named_home = 0;
         (*served, *fallthrough, *admissions, *relowered, *victim) = (0, 0, 0, 0, 0);
@@ -540,6 +544,7 @@ impl Backend {
         }
         self.file(idx, key, served);
         self.owners[idx] = Some(key);
+        self.owner_end = self.owner_end.max(idx + 1);
         let displaced = self.memo.insert(key, Verdict::Served(idx as u16));
         self.release(displaced);
         Some(idx)
@@ -649,12 +654,15 @@ impl Backend {
                 self.graph_registry.clear();
             }
         }
-        for i in 0..self.plans.len() {
+        for i in 0..self.owner_end {
             // D3579: a plan a live portal runs stays (`orphan`)
             if self.owners[i].is_some_and(|k| handle.is_none_or(|h| k.handle == h)) && !self.orphan(i) {
                 self.plans[i] = None;
                 self.owners[i] = None;
             }
+        }
+        while self.owner_end > 0 && self.owners[self.owner_end - 1].is_none() {
+            self.owner_end -= 1;
         }
     }
 

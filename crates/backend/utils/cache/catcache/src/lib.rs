@@ -453,3 +453,89 @@ pub fn init_seams() {
     catcache_seams::catalog_cache_flush_catalog::set(graph::CatalogCacheFlushCatalog);
     catcache_seams::reset_catalog_caches_ext::set(graph::ResetCatalogCachesExt);
 }
+
+/// Share an ordinary pg_index row with a subsequent INDEXRELID lookup. Only
+/// the generation of this scan crosses calls, never a tuple or buffer pin.
+pub struct IndexListScan {
+    cache_id: i32,
+    db: Oid,
+    generation: u64,
+    epoch: u64,
+    local: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl IndexListScan {
+    pub fn begin(cache_id: i32) -> Option<Self> {
+        if !l2cache::enabled()
+            || miscinit_seams::is_bootstrap_processing_mode::call()
+            || l2cache::private_build_mode()
+        {
+            return None;
+        }
+        let db = init_small::globals::MyDatabaseId();
+        if db == types_core::InvalidOid {
+            return None;
+        }
+        let usable = with_state(|st| {
+            st.caches.get(cache_id as usize).and_then(Option::as_ref).is_some_and(|c| {
+                c.initialized && c.cc_tupdesc.is_some() && !c.cc_relisshared
+                    && c.cc_reloid == types_core::INDEX_RELATION_ID
+                    && c.cc_nkeys == 1 && c.cc_keyno[0] == 1
+                    && matches!(c.cc_kind[0], CCFastKind::Int4)
+            })
+        });
+        if !usable {
+            return None;
+        }
+        let domain = l2cache::Domain::Cat(cache_id);
+        let generation = l2cache::view_gen(domain);
+        (generation == l2cache::current_gen(domain)).then(|| Self {
+            cache_id,
+            db,
+            generation,
+            epoch: inval_epoch(),
+            local: core::marker::PhantomData,
+        })
+    }
+
+    /// Call only with a live tuple from the same ordinary catalog scan.
+    /// Keep the normal syscache lookup, its invalidation processing and L1
+    /// pinning. L2 insertion arbitrates duplicate concurrent publications.
+    pub fn observe(&self, tuple: &types_tuple::HeapTupleData<'_>, index_id: Oid) {
+        if tuple.t_tableOid != types_core::INDEX_RELATION_ID || tuple.has_external()
+            || index_id < types_core::catalog::FirstUnpinnedObjectId
+            || self.db != init_small::globals::MyDatabaseId()
+            || self.epoch != inval_epoch() || l2cache::private_build_mode()
+        {
+            return;
+        }
+        let domain = l2cache::Domain::Cat(self.cache_id);
+        if self.generation != l2cache::current_gen(domain) {
+            return;
+        }
+        let datum = Datum::from_oid(index_id);
+        let key = l2cache::L2Key {
+            kind: l2cache::KIND_CAT,
+            id: self.cache_id as u32,
+            db: self.db,
+            hash: compute::int4_hash(datum),
+        };
+        let probes = [CatCKey::Value(datum), CatCKey::UNUSED, CatCKey::UNUSED, CatCKey::UNUSED];
+        let matches = |a: &(dyn core::any::Any + Send + Sync)| {
+            l2::entry_matches(a, &[CCFastKind::Int4; 4], 1, &probes)
+        };
+        if l2cache::lookup(key, self.generation, matches).is_some() {
+            return;
+        }
+        // A failed optional image allocation must not turn an otherwise
+        // successful list scan into an error. A miss will read it normally.
+        let Ok(entry) = l2::build_positive(self.cache_id, tuple) else { return };
+        if entry.keys[0].as_oid() != index_id || self.generation != l2cache::current_gen(domain)
+            || self.epoch != inval_epoch() || l2cache::private_build_mode()
+        {
+            return;
+        }
+        let bytes = entry.approx_bytes();
+        l2cache::insert(key, self.generation, entry, bytes, matches);
+    }
+}

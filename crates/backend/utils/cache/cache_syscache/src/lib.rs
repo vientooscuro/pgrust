@@ -17,7 +17,7 @@ use types_storage::lock::{InplaceUpdateTupleLock, LOCKTAG};
 use types_tuple::{ItemPointerData, ItemPointerEquals, ItemPointerIsValid};
 
 pub use cacheinfo::*;
-pub use catcache::CatCKey as SysCacheKey;
+pub use catcache::{CatCKey as SysCacheKey, IndexListScan};
 
 struct RelOidArrays {
     initialized: bool,

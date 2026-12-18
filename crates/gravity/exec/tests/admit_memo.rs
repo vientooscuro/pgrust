@@ -80,3 +80,50 @@ fn the_three_verdicts_round_trip_and_the_served_index_stays_below_the_marks() {
     assert_eq!(memo.probe(key(0x90, 1)), Some(Verdict::Refused));
     assert_eq!(memo.probe(key(0x90, 2)), Some(Verdict::Served(u16::MAX - 3)));
 }
+
+#[test]
+fn dropping_a_handle_finds_every_generation_after_partial_and_full_resets() {
+    // Fill every set in the first block, and one in the next block.
+    let mut memo = PlanMemo::new();
+    let mut selected = [None; 65];
+    for generation in 0..10_000 {
+        let k = PlanKey { handle: Handle(9), generation: Generation(generation) };
+        if let Some(cell) = selected.get_mut(set_index(k)) {
+            cell.get_or_insert(k);
+        }
+    }
+    for k in selected {
+        memo.insert(k.unwrap(), Verdict::Served(8));
+    }
+    assert_eq!(memo.drop_for(Handle(9)), 65);
+    assert_eq!(memo.len(), 0);
+    for sets in [1, 3, 63, 65, 256] {
+        let mut memo = PlanMemo::with_sets(sets);
+        for _ in 0..2 {
+            let mut live = Vec::new();
+            for generation in 0..256 {
+                let k = PlanKey { handle: Handle(u64::from(generation % 3)), generation: Generation(generation) };
+                let verdict = if generation % 4 == 0 { Verdict::EntryRefused } else { Verdict::Served(7) };
+                if let Some(displaced) = memo.insert(k, verdict) {
+                    live.retain(|entry| *entry != displaced);
+                }
+                live.push((k, verdict));
+            }
+            let last = live.pop().unwrap();
+            assert_eq!(memo.remove(last.0), Some(last.1));
+            assert_eq!(memo.drop_refusals(), live.iter().filter(|e| e.1 == Verdict::EntryRefused).count());
+            live.retain(|e| e.1 != Verdict::EntryRefused);
+            for h in [Handle(1), Handle(1), Handle(0), Handle(2)] {
+                assert_eq!(memo.drop_for(h), live.iter().filter(|e| e.0.handle == h).count());
+                live.retain(|e| e.0.handle != h);
+                assert_eq!(memo.len(), live.len());
+                for &(k, verdict) in &live {
+                    assert_eq!(memo.peek(k), Some(verdict));
+                }
+            }
+            memo.insert(key(7, 0), Verdict::Refused);
+            memo.clear();
+            assert_eq!(memo.drop_for(Handle(7)), 0);
+        }
+    }
+}

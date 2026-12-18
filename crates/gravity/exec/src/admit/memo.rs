@@ -44,6 +44,8 @@ pub struct MemoStats {
 
 pub struct PlanMemo {
     slots: Box<[Slot]>,
+    // Set bits on insert. Deletions may leave a stale bit, never a missing one.
+    active: [u64; SETS.div_ceil(64)],
     clock: u16,
     stats: MemoStats,
 }
@@ -128,7 +130,7 @@ impl PlanMemo {
     /// D3465: a memo of `sets` sets of `WAYS` keys (`new`: `CAPACITY` keys); a deep statement level's holds one set
     /// (lib.rs `Backend::new_deep`). Fewer sets replace a key sooner: one admission again, never a wrong answer.
     pub fn with_sets(sets: usize) -> PlanMemo {
-        PlanMemo { slots: vec![VACANT; sets.clamp(1, SETS) * WAYS].into_boxed_slice(), clock: 0, stats: MemoStats::default() } // alloc: Cold
+        PlanMemo { slots: vec![VACANT; sets.clamp(1, SETS) * WAYS].into_boxed_slice(), active: [0; SETS.div_ceil(64)], clock: 0, stats: MemoStats::default() } // alloc: Cold
     }
 
     fn set(&mut self, key: PlanKey) -> &mut [Slot] {
@@ -162,7 +164,9 @@ impl PlanMemo {
     pub fn insert(&mut self, key: PlanKey, verdict: Verdict) -> Option<(PlanKey, Verdict)> {
         self.clock = self.clock.wrapping_add(1);
         let clock = self.clock;
-        let set = self.set(key);
+        let group = set_of(key, self.slots.len() / WAYS);
+        self.active[group / 64] |= 1u64 << (group % 64);
+        let set = &mut self.slots[group * WAYS..][..WAYS];
         let mut victim = 0;
         let mut oldest = 0u16;
         for (i, s) in set.iter().enumerate() {
@@ -217,10 +221,33 @@ impl PlanMemo {
     /// Forgets every statement of a plan handle (the `drop_for` channel).
     pub fn drop_for(&mut self, handle: Handle) -> usize {
         let mut dropped = 0;
-        for s in self.slots.iter_mut() {
-            if s.served != EMPTY && s.handle == handle.0 {
-                *s = VACANT;
-                dropped += 1;
+        for (active, block) in self.active.iter_mut().zip(self.slots.chunks_mut(64 * WAYS)) {
+            // A fully occupied block can retain its conservative mask until clear().
+            if *active == u64::MAX {
+                for s in block {
+                    if s.served != EMPTY && s.handle == handle.0 {
+                        *s = VACANT;
+                        dropped += 1;
+                    }
+                }
+                continue;
+            }
+            let mut bits = *active;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let start = bit * WAYS;
+                let mut live = false;
+                for s in &mut block[start..start + WAYS] {
+                    if s.served != EMPTY && s.handle == handle.0 {
+                        *s = VACANT;
+                        dropped += 1;
+                    }
+                    live |= s.served != EMPTY;
+                }
+                if !live {
+                    *active &= !(1u64 << bit);
+                }
             }
         }
         dropped
@@ -228,6 +255,7 @@ impl PlanMemo {
 
     pub fn clear(&mut self) {
         self.slots.fill(VACANT);
+        self.active.fill(0);
     }
 
     /// D3881: the bytes of the memo's slots.
