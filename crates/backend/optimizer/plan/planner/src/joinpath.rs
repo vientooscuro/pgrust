@@ -1347,6 +1347,22 @@ fn try_partial_nestloop_path<'mcx>(
     Ok(())
 }
 
+// A chain of single-match lookups preserves its driving merge.
+// Putting another lookup inside the spool does not avoid its fill.
+fn merge_input(run: &PlannerRun<'_>, mut path: PathId) -> bool {
+    use types_pathnodes::PathNode;
+    loop {
+        match run.root.path(path) {
+            PathNode::MergePath(_) => return true,
+            PathNode::NestPath(n) if n.jpath.inner_unique && n.jpath.jointype == JOIN_LEFT => {
+                let Some(outer) = n.jpath.outerjoinpath else { return false };
+                path = outer;
+            }
+            _ => return false,
+        }
+    }
+}
+
 // try_mergejoin_path (joinpath.c); is_partial delegates to the partial arm.
 #[allow(clippy::too_many_arguments)]
 fn try_mergejoin_path<'mcx>(
@@ -1427,6 +1443,17 @@ fn try_mergejoin_path<'mcx>(
             list_in(mcx, innersortkeys)?,
             outer_presorted_keys,
         )?;
+        // Gravity fills a right merge's inner run before it returns a
+        // row. A merge feeding that run cannot use the budgeted scan
+        // pull. Charge this work once, even for a very small first page.
+        if jointype == JOIN_RIGHT && run.root.limit_tuples > 0.0
+            && run.root.limit_tuples < workspace.inner_rows
+            && innersortkeys.is_empty()
+            && merge_input(run, inner_path)
+        {
+            let p = run.root.path_mut(path).base_mut();
+            p.startup_cost = (p.startup_cost + workspace.inner_run_cost).min(p.total_cost);
+        }
         crate::pathnode::add_path(run, joinrel, path);
     }
     Ok(())

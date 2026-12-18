@@ -78,7 +78,11 @@ pub(crate) fn form(px: &Px<'_, '_>, inner: usize) -> Option<Form> {
     // A unique indexed lookup at the root of the inner returns at most
     // one row per scan row. The nest resumes at the following row after
     // a pull stops, with no second match or pending NULL extension.
-    let lookup = |op: &Op<'_>| matches!(op, Op::Join(JoinDesc::Nest { facts, .. }) if facts.node == *inner_node)
+    // With a Materialize wrapper inner_node names the spool. It
+    // restores from saved rows and never calls the lookup again.
+    let spooled_lookup = matches!(p.ops.last(), Some(Op::Join(JoinDesc::Spool)))
+        && p.ops.iter().filter(|o| matches!(o, Op::Join(JoinDesc::Nest { .. }))).count() == 1;
+    let lookup = |op: &Op<'_>| matches!(op, Op::Join(JoinDesc::Nest { facts, .. }) if facts.node == *inner_node || spooled_lookup)
         && index_lookup(px, op, false);
     let plain = p.ops.iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_) | Op::Join(JoinDesc::Spool)) || group(op) || lookup(op));
     let once = !gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(k as u16)) || r.pipelines.contains(&(inner as u16)));
