@@ -275,6 +275,124 @@ fn filtered_prefix(page: u64, planned: f64, tuples: u64) -> Option<u64> {
     Some((2.0 * page as f64 * per_row).ceil() as u64)
 }
 
+/// An ascending merge of a whole primary-key index with a pulled foreign-key
+/// index usually visits only rows contributing to the page. A nonvalidated
+/// or temporarily deferred FK can still have unmatched keys. Use this
+/// strictly for pricing, never as a stop condition or a uniqueness proof.
+#[derive(Default)]
+struct MergedChildren {
+    key: Option<i16>,
+    refs: Vec<(u32, u32, i16, u32)>, // alloc: Cold
+}
+
+impl MergedChildren {
+    /// Trace an inherited key through joins without equating expressions.
+    fn key_at(node: Node<'_>, n: i16, varno: i64) -> Option<i16> {
+        let target = node.as_plan()?.targetlist.iter().nth(usize::try_from(n).ok()?.checked_sub(1)?)?.as_target_entry()?;
+        let v = target.expr.as_var()?;
+        (target.resno == n && i64::from(v.varno) == varno && v.varlevelsup == 0
+            && v.varattno > 0 && v.vartype == types_core::INT4OID).then_some(v.varattno)
+    }
+
+    fn pass(&mut self, node: Node<'_>) -> Option<()> {
+        if let Some(n) = self.key {
+            self.key = Some(Self::key_at(node, n, i64::from(types_nodes::primnodes::OUTER_VAR))?);
+        }
+        Some(())
+    }
+
+    fn index(node: Node<'_>, facts: &impl gravity_decompose::catalog::Facts, key: i16)
+        -> Option<(u32, u32, i16, u32)> {
+        let scan = node.as_index_scan()?;
+        let table = scan.scan.scanrelid;
+        let att = Self::key_at(node, key, i64::from(table))?;
+        let index = facts.index(scan.indexid)?;
+        if scan.indexorderdir != 1 || !scan.indexqual.is_nil() || !scan.indexorderby.is_nil()
+            || !scan.scan.plan.qual.is_nil() || !index.btree || index.partial || index.nkeys != 1
+            || index.keys[0] != att || index.desc(0) || index.nulls_first(0)
+            || facts.index_family(scan.indexid, 0) != 0 || facts.index_coll(scan.indexid, 0) != Some(0)
+        {
+            return None;
+        }
+        Some((table, index.relid, att, facts.default_family(types_core::INT4OID)?))
+    }
+
+    fn add(&mut self, node: Node<'_>, facts: &impl gravity_decompose::catalog::Facts) -> Option<()> {
+        use types_nodes::primnodes::{INNER_VAR, OUTER_VAR};
+        let m = node.as_merge_join()?;
+        let p = &m.join.plan;
+        if m.join.jointype != types_nodes::jointype::JoinType::JOIN_LEFT
+            || !p.qual.is_nil() || !m.join.joinqual.is_nil() || m.mergeclauses.len() != 1
+            || m.mergeReversals != [false] || m.mergeNullsFirst != [false] || m.mergeCollations != [0]
+        {
+            return None;
+        }
+        let op = m.mergeclauses.nth(0).as_op_expr()?;
+        if op.opno != 96 || op.opfuncid != 65 || op.inputcollid != 0 || op.args.len() != 2 {
+            return None;
+        }
+        let (left, right) = (op.args.nth(0).as_var()?, op.args.nth(1).as_var()?);
+        if left.varno != OUTER_VAR || right.varno != INNER_VAR
+            || [left, right].iter().any(|v| v.varlevelsup != 0 || v.varattno <= 0 || v.vartype != types_core::INT4OID)
+            || self.key.is_some_and(|k| k != left.varattno)
+        {
+            return None;
+        }
+        let inner = Self::index(p.righttree?, facts, right.varattno)?;
+        if m.mergeFamilies != [inner.3] || inner.3 == 0 {
+            return None;
+        }
+        self.refs.push(inner); // alloc: Cold
+        self.key = Some(left.varattno);
+        Some(())
+    }
+
+    fn matches_parent(&self, node: Node<'_>, facts: &impl gravity_decompose::catalog::Facts) -> Option<()> {
+        use gravity_decompose::catalog::KeyBind;
+        use relcache_seams::relation_get_fkey_list;
+        let Some(n) = self.key else { return Some(()) };
+        let (_, parent, att, family) = Self::index(node, facts, n)?;
+        let index = node.as_index_scan()?.indexid;
+        let ext = facts.index_ext(index);
+        let bind = KeyBind { col: 0, opno: 96, collid: 0, nullable: false };
+        if !ext.known || !ext.primary || !facts.unique_bound(index, &[bind], false)
+            || !relation_get_fkey_list::is_installed()
+        {
+            return None;
+        }
+        for &(_, child, foreign, opfamily) in &self.refs {
+            if opfamily != family || !relation_get_fkey_list::call(child).ok()?.iter().any(|fk| {
+                fk.conenforced && fk.nkeys == 1 && fk.conrelid == child && fk.confrelid == parent
+                    && fk.conkey[0] == foreign && fk.confkey[0] == att && fk.conpfeqop[0] == 96
+            }) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// MJ-AHEAD doubles the pull budget from one, then grows by at
+    /// most the stored length. Include one lookahead key and its batch.
+    fn take(&mut self, id: u32, entry: usize, l: &gravity_lower::Lowered, page: u64) -> Option<u64> {
+        use gravity_program::protos::{MERGE_PULLED, ProtoKind};
+        let idx = self.refs.iter().position(|r| r.0 == id)?;
+        if !l.descs.v4.protos.iter().any(|p| usize::from(p.pipeline) == entry
+            && p.kind == ProtoKind::Markable && p.arg & MERGE_PULLED != 0)
+        {
+            return None;
+        }
+        self.refs.swap_remove(idx);
+        Some(page.saturating_add(1).saturating_mul(2))
+    }
+}
+
+struct PageDriver {
+    children: MergedChildren,
+    scan: u32,
+    reads: u64,
+    ranges: Vec<(u32, u64)>,
+}
+
 impl Walk<'_, '_, '_> {
     /// An InitPlan scan may be priced separately only if it has one
     /// linear driver. A join can perform one immediate lookup per row.
@@ -304,10 +422,11 @@ impl Walk<'_, '_, '_> {
 
     /// Only the outer index can skip rows. Every subsequent left join
     /// produces one row per input. This is a cost hint, never a demand cap.
-    fn page_driver(&self, mut node: Node<'_>, page: u64, budget: u64) -> Option<(u32, u64, Vec<(u32, u64)>)> {
+    fn page_driver(&self, mut node: Node<'_>, page: u64, budget: u64) -> Option<PageDriver> {
         use gravity_decompose::catalog::rows::probe_rows;
         use types_nodes::jointype::JoinType;
         let facts = gravity_hosts::facts::RelcacheFacts::new(self.mcx);
+        let mut children = MergedChildren::default();
         let mut lookups = 0;
         let mut largest = page;
         let mut ranges = Vec::new(); // alloc: Cold
@@ -334,15 +453,22 @@ impl Walk<'_, '_, '_> {
                     return None;
                 }
                 largest = largest.max(read);
+                children.pass(node)?;
                 lookups += 1;
                 node = p.lefttree?;
             } else if node.as_result().is_some_and(|r| r.resconstantqual.is_none()) && p.qual.is_nil() {
+                children.pass(node)?;
+                node = p.lefttree?;
+            } else if node.as_merge_join().is_some_and(|m| m.join.jointype == JoinType::JOIN_LEFT) {
+                children.pass(node)?;
+                children.add(node, &facts)?;
                 node = p.lefttree?;
             } else {
                 let scan = node.as_index_scan()?;
-                if lookups == 0 {
+                if lookups == 0 && children.key.is_none() {
                     return None;
                 }
+                children.matches_parent(node, &facts)?;
                 let id = scan.scan.scanrelid;
                 let read = if !scan.indexqual.is_nil() {
                     probe_rows(&facts, node)?
@@ -352,7 +478,7 @@ impl Walk<'_, '_, '_> {
                     page
                 };
                 ranges.sort_unstable_by_key(|&(id, _)| id);
-                return (read <= budget).then_some((id, largest.max(read), ranges));
+                return (read <= budget).then_some(PageDriver { scan: id, reads: largest.max(read), ranges, children });
             }
         }
     }
@@ -375,7 +501,7 @@ pub(crate) fn page_sites(
     }
     let limit = pstmt.planTree?.as_limit()?;
     let outer = limit.plan.lefttree?;
-    if outer.as_nest_loop().is_none() && outer.as_result().is_none() {
+    if outer.as_nest_loop().is_none() && outer.as_result().is_none() && outer.as_merge_join().is_none() {
         return None;
     }
     let (count, offset) = limit_bounds(limit);
@@ -399,7 +525,7 @@ pub(crate) fn page_sites(
     if limit.plan.initPlan.len() != pstmt.subplans.len() || !graph.reruns.is_empty() {
         return point();
     }
-    let Some((driver, reads, ranges)) = walk.page_driver(outer, page, budget) else {
+    let Some(PageDriver { scan: driver, reads, ranges, mut children }) = walk.page_driver(outer, page, budget) else {
         return point();
     };
     let mut charges = Vec::new(); // alloc: Cold
@@ -428,6 +554,9 @@ pub(crate) fn page_sites(
                 main = true;
                 reads
             }
+            Source::Index { scanrelid, .. } if !children.refs.is_empty() => {
+                children.take(u32::from(*scanrelid), i, lowered, page)?.max(p.predicted_rows).max(p.build_rows)
+            }
             // Charge the entire physical input of a separate, one-shot
             // init scan, including tuples removed by its residual filter.
             Source::Range { scanrelid, .. } if inits[p.rows_of as usize] == Some(u32::from(*scanrelid)) => {
@@ -444,7 +573,7 @@ pub(crate) fn page_sites(
         let lines = lowered.ir.func(entry).blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
         charges.push((u32::try_from(lines).ok()?, rows.max(1))); // alloc: Cold
     }
-    main.then_some(charges)
+    (main && children.refs.is_empty()).then_some(charges)
 }
 
 impl<'p> Walk<'_, 'p, '_> {

@@ -1,5 +1,5 @@
-//! An unnamed portal over a short chain of unique, parameterized left joins.
-//! Each outer tuple produces one output. Bind opens scans under the portal
+//! An unnamed portal over a short chain of unique, parameterized joins.
+//! An outer tuple contributes at most one output. Bind opens scans under the portal
 //! snapshot, Execute drives the actual AMs and never fetches past its count.
 use datum::Datum;
 use mcx::{Mcx, PgVec};
@@ -146,7 +146,9 @@ fn heap_inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>, n: Node<'p>) -> O
 
 fn inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>) -> Option<Inner<'p>> {
     let plan = &j.join.plan;
-    if j.join.jointype != JoinType::JOIN_LEFT || !j.join.inner_unique || !plan.qual.is_nil() {
+    if !matches!(j.join.jointype, JoinType::JOIN_LEFT | JoinType::JOIN_INNER)
+        || !j.join.inner_unique || !plan.qual.is_nil()
+    {
         return None;
     }
     if !j.join.joinqual.is_nil() {
@@ -260,8 +262,9 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
 
 pub(super) struct Scan<'m> {
     inputs: PgVec<'m, Input<'m>>,
-    steps: PgVec<'m, project::Op>,
-    parts: builtin::Parts<'m>,
+    steps: PgVec<'m, project::Op<'static>>,
+    calls: builtin::Calls<'m>,
+    required: u32,
     pub remaining: u16,
     pub computed: bool,
 }
@@ -280,38 +283,50 @@ impl<'m> Scan<'m> {
             .map_err(|_| mcx.oom((s.joins + 1) * core::mem::size_of::<Input<'_>>()))?;
         // A small driver counts its scan at begin. Check every inner
         // first, so a decline cannot double-count the outer scan.
+        let mut required = 0;
         for &node in &nodes[..s.joins] {
+            if node.as_nest_loop().expect("checked join").join.jointype == JoinType::JOIN_INNER {
+                required |= 1u32 << (inputs.len() + 1);
+            }
             let Some(inner) = Input::attach(mcx, p, node, inputs.len() + 1)? else { return Ok(None) };
             inputs.push(inner);
         }
-        let Some(driver) = Input::driver(mcx, s, ps)? else { return Ok(None) };
+        let Some(driver) = Input::driver(mcx, s, ps, required != 0)? else { return Ok(None) };
         inputs.insert(0, driver);
         super::super::start_gates::plan_gates(p, None)?;
         let mut steps = project::make(mcx, s)?;
-        let mut parts = builtin::Parts::new(mcx);
+        let mut calls = builtin::Calls::new(mcx);
         let mut computed = false;
         for op in &mut steps {
             match op {
-                project::Op::Part(func, coll, i) => {
-                    *i = parts.bind(mcx, *func, *coll)?;
+                project::Op::Call(func, coll, arity, i) => {
+                    *i = calls.bind(mcx, *func, *coll, *arity as usize)?;
+                    computed = true;
+                }
+                project::Op::Any(a, i) => {
+                    *i = calls.bind_any(mcx, a)?;
                     computed = true;
                 }
                 project::Op::StrictBinary(..) | project::Op::AsText(_) => computed = true,
                 _ => {}
             }
         }
-        Ok(Some(Self { inputs, steps, parts, computed, remaining: s.count }))
+        Ok(Some(Self { inputs, steps, calls, computed, required, remaining: s.count }))
     }
 
     pub(super) fn next(&mut self, row: Mcx<'_>, values: &mut PgVec<'_, u64>, nulls: &mut PgVec<'_, u8>) -> PgResult<bool> {
-        cancelpoll::interrupts::check()?;
-        if self.remaining == 0 || !self.inputs[0].advance()? { return Ok(false); }
-        for i in 1..self.inputs.len() {
-            let k = self.inputs[i].source.expect("parameterized index");
-            let (d, null) = self.inputs[k.input].read(k.att);
-            self.inputs[i].seek((!null).then(|| Datum::from_u64(d).as_i32()))?;
+        'outer: loop {
+            cancelpoll::interrupts::check()?;
+            if self.remaining == 0 || !self.inputs[0].advance()? { return Ok(false); }
+            for i in 1..self.inputs.len() {
+                let k = self.inputs[i].source.expect("parameterized index");
+                let (d, null) = self.inputs[k.input].read(k.att);
+                let matched = self.inputs[i].seek((!null).then(|| Datum::from_u64(d).as_i32()))?;
+                if !matched && self.required & (1 << i) != 0 { continue 'outer; }
+            }
+            break;
         }
-        project::execute(&mut self.inputs, &self.steps, &mut self.parts, row, values, nulls)?;
+        project::execute(&mut self.inputs, &self.steps, &mut self.calls, row, values, nulls)?;
         self.remaining -= 1;
         Ok(true)
     }

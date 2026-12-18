@@ -97,6 +97,7 @@ pub(crate) fn exts_in(rows: &'static [(Option<Strategy>, registry::Mech)]) -> im
 
 /// Every claimed expression extension's `entry` over the pipeline's expressions `exs`, in the call's entry block (V4R-73).
 pub fn entries(b: &mut FunctionBuilder<'_>, env: &mut Env, exs: &[crate::hir::Ex<'_>], claimed: &[u32]) {
+    env.entry_frame = env.words.map(|w| (env.k, w));
     for &i in claimed {
         if let Some(x) = ExtPlan::of(&exs[i as usize]) {
             x.mech.entry(b, env, ExId(i));

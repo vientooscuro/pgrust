@@ -67,7 +67,7 @@ impl<'m> Input<'m> {
         Self { mcx, heap, reader, source, present: false, memo, last: None }
     }
 
-    pub(super) fn driver(mcx: Mcx<'m>, s: &Shape<'_>, ps: &[ParamExternData]) -> PgResult<Option<Self>> {
+    pub(super) fn driver(mcx: Mcx<'m>, s: &Shape<'_>, ps: &[ParamExternData], filters_rows: bool) -> PgResult<Option<Self>> {
         let (heap, reader) = match &s.driver {
             Driver::Index(i) => {
                 let heap = table::table_open(mcx, i.relid, NoLock)?;
@@ -76,6 +76,10 @@ impl<'m> Input<'m> {
                 if !accepts(&heap, &i.scan.scan) || select::relation_refusal(&heap, &index, i, ps, &mut ops)?.is_some() {
                     return Ok(None);
                 }
+                // A missing inner key can force an unbounded walk before
+                // LIMIT. Keep a full index scan on the ordinary path unless
+                // the heap also passes the direct scan size guard.
+                if filters_rows && i.page.is_some() && !rel::small_walk(&heap)? { return Ok(None); }
                 let scan = probe::Scan::begin(mcx, &heap, &index, &i.scan.indexqual, ps, &ops, snapmgr::GetActiveSnapshot())?;
                 let direction = if i.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
                 (heap, Reader::Index { scan: Some(scan), _index: index, direction })
@@ -140,8 +144,8 @@ impl<'m> Input<'m> {
         Ok(self.present)
     }
 
-    pub(super) fn seek(&mut self, key: Option<i32>) -> PgResult<()> {
-        if self.memo && key == self.last { return Ok(()); }
+    pub(super) fn seek(&mut self, key: Option<i32>) -> PgResult<bool> {
+        if self.memo && key == self.last { return Ok(self.present); }
         self.last = key;
         self.present = match key {
             Some(key) => match &mut self.reader {
@@ -150,7 +154,7 @@ impl<'m> Input<'m> {
             },
             None => false,
         };
-        Ok(())
+        Ok(self.present)
     }
 
     pub(super) fn read(&mut self, att: i16) -> (u64, bool) {

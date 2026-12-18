@@ -352,7 +352,44 @@ impl<'g, 'p> Gx<'g, 'p> {
             }
             false
         };
-        let shared = (weight >= BUDGET || (weight >= 2 && (wide_page() || short_lookup_page())))
+        // A materialized row can reach a single scalar projection
+        // through many combinations of matched and null-extended joins.
+        // Count the WHEN and ELSE arms after those joins against the
+        // duplication budget. Only the generated continuation is shared.
+        let branching = || {
+            let Some(stmt) = self.graph.stmt else { return false };
+            if stmt.commandType != types_nodes::CmdType::CMD_SELECT || stmt.hasModifyingCTE
+                || !stmt.rowMarks.is_nil() || self.graph.recheck
+                || !matches!(&ps[root].source, Source::Breaker { .. })
+            {
+                return false;
+            }
+            let mut fills = 0usize;
+            for op in ps[root].ops.iter() {
+                match op {
+                    Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT, .. }
+                        | JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, .. }) => fills += 1,
+                    Op::Project(cols) if fills >= 2 => {
+                        let threshold = 1usize << BUDGET.saturating_sub(fills);
+                        let mut arms = 0;
+                        for entry in cols.iter() {
+                            gravity_decompose::expr::walk(entry, &mut |n| {
+                                if matches!(n.node_tag(), types_nodes::NodeTag::T_CaseWhen | types_nodes::NodeTag::T_CaseExpr) {
+                                    arms += 1;
+                                }
+                                arms < threshold
+                            });
+                            if arms >= threshold {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        };
+        let shared = (weight >= BUDGET || (weight >= 2 && (wide_page() || short_lookup_page() || branching())))
             && !ps.iter().any(|p| p.ops.iter().any(|op| matches!(op, Op::Write(w) if w.cmd == Cmd::Merge)));
         crate::memo::write(key, |m| m.shared_fills.push((root, shared))); // alloc: Program
         shared

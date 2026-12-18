@@ -124,6 +124,23 @@ pub(crate) fn claims_some(p: &Program<'_>, root: NodeId) -> bool {
     p.kids[b.args.start as usize..(b.args.start + b.args.len) as usize].iter().any(|&k| claims_some(p, k))
 }
 
+struct TextClaims {
+    sites: Vec<Site>,
+    owner: Option<usize>,
+}
+
+impl TextClaims {
+    // Both the producer and consumer of the decoded constant must use
+    // the same entry frame. A different reader decodes its own datum,
+    // as for a comparison without a lean word.
+    fn entered(&self, env: &Env) -> bool {
+        match self.owner {
+            None => true,
+            Some(k) => env.entry_frame.is_some_and(|(scope, w)| k == scope && env.words == Some(w)),
+        }
+    }
+}
+
 impl ExprExtMech for Eq {
     fn attach<'p>(&self, px: &mut Px<'_, 'p>, at: (usize, usize), node: Node<'p>, c: &mut Compiled<'p>, ex: ExId, sub: &mut dyn FnMut(Node<'p>) -> u32) -> Option<Claim> {
         // road text.lean: a `=` / `<>` site decodes its constant at the call's entry into its frame words (keyed by the
@@ -154,13 +171,16 @@ impl ExprExtMech for Eq {
                 },
             }
         }
-        (!sites.is_empty()).then(|| Claim { plan: Rc::new(sites), skip })
+        (!sites.is_empty()).then(|| {
+            let owner = (at.0 < px.gx.pipelines().len()).then(|| px.ident(at.0));
+            Claim { plan: Rc::new(TextClaims { sites, owner }), skip }
+        })
     }
 
     fn emit(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals, ex: ExId, site: u32, sub: SubEmit<'_>) -> [Value; 3] {
         let node = env.node;
-        let sites = ExtPlan::of(env.placed(ex)).and_then(|x| x.plan.downcast_ref::<Vec<Site>>());
-        let Some(s) = sites.and_then(|v| v.get(site as usize)) else { crate::refuse!(node, Reason::Bug { payload: "a text.eq site without its plan" }) };
+        let claims = ExtPlan::of(env.placed(ex)).and_then(|x| x.plan.downcast_ref::<TextClaims>());
+        let Some((plan, s)) = claims.and_then(|v| v.sites.get(site as usize).map(|s| (v, s))) else { crate::refuse!(node, Reason::Bug { payload: "a text.eq site without its plan" }) };
         let Some(cr) = row.col(s.attno) else { crate::refuse!(node, Reason::Bug { payload: "a text.eq column the row does not carry" }) };
         let (tf, mut cx) = (typefacts::row_of(s.typ).copied().unwrap_or(typefacts::opaque(s.typ, s.typ, -1, false, false)), env.lx(b, node));
         let (p, null) = crate::rep::datum(&mut cx, cr, &tf);
@@ -169,7 +189,7 @@ impl ExprExtMech for Eq {
         // road text.lean: the site's constant decoded at the entry, where its operand is a bind word and the function has
         // the words site (`entry` asks the same); else the per-row decode
         let subs = ExtPlan::of(env.placed(ex)).map_or_else(|| PgVec::new_in(env.mcx), |x| mcx::to_vec_in(&x.subs.borrow()[..], env.mcx));
-        let lean = s.word.filter(|_| env.words.is_some() && super::text_lean::konst_word(env, &subs, s).is_some());
+        let lean = s.word.filter(|_| plan.entered(env) && env.words.is_some() && super::text_lean::konst_word(env, &subs, s).is_some());
         if s.view == View::default() {
             if let Some(w) = lean {
                 return super::text_lean::compare(b, env, p, null, k, kok, s, w);
@@ -184,9 +204,12 @@ impl ExprExtMech for Eq {
     /// Road text.lean: each lean site's constant decoded once per call into its frame words (text_lean.rs `entry`).
     fn entry(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, ex: ExId) {
         let Some(x) = ExtPlan::of(env.placed(ex)).filter(|_| env.words.is_some()) else { return };
-        let Some(sites) = x.plan.downcast_ref::<Vec<Site>>() else { return };
+        let Some(plan) = x.plan.downcast_ref::<TextClaims>() else { return };
+        if !plan.entered(env) {
+            return;
+        }
         let subs = mcx::to_vec_in(&x.subs.borrow()[..], env.mcx);
-        for s in sites.iter() {
+        for s in plan.sites.iter() {
             if let (Some(w), Some(kw)) = (s.word, super::text_lean::konst_word(env, &subs, s)) {
                 // bpchareq trims both sides; a view (texteq over rtrim1 / substring) compares the constant as it is
                 super::text_lean::entry(b, env, kw, s.bpchar, w);

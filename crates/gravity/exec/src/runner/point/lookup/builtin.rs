@@ -6,19 +6,59 @@ use mcx::{Mcx, PgVec};
 use types_core::catalog::{DATEOID, FLOAT8OID, INT2OID, INT4OID, INT8OID, INTERVALOID, NUMERICOID, TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID};
 use types_core::Oid;
 use types_error::PgResult;
-use types_nodes::primnodes::FuncExpr;
+use types_nodes::primnodes::{FuncExpr, ScalarArrayOpExpr};
 
-pub(super) fn part(f: &FuncExpr<'_>) -> bool {
-    if f.funcretset || f.funcvariadic || f.funcresulttype != FLOAT8OID || f.args.len() != 2
-        || expr_type(f.args.nth(0)) != TEXTOID
-    {
+// These strict builtins don't call SQL or inspect the calling expression.
+// Preserve the original argument types and collation, including for text.
+pub(super) fn supported(f: &FuncExpr<'_>) -> bool {
+    if f.funcretset || f.funcvariadic || !(1..=2).contains(&f.args.len()) {
         return false;
     }
-    // date_part(text, date) is a SQL wrapper. Leave it to the normal
-    // planner unless it already became the built-in timestamp variant.
-    matches!((f.funcid, expr_type(f.args.nth(1))),
-        (1171, TIMESTAMPTZOID) | (1172, INTERVALOID) | (1273, TIMETZOID)
-        | (1385, TIMEOID) | (2021, TIMESTAMPOID))
+    let first = expr_type(f.args.nth(0));
+    if f.args.len() == 1 {
+        return matches!((f.funcid, first, f.funcresulttype),
+            (2024, DATEOID, TIMESTAMPOID)
+            | (1178, TIMESTAMPTZOID, DATEOID)
+            | (870, TEXTOID, TEXTOID)
+            | (1740, INT4OID, NUMERICOID));
+    }
+    let second = expr_type(f.args.nth(1));
+    // date_part(text,date) is a SQL wrapper, unlike the variants below.
+    matches!((f.funcid, first, second, f.funcresulttype),
+        (1171, TEXTOID, TIMESTAMPTZOID, FLOAT8OID)
+        | (1172, TEXTOID, INTERVALOID, FLOAT8OID)
+        | (1273, TEXTOID, TIMETZOID, FLOAT8OID)
+        | (1385, TEXTOID, TIMEOID, FLOAT8OID)
+        | (2021, TEXTOID, TIMESTAMPOID, FLOAT8OID)
+        | (1218, TEXTOID, INTERVALOID, INTERVALOID)
+        | (1707, NUMERICOID, INT4OID, NUMERICOID)
+        | (883, TEXTOID, INT4OID, TEXTOID)
+        | (1770, TIMESTAMPTZOID, TEXTOID, TEXTOID))
+}
+
+fn elements<'p>(a: &'p ScalarArrayOpExpr<'_>) -> Option<(&'p [u8], bool)> {
+    const INT4_ARRAY: Oid = 1007;
+    if !a.useOr || a.negfuncid != 0 || a.args.len() != 2 { return None; }
+    let rhs = a.args.nth(1).as_const()?;
+    let elem = expr_type(a.args.nth(0));
+    let byval = match (elem, rhs.consttype, a.opno, a.opfuncid) {
+        (INT4OID, INT4_ARRAY, 96, 65) => true,
+        (TEXTOID, types_core::catalog::TEXTARRAYOID, 98, 67) => false,
+        _ => return None,
+    };
+    let body = gravity_decompose::expr::const_bytes(rhs)?;
+    if body.len() > 8192 { return None; }
+    let word = |i: usize| Some(u32::from_ne_bytes(body.get(i..i+4)?.try_into().ok()?));
+    if word(8)? != elem { return None; }
+    match word(0)? {
+        0 => Some((body, byval)),
+        1 if word(12)? <= 32 => Some((body, byval)),
+        _ => None,
+    }
+}
+
+pub(super) fn supports_any(a: &ScalarArrayOpExpr<'_>) -> bool {
+    elements(a).is_some()
 }
 
 pub(super) fn text_output(ty: Oid) -> Option<Oid> {
@@ -40,28 +80,78 @@ pub(super) fn as_text(row: Mcx<'_>, func: Oid, d: u64) -> PgResult<u64> {
     crate::runner::raw::lookup_text(row, func, d)
 }
 
-// date_part can return NULL for non-null inputs (e.g. infinity).
-// Share its frame, never its result, within a single portal.
-pub(super) struct Parts<'m>(PgVec<'m, gravity_fn::FmgrCall>);
+struct Candidates<'m> {
+    values: PgVec<'m, Datum>,
+    nulls: Option<PgVec<'m, bool>>,
+    text_eq: Option<usize>,
+    // By-reference elements point into the normalized array.
+    _image: PgVec<'m, u8>,
+}
 
-impl<'m> Parts<'m> {
+// Share only frames for identical builtins. Results (including a possible
+// NULL from date_part) belong to the current row and the executed branch.
+pub(super) struct Calls<'m> {
+    frames: PgVec<'m, gravity_fn::FmgrCall>,
+    arrays: PgVec<'m, Candidates<'m>>,
+}
+
+impl<'m> Calls<'m> {
     pub(super) fn new(mcx: Mcx<'m>) -> Self {
-        Self(PgVec::new_in(mcx))
+        Self { frames: PgVec::new_in(mcx), arrays: PgVec::new_in(mcx) }
     }
 
-    pub(super) fn bind(&mut self, mcx: Mcx<'m>, func: Oid, coll: Oid) -> PgResult<usize> {
-        if let Some(i) = self.0.iter().position(|c| c.oid() == func && c.collation() == coll) {
+    pub(super) fn bind(&mut self, mcx: Mcx<'m>, func: Oid, coll: Oid, nargs: usize) -> PgResult<usize> {
+        if let Some(i) = self.frames.iter().position(|c| c.oid() == func && c.collation() == coll && c.nargs()==nargs) {
             return Ok(i);
         }
-        let call = gravity_fn::FmgrCall::bind(func, 2, coll)?;
-        self.0.try_reserve(1).map_err(|_| mcx.oom(core::mem::size_of::<gravity_fn::FmgrCall>()))?;
-        self.0.push(call);
-        Ok(self.0.len() - 1)
+        self.frames.try_reserve(1).map_err(|_| mcx.oom(core::mem::size_of::<gravity_fn::FmgrCall>()))?;
+        self.frames.push(gravity_fn::FmgrCall::bind(func, nargs, coll)?);
+        Ok(self.frames.len() - 1)
     }
 
-    pub(super) fn eval(&mut self, row: Mcx<'_>, i: usize, unit: u64, value: u64) -> PgResult<(u64, bool)> {
-        let args = [Datum::from_u64(unit), Datum::from_u64(value)];
-        let d = self.0[i].call(row, &args, &[false, false])?;
+    pub(super) fn eval(&mut self, row: Mcx<'_>, i: usize, values: &[u64], nulls: &[u8]) -> PgResult<(u64, bool)> {
+        if nulls.iter().any(|&n| n != 0) { return Ok((0, true)); }
+        let args = [Datum::from_u64(values[0]), Datum::from_u64(*values.get(1).unwrap_or(&0))];
+        let d = self.frames[i].call(row, &args[..values.len()], &[false; 2][..values.len()])?;
         Ok((d.value.as_u64(), d.isnull))
+    }
+
+    pub(super) fn bind_any(&mut self, mcx: Mcx<'m>, a: &ScalarArrayOpExpr<'_>) -> PgResult<usize> {
+        let (body, byval) = elements(a).expect("array checked at bind");
+        let mut image = PgVec::new_in(mcx);
+        let size = body.len() + datum::varlena::VARHDRSZ;
+        image.try_reserve_exact(size).map_err(|_| mcx.oom(size))?;
+        image.extend_from_slice(&datum::varlena::set_varsize_4b(size));
+        image.extend_from_slice(body);
+        let (values, nulls) = datum::array_build::deconstruct_array_image_nulls(
+            mcx, &image, if byval { 4 } else { -1 }, byval, b'i',
+        )?;
+        let text_eq = if byval { None } else { Some(self.bind(mcx, a.opfuncid, a.inputcollid, 2)?) };
+        self.arrays.try_reserve(1).map_err(|_| mcx.oom(core::mem::size_of::<Candidates<'_>>()))?;
+        self.arrays.push(Candidates { values, nulls, text_eq, _image: image });
+        Ok(self.arrays.len() - 1)
+    }
+
+    pub(super) fn any(&mut self, row: Mcx<'_>, i: usize, value: u64, null: bool) -> PgResult<(u64, bool)> {
+        let set = &self.arrays[i];
+        if set.values.is_empty() { return Ok((0, false)); }
+        if null { return Ok((0, true)); }
+        let lhs = Datum::from_u64(value);
+        let mut unknown = false;
+        for (k, &rhs) in set.values.iter().enumerate() {
+            if set.nulls.as_ref().is_some_and(|ns| ns[k]) {
+                unknown = true;
+                continue;
+            }
+            let equal = if let Some(j) = set.text_eq {
+                let d = self.frames[j].call(row, &[lhs, rhs], &[false, false])?;
+                unknown |= d.isnull;
+                !d.isnull && d.value.as_u64() != 0
+            } else {
+                lhs.as_i32() == rhs.as_i32()
+            };
+            if equal { return Ok((1, false)); }
+        }
+        Ok((0, unknown))
     }
 }

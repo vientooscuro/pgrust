@@ -4,8 +4,9 @@ use datum::Datum;
 use gravity_expr::nodes::func::expr_type;
 use mcx::{Mcx, PgVec};
 use types_core::{Oid, BOOLOID, INT4OID, TEXTOID};
+use types_core::catalog::{DATEOID, INTERVALOID, NUMERICOID, TIMESTAMPTZOID};
 use types_error::PgResult;
-use types_nodes::primnodes::{BoolExprType, NullTestType};
+use types_nodes::primnodes::{BoolExprType, NullTestType, ScalarArrayOpExpr};
 use types_nodes::{Node, NodeTag};
 
 use super::{builtin, column, Column, Input, Shape};
@@ -14,14 +15,15 @@ const MAX_ARMS: usize = 8;
 pub(crate) const MAX_DEPTH: usize = 24;
 
 #[derive(Clone, Copy)]
-pub(super) enum Op {
+pub(super) enum Op<'p> {
     Read(Column),
     Constant(u64, bool),
     IsNull(bool),
+    Not,
     StrictBinary(Oid, Oid),
-    Part(Oid, Oid, usize),
+    Call(Oid, Oid, u8, usize),
+    Any(&'p ScalarArrayOpExpr<'p>, usize),
     AsText(Oid),
-    Timestamp,
     ShortCircuit(bool, usize),
     Combine(bool),
     Branch(usize),
@@ -29,12 +31,12 @@ pub(super) enum Op {
     Pick(usize),
 }
 
-pub(super) struct Tape<'a, 'm> {
-    buf: Option<&'a mut PgVec<'m, Op>>,
+pub(super) struct Tape<'a, 'm, 'p> {
+    buf: Option<&'a mut PgVec<'m, Op<'p>>>,
     n: usize,
 }
 
-impl Tape<'_, '_> {
+impl<'p> Tape<'_, '_, 'p> {
     pub(super) fn count() -> Self {
         Self { buf: None, n: 0 }
     }
@@ -43,7 +45,7 @@ impl Tape<'_, '_> {
         self.n
     }
 
-    fn emit(&mut self, op: Op) -> usize {
+    fn emit(&mut self, op: Op<'p>) -> usize {
         let i = self.n;
         if let Some(steps) = &mut self.buf {
             steps.push(op);
@@ -61,7 +63,7 @@ impl Tape<'_, '_> {
         }
     }
 
-    pub(super) fn lower<'p>(&mut self, s: &Shape<'p>, n: Node<'p>, depth: usize) -> Option<()> {
+    pub(super) fn lower(&mut self, s: &Shape<'p>, n: Node<'p>, depth: usize) -> Option<()> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -75,17 +77,30 @@ impl Tape<'_, '_> {
             self.lower(s, t.arg?, child)?;
             self.emit(Op::IsNull(t.nulltesttype == NullTestType::IS_NULL));
         } else if let Some(b) = n.as_bool_expr() {
+            let len = b.args.len();
+            if len > MAX_ARMS || !b.args.iter().all(|a| expr_type(a) == BOOLOID) {
+                return None;
+            }
+            if b.boolop == BoolExprType::NOT_EXPR && len == 1 {
+                self.lower(s, b.args.nth(0), child)?;
+                self.emit(Op::Not);
+                return Some(());
+            }
             let decisive = match b.boolop {
-                BoolExprType::AND_EXPR => false,
-                BoolExprType::OR_EXPR => true,
+                BoolExprType::AND_EXPR if len >= 2 => false,
+                BoolExprType::OR_EXPR if len >= 2 => true,
                 _ => return None,
             };
-            if b.args.len() != 2 || !b.args.iter().all(|a| expr_type(a) == BOOLOID) { return None; }
+            let mut exits = [0; MAX_ARMS - 1];
             self.lower(s, b.args.nth(0), child)?;
-            let done = self.emit(Op::ShortCircuit(decisive, 0));
-            self.lower(s, b.args.nth(1), child)?;
-            self.emit(Op::Combine(decisive));
-            self.patch(done);
+            for (arg, exit) in b.args.iter().skip(1).zip(&mut exits) {
+                *exit = self.emit(Op::ShortCircuit(decisive, 0));
+                self.lower(s, arg, child)?;
+                self.emit(Op::Combine(decisive));
+            }
+            for &exit in &exits[..len - 1] {
+                self.patch(exit);
+            }
         } else if let Some(c) = n.as_case_expr() {
             if c.arg.is_some() || !(1..=MAX_ARMS).contains(&c.args.len()) || expr_type(c.defresult?) != c.casetype {
                 return None;
@@ -105,31 +120,36 @@ impl Tape<'_, '_> {
                 self.patch(exit);
             }
         } else if let Some(c) = n.as_coalesce_expr() {
-            if c.args.len() != 2 || !c.args.iter().all(|a| expr_type(a) == c.coalescetype) {
+            let len = c.args.len();
+            if !(2..=MAX_ARMS).contains(&len)
+                || !c.args.iter().all(|a| expr_type(a) == c.coalescetype)
+            {
                 return None;
             }
+            let mut exits = [0; MAX_ARMS - 1];
             self.lower(s, c.args.nth(0), child)?;
-            let done = self.emit(Op::Pick(0));
-            self.lower(s, c.args.nth(1), child)?;
-            self.patch(done);
+            for (arg, exit) in c.args.iter().skip(1).zip(&mut exits) {
+                *exit = self.emit(Op::Pick(0));
+                self.lower(s, arg, child)?;
+            }
+            for &exit in &exits[..len - 1] {
+                self.patch(exit);
+            }
         } else if let Some(io) = n.as_coerce_via_io() {
             if io.resulttype != TEXTOID { return None; }
             let f = builtin::text_output(expr_type(io.arg))?;
             self.lower(s, io.arg, child)?;
             self.emit(Op::AsText(f));
         } else if let Some(f) = n.as_func_expr() {
-            if builtin::part(f) {
-                self.lower(s, f.args.nth(0), child)?;
-                self.lower(s, f.args.nth(1), child)?;
-                self.emit(Op::Part(f.funcid, f.inputcollid, 0));
-            } else if f.funcid == 2024 && !f.funcretset && !f.funcvariadic && f.args.len() == 1
-                && f.funcresulttype == types_core::TIMESTAMPOID && expr_type(f.args.nth(0)) == types_core::DATEOID
-            {
-                self.lower(s, f.args.nth(0), child)?;
-                self.emit(Op::Timestamp);
-            } else {
-                return None;
+            if !builtin::supported(f) { return None; }
+            for arg in f.args.iter() {
+                self.lower(s, arg, child)?;
             }
+            self.emit(Op::Call(f.funcid, f.inputcollid, f.args.len() as u8, 0));
+        } else if let Some(a) = n.as_scalar_array_op_expr() {
+            if !builtin::supports_any(a) { return None; }
+            self.lower(s, a.args.nth(0), child)?;
+            self.emit(Op::Any(a, 0));
         } else if n.node_tag() == NodeTag::T_OpExpr {
             let op = n.as_op_expr()?;
             if op.opretset || op.args.len() != 2 { return None; }
@@ -137,7 +157,10 @@ impl Tape<'_, '_> {
             // operator function and collation, also for nondeterministic text.
             let ty = match (op.opno, op.opfuncid, op.opresulttype) {
                 (654, 1258, TEXTOID) | (98, 67, BOOLOID) | (531, 157, BOOLOID) | (1209, 850, BOOLOID) => TEXTOID,
-                (96, 65, BOOLOID) | (518, 144, BOOLOID) | (97, 66, BOOLOID) | (523, 149, BOOLOID)
+                (1322, 1154, BOOLOID) | (1328, 1188, INTERVALOID) => TIMESTAMPTZOID,
+                (1096, 1088, BOOLOID) => DATEOID,
+                (1761, 1727, NUMERICOID) => NUMERICOID,
+                (555, 181, INT4OID) | (96, 65, BOOLOID) | (518, 144, BOOLOID) | (97, 66, BOOLOID) | (523, 149, BOOLOID)
                 | (521, 147, BOOLOID) | (525, 150, BOOLOID) => INT4OID,
                 (670, 293, BOOLOID) | (672, 295, BOOLOID) | (673, 296, BOOLOID)
                 | (674, 297, BOOLOID) | (675, 298, BOOLOID) => types_core::FLOAT8OID,
@@ -155,7 +178,7 @@ impl Tape<'_, '_> {
     }
 }
 
-pub(super) fn make<'m>(mcx: Mcx<'m>, s: &Shape<'_>) -> PgResult<PgVec<'m, Op>> {
+pub(super) fn make<'m, 'p>(mcx: Mcx<'m>, s: &Shape<'p>) -> PgResult<PgVec<'m, Op<'p>>> {
     let mut steps = PgVec::new_in(mcx);
     steps.try_reserve_exact(s.steps).map_err(|_| mcx.oom(s.steps * core::mem::size_of::<Op>()))?;
     let mut tape = Tape { buf: Some(&mut steps), n: 0 };
@@ -171,7 +194,7 @@ fn pop(values: &mut PgVec<'_, u64>, nulls: &mut PgVec<'_, u8>) -> (u64, bool) {
     (values.pop().expect("operand"), nulls.pop().expect("null flag") != 0)
 }
 
-pub(super) fn execute(inputs: &mut [Input<'_>], steps: &[Op], parts: &mut builtin::Parts<'_>, row: Mcx<'_>,
+pub(super) fn execute(inputs: &mut [Input<'_>], steps: &[Op<'_>], calls: &mut builtin::Calls<'_>, row: Mcx<'_>,
                       values: &mut PgVec<'_, u64>, nulls: &mut PgVec<'_, u8>) -> PgResult<()> {
     values.clear();
     nulls.clear();
@@ -185,6 +208,10 @@ pub(super) fn execute(inputs: &mut [Input<'_>], steps: &[Op], parts: &mut builti
             Op::IsNull(test) => {
                 let (_, null) = pop(values, nulls);
                 (u64::from(null == test), false)
+            }
+            Op::Not => {
+                let (value, null) = pop(values, nulls);
+                (u64::from(!null && value == 0), null)
             }
             Op::ShortCircuit(decisive, target) => {
                 if *nulls.last().expect("boolean") == 0 && (*values.last().expect("boolean") != 0) == decisive {
@@ -203,17 +230,16 @@ pub(super) fn execute(inputs: &mut [Input<'_>], steps: &[Op], parts: &mut builti
                 let (v, null) = pop(values, nulls);
                 if null { (0, true) } else { (builtin::as_text(row, func, v)?, false) }
             }
-            Op::Timestamp => {
-                let (v, null) = pop(values, nulls);
-                if null { (0, true) } else {
-                    let t = fmgr_core::oid_function_call1_coll_in(2024, 0, row, Datum::from_u64(v))?;
-                    (t.as_u64(), false)
-                }
+            Op::Call(_, _, arity, i) => {
+                let base = values.len() - arity as usize;
+                let d = calls.eval(row, i, &values[base..], &nulls[base..])?;
+                values.truncate(base);
+                nulls.truncate(base);
+                d
             }
-            Op::Part(_, _, i) => {
-                let (b, bn) = pop(values, nulls);
-                let (a, an) = pop(values, nulls);
-                if an || bn { (0, true) } else { parts.eval(row, i, a, b)? }
+            Op::Any(_, i) => {
+                let (v, null) = pop(values, nulls);
+                calls.any(row, i, v, null)?
             }
             Op::StrictBinary(func, coll) => {
                 let (b, bn) = pop(values, nulls);

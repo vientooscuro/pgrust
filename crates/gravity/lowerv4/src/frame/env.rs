@@ -144,6 +144,9 @@ pub struct Env<'e, 'p> {
     pub state: Option<Value>,
     /// The program's frame words (the words site's key cells): per-open words, union flags, resume words.
     pub words: Option<Value>,
+    /// The function's pipeline and frame at extension entry. An embedded
+    /// walk can temporarily replace k or words while emitting its steps.
+    pub entry_frame: Option<(usize, Value)>,
     /// Loop headers whose every back edge is a bounded repeat inside a checked loop (a row loop in its window; D1028: never one a retry shares).
     pub bounded: mcx::PgVec<'e, Block>,
     pub site: Option<usize>,
@@ -350,6 +353,7 @@ impl<'e, 'p> Env<'e, 'p> {
             l_cancel: x.l_cancel,
             state: None,
             words: None,
+            entry_frame: None,
             bounded: mcx::PgVec::new_in(mcx),
             site: None,
             k: 0,

@@ -35,6 +35,27 @@ struct Index<'g> {
     rd: Reader<'g>,
 }
 
+// Also count work inside a narrow list. A long CASE or function tree
+// costs more to emit than forwarding the same number of bare fields.
+fn costly_projection(cols: &types_nodes::list::NodeList<'_>) -> bool {
+    use types_nodes::NodeTag;
+    const BUDGET: usize = 64;
+    let mut work = cols.len();
+    if work >= BUDGET { return true; }
+    for entry in cols.iter() {
+        gravity_decompose::expr::walk(entry, &mut |node| {
+            if matches!(node.node_tag(), NodeTag::T_CaseExpr | NodeTag::T_OpExpr | NodeTag::T_FuncExpr | NodeTag::T_CoalesceExpr) {
+                work += 1;
+            }
+            work < BUDGET
+        });
+        if work >= BUDGET {
+            return true;
+        }
+    }
+    false
+}
+
 /// A small ordered page cannot amortize compiling a second copy of a
 /// wide join projection. Keep the general loop, including its per-row
 /// null and selection checks. No page size is used to stop the scan.
@@ -50,15 +71,16 @@ fn single_loop(gx: &crate::graph::Gx<'_, '_>, k: usize) -> bool {
         return false;
     }
     let mut page = false;
-    let mut wide = false;
-    for op in p.ops.iter().rev() {
+    for (i, op) in p.ops.iter().enumerate().rev() {
         match op {
             Op::Limit { count, offset, ties: None } if !page => {
                 if !page_rows(*count, *offset, false).is_some_and(|r| r <= 64) { return false; }
                 page = true;
             }
-            Op::Project(cols) => wide |= cols.len() >= 64,
-            Op::Join(_) => return page && wide,
+            Op::Project(_) => {}
+            Op::Join(_) => return page && p.ops[i + 1..].iter().any(|op| {
+                matches!(op, Op::Project(cols) if costly_projection(cols))
+            }),
             Op::SubPlan(_) if page => {}
             _ => return false,
         }

@@ -26,14 +26,15 @@ use crate::frame::frame::{Next, StepMaker};
 use crate::frame::px::{ExId, Px};
 use crate::frame::row::{Carry, RowVals};
 use crate::graph::Gx;
-use crate::admit::refusal::Reason;
+use crate::admit::refusal::{Reason, ShapeWhy};
 
 pub(crate) const ROWS: crate::ops::Table = crate::ops::Table { kinds: &[(KindId::StepProject, &StepMaker(make))], ..crate::ops::NONE };
 
 pub(crate) struct Entry {
-    /// `None`: a bare column entry over a column the row does not carry, which no later step reads (decompose gives a
-    /// lane to every column the pipeline reads; a physical target list forwards the others): passed on as no cell.
+    /// Present when the entry may need the expression evaluator.
     pub ex: Option<ExId>,
+    /// A required forwarded column, distinct from a dropped physical entry.
+    direct: bool,
     pub out: ExprOut,
     /// A bare column entry: the input column whose cell passes on.
     pub fwd: Option<i16>,
@@ -187,6 +188,13 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     // reads it: the sort hands the row on, the top keeps records; order_slot.rs `skipped`)
     let back = crate::ops::sort::topn::order_slot::skipped(gx, k, j);
     let carried = crate::ops::hashjoin::strategies::payload_fp::forwards(px.gx, k, j);
+    // A positive Var forwards the existing cell, including its owner,
+    // representation and NULL flag. A special lane or a RETURNING image
+    // may require a rewrite or a guarded late read.
+    let plain_input = !ret && srf.is_none() && fams.is_none()
+        && crate::ops::modifytable::returning::ret_write(p, j).is_none()
+        && crate::ops::kind_as::<crate::face::end::RetImages>(KindId::WriteReturning)
+            .and_then(|f| (f.0)(gx, k, j)).is_none();
     for (r, n) in list.iter().enumerate() {
         let Some(te) = n.as_target_entry() else { crate::refuse!(node, Reason::Bug { payload: "a projection entry that is not a TargetEntry" }) };
         // D531: an integral extract the group keys by its integer word (keyed/emit_group.rs `extract_word_key`) is that word
@@ -201,7 +209,17 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
         let key = fwd.is_none().then(|| crate::dict::strategies::percode_key::key_only(px, k, j, r as i16 + 1)).flatten();
         let fam = fams.as_ref().and_then(|f| f.of[r]);
         let early = srf.and_then(|d| early.iter().position(|&e| e == te.resno).map(|i| (d.functions.len() + i) as u16));
-        let ex = (!absent && fam.is_none() && early.is_none()).then(|| match key {
+        let need = !absent && fam.is_none() && early.is_none();
+        let direct = need && plain_input && !word && int_text.is_none()
+            && fwd.is_some_and(|a| a < crate::face::step::EXT_AT)
+            && te.expr.as_var().is_some_and(|v| v.varlevelsup == 0 && v.vartype == out.typid)
+            && px.site(k).is_none_or(|s| s.shreds.is_empty()
+                && !s.lanes().iter().any(|l| l.kind == KIND_CODES)
+                && (j == 0 || crate::ops::scan::pgrc::strategies::jsonb_nums::late(px, k, s) == 0));
+        if direct {
+            crate::admit::refusal::check_interrupts(node);
+        }
+        let ex = (need && !direct).then(|| match key {
             Some(coll) => crate::dict::strategies::percode_key::compile(px, k, j, te.expr, coll, node),
             None if word => crate::step::expr::compile_word(px, (k, j), te.expr, node),
             None if int_text.is_some() => crate::step::expr::compile_at(px, k, j, int_text.unwrap_or(te.expr), None, node),
@@ -210,7 +228,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
         let srf = srf.and_then(|d| d.functions.iter().position(|f| f.resno == te.resno)).map(|i| i as u16);
         let inner = crate::table::emit_group::bare(te.expr).as_var().filter(|v| v.varno == INNER_VAR && v.varlevelsup == 0).map(|v| v.varattno);
         let inner = inner.filter(|&a| carried.has(a)).map(|a| (a, false)).or_else(|| inner.filter(|&a| crate::ops::agg::strategies::dependent::forwards(px, k, j, a)).map(|a| (a, true)));
-        entries.push_in(Entry { ex, out, fwd, fam, srf, early, inner });
+        entries.push_in(Entry { ex, direct, out, fwd, fam, srf, early, inner });
     }
     // a derived group key's representative column the entries drop, carried hidden past them (resno `list.len() + 1 + i`):
     // the last op before the group (a pipeline's end, or D1071's streamed group marker), so no sink reads it
@@ -218,23 +236,23 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let relid = p.source.relation().map_or(0, |r| r.1);
     for a in crate::table::emit_group::hidden_reps(gx, k, j) {
         let Some(f) = gx.facts.att(relid, a).or_else(|| crate::ops::agg::emit_group_nocode::att(a)) else { crate::refuse!(node, Reason::Bug { payload: "a hidden representative without its attribute" }) };
-        entries.push_in(Entry { ex: None, out: ExprOut { rep: Rep::of_storage(f.typlen, f.byval), typid: f.typid, life: ExprLife::Row }, fwd: Some(a), fam: None, srf: None, early: None, inner: None });
+        entries.push_in(Entry { direct: false, ex: None, out: ExprOut { rep: Rep::of_storage(f.typlen, f.byval), typid: f.typid, life: ExprLife::Row }, fwd: Some(a), fam: None, srf: None, early: None, inner: None });
     }
     // RD-key.codeif: a constant-arm group key's image, hidden after the representatives (keyed_emit_group `image_keys`),
     // read off the key's own entry
     for (kd, e) in crate::table::emit_group::image_keys(gx, k, j) {
         let Some(d) = list.iter().position(|n| n.as_target_entry().is_some_and(|te| te.resno == kd.resno)) else { crate::refuse!(node, Reason::Bug { payload: "a constant-arm key image without its key's entry" }) };
         let ex = crate::dict::strategies::key_consts::compile(px, k, e, d as u16, node);
-        entries.push_in(Entry { ex: Some(ex), out: out_of(gx, e, node), fwd: None, fam: None, srf: None, early: None, inner: None });
+        entries.push_in(Entry { direct: false, ex: Some(ex), out: out_of(gx, e, node), fwd: None, fam: None, srf: None, early: None, inner: None });
     }
     // P1c: the path lanes the group reads over a forwarded jsonb column, hidden after the key images (strategies/jsonb_fwd.rs)
     for (a, typid) in crate::ops::scan::pgrc::strategies::jsonb_fwd::lane_cols(px, k, j) {
         let rep = if typid == types_core::TEXTOID { Rep::VarlenaPtr } else { Rep::Word { bytes: 8 } };
-        entries.push_in(Entry { ex: None, out: ExprOut { rep, typid, life: ExprLife::Row }, fwd: Some(a), fam: None, srf: None, early: None, inner: None });
+        entries.push_in(Entry { direct: false, ex: None, out: ExprOut { rep, typid, life: ExprLife::Row }, fwd: Some(a), fam: None, srf: None, early: None, inner: None });
     }
     // D3038: the octet lanes the group reads over the feed's bare columns, hidden after jsonb_fwd's (strategies/octet_lane.rs)
     for (a, typid) in crate::ops::scan::pgrc::strategies::octet_lane::lane_cols(px, k, j) {
-        entries.push_in(Entry { ex: None, out: ExprOut { rep: Rep::Word { bytes: 8 }, typid, life: ExprLife::Row }, fwd: Some(a), fam: None, srf: None, early: None, inner: None });
+        entries.push_in(Entry { direct: false, ex: None, out: ExprOut { rep: Rep::Word { bytes: 8 }, typid, life: ExprLife::Row }, fwd: Some(a), fam: None, srf: None, early: None, inner: None });
     }
     let shared = if all_plain || ret || srf.is_some() || fams.is_some() {
         PgVec::new_in(mcx)
@@ -328,6 +346,18 @@ impl Project<'_> {
                 };
                 cells.push_in(Cell { typid: e.out.typid, rep, ..*cr.cell });
                 vals.push_in((cr.val, cr.null));
+                cols.push_in(Some(at));
+                continue;
+            }
+            if e.direct {
+                // Same missing-column contract as expr::cols_of. Only a
+                // dummy relation with an empty input row supplies a NULL.
+                crate::admit::refusal::check_interrupts(self.node);
+                if !row.row.cells.is_empty() {
+                    crate::refuse!(self.node, Reason::Shape { why: ShapeWhy("a column the row does not carry") });
+                }
+                cells.push_in(Cell::of_expr(e.out, at, at, Nullable::Maybe));
+                vals.push_in((env.zero, Some(t)));
                 cols.push_in(Some(at));
                 continue;
             }
