@@ -1,3 +1,5 @@
+mod dependent;
+
 use types_error::PgResult;
 use types_nodes::nodes_enums::CmdType;
 use types_pathnodes::{
@@ -2761,7 +2763,8 @@ fn get_number_of_groups<'mcx>(
             return Ok(dnum_groups);
         }
         let clauses = run.root.processed_groupClause;
-        let group_exprs = sortgrouplist_exprs(run, clauses, target_list);
+        let mut group_exprs = sortgrouplist_exprs(run, clauses, target_list);
+        dependent::discount(run, &mut group_exprs)?;
         let (n, d) = crate::selfuncs::estimate_num_groups_estinfo(run, &group_exprs, path_rows)?;
         *used_default |= d;
         return Ok(n);
