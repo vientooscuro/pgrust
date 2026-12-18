@@ -693,7 +693,7 @@ fn match_unsorted_outer<'mcx>(
         );
     } else if nestjoin_ok && gucs::enable_material() {
         if let Some(ict) = inner_cheapest_total {
-            if can_materialize_inner(run, ict)? {
+            if can_materialize_inner(run, ict, jointype, restrictlist)? {
                 matpath = Some(create_material_path(run, innerrel, ict));
             }
         }
@@ -837,7 +837,7 @@ fn consider_parallel_nestloop<'mcx>(
         && gucs::enable_material()
         && run.root.path(inner_cheapest_total).base().parallel_safe
         && !path_param_by_rel(run, inner_cheapest_total, outerrel)
-        && can_materialize_inner(run, inner_cheapest_total)?
+        && can_materialize_inner(run, inner_cheapest_total, jointype, restrictlist)?
     {
         matpath = Some(create_material_path(run, innerrel, inner_cheapest_total));
     }
@@ -930,7 +930,12 @@ fn consider_parallel_mergejoin<'mcx>(
 // A bitmap scan keyed by a parent query must be rebound on a lateral
 // rescan. Gravity cannot replay its optional nest-loop spool (D1108).
 // The parent has already collected plan_params while planning this child.
-fn can_materialize_inner(run: &mut PlannerRun<'_>, inner: PathId) -> PgResult<bool> {
+fn can_materialize_inner(
+    run: &mut PlannerRun<'_>,
+    inner: PathId,
+    jointype: u32,
+    restrict: &[RinfoId],
+) -> PgResult<bool> {
     use types_nodes::primnodes::ParamKind;
     use types_pathnodes::PathNode;
 
@@ -938,13 +943,19 @@ fn can_materialize_inner(run: &mut PlannerRun<'_>, inner: PathId) -> PgResult<bo
     if exec_materializes_output(root.path(inner).base().pathtype) {
         return Ok(false);
     }
-    let PathNode::BitmapHeapPath(bitmap) = root.path(inner) else {
-        return Ok(true);
-    };
-    if run.suspended_roots.is_empty() || bitmap.path.param_info.is_some() {
+    if run.suspended_roots.is_empty() || root.path(inner).base().param_info.is_some() {
         return Ok(true);
     }
-    let Some(PathNode::IndexPath(index)) = bitmap.bitmapqual.map(|id| root.path(id)) else {
+    // D1107: like the bitmap case, an index probe inside the nested
+    // lookup changes with the lateral key. Material cannot replay it.
+    let lookup = match root.path(inner) {
+        PathNode::BitmapHeapPath(bitmap) => bitmap.bitmapqual,
+        PathNode::NestPath(n) if jointype == types_pathnodes::JOIN_ANTI
+            && root.hasPseudoConstantQuals && restrict.iter().any(|&r| root.rinfo(r).pseudoconstant)
+            && nested_index_probe(root, inner) => n.jpath.outerjoinpath,
+        _ => return Ok(true),
+    };
+    let Some(PathNode::IndexPath(index)) = lookup.map(|id| root.path(id)) else {
         return Ok(true);
     };
     let bound = index
@@ -963,8 +974,32 @@ fn can_materialize_inner(run: &mut PlannerRun<'_>, inner: PathId) -> PgResult<bo
                     })
             })
         });
-    let rel = bitmap.path.parent;
-    if !bound || reltarget_contains_volatile(run, rel)? {
+    let rel = root.path(inner).base().parent;
+    if !bound || material_input_volatile(run, rel)? {
+        return Ok(true);
+    }
+    if let PathNode::NestPath(n) = run.root.path(inner) {
+        let leaves = [n.jpath.outerjoinpath.unwrap(), n.jpath.innerjoinpath.unwrap()];
+        let quals = n.jpath.joinrestrictinfo.len();
+        for leaf in leaves {
+            let rel = run.root.path(leaf).base().parent;
+            if material_input_volatile(run, rel)? {
+                return Ok(true);
+            }
+        }
+        for i in 0..quals {
+            let PathNode::NestPath(n) = run.root.path(inner) else { unreachable!() };
+            let rid = n.jpath.joinrestrictinfo[i];
+            if crate::pushdown::rinfo_contains_volatile(run, rid)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn material_input_volatile(run: &mut PlannerRun<'_>, rel: RelId) -> PgResult<bool> {
+    if reltarget_contains_volatile(run, rel)? {
         return Ok(true);
     }
     for i in 0..run.root.rel(rel).baserestrictinfo.len() {
@@ -1208,6 +1243,9 @@ fn get_memoize_path<'mcx>(
     else {
         return Ok(None);
     };
+    if !run.root.rel(innerrel).lateral_vars.is_empty() && gated_anti_append(run, inner_path) {
+        return Ok(None);
+    }
     let calls = run.root.path(outer_path).base().rows;
     Ok(Some(create_memoize_path(
         run,
@@ -1892,6 +1930,27 @@ fn init_probe_has_mirror(run: &PlannerRun<'_>, joinrel: RelId, outer: PathId, in
     })
 }
 
+fn nested_index_probe(root: &types_pathnodes::PlannerInfo<'_>, path: PathId) -> bool {
+    use types_pathnodes::PathNode;
+    let PathNode::NestPath(probe) = root.path(path) else { return false };
+    let scan = |p: Option<PathId>| matches!(p.map(|id| root.path(id)),
+        Some(PathNode::IndexPath(_) | PathNode::BitmapHeapPath(_)));
+    probe.jpath.jointype == JOIN_INNER && scan(probe.jpath.outerjoinpath) && scan(probe.jpath.innerjoinpath)
+}
+
+// D2015: the gated anti join can stream as a lateral union arm, but
+// Memoize cannot retain the union with a nested hash build in an arm.
+fn gated_anti_append(run: &PlannerRun<'_>, inner: PathId) -> bool {
+    use types_pathnodes::PathNode;
+    let Some((root, PathNode::AppendPath(append))) = probe_input(run, &run.root, inner) else { return false };
+    append.subpaths.iter().any(|&arm| {
+        let Some((r, PathNode::HashPath(h))) = probe_input(run, root, arm) else { return false };
+        h.jpath.jointype == types_pathnodes::JOIN_ANTI && r.hasPseudoConstantQuals
+            && h.jpath.joinrestrictinfo.iter().any(|&rid| r.rinfo(rid).pseudoconstant)
+            && h.jpath.innerjoinpath.is_some_and(|p| nested_index_probe(r, p))
+    })
+}
+
 // D2129: a one-time filter can skip the entire correlated anti join.
 // A RIGHT ANTI drain would spool the nested index probes before that
 // filter. Keep an enabled forward path with the same inputs and gate.
@@ -1911,12 +1970,7 @@ fn gated_anti_has_mirror(
         return false;
     }
     let PathNode::Path(build) = root.path(inner) else { return false };
-    let PathNode::NestPath(probe) = root.path(outer) else { return false };
-    let scan = |p: Option<PathId>| matches!(p.map(|id| root.path(id)),
-        Some(PathNode::IndexPath(_) | PathNode::BitmapHeapPath(_)));
-    if build.pathtype != tag16(NodeTag::T_SeqScan) || probe.jpath.jointype != JOIN_INNER
-        || !scan(probe.jpath.outerjoinpath) || !scan(probe.jpath.innerjoinpath)
-    {
+    if build.pathtype != tag16(NodeTag::T_SeqScan) || !nested_index_probe(root, outer) {
         return false;
     }
     root.rel(joinrel).pathlist.iter().any(|&id| {

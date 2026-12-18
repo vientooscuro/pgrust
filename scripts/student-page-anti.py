@@ -79,6 +79,17 @@ def check(db):
         db.execute("rollback to savepoint allow_error")
     else:
         raise AssertionError("the true gate hid a matching division by zero")
+    # Repeated outer keys make Memoize attractive above the union.
+    # A more selective visit lookup may also invite an inner Material.
+    db.execute("update visit set stamp=null where (child_id/4)%3=0 and stamp is not null")
+    db.execute("analyze visit")
+    db.execute("analyze parent")
+    for memo in (True, False):
+        db.execute("set local enable_memoize=" + ("on" if memo else "off"))
+        for bitmap in (True, False):
+            db.execute("set local enable_bitmapscan=" + ("on" if bitmap else "off"))
+            sql = q.format(gate="p.id%4<>0 and ")
+            assert db.execute(sql).fetchall() == expected(True)
     db.execute("rollback")
 
 
