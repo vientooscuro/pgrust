@@ -38,7 +38,7 @@ pub struct ExecSlot {
     /// D3547: a named portal's SELECT (its bit in `Backend::named_home` while it is at its level): sent away before another
     /// statement runs at that level (`send_away`), so a statement nested in that one may FETCH, MOVE or CLOSE it.
     pub(super) named: bool,
-    /// The wire node is prepared for this run's program and formats (`step_slot`: at the run's first protocol Execute).
+    /// Describe or Execute has prepared this Bind's program and result formats.
     pub(super) wired: bool,
 }
 
@@ -97,6 +97,16 @@ impl ExecSlot {
         self.knulls.clear();
         self.knulls.resize(len, 0); // alloc: Exec charged self.held
         self.refit();
+    }
+
+    fn describe(&mut self, portal: &Portal<'static>, a: &Admitted) -> PgResult<bool> {
+        if !emits_rows(a.cmd, a.out_natts) {
+            return Ok(false); // a write portal without RETURNING has no tupDesc; tcop sends NoData
+        }
+        self.wire.prepare_portal(&a.program, portal)?;
+        self.wire.send_rowdesc()?;
+        self.wired = true;
+        Ok(true)
     }
 
     pub(super) fn active(&self) -> bool {
@@ -487,6 +497,7 @@ fn bind_owned(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamLi
         slot.live = true;
         slot.pins.begin_owner();
         slot.ended = false;
+        slot.wired = false;
         slot.cid = held.as_ref().map_or(0, |h| h.1);
         slot.pins.snap = held.map(|h| h.0);
         slot.pins.held = rels;
@@ -532,11 +543,7 @@ pub fn describe(portal: &Portal<'static>) -> PgResult<bool> {
     if super::point::is_point(token) {
         return Ok(false);
     }
-    let formats: Vec<i16> = {
-        let p = portal.borrow();
-        p.formats.iter().copied().collect() // alloc: Cold
-    };
-    if let Some(r) = describe_away(token, &formats) {
+    if let Some(r) = describe_away(token, portal) {
         return r;
     }
     let _stepping = Stepping::set(token);
@@ -545,13 +552,7 @@ pub fn describe(portal: &Portal<'static>) -> PgResult<bool> {
         let Backend { execs, plans, .. } = b;
         let slot = execs[idx].as_mut().expect("slot");
         let a = plans[slot.plan].as_ref().expect("admitted").served.as_ref();
-        if !emits_rows(a.cmd, a.out_natts) {
-            return Ok(false); // a write portal without RETURNING has no tupDesc; tcop sends NoData
-        }
-        let fmts = if formats.is_empty() { None } else { Some(&formats[..]) };
-        slot.wire.prepare(&a.program, fmts)?;
-        slot.wire.send_rowdesc()?;
-        Ok(true)
+        slot.describe(portal, a)
     });
     r.unwrap_or(Ok(false))
 }
@@ -724,19 +725,9 @@ pub(super) fn put_away(w: Away) {
 }
 
 /// D3547: Describe of an away portal (no run: the slot's wire node only).
-fn describe_away(token: u64, formats: &[i16]) -> Option<PgResult<bool>> {
+fn describe_away(token: u64, portal: &Portal<'static>) -> Option<PgResult<bool>> {
     let (mut w, k) = take_away(token)?;
-    let r = (|| -> PgResult<bool> {
-        let a = &*w.a;
-        if !emits_rows(a.cmd, a.out_natts) {
-            return Ok(false); // a write portal without RETURNING has no tupDesc; tcop sends NoData
-        }
-        let fmts = if formats.is_empty() { None } else { Some(formats) };
-        let slot = &mut w.slots[k].1;
-        slot.wire.prepare(&a.program, fmts)?;
-        slot.wire.send_rowdesc()?;
-        Ok(true)
-    })();
+    let r = w.slots[k].1.describe(portal, &w.a);
     put_away(w);
     Some(r)
 }

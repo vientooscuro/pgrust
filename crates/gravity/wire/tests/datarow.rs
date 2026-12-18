@@ -25,6 +25,7 @@ use types_tuple::{CompactAttribute, FormData_pg_attribute, NameData, TupleDescDa
 struct Counting;
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATION_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static TRACKED: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -467,7 +468,44 @@ fn completion_carries_the_tag_and_the_count() {
 }
 
 #[test]
+fn portal_formats_reuse_the_wire_without_allocating_or_retaining_the_portal() {
+    let _guard = ALLOCATION_TEST.lock().unwrap();
+    install();
+    let ctx = MemoryContext::new("wire-test");
+    let mcx = ctx.mcx();
+    let p = Arc::new(program());
+    let mut node = WireNode::new();
+    for formats in [&[1i16, 0, 1][..], &[], &[0, 0, 0], &[1, 0, 1]] {
+        let portal = make_portal(mcx, formats);
+        node.prepare_portal(&p, &portal).unwrap();
+        TRACKED.store(token(), Ordering::Relaxed);
+        let before = ALLOCS.load(Ordering::Relaxed);
+        let result = node.prepare_portal(&p, &portal);
+        let count = ALLOCS.load(Ordering::Relaxed) - before;
+        TRACKED.store(0, Ordering::Relaxed);
+        result.unwrap();
+        assert_eq!(count, 0, "warm prepare for {formats:?}");
+        drop(portal);
+        node.send_rowdesc().unwrap();
+        let actual = take_sent();
+        let codes = if formats.is_empty() { &[0, 0, 0] } else { formats };
+        assert_eq!(actual, &printtup_bytes(mcx, codes)[..1]);
+        node.prepare_portal_cols(&p.out, &make_portal(mcx, formats)).unwrap();
+        node.send_rowdesc().unwrap();
+        assert_eq!(take_sent(), actual);
+    }
+    let invalid = make_portal(mcx, &[0, 2, 0]);
+    let error = node.prepare_portal(&p, &invalid).unwrap_err();
+    assert_eq!(error.sqlstate(), types_error::ERRCODE_INVALID_PARAMETER_VALUE);
+    assert_eq!(error.message(), "unsupported format code: 2");
+    node.prepare_portal(&p, &make_portal(mcx, &[])).unwrap();
+    node.send_rowdesc().unwrap();
+    assert_eq!(take_sent(), &printtup_bytes(mcx, &[0, 0, 0])[..1]);
+}
+
+#[test]
 fn ten_thousand_text_rows_allocate_nothing() {
+    let _guard = ALLOCATION_TEST.lock().unwrap();
     install();
     CONVERT.with(|c| c.set(false));
     let cols = [OutCol::new("a", INT4OID, -1, 4, true), OutCol::new("b", INT4OID, -1, 4, true)];

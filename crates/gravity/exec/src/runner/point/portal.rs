@@ -392,14 +392,8 @@ pub(in crate::runner) fn step(portal: &Portal<'static>, token: u64, max_rows: i6
 /// per row, the row projected from the scan's slot (`select::project`), ExecutePlan's count checked after each row sent,
 /// before the next fetch.
 fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i64, run: Mcx<'_>, wire: &mut gravity_wire::WireNode) -> PgResult<(u64, bool, bool)> {
-    let mut formats: PgVec<'_, i16> = PgVec::new_in(run);
-    {
-        let p = portal.borrow();
-        formats.try_reserve_exact(p.formats.len()).map_err(|_| run.oom(p.formats.len() * 2))?;
-        formats.extend_from_slice(&p.formats);
-    }
     state.with_mut_mcx(|mcx, b| {
-        wire.prepare_cols(&b.cols, (!formats.is_empty()).then_some(&formats[..]))?;
+        wire.prepare_portal_cols(&b.cols, portal)?;
         wire.reset();
         let n = b.cols.len();
         let mut values: PgVec<'_, u64> = PgVec::new_in(run);
@@ -448,14 +442,8 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
 
 /// S1x's Execute over a kept probe (pkeep.rs): `project`'s probe arm, the fetches in the probe's exec context.
 fn project_kept(portal: &Portal<'static>, lent: &mut pkeep::Lent, tlist: &'static NodeList<'static>, max_rows: i64, run: Mcx<'_>, wire: &mut gravity_wire::WireNode) -> PgResult<(u64, bool, bool)> {
-    let mut formats: PgVec<'_, i16> = PgVec::new_in(run);
-    {
-        let p = portal.borrow();
-        formats.try_reserve_exact(p.formats.len()).map_err(|_| run.oom(p.formats.len() * 2))?;
-        formats.extend_from_slice(&p.formats);
-    }
     lent.with_probe(|pr| {
-        wire.prepare_cols(&pr.cols, (!formats.is_empty()).then_some(&formats[..]))?;
+        wire.prepare_portal_cols(&pr.cols, portal)?;
         wire.reset();
         let n = pr.cols.len();
         let mut values: PgVec<'_, u64> = PgVec::new_in(run);

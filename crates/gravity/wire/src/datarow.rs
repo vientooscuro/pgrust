@@ -57,6 +57,13 @@ impl Formats {
         Ok(Formats { binary, natts })
     }
 
+    // PortalSetResultFormat expands Bind's codes to one per column. Keep only
+    // their bits and release the borrow before calling any catalog hooks.
+    fn of_portal(out: &[OutCol], portal: &types_portal::Portal<'_>) -> PgResult<Formats> {
+        let p = portal.borrow();
+        Self::of(out, (!p.formats.is_empty()).then_some(&p.formats[..]))
+    }
+
     fn get(&self, i: usize) -> i16 {
         ((self.binary[i / 64] >> (i % 64)) & 1) as i16
     }
@@ -441,7 +448,15 @@ impl WireNode {
     }
 
     pub fn prepare(&mut self, program: &Arc<Program>, formats: Option<&[i16]>) -> PgResult<()> {
-        let key = (program.key, Formats::of(&program.out, formats)?);
+        self.prepare_formats(program, Formats::of(&program.out, formats)?)
+    }
+
+    pub fn prepare_portal(&mut self, program: &Arc<Program>, portal: &types_portal::Portal<'_>) -> PgResult<()> {
+        self.prepare_formats(program, Formats::of_portal(&program.out, portal)?)
+    }
+
+    fn prepare_formats(&mut self, program: &Arc<Program>, formats: Formats) -> PgResult<()> {
+        let key = (program.key, formats);
         if self.prepared == Some(key) && self.cols.is_none() {
             return Ok(());
         }
@@ -453,7 +468,15 @@ impl WireNode {
 
     /// `prepare` for an out row no program carries (runner point.rs); kept while the next row's columns and formats match.
     pub fn prepare_cols(&mut self, cols: &[OutCol], formats: Option<&[i16]>) -> PgResult<()> {
-        let key = (ContentKey(0), Formats::of(cols, formats)?);
+        self.prepare_col_formats(cols, Formats::of(cols, formats)?)
+    }
+
+    pub fn prepare_portal_cols(&mut self, cols: &[OutCol], portal: &types_portal::Portal<'_>) -> PgResult<()> {
+        self.prepare_col_formats(cols, Formats::of_portal(cols, portal)?)
+    }
+
+    fn prepare_col_formats(&mut self, cols: &[OutCol], formats: Formats) -> PgResult<()> {
+        let key = (ContentKey(0), formats);
         if self.prepared == Some(key) && self.program.is_none() && self.cols.as_deref() == Some(cols) {
             return Ok(());
         }

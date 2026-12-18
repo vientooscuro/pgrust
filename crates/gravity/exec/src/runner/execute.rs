@@ -47,19 +47,19 @@ fn step(portal: &Portal<'static>, max_rows: i64, receiver: &mut DestReceiver<'_>
     if super::point::is_point(token) {
         return super::point::portal::step(portal, token, max_rows);
     }
-    let (formats, params, owner): (Vec<i16>, ParamListHandle, types_resowner::ResourceOwner) = {
+    let (params, owner) = {
         let p = portal.borrow();
-        (p.formats.iter().copied().collect(), p.portalParams, p.resowner) // alloc: Cold
+        (p.portalParams, p.resowner)
     };
     // D3547: a named portal a statement's start sent away (`send_away`) runs from there
     if let Some((w, k)) = take_away(token) {
-        return step_away(portal, w, k, &formats, params, owner, max_rows, receiver);
+        return step_away(portal, w, k, params, owner, max_rows, receiver);
     }
     // D3547: the portal's own message borrows the level: its `send_away` leaves this portal at home
     let _stepping = Stepping::set(token);
     let r = crate::with_backend(|b| -> PgResult<Option<Option<QueryCompletion>>> {
         let Some(idx) = slot_of(b, token) else { return Ok(None) };
-        step_slot(b, At::Home(idx), true, portal, &formats, params, owner, max_rows, receiver)
+        step_slot(b, At::Home(idx), true, portal, params, owner, max_rows, receiver)
     });
     match r {
         Some(v) => v,
@@ -72,12 +72,12 @@ fn step(portal: &Portal<'static>, max_rows: i64, receiver: &mut DestReceiver<'_>
 /// a busy level (D2355), refused by name when the statement holding the home level runs inside this program's host state
 /// (`host_busy`). Away from its home the run opens under no key and its Node is torn down at its end (`release_run`).
 #[allow(clippy::too_many_arguments)]
-fn step_away(portal: &Portal<'static>, mut w: Away, k: usize, formats: &[i16], params: ParamListHandle, owner: types_resowner::ResourceOwner, max_rows: i64, receiver: &mut DestReceiver<'_>) -> PgResult<Option<Option<QueryCompletion>>> {
+fn step_away(portal: &Portal<'static>, mut w: Away, k: usize, params: ParamListHandle, owner: types_resowner::ResourceOwner, max_rows: i64, receiver: &mut DestReceiver<'_>) -> PgResult<Option<Option<QueryCompletion>>> {
     let home = w.home;
     let hosted = host_busy(&w.a);
     let r = crate::admit::reentry::enter(Some(crate::admit::reentry::built), Some(home), hosted, |b, depth| {
         let Away { slots, a, .. } = &mut w;
-        step_slot(b, At::Away(&mut slots[k].1, &mut **a), depth == home, portal, formats, params, owner, max_rows, receiver)
+        step_slot(b, At::Away(&mut slots[k].1, &mut **a), depth == home, portal, params, owner, max_rows, receiver)
     });
     put_away(w);
     match r {
@@ -99,7 +99,7 @@ enum At<'w> {
 /// no key and its Node is torn down at its end (D2190: a Node built over a lent admission is never parked at another
 /// level). The run's census, when it ends, is noted at `b`.
 #[allow(clippy::too_many_arguments)]
-fn step_slot(b: &mut Backend, at: At<'_>, home: bool, portal: &Portal<'static>, formats: &[i16], params: ParamListHandle, owner: types_resowner::ResourceOwner, max_rows: i64, receiver: &mut DestReceiver<'_>) -> PgResult<Option<Option<QueryCompletion>>> {
+fn step_slot(b: &mut Backend, at: At<'_>, home: bool, portal: &Portal<'static>, params: ParamListHandle, owner: types_resowner::ResourceOwner, max_rows: i64, receiver: &mut DestReceiver<'_>) -> PgResult<Option<Option<QueryCompletion>>> {
     let amcx = b.admit_mcx();
     let Backend { entry, execs, plans, .. } = &mut *b;
     let (slot, a): (&mut ExecSlot, Option<&mut Admitted>) = match at {
@@ -126,7 +126,6 @@ fn step_slot(b: &mut Backend, at: At<'_>, home: bool, portal: &Portal<'static>, 
     // D4131: the PL state before the open and the step, for what a dropped held error's callee leaves (below)
     let start = PlState::now();
     let remote = matches!(receiver.mydest(), CommandDest::Remote | CommandDest::RemoteExecute | CommandDest::RemoteSimple);
-    let fmts = if formats.is_empty() { None } else { Some(formats) };
     if !slot.active() {
         if a.eval_at_execute {
             // the words evaluated per execution (a volatile word) run under the portal's snapshot, pushed for them as
@@ -166,7 +165,6 @@ fn step_slot(b: &mut Backend, at: At<'_>, home: bool, portal: &Portal<'static>, 
             slot.pins.run = Some(PullAdapter::new_on(a.program.out.len(), a.program.layout.out_rows as usize, session));
             slot.run_natts = a.program.out.len();
         }
-        slot.wired = false;
         if a.graph.as_ref().is_some_and(|g| !g.inits.is_empty()) {
             let snap = slot.pins.snap.clone().expect("registered");
             snapmgr::PushActiveSnapshot(&snap)?;
@@ -204,10 +202,10 @@ fn step_slot(b: &mut Backend, at: At<'_>, home: bool, portal: &Portal<'static>, 
         }
         crate::phases::mark("open");
     }
-    // the wire is prepared at the first protocol Execute of the run: a run a FETCH opened (D2085's SQL FETCH; D3547: a
-    // PL/pgSQL FETCH of a portal sent away, before its first Execute) sent its rows to that statement's receiver
+    // Formats are fixed by Bind. Describe may have prepared them already,
+    // but an earlier SQL or PL/pgSQL FETCH used its own receiver (D2085, D3547).
     if remote && !slot.wired && emits_rows(slot.cmd, slot.out_natts) {
-        slot.wire.prepare(&a.program, fmts)?;
+        slot.wire.prepare_portal(&a.program, portal)?;
         slot.wired = true;
     }
     let mechs = (a.program.key.0, a.program.used); // MECHCORPUS: the mechanisms line's key and record, read before the run
