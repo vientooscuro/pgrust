@@ -2512,8 +2512,9 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
     let scope = arena.scope(); // D2487: reset on an unwind too
     let plan_root = b.admit_root();
     let pcx = plan::PlanScope::new(&plan_root);
-    // D4600 (`lean`): the admission's clock is its report lines' only reader (0 us where it was not read)
-    let t0 = (!lean || b.reporting()).then(Instant::now);
+    // D4600: lean admissions need a total only for diagnostics.
+    let phases = crate::phases::on();
+    let t0 = (!lean || b.reporting() || phases).then(Instant::now);
     // the root reader's kind (a named cursor's portal: each FETCH takes a counted part; D2926: the unnamed portal's counted
     // start), for the families' stop roads
     let partial = entry::partial_reader(pstmt);
@@ -2618,6 +2619,11 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
     drop(scope);
     let r = r?;
     stack_met(stack0, r.is_ok())?;
+    if phases {
+        if let Ok(t) = &r {
+            admission_phases(t, t0.map_or(0, us));
+        }
+    }
     if b.reporting() {
         match &r {
             Ok(t) => {
@@ -2643,6 +2649,16 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
         a.roads = roads;
     }
     Ok(r.map(|_| ()))
+}
+
+// Keep PHASES numeric. The full report also includes the query text.
+#[cold]
+#[inline(never)]
+fn admission_phases(t: &Timing, total: u64) {
+    eprintln!(
+        "PHASES admit us: decompose={} lookup={} lower={} backend={} total={} hit={} front={} shared={} ir_bytes={}",
+        t.decompose, t.key, t.lower, t.backend, total, u8::from(t.hit), u8::from(t.front), u8::from(t.shared), t.ir_bytes
+    );
 }
 
 /// D3360: an admission that did not serve and met PostgreSQL's stack depth limit beneath it (a walk's check_stack_depth the
