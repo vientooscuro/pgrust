@@ -61,11 +61,10 @@ impl PullBuffer {
         PullBuffer { values, isnull, region_charge: None, region: Vec::new(), byref: Vec::new(), natts, cap: cap_rows, count: 0, cursor: 0 } // alloc: Exec
     }
 
-    /// Sized for `program` (once per open): room for one block's region, the by-reference columns marked.
+    /// Mark the by-reference columns. A short result may use only a few bytes
+    /// of the planned region, so grow the copy only when a block arrives.
     fn arm(&mut self, program: &Program) {
-        self.region.clear();
-        self.region.reserve(program.out_region as usize); // alloc: Exec
-        self.charge_region();
+        self.reset();
         self.byref.clear();
         self.byref.extend(program.out.iter().map(|c| !c.typbyval)); // alloc: Exec
     }
@@ -141,8 +140,18 @@ impl Sink for PullBuffer {
         self.isnull[at..at + batch.rows * n].copy_from_slice(batch.isnull);
         if !batch.region.is_empty() {
             let base = self.region.len();
-            self.region.extend_from_slice(batch.region); // alloc: Exec (past the reserved block)
+            let old = self.region.as_ptr() as u64;
+            let needed = base + batch.region.len();
+            if needed > self.region.capacity() && needed <= REGION_KEEP {
+                // Default growth can overshoot REGION_KEEP and discard a reusable block at end_run.
+                self.region.reserve_exact(needed.next_power_of_two().min(REGION_KEEP) - base); // alloc: Exec charged below
+            }
+            self.region.extend_from_slice(batch.region); // alloc: Exec charged by charge_region
             self.charge_region();
+            // A second push may move the bytes referenced by earlier rows.
+            if base != 0 && old != self.region.as_ptr() as u64 {
+                relocate(&mut self.values[..at], &self.isnull[..at], &self.byref, (old, base), self.region.as_ptr());
+            }
             let to = self.region[base..].as_ptr();
             relocate(&mut self.values[at..at + batch.rows * n], &self.isnull[at..at + batch.rows * n], &self.byref, (batch.region.as_ptr() as u64, batch.region.len()), to);
         }
@@ -155,10 +164,15 @@ impl Sink for PullBuffer {
 /// into its copy at `to`: the same offset. A datum outside `from` (a dictionary image, statement-stable) stays.
 pub fn relocate(values: &mut [Datum], isnull: &[u8], byref: &[bool], from: (u64, usize), to: *const u8) {
     let (lo, hi) = (from.0, from.0 + from.1 as u64);
-    let n = byref.len().max(1);
-    for (i, v) in values.iter_mut().enumerate() {
-        if byref.get(i % n).copied().unwrap_or(false) && isnull[i] == 0 && *v >= lo && *v < hi {
-            *v = to as u64 + (*v - lo);
+    if byref.is_empty() {
+        return;
+    }
+    for (r, row) in values.chunks_mut(byref.len()).enumerate() {
+        let base = r * byref.len();
+        for (i, (v, &reference)) in row.iter_mut().zip(byref).enumerate() {
+            if reference && isnull[base + i] == 0 && *v >= lo && *v < hi {
+                *v = to as u64 + (*v - lo);
+            }
         }
     }
 }
@@ -214,7 +228,6 @@ impl<'a> PullAdapter<'a> {
                 self.exec = Some(exec);
                 self.locked.clear();
                 self.buf.arm(program);
-                self.buf.reset();
                 self.entries = 0;
                 self.started = false;
                 self.stepwise = false;
@@ -496,4 +509,27 @@ pub fn exists_cell(program: &Program, p: usize) -> bool {
 /// LockRows: PG locks a row per pull, so a FETCH n locks n rows, none ahead): a pull runs no row ahead of its count.
 pub fn pull_exact(program: &Program) -> bool {
     program.write.lock != gravity_program::LockKind::None || program.v4.as_ref().is_some_and(|d| d.pull_exact)
+}
+
+#[test]
+fn pull_region_tracks_actual_payload_and_keeps_earlier_references() {
+    use gravity_program::{Code, Layout, OutCol, WritePlan};
+    extern "C-unwind" fn noop(_: *mut gravity_abi::Ctx) -> i64 { 0 }
+    let layout = Layout { nsites: 0, out_natts: 2, out_rows: 1024, scratch_bytes: 0, exec_bytes: 0 };
+    let cols = [OutCol::new("s", 25, -1, -1, false), OutCol::new("n", 20, -1, 8, true)];
+    let program = Program::new(layout, &[], &cols, WritePlan::SELECT, Code::hand(noop)).with_out_region(65536);
+    let mut buf = PullBuffer::new(2, 1024);
+    buf.arm(&program);
+    assert_eq!(buf.region_capacity(), 0);
+    let small = b"abc";
+    let p = small.as_ptr() as Datum + 1;
+    buf.push(BorrowedBatch { natts: 2, rows: 2, values: &[p, p, p, p], isnull: &[0, 0, 1, 0], region: small }).unwrap();
+    assert!(buf.region_capacity() <= REGION_KEEP);
+    let big = vec![b'x'; REGION_KEEP * 2];
+    let q = big.as_ptr() as Datum + 1;
+    buf.push(BorrowedBatch { natts: 2, rows: 1, values: &[q, q], isnull: &[0, 0], region: &big }).unwrap();
+    let first = buf.region.as_ptr() as Datum + 1;
+    assert_eq!(buf.values[..6], [first, p, p, p, first + 3, q]);
+    buf.end_run();
+    assert_eq!(buf.region_capacity(), 0);
 }

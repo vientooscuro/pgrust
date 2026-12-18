@@ -336,4 +336,10 @@ fn a_run_over_region_keep_leaves_no_region_behind() {
         buf.end_run();
         assert_eq!(buf.region_capacity(), kept, "the next runs reuse the kept region");
     }
+    // Amortized growth must not push an in-budget block past the retention limit.
+    for size in [9 * 1024, 12 * 1024] {
+        push(&mut buf, &vec![b'z'; size]);
+        buf.end_run();
+        assert!(buf.region_capacity() >= size && buf.region_capacity() <= gravity_driver::pull::REGION_KEEP);
+    }
 }
