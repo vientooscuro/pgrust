@@ -164,6 +164,29 @@ pub(super) fn empty_array(value: datum::Datum, element: u32) -> bool {
     }
 }
 
+pub(super) fn empty_jsonb_array(value: datum::Datum) -> bool {
+    use types_tuple::varatt;
+    // jsonb.h: the root of [] has only the array flag, no count or entries.
+    const JB_FARRAY: u32 = 0x4000_0000;
+    let p = value.as_u64() as *const u8;
+    // SAFETY: the live SPI slot contains non-null JSONB. Read a single
+    // header word only if the entire inline payload is exactly four bytes.
+    unsafe {
+        if p.is_null() || varatt::varatt_is_1b_e(p) {
+            return false;
+        }
+        let offset = if varatt::varatt_is_1b(p) {
+            1
+        } else if varatt::varatt_is_4b_u(p) {
+            4
+        } else {
+            return false;
+        };
+        varatt::varsize_any(p) == offset + 4
+            && p.add(offset).cast::<u32>().read_unaligned() == JB_FARRAY
+    }
+}
+
 /// Retrieve a named composite from a one-element array. The SPI parameter
 /// owns both a flat image and any expanded element until the row is sent.
 pub(super) fn single_composite(value: datum::Datum, element: u32) -> Option<datum::Datum> {

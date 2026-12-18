@@ -435,6 +435,15 @@ impl Serve {
         let amcx = b.admit_mcx();
         self.via = if depth > 0 { VIA_NESTED } else if self.rearmed { VIA_REARMED } else { VIA };
         if !self.run.is_open() {
+            // SPI startup has installed the tuple descriptor. Preserve the
+            // ordinary zero-row fetch and completion for the PL loop target.
+            if self.named_cursor && count > 0 && !instrumented && !rewindable && self.sent == 0
+                && self.cmd == Cmd::Select && matches!(*dest, DestReceiver::SpiPrintTup)
+                && self.report.is_none() && !b.reporting()
+                && self.a.pstmt.is_some_and(|ps| gravity_hosts::ops::srf::recordset::empty(ps, params)) {
+                self.es_processed = 0;
+                return self.complete_step(b, false, false);
+            }
             if count == 0 && !instrumented && !rewindable && matches!(*dest, DestReceiver::SpiPrintTup)
                 && self.empty_unnest(b, params, dest)? {
                 return Ok(());
