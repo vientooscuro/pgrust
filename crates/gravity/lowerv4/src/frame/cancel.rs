@@ -61,7 +61,9 @@ pub fn header(b: &mut FunctionBuilder<'_>, ctx: Value, l_cancel: Block, params: 
 pub fn verify(f: &Function, bounded: &[Block], mcx: Mcx<'_>) -> Result<(), Block> {
     let Some(&ctx) = f.blocks.get(f.entry.index()).and_then(|e| e.params.first()) else { return Ok(()) };
     let n = f.blocks.len();
-    let succ: PgVec<'_, PgVec<'_, usize>> = f.blocks.iter().map(|b| b.term.edges().map(|e| e.target.index()).collect_in(mcx)).collect_in(mcx);
+    // The terminator already owns its edges in DFS order. Index the switch's case slice
+    // through `nth` instead of allocating a second successor list per block.
+    let succ = |v: usize, i: usize| f.blocks[v].term.edges().nth(i).map(|e| e.target.index());
     let mut is_bounded = mcx::pg_vec![in mcx; false; n];
     for h in bounded {
         if let Some(x) = is_bounded.get_mut(h.index()) {
@@ -89,15 +91,16 @@ pub fn verify(f: &Function, bounded: &[Block], mcx: Mcx<'_>) -> Result<(), Block
 
 /// A depth-first walk from each of `roots` over the blocks `open` admits by the edges `edge` admits; `back(v, w)` at each
 /// edge to a block on the walk's stack, the walk ending (with `w`) when it returns true. `seen`: 1 on the stack, 2 done.
-fn walk<S: core::ops::Deref<Target = [usize]>>(succ: &[S], roots: core::ops::Range<usize>, open: &dyn Fn(usize) -> bool, edge: &dyn Fn(usize, usize) -> bool, back: &mut dyn FnMut(usize, usize) -> bool, seen: &mut [u8], mcx: Mcx<'_>) -> Option<usize> {
+fn walk(succ: &impl Fn(usize, usize) -> Option<usize>, roots: core::ops::Range<usize>, open: &dyn Fn(usize) -> bool, edge: &dyn Fn(usize, usize) -> bool, back: &mut dyn FnMut(usize, usize) -> bool, seen: &mut [u8], mcx: Mcx<'_>) -> Option<usize> {
+    let mut stack = PgVec::new_in(mcx);
     for root in roots {
         if !open(root) || seen[root] != 0 {
             continue;
         }
         seen[root] = 1;
-        let mut stack = mcx::pg_vec![in mcx; (root, 0usize)];
+        stack.push_in((root, 0usize));
         while let Some(&mut (v, ref mut i)) = stack.last_mut() {
-            let Some(&w) = succ[v].get(*i) else {
+            let Some(w) = succ(v, *i) else {
                 seen[v] = 2;
                 stack.pop();
                 continue;
@@ -193,7 +196,11 @@ mod tests {
                         let c = b.icmp(IntCond::Eq, v, zero);
                         b.cond_br(c, (ls[*t], &[]), (ls[*e], &[]));
                     }
-                    _ => unreachable!("two successors at most"),
+                    targets => {
+                        let v = b.load(Type::I64, ctx, 8);
+                        let (&default, cases) = targets.split_last().unwrap();
+                        b.switch(v, cases.iter().enumerate().map(|(i, &k)| (i as u64, ls[k], [])), (ls[default], &[]));
+                    }
                 }
             }
             b.switch_to(l_cancel);
@@ -208,6 +215,7 @@ mod tests {
         let Some(&ctx) = f.blocks.get(f.entry.index()).and_then(|e| e.params.first()) else { return Ok(()) };
         let n = f.blocks.len();
         let succ: Vec<Vec<usize>> = f.blocks.iter().map(|b| b.term.edges().map(|e| e.target.index()).collect()).collect();
+        let succ = |v: usize, i: usize| succ[v].get(i).copied();
         let (mut reached, mut exempt) = (vec![0u8; n], Vec::new());
         let mut into_bounded = |v: usize, w: usize| {
             if bounded.contains(&Block(w as u32)) {
@@ -253,6 +261,16 @@ mod tests {
             if got.is_err() { errs += 1 } else { oks += 1 }
         }
         assert!(errs > 400 && oks > 400, "both verdicts drawn often: {errs} refused, {oks} verified");
+    }
+
+    #[test]
+    fn switch_cases_precede_the_default_when_reporting_an_unchecked_cycle() {
+        let (p, func, blocks) = build(&[&[1, 1, 2, 3], &[], &[2], &[3]], &[]);
+        let rig = mcx::MemoryContext::new("test");
+        let check = |bounded: &[Block]| verify(p.func(func), bounded, rig.mcx());
+        assert_eq!(check(&[]), Err(blocks[2]));
+        assert_eq!(check(&[blocks[2]]), Err(blocks[3]));
+        assert_eq!(check(&[blocks[2], blocks[3]]), Ok(()));
     }
 
     /// A nested loop: 1 the outer header, 2 the inner one (3 -> 2 its back edge, 4 -> 1 the outer's). The outer's check
