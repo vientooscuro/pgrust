@@ -3385,14 +3385,21 @@ fn page_sort_startup(run: &PlannerRun<'_>, input: RelId, bound: f64) -> f64 {
     use types_pathnodes::{PathNode, RELOPT_BASEREL};
     let root = &run.root;
     let rel = root.rel(input);
-    if root.query_level != 1 || !(1.0..=256.0).contains(&bound)
+    if root.query_level != 1
         || rel.reloptkind != RELOPT_BASEREL || rel.pages > 4 || rel.tuples > 256.0
         || !rel.baserestrictinfo.is_empty() || root.sort_pathkeys.len() != 1
     {
         return 0.0;
     }
     let q = run.parse();
-    if q.commandType != CmdType::CMD_SELECT || !q.rowMarks.is_nil() || q.hasModifyingCTE
+    // A generic plan cannot estimate the page size. Even if the caller
+    // requests every row, the small relation above still pays sort startup.
+    let bound_at_bind = bound < 0.0 && q.limitOffset.is_none()
+        && q.limitCount.and_then(|n| n.as_param()).is_some_and(|p| {
+            p.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXTERN && p.paramtype == types_core::INT8OID
+        });
+    if !(bound_at_bind || (1.0..=256.0).contains(&bound))
+        || q.commandType != CmdType::CMD_SELECT || !q.rowMarks.is_nil() || q.hasModifyingCTE
         || q.rtable.len() != 1 || q.sortClause.len() != 1 || q.limitOption != LimitOption::LIMIT_OPTION_COUNT
         || !q.targetList.iter().all(|n| n.as_target_entry().is_some_and(|t| t.expr.as_var().is_some()))
     {

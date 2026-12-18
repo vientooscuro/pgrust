@@ -26,10 +26,24 @@ def check(db):
     result = db.pgconn.exec_params(("explain (format json) " + aliases + "$1").encode(), [b"50"])
     assert json.loads(result.get_value(0, 0))[0]["Plan"]["Plans"][0]["Node Type"] == "Index Scan"
     assert db.execute(aliases + "50").fetchall() == [(i, i, i, f"x{i}") for i in range(1, 18)]
+    db.execute("set local plan_cache_mode = force_generic_plan")
+    db.execute("prepare ordered_page(bigint) as " + aliases + "$1")
+    assert plan("execute ordered_page(5)") == "Index Scan"
+    for bound, count in (("1", 1), ("0", 0), ("5", 5), ("null", 17), ("300", 17), ("3", 3)):
+        assert db.execute(f"execute ordered_page({bound})").fetchall() == [
+            (i, i, i, f"x{i}") for i in range(1, count + 1)
+        ]
+    db.execute("deallocate ordered_page")
     db.execute("set local enable_indexscan = off")
+    db.execute("prepare no_index(bigint) as " + aliases + "$1")
+    assert plan("execute no_index(2)") == "Sort"
+    db.execute("deallocate no_index")
     assert plan(page) == "Sort"
     db.execute("set local enable_indexscan = on")
     db.execute("set local random_page_cost = 100")
+    db.execute("prepare expensive_index(bigint) as " + aliases + "$1")
+    assert plan("execute expensive_index(3)") == "Sort"
+    db.execute("deallocate expensive_index")
     assert plan(page) == "Sort"
     db.execute("set local random_page_cost = 4")
     assert plan("select id, val from entries order by val limit 7") == "Sort"
