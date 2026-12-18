@@ -166,7 +166,7 @@ pub(super) struct PortalPins {
     /// D3579: the memo dropped the plan this portal runs (`Backend::orphan`), kept for it to PortalDrop: its runs park no
     /// Node under the plan's key (another admission of the key may take a Node parked there, and this one goes at the drop).
     pub(super) orphan: bool,
-    /// C8: the portal as a memory owner (`memledger::charge::portal_begin`), from its Bind to its PortalDrop: the account
+    /// C8: the portal as a memory owner (`memledger::charge::portal_begin_new`), from its Bind to its PortalDrop: the account
     /// it began on and its owner id.
     c8: Option<(memledger::Acct, u64)>,
 }
@@ -179,8 +179,7 @@ impl PortalPins {
     /// C8: the portal becomes a memory owner (its Bind), live until `end_owner`.
     fn begin_owner(&mut self) {
         self.end_owner();
-        let id = memledger::charge::new_owner_id();
-        memledger::charge::portal_begin(id);
+        let id = memledger::charge::portal_begin_new();
         self.c8 = Some((memledger::current(), id));
     }
 

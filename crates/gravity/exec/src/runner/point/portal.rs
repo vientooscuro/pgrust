@@ -18,7 +18,7 @@
 //! - PortalDrop (hook C4: PortalDrop, AtAbort_Portals, AtSubAbort_Portals through portalmem's `end_served`) frees the
 //!   portal's state, unregisters its snapshot, then ends the portal as a memory owner.
 //!
-//! Memory: the portal is a memory owner from Bind to PortalDrop (memledger `portal_begin` / `portal_end`, as Gravity's
+//! Memory: the portal is a memory owner from Bind to PortalDrop (memledger `portal_begin_new` / `portal_end`, as Gravity's
 //! served portal, runner portal.rs `PortalPins`). Its state lives in 'GravityPointPortal', owned by the portal and freed at
 //! PortalDrop; the entries' results are made there, as PostgreSQL's per-tuple context holds them to ExecutorEnd. The
 //! DataRow and the output / send functions run in S0a's run context under the portal (`run::with_run`), reset when the
@@ -181,8 +181,7 @@ fn declined(why: &str) -> Option<PgResult<bool>> {
 /// and pushed), the permission checks, every entry or the probe initialized; then the portal's descriptor and state.
 /// `Ok(None)`: S1x's relation tests declined it; all of it is undone and Gravity serves the Bind.
 fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: What, params: ParamListHandle) -> PgResult<Option<bool>> {
-    let id = memledger::charge::new_owner_id();
-    memledger::charge::portal_begin(id);
+    let id = memledger::charge::portal_begin_new();
     // the owner ends here on an error below (the portal is not served, so no C4 comes for it)
     let mut c8 = OwnerEnd(Some((memledger::current(), id)));
     let ctx = gravity_driver::mem::root::context("GravityPointPortal", true);
@@ -246,8 +245,7 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
 /// and the probe's per-portal part, in `build_probe`'s order), with no context of the portal's; its descriptor is the
 /// kept one. `Ok(None)`: S1's tests or the parameters declined it (undone; Gravity serves the Bind).
 fn open_kept(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, s: &Shape<'static>, key: gravity_program::PlanKey, params: ParamListHandle) -> PgResult<Option<bool>> {
-    let id = memledger::charge::new_owner_id();
-    memledger::charge::portal_begin(id);
+    let id = memledger::charge::portal_begin_new();
     // the owner ends here on an error below (the portal is not served, so no C4 comes for it)
     let mut c8 = OwnerEnd(Some((memledger::current(), id)));
     let owner = portal.borrow().resowner;

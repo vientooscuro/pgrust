@@ -298,7 +298,7 @@ const SLOTS_N: usize = ACCOUNT_SLOTS;
 const STMT_AT: usize = 0;
 const SESSION_AT: usize = SLOTS_N;
 const PORTAL_SPILL_AT: usize = 2 * SLOTS_N;
-/// Begun portals (`portal_begin`), probed by token.
+/// Begun portals, probed by account then token.
 pub const PORTAL_CELLS: usize = 4096;
 const PORTAL_AT: usize = 3 * SLOTS_N;
 /// Begun worker sets (`worker_set_begin`), then one cell for the sets past the table.
@@ -316,7 +316,7 @@ const EXIT_AT: usize = ORPHAN + 1;
 pub const OP_CELLS: usize = 16384;
 pub(crate) const OP_AT: usize = EXIT_AT + EXIT_CELLS;
 pub(crate) const NCELLS: usize = OP_AT + OP_CELLS;
-/// Probes before a begin spills (a full table: the owner's numbers go to its spill cell, its own end check is skipped).
+/// Key probes before a begin spills (a full table: the owner's numbers go to its spill cell, its own end check is skipped).
 const PROBES: usize = 16;
 
 pub(crate) static CELLS: [OwnerCell; NCELLS] = [CELL0; NCELLS];
@@ -361,14 +361,21 @@ fn find(at: usize, n: usize, key: u64, acct: Option<u32>) -> Option<usize> {
     })
 }
 
-/// A free cell for `key` among `n` from `at` (claimed with the account first, then the key), or None when the probes
-/// find none.
+#[inline]
+fn claim_cell(c: &OwnerCell, key: u64, acct: u32) -> bool {
+    if c.key.load(Relaxed) != 0 || c.key.compare_exchange(0, key, Relaxed, Relaxed).is_err() {
+        return false;
+    }
+    c.acct.store(acct, Relaxed);
+    true
+}
+
+/// A free cell for `key` among `n` from `at`, or None when the probes find none.
 fn claim(at: usize, n: usize, key: u64, acct: u32) -> Option<usize> {
     let h = mix(key, acct);
     for i in 0..PROBES {
         let c = &CELLS[at + (h.wrapping_add(i) % n)];
-        if c.key.load(Relaxed) == 0 && c.key.compare_exchange(0, key, Relaxed, Relaxed).is_ok() {
-            c.acct.store(acct, Relaxed);
+        if claim_cell(c, key, acct) {
             return Some(at + (h.wrapping_add(i) % n));
         }
     }
@@ -392,7 +399,7 @@ fn locate(o: Owner) -> (usize, u64, u64) {
             None => holder(acct),
         },
         Owner::Portal { acct, portal } => match slot_ix(acct) {
-            Some(i) => match find(PORTAL_AT, PORTAL_CELLS, portal, Some(acct.0)) {
+            Some(i) => match find_portal(acct, portal) {
                 Some(c) => (c, portal, session_key(acct)),
                 None => (PORTAL_SPILL_AT + i, session_key(acct), 0),
             },
@@ -649,13 +656,53 @@ pub fn new_owner_id() -> u64 {
     OWNER_IDS.fetch_add(1, Relaxed)
 }
 
-/// Portal `token` of the calling thread's backend begins: its own cell, and it counts as live until its end (a full
-/// table: the session's spill cell, its end check skipped, and it is not counted).
+/// The first portal of a backend can reuse the same page across consecutive
+/// Binds. The cell is shared, so both the token and account must still match.
+#[inline]
+fn portal_home(a: Acct) -> usize {
+    PORTAL_AT + a.0 as usize % PORTAL_CELLS
+}
+
+#[inline]
+fn find_portal(a: Acct, token: u64) -> Option<usize> {
+    let home = portal_home(a);
+    let c = &CELLS[home];
+    if c.key.load(Relaxed) == token && c.acct.load(Relaxed) == a.0 {
+        return Some(home);
+    }
+    find(PORTAL_AT, PORTAL_CELLS, token, Some(a.0))
+}
+
+/// False means an invalid or duplicate token. A full table still books
+/// on the session's spill cell without counting the portal as live.
+fn begin_portal(a: Acct, token: u64, fresh: bool) -> bool {
+    if token == 0 {
+        return false;
+    }
+    let Some(i) = slot_ix(a) else { return true };
+    let home = fresh && SLOTS[i].portals.load(Relaxed) == 0 && claim_cell(&CELLS[portal_home(a)], token, a.0);
+    if !home && find_portal(a, token).is_some() {
+        return false;
+    }
+    if home || claim(PORTAL_AT, PORTAL_CELLS, token, a.0).is_some() {
+        SLOTS[i].portals.fetch_add(1, Relaxed);
+    }
+    true
+}
+
+/// Begin a portal with a token issued by the caller. Repeated calls are idempotent.
 pub fn portal_begin(token: u64) {
+    begin_portal(current(), token, false);
+}
+
+/// Issue and bind a fresh generation in one step. Only a freshly issued
+/// token on a backend with no open portals can bypass the duplicate lookup.
+pub fn portal_begin_new() -> u64 {
     let a = current();
-    if let Some(i) = slot_ix(a).filter(|_| token != 0) {
-        if find(PORTAL_AT, PORTAL_CELLS, token, Some(a.0)).is_none() && claim(PORTAL_AT, PORTAL_CELLS, token, a.0).is_some() {
-            SLOTS[i].portals.fetch_add(1, Relaxed);
+    loop {
+        let token = new_owner_id();
+        if begin_portal(a, token, true) {
+            return token;
         }
     }
 }
@@ -663,7 +710,7 @@ pub fn portal_begin(token: u64) {
 /// Portal `token` of backend account `a` ends: what it still owns moves to its session; the residue, when any.
 pub fn portal_end(a: Acct, token: u64) -> Option<Residue> {
     let i = slot_ix(a)?;
-    let c = find(PORTAL_AT, PORTAL_CELLS, token, Some(a.0))?;
+    let c = find_portal(a, token)?;
     end_ops(a, Some((c, token)), SESSION_AT + i, crate::owner_end::Source::Owner);
     CELLS[c].acct.store(0, Relaxed);
     let r = end_cell(c, SESSION_AT + i, OwnerClass::Portal, a);
@@ -690,7 +737,7 @@ pub fn holder_name(a: Acct, key: u64) -> &'static str {
         "session"
     } else if CELLS[STMT_AT + i].key.load(Relaxed) == key {
         "statement"
-    } else if find(PORTAL_AT, PORTAL_CELLS, key, Some(a.0)).is_some() {
+    } else if find_portal(a, key).is_some() {
         // its own cell only: an ended portal's owner locates on its session's portal spill cell, live while the session is
         "portal"
     } else {
@@ -2564,6 +2611,94 @@ mod tests {
             drop(c);
             assert_eq!((nums(a), owner_row(Owner::Session(a))), (b, OwnerRow::default()));
             statement_end();
+        });
+    }
+
+    #[test]
+    fn successive_portals_reuse_a_cell_without_reusing_its_owner() {
+        let _unbound = crate::unbound_shared();
+        on(3887, |a| {
+            let portal = |portal| Owner::Portal { acct: a, portal };
+            let old = portal_begin_new();
+            portal_begin(old);
+            let cell = locate(portal(old)).0;
+            assert_eq!(live_portals(a), 1);
+            assert!(!begin_portal(a, old, true));
+            assert!(!begin_portal(a, 0, true));
+            let held = std::thread::spawn(move || {
+                let owner = Owner::Portal { acct: a, portal: old };
+                assert_eq!(locate(owner).0, cell);
+                Charge::use_of(owner, Release::Portal)
+            }).join().unwrap();
+            assert_eq!(portal_end(a, old).unwrap().uses, 1);
+            let fresh = portal_begin_new();
+            assert_eq!(locate(portal(fresh)).0, cell);
+            let current = Charge::use_of(portal(fresh), Release::Portal);
+            drop(held);
+            assert_eq!(owner_row(Owner::Session(a)), OwnerRow::default());
+            assert_eq!(holder_name(a, old), "ended");
+            assert_eq!(holder_name(a, fresh), "portal");
+            assert_eq!(portal_end(a, old), None);
+            assert_eq!(owner_row(portal(fresh)).uses, 1);
+            let nested = portal_begin_new();
+            assert_ne!(locate(portal(fresh)).0, locate(portal(nested)).0);
+            assert_eq!(live_portals(a), 2);
+            assert_eq!(portal_end(a, nested), None);
+            drop(current);
+            assert_eq!(portal_end(a, fresh), None);
+            assert_eq!(live_portals(a), 0);
+        });
+    }
+
+    #[test]
+    fn colliding_portals_keep_their_identity_and_spill_after_the_probe_limit() {
+        let _unbound = crate::unbound_shared();
+        on(3888, |a| {
+            let token = |i: usize| u64::MAX.wrapping_add((PORTAL_CELLS * i) as u64);
+            portal_begin(0);
+            assert_eq!(live_portals(a), 0);
+            for i in 0..=PROBES {
+                portal_begin(token(i));
+                let count = live_portals(a);
+                portal_begin(token(i));
+                assert_eq!(live_portals(a), count);
+            }
+            let spill = Owner::Portal { acct: a, portal: token(PROBES) };
+            assert_eq!(locate(spill).0, PORTAL_SPILL_AT + slot_ix(a).unwrap());
+            let kept = Owner::Portal { acct: a, portal: token(1) };
+            let held = Charge::use_of(kept, Release::Portal);
+            assert_eq!(portal_end(a, token(0)), None);
+            assert_eq!(owner_row(kept).uses, 1);
+            drop(held);
+            for i in 1..=PROBES {
+                assert_eq!(portal_end(a, token(i)), None);
+            }
+            assert_eq!(live_portals(a), 0);
+        });
+    }
+
+    #[test]
+    fn portal_home_collision_falls_back_to_the_token_probes() {
+        let _unbound = crate::unbound_shared();
+        on(3889, |a| {
+            let b = Acct::backend(3890);
+            let key = (1..=PORTAL_CELLS as u64)
+                .find(|&k| PORTAL_AT + mix(k, a.0) % PORTAL_CELLS == portal_home(b))
+                .unwrap();
+            portal_begin(key);
+            let owner = Owner::Portal { acct: a, portal: key };
+            let held = Charge::use_of(owner, Release::Portal);
+            on(3890, move |other| {
+                assert!(begin_portal(other, key, true));
+                assert_eq!(holder_name(other, key), "portal");
+                assert_eq!(owner_row(Owner::Portal { acct: other, portal: key }).uses, 0);
+                assert_eq!(owner_row(owner).uses, 1);
+                // Session cleanup must find even a portal whose Bind failed.
+            });
+            assert_eq!(live_portals(b), 0);
+            assert_eq!(owner_row(owner).uses, 1);
+            drop(held);
+            assert_eq!(portal_end(a, key), None);
         });
     }
 

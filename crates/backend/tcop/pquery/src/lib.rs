@@ -126,8 +126,7 @@ fn begin_memory_owner(portal: &Portal<'static>) -> memledger::charge::PortalScop
         match p.memory_owner {
             Some((_, id)) => id,
             None => {
-                let id = memledger::charge::new_owner_id();
-                memledger::charge::portal_begin(id);
+                let id = memledger::charge::portal_begin_new();
                 p.memory_owner = Some((memledger::current().0, id));
                 // LEDGER2 step 2: its PortalContext's bytes are the portal's from here (the contexts its executor makes
                 // under it take the portal too)
