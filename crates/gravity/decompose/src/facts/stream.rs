@@ -94,30 +94,60 @@ pub fn group_streams<'p>(b: &Builder<'p, '_>, l: &'p Limit<'p>) -> Option<Stop<'
     if l.limitOption == LimitOption::LIMIT_OPTION_WITH_TIES {
         return None;
     }
-    let count = match crate::ops::limit_bounds(l).0 {
+    let (count, offset) = crate::ops::limit_bounds(l);
+    let count = match count {
         Bound::Const(c) if c >= 1 => c as u64,
         _ => return None,
     };
-    let offset = match crate::ops::limit_bounds(l).1 {
+    let offset = match offset {
         Bound::All => 0,
         Bound::Const(o) if o >= 0 => o as u64,
         _ => return None,
     };
     let child = l.plan.lefttree?;
-    match child.as_unique() {
-        Some(_) => unique_stop(b, child, count.saturating_add(offset)),
-        None => group_stop(b, child, count.saturating_add(offset)).or_else(|| window_stop(b, child, count.saturating_add(offset))),
+    let need = count.saturating_add(offset);
+    if let Some(u) = child.as_unique() {
+        if !u.plan.qual.is_nil() {
+            return None;
+        }
+        let cols = u.uniqColIdx.get(..u.numCols.max(0) as usize)?;
+        return distinct_stop(b, u.plan.lefttree?.as_incremental_sort()?, cols, need);
     }
+    plain_group_stop(b, child, need).or_else(|| group_stop(b, child, need)).or_else(|| window_stop(b, child, need))
 }
 
-/// The first form: the Unique `child` over its Incremental Sort hands on `need` distinct rows.
-fn unique_stop<'p>(b: &Builder<'p, '_>, child: Node<'p>, need: u64) -> Option<Stop<'p>> {
-    let u = child.as_unique().filter(|u| u.plan.qual.is_nil())?;
-    let inc = u.plan.lefttree?.as_incremental_sort()?;
+/// Like Unique, a plain Group without HAVING returns the first row of each
+/// run. A projection above it cannot change the number of runs requested.
+/// The sort's distinct count must use the group's equality and collation.
+fn plain_group_stop<'p>(b: &Builder<'p, '_>, mut child: Node<'p>, need: u64) -> Option<Stop<'p>> {
+    while let Some(sq) = child.as_subquery_scan() {
+        if !sq.scan.plan.qual.is_nil() {
+            return None;
+        }
+        child = sq.subplan?;
+    }
+    let g = child.as_group().filter(|g| g.plan.qual.is_nil())?;
+    let inc = g.plan.lefttree?.as_incremental_sort()?;
+    let s = &inc.sort;
+    let cols = g.grpColIdx.get(..g.numCols.max(0) as usize)?;
+    for (i, &col) in cols.iter().enumerate() {
+        let pos = s.sortColIdx.iter().position(|&key| key == col)?;
+        let coll = *g.grpCollations.get(i)?;
+        let ty = crate::ops::shared::sort::column_type(&s.plan.targetlist, col, Kind::Group, g.plan.plan_node_id).ok()?;
+        if coll != *s.collations.get(pos)? || (coll != 0 && !b.facts.coll(coll).bytes_eq)
+            || !crate::catalog::keysem::own_equivalence(b.facts, *g.grpOperators.get(i)?, ty)
+        {
+            return None;
+        }
+    }
+    distinct_stop(b, inc, cols, need)
+}
+
+/// The first form: a Unique or plain Group over its Incremental Sort hands on `need` distinct rows.
+fn distinct_stop<'p>(b: &Builder<'p, '_>, inc: &'p IncrementalSort<'p>, uniq: &[i16], need: u64) -> Option<Stop<'p>> {
     let s = &inc.sort;
     let n = s.numCols as usize;
     let keys = s.sortColIdx.get(..n)?;
-    let uniq = u.uniqColIdx.get(..u.numCols.max(0) as usize)?;
     let same = |set: &[i16]| uniq.len() == set.len() && uniq.iter().all(|c| set.contains(c)) && set.iter().all(|c| uniq.contains(c));
     // topn_core-0240: a Unique over exactly the presorted prefix keys hands on one row per prefix group (`per_group`)
     let pre = (inc.nPresortedCols.max(0) as usize).min(n);
