@@ -536,7 +536,7 @@ impl RunnerPlan {
         // at, 0: its claims, its group walk's re-check, its breaker bits and its grant share (`crate::ops::nested_members`,
         // read where the statement runs wide: serially every pipeline is bound at the leader's width already)
         let rerun_sections = crate::inputs::knobs::width::rerun_sections_on();
-        let nested = if width >= 2 { crate::ops::nested_members(&program, rerun_sections) } else { Vec::new() }; // alloc: Exec
+        let nested = if width >= 2 { a.memo.nested(&program, rerun_sections) } else { &[] };
         // D3586: what the loop asks of the protos per pipeline and per site, gathered in one walk of them: a co-split merge
         // join's pipelines, and each site's word-zone slots (`site_zone`, `has_word_zone`). A walk of every proto per
         // pipeline was quadratic in an Append's arms: a pruned generic EXECUTE over 2000 partitions spent 15 of its 29 ms in them

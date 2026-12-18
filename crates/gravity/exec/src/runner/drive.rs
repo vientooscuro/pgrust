@@ -532,6 +532,7 @@ pub(crate) struct AdmitMemo {
     release: core::cell::RefCell<Option<PartRelease>>,
     members: PipelineSlots<Arc<[u16]>>,
     ctes: PipelineSlots<Arc<CteLayout>>,
+    nested: [core::cell::OnceCell<Box<[bool]>>; 2],
 }
 
 impl AdmitMemo {
@@ -551,6 +552,12 @@ impl AdmitMemo {
 
     pub(crate) fn cte(&self, npipelines: usize, p: usize, f: impl FnOnce() -> PgResult<Arc<CteLayout>>) -> PgResult<Arc<CteLayout>> {
         Self::lookup(&self.ctes, npipelines, p, f)
+    }
+
+    /// The on-demand closure depends only on the graph and the section policy.
+    /// Execution-specific grants and worker widths stay in RunnerPlan.
+    pub(super) fn nested(&self, program: &Program, sections: bool) -> &[bool] {
+        self.nested[sections as usize].get_or_init(|| crate::ops::nested_members(program, sections).into_boxed_slice()) // alloc: Program
     }
 
     /// Only share immutable storage. A failed construction is retried at the next execution.
@@ -998,6 +1005,18 @@ mod part_release_tests {
 
     fn emit() -> Pipeline {
         Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite)
+    }
+
+    #[test]
+    fn nested_member_masks_follow_the_section_policy_and_share_storage() {
+        use gravity_program::protos::{Proto, ProtoKind, V4Descs};
+        let p = program(1, vec![Pipeline::eligible(0, breaker(BreakerKind::PlainAgg), 1000), emit()]) // alloc: Cold
+            .with_v4(V4Descs::new(vec![Proto::new(ProtoKind::Init, 0)])); // alloc: Cold
+        let memo = AdmitMemo::default();
+        let local = memo.nested(&p, false);
+        assert_eq!(local, &[true, false]);
+        assert_eq!(memo.nested(&p, true), &[false, false]);
+        assert!(core::ptr::eq(local, memo.nested(&p, false)));
     }
 
     /// D3268 / D3823: a breaker over one granule site (COUNT(*) WHERE url LIKE .., SUM(octet_length(url)) GROUP BY
