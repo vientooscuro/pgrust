@@ -617,10 +617,11 @@ pub fn preprocess_expression<'mcx>(
     }
     // make_ands_implicit runs last in C; constant TRUE reduces to None.
     if kind == EXPRKIND_QUAL {
-        let list = clauses::make_ands_implicit(run.mcx, Some(expr))?;
+        let mut list = clauses::make_ands_implicit(run.mcx, Some(expr))?;
         if list.is_nil() {
             return Ok(None);
         }
+        crate::prepqual::expose_case_guards(run.mcx, &mut list)?;
         expr = Node::mk_list(run.mcx, list)?;
     }
     Ok(Some(expr))

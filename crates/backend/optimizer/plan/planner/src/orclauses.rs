@@ -26,6 +26,9 @@ pub fn extract_restriction_or_clauses<'mcx>(run: &mut PlannerRun<'mcx>) -> PgRes
             if !clauses::is_orclause(clause) {
                 continue;
             }
+            if let Some(restriction) = lookup::unmatched::infer(run, rid, rel)? {
+                consider_new_or_clause(run, rel, restriction, rid)?;
+            }
             // Neither nullable lookup can be filtered on its own. A
             // derived condition can still restrict their common driver.
             if let Some((driver, restriction)) = lookup::hierarchy::infer(run, rid, rel)? {

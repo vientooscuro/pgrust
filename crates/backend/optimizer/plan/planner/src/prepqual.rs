@@ -107,6 +107,35 @@ fn list_member(list: &NodeList<'_>, node: Node<'_>) -> bool {
     list.iter().any(|n| equal(n, node))
 }
 
+/// A top-level filter of the form `case when a.fk is not null then b.flag end`
+/// cannot pass without its guard. Expose the indexable test separately and
+/// keep the CASE at the join, including its treatment of a missing lookup.
+pub(super) fn expose_case_guards<'m>(mcx: Mcx<'m>, quals: &mut NodeList<'m>) -> PgResult<()> {
+    use types_nodes::primnodes::NullTestType;
+    for i in 0..quals.len() {
+        let Some(case) = quals.nth(i).as_case_expr() else { continue };
+        if case.casetype != types_core::BOOLOID || case.arg.is_some() || case.args.len() != 1
+            || !case.defresult.is_some_and(|n| n.as_const().is_some_and(|c| c.constisnull))
+        {
+            continue;
+        }
+        let Some(arm) = case.args.nth(0).as_case_when() else { continue };
+        let Some(flag) = arm.result.and_then(Node::as_var) else { continue };
+        let Some(guard) = arm.expr else { continue };
+        let Some(test) = guard.as_null_test() else { continue };
+        let Some(key) = test.arg.and_then(Node::as_var) else { continue };
+        if test.argisrow || test.nulltesttype != NullTestType::IS_NOT_NULL || key.varno == flag.varno
+            || flag.vartype != types_core::BOOLOID
+            || [key, flag].iter().any(|v| v.varno <= 0 || v.varattno <= 0 || v.varlevelsup != 0)
+            || list_member(quals, guard)
+        {
+            continue;
+        }
+        quals.lappend(mcx, guard)?;
+    }
+    Ok(())
+}
+
 // process_duplicate_ors (prepqual.c): ((A AND B) OR (A AND C)) becomes
 // (A AND (B OR C)).
 fn process_duplicate_ors<'mcx>(

@@ -8,6 +8,7 @@
 //! selected set instead. The join still matches each row to its own k.
 
 pub(super) mod hierarchy;
+pub(super) mod unmatched;
 
 use mcx::Mcx;
 use types_core::{Oid, BTREE_AM_OID, INT2OID, INT4OID, INT8OID};
