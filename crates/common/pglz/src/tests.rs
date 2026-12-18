@@ -64,6 +64,28 @@ fn control_groups_end_after_the_eighth_literal_or_match() {
 }
 
 #[test]
+fn full_group_keeps_partial_reads_and_validates_offsets() {
+    // The second group consumes all 24 tag bytes and emits the maximum
+    // possible output from a group. Each match extends a one-byte run.
+    let mut encoded = b"\x00abcdefgh\xff".to_vec();
+    for _ in 0..8 {
+        encoded.extend_from_slice(&[0x0f, 1, 255]);
+    }
+    let n = 8 + 8 * PGLZ_MAX_MATCH;
+    let mut expected = b"abcdefgh".to_vec();
+    expected.resize(n, b'h');
+    assert_eq!(decompress(&encoded, n, true).unwrap(), expected);
+    assert_eq!(decompress(&encoded, n - 1, false).unwrap(), &expected[..n - 1]);
+    assert!(decompress(&encoded, n + 1, true).is_none());
+    assert!(decompress(&encoded[..encoded.len() - 1], n, true).is_none());
+    // A full input group can still contain an invalid backreference.
+    encoded[11] = 9;
+    assert!(decompress(&encoded, n, true).is_none());
+    encoded[11] = 0;
+    assert!(decompress(&encoded, n, false).is_none());
+}
+
+#[test]
 fn incomplete_decompression_is_corrupt_only_when_checked() {
     assert_eq!(decompress(&[0, b'a'], 2, true), None);
     assert_eq!(decompress(&[0, b'a'], 2, false).unwrap(), b"a");

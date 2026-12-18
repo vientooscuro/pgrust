@@ -86,72 +86,86 @@ pub fn pglz_decompress(
             continue;
         }
 
-        while sp < srcend && dp < destend {
-            if ctrl & 1 != 0 {
-                // C reads both tag bytes (and the extension byte) before its
-                // sp > srcend overrun check; check first instead — the corrupt
-                // verdict is identical, the OOB read is not reproduced.
-                if unsafe { srcend.offset_from(sp) } < 2 {
-                    return None;
-                }
-                // SAFETY: two bytes available per the check above.
-                let (mut len, mut off) = unsafe {
-                    let t0 = *sp as usize;
-                    let t1 = *sp.add(1) as usize;
-                    sp = sp.add(2);
-                    ((t0 & 0x0f) + 3, ((t0 & 0xf0) << 4) | t1)
-                };
-                if len == 18 {
-                    if sp >= srcend {
-                        return None;
+        // The control word describes at most eight tokens. With three
+        // bytes per possible match the entire group fits, so one input
+        // check replaces the checks on its tags. Both paths still check
+        // every backreference and stop at the requested output length.
+        macro_rules! decode_group {
+            ($full:literal) => {{
+                while ($full || sp < srcend) && dp < destend {
+                    if ctrl & 1 != 0 {
+                        // At the tail, validate each tag before reading it.
+                        if !$full && unsafe { srcend.offset_from(sp) } < 2 {
+                            return None;
+                        }
+                        // SAFETY: either the whole group is covered or
+                        // the previous check proved both bytes available.
+                        let (mut len, mut off) = unsafe {
+                            let t0 = *sp as usize;
+                            let t1 = *sp.add(1) as usize;
+                            sp = sp.add(2);
+                            ((t0 & 0x0f) + 3, ((t0 & 0xf0) << 4) | t1)
+                        };
+                        if len == 18 {
+                            if !$full && sp >= srcend {
+                                return None;
+                            }
+                            // SAFETY: sp < srcend.
+                            unsafe {
+                                len += *sp as usize;
+                                sp = sp.add(1);
+                            }
+                        }
+
+                        // off = 0 would loop forever; off beyond the output start
+                        // reads outside the buffer (both are corrupt data).
+                        // SAFETY: base <= dp <= destend throughout.
+                        if off == 0 || off > unsafe { dp.offset_from(base) } as usize {
+                            return None;
+                        }
+
+                        // SAFETY: dp <= destend.
+                        len = min(len, unsafe { destend.offset_from(dp) } as usize);
+
+                        // Copy len bytes from dp-off to dp with memcpy over provably
+                        // non-overlapping spans: copy off bytes, then the repeat
+                        // period doubles (C's comment at pg_lzcompress.c:763-798).
+                        // SAFETY: dp-off >= base (checked above) and dp+len <= destend
+                        // (len clamped); every source byte below dp was written by an
+                        // earlier literal/match, so reads are from initialized bytes;
+                        // src+count <= dp keeps each copy non-overlapping.
+                        unsafe {
+                            while off < len {
+                                core::ptr::copy_nonoverlapping(dp.sub(off), dp, off);
+                                len -= off;
+                                dp = dp.add(off);
+                                off += off;
+                            }
+                            core::ptr::copy_nonoverlapping(dp.sub(off), dp, len);
+                            dp = dp.add(len);
+                        }
+                    } else {
+                        // SAFETY: the group bound or the loop test covers
+                        // this input byte. The loop always checks dp.
+                        unsafe {
+                            *dp = *sp;
+                            dp = dp.add(1);
+                            sp = sp.add(1);
+                        }
                     }
-                    // SAFETY: sp < srcend.
-                    unsafe {
-                        len += *sp as usize;
-                        sp = sp.add(1);
+
+                    ctrl >>= 1;
+                    if ctrl == 1 {
+                        break;
                     }
                 }
-
-                // off = 0 would loop forever; off beyond the output start
-                // reads outside the buffer (both are corrupt data).
-                // SAFETY: base <= dp <= destend throughout.
-                if off == 0 || off > unsafe { dp.offset_from(base) } as usize {
-                    return None;
-                }
-
-                // SAFETY: dp <= destend.
-                len = min(len, unsafe { destend.offset_from(dp) } as usize);
-
-                // Copy len bytes from dp-off to dp with memcpy over provably
-                // non-overlapping spans: copy off bytes, then the repeat
-                // period doubles (C's comment at pg_lzcompress.c:763-798).
-                // SAFETY: dp-off >= base (checked above) and dp+len <= destend
-                // (len clamped); every source byte below dp was written by an
-                // earlier literal/match, so reads are from initialized bytes;
-                // src+count <= dp keeps each copy non-overlapping.
-                unsafe {
-                    while off < len {
-                        core::ptr::copy_nonoverlapping(dp.sub(off), dp, off);
-                        len -= off;
-                        dp = dp.add(off);
-                        off += off;
-                    }
-                    core::ptr::copy_nonoverlapping(dp.sub(off), dp, len);
-                    dp = dp.add(len);
-                }
-            } else {
-                // SAFETY: sp < srcend and dp < destend per the loop condition.
-                unsafe {
-                    *dp = *sp;
-                    dp = dp.add(1);
-                    sp = sp.add(1);
-                }
-            }
-
-            ctrl >>= 1;
-            if ctrl == 1 {
-                break;
-            }
+            }};
+        }
+        // SAFETY: both pointers are in the source slice or one past it.
+        if unsafe { srcend.offset_from(sp) } >= 8 * 3 {
+            decode_group!(true);
+        } else {
+            decode_group!(false);
         }
     }
 
