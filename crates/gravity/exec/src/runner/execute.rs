@@ -217,6 +217,8 @@ fn step_slot(b: &mut Backend, at: At<'_>, home: bool, portal: &Portal<'static>, 
         Ok(Some(rows)) => crate::ops::modifytable::after_query::end(slot.cmd).map(|()| Some(rows)),
         o => o,
     };
+    // As for a simple query, release oversized frames even on a send error.
+    slot.wire.end_run();
     snapmgr::PopActiveSnapshot()?;
     crate::phases::mark("step");
     // D4131: an Execute that completed or suspended may have dropped an error held inside user code (evaluated ahead, on
@@ -295,7 +297,18 @@ fn bounded_step(entry: &mut gravity_driver::Entry, a: &mut Admitted, slot: &mut 
     let mut rechecked = 0u64;
     let mut total = 0usize;
     let served = loop {
-        match run.fetch(entry, want - total, &mut consume) {
+        let fetched = if remote && cmd == Cmd::Select && want == usize::MAX {
+            // The wire uses the portal's prepared formats and falls back to
+            // individual output functions for binary or non-frameable values.
+            run.fetch_batches(entry, &mut |v, n, rows| {
+                let w = super::raw::wire(wire);
+                let sent = if rows == 1 { w.send_row(v, n) } else { w.send_rows(v, n, rows) };
+                sent.map_err(gravity_hosts::stash)
+            })
+        } else {
+            run.fetch(entry, want - total, &mut consume)
+        };
+        match fetched {
             Ok(n) => {
                 total += n;
                 if !run.is_done() {

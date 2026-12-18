@@ -45,6 +45,50 @@ fn fetch_three_twice_then_all_enters_the_pipeline_ceil_rows_over_batch_times() {
 }
 
 #[test]
+fn fetch_batches_resumes_at_the_first_unread_row() {
+    let mut entry = Entry::new(4);
+    let program = Arc::new(p_lookup4(4));
+    let mut derive = FakeDerive::new([ten_rows, no_rows, no_rows, no_rows]);
+    let flag = AtomicU8::new(0);
+    let mut adapter = PullAdapter::new(2, 4);
+    adapter.open(&mut entry, Some(KEY), &program, &mut derive, parts(&PARAMS, &NULLS, &flag), lease(gravity_driver::Grant::of(8 << 20))).unwrap();
+    assert_eq!(collect(&mut adapter, &mut entry, 3).len(), 3);
+    let mut batches = Vec::new();
+    let mut got = Vec::new();
+    let served = adapter.fetch_batches(&mut entry, &mut |v, nulls, rows| {
+        assert_eq!(v.len(), rows * 2);
+        assert_eq!(nulls, &[0; 8][..v.len()]);
+        batches.push(rows);
+        got.extend_from_slice(v);
+        Ok(())
+    }).unwrap();
+    assert_eq!(batches, [1, 4, 2]);
+    assert_eq!(got, [43, 203, 44, 204, 45, 205, 46, 206, 47, 207, 48, 208, 49, 209]);
+    assert_eq!(served, 7);
+    assert!(adapter.is_done());
+    assert_eq!(adapter.fetch_batches(&mut entry, &mut |_, _, _| panic!("sent a row twice")).unwrap(), 0);
+    adapter.close(&mut entry, true);
+}
+
+#[test]
+fn fetch_batches_stops_on_a_receiver_error() {
+    let mut entry = Entry::new(4);
+    let program = Arc::new(p_lookup4(4));
+    let mut derive = FakeDerive::new([ten_rows, no_rows, no_rows, no_rows]);
+    let flag = AtomicU8::new(0);
+    let mut adapter = PullAdapter::new(2, 4);
+    adapter.open(&mut entry, Some(KEY), &program, &mut derive, parts(&PARAMS, &NULLS, &flag), lease(gravity_driver::Grant::of(8 << 20))).unwrap();
+    let mut calls = 0;
+    let result = adapter.fetch_batches(&mut entry, &mut |_, _, _| {
+        calls += 1;
+        if calls == 2 { Err(gravity_driver::Error::host("send failed")) } else { Ok(()) }
+    });
+    assert!(result.is_err());
+    assert_eq!((calls, adapter.entries(), adapter.buffered()), (2, 2, 4));
+    adapter.close(&mut entry, false);
+}
+
+#[test]
 fn early_close_parks_the_node_with_rows_left() {
     let mut entry = Entry::new(4);
     let program = Arc::new(p_lookup4(4));

@@ -13,6 +13,12 @@ use crate::{Error, Result};
 mod raw;
 
 pub type Consume<'c> = dyn FnMut(&[Datum], &[u8]) -> Result<()> + 'c;
+pub type ConsumeBatch<'c> = dyn FnMut(&[Datum], &[u8], usize) -> Result<()> + 'c;
+
+enum Delivery<'a, 'c> {
+    Row(&'a mut Consume<'c>),
+    Batch(&'a mut ConsumeBatch<'c>),
+}
 
 /// D4480: the most of a pull buffer's by-reference region kept past a run (`PullBuffer::end_run`, at `PullAdapter::close`):
 /// a planned region's floor, two heap pages. A portal slot reuses its adapter for every Execute of the session. In RTT and
@@ -225,6 +231,16 @@ impl<'a> PullAdapter<'a> {
     }
 
     pub fn fetch(&mut self, entry: &mut Entry, n: usize, consume: &mut Consume<'_>) -> Result<usize> {
+        self.fetch_into(entry, n, Delivery::Row(consume))
+    }
+
+    /// An unbounded fetch receives each unread block as row-major values,
+    /// null flags and a row count. The first block may resume a prior fetch.
+    pub fn fetch_batches(&mut self, entry: &mut Entry, consume: &mut ConsumeBatch<'_>) -> Result<usize> {
+        self.fetch_into(entry, usize::MAX, Delivery::Batch(consume))
+    }
+
+    fn fetch_into(&mut self, entry: &mut Entry, n: usize, mut delivery: Delivery<'_, '_>) -> Result<usize> {
         let exec = self.exec.as_mut().expect("fetch on a closed adapter");
         let binding = self.binding.as_mut().as_mut().expect("binding");
         let buf = &mut *self.buf;
@@ -232,10 +248,21 @@ impl<'a> PullAdapter<'a> {
         while served < n {
             if buf.cursor < buf.count {
                 let k = buf.natts;
-                let at = buf.cursor * k;
-                consume(&buf.values[at..at + k], &buf.isnull[at..at + k])?;
-                buf.cursor += 1;
-                served += 1;
+                let rows = buf.buffered().min(n - served);
+                let end = buf.cursor + rows;
+                match &mut delivery {
+                    Delivery::Row(consume) => while buf.cursor < end {
+                        let at = buf.cursor * k;
+                        consume(&buf.values[at..at + k], &buf.isnull[at..at + k])?;
+                        buf.cursor += 1;
+                    },
+                    Delivery::Batch(consume) => {
+                        let cells = buf.cursor * k..end * k;
+                        consume(&buf.values[cells.clone()], &buf.isnull[cells], rows)?;
+                        buf.cursor = end;
+                    }
+                }
+                served += rows;
                 continue;
             }
             buf.reset();
