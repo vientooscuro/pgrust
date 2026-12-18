@@ -118,6 +118,13 @@ pub(crate) fn statement_width(p: &gravity_program::Program) -> u16 {
     if crate::admit::leader_only() || writes_or_locks(p) {
         return 0;
     }
+    // Use the same serial admission as an ordinary leader-only query.
+    // Do not override the driver's width or rows check after admission.
+    if p.pipelines.len() > 1 && p.code_of(0).tier0().is_some_and(|t| {
+        t.prefers_leader() && p.pipelines.iter().all(|pipe| pipe.predicted_rows.max(pipe.build_rows) <= t.cap())
+    }) {
+        return 0;
+    }
     crate::inputs::knobs::grant::narrow_past_pool(p, crate::inputs::knobs::room::granted_width())
 }
 

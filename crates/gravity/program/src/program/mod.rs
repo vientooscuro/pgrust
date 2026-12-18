@@ -607,6 +607,13 @@ impl Program {
         &self.codes[pipeline]
     }
 
+    /// Eviction weight only. A page program's entries and promotion
+    /// closures share one owned IR, already charged on the memory ledger.
+    pub fn cache_bytes(&self) -> usize {
+        let ir = self.codes.first().and_then(Code::tier0).map_or(0, |t| t.page_ir_bytes());
+        self.code_bytes().saturating_add(ir)
+    }
+
     /// The machine code the program holds: each mapping once (D3615: one compile maps every pipeline's entry, and each of
     /// those codes reports the whole mapping's bytes; summed per pipeline, a 101-pipeline program read as 17 MB of code
     /// for a 170 KB mapping, past the process-wide tier's shard budget, so it was never filed).

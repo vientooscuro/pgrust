@@ -1749,7 +1749,7 @@ fn bind(mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamLi
 
 /// A lowered program through the backend, with its recipes (an InitPlan program of a composed statement).
 fn compile_program(l: &gravity_lower::Lowered, graph: &PipelineGraph<'static>, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>) -> PgResult<Result<(Arc<Program>, Arc<RecipeSet>), Refused>> {
-    let codes = match backend(&l.ir, &l.funcs, l.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &l.tagged))? {
+    let codes = match backend(&l.ir, &l.funcs, l.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &l.tagged), None)? {
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
@@ -1770,10 +1770,10 @@ fn compile_program(l: &gravity_lower::Lowered, graph: &PipelineGraph<'static>, p
 /// compiles again, as the lowering does (`install`); a failure while an interrupt is pending takes it first; any other
 /// failure refuses "backend".
 /// `sites`: the program's tagged lines with their nodes' planned rows (knobs/tier0.rs `site_rows`), tier 0's weighing.
-fn backend<T>(ir: &gravity_backend::gravity_ir::Program, funcs: &[gravity_backend::gravity_ir::Func], key: Option<u128>, sites: &[(u32, u64)]) -> PgResult<Result<Vec<gravity_program::Code>, Result<T, Refused>>> {
+fn backend<T>(ir: &gravity_backend::gravity_ir::Program, funcs: &[gravity_backend::gravity_ir::Func], key: Option<u128>, sites: &[(u32, u64)], page: Option<&dyn Fn() -> Option<Vec<(u32, u64)>>>) -> PgResult<Result<Vec<gravity_program::Code>, Result<T, Refused>>> {
     loop {
         cancelpoll::interrupts::check()?;
-        match gravity_backend::mapped_cached_keyed(ir, funcs, key.map(gravity_backend::cache::CodeKey), sites) {
+        match gravity_backend::mapped_cached_for_page(ir, funcs, key.map(gravity_backend::cache::CodeKey), sites, page) {
             Ok((c, _)) => return Ok(Ok(c)),
             Err(e) if e.message() == gravity_backend::cache::INTERRUPTED => {}
             Err(e) => {
@@ -1880,7 +1880,8 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
         };
         tpl_push(&mut arms, ArmTpl { program, recipes }, GRAPH_ROOT);
     }
-    let codes = match backend(&lowered.ir, &lowered.funcs, lowered.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &lowered.tagged))? {
+    let page = || crate::inputs::knobs::tier0::page_sites(pstmt, mcx, graph, lowered);
+    let codes = match backend(&lowered.ir, &lowered.funcs, lowered.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &lowered.tagged), Some(&page))? {
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
@@ -1979,7 +1980,7 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
     if let Some(sk) = shared.filter(|_| shareable(&h) && gravity_hosts::ops::scan::pgrc::residency::shared_tier(true) && h.1.deps.current()) {
         t.tier = if t.salted { "published:list" } else { "published" };
         sweep_superseded();
-        let bytes = h.0.code_bytes() + h.0.arena_used() + h.0.hosted.as_deref().map_or(0, gravity_lowerv4::hir::template_bytes);
+        let bytes = h.0.cache_bytes() + h.0.arena_used() + h.0.hosted.as_deref().map_or(0, gravity_lowerv4::hir::template_bytes);
         // KEY-PREDICTED-ROWS road (b): a guarded program is published under its variant key (`shared_find`), and under `sk`
         // while that holds none (the guards a later admission decides again; the first filed stays)
         let at = gravity_lower::inputs::key::variant(sk, &h.1.guards, None);

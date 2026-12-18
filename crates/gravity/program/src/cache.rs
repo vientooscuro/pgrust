@@ -54,7 +54,7 @@ pub struct CacheStats {
 struct L2Entry {
     program: Arc<Program>,
     last_use: u64,
-    /// D2948: the code bytes `l2_bytes` counted when the entry was filed: a tier-0 program's code grows when it is promoted
+    /// D2948: the eviction weight `l2_bytes` counted when the entry was filed: a tier-0 program's code grows when it is promoted
     /// (`Code::bytes`), and subtracting its later size at eviction underflowed the count (a debug panic; in a release build
     /// a near-2^64 `l2_bytes`, after which every filing evicted the whole L2).
     bytes: usize,
@@ -109,7 +109,7 @@ impl ProgramCache {
             e.last_use = self.clock;
             return;
         }
-        let bytes = program.code_bytes();
+        let bytes = program.cache_bytes();
         while !self.l2.is_empty() && (self.l2.len() >= self.max_entries || self.l2_bytes + bytes > self.budget_bytes) {
             self.evict_one();
         }
@@ -121,7 +121,7 @@ impl ProgramCache {
     /// File `program` under a front key (`Program::front_key`): a later `l2(front)` returns it. The
     /// entry is an L2 entry like any other (budget, eviction, `reset`).
     pub fn install(&mut self, front: ContentKey, program: Arc<Program>) {
-        let bytes = program.code_bytes();
+        let bytes = program.cache_bytes();
         while !self.l2.is_empty() && (self.l2.len() >= self.max_entries || self.l2_bytes + bytes > self.budget_bytes) {
             self.evict_one();
         }

@@ -264,6 +264,291 @@ impl Walk<'_, '_, '_> {
     }
 }
 
+/// Cold-start estimate for a streaming page of left lookups. A scan residual
+/// can reject an arbitrary number of tuples. Reserve twice its estimated
+/// work, then reject the page if even this prefix is no longer small.
+fn filtered_prefix(page: u64, planned: f64, tuples: u64) -> Option<u64> {
+    if tuples == u64::MAX || !planned.is_finite() || planned <= 0.0 {
+        return None;
+    }
+    let per_row = (tuples as f64 / planned).max(1.0);
+    Some((2.0 * page as f64 * per_row).ceil() as u64)
+}
+
+impl Walk<'_, '_, '_> {
+    /// An InitPlan scan may be priced separately only if it has one
+    /// linear driver. A join can perform one immediate lookup per row.
+    fn init_scan(&self, id: i32) -> Option<u32> {
+        use gravity_decompose::catalog::rows::probe_rows;
+        use types_nodes::jointype::JoinType::{JOIN_INNER, JOIN_LEFT};
+        let facts = gravity_hosts::facts::RelcacheFacts::new(self.mcx);
+        let index = usize::try_from(id).ok()?.checked_sub(1)?;
+        if index >= self.pstmt.subplans.len() {
+            return None;
+        }
+        let mut node = self.pstmt.subplans.nth(index)?;
+        while let Some(nest) = node.as_nest_loop() {
+            let p = node.as_plan()?;
+            let right = p.righttree?;
+            if !matches!(nest.join.jointype, JOIN_INNER | JOIN_LEFT)
+                || !nest.join.inner_unique
+                || !(right.as_index_scan().is_some() || right.as_index_only_scan().is_some())
+                || probe_rows(&facts, right)? != 1
+            {
+                return None;
+            }
+            node = p.lefttree?;
+        }
+        Some(node.as_seq_scan()?.scan.scanrelid)
+    }
+
+    /// Only the outer index can skip rows. Every subsequent left join
+    /// produces one row per input. This is a cost hint, never a demand cap.
+    fn page_driver(&self, mut node: Node<'_>, page: u64, budget: u64) -> Option<(u32, u64)> {
+        use gravity_decompose::catalog::rows::probe_rows;
+        use types_nodes::jointype::JoinType;
+        let facts = gravity_hosts::facts::RelcacheFacts::new(self.mcx);
+        let mut lookups = 0;
+        let mut largest = page;
+        loop {
+            let p = node.as_plan()?;
+            if let Some(join) = node.as_nest_loop() {
+                if join.join.jointype != JoinType::JOIN_LEFT || !join.join.inner_unique || !p.qual.is_nil() {
+                    return None;
+                }
+                let mut right = p.righttree?;
+                while right.as_memoize().is_some() || right.as_material().is_some() {
+                    right = right.as_plan()?.lefttree?;
+                }
+                let read = if let Some(scan) = right.as_seq_scan() {
+                    self.scan_rows(scan.scan.scanrelid).0
+                } else if right.as_index_scan().is_some() || right.as_index_only_scan().is_some() {
+                    probe_rows(&facts, right)?
+                } else {
+                    return None;
+                };
+                if read > budget {
+                    return None;
+                }
+                largest = largest.max(read);
+                lookups += 1;
+                node = p.lefttree?;
+            } else if node.as_result().is_some_and(|r| r.resconstantqual.is_none()) && p.qual.is_nil() {
+                node = p.lefttree?;
+            } else {
+                let scan = node.as_index_scan()?;
+                if lookups == 0 {
+                    return None;
+                }
+                let id = scan.scan.scanrelid;
+                let read = if !scan.indexqual.is_nil() {
+                    probe_rows(&facts, node)?
+                } else if !p.qual.is_nil() {
+                    filtered_prefix(page, p.plan_rows, self.scan_rows(id).0)?
+                } else {
+                    page
+                };
+                return (read <= budget).then_some((id, largest.max(read)));
+            }
+        }
+    }
+}
+
+/// An independent estimate for whole functions. Never stack these discounts
+/// on top of projection tags: a tagged projection lives in one of the functions.
+pub(crate) fn page_sites(
+    pstmt: &PlannedStmt<'_>,
+    mcx: Mcx<'_>,
+    graph: &gravity_decompose::PipelineGraph<'_>,
+    lowered: &gravity_lower::Lowered,
+) -> Option<Vec<(u32, u64)>> {
+    use gravity_decompose::{Op, Source, ops::{limit_bounds, page_rows}};
+    use types_nodes::{CmdType, nodes_enums::LimitOption};
+    if pstmt.commandType != CmdType::CMD_SELECT || pstmt.hasModifyingCTE || !pstmt.rowMarks.is_nil()
+        || super::width::forced_width().is_some()
+    {
+        return None;
+    }
+    let limit = pstmt.planTree?.as_limit()?;
+    let outer = limit.plan.lefttree?;
+    if outer.as_nest_loop().is_none() && outer.as_result().is_none() {
+        return None;
+    }
+    let (count, offset) = limit_bounds(limit);
+    let page = page_rows(count, offset, limit.limitOption != LimitOption::LIMIT_OPTION_COUNT)?;
+    let pipes = &lowered.descs.pipelines;
+    let budget = gravity_backend::tier0_cap(&lowered.ir);
+    if page > budget || pipes.len() != lowered.funcs.len()
+        || pipes.iter().any(|p| p.post || p.predicted_rows.max(p.build_rows) > budget)
+    {
+        return None;
+    }
+    let mut priced = vec![false; lowered.ir.funcs.len()]; // alloc: Cold
+    for f in lowered.funcs.iter() {
+        if core::mem::replace(priced.get_mut(f.index())?, true) {
+            return None;
+        }
+    }
+    let walk = Walk { pstmt, mcx };
+    if limit.plan.initPlan.len() != pstmt.subplans.len() || !graph.reruns.is_empty() {
+        return walk.point_sites(outer, graph, lowered, budget);
+    }
+    let Some((driver, reads)) = walk.page_driver(outer, page, budget) else {
+        return walk.point_sites(outer, graph, lowered, budget);
+    };
+    let mut charges = Vec::new(); // alloc: Cold
+    let mut inits = vec![None; graph.pipelines.len()]; // alloc: Cold
+    for init in graph.init_plans.iter() {
+        let slot = inits.get_mut(init.pipeline as usize)?;
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(walk.init_scan(init.plan_id)?);
+    }
+    let mut main = false;
+    for (i, (&entry, p)) in lowered.funcs.iter().zip(pipes.iter()).enumerate() {
+        let q = graph.pipelines.get(p.rows_of as usize)?;
+        if p.pass_of != u16::MAX || q.union.is_some() {
+            return None;
+        }
+        let rows = match &q.source {
+            Source::Index { scanrelid, .. } if u32::from(*scanrelid) == driver
+                && matches!(p.ends_in, gravity_program::End::Sink)
+                && q.ops.iter().any(|op| matches!(op, Op::Limit { .. })) =>
+            {
+                if main || i + 1 != pipes.len() {
+                    return None;
+                }
+                main = true;
+                reads
+            }
+            // Charge the entire physical input of a separate, one-shot
+            // init scan, including tuples removed by its residual filter.
+            Source::Range { scanrelid, .. } if inits[p.rows_of as usize] == Some(u32::from(*scanrelid)) => {
+                walk.scan_rows(u32::from(*scanrelid)).0.max(p.predicted_rows)
+            }
+            Source::Range { .. } => continue,
+            _ => return None,
+        };
+        let lines = lowered.ir.func(entry).blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
+        charges.push((u32::try_from(lines).ok()?, rows.max(1))); // alloc: Cold
+    }
+    main.then_some(charges)
+}
+
+impl<'p> Walk<'_, 'p, '_> {
+    /// A one-row driving probe with a scalar aggregate on the inner side.
+    /// Price that aggregate's scan at the full ordinary row estimate, even
+    /// though the rest of the statement reads only one row per lookup.
+    fn point_sites(
+        &self,
+        root: Node<'p>,
+        graph: &gravity_decompose::PipelineGraph<'_>,
+        lowered: &gravity_lower::Lowered,
+        budget: u64,
+    ) -> Option<Vec<(u32, u64)>> {
+        use gravity_decompose::{Source, catalog::rows::{max_rows, probe_rows}};
+        use types_nodes::jointype::JoinType::{JOIN_INNER, JOIN_LEFT};
+        if root.as_nest_loop().is_none() {
+            return None;
+        }
+        let facts = gravity_hosts::facts::RelcacheFacts::new(self.mcx);
+        let mut scans = Vec::new(); // alloc: Cold
+        let mut scalars = 0usize;
+        for tree in Some(root).into_iter().chain(self.pstmt.subplans.iter().flatten()) {
+            if max_rows(&facts, self.pstmt, tree)? > 1 {
+                return None;
+            }
+            let mut left = tree;
+            while let Some(j) = left.as_nest_loop() {
+                let plan = left.as_plan()?;
+                let right = plan.righttree?;
+                if !matches!(j.join.jointype, JOIN_INNER | JOIN_LEFT) {
+                    return None;
+                }
+                if let Some(agg) = right.as_agg() {
+                    if agg.aggstrategy != gravity_decompose::ops::shared::agg::AGG_PLAIN || !agg.groupingSets.is_nil() {
+                        return None;
+                    }
+                    let scan = agg.plan.lefttree?.as_index_scan()?;
+                    let p = &scan.scan.plan;
+                    // rows_read includes the whole relation for a
+                    // non-point index scan with a residual predicate.
+                    if p.qual.is_nil() || scan.indexqual.is_nil() {
+                        return None;
+                    }
+                    scalars += 1;
+                    scans.push((p.plan_node_id, u64::MAX)); // alloc: Cold
+                } else if let Some(scan) = right.as_seq_scan() {
+                    let read = self.scan_rows(scan.scan.scanrelid).0;
+                    if !j.join.inner_unique || read > budget {
+                        return None;
+                    }
+                    scans.push((scan.scan.plan.plan_node_id, read.max(1))); // alloc: Cold
+                } else {
+                    if !j.join.inner_unique || probe_rows(&facts, right)? != 1 {
+                        return None;
+                    }
+                    scans.push((right.as_plan()?.plan_node_id, 1)); // alloc: Cold
+                }
+                left = plan.lefttree?;
+            }
+            if !(left.as_index_scan().is_some() || left.as_index_only_scan().is_some())
+                || probe_rows(&facts, left)? != 1
+            {
+                return None;
+            }
+            scans.push((left.as_plan()?.plan_node_id, 1)); // alloc: Cold
+        }
+        if scalars == 0 {
+            return None;
+        }
+        scans.sort_unstable_by_key(|&(id, _)| id);
+        if scans.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return None;
+        }
+        let mut charges = Vec::with_capacity(lowered.funcs.len()); // alloc: Cold
+        for (&entry, p) in lowered.funcs.iter().zip(lowered.descs.pipelines.iter()) {
+            let q = graph.pipelines.get(p.rows_of as usize)?;
+            if p.pass_of != u16::MAX || q.union.is_some() || !matches!(&q.source, Source::Range { .. } | Source::Index { .. }) {
+                return None;
+            }
+            let idx = scans.binary_search_by_key(&q.node_id, |&(id, _)| id).ok()?;
+            let (_, rows) = scans[idx];
+            if rows == 0 {
+                return None;
+            }
+            scans[idx].1 = 0;
+            if rows == u64::MAX {
+                // A broad inner must have its own entry. Never discount the
+                // outer entry when it contains this scan's loop as well.
+                scalars = scalars.checked_sub(1)?;
+                continue;
+            }
+            let lines = lowered.ir.func(entry).blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
+            charges.push((u32::try_from(lines).ok()?, rows.max(p.predicted_rows).max(p.build_rows))); // alloc: Cold
+        }
+        (scalars == 0).then_some(charges)
+    }
+}
+
+#[cfg(test)]
+mod page_sites_tests {
+    use super::filtered_prefix;
+
+    #[test]
+    fn filtered_lookup_charges_skips_and_relation_growth() {
+        assert_eq!(filtered_prefix(10, 1_000.0, 1_000), Some(20));
+        assert_eq!(filtered_prefix(10, 1_000.0, 5_000), Some(100));
+        assert_eq!(filtered_prefix(10, 5_000.0, 1_000), Some(20));
+        assert_eq!(filtered_prefix(10, 3.0, 11), Some(74));
+        assert_eq!(filtered_prefix(10, 1.0, u64::MAX), None);
+        assert_eq!(filtered_prefix(10, 0.0, 100), None);
+        assert_eq!(filtered_prefix(10, f64::NAN, 100), None);
+        assert_eq!(filtered_prefix(u64::MAX, 1.0, 100), Some(u64::MAX));
+    }
+}
+
 /// The join node's `Join` (its type and the planner's uniqueness proof).
 fn join_of<'n>(n: Node<'n>) -> Option<&'n types_nodes::plannodes::Join<'n>> {
     n.as_nest_loop().map(|j| &j.join).or_else(|| n.as_hash_join().map(|j| &j.join)).or_else(|| n.as_merge_join().map(|j| &j.join))

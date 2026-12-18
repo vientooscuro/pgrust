@@ -62,12 +62,32 @@ pub fn mapped_cached_all(program: &Program, entries: &[Func]) -> PgResult<(Vec<C
 /// D4005: `sites` = lines of the program that run on fewer rows than the statement reads, each with those rows (exec
 /// knobs/tier0.rs `site_rows`: a projection's entries and its node's planned rows); the derived cap weighs them (`sited_cap`).
 pub fn mapped_cached_keyed(program: &Program, entries: &[Func], key: Option<cache::CodeKey>, sites: &[(u32, u64)]) -> PgResult<(Vec<Code>, Outcome)> {
+    mapped_cached_for_page(program, entries, key, sites, None)
+}
+
+/// Try a page-specific cost only if the ordinary automatic estimate
+/// would synchronously compile. Explicit tier choices take precedence.
+pub fn mapped_cached_for_page(
+    program: &Program,
+    entries: &[Func],
+    key: Option<cache::CodeKey>,
+    sites: &[(u32, u64)],
+    page: Option<&dyn Fn() -> Option<Vec<(u32, u64)>>>,
+) -> PgResult<(Vec<Code>, Outcome)> {
     check_entries(program, entries)?;
     debug_assert!(key.map_or(true, |k| k == cache::key_of(program)), "gravity backend: a code key that is not the program's");
     let key = key.unwrap_or_else(|| cache::key_of(program));
     let (cap, derived) = tier0_rows(program);
     let (rows, bound) = if cap != 0 { rows_read() } else { (u64::MAX, u64::MAX) };
     let cap = if derived { sited_cap(program, rows, sites).unwrap_or(cap) } else { cap };
+    let alternative = if derived && rows != u64::MAX && rows > cap {
+        page.and_then(|estimate| estimate())
+            .and_then(|charges| sited_cap(program, rows, &charges))
+            .filter(|&limit| rows <= limit)
+    } else {
+        None
+    };
+    let cap = alternative.unwrap_or(cap);
     if cap != 0 && rows <= cap {
         if let Some(h) = cache::lookup_keyed(key, entries) {
             return Ok(h);
@@ -75,7 +95,7 @@ pub fn mapped_cached_keyed(program: &Program, entries: &[Func], key: Option<cach
         match tier0_ok(program) {
             Ok(()) => {
                 fires::fire("tier0.interpreted"); // shapecheck fire signal (REGISTRY EX-18): a miss runs its first execution interpreted
-                return tiered_codes(program, entries, cap, bound, key);
+                return tiered_codes(program, entries, cap, bound, key, alternative.is_some());
             }
             Err(_) => {
                 TIER0_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -276,11 +296,12 @@ fn tier0_ok(program: &Program) -> Result<(), String> {
 /// and its entry (D303): the program key tells two tier-0 programs of one descriptor shape apart.
 /// The module's compile is handed to the pool now. Eligible runs interpret until the pool releases its
 /// job. No submission under fault injection (`PGRUST_GRAVITY_TIER0=fail`: the promotion must fail) or with the cache off.
-fn tiered_codes(program: &Program, entries: &[Func], cap: u64, bound: u64, key: cache::CodeKey) -> PgResult<(Vec<Code>, Outcome)> {
+fn tiered_codes(program: &Program, entries: &[Func], cap: u64, bound: u64, key: cache::CodeKey, page_leader: bool) -> PgResult<(Vec<Code>, Outcome)> {
     let id = key.0;
     // one copy of the IR for every entry's interpreter and the promotion's compile, on the program caches (it outlives the
     // statement: the codes and the compile pool hold it)
     let shared = std::sync::Arc::new(program.clone_owned(Some(cache::PROGRAM_CACHES))); // alloc: Program
+    let page_bytes = if page_leader { shared.bytes() } else { 0 };
     let all: std::sync::Arc<[Func]> = entries.into(); // alloc: Program
     let pending = if tier0_env() != Tier0Env::Fail && cache::budget_bytes() != 0 {
         let hold = tier0_hold_ms();
@@ -295,7 +316,7 @@ fn tiered_codes(program: &Program, entries: &[Func], cap: u64, bound: u64, key: 
         let t0 = interp_shared(shared.clone(), f, id).map_err(|e| Box::new(PgError::error(e)))?;
         let (p, es) = (shared.clone(), all.clone());
         let up = move || promoted(&p, &es, i, key);
-        out.push(Code::tiered(t0, cap, Box::new(up)).tier0_bound(bound).tier0_module(id).tier0_background(pending.clone()).with_identity(id ^ f.0 as u128)); // alloc: Program
+        out.push(Code::tiered(t0, cap, Box::new(up)).tier0_bound(bound).tier0_page_bytes(page_bytes).tier0_module(id).tier0_background(pending.clone()).with_identity(id ^ f.0 as u128)); // alloc: Program
     }
     Ok((out, Outcome { lookup: Lookup::Miss, key, bytes: 0, timing: Default::default(), ns: 0 }))
 }
