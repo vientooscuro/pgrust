@@ -53,11 +53,8 @@ impl PullBuffer {
     /// memsig E-pub: a buffer of `cap_rows` rows of `natts` columns, its two arrays charged to `owner` (the holder that keeps
     /// the adapter: a served execution's portal or statement, a slot's session); `None`: uncharged.
     pub fn new_on(natts: usize, cap_rows: usize, owner: Option<(memledger::Owner, memledger::Kind)>) -> PullBuffer {
-        let n = (natts * cap_rows).max(1);
         let (o, k) = (owner.map(|o| o.0), owner.map_or(memledger::Kind::Region, |o| o.1));
-        let (mut values, mut isnull) = (memledger::ChargedVec::new(o, k), memledger::ChargedVec::new(o, k)); // alloc: Exec charged owner
-        values.with_vec(|v| { v.reserve_exact(n); v.resize(n, 0) }); // alloc: Exec charged owner
-        isnull.with_vec(|v| { v.reserve_exact(n); v.resize(n, 0) }); // alloc: Exec charged owner
+        let (values, isnull) = (memledger::ChargedVec::new(o, k), memledger::ChargedVec::new(o, k)); // alloc: Exec charged owner
         PullBuffer { values, isnull, region_charge: None, region: Vec::new(), byref: Vec::new(), natts, cap: cap_rows, count: 0, cursor: 0 } // alloc: Exec
     }
 
@@ -126,6 +123,25 @@ fn charge_to(charge: &mut Option<budget::Charge>, cap: u64) {
     }
 }
 
+/// The arrays keep their initialized prefix across fetches. A new high
+/// water mark grows them directly from the batch, without zero-filling a
+/// full block before the first row. A second push keeps the earlier rows.
+fn copy_cells<T: Copy>(dst: &mut memledger::ChargedVec<T>, at: usize, cells: &[T], limit: usize) {
+    let end = at + cells.len();
+    if let Some(out) = dst.get_mut(at..end) {
+        out.copy_from_slice(cells);
+        return;
+    }
+    dst.with_vec(|v| {
+        if end > v.capacity() {
+            let cap = end.max(v.capacity().saturating_mul(2).min(limit));
+            v.reserve_exact(cap - v.len()); // alloc: Exec charged owner
+        }
+        v.truncate(at);
+        v.extend_from_slice(cells); // alloc: Exec charged owner
+    });
+}
+
 impl Sink for PullBuffer {
     fn push(&mut self, batch: BorrowedBatch<'_>) -> Result<Flow> {
         if self.count + batch.rows > self.cap {
@@ -136,8 +152,8 @@ impl Sink for PullBuffer {
             return Err(Error::host("pull adapter row width"));
         }
         let at = self.count * n;
-        self.values[at..at + batch.rows * n].copy_from_slice(batch.values);
-        self.isnull[at..at + batch.rows * n].copy_from_slice(batch.isnull);
+        copy_cells(&mut self.values, at, batch.values, self.cap * n);
+        copy_cells(&mut self.isnull, at, batch.isnull, self.cap * n);
         if !batch.region.is_empty() {
             let base = self.region.len();
             let old = self.region.as_ptr() as u64;
@@ -532,4 +548,33 @@ fn pull_region_tracks_actual_payload_and_keeps_earlier_references() {
     assert_eq!(buf.values[..6], [first, p, p, p, first + 3, q]);
     buf.end_run();
     assert_eq!(buf.region_capacity(), 0);
+}
+
+#[test]
+fn pull_cells_charge_only_delivered_rows_and_reuse_the_largest_block() {
+    let owner = (memledger::Owner::Session(memledger::current()), memledger::Kind::Region);
+    let mut buf = PullBuffer::new_on(2, 64, Some(owner));
+    let charged = |b: &PullBuffer| b.values.charged_bytes() + b.isnull.charged_bytes();
+    let push = |b: &mut PullBuffer, values: &[Datum], isnull: &[u8]| {
+        b.push(BorrowedBatch { natts: 2, rows: values.len() / 2, values, isnull, region: &[] })
+    };
+    assert_eq!(charged(&buf), 0);
+    push(&mut buf, &[7, 8], &[0, 1]).unwrap();
+    assert_eq!(charged(&buf), 18);
+    push(&mut buf, &[9, 10], &[1, 0]).unwrap();
+    assert_eq!(&buf.values[..4], &[7, 8, 9, 10]);
+    assert_eq!(&buf.isnull[..4], &[0, 1, 1, 0]);
+    assert!(push(&mut buf, &[1; 128], &[0; 128]).is_err());
+    assert_eq!(buf.buffered(), 2);
+    buf.end_run();
+    push(&mut buf, &[3; 128], &[0; 128]).unwrap();
+    assert_eq!(charged(&buf), 64 * 18);
+    let ptrs = (buf.values.as_ptr(), buf.isnull.as_ptr());
+    buf.end_run();
+    push(&mut buf, &[13, 14], &[1, 0]).unwrap();
+    assert_eq!(buf.buffered(), 1);
+    assert_eq!(&buf.values[..2], &[13, 14]);
+    assert_eq!(&buf.isnull[..2], &[1, 0]);
+    assert_eq!((buf.values.as_ptr(), buf.isnull.as_ptr()), ptrs);
+    assert_eq!(charged(&buf), 64 * 18);
 }
