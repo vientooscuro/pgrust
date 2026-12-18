@@ -1,4 +1,4 @@
-//! Bounded reuse of by-value projections for interleaved unique key
+//! Bounded reuse of small projections for interleaved unique key
 //! probes. LastPoint admits immediate unique equality under one MVCC
 //! snapshot. All entries die with the binding, including on EPQ.
 
@@ -15,6 +15,8 @@ const ADMIT_HITS: u16 = 16;
 #[derive(Default)]
 pub(super) struct Points {
     remaining: u16,
+    /// One-based index of a short text column, zero for by-value projections.
+    text: u8,
     table: Option<Box<Table>>,
 }
 
@@ -54,15 +56,46 @@ impl Table {
     }
 }
 
+/// Preserve either packed or ordinary inline text, including the header.
+/// External and compressed data always use the regular tuple walk.
+fn inline_text(image: &[u8]) -> Option<[Word; 2]> {
+    let len = image.len();
+    if !(1..=16).contains(&len) {
+        return None;
+    }
+    #[cfg(target_endian = "little")]
+    let packed = (len as u8) << 1 | 1;
+    #[cfg(target_endian = "big")]
+    let packed = len as u8 | 0x80;
+    let plain = types_tuple::varatt::set_varsize_4b_word(len as u32).to_ne_bytes();
+    if image[0] != packed && !image.starts_with(&plain) {
+        return None;
+    }
+    let mut bytes = [0; 16];
+    bytes[..len].copy_from_slice(image);
+    Some([Word::from_ne_bytes(bytes[..8].try_into().ok()?), Word::from_ne_bytes(bytes[8..].try_into().ok()?)])
+}
+
 impl Points {
     pub(super) fn new(attnos: &[i16], heap: &Relation<'_>) -> Self {
-        if heap.rd_id < types_core::catalog::FirstUnpinnedObjectId
-            || !(1..=COLUMNS).contains(&attnos.len()) || attnos.iter().any(|&a| {
-            a <= 0 || !heap.rd_att.attrs[a as usize - 1].attbyval
-        }) {
+        use types_core::catalog::{TEXTOID, VARCHAROID};
+        if heap.rd_id < types_core::catalog::FirstUnpinnedObjectId || !(1..=COLUMNS).contains(&attnos.len()) {
             return Self::default();
         }
-        Self { remaining: 128, table: None }
+        let mut text = 0;
+        for (i, &a) in attnos.iter().enumerate() {
+            if a <= 0 {
+                return Self::default();
+            }
+            let attr = &heap.rd_att.attrs[a as usize - 1];
+            if !attr.attbyval {
+                if text > 0 || attnos.len() > 2 || attr.attlen != -1 || !matches!(attr.atttypid, TEXTOID | VARCHAROID) {
+                    return Self::default();
+                }
+                text = i as u8 + 1;
+            }
+        }
+        Self { remaining: 128, text, table: None }
     }
 
     #[inline]
@@ -93,7 +126,7 @@ impl Points {
     }
 
     pub(super) fn save(&mut self, (key, command, subxid): (i32, CommandId, SubTransactionId),
-                       pos: ScanPos, attnos: &[i16], vals: &[datum::Datum], nulls: &[bool]) {
+                       pos: ScanPos, attnos: &[i16], vals: &[datum::Datum], nulls: &[bool], cells: &Cells<'_>) {
         if self.remaining != 0 {
             self.remaining -= 1;
             if self.remaining == 0 {
@@ -112,6 +145,26 @@ impl Points {
                 self.table = None;
                 return;
             }
+        }
+        if self.text != 0 {
+            let lane = self.text as usize - 1;
+            let other = 1 - lane;
+            let mut entry = Entry { key, block: pos.block, off: pos.off, ..Entry::default() };
+            if nulls[attnos[lane] as usize - 1] {
+                entry.nulls |= 1 << lane;
+            } else {
+                let Some(image) = cells.last_image(lane).and_then(inline_text) else { return };
+                entry.values[..2].copy_from_slice(&image);
+            }
+            if let Some(&a) = attnos.get(other) {
+                if nulls[a as usize - 1] {
+                    entry.nulls |= 1 << other;
+                } else {
+                    entry.values[2] = vals[a as usize - 1].as_u64();
+                }
+            }
+            *table.slot(key) = entry;
+            return;
         }
         let slot = table.slot(key);
         *slot = Entry { key, block: pos.block, off: pos.off, ..Entry::default() };
@@ -138,9 +191,20 @@ impl IndexSource {
             return Ok(false);
         }
         cancelpoll::step("index_source replay: one unique heap row").tick()?;
-        // bounded("key-columns: one to three by-value outputs")
-        for k in 0..self.recipe.attnos.len() {
-            cells.put(k, entry.values[k], entry.nulls & (1 << k) != 0);
+        if self.repeat.points.text == 0 {
+            // bounded("key-columns: one to three by-value outputs")
+            for k in 0..self.recipe.attnos.len() {
+                cells.put(k, entry.values[k], entry.nulls & (1 << k) != 0);
+            }
+        } else {
+            let lane = self.repeat.points.text as usize - 1;
+            // The local copy is word-aligned. put copies the complete validated
+            // image into this row's window before growth or another probe.
+            cells.put(lane, entry.values.as_ptr() as Word, entry.nulls & (1 << lane) != 0);
+            if self.recipe.attnos.len() == 2 {
+                let other = 1 - lane;
+                cells.put(other, entry.values[2], entry.nulls & (1 << other) != 0);
+            }
         }
         self.pos = ScanPos::row(self.recipe.heap, entry.block, entry.off);
         self.open = false;

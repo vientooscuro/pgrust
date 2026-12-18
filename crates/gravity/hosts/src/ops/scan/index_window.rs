@@ -262,6 +262,15 @@ pub struct Cells<'a> {
 }
 
 impl Cells<'_> {
+    /// Called after the row's only by-reference lane was put, while its
+    /// complete image is still at the end of the window.
+    pub(super) fn last_image(&self, k: usize) -> Option<&[u8]> {
+        if self.byref[k] != -1 {
+            return None;
+        }
+        self.bytes.get(self.lanes[k * IOS_MAX_ROWS + self.row] as usize..)
+    }
+
     /// Lane `k`'s cell of this row: its word, or NULL (the word is never read: its valid bit is clear). A lane's valid
     /// words are written only once the window holds a NULL cell of it, every earlier row then valid; a lane with none
     /// carries no valid words. A by-reference cell's word points at its image, live until the walk's next row (inside the

@@ -814,7 +814,7 @@ pub struct IndexSource {
 }
 
 /// A single pinned slot can serve consecutive probes, even of varlena
-/// columns. The optional table for interleaved probes only holds byvals.
+/// columns. The optional table for interleaved probes owns each image.
 #[derive(Default)]
 struct LastPoint {
     enabled: bool,
@@ -1157,7 +1157,7 @@ impl IndexSource {
         }
         if track {
             if let Some(stamp) = self.repeat.stamp {
-                self.repeat.points.save(stamp, self.pos, &self.recipe.attnos, vals, nulls);
+                self.repeat.points.save(stamp, self.pos, &self.recipe.attnos, vals, nulls, cells);
             }
         }
         Ok(true)
