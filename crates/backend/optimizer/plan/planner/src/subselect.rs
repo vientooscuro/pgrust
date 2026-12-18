@@ -908,14 +908,26 @@ pub fn ss_process_sublinks<'mcx>(
     Ok(process_sublinks_mutator(run, expr, is_qual, &mut lookups)?.unwrap_or(expr))
 }
 
-// A target list can contain the same scalar lookup many times. Only
-// share a PARAM_EXEC produced by build_subplan for an uncorrelated,
-// immutable, single-table SELECT. Equality includes the rewritten
+// Inlining can copy a scalar lookup or count into many target expressions.
+// Only share a PARAM_EXEC produced by build_subplan for an uncorrelated
+// immutable lookup at this level. Equality includes the rewritten
 // range table, permissions, predicate, types and external parameter ids.
 // Never share across query levels or across expression preprocessing.
-type LookupKey = (types_core::Oid, i16);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookupKey {
+    Column(types_core::Oid, i16),
+    Count(types_core::Oid, usize),
+}
 
-fn scalar_lookup(sl: &SubLink<'_>) -> Option<LookupKey> {
+fn scalar_lookup(sl: &SubLink<'_>) -> PgResult<Option<LookupKey>> {
+    let Some(q) = sl.subselect.as_query() else { return Ok(None) };
+    if q.hasAggs {
+        return count_lookup(sl, q);
+    }
+    Ok(column_lookup(sl))
+}
+
+fn column_lookup(sl: &SubLink<'_>) -> Option<LookupKey> {
     let q = sl.subselect.as_query()?;
     if sl.subLinkType != SubLinkType::EXPR_SUBLINK || sl.testexpr.is_some()
         || q.commandType != types_nodes::CmdType::CMD_SELECT
@@ -931,7 +943,74 @@ fn scalar_lookup(sl: &SubLink<'_>) -> Option<LookupKey> {
     let v = q.targetList.nth(0).as_target_entry()?.expr.as_var()?;
     (r.rtekind == RTEKind::RTE_RELATION && r.relkind == b'r'
         && r.tablesample.is_none() && r.securityQuals.is_nil() && v.varlevelsup == 0)
-        .then_some((r.relid, v.varattno))
+        .then_some(LookupKey::Column(r.relid, v.varattno))
+}
+
+// A count over ordinary tables may use a scalar column of an enclosing
+// CTE as a key. Do not admit arbitrary nested queries, including locks,
+// sampling, or computations that depend on which row of a parent is active.
+struct UnsafeCountInput;
+
+impl<'m> NodeWalker<'m> for UnsafeCountInput {
+    fn visit(&mut self, n: Node<'m>) -> PgResult<bool> {
+        if let Some(sl) = n.as_sub_link() {
+            let Some(q) = sl.subselect.as_query() else { return Ok(true) };
+            if sl.subLinkType != SubLinkType::EXPR_SUBLINK || sl.testexpr.is_some()
+                || q.commandType != types_nodes::CmdType::CMD_SELECT
+                || q.hasAggs || q.hasSubLinks || q.hasTargetSRFs || q.hasWindowFuncs
+                || q.hasModifyingCTE || q.hasForUpdate || q.hasRowSecurity
+                || q.rtable.len() != 1 || q.targetList.len() != 1
+                || !q.rowMarks.is_nil() || !q.cteList.is_nil() || !q.groupClause.is_nil()
+                || !q.groupingSets.is_nil() || q.havingQual.is_some() || q.setOperations.is_some()
+                || q.limitOffset.is_some() || q.limitCount.is_some()
+                || !q.sortClause.is_nil() || !q.distinctClause.is_nil()
+                || q.jointree.is_none_or(|j| j.quals.is_some() || j.fromlist.len() != 1)
+            {
+                return Ok(true);
+            }
+            let r = q.rtable.nth(0).as_range_tbl_entry().expect("CTE input");
+            let te = q.targetList.nth(0).as_target_entry().expect("scalar column");
+            return Ok(r.rtekind != RTEKind::RTE_CTE || r.ctelevelsup == 0 || r.self_reference
+                || r.lateral || !r.securityQuals.is_nil() || r.security_barrier
+                || te.expr.as_var().is_none_or(|v| v.varlevelsup != 0 || v.varno != 1 || v.varattno <= 0));
+        }
+        if n.as_var().is_some_and(|v| v.varlevelsup != 0)
+            || n.as_param().is_some_and(|p| p.paramkind != ParamKind::PARAM_EXTERN)
+            || n.as_query().is_some() || n.as_sub_plan().is_some()
+        {
+            return Ok(true);
+        }
+        nodes_core::expression_tree_walker(n, self)
+    }
+}
+
+fn count_lookup(sl: &SubLink<'_>, q: &Query<'_>) -> PgResult<Option<LookupKey>> {
+    const COUNT_STAR: types_core::Oid = 2803;
+    if sl.subLinkType != SubLinkType::EXPR_SUBLINK || sl.testexpr.is_some()
+        || q.commandType != types_nodes::CmdType::CMD_SELECT
+        || q.hasWindowFuncs || q.hasTargetSRFs || q.hasModifyingCTE || q.hasForUpdate || q.hasRowSecurity
+        || !q.cteList.is_nil() || !q.rowMarks.is_nil() || q.setOperations.is_some()
+        || q.limitCount.is_some() || q.limitOffset.is_some() || !q.groupClause.is_nil()
+        || !q.groupingSets.is_nil() || q.havingQual.is_some() || !q.distinctClause.is_nil()
+        || !q.sortClause.is_nil() || q.targetList.len() != 1 || q.rtable.is_nil()
+    {
+        return Ok(None);
+    }
+    let expr = q.targetList.nth(0).as_target_entry().expect("count target").expr;
+    let Some(a) = expr.as_aggref() else { return Ok(None) };
+    if a.aggfnoid != COUNT_STAR || !a.aggstar || a.agglevelsup != 0 || a.aggfilter.is_some()
+        || !a.aggorder.is_nil() || !a.aggdistinct.is_nil() || !a.args.is_nil()
+        || !q.rtable.iter().all(|n| {
+            let r = n.as_range_tbl_entry().expect("count range table");
+            !r.lateral && r.securityQuals.is_nil() && !r.security_barrier && r.tablesample.is_none()
+                && (r.rtekind == RTEKind::RTE_JOIN || (r.rtekind == RTEKind::RTE_RELATION && r.relkind == b'r'))
+        })
+        || nodes_core::query_tree_walker(q, &mut UnsafeCountInput, 0)?
+    {
+        return Ok(None);
+    }
+    let first = q.rtable.nth(0).as_range_tbl_entry().expect("count input");
+    Ok(Some(LookupKey::Count(first.relid, q.rtable.len())))
 }
 
 fn process_sublinks_mutator<'mcx>(
@@ -948,7 +1027,7 @@ fn process_sublinks_mutator<'mcx>(
             None => None,
             Some(te) => Some(process_sublinks_mutator(run, te, false, lookups)?.unwrap_or(te)),
         };
-        let lookup = scalar_lookup(sl);
+        let lookup = scalar_lookup(sl)?;
         if let Some(key) = lookup {
             if let Some((_, _, param)) = lookups.iter().find(|(k, q, _)| {
                 *k == key && types_nodes::equal(*q, sl.subselect)
