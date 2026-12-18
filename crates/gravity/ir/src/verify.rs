@@ -418,21 +418,37 @@ fn verify_types(p: &Program, f: &Function) -> Result<(), String> { // alloc: Col
     if f.params.iter().chain(&f.returns).any(|t| t.is_vector()) {
         return Err(String::from("vector types never cross a function boundary")); // alloc: Cold
     }
+    #[cold]
+    fn bad_operand(v: Value) -> String { // alloc: Cold
+        format!("v{} out of range", v.0) // alloc: Cold
+    }
+    #[cold]
+    fn bad_expected(what: Site, v: Value, got: Type, t: Type) -> String { // alloc: Cold
+        format!("{what}: v{} is {got:?}, expected {t:?}", v.0) // alloc: Cold
+    }
+    #[cold]
+    fn bad_pair(what: Site, a: Value, ta: Type, b: Value, tb: Type) -> String { // alloc: Cold
+        format!("{what}: v{} is {ta:?} but v{} is {tb:?}", a.0, b.0) // alloc: Cold
+    }
+    #[cold]
+    fn bad_result(what: Site, result_ty: Option<Type>, t: Option<Type>) -> String { // alloc: Cold
+        format!("{what}: result type {result_ty:?}, expected {t:?}") // alloc: Cold
+    }
     // Types (dominance: `verify_function_dominance`, which `verify` runs after).
     let ty = |v: Value| -> Result<Type, String> { // alloc: Cold
-        f.values.get(v.index()).copied().ok_or_else(|| format!("v{} out of range", v.0)) // alloc: Cold
+        f.values.get(v.index()).copied().ok_or_else(|| bad_operand(v)) // alloc: Cold
     };
     let expect = |v: Value, t: Type, what: Site| -> Result<(), String> { // alloc: Cold
         let got = ty(v)?;
         if got != t {
-            return Err(format!("{what}: v{} is {got:?}, expected {t:?}", v.0)); // alloc: Cold
+            return Err(bad_expected(what, v, got, t)); // alloc: Cold
         }
         Ok(())
     };
     let same = |a: Value, b: Value, what: Site| -> Result<Type, String> { // alloc: Cold
         let (ta, tb) = (ty(a)?, ty(b)?);
         if ta != tb {
-            return Err(format!("{what}: v{} is {ta:?} but v{} is {tb:?}", a.0, b.0)); // alloc: Cold
+            return Err(bad_pair(what, a, ta, b, tb)); // alloc: Cold
         }
         Ok(ta)
     };
@@ -452,7 +468,7 @@ fn verify_types(p: &Program, f: &Function) -> Result<(), String> { // alloc: Col
             let result_ty = inst.result.map(ty).transpose()?;
             let need = |t: Option<Type>| -> Result<(), String> { // alloc: Cold
                 if result_ty != t {
-                    return Err(format!("{what}: result type {result_ty:?}, expected {t:?}")); // alloc: Cold
+                    return Err(bad_result(what, result_ty, t)); // alloc: Cold
                 }
                 Ok(())
             };
