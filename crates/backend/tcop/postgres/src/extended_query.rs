@@ -198,9 +198,9 @@ pub fn exec_parse_message<'mcx>(
 ) -> PgResult<()> {
     let save_log_statement_stats = log_statement_stats();
 
-    // C: `debug_query_string = query_string;` (exec_parse_message top),
-    // cleared at the message's end — the scope's drop.
-    let _debug_query = elog::debug_query_string_scope(query_string);
+    // Finish successful messages without retaining SQL. On error the
+    // guard's drop keeps the statement text until the tcop catch reports it.
+    let debug_query = elog::debug_query_string_scope(query_string);
 
     backend_status_seams::pgstat_report_activity::call(
         backend_status_seams::BackendState::STATE_RUNNING,
@@ -240,7 +240,7 @@ pub fn exec_parse_message<'mcx>(
         });
         if matches!(reused, Ok(true)) {
             crate::stmt_trace::probe("p.reuse");
-            return finish_parse_message(stmt_name, query_string, save_log_statement_stats);
+            return finish_parse_message(stmt_name, query_string, save_log_statement_stats, debug_query);
         }
         drop_unnamed_stmt();
         reused?;
@@ -310,13 +310,14 @@ pub fn exec_parse_message<'mcx>(
         UNNAMED_STMT_PSRC.with(|c| c.set(Some(psrc)));
     }
 
-    finish_parse_message(stmt_name, query_string, save_log_statement_stats)
+    finish_parse_message(stmt_name, query_string, save_log_statement_stats, debug_query)
 }
 
 fn finish_parse_message(
     stmt_name: &str,
     query_string: &str,
     save_log_statement_stats: bool,
+    debug_query: elog::DebugQueryStringScope<'_>,
 ) -> PgResult<()> {
     let is_named = !stmt_name.is_empty();
     xact::CommandCounterIncrement()?;
@@ -346,6 +347,7 @@ fn finish_parse_message(
         ShowUsage("PARSE MESSAGE STATISTICS")?;
     }
 
+    debug_query.finish();
     Ok(())
 }
 
@@ -689,7 +691,7 @@ pub fn exec_bind_message<'mcx>(
     let save_log_statement_stats = log_statement_stats();
 
     // C: `debug_query_string = psrc->query_string;` (exec_bind_message).
-    let _debug_query = elog::debug_query_string_scope(query_string);
+    let debug_query = elog::debug_query_string_scope(query_string);
 
     backend_status_seams::pgstat_report_activity::call(
         backend_status_seams::BackendState::STATE_RUNNING,
@@ -1118,6 +1120,7 @@ pub fn exec_bind_message<'mcx>(
         ShowUsage("BIND MESSAGE STATISTICS")?;
     }
 
+    debug_query.finish();
     Ok(())
 }
 
@@ -1198,7 +1201,7 @@ pub fn exec_execute_message<'mcx>(
 
     // C: `debug_query_string = sourceText;` (exec_execute_message) — the
     // MessageContext copy above outlives this frame, as C's pstrdup does.
-    let _debug_query = elog::debug_query_string_scope(source_text);
+    let debug_query = elog::debug_query_string_scope(source_text);
 
     backend_status_seams::pgstat_report_activity::call(
         backend_status_seams::BackendState::STATE_RUNNING,
@@ -1370,6 +1373,7 @@ pub fn exec_execute_message<'mcx>(
         ShowUsage("EXECUTE MESSAGE STATISTICS")?;
     }
 
+    debug_query.finish();
     Ok(())
 }
 
