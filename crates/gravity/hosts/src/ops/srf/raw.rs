@@ -164,70 +164,91 @@ pub(super) fn empty_array(value: datum::Datum, element: u32) -> bool {
     }
 }
 
-pub(super) fn empty_jsonb_array(value: datum::Datum) -> bool {
+/// A plain inline root [] or [value]. The first word includes all the
+/// type bits, so JSONB scalars are not singletons. Element decoding stays
+/// with the original jsonb_to_recordset, including non-object errors.
+pub(super) fn small_jsonb_array(value: datum::Datum) -> Option<usize> {
     use types_tuple::varatt;
-    // jsonb.h: the root of [] has only the array flag, no count or entries.
     const JB_FARRAY: u32 = 0x4000_0000;
     let p = value.as_u64() as *const u8;
-    // SAFETY: the live SPI slot contains non-null JSONB. Read a single
-    // header word only if the entire inline payload is exactly four bytes.
+    // SAFETY: the non-null JSONB parameter owns this image through the
+    // fetch. Read only the root of an inline, uncompressed, sized datum.
     unsafe {
         if p.is_null() || varatt::varatt_is_1b_e(p) {
-            return false;
+            return None;
         }
         let offset = if varatt::varatt_is_1b(p) {
             1
         } else if varatt::varatt_is_4b_u(p) {
             4
         } else {
-            return false;
+            return None;
         };
-        varatt::varsize_any(p) == offset + 4
-            && p.add(offset).cast::<u32>().read_unaligned() == JB_FARRAY
+        let len = varatt::varsize_any(p).checked_sub(offset)?;
+        if len < 4 {
+            return None;
+        }
+        match p.add(offset).cast::<u32>().read_unaligned() {
+            JB_FARRAY if len == 4 => Some(0),
+            x if x == JB_FARRAY + 1 && len >= 8 => Some(1),
+            _ => None,
+        }
     }
 }
 
-/// Retrieve a named composite from a one-element array. The SPI parameter
-/// owns both a flat image and any expanded element until the row is sent.
-pub(super) fn single_composite(value: datum::Datum, element: u32) -> Option<datum::Datum> {
-    fn flat(img: &[u8], element: u32) -> Option<datum::Datum> {
+/// Borrow the live parameter's non-null, one-dimensional composite elements.
+/// Both a flat image and any expanded elements remain owned by the SPI parameter.
+pub(super) fn composites(value: datum::Datum, element: u32, output: &mut [datum::Datum]) -> Option<usize> {
+    fn flat(img: &[u8], element: u32, output: &mut [datum::Datum]) -> Option<usize> {
         if img.len() < 24
             || img[0] & 3 != 0
             || arrayfuncs::arr_elemtype(img) != element
             || arrayfuncs::arr_ndim(img) != 1
-            || arrayfuncs::arr_dim(img, 0) != 1
             || arrayfuncs::arr_hasnull(img)
         {
             return None;
         }
-        let item = img.get(arrayfuncs::arr_data_offset(img)..)?;
-        if item.len() < 4 || item[0] & 3 != 0 || arrayfuncs::arr_size(item) > item.len() {
-            return None;
+        let n = usize::try_from(arrayfuncs::arr_dim(img, 0)).ok().filter(|&n| n > 0)?;
+        let mut off = arrayfuncs::arr_data_offset(img);
+        for out in output.get_mut(..n)? {
+            let item = img.get(off..)?;
+            if item.len() < 4 || item[0] & 3 != 0 {
+                return None;
+            }
+            let size = arrayfuncs::arr_size(item);
+            if size < core::mem::size_of::<types_tuple::HeapTupleHeaderData>() || size > item.len() {
+                return None;
+            }
+            *out = datum::Datum::from_u64(item.as_ptr() as u64);
+            // A named composite has double alignment, checked by the caller.
+            off = off.checked_add(size)?.checked_next_multiple_of(8)?;
         }
-        Some(datum::Datum::from_u64(item.as_ptr() as u64))
+        Some(n)
     }
     // SAFETY: the caller checked the non-null argument to unnest(anyarray)
     // against the live parameter and the named, composite whole-row Var.
     unsafe {
         if let Some(p) = arrayfuncs::expanded_array(value) {
             let h = &*p;
-            if h.ndims != 1 || h.dims[0] != 1 || h.element_type != element || h.typlen != -1 || h.typbyval {
+            if h.ndims != 1 || h.element_type != element || h.typlen != -1 || h.typbyval || h.typalign != b'd' {
                 return None;
             }
+            let n = usize::try_from(h.dims[0]).ok().filter(|&n| n > 0 && n <= output.len())?;
             if let Some((items, nulls)) = h.dvalues() {
-                if nulls.is_some_and(|v| v.first() != Some(&false)) {
+                if nulls.is_some_and(|v| v.get(..n).is_none_or(|flags| flags.iter().any(|&b| b))) {
                     return None;
                 }
-                return items.first().copied();
+                output[..n].copy_from_slice(items.get(..n)?);
+                return Some(n);
             }
-            return flat(h.fvalue()?, element);
+            return flat(h.fvalue()?, element, output).filter(|&len| len == n);
         }
         let p = value.as_u64() as *const u8;
-        if *p & 3 != 0 {
+        if p.is_null() || *p & 3 != 0 {
             return None;
         }
         let len = arrayfuncs::arr_size(core::slice::from_raw_parts(p, 4));
-        flat(core::slice::from_raw_parts(p, len), element)
+        flat(core::slice::from_raw_parts(p, len), element, output)
     }
 }
 
@@ -238,7 +259,7 @@ pub(super) fn read_composite(
     nulls: &mut [bool],
 ) -> bool {
     use types_tuple::{HeapTupleData, HeapTupleHeaderData, ItemPointerData};
-    // SAFETY: item comes from single_composite. Only a full aligned image
+    // SAFETY: item comes from composites. Only a full aligned image
     // with the current type and attribute count is handed to heap_deform_tuple.
     let p = item.as_u64() as *const u8;
     unsafe {

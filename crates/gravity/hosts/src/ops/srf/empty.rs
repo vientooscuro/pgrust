@@ -1,15 +1,15 @@
-//! Empty or singleton unnest input to a scalar initplan. The normal executor entry has
+//! Empty or short unnest input to a scalar initplan. The normal executor entry has
 //! already checked permissions. Inspect the parameter again on every call.
 use datum::Datum;
 use mcx::Mcx;
 use types_core::Oid;
 use types_error::PgResult;
-use types_nodes::plannodes::{FunctionScan, Plan, PlannedStmt};
+use types_nodes::plannodes::{FunctionScan, Plan, PlannedStmt, Sort};
 use types_nodes::primnodes::{ParamKind, SubLinkType};
 use types_portal::{params, ParamListHandle};
 
 enum Output<'m> {
-    One(&'m FunctionScan<'m>, Oid, Datum),
+    Rows(&'m FunctionScan<'m>, &'m Sort<'m>, Oid, Datum),
     Array(Oid),
     Default(Datum),
 }
@@ -112,7 +112,7 @@ fn resolve<'m>(ps: &PlannedStmt<'m>, params: ParamListHandle) -> Option<Output<'
         return None;
     }
     // Plain comparisons cannot introduce another execution boundary.
-    // For a singleton we additionally check each comparison's function.
+    // For live elements we additionally check each comparison's function.
     if !fp.qual.iter().all(|q| {
         q.as_op_expr().is_some_and(|op| {
             !op.opretset
@@ -162,14 +162,14 @@ fn resolve<'m>(ps: &PlannedStmt<'m>, params: ParamListHandle) -> Option<Output<'
         if te.resjunk || row.varno != scan.scan.scanrelid as i32 || row.varattno != 0 || row.vartype != elem || row.varlevelsup != 0 {
             return None;
         }
-        return Some(Output::One(scan, elem, slot.value));
+        return Some(Output::Rows(scan, child.as_sort()?, elem, slot.value));
     }
     Some(out)
 }
 
 pub fn scalar(ps: &PlannedStmt<'_>, params: ParamListHandle, mcx: Mcx<'_>) -> PgResult<Option<Datum>> {
     match resolve(ps, params) {
-        Some(Output::One(scan, elem, value)) => super::singleton::sorted(mcx, scan, params, elem, value),
+        Some(Output::Rows(scan, sort, elem, value)) => super::singleton::sorted(mcx, scan, sort, params, elem, value),
         Some(Output::Array(elem)) => {
             let image = arrayfuncs::construct_empty_array(mcx, elem)?;
             Ok(Some(Datum::from_u64(image.leak().as_ptr() as u64)))

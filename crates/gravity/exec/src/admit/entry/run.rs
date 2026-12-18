@@ -428,6 +428,24 @@ impl Serve {
         Ok(true)
     }
 
+    #[inline(never)]
+    fn short_recordset(&mut self, params: types_portal::ParamListHandle, count: u64, dest: &mut DestReceiver<'_>) -> PgResult<bool> {
+        use gravity_hosts::ops::srf::recordset::{self, Fetch};
+        let (Some(ps), Some(td)) = (self.a.pstmt, self.tupdesc.as_ref()) else { return Ok(false) };
+        match recordset::fetch(ps, params, self.a.query_env, count, td)? {
+            None => return Ok(false),
+            Some(Fetch::Empty) => self.es_processed = 0,
+            Some(Fetch::One(row)) => {
+                let n = td.natts as usize;
+                DestSink::new(self.mcx(), td.clone(), dest).send_row(&row.values[..n], &row.nulls[..n])?;
+                self.sent = 1;
+                self.es_processed = 1;
+                self.rows = 1;
+            }
+        }
+        Ok(true)
+    }
+
     /// One executor_run step inside the statement's level (`reentry::enter`): the open at the first, the pull, the close at
     /// the end (D622: split out so a nested statement's step runs with its grants handed, `runner::hand`).
     #[allow(clippy::too_many_arguments)]
@@ -435,13 +453,12 @@ impl Serve {
         let amcx = b.admit_mcx();
         self.via = if depth > 0 { VIA_NESTED } else if self.rearmed { VIA_REARMED } else { VIA };
         if !self.run.is_open() {
-            // SPI startup has installed the tuple descriptor. Preserve the
-            // ordinary zero-row fetch and completion for the PL loop target.
+            // Run a zero- or one-row recordset through the normal SPI fetch
+            // only when the whole cursor fits before the suspension point.
             if self.named_cursor && count > 0 && !instrumented && !rewindable && self.sent == 0
                 && self.cmd == Cmd::Select && matches!(*dest, DestReceiver::SpiPrintTup)
                 && self.report.is_none() && !b.reporting()
-                && self.a.pstmt.is_some_and(|ps| gravity_hosts::ops::srf::recordset::empty(ps, params)) {
-                self.es_processed = 0;
+                && self.short_recordset(params, count, dest)? {
                 return self.complete_step(b, false, false);
             }
             if count == 0 && !instrumented && !rewindable && matches!(*dest, DestReceiver::SpiPrintTup)
