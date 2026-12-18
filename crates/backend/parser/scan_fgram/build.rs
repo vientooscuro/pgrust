@@ -63,21 +63,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     assert_eq!(starts.len(), 25);
 
-    validate(&trans, &starts, eob);
+    let states = validate(&trans, &starts, eob);
 
     let mut dfa = String::new();
     let _ = writeln!(dfa, "pub const YY_NUM_RULES: i32 = {num_rules};");
     let _ = writeln!(dfa, "pub const YY_END_OF_BUFFER: i32 = {eob};");
-    let _ = writeln!(dfa, "pub static YY_START_STATE: [u32; 25] = {starts:?};");
-    let _ = writeln!(dfa, "pub static YY_TRANSITION: [YyTransInfo; {}] = [", trans.len());
-    for chunk in trans.chunks(16) {
-        dfa.push_str("    ");
-        for &(v, n) in chunk {
-            let _ = write!(dfa, "t({v},{n}),");
-        }
-        dfa.push('\n');
-    }
-    dfa.push_str("];\n");
+    compact(&mut dfa, &trans, &starts, &states);
     fs::write(out.join("dfa.rs"), dfa)?;
     Ok(())
 }
@@ -123,19 +114,18 @@ fn parse_start_states(src: &str) -> Result<Vec<u32>, Box<dyn Error>> {
         .collect())
 }
 
-// Proves every state reachable from any start condition keeps state-1 and
-// state+0..=256 in bounds, so the walk's unchecked indexing is sound.
-fn validate(trans: &[(i32, i32)], starts: &[u32], eob: i32) {
+// Validate flex's sparse table and enumerate every reachable state.
+fn validate(trans: &[(i32, i32)], starts: &[u32], eob: i32) -> Vec<usize> {
     let len = trans.len() as i64;
     let mut seen = vec![false; trans.len()];
     let mut queue: VecDeque<i64> = starts.iter().map(|&s| s as i64).collect();
-    let mut reachable = 0u32;
+    let mut reachable = Vec::new();
     while let Some(s) = queue.pop_front() {
         if seen[s as usize] {
             continue;
         }
         seen[s as usize] = true;
-        reachable += 1;
+        reachable.push(s as usize);
         assert!(s >= 1 && s + 256 < len, "state {s} out of bounds");
         let act = trans[(s - 1) as usize].1;
         assert!((0..=eob + 12 + 1).contains(&act), "state {s} bad action {act}");
@@ -146,5 +136,67 @@ fn validate(trans: &[(i32, i32)], starts: &[u32], eob: i32) {
             }
         }
     }
-    assert!(reachable > 200, "suspiciously few reachable states: {reachable}");
+    assert!(reachable.len() > 200, "suspiciously few reachable states: {}", reachable.len());
+    reachable
+}
+
+// Keep one column per distinct transition vector. State zero is a jam, so
+// the runtime walk needs only a byte lookup for each (class, state) pair.
+fn compact(out: &mut String, trans: &[(i32, i32)], starts: &[u32], states: &[usize]) {
+    let mut ids = vec![0u8; trans.len()];
+    let mut actions = [0u8; 256];
+    for (i, &s) in states.iter().enumerate() {
+        let id = u8::try_from(i + 1).expect("too many flex states for byte transitions");
+        ids[s] = id;
+        actions[id as usize] = u8::try_from(trans[s - 1].1).expect("flex action out of range");
+    }
+    let initial: Vec<u8> = starts.iter().map(|&s| ids[s as usize]).collect();
+    let mut classes = [0u8; 257];
+    let mut columns: Vec<[u8; 256]> = Vec::new();
+    for (c, class) in classes.iter_mut().enumerate() {
+        let mut column = [0u8; 256];
+        for &s in states {
+            let (verify, delta) = trans[s + c];
+            if verify == c as i32 {
+                column[ids[s] as usize] = ids[(s as i64 + i64::from(delta)) as usize];
+            }
+        }
+        let idx = match columns.iter().position(|v| v == &column) {
+            Some(i) => i,
+            None => {
+                columns.push(column);
+                columns.len() - 1
+            }
+        };
+        *class = u8::try_from(idx).expect("too many flex character classes for a byte");
+    }
+
+    // Decode back to original offsets and verify every start, action, jam
+    // and transition, including the EOB sentinel and flex's NUL class.
+    for (&raw, &id) in starts.iter().zip(&initial) {
+        assert_ne!(id, 0);
+        assert_eq!(states[id as usize - 1], raw as usize);
+    }
+    for (i, &s) in states.iter().enumerate() {
+        assert_eq!(i32::from(actions[i + 1]), trans[s - 1].1);
+        for (c, &class) in classes.iter().enumerate() {
+            let id = columns[class as usize][i + 1];
+            let (verify, delta) = trans[s + c];
+            if verify == c as i32 {
+                assert_ne!(id, 0, "missing transition from {s} on {c}");
+                assert_eq!(states[id as usize - 1] as i64 - s as i64, i64::from(delta));
+            } else {
+                assert_eq!(id, 0, "spurious transition from {s} on {c}");
+            }
+        }
+    }
+
+    let _ = writeln!(out, "pub static YY_START_STATE: [u8; 25] = {initial:?};");
+    let _ = writeln!(out, "static YY_ACTION: [u8; 256] = {actions:?};");
+    let _ = writeln!(out, "static YY_CLASS: [u8; 257] = {classes:?};");
+    let _ = writeln!(out, "static YY_NEXT: [[u8; 256]; {}] = [", columns.len());
+    for column in columns {
+        let _ = writeln!(out, "    {column:?},");
+    }
+    out.push_str("];\n");
 }
