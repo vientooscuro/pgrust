@@ -79,6 +79,13 @@ pub(super) fn fixed_limit<'p>(root: Node<'p>) -> Option<(Node<'p>, i64)> {
         let same = match (out.expr.as_var(), src.expr.as_var()) {
             (Some(a), Some(b)) => a.varno == OUTER_VAR && a.varattno == src.resno && a.varlevelsup == 0
                 && a.vartype == b.vartype && a.vartypmod == b.vartypmod && a.varcollid == b.varcollid,
+            // The Result below a limit can evaluate scalar calls. Check the
+            // projected slot type, including the typmod of a length coercion.
+            (Some(a), None) if src.expr.as_func_expr().is_some() && child.as_result().is_some() => {
+                use gravity_expr::nodes::func::{expr_collation, expr_type, expr_typmod};
+                a.varno == OUTER_VAR && a.varattno == src.resno && a.varlevelsup == 0
+                    && a.vartype == expr_type(src.expr) && a.vartypmod == expr_typmod(src.expr) && a.varcollid == expr_collation(src.expr)
+            }
             (Some(a), None) => src.expr.as_const().is_some_and(|c| a.varno == OUTER_VAR && a.varattno == src.resno
                 && a.varlevelsup == 0 && a.vartype == c.consttype && a.vartypmod == c.consttypmod && a.varcollid == c.constcollid),
             _ => out.expr.as_const().is_some() && types_nodes::equal::equal(out.expr, src.expr),

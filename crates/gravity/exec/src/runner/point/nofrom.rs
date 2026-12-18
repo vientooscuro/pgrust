@@ -158,6 +158,22 @@ fn plancheck<'mcx>(mcx: Mcx<'mcx>, querytrees: PgVec<'mcx, Query<'mcx>>, ours: &
     Ok(())
 }
 
+/// Under a non-trimming LIMIT accept only built-in scalar calls over constants.
+/// The caller still applies runs_sql and initializes the expressions on every bind.
+fn scalar_call(expr: Node<'_>) -> bool {
+    use gravity_decompose::effects::{builtin_func, builtin_type_io, Volatility};
+    use types_core::catalog::{RECORDARRAYOID, RECORDOID};
+    stack_depth_core::check_stack_depth_or_panic();
+    let scalar = |typ| !matches!(typ, RECORDOID | RECORDARRAYOID) && builtin_type_io(typ).is_some();
+    let Some(f) = expr.as_func_expr() else { return false };
+    !f.funcretset && scalar(f.funcresulttype)
+        && builtin_func(f.funcid).is_some_and(|p| p.volatility != Volatility::Volatile)
+        && f.args.iter().all(|arg| match arg.as_const() {
+            Some(c) => scalar(c.consttype),
+            None => scalar_call(arg),
+        })
+}
+
 /// The target list of a plan hook B serves: a SELECT whose plan is a childless Result over at most an RTE_RESULT.
 pub(super) fn bare_result<'p>(p: &PlannedStmt<'p>) -> Option<&'p NodeList<'p>> {
     let plain = p.commandType == CmdType::CMD_SELECT && p.utilityStmt.is_none() && p.canSetTag && !p.hasReturning && !p.hasModifyingCTE;
@@ -171,7 +187,9 @@ pub(super) fn bare_result<'p>(p: &PlannedStmt<'p>) -> Option<&'p NodeList<'p>> {
         Some(r) => r,
         None => {
             let r = super::select::single_row_limit_child(root)?.as_result()?;
-            if p.parallelModeNeeded || !r.plan.targetlist.iter().all(|e| e.as_target_entry().is_some_and(|t| t.expr.as_const().is_some())) {
+            if p.parallelModeNeeded || !r.plan.targetlist.iter().all(|e| e.as_target_entry().is_some_and(|t| {
+                t.expr.as_const().is_some() || scalar_call(t.expr)
+            })) {
                 return None;
             }
             r
@@ -265,7 +283,7 @@ mod tests {
     use types_nodes::primnodes::{OUTER_VAR, Param};
 
     #[test]
-    fn constant_row_limit_must_preserve_the_row_and_its_descriptor() {
+    fn single_row_limit_must_preserve_the_row_and_its_descriptor() {
         let ctx = gravity_driver::mem::root::context("ResultLimitTest", true);
         let m = ctx.mcx();
         let n = |v| Node::mk_const(m, INT8OID, -1, 0, 8, datum::Datum::from_i64(v), false, true).unwrap();
@@ -297,5 +315,24 @@ mod tests {
         assert!(!takes(n(7), col(INT8OID), n(1), None, LIMIT_OPTION_WITH_TIES));
         assert!(!takes(n(7), col(INT8OID), param, None, LIMIT_OPTION_COUNT));
         assert!(!takes(param, col(INT8OID), n(1), None, LIMIT_OPTION_COUNT));
+
+        let call = |funcid, arg, funcretset, funccollid| Node::mk(m, types_nodes::primnodes::FuncExpr {
+            funcid, funcresulttype: INT8OID, funcretset, funccollid,
+            args: NodeList::make1(m, arg).unwrap(), ..Default::default()
+        }).unwrap();
+        const INT8ABS: u32 = 1230;
+        let abs = |arg| call(INT8ABS, arg, false, 0);
+        let accepts = |src, out| takes(src, out, n(50), None, LIMIT_OPTION_COUNT);
+        assert!(accepts(abs(abs(n(-7))), col(INT8OID)));
+        assert!(!accepts(abs(param), col(INT8OID)));
+        let custom = Node::mk_const(m, 90001, -1, 0, 8, datum::Datum::from_i64(7), false, true).unwrap();
+        assert!(!accepts(abs(custom), col(INT8OID)));
+        assert!(!accepts(abs(call(1598, n(0), false, 0)), col(INT8OID))); // volatile
+        assert!(!accepts(abs(call(90001, n(0), false, 0)), col(INT8OID)));
+        assert!(!accepts(abs(call(INT8ABS, n(7), true, 0)), col(INT8OID)));
+        assert!(!accepts(abs(n(7)), col(INT4OID)));
+        assert!(!accepts(call(INT8ABS, n(7), false, 1), col(INT8OID)));
+        let wrong = Node::mk_var(m, OUTER_VAR, 1, INT8OID, 4, 0, 0).unwrap();
+        assert!(!accepts(abs(n(7)), wrong));
     }
 }
