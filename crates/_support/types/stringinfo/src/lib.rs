@@ -180,6 +180,13 @@ impl<'mcx> StringInfo<'mcx> {
         }
     }
 
+    /// Replace a previously written field, for example a length prefix whose
+    /// payload may have grown the buffer. The offset survives reallocation.
+    #[inline]
+    pub fn overwrite_fixed<const N: usize>(&mut self, offset: usize, bytes: [u8; N]) {
+        self.data[offset..][..N].copy_from_slice(&bytes);
+    }
+
     #[inline]
     pub fn mcx(&self) -> Mcx<'mcx> {
         *self.data.allocator()

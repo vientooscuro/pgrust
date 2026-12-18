@@ -130,6 +130,7 @@ pub const FAST_TEXT: u8 = 13;
 /// (`send_row`). Only in `send_rows` / `send_row`, never `wire_format`'s legs.
 pub const FAST_NUMERIC: u8 = 17;
 const NUMERICOUT: Oid = 1702;
+const JSONBOUT: Oid = 3804;
 /// The scaled integers the fast numeric path renders: below 10^38, inside u128.
 const NUM_DIGITS: usize = 38;
 /// A rendered numeric's widest text: sign, 38 digits, a leading "0" and the '.'.
@@ -729,6 +730,10 @@ fn put_cols<'b>(attrs: &mut [AttrInfo], natts: usize, conv_needed: bool, buf: &m
             continue;
         }
         if this.format == 0 {
+            if this.typoutput == JSONBOUT && this.typisvarlena && !conv_needed
+                && this.finfo.is_builtin_body(JSONBOUT) && raw::put_jsonb_text(buf, out, attr)? {
+                continue;
+            }
             let cstr = function_call1_coll_in(&mut this.finfo, InvalidOid, out, attr)?;
             let s = raw::cstring_bytes(cstr);
             if conv_needed {

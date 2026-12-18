@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 numutils = { path = "../../backend/utils/adt/numutils" }
 adt_float = { path = "../../backend/utils/adt/float" }
+adt_jsonb = { path = "../../backend/utils/adt/jsonb" }
 gravity_abi = { path = "../abi" }
 gravity_driver = { path = "../driver" }
 gravity_program = { path = "../program" }

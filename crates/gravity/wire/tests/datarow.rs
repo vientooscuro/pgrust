@@ -71,6 +71,8 @@ const OIDOUT: Oid = 1799;
 const NUMERICOID: Oid = 1700;
 const NUMERICOUT: Oid = 1702;
 const NUMERICSEND: Oid = 2918;
+const JSONBOID: Oid = 3802;
+const JSONBOUT: Oid = 3804;
 
 #[derive(Clone, Copy)]
 enum RowFailure {
@@ -88,6 +90,8 @@ thread_local! {
     static OUTBUF: RefCell<[u8; 16]> = const { RefCell::new([0; 16]) };
     static NUMERIC_OUT_CALLS: Cell<u32> = const { Cell::new(0) };
     static TEXT_OUT_CALLS: Cell<u32> = const { Cell::new(0) };
+    static JSONB_BUILTIN: Cell<bool> = const { Cell::new(false) };
+    static JSONB_OUT_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The payload of a plain varlena (1-byte or 4-byte header).
@@ -180,6 +184,11 @@ fn textout_fn(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseD
     })
 }
 
+fn jsonbout_fn(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseData) -> PgResult<Datum> {
+    JSONB_OUT_CALLS.with(|n| n.set(n.get() + 1));
+    adt_jsonb::builtins::fc_jsonb_out(flinfo, fcinfo)
+}
+
 fn int4send_fn(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut FunctionCallInfoBaseData) -> PgResult<Datum> {
     let mut img = Vec::with_capacity(8);
     img.extend_from_slice(&set_varsize_4b(8));
@@ -227,6 +236,7 @@ fn install() {
             TEXTOID => Ok((TEXTOUT, true)),
             OIDOID => Ok((OIDOUT, false)),
             NUMERICOID => Ok((NUMERICOUT, true)),
+            JSONBOID => Ok((JSONBOUT, true)),
             _ => panic!("get_type_output_info: unexpected oid {oid}"),
         });
         lsyscache_seams::get_type_binary_output_info::set(|oid| match oid {
@@ -249,6 +259,13 @@ fn install() {
                 TEXTOUT => Ok(FmgrInfo::new(textout_fn, TEXTOUT, 1, true, false)),
                 OIDOUT => Ok(FmgrInfo::new(oidout_fn, OIDOUT, 1, true, false)),
                 NUMERICOUT => Ok(FmgrInfo::new(numericout_fn, NUMERICOUT, 1, true, false)),
+                JSONBOUT => {
+                    let mut f = FmgrInfo::new(jsonbout_fn, JSONBOUT, 1, true, false);
+                    if JSONB_BUILTIN.with(Cell::get) {
+                        f.set_resolution(types_fmgr::FnKind::Builtin, JSONBOUT);
+                    }
+                    Ok(f)
+                }
                 NUMERICSEND => Ok(FmgrInfo::new(numericsend_fn, NUMERICSEND, 1, true, false)),
                 INT4SEND => Ok(FmgrInfo::new(int4send_fn, INT4SEND, 1, true, false)),
                 _ => panic!("fmgr_info: unexpected oid {oid}"),
@@ -795,6 +812,48 @@ fn inline_text_beside_an_output_function_skips_textout_only_without_conversion()
             datarow(&[None, Some(b"12")]),
         ]);
         assert_eq!(TEXT_OUT_CALLS.with(Cell::get) - before, if convert { 2 } else { 0 });
+    }
+}
+
+#[test]
+fn jsonb_rows_skip_temporary_cstrings_only_for_unconverted_builtin_output() {
+    install();
+    let ctx = MemoryContext::new_wholesale("jsonb-images");
+    let jsonb = |s: &[u8]| adt_jsonb::io::jsonb_in(ctx.mcx(), s, None).unwrap().unwrap();
+    let image = jsonb(br#"{"k":[true,1.25,null,"a\nb"]}"#);
+    let mut short = vec![(((image.len() - 3) << 1) | 1) as u8];
+    short.extend_from_slice(&image[4..]);
+    let wide = jsonb(format!(r#"{{"s":"{}"}}"#, "xyz".repeat(1200)).as_bytes());
+    let j = OutCol::new("j", JSONBOID, -1, -1, false);
+    let p = numeric_program(&[j, OutCol::new("n", INT4OID, -1, 4, true), j]);
+    let render = |builtin, convert| {
+        JSONB_BUILTIN.with(|c| c.set(builtin));
+        CONVERT.with(|c| c.set(convert));
+        let mut node = WireNode::new();
+        node.prepare(&p, None).unwrap();
+        take_sent();
+        let mut row = MemoryContext::new_wholesale("jsonb-row");
+        let mut retained = 0;
+        let before = JSONB_OUT_CALLS.with(Cell::get);
+        for i in 0..50 {
+            let first = if i == 49 { wide.as_ptr() } else { short.as_ptr() };
+            let v = [first as u64, i, image.as_ptr() as u64];
+            node.send_row_in(&v, &[0, 0, u8::from(i % 5 == 0)], row.mcx()).unwrap();
+            retained += row.used();
+            row.reset();
+        }
+        (take_sent(), JSONB_OUT_CALLS.with(Cell::get) - before, retained)
+    };
+    for convert in [false, true] {
+        let (expected, calls, reference_bytes) = render(false, convert);
+        let (actual, direct_calls, bytes) = render(true, convert);
+        assert_eq!(actual, expected);
+        assert_eq!(calls, 90);
+        assert_eq!(direct_calls, if convert { calls } else { 0 });
+        if !convert {
+            eprintln!("jsonb row contexts over 50 rows, direct={bytes} reference={reference_bytes}");
+            assert!(bytes < reference_bytes, "row context retained {bytes} vs {reference_bytes} bytes");
+        }
     }
 }
 

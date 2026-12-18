@@ -46,6 +46,26 @@ pub(super) fn put_inline_text(buf: &mut StringInfo<'_>, v: u64) -> PgResult<bool
     Ok(true)
 }
 
+/// Render the builtin jsonb_out payload directly after its DataRow length.
+pub(super) fn put_jsonb_text(buf: &mut StringInfo<'_>, out: Mcx<'_>, attr: Datum) -> PgResult<bool> {
+    // SAFETY: the row owns a live non-null jsonb image until rendering is
+    // complete. The builtin expands short images and detoasts as in jsonb_out.
+    let image = unsafe { adt_jsonb::builtins::jsonb_payload_from_datum(out, attr) }?;
+    let payload = image.as_bytes();
+    let estimate = payload.len() + 4;
+    let at = buf.len();
+    // The serializer's initial reservation can exceed the actual text length.
+    // Keep the separate output buffer if the estimate alone could hit the row limit.
+    if estimate.max(64) >= mcx::MAX_ALLOC_SIZE.saturating_sub(at + 4) {
+        return Ok(false);
+    }
+    pq_sendint32(buf, 0)?;
+    adt_jsonb::io::jsonb_to_cstring_into(out, buf, payload, estimate)?;
+    let len = (buf.len() - at - 4) as u32;
+    buf.overwrite_fixed(at, len.to_be_bytes());
+    Ok(true)
+}
+
 /// The non-null numeric datum `v` of a row being sent, rendered into `out` when the fast path takes it (`put_numeric`).
 #[inline]
 pub(super) fn numeric_text(v: u64, out: &mut [u8]) -> Option<usize> {

@@ -9134,6 +9134,7 @@ name = "gravity_wire"
 version = "0.0.0"
 dependencies = [
  "adt_float",
+ "adt_jsonb",
  "adt_numeric",
  "datum",
  "fmgr_seams",

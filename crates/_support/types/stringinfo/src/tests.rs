@@ -16,6 +16,20 @@ fn init_default() {
 }
 
 #[test]
+fn overwrite_fixed_after_growth_preserves_other_bytes_and_cursor() {
+    let ctx = MemoryContext::new("t");
+    let mut s = StringInfo::with_capacity_in(ctx.mcx(), 8).unwrap();
+    s.cursor = 9;
+    s.append_bytes(b"D\0\0\0\0").unwrap();
+    s.append_bytes(&[b'x'; 1024]).unwrap();
+    s.overwrite_fixed(1, 1024u32.to_be_bytes());
+    assert_eq!(&s.as_bytes()[..5], b"D\0\0\x04\0");
+    assert_eq!(&s.as_bytes()[5..], &[b'x'; 1024]);
+    assert_eq!(s.cursor, 9);
+    assert_eq!(sentinel(&s), 0);
+}
+
+#[test]
 fn as_c_str_terminates_at_len() {
     let ctx = MemoryContext::new("t");
     let mut s = StringInfo::new_in(ctx.mcx()).unwrap();
