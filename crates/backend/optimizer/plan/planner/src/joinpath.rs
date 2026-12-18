@@ -1775,6 +1775,48 @@ fn grouped_probe_has_mirror<'m>(run: &PlannerRun<'m>, joinrel: RelId, outer: Pat
         })
 }
 
+// D1904: a correlated rescan can retain the hash of a plain relation.
+// A probe driven by an InitPlan lookup must still run that lookup on later
+// calls, even when the retained table is empty. Keep the forward semijoin
+// if one was admitted. An ordinary outer parameter needs no such restriction.
+fn init_probe_has_mirror(run: &PlannerRun<'_>, joinrel: RelId, outer: PathId, inner: PathId) -> bool {
+    use types_nodes::primnodes::ParamKind;
+    use types_pathnodes::{PathNode, JOIN_SEMI};
+
+    let root = &run.root;
+    if root.init_plans.is_empty() || !run.suspended_roots.iter().any(|p| !p.root.plan_params.is_empty()) {
+        return false;
+    }
+    let PathNode::Path(build) = root.path(inner) else { return false };
+    if build.pathtype != tag16(NodeTag::T_SeqScan) || !root.rel(build.parent).baserestrictinfo.is_empty() {
+        return false;
+    }
+    let PathNode::NestPath(probe) = root.path(outer) else { return false };
+    let Some(PathNode::IndexPath(scan)) = probe.jpath.outerjoinpath.map(|p| root.path(p)) else { return false };
+    let init_lookup = scan.indexclauses.iter().filter_map(|ic| ic.rinfo)
+        .filter_map(|r| root.expr_node(root.rinfo(r).clause).as_op_expr())
+        .any(|op| op.args.iter().filter_map(|arg| arg.as_param()).any(|p| {
+            p.paramkind == ParamKind::PARAM_EXEC && root.init_plans.iter().any(|&id| {
+                root.expr_node(id).as_sub_plan().is_some_and(|s| s.setParam.iter().any(|k| k == p.paramid))
+            })
+        }));
+    init_lookup && root.rel(joinrel).pathlist.iter().any(|&id| {
+        let join = match root.path(id) {
+            PathNode::HashPath(h) => &h.jpath,
+            PathNode::NestPath(n) => &n.jpath,
+            _ => return false,
+        };
+        if join.jointype != JOIN_SEMI || join.path.disabled_nodes != 0 || join.path.param_info.is_some()
+            || join.outerjoinpath != Some(inner)
+        {
+            return false;
+        }
+        join.innerjoinpath.is_some_and(|id| {
+            id == outer || matches!(root.path(id), PathNode::MaterialPath(m) if m.subpath == Some(outer))
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_hashjoin_path<'mcx>(
     run: &mut PlannerRun<'mcx>,
@@ -1812,6 +1854,11 @@ fn try_hashjoin_path<'mcx>(
     }
     if jointype == JOIN_RIGHT && relids_is_empty(&required_outer)
         && grouped_probe_has_mirror(run, joinrel, outer_path, inner_path)
+    {
+        return Ok(());
+    }
+    if jointype == types_pathnodes::JOIN_RIGHT_SEMI && relids_is_empty(&required_outer)
+        && init_probe_has_mirror(run, joinrel, outer_path, inner_path)
     {
         return Ok(());
     }
