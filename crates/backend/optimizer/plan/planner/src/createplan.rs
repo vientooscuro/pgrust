@@ -27,7 +27,7 @@ pub fn create_plan<'mcx>(run: &mut PlannerRun<'mcx>, best_path: PathId) -> PgRes
     let plan = create_plan_recurse(run, best_path, CP_EXACT_TLIST)?;
 
     if plan.node_tag() != NodeTag::T_ModifyTable {
-        apply_tlist_labeling(plan, run.processed_tlist());
+        apply_tlist_labeling(plan, run.processed_tlist(), None);
     }
     crate::subselect::ss_attach_initplans(run, plan)?;
     check_nestloop_params_assigned(run.root.curOuterParams.len())?;
@@ -2419,7 +2419,7 @@ fn create_modifytable_plan<'mcx>(
     };
 
     let subplan = create_plan_recurse(run, subpath_id, CP_EXACT_TLIST)?;
-    apply_tlist_labeling(subplan, run.processed_tlist());
+    apply_tlist_labeling(subplan, run.processed_tlist(), None);
 
     let update_colnos_lists = {
         let PathNode::ModifyTablePath(p) = run.root.path(path_id) else { unreachable!() };
@@ -3594,7 +3594,11 @@ fn build_path_tlist<'mcx>(
 }
 
 // Copies the querytree tlist's decoration onto the plan tlist, in place as C.
-pub(crate) fn apply_tlist_labeling<'mcx>(plan: Node<'mcx>, src_tlist: &NodeList<'mcx>) {
+pub(crate) fn apply_tlist_labeling<'mcx>(
+    plan: Node<'mcx>,
+    src_tlist: &NodeList<'mcx>,
+    group_base: Option<u32>,
+) {
     let dest_tlist = &plan.as_plan().expect("plan node").targetlist;
     assert_eq!(dest_tlist.len(), src_tlist.len());
     for (dest_node, src_node) in dest_tlist.iter().zip(src_tlist.iter()) {
@@ -3605,7 +3609,12 @@ pub(crate) fn apply_tlist_labeling<'mcx>(plan: Node<'mcx>, src_tlist: &NodeList<
             dest_node.with_mut::<TargetEntry, _>(|dest| {
                 debug_assert_eq!(dest.resno, src.resno);
                 dest.resname = src.resname;
-                dest.ressortgroupref = src.ressortgroupref;
+                dest.ressortgroupref = match group_base {
+                    Some(base) if src.ressortgroupref == 0 && dest.ressortgroupref != 0 => {
+                        base + dest.ressortgroupref
+                    }
+                    _ => src.ressortgroupref,
+                };
                 dest.resorigtbl = src.resorigtbl;
                 dest.resorigcol = src.resorigcol;
                 dest.resjunk = src.resjunk;

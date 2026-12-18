@@ -5613,7 +5613,19 @@ fn clean_up_removed_plan_level<'mcx>(
         }
         .expect("plan node");
     }
-    crate::createplan::apply_tlist_labeling(child, &pplan.targetlist);
+    // Gravity uses grouping labels to distinguish an aggregate's dependent
+    // columns and dropped GROUP BY expressions from their raw inputs. When
+    // removing a projection, reserve the parent's labels first (ORDER BY can
+    // number different columns), then keep the child's otherwise lost labels.
+    let grouped = child.as_agg().is_some_and(|a| a.numCols > 0)
+        || child.node_tag() == NodeTag::T_Group;
+    let group_base = grouped.then(|| {
+        pplan.targetlist.iter()
+            .filter_map(|n| n.as_target_entry().map(|t| t.ressortgroupref))
+            .max()
+            .unwrap_or(0)
+    });
+    crate::createplan::apply_tlist_labeling(child, &pplan.targetlist, group_base);
     Ok(child)
 }
 
