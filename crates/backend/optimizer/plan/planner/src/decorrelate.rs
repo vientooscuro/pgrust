@@ -79,6 +79,42 @@ const SUBQUERY_ALIAS: &str = "gravity_decorrelated";
 const JOIN_ALIAS: &str = "unnamed_join";
 const EMPTY_NULL_AGGS: [&str; 7] = ["sum", "avg", "min", "max", "bool_and", "bool_or", "every"];
 
+// An ordered page can evaluate its projected scalar aggregates after
+// the sort. A grouped join would aggregate even the keys outside the
+// page, and plan the same join search again. Keep the direct plan
+// only for a small, indexed projection with no predicate subplans.
+pub(crate) fn indexed_page(run: &crate::run::PlannerRun<'_>) -> PgResult<bool> {
+    let q = run.parse();
+    let limit = run.root.limit_tuples;
+    if q.commandType != CmdType::CMD_SELECT || q.sortClause.is_nil()
+        || !(limit > 0.0 && limit <= 256.0) || run.glob.subplans.is_nil()
+        || !run.root.init_plans.is_empty() || run.glob.has_alternative_subplans
+    {
+        return Ok(false);
+    }
+    let mut reads = 0.0;
+    for sub in run.glob.subplans.iter() {
+        let Some(agg) = sub.and_then(|n| n.as_agg()) else { return Ok(false) };
+        let Some(scan) = agg.plan.lefttree else { return Ok(false) };
+        if scan.as_index_scan().is_none() && scan.as_index_only_scan().is_none() {
+            return Ok(false);
+        }
+        let p = scan.as_plan().expect("index scan");
+        reads += p.plan_rows.max(1.0) * limit;
+    }
+    if reads > 256.0 {
+        return Ok(false);
+    }
+    let mut projected = 0;
+    for n in run.processed_tlist().iter() {
+        let t = n.as_target_entry().expect("target entry");
+        if !t.resjunk && t.ressortgroupref == 0 && clauses::contain_subplans(t.expr)? {
+            projected += 1;
+        }
+    }
+    Ok(projected == run.glob.subplans.len())
+}
+
 pub(crate) fn alternative<'mcx>(mcx: Mcx<'mcx>, parse: &Query<'mcx>) -> PgResult<Option<&'mcx mut Query<'mcx>>> {
     if !any_sublinks(parse) {
         return Ok(None);

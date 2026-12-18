@@ -2477,6 +2477,12 @@ impl<'mcx> PlannerInfo<'mcx> {
         }
     }
 
+    /// Keep a successful speculative join search in the normal planner
+    /// arenas and restore the normal lifetime of subsequent paths.
+    pub fn keep_join_search(&mut self, _mark: JoinSearchMark) {
+        self.path_arena.whole_frees = false;
+    }
+
     /// C geqo_eval's MemoryContextDelete of its per-tour context: drops every
     /// RelOptInfo, Path and PathTarget allocated since `mark`, and the
     /// expression handles interned since then. As in C, state that must

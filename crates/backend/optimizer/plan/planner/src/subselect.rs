@@ -904,13 +904,41 @@ pub fn ss_process_sublinks<'mcx>(
     expr: Node<'mcx>,
     is_qual: bool,
 ) -> PgResult<Node<'mcx>> {
-    Ok(process_sublinks_mutator(run, expr, is_qual)?.unwrap_or(expr))
+    let mut lookups = mcx::PgVec::new_in(run.mcx);
+    Ok(process_sublinks_mutator(run, expr, is_qual, &mut lookups)?.unwrap_or(expr))
+}
+
+// A target list can contain the same scalar lookup many times. Only
+// share a PARAM_EXEC produced by build_subplan for an uncorrelated,
+// immutable, single-table SELECT. Equality includes the rewritten
+// range table, permissions, predicate, types and external parameter ids.
+// Never share across query levels or across expression preprocessing.
+type LookupKey = (types_core::Oid, i16);
+
+fn scalar_lookup(sl: &SubLink<'_>) -> Option<LookupKey> {
+    let q = sl.subselect.as_query()?;
+    if sl.subLinkType != SubLinkType::EXPR_SUBLINK || sl.testexpr.is_some()
+        || q.commandType != types_nodes::CmdType::CMD_SELECT
+        || q.hasAggs || q.hasWindowFuncs || q.hasTargetSRFs || q.hasSubLinks
+        || q.hasModifyingCTE || q.hasForUpdate || q.hasRowSecurity
+        || !q.cteList.is_nil() || !q.rowMarks.is_nil() || q.setOperations.is_some()
+        || q.limitCount.is_some() || q.limitOffset.is_some()
+        || q.rtable.len() != 1 || q.targetList.len() != 1
+    {
+        return None;
+    }
+    let r = q.rtable.nth(0).as_range_tbl_entry()?;
+    let v = q.targetList.nth(0).as_target_entry()?.expr.as_var()?;
+    (r.rtekind == RTEKind::RTE_RELATION && r.relkind == b'r'
+        && r.tablesample.is_none() && r.securityQuals.is_nil() && v.varlevelsup == 0)
+        .then_some((r.relid, v.varattno))
 }
 
 fn process_sublinks_mutator<'mcx>(
     run: &mut PlannerRun<'mcx>,
     node: Node<'mcx>,
     is_top_qual: bool,
+    lookups: &mut mcx::PgVec<'mcx, (LookupKey, Node<'mcx>, Param)>,
 ) -> PgResult<Option<Node<'mcx>>> {
     let mcx = run.mcx;
     if node.node_tag() == NodeTag::T_SubLink {
@@ -918,9 +946,25 @@ fn process_sublinks_mutator<'mcx>(
         // The lefthand side is no longer at qual top level.
         let testexpr = match sl.testexpr {
             None => None,
-            Some(te) => Some(process_sublinks_mutator(run, te, false)?.unwrap_or(te)),
+            Some(te) => Some(process_sublinks_mutator(run, te, false, lookups)?.unwrap_or(te)),
         };
-        return Ok(Some(make_subplan(run, sl, testexpr, is_top_qual)?));
+        let lookup = scalar_lookup(sl);
+        if let Some(key) = lookup {
+            if let Some((_, _, param)) = lookups.iter().find(|(k, q, _)| {
+                *k == key && types_nodes::equal(*q, sl.subselect)
+            }) {
+                return Ok(Some(Node::mk(mcx, *param)?));
+            }
+        }
+        let result = make_subplan(run, sl, testexpr, is_top_qual)?;
+        if let Some(key) = lookup.filter(|_| lookups.len() < 128) {
+            if let Some(p) = result.as_param().filter(|p| p.paramkind == ParamKind::PARAM_EXEC) {
+                if !clauses::contain_mutable_functions(sl.subselect)? {
+                    lookups.push((key, sl.subselect, *p));
+                }
+            }
+        }
+        return Ok(Some(result));
     }
     // Don't recurse into the arguments of an outer PHV, Aggref,
     // GroupingFunc or ReturningExpr: any SubLinks there belong to the outer
@@ -960,7 +1004,7 @@ fn process_sublinks_mutator<'mcx>(
             let is_and = b.boolop == BoolExprType::AND_EXPR;
             let mut newargs = NodeList::nil();
             for arg in &b.args {
-                let newarg = process_sublinks_mutator(run, arg, is_top_qual)?.unwrap_or(arg);
+                let newarg = process_sublinks_mutator(run, arg, is_top_qual, lookups)?.unwrap_or(arg);
                 let flat = match newarg.as_bool_expr() {
                     Some(nb) if nb.boolop == b.boolop => Some(&nb.args),
                     _ => None,
@@ -989,7 +1033,7 @@ fn process_sublinks_mutator<'mcx>(
         }
     }
     clauses::expression_tree_mutator(run.mcx, node, &mut |n| {
-        process_sublinks_mutator(run, n, false)
+        process_sublinks_mutator(run, n, false, lookups)
     })
 }
 

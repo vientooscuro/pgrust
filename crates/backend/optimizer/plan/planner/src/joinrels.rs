@@ -18,6 +18,73 @@ use crate::costsize::set_joinrel_size_estimates;
 
 const RTE_JOIN: u32 = types_nodes::parsenodes::RTEKind::RTE_JOIN as u32;
 
+// A page of point lookups does not need a search over every permutation
+// of its dimensions. Only follow the original left spine if each join
+// preserves cardinality. make_join_rel still checks legality, costs both
+// orientations, considers indexes and proves uniqueness from actual quals.
+fn lookup_chain<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    inputs: &[RelId],
+) -> PgResult<Option<RelId>> {
+    let root = &run.root;
+    if inputs.len() < 5
+        || root.limit_tuples <= 0.0
+        || root.limit_tuples > 256.0
+        || root.join_info_list.len() < inputs.len() - 1
+        || !root.join_info_list.iter().all(|sj| sj.jointype == JOIN_LEFT)
+        || !root.placeholder_list.is_empty()
+        || !run.parse().rowMarks.is_nil()
+        || inputs.iter().any(|&id| {
+            let rel = root.rel(id);
+            !crate::relnode::relids_is_empty(&rel.lateral_relids)
+                || rel.fdwroutine.is_some()
+        })
+        || inputs[1..].iter().any(|&id| {
+            let rel = root.rel(id);
+            rel.reloptkind != types_pathnodes::RELOPT_BASEREL
+                || rel.rtekind != types_pathnodes::RTE_RELATION
+                || !rel.indexlist.iter().any(|idx| idx.unique && idx.immediate && idx.indpred.is_empty())
+                || !root.join_info_list.iter().any(|sj| relids_equal(&sj.min_righthand, &rel.relids))
+        })
+    {
+        return Ok(None);
+    }
+    let mark = run.root.join_search_mark();
+    let before = run.root.join_rel_list.len();
+    let hash = core::mem::take(&mut run.root.join_rel_hash);
+    let rel = build_lookup_chain(run, inputs)?;
+    if rel.is_some() {
+        run.root.keep_join_search(mark);
+    } else {
+        // A partially proven prefix has no join_rel_level entries.
+        // Release its paths before normal join enumeration, as in GEQO.
+        run.root.join_rel_list.truncate(before);
+        run.root.join_rel_hash = hash;
+        run.root.release_join_search(mark);
+    }
+    Ok(rel)
+}
+
+fn build_lookup_chain(run: &mut PlannerRun<'_>, inputs: &[RelId]) -> PgResult<Option<RelId>> {
+    let mut left = inputs[0];
+    for &right in &inputs[1..] {
+        let Some(join) = make_join_rel(run, left, right)? else { return Ok(None) };
+        let outer = run.root.rel(left);
+        if !run.root.rel(right).unique_for_rels.iter().any(|proof| {
+            !proof.self_join && relids_is_subset(&proof.outerrelids, &outer.relids)
+        }) || run.root.rel(join).rows != outer.rows || run.root.rel(join).pathlist.is_empty() {
+            return Ok(None);
+        }
+        crate::allpaths::generate_partitionwise_join_paths(run, join)?;
+        if !relids_equal(&run.root.rel(join).relids, &run.root.all_query_rels) {
+            crate::allpaths::generate_useful_gather_paths(run, join, false)?;
+        }
+        crate::pathnode::set_cheapest(run, join)?;
+        left = join;
+    }
+    Ok(Some(left))
+}
+
 pub fn make_rel_from_joinlist<'mcx>(
     run: &mut PlannerRun<'mcx>,
     joinlist: &[JoinlistNode<'mcx>],
@@ -37,6 +104,9 @@ pub fn make_rel_from_joinlist<'mcx>(
         return Ok(initial_rels[0]);
     }
     run.root.initial_rels = crate::relnode::pgvec_clone_shallow(run.mcx, &initial_rels);
+    if let Some(rel) = lookup_chain(run, &initial_rels)? {
+        return Ok(rel);
+    }
     // Route to the genetic optimizer when enabled and the join is large enough
     // (allpaths.c make_rel_from_joinlist). geqo_threshold's min is 2 so the
     // cast is safe; the join_search_hook lane is not implemented.

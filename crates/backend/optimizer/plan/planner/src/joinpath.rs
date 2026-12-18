@@ -287,6 +287,18 @@ fn select_mergejoin_clauses<'mcx>(
             have_nonmergeable_joinclause = true;
             continue;
         }
+        // Sorting either side by a correlated SubPlan evaluates it for
+        // every input row before a page can stop. Keep this predicate
+        // as a join condition and allow indexed nested loops instead.
+        if matches!(jointype, JOIN_LEFT | JOIN_RIGHT) && gucs::enable_nestloop()
+            && run.root.limit_tuples > 0.0 && run.root.limit_tuples <= 256.0
+            && run.parse().sortClause.is_nil()
+            && run.root.rel(innerrel).rows.max(run.root.rel(outerrel).rows) > run.root.limit_tuples
+            && clauses::contain_subplans(*run.root.expr_node(run.root.rinfo(rid).clause))?
+        {
+            have_nonmergeable_joinclause = true;
+            continue;
+        }
         if !run.root.rinfo(rid).outer_is_left {
             let clause = *run.root.expr_node(run.root.rinfo(rid).clause);
             let opno = clause.as_op_expr().expect("mergeclause is an OpExpr").opno;

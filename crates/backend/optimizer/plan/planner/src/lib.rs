@@ -410,7 +410,9 @@ pub fn standard_planner<'mcx>(
     };
 
     let best_path = plan_query(&mut run_owner, &mut partition_directory, parse, bound_params, tuple_fraction)?;
-    let (mut run, best_path) = match alternative {
+    let indexed_page = (alternative.is_some() || unnested.is_some() || restricted.is_some())
+        && decorrelate::indexed_page(&run_owner)?;
+    let (mut run, best_path) = match alternative.filter(|_| !indexed_page) {
         Some(alt) => {
             let alt_owner = alt_owner.insert(mcx::ArenaForget::new(PlannerRun::new(mcx)));
             let alt_path = plan_query(alt_owner, &mut alt_directory, alt, bound_params, tuple_fraction)?;
@@ -422,7 +424,7 @@ pub fn standard_planner<'mcx>(
         }
         None => (&mut *run_owner, best_path),
     };
-    let (mut run, best_path) = match unnested {
+    let (mut run, best_path) = match unnested.filter(|_| !indexed_page) {
         Some(u) => match plan_query(
             unnest_owner.insert(mcx::ArenaForget::new(PlannerRun::new(mcx))),
             &mut unnest_directory,
@@ -445,7 +447,7 @@ pub fn standard_planner<'mcx>(
     };
     // the unnested form with a binding's group restricted to the outer level's keys (unnest.rs restriction), costed against
     // the full grouped pass above
-    let (mut run, best_path) = match restricted {
+    let (mut run, best_path) = match restricted.filter(|_| !indexed_page) {
         Some(u) => match plan_query(
             restricted_owner.insert(mcx::ArenaForget::new(PlannerRun::new(mcx))),
             &mut restricted_directory,
