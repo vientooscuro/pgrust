@@ -14,6 +14,42 @@ const PROCOID: i32 = 47;
 // cache_syscache TYPEOID: record_plan_type_dependency's cache (setrefs.c:3608).
 const TYPEOID: i32 = cache_syscache::cacheinfo::TYPEOID;
 
+// A single bounded field has the same sign and meaning under every
+// IntervalStyle. Fold only this built-in input during final plan fixing:
+// earlier constant folding could also evaluate a throwing parent before
+// its CASE arm is demanded. The read-only scan walker stays allocation-free.
+fn fixed_interval_input(cv: &types_nodes::primnodes::CoerceViaIO<'_>) -> bool {
+    use types_core::catalog::{CSTRINGOID, INTERVALOID};
+    if cv.resulttype != INTERVALOID {
+        return false;
+    }
+    let Some(c) = cv.arg.as_const() else { return false };
+    if c.consttype != CSTRINGOID || c.constisnull || c.constbyval || c.constlen != -2 {
+        return false;
+    }
+    let p = c.constvalue.as_usize() as *const core::ffi::c_char;
+    if p.is_null() {
+        return false;
+    }
+    // SAFETY: A non-null cstring Const holds a NUL-terminated image.
+    let bytes = unsafe { core::ffi::CStr::from_ptr(p) }.to_bytes();
+    if bytes.len() > 24 {
+        return false;
+    }
+    let bytes = bytes.strip_prefix(b"-").or_else(|| bytes.strip_prefix(b"+")).unwrap_or(bytes);
+    let digits = bytes.iter().take_while(|c| c.is_ascii_digit()).count();
+    if !(1..=6).contains(&digits) {
+        return false;
+    }
+    let mut unit = &bytes[digits..];
+    while let Some(rest) = unit.strip_prefix(b" ") {
+        unit = rest;
+    }
+    let unit = unit.strip_suffix(b"s").or_else(|| unit.strip_suffix(b"S")).unwrap_or(unit);
+    ["second", "minute", "hour", "day", "week", "month", "year"]
+        .iter().any(|s| unit.eq_ignore_ascii_case(s.as_bytes()))
+}
+
 // set_plan_references (setrefs.c:280-384).
 pub fn set_plan_references<'mcx>(run: &mut PlannerRun<'mcx>, plan: Node<'mcx>) -> PgResult<Node<'mcx>> {
     Ok(set_plan_references_opt(run, Some(plan))?.expect("set_plan_refs of a plan is a plan"))
@@ -2403,6 +2439,9 @@ fn fix_upper_expr<'mcx>(
         }
         NodeTag::T_CoerceViaIO => {
             let cv = node.as_coerce_via_io().unwrap();
+            if fixed_interval_input(cv) {
+                return clauses::estimate_expression_value(mcx, node);
+            }
             let arg = fix_upper_expr(run, cv.arg, subplan_tlist, rtoffset, newvarno, num_exec)?;
             Node::mk(
                 mcx,
@@ -3362,6 +3401,9 @@ fn fix_scan_expr_mutator<'mcx>(
         }
         NodeTag::T_CoerceViaIO => {
             let cv = node.as_coerce_via_io().unwrap();
+            if fixed_interval_input(cv) {
+                return clauses::estimate_expression_value(mcx, node);
+            }
             let arg = fix_scan_expr_mutator(run, cv.arg, rtoffset, num_exec)?;
             Node::mk(
                 mcx,
@@ -4804,6 +4846,9 @@ pub(crate) fn fix_join_expr_mutator<'mcx>(
         }
         NodeTag::T_CoerceViaIO => {
             let cv = node.as_coerce_via_io().unwrap();
+            if fixed_interval_input(cv) {
+                return clauses::estimate_expression_value(mcx, node);
+            }
             let arg = fix_join_expr_mutator(
                 run, cv.arg, outer_tlist, inner_tlist, rtoffset, nrm_match, acceptable_rel, num_exec,
             )?;
