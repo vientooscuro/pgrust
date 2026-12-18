@@ -240,6 +240,10 @@ fn room<T>(v: &mut PgVec<'static, T>, n: usize) -> PgResult<()> {
     v.try_reserve(n).map_err(|_| mcx.oom_boxed(n.saturating_mul(core::mem::size_of::<T>())))
 }
 
+fn has_section(program: &Program, widths: &[u16]) -> bool {
+    widths.iter().enumerate().any(|(p, &w)| w >= 2 && gravity_parallel::Section::plan(program, p, w, true).is_some())
+}
+
 /// D3014O: every site a worker probes (`SiteDesc::worker_probe`) reads this execution's frozen image of its index, captured
 /// here on the leader (`WorkerProbe::capture`) and filed in this execution's `Resolved` by registry entry, where each
 /// worker's filter binds it (D3117: never in the cached recipe, which other statements' executions share); `false` when
@@ -690,9 +694,10 @@ impl RunnerPlan {
             bitmaps.push(BitmapRun { pipeline: usize::MAX, recipe: r.clone(), slots: Vec::new(), granted: 0, width: Cell::new(Some(0)), leaves: 0 }); // alloc: Exec
         }
         let mut filed = 0u32;
-        // D3014 phase 3: under a width of two no pipeline runs a section (gravity_parallel `Section::plan`), so no worker
-        // probes a site: the leader's own index source serves it, as P3's, and no image is captured
-        if width >= 2 && !capture_probes(mcx, a, &mut resolved, &mut filed)? {
+        // Even a wide grant may have only leader runs after nesting and claim sizing.
+        // The protocols below can narrow those widths but cannot start a new section.
+        let may_run_workers = width >= 2 && has_section(&program, &widths);
+        if may_run_workers && !capture_probes(mcx, a, &mut resolved, &mut filed)? {
             widths.iter_mut().for_each(|w| *w = 0);
             fires::fire("nest.probe.serial");
         } else if filed > 0 {
@@ -791,8 +796,9 @@ impl RunnerPlan {
         // `Section::plan` opens for an eligible pipeline with a driving site at a planned width of 2 or more: a run whose
         // widths plan no section (a many-arm Append of small partitions, each serial under by_work's heap rule) resolves
         // none (a count over 300 small partitions at W8 opened 300 toast relations for no claim: 6 ms of its 24)
-        let sections = (0..np).any(|p| gravity_parallel::Section::plan(&program, p, widths[p], true).is_some());
-        let toast = if width >= 2 && sections {
+        debug_assert!(may_run_workers || !has_section(&program, &widths));
+        let sections = may_run_workers && has_section(&program, &widths);
+        let toast = if sections {
             let plan_rels = a.pstmt.into_iter().flat_map(|p| p.rtable.iter()).filter_map(|n| n.as_range_tbl_entry()).filter(|r| r.rtekind == types_nodes::parsenodes::RTEKind::RTE_RELATION).map(|r| r.relid);
             Some(Arc::new(heaptoast::worker::resolve(mcx, a.registry.relids().chain(plan_rels))?)) // alloc: Exec
         } else {
@@ -1431,6 +1437,16 @@ mod dr6_bound_tests {
         }
         pipes.push(Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite));
         Program::with_pipelines(layout, &sites, &[], WritePlan::SELECT, pipes.into_iter().map(|p| (p, Code::hand(crate::ops::ctescan::raw::test_noop))))
+    }
+
+    #[test]
+    fn worker_images_require_a_section_on_at_least_one_claimed_pipeline() {
+        let p = arms(2, false);
+        // A wide statement can consist entirely of nested runs and a serial emit.
+        assert!(!has_section(&p, &[0, 0, 4]));
+        assert!(!has_section(&p, &[1, 1, 0]));
+        assert!(has_section(&p, &[0, 2, 0]));
+        assert!(has_section(&p, &[4, 0, 0]));
     }
 
     /// crt-0384's form: `arms` partitioned hash aggregates into slot 0, each with its generic owner (the last one's layout
