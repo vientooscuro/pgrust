@@ -403,6 +403,25 @@ fn drop_mid_stream_releases_pins() {
 }
 
 #[test]
+fn lookahead_error_releases_the_unreturned_pin() {
+    let _g = setup(4, 4, &[]);
+    let mut s = begin::<()>(READ_STREAM_USE_BATCHING);
+    let mut blocks = [0, 100, 200, 300].into_iter();
+    let mut cb = |_: &mut ()| -> PgResult<BlockNumber> {
+        blocks.next().ok_or_else(|| Box::new(types_error::PgError::error("cancelled read")))
+    };
+    let first = s.next_buffer(&mut cb).unwrap();
+    bufmgr_seams::release_buffer::call(first).unwrap();
+    assert!(s.ios_in_progress > 0);
+    assert_eq!(s.next_buffer(&mut cb).unwrap_err().message, "cancelled read");
+    assert!(s.ios_in_progress > 0);
+    assert!(!IN_BATCH.load(Ordering::Relaxed));
+    s.end().unwrap();
+    assert_eq!(with(|f| f.waits as usize), with(|f| f.ios.len()));
+    assert_no_pins();
+}
+
+#[test]
 fn callback_error_leaves_batch_mode_and_end_drains() {
     let _g = setup(4, 4, &[]);
     let mut s = begin::<()>(READ_STREAM_FULL | READ_STREAM_USE_BATCHING);

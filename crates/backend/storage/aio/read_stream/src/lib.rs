@@ -550,7 +550,11 @@ impl<'mcx, D: Copy + Default, R: Deref<Target = RelationData<'mcx>>> ReadStream<
             self.oldest_buffer_index = 0;
         }
 
-        self.look_ahead(cb)?;
+        if let Err(error) = self.look_ahead(cb) {
+            // Already dequeued, but not handed to the caller.
+            let _ = bufmgr_seams::release_buffer::call(buffer);
+            return Err(error);
+        }
 
         if self.ios_in_progress == 0
             && self.forwarded_buffers == 0
