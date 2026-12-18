@@ -7,6 +7,9 @@ use types_pathnodes::{PathId, PathNode, PlannerInfo, PtId, AGG_SORTED};
 
 use crate::run::PlannerRun;
 
+mod validation;
+pub(super) use validation::preserve;
+
 const TEXT_BTREE_FAMILY: u32 = 1994;
 const TEXT_EQ: u32 = 98;
 const TEXT_NE: u32 = 531;
@@ -53,6 +56,47 @@ fn joined_groups(root: &PlannerInfo<'_>, path: PathId) -> bool {
         };
     }
     false
+}
+
+// A selective dimension can pick the most frequent foreign keys.
+// The average across its entire key space may estimate fewer joined
+// rows than a single index probe. Offer an early sort without adjusting
+// that estimate globally or applying a limit below any filters.
+pub(super) fn uncertain_fanout(run: &PlannerRun<'_>, path: PathId) -> types_error::PgResult<bool> {
+    use types_pathnodes::{JOIN_INNER, JOIN_LEFT, RTE_RELATION};
+
+    let root = &run.root;
+    let PathNode::NestPath(n) = root.path(path) else { return Ok(false) };
+    if n.jpath.jointype != JOIN_INNER || n.jpath.inner_unique || root.limit_tuples > 256.0 {
+        return Ok(false);
+    }
+    let Some(inner) = n.jpath.innerjoinpath.map(|id| root.path(id)) else { return Ok(false) };
+    if !matches!(inner, PathNode::IndexPath(_) | PathNode::BitmapHeapPath(_))
+        || inner.base().param_info.is_none() || inner.base().rows <= n.jpath.path.rows
+    {
+        return Ok(false);
+    }
+    let q = run.parse();
+    if root.hasLateralRTEs || q.hasRowSecurity || q.hasModifyingCTE || q.hasTargetSRFs
+        || !q.rowMarks.is_nil() || !crate::gucs::enable_sort() || !crate::analyzejoins::builtin_ordering(q)
+    {
+        return Ok(false);
+    }
+    for sj in root.join_info_list.iter() {
+        let Some(rt) = crate::relnode::relids_singleton_member(&sj.min_righthand) else { return Ok(false) };
+        let Some(id) = root.simple_rel_array.get(rt as usize).copied().flatten() else { return Ok(false) };
+        let rel = root.rel(id);
+        if sj.jointype != JOIN_LEFT || rel.rtekind != RTE_RELATION || rel.fdwroutine.is_some() {
+            return Ok(false);
+        }
+        for &rid in rel.baserestrictinfo.iter().chain(rel.joininfo.iter()) {
+            let expr = *root.expr_node(root.rinfo(rid).clause);
+            if !crate::decorrelate::eager_safe(expr)? || clauses::contain_exec_params(expr)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn computable<'mcx>(run: &PlannerRun<'mcx>, target: PtId, expr: Node<'mcx>, family: u32) -> bool {

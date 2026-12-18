@@ -60,8 +60,9 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, needs_drai
     let root = &run.root;
     let keys = &root.sort_pathkeys;
     let input = root.rel(rel);
-    if root.limit_tuples <= 0.0 || root.limit_tuples >= input.rows || keys.is_empty()
-        || root.join_info_list.is_empty()
+    let short_estimate = root.limit_tuples >= input.rows;
+    if root.limit_tuples <= 0.0 || keys.is_empty() || root.join_info_list.is_empty()
+        || (short_estimate && input.reloptkind != RELOPT_JOINREL)
     {
         return Ok(());
     }
@@ -91,6 +92,9 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, needs_drai
     if scan.param_info.is_some() || types_pathnodes::pathkeys_contained_in(keys, &scan.pathkeys) {
         return Ok(());
     }
+    if short_estimate && !page_order::uncertain_fanout(run, path)? {
+        return Ok(());
+    }
     let mut computed = false;
     if !keys.iter().all(|key| {
         let Some(id) = key.pk_eclass else { return false };
@@ -104,7 +108,7 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, needs_drai
             if expr.as_var().is_none() {
                 // prepare_sort_from_pathkeys may pick any computable member.
                 // Keep the proof tied to the expression it will actually add.
-                if ec.ec_members.len() != 1 || !crate::gucs::enable_sort() {
+                if short_estimate || ec.ec_members.len() != 1 || !crate::gucs::enable_sort() {
                     return false;
                 }
                 computed = true;
@@ -129,8 +133,8 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, needs_drai
         return Ok(());
     }
     // Stopping after a page can skip volatile calls in a later lookup.
-    // Walk the query only for an otherwise usable computed order.
-    if computed {
+    // Walk the query only for an otherwise usable alternative.
+    if computed || short_estimate {
         if needs_drain.is_none() {
             *needs_drain = Some(page_order::needs_drain(run) || crate::analyzejoins::observes_row_count(run.parse())?);
         }
@@ -139,7 +143,14 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, needs_drai
         }
     }
     let keys = crate::relnode::pgvec_clone_shallow(run.mcx, keys);
-    let sorted = crate::pathnode::create_sort_path(run, rel, path, keys, root.limit_tuples);
+    let limit = root.limit_tuples;
+    let path = if short_estimate {
+        let Some(checked) = page_order::preserve(run, path)? else { return Ok(()) };
+        checked
+    } else {
+        path
+    };
+    let sorted = crate::pathnode::create_sort_path(run, rel, path, keys, limit);
     // The sort references a live member of this same pathlist. add_path
     // can recycle its child on a fuzzy cost tie, invalidating both the
     // sort and cached cheapest paths. Keep every existing path, inserting
