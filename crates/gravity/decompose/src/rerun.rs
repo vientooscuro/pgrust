@@ -1064,7 +1064,7 @@ pub fn declare_rerun(b: &mut Builder<'_, '_>, p0: usize, node_id: i32, plan_id: 
                 continue;
             }
             let f = of_plan(b.stmt, b.facts, b.arena, n);
-            if f.rescan_stable && f.raise_free && !f.user_call && !f.acts {
+            if f.rescan_stable && !f.user_call && !f.acts && (f.raise_free || repeated_group_sort(b, q, n, f)) {
                 b.graph.kept.retain(|m| *m != q);
             }
         }
@@ -1072,6 +1072,51 @@ pub fn declare_rerun(b: &mut Builder<'_, '_>, p0: usize, node_id: i32, plan_id: 
         lifetime::claim_refills(b, p0, (b.graph.reruns.len() - 1) as u16, &changed);
     }
     Ok(())
+}
+
+/// A full sort directly below a nested GroupAggregate reads its entire
+/// input on the first demand, even when HAVING rejects every group. A
+/// repeat with the same parameters cannot reveal a later row's error.
+/// Leave the first demand to the inner owner, including after a change
+/// of outer parameter. The lowering still requires exclusive nested use
+/// (D1337) and never opens the inner on behalf of an empty outer.
+fn repeated_group_sort(b: &mut Builder<'_, '_>, q: u16, sort: Node<'_>, f: Found) -> bool {
+    use crate::graph::{Op, Source};
+    use crate::join::JoinDesc;
+    use crate::ops::shared::{agg::AGG_SORTED, sort::SortForm};
+    use types_nodes::jointype::JoinType;
+
+    if f.volatility == crate::effects::Volatility::Volatile || f.may_write || f.local_state {
+        return false;
+    }
+    let mut owners = b.graph.reruns.iter().filter(|r| r.pipelines.contains(&q));
+    let Some(owner) = owners.next() else { return false };
+    if owners.next().is_some() || owner.plan_id != 0 {
+        return false;
+    }
+    let Some(agg) = owner_inner(b, owner.node_id, 0).and_then(|n| n.as_agg()) else { return false };
+    if agg.aggstrategy != AGG_SORTED || !agg.groupingSets.is_nil()
+        || agg.plan.lefttree.and_then(|n| n.as_plan()).map(|p| p.plan_node_id) != sort.as_plan().map(|p| p.plan_node_id)
+    {
+        return false;
+    }
+    let p = &b.graph.pipelines[q as usize];
+    let Some((Op::Sort(s), input)) = p.ops.split_last() else { return false };
+    if !matches!(s.form, SortForm::Runs) || s.presorted != 0 || !p.desc.consumes.is_empty() || p.union.is_some()
+        || !matches!(p.source, Source::Index { am: crate::catalog::Am::Heap, .. })
+    {
+        return false;
+    }
+    let indexed = input.iter().all(|op| match op {
+        Op::Filter(_) | Op::Project(_) => true,
+        Op::Join(JoinDesc::Nest { unique: true, jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT, inner, .. }) => {
+            matches!(&inner.source, Source::Index { am: crate::catalog::Am::Heap, keys, .. } if !keys.is_empty())
+                && inner.desc.consumes.is_empty() && inner.union.is_none()
+                && inner.ops.iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_)))
+        }
+        _ => false,
+    });
+    indexed && !crate::effects::of_statement_acts(&crate::effects::Cx::new(b.stmt, b.facts, b.arena), &mut b.graph.acts_read)
 }
 
 /// D2711: the effects of the fill of the hashed Agg closing pipeline `q`, from the effects home's primitives: its input
