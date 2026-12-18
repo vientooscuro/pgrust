@@ -122,6 +122,19 @@ pub(crate) fn compile_under_rw<'p>(px: &mut Px<'_, 'p>, node: Node<'p>, outer: O
     compile_in_at(px, node, outer, id, ((usize::MAX, usize::MAX), rw), Some(root), |_, _, _, _| None)
 }
 
+/// A scalar leaf which no expression extension can claim. Match the original node as
+/// well as the program so rewrites, whole rows and special columns take the usual path.
+fn scalar_leaf(node: Node<'_>, c: &Compiled<'_>) -> bool {
+    match &c.prog.nodes[..] {
+        [ExprNode::Const(_)] => node.as_const().is_some(),
+        [ExprNode::Var(v)] if (1..EXT_AT).contains(&v.attno) => {
+            node.as_var().is_some_and(|a| a.varlevelsup == 0 && a.vartype == v.typ)
+                && crate::step::project::bare_var(node) == Some(v.attno)
+        }
+        _ => false,
+    }
+}
+
 /// `compile` for the row step `j` of pipeline `k` reads: the per-code roots over the row's code columns read by code
 /// (step/percode.rs), else a LIKE the window's frame pass decides (step/text_frame.rs), else an `expr_exts` claim; any is
 /// the `Ex::ext`. An `OUTER` column that is one of the row's code columns (an aggregate's argument at its producer's end:
@@ -131,6 +144,9 @@ pub(crate) fn compile_under_rw<'p>(px: &mut Px<'_, 'p>, node: Node<'p>, outer: O
 pub(crate) fn compile_at<'p>(px: &mut Px<'_, 'p>, k: usize, j: usize, node: Node<'p>, outer: Outer<'_, 'p>, id: i32) -> ExId {
     compile_in(px, node, outer, id, (k, j), None, |px, c, ex, cl| {
         let codes = crate::step::project::code_cols(px, k, j);
+        if codes.is_empty() && outer.is_none() && !cl.sets && scalar_leaf(node, c) {
+            return None;
+        }
         let at = (0..c.prog.nodes.len()).filter(|&i| outer.is_none() && matches!(&c.prog.nodes[i], ExprNode::Var(v) if v.src == VarSource::Outer && codes.iter().any(|x| x.0 == v.attno))).collect_in(px.mcx());
         var_src(c, &at[..], VarSource::Scan);
         // M8 B1: an expression reading an InitPlan's result takes no per-code form (they evaluate it off the row, before PG
@@ -138,7 +154,7 @@ pub(crate) fn compile_at<'p>(px: &mut Px<'_, 'p>, k: usize, j: usize, node: Node
         let init = c.prog.nodes.iter().any(|n| matches!(n, ExprNode::Param(q) if q.kind == types_nodes::primnodes::ParamKind::PARAM_EXEC && crate::rerun::params::producer(px.gx, q.id) == Some(KindId::NestInitplan)));
         // jsonops (3): key tests over presence lanes, before the per-code roads (not undone: plain words)
         crate::ops::scan::pgrc::strategies::jsonb_codes::presence(px, k, j, c);
-        let pc = if init { None } else { crate::dict::face::rewritten(px, k, j, c, |px, c| crate::dict::percode::attach(px, k, j, c, ex, id)) };
+        let pc = if init || codes.is_empty() { None } else { crate::dict::face::rewritten(px, k, j, c, |px, c| crate::dict::percode::attach(px, k, j, c, ex, id)) };
         match pc {
             // D2997: num.cmp also claims the compares the per-code roots left (a dict-code atom OR a numeric one)
             Some(p) => {
