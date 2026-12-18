@@ -617,8 +617,12 @@ fn sampling_gucs() -> simple_query::LogDurationGucs {
 #[test]
 fn log_sampling_boot_defaults_return_zero_without_a_draw() {
     let g = sampling_gucs();
-    let (code, msec) =
-        simple_query::check_log_duration_impl(false, 5_000_000, &g, || panic!("no draw"));
+    let (code, msec) = simple_query::check_log_duration_impl(
+        false,
+        || panic!("duration logging is disabled"),
+        &g,
+        || panic!("no draw"),
+    );
     assert_eq!(code, 0);
     assert!(msec.is_empty());
 }
@@ -630,7 +634,7 @@ fn log_duration_clamps_a_negative_elapsed_time_to_zero() {
     let mut g = sampling_gucs();
     g.log_min = 0;
     let (code, msec) =
-        simple_query::check_log_duration_impl(false, -1_500, &g, || panic!("no draw"));
+        simple_query::check_log_duration_impl(false, || -1_500, &g, || panic!("no draw"));
     assert_eq!(code, 2);
     assert_eq!(msec, "0.000");
 }
@@ -641,7 +645,7 @@ fn log_sampling_rate_zero_never_logs_and_never_draws() {
     g.log_min_sample = 0; // every statement exceeds the sample threshold
     g.sample_rate = 0.0;
     let (code, _) =
-        simple_query::check_log_duration_impl(false, 5_000, &g, || panic!("no draw at rate 0"));
+        simple_query::check_log_duration_impl(false, || 5_000, &g, || panic!("no draw at rate 0"));
     assert_eq!(code, 0);
 }
 
@@ -651,13 +655,13 @@ fn log_sampling_rate_one_always_logs_and_never_draws() {
     g.log_min_sample = 0;
     g.sample_rate = 1.0;
     let (code, msec) =
-        simple_query::check_log_duration_impl(false, 1_234_567, &g, || panic!("no draw at rate 1"));
+        simple_query::check_log_duration_impl(false, || 1_234_567, &g, || panic!("no draw at rate 1"));
     assert_eq!(code, 2);
     // C: snprintf "%ld.%03d" of (secs*1000 + msecs, usecs % 1000).
     assert_eq!(msec, "1234.567");
     // Already-logged statements report 1 (log duration only), C's return 1 arm.
     let (code, _) =
-        simple_query::check_log_duration_impl(true, 1_234_567, &g, || panic!("no draw at rate 1"));
+        simple_query::check_log_duration_impl(true, || 1_234_567, &g, || panic!("no draw at rate 1"));
     assert_eq!(code, 1);
 }
 
@@ -668,11 +672,11 @@ fn log_sampling_min_duration_sample_gates_the_draw() {
     g.sample_rate = 1.0;
     // 50ms: under the sample threshold — no draw, no log.
     let (code, _) =
-        simple_query::check_log_duration_impl(false, 50_000, &g, || panic!("under threshold"));
+        simple_query::check_log_duration_impl(false, || 50_000, &g, || panic!("under threshold"));
     assert_eq!(code, 0);
     // 150ms: over — rate 1 logs.
     let (code, _) =
-        simple_query::check_log_duration_impl(false, 150_000, &g, || panic!("no draw at rate 1"));
+        simple_query::check_log_duration_impl(false, || 150_000, &g, || panic!("no draw at rate 1"));
     assert_eq!(code, 2);
 }
 
@@ -684,7 +688,7 @@ fn log_sampling_fractional_rate_statistical_n1000() {
     let prng = std::cell::RefCell::new(pg_prng::PgPrng::seeded(0x6763_6261_7463_6831));
     let mut hits = 0;
     for _ in 0..1000 {
-        let (code, _) = simple_query::check_log_duration_impl(false, 5_000, &g, || {
+        let (code, _) = simple_query::check_log_duration_impl(false, || 5_000, &g, || {
             prng.borrow_mut().next_f64()
         });
         if code == 2 {
@@ -701,11 +705,11 @@ fn log_sampling_xact_sampled_forces_logging() {
     let mut g = sampling_gucs();
     g.xact_is_sampled = true;
     let (code, msec) =
-        simple_query::check_log_duration_impl(false, 2_000, &g, || panic!("no draw"));
+        simple_query::check_log_duration_impl(false, || 2_000, &g, || panic!("no draw"));
     assert_eq!(code, 2);
     assert_eq!(msec, "2.000");
     let (code, _) =
-        simple_query::check_log_duration_impl(true, 2_000, &g, || panic!("no draw"));
+        simple_query::check_log_duration_impl(true, || 2_000, &g, || panic!("no draw"));
     assert_eq!(code, 1);
 }
 
@@ -714,7 +718,7 @@ fn log_sampling_leaves_log_min_duration_statement_intact() {
     let mut g = sampling_gucs();
     g.log_min = 0; // log_min_duration_statement=0: log everything, no sampling
     g.sample_rate = 0.0;
-    let (code, _) = simple_query::check_log_duration_impl(false, 10, &g, || panic!("no draw"));
+    let (code, _) = simple_query::check_log_duration_impl(false, || 10, &g, || panic!("no draw"));
     assert_eq!(code, 2);
 }
 

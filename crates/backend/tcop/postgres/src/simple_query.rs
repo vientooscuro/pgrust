@@ -1217,11 +1217,12 @@ pub(crate) fn check_log_duration(was_logged: bool) -> (i32, String) {
         sample_rate: guc_tables::backing::log_statement_sample_rate(),
         xact_is_sampled: xact::xact_is_sampled(),
     };
-    let diff_us =
-        crate::get_current_timestamp() - xact::GetCurrentStatementStartTimestamp();
-    check_log_duration_impl(was_logged, diff_us, &gucs, || {
-        pg_prng::global_prng(pg_prng::PgPrng::next_f64)
-    })
+    check_log_duration_impl(
+        was_logged,
+        || crate::get_current_timestamp() - xact::GetCurrentStatementStartTimestamp(),
+        &gucs,
+        || pg_prng::global_prng(pg_prng::PgPrng::next_f64),
+    )
 }
 
 pub(crate) struct LogDurationGucs {
@@ -1232,10 +1233,11 @@ pub(crate) struct LogDurationGucs {
     pub(crate) xact_is_sampled: bool,
 }
 
-// The C decision body, GUC/clock/PRNG-free for the deterministic units.
+// Parse, Bind and Execute all check duration. Read the clock only when
+// this message can produce a duration log entry.
 pub(crate) fn check_log_duration_impl(
     was_logged: bool,
-    diff_us: i64,
+    elapsed: impl FnOnce() -> i64,
     g: &LogDurationGucs,
     draw: impl FnOnce() -> f64,
 ) -> (i32, String) {
@@ -1244,7 +1246,7 @@ pub(crate) fn check_log_duration_impl(
     }
 
     // TimestampDifference (timestamp.c:1697): a nonpositive difference is 0/0.
-    let diff_us = diff_us.max(0);
+    let diff_us = elapsed().max(0);
     let secs = diff_us / 1_000_000;
     let usecs = (diff_us % 1_000_000) as i64;
     let msecs = usecs / 1000;
