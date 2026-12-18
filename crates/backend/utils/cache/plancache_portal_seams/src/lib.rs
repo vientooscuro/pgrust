@@ -13,10 +13,6 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
-    pub fn is_source_generic_plan(cplan: types_portal::CachedPlanHandle) -> bool
-);
-
-seam_core::seam!(
     pub fn discard_parked_portal(plansource: types_portal::PlanSourceHandle)
 );
 

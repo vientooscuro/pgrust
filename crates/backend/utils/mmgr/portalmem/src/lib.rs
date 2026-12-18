@@ -948,8 +948,8 @@ fn remove_from_table(portal: &Portal<'static>) -> Option<Portal<'static>> {
 // Portal retention (no C counterpart): a completed unnamed cached-plan SELECT
 // portal parks whole — context, resowner-free shell, QueryDesc with its
 // initialized executor — instead of dropping. Reuse (TakeParkedPortal)
-// happens only after GetCachedPlan returned the SAME still-valid generic
-// plan, so RevalidateCachedQuery's contract decides retention; everything
+// happens only after Bind returned the same still-valid cached plan.
+// A changed binding gets another handle for a specialized plan. Everything
 // per-execution (locks, snapshot, params, scans, permissions) is re-derived
 // at rearm.
 // inline(never): keeps PortalDrop's frame at its pre-retention size (the
@@ -983,13 +983,13 @@ fn try_park(portal: &Portal<'static>, isTopCommit: bool) -> PgResult<bool> {
     }
     // Test fixtures shim only the seams they use.
     if !execmain_seams::executor_finish_and_park::is_installed()
-        || !plancache_portal_seams::is_source_generic_plan::is_installed()
+        || !plancache_portal_seams::plan_identity::is_installed()
     {
         return Ok(false);
     }
-    // A one-shot custom plan never comes back from GetCachedPlan, so the
-    // parked execution could never be retained — take the plain drop path.
-    if !plancache_portal_seams::is_source_generic_plan::call(portal.borrow().cplan) {
+    // Only plans still owned by their source can come back on another Bind.
+    let (_, _, reusable) = plancache_portal_seams::plan_identity::call(portal.borrow().cplan);
+    if !reusable {
         return Ok(false);
     }
 

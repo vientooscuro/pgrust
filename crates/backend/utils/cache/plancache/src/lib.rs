@@ -340,7 +340,6 @@ pub fn init_seams() {
     plancache_portal_seams::init_plan_cache::set(InitPlanCache);
     plancache_portal_seams::release_cached_plan::set(ReleaseCachedPlan);
     plancache_portal_seams::incr_cached_plan::set(IncrCachedPlan);
-    plancache_portal_seams::is_source_generic_plan::set(CachedPlanIsSourceGeneric);
     plancache_portal_seams::plan_identity::set(CachedPlanIdentity);
     thread_local! {
         static PLAN_CACHE_MODE: core::cell::Cell<i32> =

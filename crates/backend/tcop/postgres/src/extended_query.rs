@@ -583,11 +583,10 @@ fn bind_plan(
     portal: &Portal<'static>,
     plan: types_portal::CachedPlanHandle,
     params: ParamListHandle,
-    retained: bool,
 ) -> PgResult<gravity_entry_seams::BindOutcome> {
     use gravity_entry_seams::BindOutcome;
     match gravity_entry_seams::bind::call(portal, plan, params)? {
-        BindOutcome::Bound(false) if !retained && matches!(plancache::CachedPlanStmtList(plan), [s] if plancache::plain_read(s)) => {
+        BindOutcome::Bound(false) if matches!(plancache::CachedPlanStmtList(plan), [s] if plancache::plain_read(s)) => {
             pquery::PortalStartBound(portal, params)
         }
         other => Ok(other),
@@ -651,7 +650,7 @@ fn bind_alternative(
         };
         pquery::stmt_list::free(old_stmts);
         plancache::ReleaseCachedPlan(old_plan);
-        match bind_plan(portal, plan, params, false)? {
+        match bind_plan(portal, plan, params)? {
             BindOutcome::Bound(served) => {
                 candidate.admitted();
                 backend_status_seams::pgstat_report_plan_id::call(list[0].planId, false);
@@ -755,7 +754,7 @@ pub fn exec_bind_message<'mcx>(
         // Portal retention: drop the previous unnamed portal first (it may
         // itself park), then take this statement's parked shell if one
         // exists. The retained execution is only reused after GetCachedPlan
-        // below returns the shell's own still-valid generic plan.
+        // below returns the shell's own still-valid plan.
         if let Some(existing) = portalmem::GetPortalByName(Some("")) {
             portalmem::PortalDrop(&existing, false)?;
         }
@@ -1006,11 +1005,12 @@ pub fn exec_bind_message<'mcx>(
         };
         crate::stmt_trace::probe("b.plan");
 
-        // Retained execution engages only against the shell's own generic plan:
+        // Retained execution engages only against the shell's own plan:
         // any RevalidateCachedQuery invalidation (DDL, search_path, RLS
         // environment) replans into a fresh CachedPlan and misses this check.
         let retained = reused && portal.borrow().cplan == cplan;
         if retained {
+            crate::stmt_trace::probe("b.retained");
             // The shell already pins this plan; drop the refcount just taken.
             plancache::ReleaseCachedPlan(cplan);
         } else {
@@ -1053,19 +1053,21 @@ pub fn exec_bind_message<'mcx>(
         // Gravity: if it takes the statement over it records a token on the
         // portal and a result descriptor (so PortalSetResultFormat still
         // populates portal.formats), and the incumbent PortalStart is skipped.
-        let served = match bind_plan(&portal, cplan, params, retained)? {
-            gravity_entry_seams::BindOutcome::Bound(served) => served,
-            gravity_entry_seams::BindOutcome::Alternative { strategy, error } => {
-                if retained || !matches!(plancache::CachedPlanStmtList(cplan), [s] if plancache::plain_read(s)) {
-                    return Err(error);
+        if retained {
+            // The retained executor holds its admission outside the memo.
+            // Binding again would rebuild it before the guarded rearm.
+            pquery::PortalStartParked(&portal, params)?;
+        } else {
+            let served = match bind_plan(&portal, cplan, params)? {
+                gravity_entry_seams::BindOutcome::Bound(served) => served,
+                gravity_entry_seams::BindOutcome::Alternative { strategy, error } => {
+                    if !matches!(plancache::CachedPlanStmtList(cplan), [s] if plancache::plain_read(s)) {
+                        return Err(error);
+                    }
+                    bind_alternative(&portal, psrc, params, strategy, error)?
                 }
-                bind_alternative(&portal, psrc, params, strategy, error)?
-            }
-        };
-        if !served {
-            if retained {
-                pquery::PortalStartParked(&portal, params)?;
-            } else {
+            };
+            if !served {
                 pquery::PortalStart(&portal, params, 0, None)?;
             }
         }
