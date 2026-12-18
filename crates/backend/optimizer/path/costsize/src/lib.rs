@@ -3549,12 +3549,32 @@ fn cost_memoize_rescan(run: &mut PlannerRun<'_>, path: PathId) -> PgResult<(f64,
     for &e in param_exprs.iter() {
         group_exprs.push((e, *run.root.expr_node(e)));
     }
+    // A selective join can leave fewer probes than distinct keys on
+    // the input relation. Capping the relation's NDV at calls treats
+    // every surviving probe as a miss, even for a heavily repeated key.
+    // Read the unclipped estimate once for a plain index lookup.
+    let population = match &group_exprs[..] {
+        [(_, key)] if matches!(run.root.path(subpath), PathNode::IndexPath(_)) => key.as_var()
+            .filter(|v| v.varlevelsup == 0 && v.varattno > 0 && v.varnullingrels.is_empty())
+            .and_then(|v| run.root.simple_rel_array.get(v.varno as usize).copied().flatten())
+            .map(|r| run.root.rel(r))
+            .filter(|r| r.reloptkind == types_pathnodes::RELOPT_BASEREL
+                && r.rtekind == RTE_RELATION && r.rows > calls)
+            .map_or(calls, |r| r.rows),
+        _ => calls,
+    };
     let (mut ndistinct, used_default) =
-        planner_seams::estimate_num_groups_estinfo::call(run, &group_exprs, calls)?;
+        planner_seams::estimate_num_groups_estinfo::call(run, &group_exprs, population)?;
     // A default ndistinct makes memoization too risky: assume every call has
     // unique parameters so the path never survives add_path.
-    if used_default {
+    if used_default || ndistinct >= population {
         ndistinct = calls;
+    } else if population > calls {
+        // As in estimate_num_groups, use Dell'Era's approximation of
+        // Yao's formula for the sampled keys. Avoid cancellation when
+        // only a tiny fraction of a large relation reaches the probe.
+        let log_miss = (-calls / population).ln_1p() * (population / ndistinct);
+        ndistinct = (-ndistinct * log_miss.exp_m1()).ceil().clamp(1.0, calls);
     }
 
     let est_entries = ndistinct.min(est_cache_entries).min(u32::MAX as f64) as u32;
