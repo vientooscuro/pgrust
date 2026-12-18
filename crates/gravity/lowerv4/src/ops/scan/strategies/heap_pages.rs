@@ -369,7 +369,7 @@ impl<'g> PagesMech<'g> {
                     off = Off::V(b.int_bin(IntBinOp::Add, o, len));
                 }
                 (Att::Varlena(align), None) => {
-                    let (after, p) = step_varlena(b, data, off, align, None);
+                    let (after, p) = step_varlena(b, data, off, align);
                     if read {
                         out.push_in(b.conv(ConvOp::PtrToInt, Type::I64, p));
                     }
@@ -459,11 +459,21 @@ impl<'g> PagesMech<'g> {
                     b.int_bin(IntBinOp::Add, aligned, l)
                 }
                 Att::Varlena(align) => {
-                    let (after, p) = step_varlena(b, data, Off::V(off), align, Some((present, tup)));
+                    // No padding or bytes for NULL, even at the end of a page.
+                    // Keep the tuple header as the cell's valid, unread pointer.
+                    let take = b.create_block(&[]);
+                    let done = b.create_block(&[Type::I64, Type::Ptr]);
+                    b.cond_br(present, (take, &[]), (done, &[off, tup]));
+                    b.switch_to(take);
+                    let (end, ptr) = step_varlena(b, data, Off::V(off), align);
+                    b.br(done, &[end, ptr]);
+                    b.switch_to(done);
+                    off = b.block_params(done)[0];
                     if read {
-                        out.push_in((b.conv(ConvOp::PtrToInt, Type::I64, p), absent));
+                        let ptr = b.block_params(done)[1];
+                        out.push_in((b.conv(ConvOp::PtrToInt, Type::I64, ptr), absent));
                     }
-                    after
+                    continue;
                 }
             };
             off = b.select(present, after, off);
