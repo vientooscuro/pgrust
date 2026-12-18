@@ -966,7 +966,12 @@ pub fn GetCachedPlan(
     Ok(plan)
 }
 
-/// A candidate has one pin for the portal. Only a plan built without
+pub fn plain_read(stmt: &PlannedStmt<'_>) -> bool {
+    stmt.commandType == CmdType::CMD_SELECT && stmt.canSetTag
+        && stmt.utilityStmt.is_none() && !stmt.hasModifyingCTE && stmt.rowMarks.is_nil()
+}
+
+/// A candidate has one pin for its caller. Only a plan built without
 /// parameter values may supersede the generic plan, and only after its
 /// admission. A custom plan never changes the source's generic choice.
 pub struct AlternativePlan {
@@ -978,9 +983,22 @@ pub fn GetAlternativePlan(
     h: CachedPlanSourceHandle,
     params: ParamListHandle,
     replaces: Option<CachedPlanHandle>,
+    disabled: &[&str],
 ) -> PgResult<AlternativePlan> {
     let bound = if replaces.is_some() { ParamListHandle::NULL } else { params };
-    let handle = BuildCachedPlan(h, bound, QueryEnvHandle::NULL)?;
+    // Planner settings must not leak into execution, including nested SQL calls.
+    let nest = guc::NewGUCNestLevel();
+    let planned = (|| {
+        for &name in disabled {
+            guc::set_config_option(
+                name, Some("off"), types_guc::PGC_USERSET, types_guc::PGC_S_SESSION,
+                guc::GUC_ACTION_SAVE, true, ERROR, false,
+            )?;
+        }
+        BuildCachedPlan(h, bound, QueryEnvHandle::NULL)
+    })();
+    guc::AtEOXact_GUC(false, nest);
+    let handle = planned?;
     with_cache(|pc| {
         let saved = source_mut(pc, h).is_saved;
         let p = plan_mut(pc, handle);

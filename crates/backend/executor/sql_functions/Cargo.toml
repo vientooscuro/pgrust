@@ -8,6 +8,8 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+gravity_entry_seams = { path = "../../tcop/gravity_entry_seams" }
+types_pathnodes = { path = "../../../_support/types/pathnodes" }
 stack_depth = { path = "../../utils/misc/stack_depth" }
 mcx = { path = "../../../_support/mcx" }
 datum = { path = "../../../_support/types/datum" }

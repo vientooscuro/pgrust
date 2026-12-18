@@ -587,7 +587,7 @@ fn bind_plan(
 ) -> PgResult<gravity_entry_seams::BindOutcome> {
     use gravity_entry_seams::BindOutcome;
     match gravity_entry_seams::bind::call(portal, plan, params)? {
-        BindOutcome::Bound(false) if !retained && matches!(plancache::CachedPlanStmtList(plan), [s] if plain_read(s)) => {
+        BindOutcome::Bound(false) if !retained && matches!(plancache::CachedPlanStmtList(plan), [s] if plancache::plain_read(s)) => {
             pquery::PortalStartBound(portal, params)
         }
         other => Ok(other),
@@ -632,21 +632,10 @@ fn bind_alternative(
             }
         }
         check_for_interrupts()?;
-        let nest = guc::NewGUCNestLevel();
-        let planned = (|| {
-            for &name in &disabled {
-                guc::set_config_option(
-                    name, Some("off"), types_guc::PGC_USERSET, types_guc::PGC_S_SESSION,
-                    guc::GUC_ACTION_SAVE, true, ERROR, false,
-                )?;
-            }
-            plancache::GetAlternativePlan(source, params, generic)
-        })();
-        guc::AtEOXact_GUC(false, nest);
-        let candidate = planned?;
+        let candidate = plancache::GetAlternativePlan(source, params, generic, &disabled)?;
         let plan = candidate.handle;
         let list = plancache::CachedPlanStmtList(plan);
-        if !matches!(list, [s] if plain_read(s)) {
+        if !matches!(list, [s] if plancache::plain_read(s)) {
             plancache::ReleaseCachedPlan(plan);
             break;
         }
@@ -676,11 +665,6 @@ fn bind_alternative(
         }
     }
     Err(original)
-}
-
-fn plain_read(stmt: &PlannedStmt<'_>) -> bool {
-    stmt.commandType == CmdType::CMD_SELECT && stmt.canSetTag
-        && stmt.utilityStmt.is_none() && !stmt.hasModifyingCTE && stmt.rowMarks.is_nil()
 }
 
 pub fn exec_bind_message<'mcx>(
@@ -1072,7 +1056,7 @@ pub fn exec_bind_message<'mcx>(
         let served = match bind_plan(&portal, cplan, params, retained)? {
             gravity_entry_seams::BindOutcome::Bound(served) => served,
             gravity_entry_seams::BindOutcome::Alternative { strategy, error } => {
-                if retained || !matches!(plancache::CachedPlanStmtList(cplan), [s] if plain_read(s)) {
+                if retained || !matches!(plancache::CachedPlanStmtList(cplan), [s] if plancache::plain_read(s)) {
                     return Err(error);
                 }
                 bind_alternative(&portal, psrc, params, strategy, error)?

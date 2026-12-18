@@ -8,6 +8,8 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+guc = { path = "../../misc/guc" }
+types_guc = { path = "../../../../_support/types/types_guc" }
 fp_contract = { path = "../../../../_support/fp_contract" }
 datum = { path = "../../../../_support/types/datum" }
 mcx = { path = "../../../../_support/mcx" }

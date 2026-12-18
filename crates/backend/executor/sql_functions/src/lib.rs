@@ -804,7 +804,7 @@ fn execute_function<'mcx>(
                 pushed_snapshot = true;
             }
 
-            let completed = postquel_getnext(state, i)?;
+            let completed = postquel_getnext(state, i, facts.returns_set)?;
 
             if completed || !facts.returns_set {
                 postquel_end(state, i)?;
@@ -1194,15 +1194,69 @@ fn postquel_start<'mcx>(
         QueryEnvHandle::NULL,
         0,
     )?;
+    let retryable = facts.readonly_func && !facts.returns_set && facts.num_queries == 1
+        && stmt_list.len() == 1 && plancache::plain_read(stmt)
+        && gravity_entry_seams::start_bound::is_installed();
     let es = &mut state.eslist[i];
     es.qd = qd;
     es.snapshot = snap;
     es.dest = Some(dest);
     if stmt.commandType != CmdType::CMD_UTILITY {
         let eflags = if lazy { EXEC_FLAG_SKIP_TRIGGERS } else { 0 };
-        execmain_seams::executor_start::call(qd, eflags)?;
+        if retryable {
+            if let gravity_entry_seams::BindOutcome::Alternative { strategy, error } =
+                gravity_entry_seams::start_bound::call(qd, eflags)?
+            {
+                start_alternative(state, eflags, strategy, error)?;
+            }
+        } else {
+            execmain_seams::executor_start::call(qd, eflags)?;
+        }
     }
-    es.status = ExecStatus::Run;
+    state.eslist[i].status = ExecStatus::Run;
+    Ok(())
+}
+
+// A single read-only statement was refused at admission. Keep the function's
+// existing receiver, params and snapshot. Never retry after ExecutorRun.
+#[cold]
+fn start_alternative(
+    state: &mut SqlFcacheState<'_>,
+    eflags: i32,
+    strategy: gravity_entry_seams::Replan,
+    original: Box<PgError>,
+) -> PgResult<()> {
+    use gravity_entry_seams::Replan;
+    let source = cache::query_plansource(state.entry.as_ref().expect("bound"), 0);
+    if !plancache::CachedPlanSourceIsValid(source) {
+        return Err(original);
+    }
+    let generic = plancache::CachedPlanIsSourceGeneric(state.cplan).then_some(state.cplan);
+    let (replaces, disabled) = match strategy {
+        Replan::Avoid(methods) => (generic, methods),
+        Replan::BindParameters if generic.is_some() && !state.params_h.is_null() => (None, &[][..]),
+        _ => return Err(original),
+    };
+    let candidate = plancache::GetAlternativePlan(source, state.params_h, replaces, disabled)?;
+    let list = plancache::CachedPlanStmtList(candidate.handle);
+    if !matches!(list, [s] if plancache::plain_read(s)) {
+        plancache::ReleaseCachedPlan(candidate.handle);
+        return Err(original);
+    }
+    let es = &mut state.eslist[0];
+    execmain_seams::release_query_desc::call(es.qd);
+    es.qd = QueryDescHandle::NULL;
+    let old = std::mem::replace(&mut state.cplan, candidate.handle);
+    plancache::ReleaseCachedPlan(old);
+    if execmain_seams::note_cplan_for_query_desc::is_installed() {
+        execmain_seams::note_cplan_for_query_desc::call(state.cplan);
+    }
+    es.qd = execmain_seams::create_query_desc::call(
+        &list[0], plancache::CachedPlanQueryString(source), es.snapshot.clone(), None,
+        es.dest.as_ref().expect("function receiver").mydest(), state.params_h, QueryEnvHandle::NULL, 0,
+    )?;
+    execmain_seams::executor_start::call(es.qd, eflags)?;
+    candidate.admitted();
     Ok(())
 }
 
@@ -1210,6 +1264,7 @@ fn postquel_start<'mcx>(
 fn postquel_getnext<'mcx>(
     state: &mut SqlFcacheState<'mcx>,
     i: usize,
+    returns_set: bool,
 ) -> PgResult<bool> {
     let stmt_list = plancache::CachedPlanStmtList(state.cplan);
     let stmt = &stmt_list[state.eslist[i].stmt_idx];
@@ -1218,7 +1273,13 @@ fn postquel_getnext<'mcx>(
         return Ok(true);
     }
     let es = &mut state.eslist[i];
-    let count: u64 = if es.lazy_eval { 1 } else { 0 };
+    // A plain aggregate returns at most one row, even with HAVING. Let
+    // whole-read programs serve it without a second, bounded start.
+    let single_agg = !returns_set && stmt.planTree.and_then(|n| n.as_agg()).is_some_and(|a| {
+        a.aggstrategy == types_pathnodes::AGG_PLAIN && a.aggsplit == types_pathnodes::AGGSPLIT_SIMPLE
+            && a.numCols == 0 && a.chain.is_nil() && a.groupingSets.is_nil()
+    });
+    let count = u64::from(es.lazy_eval && !single_agg);
     let qd = es.qd;
     let dest = es.dest.as_mut().expect("started es has a dest");
     execmain_seams::executor_run::call(qd, ForwardScanDirection, count, dest)?;
