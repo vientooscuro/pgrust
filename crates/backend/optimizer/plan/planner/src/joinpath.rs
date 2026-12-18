@@ -187,7 +187,8 @@ pub fn add_paths_to_joinrel<'mcx>(
         && run.root.rel(joinrel).pathlist.iter().any(|&id| {
             let p = run.root.path(id).base();
             p.param_info.is_none() && p.disabled_nodes == 0
-        });
+        })
+        && !blocking_group_probe(run, outerrel);
     if (gucs::enable_hashjoin() && !claim_join() && !point_lookup) || jointype == types_pathnodes::JOIN_FULL {
         hash_inner_and_outer(run, joinrel, outerrel, innerrel, jointype, inner_unique, sjinfo, restrictlist, &param_source_rels, semifactors)?;
     }
@@ -1794,29 +1795,49 @@ fn clause_sides_match_join(
     }
 }
 
+fn probe_input<'a, 'm>(
+    run: &'a PlannerRun<'m>, mut root: &'a types_pathnodes::PlannerInfo<'m>, mut id: PathId,
+) -> Option<(&'a types_pathnodes::PlannerInfo<'m>, &'a types_pathnodes::PathNode<'m>)> {
+    use types_pathnodes::PathNode;
+    loop {
+        match root.path(id) {
+            PathNode::ProjectionPath(p) => id = p.subpath?,
+            PathNode::SubqueryScanPath(s) => {
+                let index = root.rel(s.path.parent).subroot_idx?;
+                root = &run.rel_subroots.get(index)?.root;
+                id = s.subroot_subpath?;
+            }
+            p => return Some((root, p)),
+        }
+    }
+}
+
+// A blocking group without a parameterized path cannot answer a
+// lookup by key. Let costing compare the two build sides normally:
+// the preserved singleton may be empty and skip the entire probe.
+fn blocking_group_probe(run: &PlannerRun<'_>, rel: RelId) -> bool {
+    use types_pathnodes::{PathNode, AGG_HASHED};
+
+    let root = &run.root;
+    let probe = root.rel(rel);
+    let Some(id) = probe.cheapest_total_path else { return false };
+    probe.rows > 1.0
+        && root.path(id).base().param_info.is_none()
+        && matches!(probe_input(run, root, id), Some((_, PathNode::AggPath(a)))
+            if a.aggstrategy == AGG_HASHED && !a.groupClause.is_empty())
+        && !probe.cheapest_parameterized_paths.iter().any(|&p| {
+            let path = root.path(p).base();
+            path.param_info.is_some() && path.disabled_nodes == 0
+        })
+}
+
 // D393: a streamed append cannot probe a RIGHT hash join when an arm
 // reads a grouped result before probing. Prefer building on the append
 // only if the exact mirror has already survived path pruning.
 fn grouped_probe_has_mirror<'m>(run: &PlannerRun<'m>, joinrel: RelId, outer: PathId, inner: PathId) -> bool {
-    use types_pathnodes::{PathNode, PlannerInfo};
+    use types_pathnodes::PathNode;
 
-    fn input<'a, 'm>(
-        run: &'a PlannerRun<'m>, mut root: &'a PlannerInfo<'m>, mut id: PathId,
-    ) -> Option<(&'a PlannerInfo<'m>, &'a PathNode<'m>)> {
-        loop {
-            match root.path(id) {
-                PathNode::ProjectionPath(p) => id = p.subpath?,
-                PathNode::SubqueryScanPath(s) => {
-                    let index = root.rel(s.path.parent).subroot_idx?;
-                    root = &run.rel_subroots.get(index)?.root;
-                    id = s.subroot_subpath?;
-                }
-                p => return Some((root, p)),
-            }
-        }
-    }
-
-    let Some((root, PathNode::AppendPath(append))) = input(run, &run.root, outer) else { return false };
+    let Some((root, PathNode::AppendPath(append))) = probe_input(run, &run.root, outer) else { return false };
     append.subpaths.len() > 1
         && run.root.rel(joinrel).pathlist.iter().any(|&id| {
             matches!(run.root.path(id), PathNode::HashPath(h)
@@ -1825,7 +1846,7 @@ fn grouped_probe_has_mirror<'m>(run: &PlannerRun<'m>, joinrel: RelId, outer: Pat
                     && h.jpath.path.param_info.is_none())
         })
         && append.subpaths.iter().any(|&arm| {
-            matches!(input(run, root, arm), Some((_, PathNode::AggPath(a))) if !a.groupClause.is_empty())
+            matches!(probe_input(run, root, arm), Some((_, PathNode::AggPath(a))) if !a.groupClause.is_empty())
         })
 }
 
