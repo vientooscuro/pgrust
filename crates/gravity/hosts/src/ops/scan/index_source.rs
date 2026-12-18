@@ -27,6 +27,7 @@ use crate::ops::scan::index_window::Quals;
 use crate::FilterFn;
 
 mod calendar;
+mod points;
 mod raw;
 use raw::{plain_image, varlena_image};
 
@@ -812,13 +813,13 @@ pub struct IndexSource {
     proj: crate::ops::shared::heap_fetch::Proj,
 }
 
-/// Only the existing slot may be used, within this binding's snapshot.
-/// The slot pins its tuple (including varlena images) independently of
-/// the index fetch descriptor. Never save datums outside the slot.
+/// A single pinned slot can serve consecutive probes, even of varlena
+/// columns. The optional table for interleaved probes only holds byvals.
 #[derive(Default)]
 struct LastPoint {
     enabled: bool,
     stamp: Option<(i32, types_core::CommandId, types_core::SubTransactionId)>,
+    points: points::Points,
 }
 
 impl LastPoint {
@@ -988,9 +989,15 @@ impl IndexSource {
         if self.batched && self.batch.is_none() {
             self.batch = Some(crate::ops::scan::index_window::IosBatch::new(&heap, &self.recipe.attnos, self.recipe.row_budget, self.recipe.run.as_ref().map(|r| r.clone())));
         }
+        let enabled = LastPoint::enabled(&self.recipe, &heap, &index, &snapshot);
         self.repeat = LastPoint {
-            enabled: LastPoint::enabled(&self.recipe, &heap, &index, &snapshot),
+            enabled,
             stamp: None,
+            points: if enabled && self.batched {
+                points::Points::new(&self.recipe.attnos, &heap)
+            } else {
+                points::Points::default()
+            },
         };
         self.heap = Some(heap);
         self.index = Some(index);
@@ -1124,7 +1131,17 @@ impl IndexSource {
     /// read, as `heap_fetch::project`): the same row and the same cells as `next`.
     fn next_cells(&mut self, cells: &mut crate::ops::scan::index_window::Cells<'_>) -> Result<bool> {
         debug_assert!(!self.recipe.only && self.proj.plain() && !self.recheck);
-        if !self.open || !self.walk()? {
+        if !self.open {
+            return Ok(false);
+        }
+        // A consecutive key already has a pinned slot. Counting these
+        // hits would admit a table even for strictly clustered scans.
+        let track = (self.repeat.points.active() || self.repeat.points.sampling())
+            && self.repeat.stamp.is_none_or(|(key, _, _)| key != self.keys[0].sk_argument.as_i32());
+        if track && self.repeat.points.active() && self.replay_point(cells)? {
+            return Ok(true);
+        }
+        if !self.walk()? {
             return Ok(false);
         }
         let slot = self.slot.as_mut().expect("bound");
@@ -1137,6 +1154,11 @@ impl IndexSource {
         // bounded("key-columns: one cell per output column, at most MaxTupleAttributeNumber (1664) columns")
         for (k, &a) in self.recipe.attnos.iter().enumerate() {
             cells.put(k, vals[a as usize - 1].as_u64(), nulls[a as usize - 1]);
+        }
+        if track {
+            if let Some(stamp) = self.repeat.stamp {
+                self.repeat.points.save(stamp, self.pos, &self.recipe.attnos, vals, nulls);
+            }
         }
         Ok(true)
     }
@@ -1396,6 +1418,7 @@ impl Source for IndexSource {
 
     fn refetch(&mut self, values: &mut [Word], isnull: &mut [u8]) -> Result<bool> {
         self.repeat.stamp = None;
+        self.repeat.points = points::Points::default();
         if !self.pos.is_valid() {
             return Ok(false);
         }
@@ -1420,6 +1443,7 @@ impl Source for IndexSource {
     /// The slot depot's hook (the depot's holder at a worker set's park, the taking statement at its take): the source's
     /// scratch (D4464), and a KNN walk's parked queue-arena charge and per-row context (`AmWalk::transfer_held`).
     fn transfer_held(&mut self, to: memledger::Owner, release: memledger::Release) {
+        self.repeat.points = points::Points::default();
         self.scratch.home(to);
         if let Some(a) = self.am.as_mut() {
             a.transfer_held(to, release);
