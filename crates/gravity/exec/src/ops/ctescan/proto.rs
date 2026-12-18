@@ -78,6 +78,10 @@ impl Live for CteLive {
         crate::ops::ask::DEFERRED | crate::ops::ask::FRAME | crate::ops::ask::PULL_READERS | crate::ops::ask::DRAIN
     }
 
+    fn fixed_pipelines(&self) -> Option<(&[u16], Option<usize>)> {
+        Some((&self.rt.layout.members[..], Some(self.k)))
+    }
+
     fn deferred(&self, pipeline: usize) -> bool {
         u16::try_from(pipeline).is_ok_and(|p| self.rt.layout.members.contains(&p))
     }

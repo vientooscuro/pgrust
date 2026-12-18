@@ -149,6 +149,12 @@ pub trait Live {
     fn active_answers(&self) -> u16 {
         self.answers()
     }
+    /// If present, deferred() is a pure membership test on this fixed set
+    /// throughout the execution. A reader key, when supplied, is the only
+    /// pipeline for which pull_readers() may do work or return a slice.
+    fn fixed_pipelines(&self) -> Option<(&[u16], Option<usize>)> {
+        None
+    }
     fn claims_for(&self, _pipeline: usize) -> Option<&dyn MorselSource> {
         None
     }
@@ -239,11 +245,47 @@ impl Default for Answers {
     }
 }
 
+// An unknown participant disables the shortcut for that question. All
+// ones is conservative even when every low pipeline is actually covered.
+#[derive(Default)]
+struct FixedPipelines {
+    deferred: u64,
+    readers: u64,
+}
+
+impl FixedPipelines {
+    fn include(&mut self, flags: u16, live: &dyn Live) {
+        if flags & (ask::DEFERRED | ask::PULL_READERS) == 0 {
+            return;
+        }
+        let fixed = live.fixed_pipelines();
+        if flags & ask::DEFERRED != 0 && self.deferred != u64::MAX {
+            if let Some((members, _)) = fixed {
+                for &p in members {
+                    if p < u64::BITS as u16 {
+                        self.deferred |= 1 << p;
+                    }
+                }
+            } else {
+                self.deferred = u64::MAX;
+            }
+        }
+        if flags & ask::PULL_READERS != 0 {
+            match fixed.and_then(|(_, key)| key) {
+                Some(p) if p < u64::BITS as usize => self.readers |= 1 << p,
+                Some(_) => {}
+                None => self.readers = u64::MAX,
+            }
+        }
+    }
+}
+
 /// The v4 protocols of one execution (empty for a program that declares none).
 #[derive(Default)]
 pub struct State {
     lives: memledger::ChargedVec<Box<dyn Live>>,
     asks: Answers,
+    fixed: FixedPipelines,
     /// Combined answers let absent questions skip the per-pipeline walk.
     mask: u16,
     /// M8 (RT-1): the frame `set_frame` published last.
@@ -275,11 +317,13 @@ impl State {
 
     fn with_lives(lives: LiveList, mut asks: memledger::ChargedVec<u16>, owner: Option<(memledger::Owner, memledger::Kind)>) -> Self {
         let mut mask = ask::NONE;
+        let mut fixed = FixedPipelines::default();
         let asks = if lives.len() <= u64::BITS as usize {
             let mut by_question = [0; QUESTIONS];
             for (i, live) in lives.iter().enumerate() {
                 let mut flags = live.active_answers() & ask::ALL;
                 mask |= flags;
+                fixed.include(flags, &**live);
                 // bounded("small-fixed: at most one bit per Live question")
                 while flags != 0 {
                     by_question[flags.trailing_zeros() as usize] |= 1u64 << i;
@@ -289,9 +333,10 @@ impl State {
             Answers::Indexed(by_question)
         } else {
             asks.with_vec(|v| v.extend(lives.iter().map(|l| l.active_answers()).inspect(|&a| mask |= a))); // alloc: Exec charged owner
+            fixed = FixedPipelines { deferred: u64::MAX, readers: u64::MAX };
             Answers::Linear(asks)
         };
-        Self { lives, asks, mask, frame: core::cell::Cell::new(None), owner }
+        Self { lives, asks, fixed, mask, frame: core::cell::Cell::new(None), owner }
     }
 
     /// An empty `ChargedVec` on the owner this execution's prepare charged (`Prepare::charged_vec`'s, kept past the
@@ -393,6 +438,9 @@ impl State {
 
     /// M8 (RT-1): whether any protocol runs `pipeline` only on demand.
     pub fn deferred(&self, pipeline: usize) -> bool {
+        if pipeline < u64::BITS as usize && self.fixed.deferred != u64::MAX {
+            return self.fixed.deferred & (1 << pipeline) != 0;
+        }
         self.asked(ask::DEFERRED).any(|l| l.deferred(pipeline))
     }
 
@@ -403,6 +451,9 @@ impl State {
 
     /// M8 (RT-2f): the readers of the pulled CTE plan `pipeline`, if any protocol names them.
     pub fn pull_readers(&self, pipeline: usize) -> Option<&[usize]> {
+        if pipeline < u64::BITS as usize && self.fixed.readers & (1 << pipeline) == 0 {
+            return None;
+        }
         self.asked(ask::PULL_READERS).find_map(|l| l.pull_readers(pipeline))
     }
 
@@ -532,6 +583,66 @@ mod dispatch_tests {
             assert_eq!(kind as usize, slot);
             let first = PROTOCOLS.iter().flat_map(|l| l.iter()).copied().find(|p| p.kind() == kind);
             assert_eq!(protocol(kind).map(|p| p.kind()), first.map(|p| p.kind()));
+        }
+    }
+
+    #[test]
+    fn fixed_pipelines_keep_dynamic_answers_and_order() {
+        use core::cell::Cell;
+        use std::rc::Rc;
+
+        struct Item {
+            members: &'static [u16],
+            readers: &'static [usize],
+            dynamic: Option<Rc<Cell<bool>>>,
+        }
+        impl Live for Item {
+            fn answers(&self) -> u16 {
+                ask::DEFERRED | ask::PULL_READERS
+            }
+            fn fixed_pipelines(&self) -> Option<(&[u16], Option<usize>)> {
+                self.dynamic.is_none().then_some((self.members, Some(63)))
+            }
+            fn deferred(&self, p: usize) -> bool {
+                self.dynamic.as_ref().is_some_and(|d| d.get() && p == 1)
+                    || u16::try_from(p).is_ok_and(|id| self.members.contains(&id))
+            }
+            fn pull_readers(&self, p: usize) -> Option<&[usize]> {
+                if let Some(d) = &self.dynamic {
+                    return (d.get() && (p == 1 || p == 63)).then_some(self.readers);
+                }
+                (p == 63 && !self.readers.is_empty()).then_some(self.readers)
+            }
+        }
+
+        let make = |dynamic| {
+            let mut lives = LiveList::none();
+            for item in [
+                Item { members: &[0], readers: &[], dynamic: None },
+                Item { members: &[], readers: &[7], dynamic },
+                Item { members: &[0, 63, 64], readers: &[8], dynamic: None },
+                Item { members: &[65], readers: &[9], dynamic: None },
+            ] {
+                lives.with_vec(|v| v.push(Box::new(item))); // alloc: Cold
+            }
+            State::with_lives(lives, memledger::ChargedVec::none(), None)
+        };
+        let fixed = make(None);
+        assert_eq!(fixed.fixed.deferred, 1 | (1 << 63));
+        assert_eq!(fixed.fixed.readers, 1 << 63);
+        for p in [0, 1, 62, 63, 64, 65, 66, usize::MAX] {
+            assert_eq!(fixed.deferred(p), matches!(p, 0 | 63..=65));
+            assert_eq!(fixed.pull_readers(p), (p == 63).then_some(&[7usize][..]));
+        }
+
+        let enabled = Rc::new(Cell::new(false)); // alloc: Cold
+        let state = make(Some(enabled.clone()));
+        for yes in [false, true, false] {
+            enabled.set(yes);
+            assert_eq!(state.deferred(1), yes);
+            assert_eq!(state.pull_readers(1), yes.then_some(&[7usize][..]));
+            assert_eq!(state.pull_readers(63).unwrap(), if yes { &[7] } else { &[8] });
+            assert!(state.deferred(64));
         }
     }
 

@@ -123,6 +123,10 @@ impl Live for SetLive {
         (pipeline == self.obj.pipeline).then_some(&NoMerge as &dyn gravity_driver::Merge)
     }
 
+    fn fixed_pipelines(&self) -> Option<(&[u16], Option<usize>)> {
+        Some((&self.obj.lazy.members[..], None))
+    }
+
     fn deferred(&self, pipeline: usize) -> bool {
         self.obj.lazy.deferred(pipeline)
     }

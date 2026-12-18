@@ -165,6 +165,10 @@ impl Live for RerunLive {
         crate::ops::ask::CLAIMS | crate::ops::ask::DEFERRED | crate::ops::ask::FRAME | crate::ops::ask::RERUN_OWNER | crate::ops::ask::LATE | crate::ops::ask::PRUNED
     }
 
+    fn fixed_pipelines(&self) -> Option<(&[u16], Option<usize>)> {
+        Some((&self.rt.members[..], None))
+    }
+
     fn deferred(&self, pipeline: usize) -> bool {
         u16::try_from(pipeline).is_ok_and(|p| self.rt.members.binary_search(&p).is_ok())
     }

@@ -217,6 +217,10 @@ impl Live for InitLive {
         if self.rt.reader.is_some() { self.answers() } else { self.answers() & !crate::ops::ask::LATE }
     }
 
+    fn fixed_pipelines(&self) -> Option<(&[u16], Option<usize>)> {
+        Some((&self.rt.members[..], None))
+    }
+
     fn deferred(&self, pipeline: usize) -> bool {
         u16::try_from(pipeline).is_ok_and(|p| self.rt.members.binary_search(&p).is_ok())
     }
