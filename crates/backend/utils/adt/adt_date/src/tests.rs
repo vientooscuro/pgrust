@@ -165,6 +165,38 @@ fn date_arithmetic_and_bounds() {
 }
 
 #[test]
+fn timestamp_day_casts_match_calendar_at_boundaries() {
+    gmt_session();
+    let mut instants = vec![
+        MIN_TIMESTAMP, MIN_TIMESTAMP + 1, -USECS_PER_DAY - 1, -USECS_PER_DAY,
+        -USECS_PER_DAY + 1, -1, 0, 1, USECS_PER_DAY - 1, adt_timestamp::END_TIMESTAMP - 1,
+    ];
+    for day in ["0044-03-15 BC", "1582-10-04", "1890-01-01", "1960-02-29", "2011-12-30", "2024-11-03"] {
+        let midnight = date2timestamp(d_in(day)).unwrap();
+        instants.extend([midnight - 1, midnight, midnight + 1]);
+    }
+    for name in ["GMT", "Etc/GMT+5", "Etc/GMT-8", "Europe/Moscow", "America/New_York", "Pacific/Apia"] {
+        let zone = tz::pg_tzset(name.as_bytes()).unwrap().unwrap();
+        tz::set_session_timezone(Some(zone.clone()));
+        for &ts in &instants {
+            let mut tm = pg_tm::default();
+            let mut fsec = 0;
+            let mut offset = 0;
+            timestamp2tm(ts, None, &mut tm, &mut fsec, None, None).unwrap();
+            assert_eq!(timestamp_date(ts).unwrap(), date2j(tm.tm_year, tm.tm_mon, tm.tm_mday) - POSTGRES_EPOCH_JDATE);
+            timestamp2tm(ts, Some(&mut offset), &mut tm, &mut fsec, None, Some(&zone)).unwrap();
+            assert_eq!(timestamptz_date(ts).unwrap(), date2j(tm.tm_year, tm.tm_mon, tm.tm_mday) - POSTGRES_EPOCH_JDATE, "{name} at {ts}");
+        }
+        for cast in [timestamp_date, timestamptz_date] {
+            assert_eq!(cast(DT_NOBEGIN).unwrap(), DATEVAL_NOBEGIN);
+            assert_eq!(cast(DT_NOEND).unwrap(), DATEVAL_NOEND);
+            assert_eq!(cast(MIN_TIMESTAMP - 1).unwrap_err().sqlstate(), ERRCODE_DATETIME_VALUE_OUT_OF_RANGE);
+        }
+    }
+    tz::set_session_timezone(tz::pg_tzset(b"GMT").unwrap());
+}
+
+#[test]
 fn date_timestamp_conversions() {
     gmt_session();
     let d = d_in("2024-06-15");

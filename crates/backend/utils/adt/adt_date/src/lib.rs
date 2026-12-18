@@ -592,12 +592,12 @@ pub fn timestamp_date(timestamp: Timestamp) -> PgResult<DateADT> {
     if TIMESTAMP_IS_NOEND(timestamp) {
         return Ok(DATEVAL_NOEND);
     }
-    let mut tm = pg_tm::default();
-    let mut fsec: fsec_t = 0;
-    if timestamp2tm(timestamp, None, &mut tm, &mut fsec, None, None).is_err() {
+    if timestamp < MIN_TIMESTAMP {
         return Err(timestamp_out_of_range());
     }
-    Ok(date2j(tm.tm_year, tm.tm_mon, tm.tm_mday) - POSTGRES_EPOCH_JDATE)
+    // timestamp2tm rejects negative Julian days. Every remaining i64
+    // microsecond count fits a DateADT, including dates before 2000.
+    Ok(timestamp.div_euclid(USECS_PER_DAY) as DateADT)
 }
 
 pub fn timestamptz_date(timestamp: TimestampTz) -> PgResult<DateADT> {
@@ -606,6 +606,20 @@ pub fn timestamptz_date(timestamp: TimestampTz) -> PgResult<DateADT> {
     }
     if TIMESTAMP_IS_NOEND(timestamp) {
         return Ok(DATEVAL_NOEND);
+    }
+    if timestamp < MIN_TIMESTAMP {
+        return Err(timestamp_out_of_range());
+    }
+    let fixed = tz::with_session_timezone(|zone| {
+        let zone = zone?;
+        let mut offset = 0;
+        (zone.state.leapcnt == 0 && tz::pg_get_timezone_offset(zone, &mut offset)).then_some(offset)
+    });
+    if let Some(offset) = fixed {
+        // UTC offsets are whole seconds. Add them after dividing, since a
+        // local wall time near END_TIMESTAMP can overflow the timestamp word.
+        let local_seconds = timestamp.div_euclid(USECS_PER_SEC) + offset;
+        return Ok(local_seconds.div_euclid(i64::from(SECS_PER_DAY)) as DateADT);
     }
     let mut tm = pg_tm::default();
     let mut fsec: fsec_t = 0;
