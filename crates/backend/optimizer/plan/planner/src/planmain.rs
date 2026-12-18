@@ -1,6 +1,8 @@
 //! query_planner (planmain.c): the trivial RTE_RESULT shortcut plus the
 //! single-baserel spine; everything multi-rel is a named panic.
 
+mod lookup;
+
 use mcx::PgVec;
 use types_error::PgResult;
 use types_nodes::parsenodes::RTEKind;
@@ -65,6 +67,7 @@ pub fn query_planner<'mcx>(
     crate::initsplan::remove_useless_groupby_columns(run)?;
     crate::groupkey_trim::remove_dependent_groupby_items(run)?;
 
+    lookup::share_projection(run)?;
     crate::initsplan::build_base_rel_tlists(run)?;
 
     crate::placeholder::find_placeholders_in_jointree(run)?;
