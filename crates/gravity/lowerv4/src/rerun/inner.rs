@@ -615,6 +615,62 @@ impl<'g> Inner<'g> {
         self.memo.is_none() && self.limit.is_none() && !self.probe && self.copy.is_none() && self.held.is_none() && (self.expands.is_empty() || !crate::frame::instr::on() && self.expands.iter().all(|&(s, _)| self.steps.get(s).is_some_and(|st| st.hands_on_once()))) && !self.steps.iter().any(|s| s.flushes() || s.ends())
     }
 
+    /// A single delivery site with a literal one-row cap. Keep the limit's
+    /// open, cursor and stop handling intact. Its tail must be row preserving.
+    pub(crate) fn single_limit(&self, gx: &crate::graph::Gx<'_, '_>) -> bool {
+        use gravity_decompose::graph::Bound;
+        if self.limit.is_none() || self.memo.is_some() || self.probe || self.copy.is_some()
+            || self.held.is_some() || !self.expands.is_empty() || !self.gates.is_empty()
+            || self.shut.is_some() || self.steps.iter().any(|s| s.flushes() || s.ends())
+            || crate::frame::instr::on()
+        {
+            return false;
+        }
+        let p = &gx.pipelines()[self.k];
+        match &p.source {
+            Source::Bitmap { am: gravity_decompose::Am::Heap, recheck, .. } => {
+                if recheck.iter().any(|e| gx.fx(e).user_or_volatile() || gx.fx(e).user_typed()) {
+                    return false;
+                }
+            }
+            Source::Breaker { .. } if gx.source_kind(self.k) == KindId::RunsSort => {}
+            // The same RunEmit reader is required of a rerun top-k. The
+            // top-k maker rejects late heap fetch and code.heads in a set.
+            Source::Breaker { slot } if self.rerun.is_some()
+                && gx.source_kind(self.k) == KindId::RunsTopkRows
+                && gx.life_of(self.k, *slot).is_some_and(|life|
+                    crate::rerun::sets::in_owner_set(gx, life.0 as usize)) => {}
+            _ => return false,
+        }
+        let mut limited = false;
+        for op in p.ops.iter() {
+            match op {
+                Op::Limit { count: Bound::Const(1), offset: Bound::All | Bound::Const(0), ties: None } if !limited => limited = true,
+                Op::Filter(e) if !limited => {
+                    if gx.fx(*e).user_or_volatile() || gx.fx(*e).user_typed() { return false }
+                }
+                Op::Project(cols) => {
+                    if !cols.iter().all(|n| {
+                        let e = n.as_target_entry().map_or(n, |t| t.expr);
+                        if let Some(c) = e.as_const() {
+                            // No reference survives a second delivery. Avoid
+                            // even considering a by-reference non-null datum.
+                            return (c.constisnull || c.constbyval)
+                                && gravity_decompose::catalog::typefacts::row_of(c.consttype)
+                                    .is_some_and(|t| t.byval == c.constbyval && i32::from(t.typlen) == c.constlen);
+                        }
+                        e.as_var().is_some_and(|v| v.varattno > 0 && v.varlevelsup == 0
+                            && gravity_decompose::catalog::typefacts::row_of(v.vartype).is_some())
+                    }) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        limited
+    }
+
     /// The inner's side swapped into `env`; returns the owner's, boxed. Out of line so no `Side` sits in its callers'
     /// frames (D3833).
     #[inline(never)]

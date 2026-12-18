@@ -117,7 +117,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let gx = px.gx;
     let p = &gx.pipelines()[k];
     let node = nest_inner::op_node(p, j);
-    let Some(Op::Join(JoinDesc::Nest { jointype, params, qual, unique, inner: ip, .. })) = p.ops.get(j) else { crate::refuse!(node, Reason::Bug { payload: "a nest step over another op" }) };
+    let Some(Op::Join(JoinDesc::Nest { jointype, params, qual, unique, inner: ip, facts, .. })) = p.ops.get(j) else { crate::refuse!(node, Reason::Bug { payload: "a nest step over another op" }) };
     let jt = match *jointype {
         JoinType::JOIN_INNER => Jt::Inner,
         JoinType::JOIN_LEFT => Jt::Left,
@@ -150,10 +150,20 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let spool = super::widen::spool(px, k, j, &inner, regroup, keep);
     let (lazy, fill_ahead) = if spool { (None, None) } else { crate::rerun::spool::lazy::declare(px, k, j) };
     let offset = stop::resume_word(px, ResumeWord::StepOffset { k, j: crate::frame::px::key_j(j) });
-    let single = jt == Jt::Semi || *unique;
     // D3014O: a streamed group after the nest or an inner holding an owner of its own keeps the step serial (widen.rs)
     let wide = spool || super::widen::mark(px, k, j, &inner, lazy.is_some(), regroup, keep);
     let share = lean && (inner.walks_once() || cached && inner.memoized());
+    // A LEFT with no join qualification accepts its first delivery. When the
+    // inner can deliver at most one, SINGLE already implements both exits:
+    // resume the same row for later expansions or leave the owner immediately.
+    // No limit state is inspected after a match in this open.
+    let first = lean && !share && !wide && lazy.is_none() && qual.is_empty() && !gx.graph.recheck
+        && !matches!(facts.volatility, gravity_decompose::effects::Volatility::Volatile)
+        && gx.graph.stmt.is_some_and(|s| s.commandType == types_nodes::nodes_enums::CmdType::CMD_SELECT
+            && s.rowMarks.is_nil() && !s.hasModifyingCTE)
+        && inner.single_limit(gx);
+    let single = jt == Jt::Semi || *unique || first;
+    let share = share || first;
     mcx::pg_box_dyn!(mcx, Loop { mcx, node, jt, single, params: ps, qual, ex, inner, offset, held, keep, shape: core::cell::RefCell::new(None), lazy, fill_ahead, regroup, wide, share } => dyn StepMech + 'g)
 }
 

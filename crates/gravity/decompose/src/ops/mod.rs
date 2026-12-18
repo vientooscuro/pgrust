@@ -182,8 +182,54 @@ pub(crate) fn is_sorted_scan(b: &Builder<'_, '_>, p: &Open<'_>) -> bool {
     matches!(&p.source, Source::Range { am: Am::Pgrcolumnar, relid, site, .. } if site.is_merged() || b.facts.rel(*relid).is_some_and(|r| r.nsorted > 0))
 }
 
+// The planner can omit a key fixed by equality to an outer parameter.
+// It stays constant for this scan, including each separate lateral rescan.
+// Only the order proof may omit it: keep all the executor's tie comparisons.
+fn fixed_scan_key(l: &Limit<'_>, idx: usize) -> bool {
+    use types_core::INT4OID;
+    use types_nodes::primnodes::{ParamKind, OUTER_VAR};
+    const INT4EQ_OP: u32 = 96;
+    if l.uniqOperators[idx] != INT4EQ_OP || l.uniqCollations.get(idx).copied().unwrap_or(0) != 0 {
+        return false;
+    }
+    let Some(mut child) = l.plan.lefttree else { return false };
+    let mut slot = l.uniqColIdx[idx];
+    fn var<'p>(list: &'p NodeList<'p>, slot: i16) -> Option<(i32, i16)> {
+        if slot <= 0 || slot as usize > list.len() { return None; }
+        let te = list.nth(slot as usize - 1).as_target_entry()?;
+        let v = te.expr.as_var()?;
+        (te.resno == slot && v.varlevelsup == 0 && v.vartype == INT4OID && v.varattno > 0)
+            .then_some((v.varno, v.varattno))
+    }
+    if let Some(sort) = child.as_sort() {
+        let Some((OUTER_VAR, att)) = var(&sort.plan.targetlist, slot) else { return false };
+        let Some(input) = sort.plan.lefttree else { return false };
+        child = input;
+        slot = att;
+    }
+    let Some(s) = child.as_seq_scan() else { return false };
+    let Some((rel, att)) = var(&s.scan.plan.targetlist, slot) else { return false };
+    if rel != s.scan.scanrelid as i32 { return false; }
+    let pinned = |a: Node<'_>, b: Node<'_>| {
+        a.as_var().is_some_and(|v| v.varlevelsup == 0 && v.varno == rel && v.varattno == att && v.vartype == INT4OID)
+            && (b.as_param().is_some_and(|q| q.paramtype == INT4OID
+                && matches!(q.paramkind, ParamKind::PARAM_EXEC | ParamKind::PARAM_EXTERN))
+                || b.as_const().is_some_and(|c| c.consttype == INT4OID && !c.constisnull))
+    };
+    s.scan.plan.qual.iter().any(|expr| {
+        let Some(eq) = expr.as_op_expr() else { return false };
+        if eq.opno != INT4EQ_OP || eq.opfuncid != types_core::fmgr::F_INT4EQ
+            || eq.args.len() != 2 || eq.inputcollid != 0
+        {
+            return false;
+        }
+        let (a, b) = (eq.args.nth(0), eq.args.nth(1));
+        pinned(a, b) || pinned(b, a)
+    })
+}
+
 /// The ordered sources, one row each, in the order they are tried: a Sort's runs or top-k, a MergeAppend's merged
-/// slot, an ordered materialised pipeline, an index scan forward / backward, a sorted pgrc scan. Anything else
+/// slot, an ordered materialised pipeline, an index scan forward / backward, a sorted pgrc scan, a heap scan with fixed keys. Anything else
 /// has no proven order and refuses by name.
 pub const TIE_SOURCES: &[TieSource] = &[
     TieSource { name: "sort", is: is_sort },
@@ -192,6 +238,7 @@ pub const TIE_SOURCES: &[TieSource] = &[
     TieSource { name: "index", is: is_index },
     TieSource { name: "index-backward", is: is_index_backward },
     TieSource { name: "sorted-scan", is: is_sorted_scan },
+    TieSource { name: "fixed-scan", is: |_, p| matches!(&p.source, Source::Range { am: Am::Heap, .. }) },
 ];
 
 /// CAP-30's refusals: the tie / run keys pass the eight an `Order` holds and the input is not a Sort's emit (`order_past`).
@@ -306,8 +353,20 @@ fn tie_desc<'p>(b: &Builder<'p, '_>, open: &Open<'p>, l: &'p Limit<'p>, k: Kind,
         colls.push(l.uniqCollations.get(i).copied().unwrap_or(0));
         want.push(OrderKey { col: Col::outer(resno), desc: false, nulls_first: false });
     }
-    tie_order(b, open, tlist, &want, TIES_PAST, "WITH TIES over an input not in the tie keys' order", "WITH TIES over an input with no known order").map_err(|why| Refusal::shape(k, id, why))?;
-    let over = TIE_SOURCES.iter().position(|s| (s.is)(b, open)).ok_or(Refusal::shape(k, id, "WITH TIES over an input with no known order"))?;
+    let ordered = |cols: &[OrderKey]| tie_order(b, open, tlist, cols, TIES_PAST,
+        "WITH TIES over an input not in the tie keys' order", "WITH TIES over an input with no known order");
+    let mut all_fixed = false;
+    if let Err(why) = ordered(&want) {
+        let mut varying = ArenaVec::new_in(b.arena);
+        for (idx, &key) in want.iter().enumerate() {
+            if !fixed_scan_key(l, idx) { varying.push(key); }
+        }
+        all_fixed = varying.is_empty();
+        if varying.len() == n || (!all_fixed && ordered(&varying).is_err()) {
+            return Err(Refusal::shape(k, id, why));
+        }
+    }
+    let over = TIE_SOURCES.iter().position(|s| (all_fixed || s.name != "fixed-scan") && (s.is)(b, open)).ok_or(Refusal::shape(k, id, "WITH TIES over an input with no known order"))?;
     Ok(TieDesc { keys, colls, rows: ArenaVec::new_in(b.arena), over: over as u8 })
 }
 
@@ -345,7 +404,7 @@ pub fn first_of_run<'p>(b: &Builder<'p, '_>, open: &Open<'p>, (cols, ops, cs): (
         return Ok(TieDesc { keys, colls, rows, over: over as u8 });
     }
     tie_order(b, open, tlist, &want, RUN_PAST, "DISTINCT ON over an input not in its keys' order", "DISTINCT ON over an input not in its keys' order").map_err(|why| Refusal::shape(k, id, why))?;
-    let over = TIE_SOURCES.iter().position(|s| (s.is)(b, open)).ok_or(Refusal::shape(k, id, "DISTINCT ON over an input with no known order"))?;
+    let over = TIE_SOURCES.iter().position(|s| s.name != "fixed-scan" && (s.is)(b, open)).ok_or(Refusal::shape(k, id, "DISTINCT ON over an input with no known order"))?;
     Ok(TieDesc { keys, colls, rows, over: over as u8 })
 }
 
