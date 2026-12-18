@@ -19,8 +19,33 @@ use crate::planmain::fetch_final_rel;
 use crate::run::PlannerRun;
 
 pub(crate) mod count_bound;
+pub(crate) mod matched_value;
 mod cte_columns;
 pub(crate) mod empty;
+
+// Moving or removing a builtin can move or remove its EXECUTE check.
+// Require default public access and retain explicit sinval dependencies:
+// record_plan_function_dependency skips pinned procedures.
+fn public_builtins(run: &mut PlannerRun<'_>, functions: &[types_core::Oid]) -> PgResult<bool> {
+    use cache_syscache::cacheinfo::PROCOID;
+    use cache_syscache::{ReleaseSysCache, SearchSysCache1, SysCacheGetAttr, SysCacheKey};
+    use types_nodes::plannodes::PlanInvalItem;
+
+    const PROACL: i32 = 30;
+    for &f in functions {
+        let key = SysCacheKey::Value(datum::Datum::from_oid(f));
+        let Some(tuple) = SearchSysCache1(PROCOID, key)? else { return Ok(false) };
+        let acl = SysCacheGetAttr(PROCOID, &tuple, PROACL);
+        ReleaseSysCache(tuple);
+        if !acl?.1 { return Ok(false) }
+    }
+    for &f in functions {
+        let hash = syscache_seams::syscache_hash_value_procoid::call(f)?;
+        let item = Node::mk(run.mcx, PlanInvalItem { cacheId: PROCOID, hashValue: hash })?;
+        run.glob.inval_items.lappend(run.mcx, item)?;
+    }
+    Ok(true)
+}
 
 // Convert top-level ANY/EXISTS sublinks into SEMI/ANTI JoinExprs stacked into
 // the jointree. New nodes are freshly built here, so the post-hoc fixups

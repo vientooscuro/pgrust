@@ -128,32 +128,6 @@ fn indexed(run: &PlannerRun<'_>, r: &RangeTblEntry<'_>, att: i16, primary: bool)
     Ok(None)
 }
 
-// Removing a pinned aggregate and comparison also removes their EXECUTE
-// checks. Require default (public) privileges and retain explicit sinval
-// dependencies: record_plan_function_dependency skips pinned procedures.
-fn public_builtins(run: &mut PlannerRun<'_>, count: &Count<'_>) -> PgResult<bool> {
-    use cache_syscache::cacheinfo::PROCOID;
-    use cache_syscache::{ReleaseSysCache, SearchSysCache1, SysCacheGetAttr, SysCacheKey};
-    use types_nodes::plannodes::PlanInvalItem;
-
-    const PROACL: i32 = 30;
-    let agg = if count.arg.is_some() { COUNT_ANY } else { COUNT_STAR };
-    let functions = [agg, lsyscache::get_opcode(count.comparison)?];
-    for f in functions {
-        let key = SysCacheKey::Value(datum::Datum::from_oid(f));
-        let Some(tuple) = SearchSysCache1(PROCOID, key)? else { return Ok(false) };
-        let acl = SysCacheGetAttr(PROCOID, &tuple, PROACL);
-        ReleaseSysCache(tuple);
-        if !acl?.1 { return Ok(false) }
-    }
-    for f in functions {
-        let hash = syscache_seams::syscache_hash_value_procoid::call(f)?;
-        let item = Node::mk(run.mcx, PlanInvalItem { cacheId: PROCOID, hashValue: hash })?;
-        run.glob.inval_items.lappend(run.mcx, item)?;
-    }
-    Ok(true)
-}
-
 fn viable(run: &mut PlannerRun<'_>, count: &Count<'_>) -> PgResult<bool> {
     let q = count.query;
     let mut rows = 0.0;
@@ -184,7 +158,8 @@ fn viable(run: &mut PlannerRun<'_>, count: &Count<'_>) -> PgResult<bool> {
         return Ok(false);
     }
     let Some(index) = indexed(run, dim, count.id, true)? else { return Ok(false) };
-    if !public_builtins(run, count)? { return Ok(false) }
+    let agg = if count.arg.is_some() { COUNT_ANY } else { COUNT_STAR };
+    if !super::public_builtins(run, &[agg, lsyscache::get_opcode(count.comparison)?])? { return Ok(false) }
     // The uniqueness proof is required even if the second probe chooses
     // a sequential scan. Invalidate the cached plan when the PK goes away.
     run.glob.relation_oids.lappend(run.mcx, index)?;

@@ -557,7 +557,7 @@ pub fn preprocess_expression<'mcx>(
     kind: i32,
     has_sublinks: bool,
 ) -> PgResult<Option<Node<'mcx>>> {
-    preprocess_expression_inner(run, rtable, jointree, expr, kind, has_sublinks, false)
+    preprocess_expression_inner(run, rtable, jointree, expr, kind, has_sublinks, false, None)
 }
 
 fn preprocess_expression_inner<'mcx>(
@@ -568,6 +568,7 @@ fn preprocess_expression_inner<'mcx>(
     kind: i32,
     has_sublinks: bool,
     count_page: bool,
+    where_query: Option<&Query<'mcx>>,
 ) -> PgResult<Option<Node<'mcx>>> {
     let Some(mut expr) = expr else { return Ok(None) };
 
@@ -622,6 +623,9 @@ fn preprocess_expression_inner<'mcx>(
     // expanding its sublinks, so the copied arguments get both passes at
     // the parent too.
     if has_sublinks {
+        if let Some(q) = where_query {
+            expr = crate::subselect::matched_value::rewrite(run, q, expr)?;
+        }
         let bound = if count_page { crate::subselect::count_bound::rewrite(run, rtable, expr)? } else { None };
         expr = match bound {
             Some(bound) => bound,
@@ -738,7 +742,7 @@ fn preprocess_qual_conditions<'mcx>(
     }
     let count_page = has_sublinks && crate::subselect::count_bound::page(run, parse);
     let before = run.glob.subplans.len();
-    let mut quals = preprocess_expression_inner(run, rtable, jointree, f.quals, EXPRKIND_QUAL, has_sublinks, count_page)?;
+    let mut quals = preprocess_expression_inner(run, rtable, jointree, f.quals, EXPRKIND_QUAL, has_sublinks, count_page, Some(parse))?;
     // EXPRKIND_QUAL is shared with JOIN ON, HAVING and DML. Only the
     // statement's own WHERE can reject its base inputs by this rule.
     if run.glob.subplans.len() != before {
