@@ -41,6 +41,33 @@ def check(db):
     assert scans(q + " limit 40 offset 10") == ["Bitmap Heap Scan"] * 2
     assert scans(q + " limit 160") == ["Index Scan"] * 2
     assert scans(q) == ["Index Scan"] * 2
+    # A lateral filter owns this subplan. Its direct index probes do
+    # not move above or below the page along with the projections.
+    db.execute("create temporary table hours(event int)")
+    db.execute("insert into hours select i/2 from generate_series(1,18000) g(i)")
+    db.execute("create index on hours(event)")
+    db.execute("analyze hours")
+    lateral = q.replace("select c.id,", "select c.id,m.amount,").replace(
+        "order by c.name",
+        """left join lateral (
+               select x.amount from events x where x.client=c.id
+                and ((select count(*) from hours h where h.event=x.amount)>0 or x.amount=0)
+                order by x.amount desc limit 1
+           ) m on true order by c.name limit 50"""
+    )
+    assert db.execute(lateral).fetchall() == db.execute(direct(lateral)).fetchall()
+    assert scans(lateral) == ["Bitmap Heap Scan"] * 3
+    # Preserve the costed alternative for top-level filters, ranges,
+    # and nested probes with additional index quals.
+    predicate = lateral.replace(
+        "on true order",
+        "on true where ((select count(*) from hours z where z.event=c.id)>0 or c.id=0) order"
+    )
+    broad = lateral.replace("h.event=x.amount", "h.event between x.amount and x.amount + 10")
+    double = lateral.replace("h.event=x.amount", "h.event=x.amount and h.event>0")
+    for control in (predicate, broad, double):
+        assert scans(control).count("Index Scan") == 2
+        assert db.execute(control).fetchall() == db.execute(direct(control)).fetchall()
     # Many bitmap candidates remain expensive even with a selective
     # residual condition. Preserve the grouped alternative.
     db.execute("update events set client = (amount * 127) % 192 + 1")

@@ -97,8 +97,7 @@ pub(crate) fn indexed_page(run: &crate::run::PlannerRun<'_>) -> PgResult<bool> {
     if run.glob.subplans.iter().any(|sub| sub.and_then(|n| n.as_agg())
         .and_then(|a| a.plan.lefttree).is_some_and(|c| c.as_bitmap_heap_scan().is_some()))
     {
-        if !bitmap::page(run, limit)? { return Ok(false); }
-        return projected_only(run);
+        return bitmap::page(run, limit);
     }
     let mut reads = 0.0;
     for sub in run.glob.subplans.iter() {
@@ -113,10 +112,10 @@ pub(crate) fn indexed_page(run: &crate::run::PlannerRun<'_>) -> PgResult<bool> {
     if reads > 256.0 {
         return Ok(false);
     }
-    projected_only(run)
+    projected_only(run, run.glob.subplans.len())
 }
 
-fn projected_only(run: &crate::run::PlannerRun<'_>) -> PgResult<bool> {
+fn projected_only(run: &crate::run::PlannerRun<'_>, expected: usize) -> PgResult<bool> {
     let mut projected = 0;
     for n in run.processed_tlist().iter() {
         let t = n.as_target_entry().expect("target entry");
@@ -124,7 +123,7 @@ fn projected_only(run: &crate::run::PlannerRun<'_>) -> PgResult<bool> {
             projected += 1;
         }
     }
-    Ok(projected == run.glob.subplans.len())
+    Ok(projected == expected)
 }
 
 pub(crate) fn alternative<'mcx>(mcx: Mcx<'mcx>, parse: &Query<'mcx>) -> PgResult<Option<&'mcx mut Query<'mcx>>> {
