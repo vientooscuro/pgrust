@@ -214,6 +214,7 @@ fn wobbly() -> std::sync::MutexGuard<'static, ()> {
     STAMP.store(1, std::sync::atomic::Ordering::Relaxed);
     ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     gravity_decompose::normalize::set_zone(gravity_decompose::normalize::Zone {
+        fixed_seconds: || None,
         date_tstz: |d| Some(mid(i64::from(d))),
         ts_tstz: |t| Some(t - off(t.div_euclid(DAY))),
         tstz_date: |t| i32::try_from(local(t)).ok(),
@@ -222,6 +223,43 @@ fn wobbly() -> std::sync::MutexGuard<'static, ()> {
         active: || ACTIVE.load(std::sync::atomic::Ordering::Relaxed),
     });
     held
+}
+
+#[test]
+fn calendar_day_range_uses_the_first_excluded_midnight() {
+    use gravity_decompose::normalize::{op_classes, scan_filter};
+    use types_core::{DATEOID, TIMESTAMPOID};
+    let ctx = MemoryContext::new("normalize");
+    let m = ctx.mcx();
+    let ts = var(m, TIMESTAMPOID, 0);
+    let cast = Node::mk(m, types_nodes::primnodes::FuncExpr {
+        funcid: 2029, funcresulttype: DATEOID,
+        args: NodeList::from_slice(m, &[ts]).unwrap(), ..Default::default()
+    }).unwrap();
+    let day = |d| konst(m, DATEOID, 4, Datum::from_i32(d), false);
+    let rewrite = |n| scan_filter(m, &NoFacts, Some((1, 42)), n).unwrap();
+    for (oid, f, lo, midnight) in [(1095, 1087, false, -DAY), (1096, 1088, false, 0), (1098, 1090, true, -DAY), (1097, 1089, true, 0)] {
+        let n = op(m, oid, f, 0, cast, day(-1));
+        assert_eq!(op_classes(n).retype, Some(true));
+        let result = rewrite(n);
+        assert!(shape(result).3.ptr_eq(ts));
+        assert_eq!(retyped(result), if lo { (2065, 2056, TIMESTAMPOID, midnight, false) } else { (2062, 2054, TIMESTAMPOID, midnight, false) });
+    }
+    let reversed = op(m, 1098, 1090, 0, day(2), cast);
+    assert_eq!(retyped(rewrite(reversed)).3, 3 * DAY);
+    for k in [day(i32::MIN), day(i32::MAX), day(130_000_000), konst(m, DATEOID, 4, Datum::from_i32(0), true)] {
+        let n = op(m, 1096, 1088, 0, cast, k);
+        assert_eq!(op_classes(n).retype, Some(false));
+        assert!(rewrite(n).ptr_eq(n));
+    }
+    let eq = op(m, 1093, 1086, 0, cast, day(-1));
+    assert!(rewrite(eq).ptr_eq(eq));
+
+    // Dropping the outer COALESCE must not expose an unkeyed conversion.
+    let wrapped = coalesce(m, DATEOID, 0, &[cast, day(-2)]);
+    let n = op(m, 1098, 1090, 0, wrapped, day(-1));
+    assert_eq!(op_classes(n).retype, None);
+    assert!(shape(rewrite(n)).3.ptr_eq(cast));
 }
 
 /// B2-31 / STEP-13: timestamptz against a date or timestamp takes the lent zone's casts; the class never reads the zone.

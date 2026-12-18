@@ -204,6 +204,11 @@ pub fn refusal<'p>(arena: ArenaRef, stmt: &'p PlannedStmt<'p>) -> Option<Refusal
 /// identity is its `pg_tz` (pgtz.c caches one per name), which `SET TimeZone` swaps. A named portal (DECLARE's cursor, a
 /// PL/pgSQL cursor, a named protocol portal) takes its rows over several FETCHes, so its compares stay cross-type.
 const ZONE: gravity_decompose::normalize::Zone = gravity_decompose::normalize::Zone {
+    fixed_seconds: || pgtz::with_session_timezone(|tz| {
+        let tz = tz?;
+        if tz.state.leapcnt != 0 { return None; }
+        localtime::pg_get_timezone_offset(tz)
+    }),
     date_tstz: |d| {
         let mut e = gravity_fn::ErrSlot::NONE;
         zone_ok(gravity_fn::shims::byval::date_timestamptz(&mut e, i64::from(d)))

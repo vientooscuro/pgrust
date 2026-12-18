@@ -22,6 +22,8 @@
 //!   `datecol = timestamptz K` and a timestamp column against timestamptz (a DST gap's wall times convert out of order)
 //!   stay cross-type, and so does every timestamptz arm whose constant is within `ZONE_MARGIN` of the range's ends, so the
 //!   front key's `retype_class` holds no zone. A constant out of the type's range and a parameter stay as PG planned them.
+//! - `day`: a scan filter comparing a timestamp cast to date to a literal day compares the timestamp itself to
+//!   midnight. For timestamptz the entire statement must leave a fixed-offset zone unchanged.
 //! - `detext` (D3079): `x::text = 'c'` / `x::text <> 'c'`, `x` an int2 / int4 / int8 expression cast through text I/O
 //!   (`CoerceViaIO`: int2out / int4out / int8out, GUC-free) and `c` a non-null text constant, is `x = v` / `x <> v` when `c`
 //!   is exactly the output text of an in-range value `v` of `x`'s type (an optional `-`, then `0` or a nonzero digit and
@@ -100,7 +102,9 @@ use crate::ops::shared::agg::{AGG_HASHED, AGG_PLAIN, AGG_SORTED};
 use crate::walk::{Builder, STMT_NODE};
 
 /// Bumped by every rule change: normalize's output is what the content key hashes, so the rule set is part of the key.
-pub const NORMALIZE_VERSION: u32 = 14;
+pub const NORMALIZE_VERSION: u32 = 15;
+
+mod day;
 
 /// One plan node in canonical form, before the builder maps it (`Builder::plan`). Without a node allocator (plain
 /// `decompose`) nothing is rewritten. The new node keeps the old one's `plan_node_id`; PG's `PlannedStmt` is untouched,
@@ -361,13 +365,26 @@ fn row_agg<'p>(mcx: mcx::Mcx<'p>, m: RowCount<'p>) -> types_error::PgResult<Node
 /// A pipeline's leading filters (before its first other op) are its source's quals: `coalesce_notnull` reads their Vars
 /// of the source's range table index as the scanned relation's columns, and `coalesce_filter` reads each as a whole qual
 /// of the scan's list; a later filter (a join's, an upper node's) never.
-pub fn graph<'p>(g: &mut PipelineGraph<'p>, facts: &dyn Facts, alloc: Option<mcx::Mcx<'p>>) -> Result<(), Refusal> {
+pub fn graph<'p>(
+    g: &mut PipelineGraph<'p>, facts: &dyn Facts, alloc: Option<mcx::Mcx<'p>>,
+    stmt: &'p types_nodes::plannodes::PlannedStmt<'p>, arena: gravity_program::ArenaRef,
+) -> Result<(), Refusal> {
     let Some(mcx) = alloc else { return Ok(()) };
+    // A volatile call or user code elsewhere in the statement may change
+    // TimeZone between rows. Walk the full plan only for a candidate cast.
+    let safe = core::cell::OnceCell::new();
+    let stable_zone = || *safe.get_or_init(|| {
+        if stmt.commandType != types_nodes::nodes_enums::CmdType::CMD_SELECT || stmt.hasModifyingCTE || !stmt.rowMarks.is_nil() {
+            return false;
+        }
+        let f = crate::rerun::of_all_plans(stmt, facts, arena);
+        !f.user_call && !f.acts && !f.may_write && f.volatility != crate::effects::Volatility::Volatile
+    });
     for p in g.pipelines.iter_mut() {
         let mut scan = p.source.relation().map(|(rti, relid, _)| (i32::from(rti), relid));
         for op in p.ops.iter_mut() {
             match op {
-                Op::Filter(q) => *q = scan_filter(mcx, facts, scan, *q)?,
+                Op::Filter(q) => *q = scan_filter_with(mcx, facts, scan, *q, &stable_zone)?,
                 _ => scan = None,
             }
         }
@@ -378,13 +395,19 @@ pub fn graph<'p>(g: &mut PipelineGraph<'p>, facts: &dyn Facts, alloc: Option<mcx
 /// One leading filter of a scan (`scan`: its range table index and relation) in canonical form: `scan_expr`, then
 /// `coalesce_filter` over the filter as a whole. Without `scan` it is `scan_expr`.
 pub fn scan_filter<'p>(mcx: mcx::Mcx<'p>, facts: &dyn Facts, scan: Option<(i32, u32)>, n: Node<'p>) -> Result<Node<'p>, Refusal> {
+    scan_filter_with(mcx, facts, scan, n, &|| false)
+}
+
+fn scan_filter_with<'p>(
+    mcx: mcx::Mcx<'p>, facts: &dyn Facts, scan: Option<(i32, u32)>, n: Node<'p>, stable_zone: &dyn Fn() -> bool,
+) -> Result<Node<'p>, Refusal> {
     let cur = scan_expr(mcx, facts, scan, n)?;
     if scan.is_none() {
         return Ok(cur);
     }
     let oom = |_| Refusal::shape(Kind::Result, STMT_NODE, "normalize: out of memory");
     let cur = coalesce_filter(mcx, n, cur).map_err(oom)?.unwrap_or(cur);
-    Ok(implied(mcx, scan, cur).map_err(oom)?.unwrap_or(cur))
+    Ok(scan_bounds(mcx, scan, n, cur, stable_zone).map_err(oom)?.unwrap_or(cur))
 }
 
 /// Rule `implied` (SRC-07): a scan's leading filter whose whole qual is `x op K`, `x` a column of the scan and `K` a
@@ -400,11 +423,20 @@ pub fn scan_filter<'p>(mcx: mcx::Mcx<'p>, facts: &dyn Facts, scan: Option<(i32, 
 /// too, at `retype`'s bounds (`zoned`): the dates whose midnight is the instant, two at a skipped local day (D3537), none
 /// when it is no date's midnight. Fires under the same constant-alone class as `retype`'s zone arms (`implied_class`), so
 /// the front key holds whether it fires (`implied_class_of`); a conversion moves `zone_reads` as `zoned`'s does.
-fn implied<'p>(mcx: mcx::Mcx<'p>, scan: Option<(i32, u32)>, cur: Node<'p>) -> types_error::PgResult<Option<Node<'p>>> {
+fn scan_bounds<'p>(
+    mcx: mcx::Mcx<'p>, scan: Option<(i32, u32)>, plan: Node<'p>, cur: Node<'p>, stable_zone: &dyn Fn() -> bool,
+) -> types_error::PgResult<Option<Node<'p>>> {
     let Some((rti, _)) = scan else { return Ok(None) };
     let quals: mcx::PgVec<'p, Node<'p>> = cur.as_list().map_or_else(|| core::iter::once(cur).collect_in(mcx), |l| l.iter().collect_in(mcx));
     let (mut all, mut added) = (mcx::reserved_in(quals.len() + 2, mcx), false);
-    for q in quals.iter().copied() {
+    let original = plan.as_list().filter(|l| l.len() == quals.len());
+    for (i, q) in quals.iter().copied().enumerate() {
+        let src = original.map_or(plan, |l| l.nth(i));
+        if let Some(rewritten) = day::filter(mcx, rti, src, q, stable_zone)? {
+            all.push_in(rewritten);
+            added = true;
+            continue;
+        }
         let Some((v, k, kn, family, (left, right, s))) = implied_shape(q).filter(|m| m.0.varno == rti) else {
             all.push_in(q);
             continue;
@@ -434,6 +466,9 @@ fn implied<'p>(mcx: mcx::Mcx<'p>, scan: Option<(i32, u32)>, cur: Node<'p>) -> ty
     }
     if !added {
         return Ok(None);
+    }
+    if all.len() == 1 && cur.as_list().is_none() {
+        return Ok(Some(all[0]));
     }
     Ok(Some(Node::mk_list(mcx, NodeList::from_slice(mcx, &all[..])?)?))
 }
@@ -958,7 +993,8 @@ pub fn detext_class(n: Node<'_>) -> Option<bool> {
 /// The front key's class of rule `retype` for plan OpExpr `n` (exec inputs/front.rs keys it, as `pattern_class`): in
 /// the form `rewrite` hands `retype` (`commute`'s when it fires), `Some(true)` when `retype` rewrites it (its constant
 /// converts, or is NULL), `Some(false)` when only the constant's value keeps it cross-type, `None` when its shape never
-/// matches. The value is the only input `retype` reads that the plan's shape does not decide.
+/// matches. A day cast also keys whether its literal midnight is representable in the active fixed-offset zone.
+/// The statement's effects and whether the comparison is a whole scan qual remain properties of the plan.
 pub fn retype_class(n: Node<'_>) -> Option<bool> {
     let o = n.as_op_expr().filter(|o| o.args.len() == 2)?;
     retype_class_at(o, commute(n))
@@ -970,6 +1006,9 @@ fn retype_class_at(o: &OpExpr<'_>, com: Commuted<'_>) -> Option<bool> {
         Some((_, com, _)) => (o.args.nth(1), o.args.nth(0), com),
         None => (o.args.nth(0), o.args.nth(1), o.opno),
     };
+    if let Some(fires) = day::class(x, k, opno) {
+        return Some(fires);
+    }
     let (_, _, k, (left, right, strategy)) = retype_shape(x, k, opno)?;
     let v = k.constvalue;
     Some(k.constisnull || zone_class(right, left, strategy, v).unwrap_or_else(|| convert(right, left, strategy, v).is_some()))
@@ -1011,6 +1050,8 @@ pub fn op_classes(n: Node<'_>) -> OpClasses {
 /// stays as PG planned it.
 #[derive(Clone, Copy)]
 pub struct Zone {
+    /// Seconds east of UTC only if the zone has no offset changes or leap seconds.
+    pub fixed_seconds: fn() -> Option<i64>,
     pub date_tstz: fn(i32) -> Option<i64>,
     pub ts_tstz: fn(i64) -> Option<i64>,
     pub tstz_date: fn(i64) -> Option<i32>,
@@ -1182,6 +1223,9 @@ fn convert(from: u32, to: u32, s: u8, v: Datum) -> Option<Datum> {
         INT8OID => Some(v.as_i64()),
         _ => None,
     };
+    if s & day::DAY != 0 && from == DATEOID && matches!(to, TIMESTAMPOID | TIMESTAMPTZOID) {
+        return day::value(to, s & !day::DAY, v.as_i32(), &|| true);
+    }
     if s & IMPLIED != 0 {
         return implied_value(from, to, s & !IMPLIED, v);
     }

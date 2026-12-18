@@ -153,7 +153,7 @@ impl<'p, 'f> Builder<'p, 'f> {
         let mut g = self.graph;
         // a streamed union's root ends in one sink per arm: the last is the root
         g.root = *g.push(open).last().expect("a push ends at least one pipeline");
-        crate::normalize::graph(&mut g, facts, self.alloc)?;
+        crate::normalize::graph(&mut g, facts, self.alloc, self.stmt, self.arena)?;
         if let Some(r) = g.fault.or_else(|| crate::ops::subplan::unplaced(&g)) {
             return Err(r);
         }
