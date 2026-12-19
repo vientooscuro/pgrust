@@ -251,6 +251,9 @@ fn read_bound<R: BtReadRel + ?Sized>(
     if let Some(off) = int4_read_bound(rel, key, page) {
         return Ok(off);
     }
+    if let Some(word) = first_word(rel, key) {
+        return composite_bound(rel, key, page, frame, word);
+    }
     bt_binsrch(rel, key, page, frame)
 }
 
@@ -289,6 +292,70 @@ fn leading_int4(page: &PageRef<'_>, off: OffsetNumber) -> Option<i32> {
         }
         Some(tuple.add(start).cast::<i32>().read_unaligned())
     }
+}
+
+// For composite lookups (e.g. pg_attribute and pg_statistic), unequal
+// leading OIDs alone decide many binary-search steps. Preserve the full
+// comparison at every tie, including suffix, pivot and heap-TID rules.
+#[inline]
+fn first_word<R: BtReadRel + ?Sized>(
+    rel: &R,
+    key: &mut BtScanInsert,
+) -> Option<(u32, u32, bool)> {
+    if key.keysz < 2 || key.scantid.is_some() {
+        return None;
+    }
+    let k = &key.keys_mut()[0];
+    if k.sk_attno != 1 || k.sk_flags & SK_ISNULL != 0 || !k.sk_func.is_builtin_body(k.sk_func.fn_oid) {
+        return None;
+    }
+    let (ty, mask) = match k.sk_func.fn_oid {
+        356 => (types_core::OIDOID, 0),
+        351 => (types_core::INT4OID, 1u32 << 31),
+        _ => return None,
+    };
+    let a = rel.tupdesc().compact_attrs.first()?;
+    if a.attlen != 4 || !a.attbyval || a.attisdropped || rel.opcintype(0) != ty {
+        return None;
+    }
+    Some((k.sk_argument.as_u32() ^ mask, mask, k.sk_flags & SK_BT_DESC != 0))
+}
+
+pub(super) fn composite_bound<R: BtReadRel + ?Sized>(
+    rel: &R,
+    key: &mut BtScanInsert,
+    page: &PageRef<'_>,
+    frame: &mut OrderProcFrame,
+    (x, mask, desc): (u32, u32, bool),
+) -> PgResult<OffsetNumber> {
+    let opaque = page_opaque(page);
+    let leaf = P_ISLEAF(&opaque);
+    let min = P_FIRSTDATAKEY(&opaque);
+    let mut low = min;
+    let mut high = page.max_offset_number();
+    if high < low {
+        return Ok(low);
+    }
+    high += 1;
+    let cmpval = if key.nextkey { 0 } else { 1 };
+    while high > low {
+        let mid = low + (high - low) / 2;
+        let word = if !leaf && mid == min {
+            None
+        } else {
+            leading_int4(page, mid).map(|v| v as u32 ^ mask)
+        };
+        let precedes = match word {
+            Some(v) if v != x => (v < x) != desc,
+            _ => bt_compare(rel, key, page, mid, frame)? >= cmpval,
+        };
+        if precedes {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(if !leaf || key.backward { low - 1 } else { low })
 }
 
 /// On an ordinary int4 probe, dispatch the ordering function and validate

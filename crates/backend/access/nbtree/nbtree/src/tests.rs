@@ -3784,3 +3784,42 @@ fn backward_posting_order_and_dead_hints() {
     }
     assert_eq!(PINS.with(Cell::get), 0, "no pins leaked");
 }
+
+#[test]
+fn composite_bound_orders_signed_and_unsigned_leading_values() {
+    use crate::search::{bt_binsrch, composite_bound, BtScanInsert};
+    let _serial = install();
+    let cx = MemoryContext::new("leading key");
+    let rel = index_rel(cx.mcx());
+    let mut frame = crate::fcframe::OrderProcFrame::new();
+    for (oid, mask) in [(351u32, 1u32 << 31), (356, 0)] {
+        for desc in [false, true] {
+            let mut values = [0, 0, 1, 1 << 31, u32::MAX, 31, 9, 9, u32::MAX - 1];
+            values.sort_by_key(|&x| x ^ mask);
+            if desc { values.reverse(); }
+            let mut leaf = new_page(BTP_LEAF | BTP_ROOT, 0, P_NONE, P_NONE);
+            for (i, &v) in values.iter().enumerate() {
+                add_tuple(&mut leaf, tid(i as u32 + 1, 1), v as i32);
+            }
+            // SAFETY: the aligned fixture remains live during these probes.
+            let page = unsafe { types_storage::bufpage::PageRef::from_raw(core::ptr::NonNull::from(&*leaf).cast()) };
+            for x in [0, 1, 2, 8, 9, 32, 1 << 31, u32::MAX] {
+                let mut k = key(1, x as i32, test_int4cmp, BTEqualStrategyNumber);
+                k.sk_func.fn_oid = oid;
+                k.sk_func.set_resolution(types_fmgr::FnKind::Builtin, oid);
+                if desc { k.sk_flags |= types_scan::scankey::SK_BT_DESC; }
+                let mut scan = BtScanInsert::new();
+                scan.push(k);
+                for next in [false, true] {
+                    for backward in [false, true] {
+                        scan.nextkey = next;
+                        scan.backward = backward;
+                        let want = bt_binsrch(&rel, &mut scan, &page, &mut frame).unwrap();
+                        let got = composite_bound(&rel, &mut scan, &page, &mut frame, (x ^ mask, mask, desc)).unwrap();
+                        assert_eq!(got, want);
+                    }
+                }
+            }
+        }
+    }
+}
