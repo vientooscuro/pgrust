@@ -7,7 +7,7 @@ use types_core::{BTREE_AM_OID, INT4OID};
 use types_error::PgResult;
 use types_nodes::{Node, NodeTag};
 use types_pathnodes::{
-    PathId, PathNode, RelOptInfo, RinfoId, COMPARE_GT, COMPARE_LT, JOIN_LEFT, RELOPT_BASEREL, RTE_RELATION,
+    IndexOptInfo, IndexPath, PathId, PathNode, RelOptInfo, RinfoId, COMPARE_GT, COMPARE_LT, JOIN_LEFT, RELOPT_BASEREL, RTE_RELATION,
 };
 
 use crate::run::PlannerRun;
@@ -31,12 +31,14 @@ fn equality(node: Node<'_>, table: i32) -> Option<(i16, Node<'_>)> {
     column(a, table).map(|v| (v, b)).or_else(|| column(b, table).map(|v| (v, a)))
 }
 
+fn unique_key(i: &IndexOptInfo<'_>, att: i16) -> bool {
+    i.unique && i.immediate && !i.hypothetical && i.indpred.is_empty()
+        && i.relam == BTREE_AM_OID && i.nkeycolumns == 1
+        && i.indexkeys.first() == Some(&i32::from(att)) && i.opfamily.first() == Some(&INTEGER_OPS)
+}
+
 fn unique(rel: &RelOptInfo<'_>, att: i16) -> bool {
-    rel.indexlist.iter().any(|i| {
-        i.unique && i.immediate && !i.hypothetical && i.indpred.is_empty()
-            && i.relam == BTREE_AM_OID && i.nkeycolumns == 1
-            && i.indexkeys.first() == Some(&i32::from(att)) && i.opfamily.first() == Some(&INTEGER_OPS)
-    })
+    rel.indexlist.iter().any(|i| unique_key(i, att))
 }
 
 fn correlation(stats: &PgStatisticBundle<'_>) -> PgResult<f64> {
@@ -134,4 +136,68 @@ pub(super) fn cost_startup(run: &mut PlannerRun<'_>, path: PathId, joins: &[Rinf
         p.startup_cost += (p.total_cost - p.startup_cost) * weight.abs() * rank;
     }
     Ok(())
+}
+
+// A selective driver probing one unique key per row before a final sort.
+// Discount only repeated random I/O while there is ample estimated cache.
+// Neither the first descent nor CPU costs receive a discount.
+pub(super) fn price_lookup(
+    run: &PlannerRun<'_>, driver: &IndexPath<'_>, probe: &IndexPath<'_>, join: RinfoId, rescan: &mut f64,
+) -> PgResult<()> {
+    use crate::costsize::{get_tablespace_page_costs, index_pages_fetched};
+    let root = &run.root;
+    let n = driver.path.rows;
+    if root.limit_tuples <= 0.0 || root.limit_tuples >= n || root.sort_pathkeys.is_empty()
+        || root.hasLateralRTEs || run.parse().hasRowSecurity || driver.path.param_info.is_some()
+        || types_pathnodes::pathkeys_contained_in(&root.sort_pathkeys, &driver.path.pathkeys)
+        || driver.indexclauses.is_empty() || probe.path.rows != 1.0
+        || probe.path.pathtype != crate::pathnode::tag16(NodeTag::T_IndexScan)
+    { return Ok(()) }
+    let [lookup] = &probe.indexclauses[..] else { return Ok(()) };
+    let (Some(ix), Some(params)) = (probe.indexinfo, probe.path.param_info.as_deref()) else { return Ok(()) };
+    let (fact, dim) = (root.rel(driver.path.parent), root.rel(probe.path.parent));
+    // Limit the estimate to sparse probes. Larger joins can evict their
+    // own working set and compete with a single scan of the inner.
+    if n * 32.0 > dim.tuples || n != fact.rows || !dim.baserestrictinfo.is_empty()
+        || !crate::relnode::relids_equal(&params.ppi_req_outer, &fact.relids)
+        || lookup.lossy || lookup.indexcol != 0 || lookup.rinfo != Some(join)
+        || !ix.indexprs.is_empty() || ix.pages == 0 || dim.pages == 0
+        || [fact, dim].iter().any(|r| r.reloptkind != RELOPT_BASEREL
+            || r.rtekind != RTE_RELATION || r.fdwroutine.is_some())
+    { return Ok(()) }
+    let clause = *root.expr_node(root.rinfo(join).clause);
+    let Some((id, var)) = equality(clause, dim.relid as i32) else { return Ok(()) };
+    if !unique_key(ix, id) || column(var, fact.relid as i32).is_none() { return Ok(()) }
+
+    let footprint = root.total_table_pages + f64::from(ix.pages);
+    let cache = crate::gucs::effective_cache_size() as f64;
+    if cache < 4.0 * footprint || footprint < f64::from(dim.pages) { return Ok(()) }
+    let reads = |pages, space| -> PgResult<_> {
+        let (random, seq) = get_tablespace_page_costs(run.mcx, space)?;
+        Ok((index_pages_fetched(run, n, pages, f64::from(ix.pages)), random, seq))
+    };
+    let heap = reads(dim.pages, dim.reltablespace)?;
+    let index = reads(ix.pages, ix.reltablespace)?;
+    *rescan = cached_rescan(*rescan, n, footprint / cache, [heap, index]);
+    Ok(())
+}
+
+fn cached_rescan(cost: f64, n: f64, pressure: f64, reads: [(f64, f64, f64); 2]) -> f64 {
+    let (mut io, mut premium) = (0.0, 0.0);
+    for (fetched, random, seq) in reads {
+        io += fetched * random / n;
+        premium += (fetched - 1.0).max(0.0) * (random - seq).max(0.0) / n;
+    }
+    // A smaller original cost suggests a different loop count or selectivity.
+    if io <= cost { cost - premium * (1.0 - pressure) } else { cost }
+}
+
+#[test]
+fn repeated_probes_keep_first_pages_and_cpu() {
+    let both = [(4.0, 4.0, 1.0); 2];
+    assert_eq!(cached_rescan(8.5, 4.0, 0.0, both), 4.0);
+    assert_eq!(cached_rescan(8.5, 4.0, 0.25, both), 5.125);
+    assert_eq!(cached_rescan(7.5, 4.0, 0.0, both), 7.5);
+    assert_eq!(cached_rescan(8.5, 4.0, 0.0, [(1.0, 4.0, 1.0); 2]), 8.5);
+    assert_eq!(cached_rescan(8.5, 4.0, 0.0, [(4.0, 1.0, 2.0); 2]), 8.5);
 }

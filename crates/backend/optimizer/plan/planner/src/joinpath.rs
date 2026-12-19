@@ -1422,11 +1422,20 @@ fn try_nestloop_path<'mcx>(
         }
     }
 
-    let workspace = crate::costsize::initial_cost_nestloop_cached(
+    let mut workspace = crate::costsize::initial_cost_nestloop_cached(
         run, jointype, inner_unique, outer_path, inner_path, estimate,
     )?;
 
     if add_path_precheck(run, joinrel, workspace.disabled_nodes, workspace.startup_cost, workspace.total_cost, pathkeys, &required_outer) {
+        // For inner_unique, the precheck excludes the inner run cost.
+        if jointype == JOIN_LEFT && inner_unique && relids_is_empty(&required_outer) {
+            use types_pathnodes::PathNode::IndexPath;
+            if let (IndexPath(driver), IndexPath(probe), [join]) =
+                (run.root.path(outer_path), run.root.path(inner_path), restrictlist)
+            {
+                ordered_probe::price_lookup(run, driver, probe, *join, &mut workspace.inner_rescan_run_cost)?;
+            }
+        }
         let path = create_nestloop_path(
             run,
             joinrel,
@@ -2167,4 +2176,3 @@ fn try_partial_hashjoin_path<'mcx>(
     add_partial_path(run, joinrel, path);
     Ok(())
 }
-
