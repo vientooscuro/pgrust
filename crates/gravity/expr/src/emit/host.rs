@@ -566,7 +566,7 @@ unsafe fn inline_text(p: *const u8) -> Option<gravity_fn::View> {
 gravity_abi::host! {
     /// # Safety
     /// As for `shim`, with two live, non-null text datums at a strict textcat site.
-    pub unsafe fn textcat(cell: u64, region: u64) -> u64 {
+    pub unsafe fn textcat_cell(cell: u64, region: u64) -> u64 {
         let cp = cell as *mut Cell;
         guarded(cp, || {
             let args = Cell::args(cp);
@@ -981,7 +981,7 @@ mod tests {
             let n = expected.len() + 4;
             let mut region = Region::over(&mut buf.0[..n]);
             // SAFETY: both arguments, the call and the output region outlive the host call.
-            let status = unsafe { super::textcat(st.ptr() as u64, &mut region as *mut Region as u64) };
+            let status = unsafe { super::textcat_cell(st.ptr() as u64, &mut region as *mut Region as u64) };
             assert_eq!(status as i64, STATUS_OK);
             assert_eq!(st.cell(0).out, buf.0.as_ptr() as i64);
             assert_eq!(&buf.0[..4], &varatt::set_varsize_4b_word(n as u32).to_ne_bytes());

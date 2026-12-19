@@ -603,21 +603,26 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
             ExprNode::Json(_) | ExprNode::Xml(_) => self.island(id),
             ExprNode::Array(n) => self.array_expr(n),
             ExprNode::Coalesce(_) => {
-                let ks = walk_kids(self.p, id);
-                let mut alive = self.t;
-                let mut arms = mcx::reserved_in(ks.count_kids(), self.row.scratch);
+                // The first argument is unconditional. Keep the same Var cache
+                // scope as guarded() for a host expression. Every later arm is
+                // guarded against both a prior result and a prior exception.
+                let mut ks = walk_kids(self.p, id);
+                let Some(head) = ks.next() else { return Ok(self.null()) };
+                let depth = u32::from(self.has_host(head));
+                self.depth += depth;
+                let first = self.node(head);
+                self.depth -= depth;
+                let mut result = first?;
+                result.value = self.b.select(result.valid, result.value, self.zero);
                 for k in ks {
-                    let a = self.guarded(alive, k)?;
-                    let nv = self.not(a.valid);
-                    alive = self.and(alive, nv);
-                    alive = self.go_fresh(alive, a.err); // D775: no arm past a raise (PG stops there)
-                    arms.push_in(a);
+                    let missing = self.not(result.valid);
+                    let take = self.go_fresh(missing, result.err);
+                    let arm = self.guarded(take, k)?;
+                    result.value = self.b.select(arm.valid, arm.value, result.value);
+                    result.valid = self.or(result.valid, arm.valid);
+                    result.err = self.or(result.err, arm.err);
                 }
-                let mut acc = self.null();
-                for a in arms.into_iter().rev() {
-                    acc = self.select3(a.valid, a, acc);
-                }
-                Ok(acc)
+                Ok(result)
             }
             ExprNode::MinMax(m) => {
                 let ks = walk_kids(self.p, id);
@@ -916,12 +921,11 @@ impl<'e, 'b, 'mcx> Em<'e, 'b, 'mcx> {
                 let textcat = call.strict && call.nargs == 2 && byref && shim.oid == 1258
                     && self.p.convs[convs as usize..convs as usize + 2].iter()
                         .all(|c| c.kind == gravity_fn::ArgKind::P && c.typlen == -1);
-                let (name, addr) = if textcat {
-                    ("gravity_expr::textcat", host::textcat as *const () as usize)
+                let h = if textcat {
+                    self.b.declare_host_once("gravity_expr::textcat", &[Type::Ptr, Type::Ptr], Some(Type::I64), host::textcat_cell as *const () as usize, flags)
                 } else {
-                    ("gravity_expr::shim", host::shim as *const () as usize)
+                    self.b.declare_host_once("gravity_expr::shim", &[Type::Ptr, Type::Ptr], Some(Type::I64), host::shim as *const () as usize, flags)
                 };
-                let h = self.b.declare_host_once(name, &[Type::Ptr, Type::Ptr], Some(Type::I64), addr, flags);
                 self.b.call_host(h, &[cell, region], Some(Type::I64)).unwrap()
             }
             How::Fmgr(_) => {
