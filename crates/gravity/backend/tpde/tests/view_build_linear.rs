@@ -243,3 +243,44 @@ fn branch_constants_and_use_counts_survive_rebuilds() {
         assert_eq!(&view.direct_uses[..], &counted[..], "case {case}");
     }
 }
+
+#[test]
+fn local_reuse_respects_stores_calls_and_block_size_boundaries() {
+    let ctx = mcx::MemoryContext::new("block-local reuse");
+    let mut view = FnView::new_in(ctx.mcx());
+    for call in [false, true] {
+        for extra in [0u32, 1, 8, 9] {
+            let mut pb = ProgramBuilder::new();
+            let f = pb.declare_func("uses", &[Type::Ptr, Type::I64, Type::I64], &[Type::I64]);
+            let helper = pb.declare_func("helper", &[Type::I64; 9], &[]);
+            pb.define(helper).ret(&[]);
+            let mut fb = pb.define(f);
+            let [p, x, y]: [Value; 3] = fb.params().try_into().unwrap();
+            for i in 0..extra {
+                fb.iconst(Type::I64, i as i64);
+            }
+            let first = fb.load(Type::I64, p, 0);
+            let same = fb.load(Type::I64, p, 0);
+            let before = fb.int_bin(IntBinOp::Add, x, y);
+            if call {
+                let _ = fb.call(helper, &[before; 9], None);
+            } else {
+                fb.store(p, 0, before);
+            }
+            let after = fb.load(Type::I64, p, 0);
+            let add = fb.int_bin(IntBinOp::Add, x, y);
+            let result = fb.int_bin(IntBinOp::Xor, same, after);
+            fb.ret(&[result]);
+            let prog = pb.finish();
+            view.rebuild(&prog.funcs[f.index()], &NoImm);
+            assert_eq!(view.blocks[0].inst_end, 8 + extra);
+            assert_eq!(view.rename[same.index()], first.0);
+            assert_eq!(view.rename[after.index()], after.0);
+            assert_eq!(view.rename[add.index()], if call { add.0 } else { before.0 });
+            if call {
+                assert_eq!(view.inst_operands(3 + extra), &[before.0; 9]);
+                assert_eq!(view.direct_uses[before.index()], 9);
+            }
+        }
+    }
+}

@@ -777,7 +777,6 @@ impl<'s> FnView<'s> {
         room(&mut view.ops_begin, n_insts);
         room(&mut view.ops_end, n_insts);
         room(&mut view.operands, n_insts * 2);
-        let mut ops: PgVec<u32> = reserved_in(8, m);
         // D3698: the loops by header, for the entry-edge test below (a scan of every loop per edge)
         let of_header = loops_by_header(&view.loops, nb, m);
         for bi in 0..nb {
@@ -800,22 +799,22 @@ impl<'s> FnView<'s> {
                 if folded_cmp == Some(ii) {
                     continue;
                 }
-                op_operands_into(&inst.op, &mut ops);
+                let start = view.operands.len() as u32;
+                append_op_operands(&inst.op, &mut view.operands);
                 if matches!(inst.op, Op::Call { .. } | Op::CallHost { .. }) {
                     view.has_calls = true;
                     block_calls = true;
                 }
-                view.push_inst(VInst::Op { block: bi as u32, idx: ii as u32 }, &ops, inst.result.map(|v| v.0));
+                view.finish_inst(VInst::Op { block: bi as u32, idx: ii as u32 }, start, inst.result.map(|v| v.0));
             }
-            ops.clear();
-            match &b.term {
-                Terminator::Br(_) | Terminator::Unreachable => {}
-                Terminator::CondBr { .. } if view.term_const[bi].is_some() => {}
-                Terminator::CondBr { cond, .. } => ops.push_hot(cond.0),
-                Terminator::Switch { value, .. } => ops.push_hot(value.0),
-                Terminator::Return(vs) => ops.extend_hot(vs.iter().map(|v| v.0)),
-            }
-            view.push_inst(VInst::Term { block: bi as u32 }, &ops, None);
+            let term_ops: &[u32] = match &b.term {
+                Terminator::Br(_) | Terminator::Unreachable => &[],
+                Terminator::CondBr { .. } if view.term_const[bi].is_some() => &[],
+                Terminator::CondBr { cond, .. } => core::slice::from_ref(&cond.0),
+                Terminator::Switch { value, .. } => core::slice::from_ref(&value.0),
+                Terminator::Return(vs) => crate::raw::values_u32(vs),
+            };
+            view.push_inst(VInst::Term { block: bi as u32 }, term_ops, None);
             let end = view.insts.len() as u32;
             view.blocks[bi].inst_begin = begin;
             view.blocks[bi].inst_end = end;
@@ -3371,10 +3370,9 @@ impl<'s> FnView<'s> {
     fn compute_weights(&mut self, func: &Function) {
         let m = self.mcx;
         let nv = func.values.len();
-        let freq = copied_in(&self.block_freq, m);
+        let freq = &self.block_freq;
         let mut w = filled_in(m, 0.0f32, nv);
         let rn = |v: usize| self.rename.get(v).map_or(v, |r| *r as usize);
-        let mut ops: PgVec<u32> = reserved_in(8, m);
         for (bi, b) in func.blocks.iter().enumerate() {
             for &p in &b.params {
                 w[rn(p.index())] += freq[bi];
@@ -3383,12 +3381,11 @@ impl<'s> FnView<'s> {
                 if let Some(r) = inst.result {
                     w[r.index()] += freq[bi];
                 }
-                op_operands_into(&inst.op, &mut ops);
-                for &v in &ops {
-                    if (v as usize) < nv {
-                        w[rn(v as usize)] += freq[bi];
+                inst.op.for_each_operand(|v| {
+                    if v.index() < nv {
+                        w[rn(v.index())] += freq[bi];
                     }
-                }
+                });
             }
             for (ei, e) in b.term.edges().enumerate() {
                 if self.term_const[bi].is_some_and(|t| t != ei) {
@@ -3425,8 +3422,14 @@ impl<'s> FnView<'s> {
 
     #[inline(always)]
     fn push_inst(&mut self, inst: VInst, ops: &[u32], result: Option<u32>) {
-        self.ops_begin.push_hot(self.operands.len() as u32);
+        let start = self.operands.len() as u32;
         self.operands.extend_copy(ops);
+        self.finish_inst(inst, start, result);
+    }
+
+    #[inline(always)]
+    fn finish_inst(&mut self, inst: VInst, start: u32, result: Option<u32>) {
+        self.ops_begin.push_hot(start);
         self.ops_end.push_hot(self.operands.len() as u32);
         self.insts.push_hot(inst);
         self.results.push_hot(result.unwrap_or(u32::MAX));
@@ -3711,6 +3714,11 @@ pub fn imm_operand(func: &Function, consts: &[Option<(Type, u64)>], op: &Op, rul
 #[inline]
 pub fn op_operands_into(op: &Op, out: &mut PgVec<'_, u32>) {
     out.clear();
+    append_op_operands(op, out);
+}
+
+#[inline]
+fn append_op_operands(op: &Op, out: &mut PgVec<'_, u32>) {
     match op {
         Op::Const { .. } | Op::StackAddr { .. } => {}
         Op::IntBin { a, b, .. } | Op::IntOvf { a, b, .. } | Op::Icmp { a, b, .. } | Op::FloatBin { a, b, .. } | Op::Fcmp { a, b, .. } => {
@@ -3724,7 +3732,7 @@ pub fn op_operands_into(op: &Op, out: &mut PgVec<'_, u32>) {
         Op::Prefetch { ptr, .. } => out.push_hot(ptr.0),
         Op::Crc32c { acc, data } => out.extend_copy(&[acc.0, data.0]),
         Op::AddHi { alo, blo, ahi, bhi } => out.extend_copy(&[alo.0, blo.0, ahi.0, bhi.0]),
-        Op::Call { args, .. } | Op::CallHost { args, .. } => out.extend_hot(args.iter().map(|v| v.0)),
+        Op::Call { args, .. } | Op::CallHost { args, .. } => out.extend_copy(crate::raw::values_u32(args)),
         // Vectors (simd.md).
         Op::VecLoad { ptr, .. } => out.push_hot(ptr.0),
         Op::VecStore { ptr, value, .. } => out.extend_copy(&[ptr.0, value.0]),
