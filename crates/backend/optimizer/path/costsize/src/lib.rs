@@ -80,9 +80,9 @@ pub fn pgrc_qual_cost_multiplier(class: u8, op: QualOp) -> f64 {
     }
 }
 
-// The multiplier for `args` = one base-rel Var (through RelabelType) plus
+// The column class for `args` = one base-rel Var (through RelabelType) plus
 // constants; None when the shape or the relation carries no class.
-fn pgrc_qual_scale(run: Option<&PlannerRun<'_>>, args: &types_nodes::list::NodeList<'_>, op: QualOp) -> Option<f64> {
+fn pgrc_qual_class(run: Option<&PlannerRun<'_>>, args: &types_nodes::list::NodeList<'_>) -> Option<u8> {
     let root = &run?.root;
     let mut var: Option<(i32, i16)> = None;
     for a in args {
@@ -105,8 +105,7 @@ fn pgrc_qual_scale(run: Option<&PlannerRun<'_>>, args: &types_nodes::list::NodeL
     let (varno, attno) = var?;
     let rel_id = *root.simple_rel_array.get(varno as usize)?;
     let rel = root.rel(rel_id?);
-    let class = *rel.pgrcolumnar_col_qual_class.get(attno as usize - 1)?;
-    Some(pgrc_qual_cost_multiplier(class, op))
+    rel.pgrcolumnar_col_qual_class.get(attno as usize - 1).copied()
 }
 
 // `=` (btree equality), its negator `<>`, or another operator.
@@ -195,7 +194,8 @@ fn cost_qual_eval_walker<'mcx>(
             let f = node.as_func_expr().unwrap();
             let before = cost.per_tuple;
             planner_seams::add_function_cost::call(f.funcid, cost)?;
-            if let Some(m) = pgrc_qual_scale(run.as_deref().filter(|_| scale), &f.args, QualOp::Other) {
+            if let Some(class) = pgrc_qual_class(run.as_deref().filter(|_| scale), &f.args) {
+                let m = pgrc_qual_cost_multiplier(class, QualOp::Other);
                 cost.per_tuple = before + (cost.per_tuple - before) * m;
             }
             for arg in &f.args {
@@ -213,7 +213,9 @@ fn cost_qual_eval_walker<'mcx>(
             };
             let before = cost.per_tuple;
             planner_seams::add_function_cost::call(opfuncid, cost)?;
-            if let Some(m) = pgrc_qual_scale(run.as_deref().filter(|_| scale), &o.args, qual_op_kind(o.opno, &o.args)?) {
+            // Only a classified column needs the operator and negator lookups.
+            if let Some(class) = pgrc_qual_class(run.as_deref().filter(|_| scale), &o.args) {
+                let m = pgrc_qual_cost_multiplier(class, qual_op_kind(o.opno, &o.args)?);
                 cost.per_tuple = before + (cost.per_tuple - before) * m;
             }
             for arg in &o.args {

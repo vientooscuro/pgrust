@@ -136,6 +136,13 @@ const ANUM_PG_CAST_CASTFUNC: i32 = 4;
 const ANUM_PG_CAST_CASTCONTEXT: i32 = 5;
 const ANUM_PG_CAST_CASTMETHOD: i32 = 6;
 
+#[derive(Clone, Copy)]
+struct ProcRow {
+    shape: syscache_seams::PgProcShape,
+    procost: f32,
+    prorows: f32,
+}
+
 // Decode-once carriers for the hottest fixed-column projections: warm hit is
 // one FxHash probe, no catcache pin / per-column fetch. Coarse invalidation:
 // ANY catcache invalidation (catcache::inval_epoch) clears all memos — the
@@ -146,7 +153,7 @@ struct ShapeMemos {
     epoch: u64,
     type_shape: mcx::PgHashMap<'static, Oid, Option<PgTypeShape>>,
     type_base: mcx::PgHashMap<'static, Oid, Option<syscache_seams::PgTypeBaseShape>>,
-    proc: mcx::PgHashMap<'static, Oid, Option<syscache_seams::PgProcShape>>,
+    proc: mcx::PgHashMap<'static, Oid, Option<ProcRow>>,
     cast: mcx::PgHashMap<'static, u64, Option<PgCastShape>>,
 }
 
@@ -1518,14 +1525,14 @@ fn pg_proc_proname(funcid: Oid) -> PgResult<Option<types_tuple::NameData>> {
 fn lookup_pg_proc_shape(funcid: Oid) -> PgResult<Option<syscache_seams::PgProcShape>> {
     if let Some(hit) = with_memos(|m| m.proc.get(&funcid).copied()) {
         noted_hit(PROCOID, funcid, None);
-        return Ok(hit);
+        return Ok(hit.map(|r| r.shape));
     }
-    let shape = lookup_pg_proc_shape_uncached(funcid)?;
-    with_memos(|m| m.proc.insert(funcid, shape));
-    Ok(shape)
+    let row = lookup_pg_proc_shape_uncached(funcid)?;
+    with_memos(|m| m.proc.insert(funcid, row));
+    Ok(row.map(|r| r.shape))
 }
 
-fn lookup_pg_proc_shape_uncached(funcid: Oid) -> PgResult<Option<syscache_seams::PgProcShape>> {
+fn lookup_pg_proc_shape_uncached(funcid: Oid) -> PgResult<Option<ProcRow>> {
     let Some(tuple) = SearchSysCache1(PROCOID, SysCacheKey::Value(Datum::from_oid(funcid)))? else {
         return Ok(None);
     };
@@ -1546,9 +1553,14 @@ fn lookup_pg_proc_shape_uncached(funcid: Oid) -> PgResult<Option<syscache_seams:
         prosecdef: getattr(&t, PROCOID, ANUM_PG_PROC_PROSECDEF).as_bool(),
         proconfig_isnull: getattr_nullable(&t, PROCOID, ANUM_PG_PROC_PROCONFIG).is_none(),
     };
+    let row = ProcRow {
+        shape,
+        procost: getattr(&t, PROCOID, ANUM_PG_PROC_PROCOST).as_f32(),
+        prorows: getattr(&t, PROCOID, ANUM_PG_PROC_PROROWS).as_f32(),
+    };
     drop(t);
     ReleaseSysCache(tuple);
-    Ok(Some(shape))
+    Ok(Some(row))
 }
 
 const ANUM_PG_LANGUAGE_LANPLCALLFOID: i32 = 6;
@@ -1957,6 +1969,16 @@ fn lookup_pg_cast_shape_uncached(sourcetypeid: Oid, targettypeid: Oid) -> PgResu
 }
 
 fn pg_proc_cost_shape(funcid: Oid) -> PgResult<Option<syscache_seams::PgProcCostShape>> {
+    // Planning often inspected the same function's volatility or support
+    // routine first. A cost-only miss still needs just three columns.
+    if let Some(row) = with_memos(|m| m.proc.get(&funcid).copied().flatten()) {
+        noted_hit(PROCOID, funcid, None);
+        return Ok(Some(syscache_seams::PgProcCostShape {
+            procost: row.procost,
+            prorows: row.prorows,
+            prosupport: row.shape.prosupport,
+        }));
+    }
     let Some(tuple) = SearchSysCache1(PROCOID, SysCacheKey::Value(Datum::from_oid(funcid)))? else {
         return Ok(None);
     };
@@ -3489,5 +3511,102 @@ mod validate_composite_datum_len_tests {
         // Only 2 bytes remain from `off`, so the 4-byte header is out of bounds.
         let img = vec![0u8; 32];
         validate_composite_datum_len(OID, &img, 30).err().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod proc_cost_tests {
+    use super::*;
+
+    const FUNC: Oid = 90139;
+    const NATTS: usize = ANUM_PG_PROC_PROCONFIG as usize;
+
+    fn setup() {
+        if crate::ARRAYS.with(|a| a.borrow().initialized) {
+            catcache::ResetCatalogCaches().unwrap();
+        } else {
+            crate::InitCatalogCache().unwrap();
+        }
+        let cx = Box::leak(Box::new(mcx::MemoryContext::new("proc cost fixture")));
+        let mut cols = PgVec::new_in(cx.mcx());
+        let mut attrs = PgVec::new_in(cx.mcx());
+        for i in 0..NATTS {
+            // Explicit fixed offsets for the projected attributes.
+            let width = match i as i32 + 1 {
+                ANUM_PG_PROC_PROKIND..=ANUM_PG_PROC_PROPARALLEL => 1,
+                ANUM_PG_PROC_PRONARGS => 2,
+                _ => 4,
+            };
+            cols.push(types_tuple::CompactAttribute {
+                attcacheoff: core::cell::Cell::new((4 * i) as i32),
+                attlen: width,
+                attalignby: width as u8,
+                attbyval: true,
+                ..Default::default()
+            });
+            attrs.push(types_tuple::FormData_pg_attribute::default());
+        }
+        let td = Box::leak(Box::new(TupleDescData {
+            natts: NATTS as i32,
+            tdtypeid: 81,
+            tdtypmod: -1,
+            tdrefcount: -1,
+            constr: None,
+            compact_attrs: cols,
+            attrs,
+        }));
+        catcache::testing::force_initialized(PROCOID, [catcache::CCFastKind::Int4; 4]);
+        catcache::testing::set_tupdesc(PROCOID, td);
+    }
+
+    fn keys() -> [SysCacheKey<'static>; 4] {
+        [SysCacheKey::Value(Datum::from_oid(FUNC)), SysCacheKey::UNUSED,
+         SysCacheKey::UNUSED, SysCacheKey::UNUSED]
+    }
+
+    fn insert((cost, rows, support): (f32, f32, Oid)) {
+        let mut image = [0u8; 24 + 4 * NATTS];
+        image[18..20].copy_from_slice(&(NATTS as u16).to_ne_bytes());
+        image[22] = 24;
+        for (n, value) in [
+            (1, FUNC), (ANUM_PG_PROC_PROCOST, cost.to_bits()),
+            (ANUM_PG_PROC_PROROWS, rows.to_bits()), (ANUM_PG_PROC_PROSUPPORT, support),
+        ] {
+            let offset = 24 + 4 * (n as usize - 1);
+            image[offset..offset+4].copy_from_slice(&value.to_ne_bytes());
+        }
+        catcache::testing::insert_positive(PROCOID, &keys(), &image);
+    }
+
+    #[test]
+    fn proc_cost_records_dependencies_across_catalog_rotation() {
+        setup();
+        let k = keys();
+        let hash = crate::GetSysCacheHashValue(PROCOID, k[0], k[1], k[2], k[3]).unwrap();
+        let recorded = |expected| {
+            let (v, deps) = gravity_deps::recording(|| pg_proc_cost_shape(FUNC).unwrap());
+            assert_eq!(v.map(|r| (r.procost, r.prorows, r.prosupport)), expected);
+            assert!(deps.contains(gravity_deps::Dep::Cat { cache: PROCOID as i16, hash }));
+        };
+        let before = (2.5, 4.0, 0);
+        insert(before);
+        recorded(Some(before));
+        assert_eq!(lookup_pg_proc_shape(FUNC).unwrap().unwrap().prosupport, 0);
+        recorded(Some(before));
+        let pin = SearchSysCache1(PROCOID, k[0]).unwrap().unwrap();
+        crate::SysCacheInvalidate(PROCOID, hash);
+        let after = (11.25, 91.0, 90023);
+        insert(after);
+        recorded(Some(after));
+        assert_eq!(lookup_pg_proc_shape(FUNC).unwrap().unwrap().prosupport, after.2);
+        recorded(Some(after));
+        assert_eq!(getattr(&pin.tuple(), PROCOID, ANUM_PG_PROC_PROCOST).as_f32(), before.0);
+        ReleaseSysCache(pin);
+
+        catcache::ResetCatalogCaches().unwrap();
+        catcache::testing::insert_negative(PROCOID, &k);
+        recorded(None);
+        assert!(lookup_pg_proc_shape(FUNC).unwrap().is_none());
+        recorded(None);
     }
 }
