@@ -1528,7 +1528,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     }
     let (program, tpl, recipes, owner) = match hit {
         Some(h) => h,
-        None => match install(b, pcx, arena, &graph, &facts, pstmt, mcx, key, &nodes, &mut t, plan_deps.as_ref(), shared, salt)? {
+        None => match install(b, pcx, arena, &graph, &facts, pstmt, mcx, key, &nodes, &mut t, plan_deps.as_ref(), shared, salt, params)? {
             Ok(h) => h,
             Err(r) => return Ok(Err(r)),
         },
@@ -1749,7 +1749,7 @@ fn bind(mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamLi
 
 /// A lowered program through the backend, with its recipes (an InitPlan program of a composed statement).
 fn compile_program(l: &gravity_lower::Lowered, graph: &PipelineGraph<'static>, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>) -> PgResult<Result<(Arc<Program>, Arc<RecipeSet>), Refused>> {
-    let codes = match backend(&l.ir, &l.funcs, l.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &l.tagged), None)? {
+    let codes = match backend(&l.ir, &l.funcs, l.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &l.tagged), None, false)? {
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
@@ -1770,10 +1770,10 @@ fn compile_program(l: &gravity_lower::Lowered, graph: &PipelineGraph<'static>, p
 /// compiles again, as the lowering does (`install`); a failure while an interrupt is pending takes it first; any other
 /// failure refuses "backend".
 /// `sites`: the program's tagged lines with their nodes' planned rows (knobs/tier0.rs `site_rows`), tier 0's weighing.
-fn backend<T>(ir: &gravity_backend::gravity_ir::Program, funcs: &[gravity_backend::gravity_ir::Func], key: Option<u128>, sites: &[(u32, u64)], page: Option<&dyn Fn() -> Option<gravity_backend::PagePrice>>) -> PgResult<Result<Vec<gravity_program::Code>, Result<T, Refused>>> {
+fn backend<T>(ir: &gravity_backend::gravity_ir::Program, funcs: &[gravity_backend::gravity_ir::Func], key: Option<u128>, sites: &[(u32, u64)], page: Option<&dyn Fn() -> Option<gravity_backend::PagePrice>>, on_demand: bool) -> PgResult<Result<Vec<gravity_program::Code>, Result<T, Refused>>> {
     loop {
         cancelpoll::interrupts::check()?;
-        match gravity_backend::mapped_cached_for_page(ir, funcs, key.map(gravity_backend::cache::CodeKey), sites, page) {
+        match gravity_backend::mapped_cached_for_execution(ir, funcs, key.map(gravity_backend::cache::CodeKey), sites, page, on_demand) {
             Ok((c, _)) => return Ok(Ok(c)),
             Err(e) if e.message() == gravity_backend::cache::INTERRUPTED => {}
             Err(e) => {
@@ -1793,7 +1793,7 @@ const _: () = assert!(limits::PARAM_WORDS == 32768, "PAST_WORDS names the bound"
 
 /// The miss path: the lowering, the backend, the template, the program filed under the key with its recipes (one relation open per site here, none on a hit).
 #[allow(clippy::too_many_arguments)]
-fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &PipelineGraph<'static>, facts: &RelcacheFacts, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>, key: ContentKey, nodes: &[Node<'static>], t: &mut Timing, plan_deps: Option<&gravity_deps::Deps>, shared: Option<u128>, salt: Option<ContentKey>) -> PgResult<Result<Filed, Refused>> {
+fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &PipelineGraph<'static>, facts: &RelcacheFacts, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>, key: ContentKey, nodes: &[Node<'static>], t: &mut Timing, plan_deps: Option<&gravity_deps::Deps>, shared: Option<u128>, salt: Option<ContentKey>, params: ParamListHandle) -> PgResult<Result<Filed, Refused>> {
     let t0 = Instant::now();
     // C3: what this lowering reads from the catalog (gravity_deps: the caches note each read while it is armed)
     let recording = gravity_deps::Recording::start();
@@ -1881,7 +1881,13 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
         tpl_push(&mut arms, ArmTpl { program, recipes }, GRAPH_ROOT);
     }
     let page = || crate::inputs::knobs::tier0::page_price(pstmt, mcx, graph, lowered);
-    let codes = match backend(&lowered.ir, &lowered.funcs, lowered.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &lowered.tagged), Some(&page))? {
+    // An SPI cursor can exhaust the set before the first driver
+    // start. Rebinding and suspension both retain the normal driver.
+    let on_demand = !params.is_null() && !is_instrumented() && !is_publishing()
+        && is_nested()
+        && gravity_hosts::ops::srf::recordset::may_complete_inline(pstmt, params)
+        && entry::partial_reader(pstmt);
+    let codes = match backend(&lowered.ir, &lowered.funcs, lowered.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &lowered.tagged), Some(&page), on_demand)? {
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
@@ -2398,7 +2404,7 @@ fn progcache_check_on() -> bool {
 
 fn progcache_check(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &PipelineGraph<'static>, facts: &RelcacheFacts, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>, key: ContentKey, nodes: &[Node<'static>], h: &Filed) -> PgResult<()> {
     let mut t = Timing { decompose: 0, key: 0, lower: 0, backend: 0, hit: false, front: false, ir: None, shared: false, tier: "-", unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false };
-    let why = match install(b, pcx, arena, graph, facts, pstmt, mcx, key, nodes, &mut t, None, None, None)? {
+    let why = match install(b, pcx, arena, graph, facts, pstmt, mcx, key, nodes, &mut t, None, None, None, ParamListHandle::NULL)? {
         Err(r) => Some(format!("the lowering here refuses a shared shape ({r})")), // alloc: Cold
         // the shared program as this statement runs it: its estimates bound (`estimates`), so compared by `bind_key`
         Ok(mine) if mine.0.bind_key != h.0.bind_key => Some(format!("program key {:032x} here, {:032x} shared: {} (here / shared)", mine.0.key.0, h.0.key.0, mine.0.bind_diff(&h.0))), // alloc: Cold

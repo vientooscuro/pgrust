@@ -94,6 +94,16 @@ fn eligible(ps: &'static PlannedStmt<'static>, params: ParamListHandle) -> Optio
         .then_some((sort, n))
 }
 
+/// A cost hint only. The actual fetch checks the receiver, suspension
+/// point and projection again, against the current parameter image.
+pub fn may_complete_inline(ps: &'static PlannedStmt<'static>, params: ParamListHandle) -> bool {
+    eligible(ps, params).is_some_and(|(sort, n)| {
+        n == 0 || (sort.gravity_rewrite.is_none()
+            && sort.sortOperators.iter().all(|&id| matches!(id, 97 | 521 | 412 | 413 | 1322 | 1324))
+            && sort.plan.lefttree.and_then(|node| node.as_function_scan()).is_some_and(supported_projection))
+    })
+}
+
 fn supported_projection(scan: &types_nodes::plannodes::FunctionScan<'_>) -> bool {
     let Some(r) = scan.functions.iter().next().and_then(|r| r.as_range_tbl_function()) else { return false };
     let is_column = |expr: Node<'_>| expr.as_var().is_some_and(|v| {

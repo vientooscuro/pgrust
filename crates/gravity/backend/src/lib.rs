@@ -342,11 +342,37 @@ pub fn mapped_cached_for_page(
     sites: &[(u32, u64)],
     page: Option<&dyn Fn() -> Option<PagePrice>>,
 ) -> PgResult<(Vec<Code>, Outcome)> {
+    mapped_cached_for_execution(program, entries, key, sites, page, false)
+}
+
+/// A caller that can finish without starting the driver may request
+/// on-demand compilation. A zero cap tells the driver to promote at
+/// its first real start, independent of all current and future estimates.
+pub fn mapped_cached_for_execution(
+    program: &Program,
+    entries: &[Func],
+    key: Option<cache::CodeKey>,
+    sites: &[(u32, u64)],
+    page: Option<&dyn Fn() -> Option<PagePrice>>,
+    on_demand: bool,
+) -> PgResult<(Vec<Code>, Outcome)> {
     check_entries(program, entries)?;
     debug_assert!(key.map_or(true, |k| k == cache::key_of(program)), "gravity backend: a code key that is not the program's");
     let key = key.unwrap_or_else(|| cache::key_of(program));
     let (cap, derived) = tier0_rows(program);
     let (rows, bound) = if cap != 0 { rows_read() } else { (u64::MAX, u64::MAX) };
+    if on_demand && derived && rows == u64::MAX && !cfg!(target_family = "wasm")
+        && tier0_hold_ms() == 0 && cache::budget_bytes() != 0
+    {
+        if let Some(h) = cache::lookup_keyed(key, entries) {
+            return Ok(h);
+        }
+        if tier0_ok(program).is_ok() {
+            // Keep one owned IR in the program's eviction weight.
+            // No estimate or bound from the first parameter is cached.
+            return tiered_codes(program, entries, 0, u64::MAX, key, true);
+        }
+    }
     let cap = if derived { sited_cap(program, rows, sites).unwrap_or(cap) } else { cap };
     let mut split = None;
     let alternative = if derived && rows != u64::MAX && rows > cap {
@@ -618,7 +644,8 @@ fn tiered_codes(program: &Program, entries: &[Func], cap: u64, bound: u64, key: 
     let shared = std::sync::Arc::new(program.clone_owned(Some(cache::PROGRAM_CACHES))); // alloc: Program
     let page_bytes = if page_leader { shared.bytes() } else { 0 };
     let all: std::sync::Arc<[Func]> = entries.into(); // alloc: Program
-    let pending = if tier0_env() != Tier0Env::Fail && cache::budget_bytes() != 0 {
+    // A zero cap reserves compilation for the first driver start.
+    let pending = if cap != 0 && tier0_env() != Tier0Env::Fail && cache::budget_bytes() != 0 {
         let hold = tier0_hold_ms();
         let job = promote::submit(shared.clone(), all.clone(), hold, key);
         // D3811 explicitly exercises cancellation while waiting for a held cache key.

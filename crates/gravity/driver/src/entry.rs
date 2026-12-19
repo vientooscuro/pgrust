@@ -483,7 +483,9 @@ fn settle_tier(program: &Program, widths: Widths<'_>) {
     let Some((can_interpret, cap, bound)) = pending else { return };
     // D3867: a pipeline's prediction held to the statement's bound (a relation's counted line pointers under PostgreSQL's
     // 10-block guess for a never-analyzed one)
-    let interpret = can_interpret && program.pipelines.iter().enumerate().all(|(i, p)| widths.serial(i, p) && p.predicted_rows.min(bound) <= cap);
+    // A cap of zero is an on-demand compile. Serial sources can have
+    // zero predicted rows even for an unbounded parameterized set.
+    let interpret = can_interpret && cap != 0 && program.pipelines.iter().enumerate().all(|(i, p)| widths.serial(i, p) && p.predicted_rows.min(bound) <= cap);
     for i in 0..program.pipelines.len() {
         if let Some(t) = program.code_of(i).tier0() {
             // a failed compile interprets this execution and every later one (never the statement's error)

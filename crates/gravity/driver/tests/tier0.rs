@@ -93,6 +93,28 @@ fn a_small_serial_programs_first_execution_interprets_and_its_second_compiles_fi
 }
 
 #[test]
+fn a_zero_cap_promotes_before_the_first_serial_call_even_with_zero_predicted_rows() {
+    // A short cursor may have previously completed without calling the
+    // driver. The same program can be rebound to a much larger set.
+    let mut entry = Entry::new(4);
+    let (deferred, ups) = program(0, false, 0, true);
+    assert_eq!(ups.load(Ordering::Relaxed), 0);
+    execute(&mut entry, &deferred).expect("first real execution");
+    assert_eq!((calls(), ups.load(Ordering::Relaxed)), ((0, 1), 1));
+    execute(&mut entry, &deferred).expect("reuse");
+    assert_eq!((calls(), ups.load(Ordering::Relaxed)), ((0, 2), 1));
+
+    let (ordinary, background) = program(0, false, 1, true);
+    execute(&mut entry, &ordinary).expect("ordinary serial execution");
+    assert_eq!((calls(), background.load(Ordering::Relaxed)), ((1, 2), 0));
+
+    let (failed, attempts) = program(0, false, 0, false);
+    execute(&mut entry, &failed).expect("interpreter fallback");
+    execute(&mut entry, &failed).expect("remember failed promotion");
+    assert_eq!((calls(), attempts.load(Ordering::Relaxed)), ((3, 2), 1));
+}
+
+#[test]
 fn a_program_predicting_more_rows_than_the_cap_compiles_first() {
     let (p, ups) = program(101, false, 100, true);
     let mut entry = Entry::new(4);
