@@ -46,9 +46,138 @@ pub fn make_one_rel<'mcx>(
     }
     run.root.total_table_pages = total_pages;
 
+    if run.root.hasPseudoConstantQuals && run.root.query_level == 1 {
+        if let Some(rel) = empty_join(run)? {
+            return Ok(rel);
+        }
+    }
+
     set_base_rel_pathlists(run)?;
 
     crate::joinrels::make_rel_from_joinlist(run, joinlist)
+}
+
+// A pushed-down constant restriction required at the complete join already
+// forces populate_joinrel_with_paths to mark that join dummy in either
+// orientation. Do not cost scans or intermediate joins just to discard them.
+// Keep this after preprocessing, relation setup, exclusion and size checks.
+fn empty_join(run: &mut PlannerRun<'_>) -> PgResult<Option<RelId>> {
+    use crate::relnode::{relids_copy, relids_equal, relids_is_empty, relids_num_members};
+    use types_nodes::nodes_enums::CmdType;
+
+    let root = &run.root;
+    let count = relids_num_members(&root.all_baserels);
+    if count < 2 {
+        return Ok(None);
+    }
+    let q = run.parse();
+    if q.commandType != CmdType::CMD_SELECT || q.utilityStmt.is_some() || !q.canSetTag
+        || q.hasRowSecurity || q.hasForUpdate || !root.rowMarks.is_empty()
+        || crate::gucs::debug_parallel_query() != guc_tables::consts::DEBUG_PARALLEL_OFF
+        || q.hasAggs || q.hasWindowFuncs || q.hasTargetSRFs || q.hasSubLinks
+        || q.hasModifyingCTE || q.setOperations.is_some() || !q.cteList.is_nil()
+        || !q.groupClause.is_nil() || !q.groupingSets.is_nil() || !q.distinctClause.is_nil()
+        || !q.rowMarks.is_nil() || root.hasHavingQual || root.hasLateralRTEs
+        || !root.init_plans.is_empty() || !root.placeholder_list.is_empty()
+        || !root.append_rel_list.is_empty() || !root.join_rel_list.is_empty()
+        || root.join_info_list.iter().any(|j| j.jointype != types_pathnodes::JOIN_LEFT)
+    {
+        return Ok(None);
+    }
+
+    // distribute_restrictinfo_to_rels links the same handle into each base
+    // relation. ON FALSE on the nullable side is not a top-level filter.
+    let mut bases = root.simple_rel_array.iter().flatten().copied();
+    let Some(first) = bases.next() else { return Ok(None) };
+    let Some(&gate) = root.rel(first).joininfo.iter().find(|&&id| {
+        let r = root.rinfo(id);
+        r.is_pushed_down && r.pseudoconstant && !r.has_clone && !r.is_clone
+            && r.security_level == 0 && relids_equal(&r.required_relids, &root.all_query_rels)
+            && root.expr_node(r.clause).as_const().is_some_and(|c| {
+                c.consttype == types_core::BOOLOID && (c.constisnull || !c.constvalue.as_bool())
+            })
+    }) else {
+        return Ok(None);
+    };
+
+    let mut parallel = true;
+    let mut seen = 0;
+    for id in core::iter::once(first).chain(bases) {
+        let rel = root.rel(id);
+        let rte = run.rte(rel.relid as usize);
+        if rel.reloptkind != RELOPT_BASEREL || rel.fdwroutine.is_some()
+            || !relids_is_empty(&rel.lateral_relids) || !rel.joininfo.contains(&gate)
+            || rte.rtekind != RTEKind::RTE_RELATION || rte.relkind != b'r' || rte.inh
+            || rte.tablesample.is_some() || rte.lateral || rte.security_barrier
+            || !rte.securityQuals.is_nil() || rte.perminfoindex == 0
+            || rel.indexlist.iter().any(|idx| {
+                if idx.relam >= types_core::catalog::FirstUnpinnedObjectId { return true; }
+                if !idx.opfamily.iter().any(|&f| f >= types_core::catalog::FirstUnpinnedObjectId) { return false; }
+                // A bitmap-only index without a predicate or a matching
+                // join or filter key cannot supply a scan, an ordering or a join path.
+                // Retain ordinary planning for any possible support call.
+                idx.amhasgettuple || idx.amcanorderbyop || !idx.amhasgetbitmap
+                    || !idx.indpred.is_empty() || !idx.indexprs.is_empty()
+                    || !rel.baserestrictinfo.is_empty() || idx.indexkeys.is_empty()
+                    || idx.indexkeys.iter().any(|&att| {
+                        att <= 0 || att > i32::from(rel.max_attr)
+                            || !rel.attr_needed.get((att - i32::from(rel.min_attr)) as usize)
+                                .is_some_and(|wanted| relids_is_empty(wanted)
+                                    || relids_num_members(wanted) == 1
+                                        && types_pathnodes::relids::relids_is_member(0, wanted))
+                    })
+            })
+        {
+            return Ok(None);
+        }
+        seen += 1;
+        parallel &= rel.consider_parallel;
+        for &id in rel.joininfo.iter().chain(rel.baserestrictinfo.iter()) {
+            if id == gate { continue }
+            let clause = *root.expr_node(root.rinfo(id).clause);
+            // Keep custom operator estimators and support functions on the full path.
+            let comparison = clause.node_tag() == types_nodes::NodeTag::T_OpExpr
+                && clause.as_op_expr().is_some_and(|op| {
+                    op.opno < types_core::catalog::FirstUnpinnedObjectId && op.args.len() == 2
+                        && op.args.iter().all(|n| n.as_var().is_some() || n.as_const().is_some())
+                });
+            if !(comparison || clause.as_const().is_some())
+                || !crate::decorrelate::eager_safe(clause)? || clauses::contain_volatile_functions(clause)?
+            {
+                return Ok(None);
+            }
+            if parallel && !crate::is_parallel_safe_opt(run, Some(clause))? {
+                parallel = false;
+            }
+        }
+    }
+    if seen != count {
+        return Ok(None);
+    }
+    for n in run.processed_tlist() {
+        let expr = n.as_target_entry().expect("processed TargetEntry").expr;
+        if clauses::contain_volatile_functions(expr)? || clauses::contain_subplans(expr)? {
+            return Ok(None);
+        }
+    }
+
+    // A dummy Result is projection-capable. grouping_planner applies the
+    // ordinary scan/join target, ORDER BY and LIMIT. setrefs still sees the
+    // original rtable and every permission entry.
+    let mut join = types_pathnodes::RelOptInfo::new(run.mcx);
+    join.reloptkind = types_pathnodes::RELOPT_JOINREL;
+    join.rtekind = RTEKind::RTE_JOIN as u32;
+    join.relids = relids_copy(run.mcx, &root.all_query_rels);
+    join.consider_startup = root.tuple_fraction > 0.0;
+    join.consider_parallel = parallel;
+    join.rel_parallel_workers = -1;
+    join.nparts = -1;
+    join.baserestrict_min_security = u32::MAX;
+    join.pathtarget_id = Some(run.root.alloc_pathtarget(types_pathnodes::PathTarget::new(run.mcx)));
+    let id = run.root.alloc_rel(join);
+    crate::joinrels::add_join_rel(&mut run.root, id);
+    crate::joinrels::mark_dummy_rel(run, id)?;
+    Ok(Some(id))
 }
 
 mod group_outer;
