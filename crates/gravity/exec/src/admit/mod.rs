@@ -1770,7 +1770,7 @@ fn compile_program(l: &gravity_lower::Lowered, graph: &PipelineGraph<'static>, p
 /// compiles again, as the lowering does (`install`); a failure while an interrupt is pending takes it first; any other
 /// failure refuses "backend".
 /// `sites`: the program's tagged lines with their nodes' planned rows (knobs/tier0.rs `site_rows`), tier 0's weighing.
-fn backend<T>(ir: &gravity_backend::gravity_ir::Program, funcs: &[gravity_backend::gravity_ir::Func], key: Option<u128>, sites: &[(u32, u64)], page: Option<&dyn Fn() -> Option<Vec<(u32, u64)>>>) -> PgResult<Result<Vec<gravity_program::Code>, Result<T, Refused>>> {
+fn backend<T>(ir: &gravity_backend::gravity_ir::Program, funcs: &[gravity_backend::gravity_ir::Func], key: Option<u128>, sites: &[(u32, u64)], page: Option<&dyn Fn() -> Option<gravity_backend::PagePrice>>) -> PgResult<Result<Vec<gravity_program::Code>, Result<T, Refused>>> {
     loop {
         cancelpoll::interrupts::check()?;
         match gravity_backend::mapped_cached_for_page(ir, funcs, key.map(gravity_backend::cache::CodeKey), sites, page) {
@@ -1880,7 +1880,7 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
         };
         tpl_push(&mut arms, ArmTpl { program, recipes }, GRAPH_ROOT);
     }
-    let page = || crate::inputs::knobs::tier0::page_sites(pstmt, mcx, graph, lowered);
+    let page = || crate::inputs::knobs::tier0::page_price(pstmt, mcx, graph, lowered);
     let codes = match backend(&lowered.ir, &lowered.funcs, lowered.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &lowered.tagged), Some(&page))? {
         Ok(c) => c,
         Err(r) => return Ok(r),

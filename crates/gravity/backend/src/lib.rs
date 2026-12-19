@@ -65,6 +65,274 @@ pub fn mapped_cached_keyed(program: &Program, entries: &[Func], key: Option<cach
     mapped_cached_for_page(program, entries, key, sites, None)
 }
 
+/// Existing site estimates may cover selected lines. Independent entries
+/// instead price every function in entry order, including any repeats.
+pub enum PagePrice {
+    Sites(Vec<(u32, u64)>),
+    Entries { visits: Vec<u64>, ceiling: u64 },
+}
+
+fn entry_cap(program: &Program, entries: &[Func], visits: &[u64]) -> Option<u64> {
+    if entries.len() < program.funcs.len() {
+        return cell_price(program, entries, visits);
+    }
+    if entries.len() != program.funcs.len() || entries.len() != visits.len() {
+        return None;
+    }
+    // The caller supplies visit counts only. Derive the charged lines
+    // from this very program, never from projections or pre-pruning tags.
+    let sizes = entries.iter().map(|&e| {
+        let lines = program.func(e).blocks.iter().map(|b| b.insts.len() as u64 + 1).sum::<u64>();
+        (e.index(), lines)
+    });
+    entry_price(sizes, visits)
+}
+
+fn entry_price(sizes: impl ExactSizeIterator<Item = (usize, u64)>, visits: &[u64]) -> Option<u64> {
+    use gravity_program::cost::compile::{
+        COMPILE_FIXED, COMPILE_PER_LINE, INTERP_ROW_FLOOR, INTERP_ROW_PER_LINE,
+    };
+    if visits.is_empty() || sizes.len() != visits.len() {
+        return None;
+    }
+    let mut seen = vec![false; visits.len()]; // alloc: Cold
+    let mut lines = 0u64;
+    let mut cost = 0.0;
+    let mut peak = 0;
+    for ((id, n), &rows) in sizes.zip(visits) {
+        if n == 0 || rows == 0 || rows == u64::MAX || core::mem::replace(seen.get_mut(id)?, true) {
+            return None;
+        }
+        lines = lines.checked_add(n)?;
+        // Charge the interpreter floor on every entry. Forgo the
+        // negative fixed term, which a split estimate could count twice.
+        cost += (INTERP_ROW_PER_LINE.ns * n as f64).max(INTERP_ROW_FLOOR.ns) * rows as f64;
+        peak = peak.max(rows);
+    }
+    let compile = COMPILE_FIXED.ns + COMPILE_PER_LINE.ns * lines as f64;
+    // The driver must still check each actual width and row prediction.
+    // Give it no more than the largest row estimate included in this price.
+    (2.0 * cost <= compile).then_some(peak)
+}
+
+#[cfg(test)]
+mod entry_price_tests {
+    use super::entry_price;
+
+    #[test]
+    fn entry_price_requires_independent_complete_work() {
+        let f = [(1, 60_000), (0, 1_000)];
+        assert_eq!(entry_price(f.into_iter(), &[1, 900]), Some(900));
+        assert_eq!(entry_price(f.into_iter(), &[900, 1]), None);
+        assert_eq!(entry_price(f.into_iter(), &[1, 200_000]), None);
+        assert_eq!(entry_price(f.into_iter(), &[1]), None);
+        assert_eq!(entry_price(f.into_iter(), &[1, 0]), None);
+        assert_eq!(entry_price(f.into_iter(), &[1, u64::MAX]), None);
+        assert_eq!(entry_price([(1, 500), (1, 500)].into_iter(), &[1, 1]), None);
+        assert_eq!(entry_price([(0, 500), (2, 500)].into_iter(), &[1, 1]), None);
+        assert_eq!(entry_price([(0, 1)].into_iter(), &[10_000]), None);
+    }
+}
+
+
+// Twin scalar readers keep separate pipelines but call a single
+// appended IR function. The compiler sees the shared body once. The
+// interpreter traverses it at the summed frequency of *all* callers.
+fn cell_price(program: &Program, entries: &[Func], visits: &[u64]) -> Option<u64> {
+    use gravity_ir::{Op, Terminator};
+    // Twin stubs are the original entries in order. Every helper is
+    // appended afterwards. Keep all other arrangements on the old path.
+    if entries.len() != visits.len() || entries.iter().enumerate().any(|(i, e)| e.index() != i) {
+        return None;
+    }
+    let mut expanded = vec![0u64; program.funcs.len()]; // alloc: Cold
+    expanded.get_mut(..visits.len())?.copy_from_slice(visits);
+    for (caller, f) in program.funcs.iter().enumerate() {
+        for block in f.blocks.iter() {
+            for (j, inst) in block.insts.iter().enumerate() {
+                let Op::Call { callee, .. } = &inst.op else { continue };
+                // Only a one-block direct tail call from an entry to
+                // a helper. Reject cycles, calls from helpers and extra sites.
+                if f.blocks.len() != 1 || j + 1 != block.insts.len()
+                    || !matches!(&block.term, Terminator::Return(_))
+                {
+                    return None;
+                }
+                charge_stub(visits, &mut expanded, caller, callee.index())?;
+            }
+        }
+    }
+    // entry_price declines an unreferenced helper (visit count zero).
+    let sizes = program.funcs.iter().enumerate().map(|(i, f)| {
+        (i, f.blocks.iter().map(|b| b.insts.len() as u64 + 1).sum::<u64>())
+    });
+    entry_price(sizes, &expanded)?;
+    visits.iter().copied().max()
+}
+
+fn charge_stub(visits: &[u64], expanded: &mut [u64], caller: usize, callee: usize) -> Option<()> {
+    if callee < visits.len() {
+        return None;
+    }
+    let count = expanded.get_mut(callee)?;
+    *count = count.checked_add(*visits.get(caller)?)?;
+    Some(())
+}
+
+#[cfg(test)]
+mod cell_price_tests {
+    use super::{charge_stub, entry_price};
+
+    #[test]
+    fn cell_price_charges_every_reader_and_no_other_graph() {
+        let visits = [150, 150];
+        let mut calls = [150, 150, 0];
+        let sizes = [(0, 8), (1, 8), (2, 20_000)];
+        assert_eq!(entry_price(sizes.into_iter(), &calls), None);
+        assert_eq!(charge_stub(&visits, &mut calls, 0, 2), Some(()));
+        assert_eq!(entry_price(sizes.into_iter(), &calls), Some(150));
+        assert_eq!(charge_stub(&visits, &mut calls, 1, 2), Some(()));
+        assert_eq!(calls[2], 300);
+        assert_eq!(entry_price(sizes.into_iter(), &calls), None);
+        assert_eq!(charge_stub(&visits, &mut calls, 1, 0), None);
+        assert_eq!(charge_stub(&visits, &mut calls, 2, 2), None);
+        assert_eq!(charge_stub(&visits, &mut calls, 1, 3), None);
+        calls[2] = u64::MAX;
+        assert_eq!(charge_stub(&visits, &mut calls, 0, 2), None);
+    }
+}
+
+/// A hot scan should not force a wide scalar consumer through the
+/// synchronous compiler. Only independent pipeline entries can split.
+/// The IR kept for promotion and the module key both remain unchanged.
+struct InitialNative {
+    slots: Vec<usize>,
+    peak: u64,
+}
+
+fn initial_native(program: &Program, entries: &[Func], visits: &[u64], ceiling: u64) -> Option<InitialNative> {
+    if entries.len() != program.funcs.len() || visits.len() != entries.len()
+        || cfg!(target_family = "wasm") || cache::budget_bytes() == 0
+    {
+        return None;
+    }
+    let sizes = entries.iter().map(|&entry| {
+        let n = program.func(entry).blocks.iter().map(|b| b.insts.len() as u64 + 1).sum::<u64>();
+        (entry.index(), n)
+    });
+    let trial = split_work(sizes, visits, ceiling)?;
+    // No sibling function may call a candidate from the interpreter.
+    // A leaf must not need a different function index after extraction.
+    if program.funcs.iter().any(|f| f.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| matches!(i.op, gravity_ir::Op::Call { .. }))
+    })) {
+        return None;
+    }
+    Some(trial)
+}
+
+fn split_work(sizes: impl ExactSizeIterator<Item = (usize, u64)>, visits: &[u64], ceiling: u64) -> Option<InitialNative> {
+    use gravity_program::cost::compile::{
+        COMPILE_FIXED, COMPILE_PER_LINE, INTERP_ROW_FLOOR, INTERP_ROW_PER_LINE,
+    };
+    if visits.len() != sizes.len() || ceiling == 0 || ceiling == u64::MAX {
+        return None;
+    }
+    let mut native = 0.0;
+    let mut interp = 0.0;
+    let mut slots = Vec::new(); // alloc: Cold
+    let mut lines = 0u64;
+    let mut peak = 0;
+    for (i, ((entry, n), &rows)) in sizes.zip(visits).enumerate() {
+        // Only the canonical one-entry-per-pipeline layout.
+        if entry != i || n == 0 || rows == 0 || rows == u64::MAX {
+            return None;
+        }
+        lines = lines.checked_add(n)?;
+        peak = peak.max(rows);
+        let compile = COMPILE_FIXED.ns + COMPILE_PER_LINE.ns * n as f64;
+        let cost = (INTERP_ROW_PER_LINE.ns * n as f64).max(INTERP_ROW_FLOOR.ns) * rows as f64;
+        if cost > compile {
+            // Width selection consults the first entry's pending work.
+            // It must remain tiered until the main module is ready.
+            if i == 0 { return None; }
+            native += compile;
+            slots.push(i); // alloc: Cold
+        } else {
+            interp += cost;
+        }
+    }
+    let full = COMPILE_FIXED.ns + COMPILE_PER_LINE.ns * lines as f64;
+    // Pay the fixed compiler overhead separately for every extra module.
+    // Keep the ordinary twofold margin for all interpreted entries.
+    if slots.is_empty() || ceiling > peak || peak as f64 * INTERP_ROW_FLOOR.ns > full
+        || 2.0 * native > full || native + 2.0 * interp > full
+    {
+        return None;
+    }
+    Some(InitialNative { slots, peak: ceiling })
+}
+
+/// Compile selected leaves synchronously through the standard mapping
+/// cache. Failure of this optional path falls back to the ordinary module
+/// compile, except that resource errors and cancellation must propagate.
+fn native_leaves(program: &Program, entries: &[Func], key: cache::CodeKey, split: &InitialNative)
+    -> PgResult<Option<Vec<(usize, Code)>>> {
+    use types_error::error::{ERRCODE_OUT_OF_MEMORY, ERRCODE_QUERY_CANCELED, errcode_to_category};
+    let mut ready = Vec::with_capacity(split.slots.len()); // alloc: Cold
+    for &i in &split.slots {
+        let f = entries[i];
+        let Some(leaf) = program.leaf(f, Some(cache::birth_owner())) else {
+            return Ok(None);
+        };
+        match compiled(&leaf, Func(0)) {
+            Ok((code, _)) => {
+                // D303: preserve the original entry's semantic identity,
+                // retaining the leaf's own mapping, byte count and owner.
+                ready.push((i, code.with_identity(key.0 ^ f.0 as u128))); // alloc: Cold
+            }
+            Err(e) => {
+                let class = errcode_to_category(e.sqlstate());
+                if e.message() == cache::INTERRUPTED || class == errcode_to_category(ERRCODE_OUT_OF_MEMORY)
+                    || class == errcode_to_category(ERRCODE_QUERY_CANCELED)
+                {
+                    return Err(e);
+                }
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(ready))
+}
+
+#[cfg(test)]
+mod initial_native_tests {
+    use super::split_work;
+
+    #[test]
+    fn initial_native_keeps_a_serial_head_and_prices_every_leaf() {
+        let shape = [(0, 30_000), (1, 1_600), (2, 1_800), (3, 1_500)];
+        let mut rows = [2, 11_000, 5_000, 4];
+        let plan = split_work(shape.into_iter(), &rows, 6).unwrap();
+        assert_eq!(plan.slots, [1, 2]);
+        assert_eq!(plan.peak, 6);
+        assert!(split_work(shape.into_iter(), &rows[..2], 6).is_none());
+        assert!(split_work(shape.into_iter(), &rows, 50_000).is_none());
+        assert!(split_work([(0, 30_000), (0, 500)].into_iter(), &[2, 800], 2).is_none());
+        rows[1] = u64::MAX;
+        assert!(split_work(shape.into_iter(), &rows, 6).is_none());
+        rows[1] = 400_000;
+        assert!(split_work(shape.into_iter(), &rows, 6).is_none());
+        rows[1] = 1;
+        rows[0] = 3_000;
+        assert!(split_work(shape.into_iter(), &rows, 6).is_none());
+        rows[0] = 2;
+        rows[2] = 2;
+        assert!(split_work(shape.into_iter(), &rows, 2).is_none());
+        assert!(split_work([(0, 100), (1, 30_000)].into_iter(), &[1, 4_000], 1).is_none());
+    }
+}
+
 /// Try a page-specific cost only if the ordinary automatic estimate
 /// would synchronously compile. Explicit tier choices take precedence.
 pub fn mapped_cached_for_page(
@@ -72,7 +340,7 @@ pub fn mapped_cached_for_page(
     entries: &[Func],
     key: Option<cache::CodeKey>,
     sites: &[(u32, u64)],
-    page: Option<&dyn Fn() -> Option<Vec<(u32, u64)>>>,
+    page: Option<&dyn Fn() -> Option<PagePrice>>,
 ) -> PgResult<(Vec<Code>, Outcome)> {
     check_entries(program, entries)?;
     debug_assert!(key.map_or(true, |k| k == cache::key_of(program)), "gravity backend: a code key that is not the program's");
@@ -80,9 +348,18 @@ pub fn mapped_cached_for_page(
     let (cap, derived) = tier0_rows(program);
     let (rows, bound) = if cap != 0 { rows_read() } else { (u64::MAX, u64::MAX) };
     let cap = if derived { sited_cap(program, rows, sites).unwrap_or(cap) } else { cap };
+    let mut split = None;
     let alternative = if derived && rows != u64::MAX && rows > cap {
         page.and_then(|estimate| estimate())
-            .and_then(|charges| page_cap(ir_lines(program), rows, &charges))
+            .and_then(|price| match price {
+                PagePrice::Sites(charges) => page_cap(ir_lines(program), rows, &charges),
+                PagePrice::Entries { visits, ceiling } => entry_cap(program, entries, &visits).or_else(|| {
+                    let policy = initial_native(program, entries, &visits, ceiling)?;
+                    let max = policy.peak;
+                    split = Some(policy);
+                    Some(max)
+                }),
+            })
     } else {
         None
     };
@@ -93,8 +370,18 @@ pub fn mapped_cached_for_page(
         }
         match tier0_ok(program) {
             Ok(()) => {
-                fires::fire("tier0.interpreted"); // shapecheck fire signal (REGISTRY EX-18): a miss runs its first execution interpreted
-                return tiered_codes(program, entries, cap, bound, key, alternative.is_some());
+                let leaves = match &split {
+                    Some(s) => native_leaves(program, entries, key, s)?,
+                    None => Some(Vec::new()),
+                };
+                if let Some(leaves) = leaves {
+                    fires::fire("tier0.interpreted"); // shapecheck fire signal (REGISTRY EX-18): a miss runs its first execution interpreted
+                    let (mut codes, outcome) = tiered_codes(program, entries, cap, bound, key, alternative.is_some())?;
+                    for (i, code) in leaves {
+                        codes[i] = code;
+                    }
+                    return Ok((codes, outcome));
+                }
             }
             Err(_) => {
                 TIER0_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
