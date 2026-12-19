@@ -229,7 +229,7 @@ unsafe fn order_by(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec
             return 0;
         }
     }
-    let idx = match index(ctx, run, nkey, &cmp, Order::Images, road) {
+    let idx = match index_impl(ctx, run, nkey, &cmp, Order::Images, road, radix::only_word(nkey, spec)) {
         Ok(Some(idx)) => idx,
         Ok(None) => return 0,
         Err(e) => return e,
@@ -248,6 +248,10 @@ unsafe fn order_by(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec
 /// `Err` when the grant refuses it. D4411: the order is a polled step (`sort_by_order_polled`, its scratch a block of the
 /// grant too; key 0's radix ticks per pass and per `SORT_RUN` rows): `Err(CANCELLED)` when the statement's abort is pending.
 pub(crate) unsafe fn index(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, order: Order, road: Road) -> Result<Option<Work<u32>>, i64> {
+    index_impl(ctx, run, nkey, cmp, order, road, false)
+}
+
+unsafe fn index_impl(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, order: Order, road: Road, single: bool) -> Result<Option<Work<u32>>, i64> {
     let order = run_order((*run).pad[2], order);
     let exact = order == Order::Exact;
     let (bits, n, rb) = ((*run).pad[2], (*run).len as usize, (*run).row_bytes as usize);
@@ -269,7 +273,7 @@ pub(crate) unsafe fn index(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &
         let mut idx = Work::from_fn_on(ctx, n, |i| i as u32, road)?;
         if let Some(width) = radix_width(&*run, order) {
             let key = |i| (row(i) as *const [u64; 2]).read_unaligned();
-            radix::sort(&mut poll, &mut idx, width, &key, &|a, b| cmp(row(a), row(b))).map_err(stopped)?;
+            radix::sort(&mut poll, &mut idx, width, &key, &|a, b| cmp(row(a), row(b)), single).map_err(stopped)?;
             return Ok(Some(idx));
         }
         let mut scratch = Work::<u32>::block_on(ctx, polled_scratch(n, order), road)?;

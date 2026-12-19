@@ -88,13 +88,14 @@ unsafe fn sort_rows(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpe
     if nkey == 0 {
         return 0; // a spool's run (M8): no keys, the rows keep their order
     }
-    sort_rows_by(ctx, run, &|a, b| cmp_rows(nkey / 2, spec, a, b), None, Order::Images, road)
+    let single = super::super::radix::only_word(nkey, spec);
+    sort_rows_impl(ctx, run, &|a, b| cmp_rows(nkey / 2, spec, a, b), None, Order::Images, road, single)
 }
 /// The rows' `cmp` order as indexes, by `order` (`sort_by_order`; `Exact`, USEROP `RowCmp::exact`: PostgreSQL's qsort over
 /// them in arrival order). D4373 (b): the index is a block of the statement's grant (`Work`: the allocator's under the
 /// memory policy's floor); `Err` when the grant refuses it. D4411: the order is a polled step (`sort_by_order_polled`, its
 /// scratch a block of the grant too): `Err(CANCELLED)` when the statement's abort is pending.
-unsafe fn sorted_index(ctx: *mut Ctx, run: *mut SortRun, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, order: Order, road: Road) -> Result<Work<usize>, i64> {
+unsafe fn sorted_index(ctx: *mut Ctx, run: *mut SortRun, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, order: Order, road: Road, single: bool) -> Result<Work<usize>, i64> {
     let n = (*run).len as usize;
     let rb = (*run).row_bytes as usize;
     let base = (*run).row(0);
@@ -104,7 +105,7 @@ unsafe fn sorted_index(ctx: *mut Ctx, run: *mut SortRun, cmp: &dyn Fn(*const u8,
     let pending = || !ctx.is_null() && cancel_pending(ctx);
     if let Some(width) = super::runs::radix_width(&*run, order) {
         let key = |i: usize| (base.add(i * rb) as *const [u64; 2]).read_unaligned();
-        super::super::radix::sort(&mut Poll::new(&pending), &mut idx, width, &key, &|a, b| cmp(base.add(a * rb), base.add(b * rb)))
+        super::super::radix::sort(&mut Poll::new(&pending), &mut idx, width, &key, &|a, b| cmp(base.add(a * rb), base.add(b * rb)), single)
             .map_err(|Stopped| CANCELLED)?;
         return Ok(idx);
     }
@@ -116,7 +117,11 @@ unsafe fn sorted_index(ctx: *mut Ctx, run: *mut SortRun, cmp: &dyn Fn(*const u8,
 /// The rows permuted into `cmp` order in place (`order`: `sorted_index`'s); a var row's slots re-pointed by the distance
 /// it moved. 0, a status below zero (the index refused, `CANCELLED` mid-permutation).
 pub(crate) unsafe fn sort_rows_by(ctx: *mut Ctx, run: *mut SortRun, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, var: Option<VarShape>, order: Order, road: Road) -> i64 {
-    let idx = match sorted_index(ctx, run, cmp, order, road) {
+    sort_rows_impl(ctx, run, cmp, var, order, road, false)
+}
+
+unsafe fn sort_rows_impl(ctx: *mut Ctx, run: *mut SortRun, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, var: Option<VarShape>, order: Order, road: Road, single: bool) -> i64 {
+    let idx = match sorted_index(ctx, run, cmp, order, road, single) {
         Ok(idx) => idx,
         Err(e) => return e,
     };
@@ -271,7 +276,7 @@ unsafe fn put_var_at(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, region: 
     let cmp = RowCmp::of(tbl);
     CMP_ERR.with(|c| c.set(false));
     // a keyless run (a Material's, D3105 (b)) keeps its rows' order, as `sort_rows` keeps a fixed one's
-    let idx = if *tbl.add(1) == 0 { Work::from_fn_on(ctx, (*run).len as usize, |i| i, Road::Put) } else { sorted_index(ctx, run, &|a, b| cmp.cmp(a, b), cmp.order(), Road::Put) };
+    let idx = if *tbl.add(1) == 0 { Work::from_fn_on(ctx, (*run).len as usize, |i| i, Road::Put) } else { sorted_index(ctx, run, &|a, b| cmp.cmp(a, b), cmp.order(), Road::Put, false) };
     if CMP_ERR.with(|c| c.get()) {
         return cmp_failed("a sort compare failed");
     }
