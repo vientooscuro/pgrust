@@ -57,6 +57,8 @@ pub(super) struct Shape<'p> {
     input_steps: usize,
     joins: usize,
     hash_inputs: usize,
+    reverse_page: bool,
+    page_not: Option<&'p Var<'p>>,
     text: Option<TextEq<'p>>,
     steps: usize,
 }
@@ -248,6 +250,10 @@ fn heap_inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>, n: Node<'p>) -> O
     Some(Inner::Heap { scan, param: Some(param), attno: col.varattno })
 }
 
+fn material_input(node: Node<'_>) -> bool {
+    node.as_nest_loop().is_some_and(|j| j.join.plan.righttree.is_some_and(|r| r.as_material().is_some()))
+}
+
 fn right_build(node: Node<'_>) -> bool {
     node.as_hash_join().is_some_and(|j| j.join.jointype == JoinType::JOIN_RIGHT)
 }
@@ -262,10 +268,13 @@ fn driver_node<'p>(j: &Join<'p>) -> Option<Node<'p>> {
 
 // The Hash is only a positional pass-through to its scan. Check
 // both sets of keys and recheck the immediate primary key at Bind.
-fn hash_inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
+fn hash_inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>, reverse_page: bool) -> Option<Inner<'p>> {
     let j = node.as_hash_join()?;
     let join = &j.join;
-    if !matches!(join.jointype, JoinType::JOIN_LEFT | JoinType::JOIN_RIGHT) || !join.inner_unique
+    // For a reversed page only the probe side must be unique, not the
+    // preserved build. Bind requires that side's immediate int4 primary key.
+    if !matches!(join.jointype, JoinType::JOIN_LEFT | JoinType::JOIN_RIGHT)
+        || !join.inner_unique && !(reverse_page && join.jointype == JoinType::JOIN_RIGHT)
         || !join.joinqual.is_nil() || !join.plan.qual.is_nil()
         || !j.hashoperators.iter().eq([INT4_EQ]) || !j.hashcollations.iter().eq([0])
         || j.hashkeys.len() != 1
@@ -278,8 +287,8 @@ fn hash_inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
     let c = hash.plan.lefttree?;
     simple(c)?;
     let targets = &c.as_plan()?.targetlist;
-    // A right join preserves the build tuple. Its filter must be a point
-    // lookup. The opposite key must be unique independently of inner_unique.
+    // A right join preserves the build tuple. Its opposite key must
+    // be unique independently of inner_unique.
     let right = join.jointype == JoinType::JOIN_RIGHT;
     let lookup = if right { join.plan.lefttree? } else { c };
     simple(lookup)?;
@@ -394,8 +403,8 @@ fn fixed_inner<'p>(p: &'p PlannedStmt<'p>, n: Node<'p>) -> Option<Inner<'p>> {
     Some(Inner::Index { scan, param: None, memo: true })
 }
 
-fn inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
-    let Some(j) = node.as_nest_loop() else { return hash_inner(p, node) };
+fn inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>, reverse_page: bool) -> Option<Inner<'p>> {
+    let Some(j) = node.as_nest_loop() else { return hash_inner(p, node, reverse_page) };
     let plan = &j.join.plan;
     if !matches!(j.join.jointype, JoinType::JOIN_LEFT | JoinType::JOIN_INNER)
         || !j.join.inner_unique || !plan.qual.is_nil()
@@ -499,18 +508,25 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         && !xact::IsInParallelMode() && !xact::TransactionStartedDuringRecovery();
     let mut text = None;
     let mut hash_inputs = 0;
+    let mut reverse_page = false;
     let mut joins = 0;
     while let Some(j) = join(node) {
-        // Sorting the driver first requires exactly one output per row.
-        // inner() also proves uniqueness and excludes post-join filters.
+        // A final right hash can preserve the same driver row as a left
+        // lookup. Require a bare heap at the bottom, one join key and no
+        // rejecting quals. Input::attach validates both the key and budget.
         if sorted && j.jointype != JoinType::JOIN_LEFT {
-            return None;
+            if !hash_page || joins == 0 || !right_build(node)
+                || driver_node(j)?.as_seq_scan().is_none()
+            {
+                return None;
+            }
+            reverse_page = true;
         }
         if joins == MAX_LOOKUPS || joins != 0 && !vars(&j.plan.targetlist) {
             return None;
         }
         simple(node)?;
-        let rhs = inner(p, node)?;
+        let rhs = inner(p, node, reverse_page)?;
         if let Inner::Index { scan, .. } = rhs {
             if !scan.scan.plan.qual.is_nil() {
                 if text.is_some() { return None; }
@@ -545,6 +561,7 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         qual.input = joins - qual.input;
     }
     simple(node)?;
+    let mut page_not = None;
     let driver = if let Some(i) = node.as_index_scan() {
         if !plain_index(i) || !single && !vars(&i.scan.plan.targetlist) || i.indexqual.is_nil() != i.indexqualorig.is_nil() {
             return None;
@@ -578,7 +595,24 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         let scan = &node.as_seq_scan()?.scan;
         if !single && !vars(&scan.plan.targetlist) { return None; }
         let (relid, _) = scan_relation(p, scan)?;
-        let filter = if scan.plan.qual.is_nil() { None } else { Some(small::filtered(scan, relid, count as u16)?) };
+        let filter = if scan.plan.qual.is_nil() {
+            None
+        } else if reverse_page && scan.plan.qual.len() == 1 && scan.plan.qual.nth(0).as_bool_expr().is_some() {
+            let b = scan.plan.qual.nth(0).as_bool_expr()?;
+            if b.boolop != types_nodes::primnodes::BoolExprType::NOT_EXPR || b.args.len() != 1 {
+                return None;
+            }
+            let v = b.args.nth(0).as_var()?;
+            if v.varno != scan.scanrelid as i32 || v.varlevelsup != 0 || v.varattno <= 0
+                || v.vartype != BOOLOID || v.varcollid != 0
+            {
+                return None;
+            }
+            page_not = Some(v);
+            None
+        } else {
+            Some(small::filtered(scan, relid, count as u16)?)
+        };
         if right && filter.is_none() { return None; }
         Driver::Heap(scan, relid, filter)
     };
@@ -599,7 +633,7 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     } else {
         None
     };
-    let mut s = Shape { ssi, tlist, root, count: count as u16, driver, order, sorted_slots, input_steps: 0, joins, hash_inputs, text, steps: 0 };
+    let mut s = Shape { ssi, tlist, root, count: count as u16, driver, order, sorted_slots, input_steps: 0, joins, hash_inputs, reverse_page, page_not, text, steps: 0 };
     let mut tape = project::Tape::count();
     if sorted_slots.is_some() && !vars(cols) {
         // Keep the original evaluation boundary: the input must be valid
@@ -660,6 +694,16 @@ impl<'m> Scan<'m> {
             *cell = n;
             n = driver_node(join(n).expect("checked join")).expect("checked driver");
         }
+        let reverse_pages = if s.reverse_page {
+            // The reversed join is the last hash. Reserve the ordered driver
+            // and every other one-page copy, including nested Material nodes.
+            let material = nodes[..s.joins].iter().filter(|&&n| material_input(n)).count();
+            let other = s.hash_inputs.saturating_sub(1) + material;
+            let budget = crate::inputs::hash_mem::work_mem_bytes() / (16 * types_core::BLCKSZ as u64);
+            let pages = budget.saturating_sub(16 + other as u64).min(12) as u32;
+            if pages == 0 { return Ok(None); }
+            pages
+        } else { 0 };
         let mut inputs = PgVec::new_in(mcx);
         inputs.try_reserve_exact(s.joins + 1)
             .map_err(|_| mcx.oom((s.joins + 1) * core::mem::size_of::<Input<'_>>()))?;
@@ -676,7 +720,7 @@ impl<'m> Scan<'m> {
             if join(node).expect("checked join").jointype == JoinType::JOIN_INNER {
                 required |= 1u32 << level;
             }
-            let Some(inner) = Input::attach(mcx, p, node, level, s.ssi, ps)? else { return Ok(None) };
+            let Some(inner) = Input::attach(mcx, p, node, level, s.ssi, ps, reverse_pages)? else { return Ok(None) };
             inputs.push(inner);
         }
         if !s.ssi {

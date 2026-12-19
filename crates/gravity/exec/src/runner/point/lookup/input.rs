@@ -193,7 +193,14 @@ impl<'m> Input<'m> {
                     Some((h.attno, value))
                 } else { None };
                 let budget = s.root.as_hash_join().is_some() || s.joins != 0 && ordinary_page();
-                let Some(scan) = ordered::Scan::begin_key(mcx, &heap, key, s.count, budget, bound)? else { return Ok(None) };
+                let not_attno = if let Some(v) = s.page_not {
+                    if !valid_attribute(&heap, v) { return Ok(None); }
+                    let a = &heap.rd_att.attrs[v.varattno as usize - 1];
+                    if !a.attbyval || a.attlen != 1 { return Ok(None); }
+                    i32::from(v.varattno)
+                } else { 0 };
+                let Some(mut scan) = ordered::Scan::begin_key(mcx, &heap, key, s.count, budget, bound)? else { return Ok(None) };
+                scan.not_attno = not_attno;
                 (heap, Reader::Ordered(scan))
             }
             Driver::Heap(base, relid, filter) => {
@@ -226,8 +233,9 @@ impl<'m> Input<'m> {
         Ok(Some(input))
     }
 
-    pub(super) fn attach<'p>(mcx: Mcx<'m>, p: &'p PlannedStmt<'p>, node: Node<'p>, level: usize, ssi: bool, ps: &[ParamExternData]) -> PgResult<Option<Self>> {
-        let inner = inner(p, node).expect("checked equality");
+    pub(super) fn attach<'p>(mcx: Mcx<'m>, p: &'p PlannedStmt<'p>, node: Node<'p>, level: usize, ssi: bool, ps: &[ParamExternData], reverse_pages: u32) -> PgResult<Option<Self>> {
+        let reverse_page = reverse_pages != 0;
+        let inner = inner(p, node, reverse_page).expect("checked equality");
         let source = match inner {
             Inner::Only { param, .. } | Inner::Index { param: Some(param), .. } | Inner::Heap { param: Some(param), .. } => {
                 let Some(col) = column(node, level, param) else { return Ok(None) };
@@ -258,12 +266,15 @@ impl<'m> Input<'m> {
                 let (relid, _) = scan_relation(p, scan).expect("checked base relation");
                 let heap = table::table_open(mcx, relid, NoLock)?;
                 // The one-row right build needs just one seek into the lookup.
-                let material = node.as_nest_loop().is_some_and(|j| j.join.plan.righttree.is_some_and(|r| r.as_material().is_some()));
+                let material = super::material_input(node);
                 if material && snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC {
                     return Ok(None);
                 }
-                let keep = material || node.as_hash_join().is_some() && !super::right_build(node);
-                let pages = if keep { 1 } else { 64 };
+                // A reversed hash has more than one preserved row. Its
+                // dimension lives in the same sorted lookup as a left hash.
+                let reversed = reverse_page && super::right_build(node);
+                let keep = material || node.as_hash_join().is_some() && (!super::right_build(node) || reversed);
+                let pages = if reversed { reverse_pages } else if keep { 1 } else { 64 };
                 if !accepts(&heap, scan) || !rel::single_i32_key(&heap, attno)? || !rel::walk_fits(&heap, pages)? {
                     return Ok(None);
                 }

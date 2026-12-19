@@ -114,6 +114,7 @@ pub(super) struct Scan<'m> {
     rows: PgVec<'m, Row<'m>>,
     slot: SlotData<'m>,
     attno: i32,
+    pub(super) not_attno: i32,
     desc: bool,
     nulls_first: bool,
     count: usize,
@@ -208,6 +209,7 @@ impl<'m> Scan<'m> {
             rows: PgVec::new_in(mcx),
             slot,
             attno: i32::from(key.attno),
+            not_attno: 0,
             desc: key.desc,
             nulls_first: key.nulls_first,
             count: usize::from(count),
@@ -230,8 +232,14 @@ impl<'m> Scan<'m> {
     // in input order before the page removes any rows.
     pub(super) fn collect_one(&mut self) -> PgResult<bool> {
         let Some(input) = &mut self.input else { return Ok(false) };
-        if let Some(row) = input.next()? {
+        while let Some(row) = input.next()? {
             let mut null = false;
+            // A negated boolean rejects null as well as true. Filter the
+            // preserved side before ranking, any projections, and LIMIT.
+            if self.not_attno != 0 {
+                let value = exectuples::slot_getattr(row, self.not_attno, &mut null);
+                if null || value.as_bool() { continue; }
+            }
             let key = exectuples::slot_getattr(row, self.attno, &mut null);
             let k = rank(key.as_i32(), null, self.desc, self.nulls_first);
             self.rows
