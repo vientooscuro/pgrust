@@ -30,6 +30,7 @@ mod inherit;
 pub use inherit::{get_rel_all_updated_cols, get_translated_update_targetlist};
 pub mod initsplan;
 pub mod joinpath;
+mod lookup_page;
 pub mod joinrels;
 pub mod pathkeys;
 pub mod placeholder;
@@ -365,7 +366,12 @@ fn plan_query<'mcx>(
     run.assess_parallel = false;
     subquery_planner(&mut run, parse, false, tuple_fraction, None)?;
     let final_rel = fetch_final_rel(&mut run);
-    Ok(get_cheapest_fractional_path(&run, final_rel, tuple_fraction))
+    let chosen = get_cheapest_fractional_path(&run, final_rel, tuple_fraction);
+    if tuple_fraction == 0.0 && run.root.sort_pathkeys.len() == 1 && !run.root.join_info_list.is_empty() {
+        lookup_page::choose(run, chosen)
+    } else {
+        Ok(chosen)
+    }
 }
 
 pub fn standard_planner<'mcx>(
