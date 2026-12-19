@@ -919,36 +919,27 @@ impl<'s> FnView<'s> {
         refill(&mut self.phi_reuse, total, u32::MAX);
         let def_inst = self.defs_snapshot(true);
         let rn = |v: usize| self.rename.get(v).map_or(v, |r| *r as usize);
-        // Instruction (and terminator) uses outside the defining block, and
-        // edge uses: (count, source block, target block, parameter index).
-        let mut outside = filled_in(m, 0u32, total);
-        for (bi, b) in self.blocks.iter().enumerate() {
-            for i in b.inst_begin..b.inst_end {
-                for &v in self.inst_operands(i) {
-                    let v = rn(v as usize);
-                    let d = def_inst[v];
-                    let same = d != u32::MAX && matches!(self.insts[d as usize], VInst::Op { block, .. } if block as usize == bi);
-                    if !same {
-                        outside[v] += 1;
-                    }
-                }
-            }
-        }
-        // Edge uses per value: the count, and the (target, parameter)
-        // they all pass the value to — `u32::MAX` when they disagree or an
-        // edge is split. The sources need not be one block: `j + 1` passed
-        // to the header from both arms of the body is computed into the
-        // header's register once the walk below finds every source in the
-        // region (a source outside it would let the value be read after
-        // an edge into the phi's block rewrote the register).
-        let mut edge: PgVec<(u32, u32, u32)> = filled_in(m, (0, u32::MAX, u32::MAX), total);
+        // Only edge arguments can share a phi register. Until the
+        // region walk writes its answers, phi_reuse can index this
+        // sparse list. Every occurrence must feed the same unsplit
+        // parameter, including copies on different arms of a loop.
+        let mut incoming: PgVec<(u32, u32, u32, u32)> = PgVec::new_in(m);
         for (bi, b) in func.blocks.iter().enumerate() {
             for (ei, e) in b.term.edges().enumerate() {
+                let split = self.blocks[bi].succs.get(ei) != Some(&e.target.0);
                 for (i, a) in e.args.iter().enumerate() {
                     let v = rn(a.index());
-                    let split = self.blocks[bi].succs.get(ei).map_or(true, |&s| s != e.target.0);
-                    let (n, t, pi) = edge[v];
-                    edge[v] = if split || (n != 0 && (t, pi) != (e.target.0, i as u32)) { (n + 1, u32::MAX, u32::MAX) } else { (n + 1, e.target.0, i as u32) };
+                    if v >= nv || def_inst[v] == u32::MAX { continue; }
+                    let k = &mut self.phi_reuse[v];
+                    if *k == u32::MAX {
+                        *k = incoming.len() as u32;
+                        let target = if split { u32::MAX } else { e.target.0 };
+                        incoming.push_hot((v as u32, target, i as u32, 1));
+                    } else {
+                        let (_, t, arg, count) = &mut incoming[*k as usize];
+                        if split || *t != e.target.0 || *arg != i as u32 { *t = u32::MAX; }
+                        *count += 1;
+                    }
                 }
             }
         }
@@ -957,17 +948,25 @@ impl<'s> FnView<'s> {
         // arguments last); per block the candidate phis it reads; per
         // (X, target) their union over the region; per candidate its edge
         // sources (all at (target, i), so each must be `X` or in the region).
-        let mut cands: PgVec<(u32, u32, u32, u32, u32, u32)> = PgVec::new_in(m);
-        for r in 0..nv {
-            if rn(r) != r || func.values[r].is_float() || outside[r] != 0 || edge[r].0 == 0 || edge[r].1 == u32::MAX {
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct Candidate {
+            block: u32,
+            target: u32,
+            value: u32,
+            count: u32,
+            phi: u32,
+            inst: u32,
+            source: usize,
+        }
+        let mut cands: PgVec<Candidate> = PgVec::new_in(m);
+        for &(v, target, i, count) in &incoming {
+            let r = v as usize;
+            self.phi_reuse[r] = u32::MAX;
+            if target == u32::MAX || rn(r) != r || func.values[r].is_float() {
                 continue;
             }
             let d = def_inst[r];
-            if d == u32::MAX {
-                continue;
-            }
             let VInst::Op { block, idx } = self.insts[d as usize] else { continue };
-            let (_, target, i) = edge[r];
             let inst = &func.blocks[block as usize].insts[idx as usize];
             // Result written after the last operand read (one instruction,
             // or a sequence that reads its operands first). The remainders
@@ -985,74 +984,88 @@ impl<'s> FnView<'s> {
             if self.phis[p].is_none() || func.values[p].is_float() {
                 continue;
             }
-            cands.push_hot((block, target, r as u32, i, p as u32, d));
+            cands.push_hot(Candidate {
+                block, target, value: v, count, phi: p as u32, inst: d, source: usize::MAX,
+            });
         }
         if !cands.is_empty() {
-            cands.sort_unstable();
             let nb = self.blocks.len();
-            let mut pidx = filled_in(m, u32::MAX, total);
+            // Track the candidate definition and the phi it may feed separately.
+            // Only candidates need the check for instruction uses in another block.
+            #[derive(Clone, Copy)]
+            struct CandidateUse { def: u32, phi: u32 }
+            let mut info = filled_in(m, CandidateUse { def: u32::MAX, phi: u32::MAX }, total);
             let mut np = 0usize;
-            for c in &cands {
-                if pidx[c.4 as usize] == u32::MAX {
-                    pidx[c.4 as usize] = np as u32;
+            for (i, c) in cands.iter().enumerate() {
+                info[c.value as usize].def = i as u32;
+                if info[c.phi as usize].phi == u32::MAX {
+                    info[c.phi as usize].phi = np as u32;
                     np += 1;
                 }
             }
-            // D3698: per candidate phi the view blocks reading it, (phi index, block) pairs sorted: a candidate is read in a
-            // region when one of its readers was walked. A bit row of every candidate per block (blocks x phis / 64
-            // words, OR-ed per walked block) was the square of a chain of loops.
-            let mut reads: PgVec<(u32, u32)> = PgVec::new_in(m);
+            // D3698: reader lists keep a chain of loops linear in storage.
+            // Reads need only an existence test. Chain distinct blocks
+            // per phi as we visit them, and keep every original source
+            // occurrence (including duplicates) per candidate.
+            let mut heads = filled_in(m, usize::MAX, np);
+            let mut reads: PgVec<(u32, usize)> = PgVec::new_in(m);
+            let mut sources: PgVec<(u32, usize)> = PgVec::new_in(m);
             for b in 0..nb {
-                let mut mark = |v: usize| {
-                    let k = pidx[rn(v)];
+                let mut mark = |k: u32| {
                     if k != u32::MAX {
-                        reads.push_hot((k, b as u32));
+                        let head = &mut heads[k as usize];
+                        if !reads.get(*head).is_some_and(|r| r.0 == b as u32) {
+                            let prev = core::mem::replace(head, reads.len());
+                            reads.push_hot((b as u32, prev));
+                        }
                     }
                 };
                 for i in self.blocks[b].inst_begin..self.blocks[b].inst_end {
                     for &v in self.inst_operands(i) {
-                        mark(v as usize);
+                        let entry = &mut info[rn(v as usize)];
+                        if entry.def != u32::MAX && cands[entry.def as usize].block != b as u32 {
+                            entry.def = u32::MAX;
+                        }
+                        mark(entry.phi);
                     }
                 }
                 match self.blocks[b].orig {
-                    Some(o) => func.blocks[o as usize].term.edges().for_each(|e| e.args.iter().for_each(|a| mark(a.index()))),
+                    // Count each original edge once. Split blocks still read the
+                    // phi, but they are not additional sources for the edge.
+                    Some(o) => {
+                        for e in func.blocks[o as usize].term.edges() {
+                            for a in e.args.iter() {
+                                let v = rn(a.index());
+                                let entry = info[v];
+                                mark(entry.phi);
+                                if entry.def != u32::MAX {
+                                    let head = &mut cands[entry.def as usize].source;
+                                    let prev = core::mem::replace(head, sources.len());
+                                    sources.push_hot((o, prev));
+                                }
+                            }
+                        }
+                    }
                     None => {
                         let sp = &self.splits[match self.insts[self.blocks[b].inst_begin as usize] {
                             VInst::SplitBr { split } => split as usize,
                             _ => unreachable!(),
                         }];
                         let e = func.blocks[sp.from as usize].term.edges().nth(sp.edge as usize).expect("a split's edge");
-                        e.args.iter().for_each(|a| mark(a.index()));
+                        e.args.iter().for_each(|a| mark(info[rn(a.index())].phi));
                     }
                 }
             }
-            reads.sort_unstable();
-            reads.dedup();
-            let mut reads_begin = filled_in(m, 0u32, np + 1);
-            for &(k, _) in &reads {
-                reads_begin[k as usize + 1] += 1;
+            // No def index is used after compaction. Each candidate keeps
+            // its own source chain and looks up readers by phi ID.
+            cands.retain(|c| info[c.value as usize].def != u32::MAX);
+            if cands.is_empty() {
+                self.def_inst = def_inst;
+                return;
             }
-            for k in 0..np {
-                reads_begin[k + 1] += reads_begin[k];
-            }
-            let mut is_cand = filled_in(m, false, nv);
-            for c in &cands {
-                is_cand[c.2 as usize] = true;
-            }
-            let mut sources: PgVec<(u32, u32)> = PgVec::new_in(m);
-            for (bi, b) in func.blocks.iter().enumerate() {
-                for e in b.term.edges() {
-                    for a in e.args.iter() {
-                        let v = rn(a.index());
-                        if v < nv && is_cand[v] {
-                            sources.push_hot((v as u32, bi as u32));
-                        }
-                    }
-                }
-            }
-            sources.sort_unstable();
+            cands.sort_unstable();
             let mut seen = filled_in(m, 0u32, nb);
-            let mut in_x: PgVec<(u32, u32)> = filled_in(m, (0, 0), total);
+            let mut in_x: PgVec<(u32, u32)> = filled_in(m, (0, 0), np);
             let mut stack: PgVec<u32> = PgVec::new_in(m);
             let (mut epoch, mut x_epoch, mut cur_x) = (0u32, 0u32, usize::MAX);
             let mut walks: Option<PhiWalks<'_>> = None;
@@ -1060,21 +1073,23 @@ impl<'s> FnView<'s> {
             let mut g = 0;
             while g < cands.len() {
                 crate::stop_point(); // D2909: each candidate's region walk can cover the function (O(blocks) per walk)
-                let (x, target) = (cands[g].0 as usize, cands[g].1);
+                let (x, target) = (cands[g].block as usize, cands[g].target);
                 let mut end = g + 1;
-                while end < cands.len() && (cands[end].0 as usize, cands[end].1) == (x, target) {
+                while end < cands.len() && (cands[end].block as usize, cands[end].target) == (x, target) {
                     end += 1;
                 }
                 if x != cur_x {
                     (cur_x, x_epoch) = (x, x_epoch + 1);
                     for i in self.blocks[x].inst_begin..self.blocks[x].inst_end {
                         for &v in self.inst_operands(i) {
-                            in_x[rn(v as usize)] = (x_epoch, i);
+                            let k = info[rn(v as usize)].phi;
+                            if k != u32::MAX { in_x[k as usize] = (x_epoch, i); }
                         }
                     }
                     for e in func.blocks[x].term.edges() {
                         for a in e.args.iter() {
-                            in_x[rn(a.index())] = (x_epoch, u32::MAX);
+                            let k = info[rn(a.index())].phi;
+                            if k != u32::MAX { in_x[k as usize] = (x_epoch, u32::MAX); }
                         }
                     }
                 }
@@ -1086,11 +1101,11 @@ impl<'s> FnView<'s> {
                     let mut n = 0;
                     let mut at = g;
                     while at < cands.len() && n < paths.len() {
-                        let pair = (cands[at].0, cands[at].1);
+                        let pair = (cands[at].block, cands[at].target);
                         paths[n] = pair;
                         n += 1;
                         at += 1;
-                        while at < cands.len() && (cands[at].0, cands[at].1) == pair {
+                        while at < cands.len() && (cands[at].block, cands[at].target) == pair {
                             at += 1;
                         }
                     }
@@ -1126,17 +1141,23 @@ impl<'s> FnView<'s> {
                 // of its edges (a parallel copy `a <- b` reads `b`'s register
                 // at the edge, after `s` would have taken it).
                 if !reached(x) {
-                    for &(_, _, r, _, p, d) in &cands[g..end] {
-                        let k = pidx[p as usize] as usize;
-                        let in_region = reads[reads_begin[k] as usize..reads_begin[k + 1] as usize].iter().any(|&(_, b)| reached(b as usize));
-                        let after_d = in_x[p as usize].0 == x_epoch && in_x[p as usize].1 > d;
-                        if in_region || after_d {
-                            continue;
+                    for &c in &cands[g..end] {
+                        let Candidate { value: r, count, phi: p, inst: d, source: mut src, .. } = c;
+                        let k = info[p as usize].phi as usize;
+                        if in_x[k].0 == x_epoch && in_x[k].1 > d { continue; }
+                        let mut head = heads[k];
+                        while let Some(&(b, prev)) = reads.get(head) {
+                            if reached(b as usize) { break; }
+                            head = prev;
                         }
-                        let lo = sources.partition_point(|s| s.0 < r);
-                        let hi = sources.partition_point(|s| s.0 <= r);
-                        let found = sources[lo..hi].iter().filter(|s| s.1 as usize == x || reached(s.1 as usize)).count() as u32;
-                        if found == edge[r as usize].0 {
+                        if head != usize::MAX { continue; }
+                        let mut found = 0;
+                        while let Some(&(b, prev)) = sources.get(src) {
+                            if b as usize != x && !reached(b as usize) { break; }
+                            found += 1;
+                            src = prev;
+                        }
+                        if found == count {
                             self.phi_reuse[r as usize] = p;
                         }
                     }
@@ -1776,9 +1797,12 @@ impl<'s> FnView<'s> {
     /// `CondBr` that is their only use, within the same block.
     fn fuse_compares(&mut self, func: &Function, rules: &dyn ImmRules) {
         let m = self.mcx;
-        let uses = self.uses_snapshot();
-        let def_inst = self.defs_snapshot(false);
-        let rename = copied_in(&self.rename, m);
+        // Dead-code elimination decrements the renamed uses as it clears
+        // operands. Its definitions still include the dead instructions,
+        // which is exactly the unfiltered table this pass needs.
+        let uses = core::mem::replace(&mut self.uses, PgVec::new_in(self.mcx));
+        let def_inst = core::mem::replace(&mut self.def_inst, PgVec::new_in(self.mcx));
+        let rename = core::mem::replace(&mut self.rename, PgVec::new_in(m));
         let rn = |v: usize| rename.get(v).map_or(v, |r| *r as usize);
         // The instruction defining `v` in block `bi`, if `v` has one use.
         let single_def = |this: &Self, bi: usize, v: Value| -> Option<(u32, u32)> {
@@ -1927,6 +1951,7 @@ impl<'s> FnView<'s> {
             self.term_fuse[bi] = Some(fuse);
         }
         self.uses = uses;
+        self.rename = rename;
         self.def_inst = def_inst;
     }
 
@@ -2077,7 +2102,9 @@ impl<'s> FnView<'s> {
             return;
         }
         let m = self.mcx;
-        let uses = self.uses_snapshot();
+        // Folding constants marks instructions but changes no operands
+        // or aliases. The preceding pass already counted their uses.
+        let uses = core::mem::replace(&mut self.uses, PgVec::new_in(self.mcx));
         let def_inst = self.defs_snapshot(true);
         let rn = |v: usize| self.rename.get(v).map_or(v, |r| *r as usize);
         let nv = func.values.len();
@@ -2277,7 +2304,7 @@ impl<'s> FnView<'s> {
         if !rules.store_pairs() {
             return;
         }
-        let rename = copied_in(&self.rename, self.mcx);
+        let rename = core::mem::replace(&mut self.rename, PgVec::new_in(self.mcx));
         let rn = |v: usize| rename.get(v).map_or(v, |r| *r as usize);
         let nv = func.values.len();
         let is_zero = |this: &Self, v: Value| -> bool { v.index() < nv && this.const_fused[v.index()] && this.const_of[v.index()].is_some_and(|(t, b)| !t.is_float() && const_canon(t, b) == 0) };
@@ -2372,6 +2399,7 @@ impl<'s> FnView<'s> {
                 }
             }
         }
+        self.rename = rename;
         self.def_inst = def_inst;
     }
 
@@ -2393,45 +2421,66 @@ impl<'s> FnView<'s> {
         let def_inst = self.defs_snapshot(true);
         let m = self.mcx;
         let nv = func.values.len();
-        let rename = copied_in(&self.rename, m);
+        let rename = core::mem::replace(&mut self.rename, PgVec::new_in(m));
         let rn = |v: usize| rename.get(v).map_or(v, |r| *r as usize);
-        // Instruction users per value (operands of unfused instructions),
-        // as one CSR table: `users[users_begin[v]..users_begin[v + 1]]`.
-        let total = nv + self.num_slots as usize;
-        let mut users_begin = filled_in(m, 0u32, total + 1);
-        for ii in 0..self.insts.len() {
-            if self.fused[ii] {
-                continue;
-            }
-            for &v in self.inst_operands(ii as u32) {
-                users_begin[rn(v as usize) + 1] += 1;
-            }
-        }
-        for v in 0..total {
-            users_begin[v + 1] += users_begin[v];
-        }
-        let mut users = filled_in(m, 0u32, users_begin[total] as usize);
-        {
-            let mut fill = copied_in(&users_begin, m);
-            for ii in 0..self.insts.len() {
-                if self.fused[ii] {
-                    continue;
-                }
-                for &v in self.inst_operands(ii as u32) {
-                    let v = rn(v as usize);
-                    users[fill[v] as usize] = ii as u32;
-                    fill[v] += 1;
-                }
-            }
-        }
         let op_of = |view: &FnView<'s>, ii: u32| -> Option<&Op> {
             match view.insts[ii as usize] {
                 VInst::Op { block, idx } => Some(&func.blocks[block as usize].insts[idx as usize].op),
                 _ => None,
             }
         };
-        // (1) shifts into ptr_add scales.
+        // Only shifts and pointer additions need their instruction users.
+        // Classify the original live instructions before any fold. The
+        // second pass still records every operand, including in other
+        // blocks and in instructions that disqualify a fold.
+        let mut shifts = PgVec::new_in(m);
+        let mut pointers = PgVec::new_in(m);
+        let mut loads = PgVec::new_in(m);
+        let mut by_value = filled_in(m, u32::MAX, uses.len());
+        let mut ranges: PgVec<(usize, usize)> = PgVec::new_in(m);
+        let mut slots = 0usize;
         for ii in 0..self.insts.len() as u32 {
+            if self.fused[ii as usize] { continue; }
+            match op_of(self, ii) {
+                Some(Op::IntBin { op: IntBinOp::Shl, .. }) => shifts.push_hot(ii),
+                Some(Op::PtrAdd { .. }) => pointers.push_hot(ii),
+                Some(Op::Load { .. } | Op::LoadZext { .. }) => {
+                    loads.push_hot(ii);
+                    continue;
+                }
+                _ => continue,
+            }
+            let r = self.results[ii as usize];
+            if r == u32::MAX { continue; }
+            let v = rn(r as usize);
+            if by_value[v] == u32::MAX {
+                by_value[v] = ranges.len() as u32;
+                ranges.push_hot((slots, slots));
+                // Edge arguments count as uses too, but do not enter the
+                // instruction list. An incomplete range prevents fusion.
+                slots += uses[v] as usize;
+            }
+        }
+        let mut users = filled_in(m, 0u32, slots);
+        if slots != 0 {
+            for ii in 0..self.insts.len() {
+                if self.fused[ii] { continue; }
+                for &v in self.inst_operands(ii as u32) {
+                    let k = by_value[rn(v as usize)];
+                    if k != u32::MAX {
+                        let end = &mut ranges[k as usize].1;
+                        users[*end] = ii as u32;
+                        *end += 1;
+                    }
+                }
+            }
+        }
+        let readers = |v: usize| {
+            let (start, end) = ranges[by_value[v] as usize];
+            &users[start..end]
+        };
+        // (1) shifts into ptr_add scales.
+        for ii in shifts {
             if self.fused[ii as usize] {
                 continue;
             }
@@ -2446,7 +2495,7 @@ impl<'s> FnView<'s> {
                 continue;
             }
             let s = rn(s as usize);
-            let us = &users[users_begin[s] as usize..users_begin[s + 1] as usize];
+            let us = readers(s);
             if us.is_empty() || us.len() as u32 != uses[s] {
                 continue;
             }
@@ -2491,7 +2540,7 @@ impl<'s> FnView<'s> {
         // (2a) a ptr_add (no offset, scale 1 or the access size) used only
         // as the pointer of loads and stores at offset 0: every access takes
         // the register-offset form and the ptr_add goes.
-        for pa in 0..self.insts.len() as u32 {
+        for pa in pointers {
             if self.fused[pa as usize] {
                 continue;
             }
@@ -2510,7 +2559,7 @@ impl<'s> FnView<'s> {
                 continue;
             }
             let p = rn(p as usize);
-            let us = &users[users_begin[p] as usize..users_begin[p + 1] as usize];
+            let us = readers(p);
             if us.is_empty() || us.len() as u32 != uses[p] {
                 continue;
             }
@@ -2565,7 +2614,7 @@ impl<'s> FnView<'s> {
             self.ptr_add_override.remove(&pa);
         }
         // (2) ptr_add into its only load.
-        for ii in 0..self.insts.len() as u32 {
+        for ii in loads {
             if self.fused[ii as usize] {
                 continue;
             }
@@ -2622,6 +2671,7 @@ impl<'s> FnView<'s> {
             }
         }
         self.uses = uses;
+        self.rename = rename;
         self.def_inst = def_inst;
     }
 
@@ -2741,6 +2791,7 @@ impl<'s> FnView<'s> {
         let freq = copied_in(&self.block_freq, m);
         let bodies = core::mem::replace(&mut self.loops, PgVec::new_in(m));
         let mut in_loop = filled_in(m, false, nb);
+        let mut tracked = filled_in(m, false, nb);
         // D3698: per block its innermost loop (the smallest body holding it), from the same walk: the natural loops of
         // distinct headers nest or are disjoint, so a block's loops are the chain around its innermost one
         let sizes: PgVec<usize> = bodies.iter().map(|(_, body)| body.count()).collect_hot(m);
@@ -2749,6 +2800,8 @@ impl<'s> FnView<'s> {
             crate::stop_point(); // D3552: one walk of a body per loop
             for b in body.ones() {
                 in_loop[b] = true;
+                // The former mask covered the first 64 loops. Only a nonempty mask matters.
+                tracked[b] |= li < 64;
                 if innermost[b] == u32::MAX || sizes[li] < sizes[innermost[b] as usize] {
                     innermost[b] = li as u32;
                 }
@@ -2787,34 +2840,44 @@ impl<'s> FnView<'s> {
                 }
             }
         }
-        // Per value: the loops (bits of `bodies`' index, the first 64)
-        // with a block reading it.
-        let mut used_loops = filled_in(m, 0u64, nv);
-        let loops_of = |b: usize| -> u64 {
-            let mut m = 0u64;
-            for (li, (_, body)) in bodies.iter().enumerate().take(64) {
-                if body[b] {
-                    m |= 1 << li;
-                }
-            }
-            m
-        };
-        let mut blocks_using = filled_in(m, 0u32, nv);
-        let mut last_use = filled_in(m, 0u32, nv);
-        let mut mark = filled_in(m, u32::MAX, nv);
+        #[derive(Clone, Copy)]
+        struct Reads {
+            counted: u32,
+            weighted: u32,
+            last: u32,
+            blocks: u32,
+            hot: f32,
+            in_loop: bool,
+            operand: bool,
+        }
+        let mut reads = filled_in(m, Reads {
+            counted: u32::MAX, weighted: u32::MAX, last: 0, blocks: 0, hot: 0.0, in_loop: false, operand: false,
+        }, nv);
         for (bi, b) in self.blocks.iter().enumerate() {
-            let o = b.orig.unwrap_or(bi as u32);
-            // A split block runs with its edge: the source's loops.
-            let lm = b.orig.map_or(0, |o| loops_of(o as usize));
+            let bi = bi as u32;
+            let o = b.orig.unwrap_or(bi);
+            let in_mask = b.orig.is_some_and(|o| tracked[o as usize]);
+            let weighted = b.orig.is_some_and(|o| in_loop[o as usize]);
+            let count = |r: &mut Reads| {
+                r.last = r.last.max(o);
+                r.in_loop |= in_mask;
+                r.blocks += u32::from(r.counted != bi);
+                r.counted = bi;
+            };
+            let weight = |r: &mut Reads| {
+                if r.weighted != bi {
+                    r.weighted = bi;
+                    r.hot += freq[o as usize];
+                }
+            };
             for i in b.inst_begin..b.inst_end {
                 for &v in self.inst_operands(i) {
                     if (v as usize) < nv {
-                        let v = rn(v as usize);
-                        last_use[v] = last_use[v].max(o);
-                        used_loops[v] |= lm;
-                        if mark[v] != bi as u32 {
-                            mark[v] = bi as u32;
-                            blocks_using[v] += 1;
+                        let r = &mut reads[rn(v as usize)];
+                        r.operand = true;
+                        count(r);
+                        if weighted {
+                            weight(r);
                         }
                     }
                 }
@@ -2822,41 +2885,13 @@ impl<'s> FnView<'s> {
             if let Some(orig) = b.orig {
                 let o = orig as usize;
                 for &v in &arriving[arriving_begin[o] as usize..arriving_begin[o + 1] as usize] {
-                    last_use[v as usize] = last_use[v as usize].max(o as u32);
-                    used_loops[v as usize] |= lm;
-                    if mark[v as usize] != bi as u32 {
-                        mark[v as usize] = bi as u32;
-                        blocks_using[v as usize] += 1;
-                    }
+                    count(&mut reads[v as usize]);
                 }
-            }
-        }
-
-        let mut hot = filled_in(m, 0.0f32, nv);
-        let mut mark_hot = filled_in(m, u32::MAX, nv);
-        for (bi, b) in self.blocks.iter().enumerate() {
-            let Some(orig) = b.orig else { continue };
-            let o = orig as usize;
-            if !in_loop[o] {
-                continue;
-            }
-            for i in b.inst_begin..b.inst_end {
-                for &v in self.inst_operands(i) {
-                    if (v as usize) < nv {
-                        let v = rn(v as usize);
-                        if mark_hot[v] != bi as u32 {
-                            mark_hot[v] = bi as u32;
-                            hot[v] += freq[o];
+                if weighted {
+                    for e in func.blocks[o].term.edges() {
+                        for a in &e.args {
+                            weight(&mut reads[rn(a.index())]);
                         }
-                    }
-                }
-            }
-            for e in func.blocks[o].term.edges() {
-                for a in &e.args {
-                    let v = rn(a.index());
-                    if mark_hot[v] != bi as u32 {
-                        mark_hot[v] = bi as u32;
-                        hot[v] += freq[o];
                     }
                 }
             }
@@ -2911,16 +2946,6 @@ impl<'s> FnView<'s> {
             // pinned it would take their register (nine pins: the chunk
             // loop's six left the per-bit loop's seven in the frame). A slot:
             // a store at the inner loop's exit, a load at its entry, per chunk.
-            let mut inst_reads = filled_in(m, 0u32, nv);
-            for b in &self.blocks {
-                for i in b.inst_begin..b.inst_end {
-                    for &v in self.inst_operands(i) {
-                        if (v as usize) < nv {
-                            inst_reads[rn(v as usize)] += 1;
-                        }
-                    }
-                }
-            }
             // D3698: the loops headed inside a body are found from its blocks (a scan of every loop per loop)
             let of_header = loops_by_header(&bodies, nb, m);
             for (h, body) in &bodies {
@@ -2933,7 +2958,7 @@ impl<'s> FnView<'s> {
                 }
                 for &p in &func.blocks[*h].params {
                     let v = p.index();
-                    if rn(v) == v && inst_reads[v] == 0 {
+                    if rn(v) == v && !reads[v].operand {
                         slot_phi[v] = true;
                     }
                 }
@@ -2978,10 +3003,10 @@ impl<'s> FnView<'s> {
             // slot there (`definitions_in_childs`), so it is reloaded on every
             // row: nominate it with the others, by the frequency of its reads
             // (V4R-153; a pgrc2 join-and-aggregate row loop, 22 such values per row loop).
-            if d != u32::MAX && in_loop[d as usize] && hot[v] < 10.0 * freq[d as usize] {
+            if d != u32::MAX && in_loop[d as usize] && reads[v].hot < 10.0 * freq[d as usize] {
                 continue;
             }
-            let hot = hot[v];
+            let hot = reads[v].hot;
             if hot >= 1.0 {
                 invariant.push_hot((hot.min(u32::MAX as f32 / 2.0) as u32, v as u32));
             }
@@ -2992,7 +3017,7 @@ impl<'s> FnView<'s> {
             // keeps the rule (a fixed register is what carries it across
             // a join).
             let def = if d == u32::MAX { 0 } else { d };
-            let across = used_loops[v] != 0 || heads.get(heads.partition_point(|&h| h <= def)).is_some_and(|&h| h <= last_use[v]);
+            let across = reads[v].in_loop || heads.get(heads.partition_point(|&h| h <= def)).is_some_and(|&h| h <= reads[v].last);
             if !entry_param(v) && across {
                 self.no_fixed[v] = true;
             }
@@ -3009,8 +3034,8 @@ impl<'s> FnView<'s> {
         // the budget lasts: forcing a cold path's values would take the
         // registers from the hot path's.
         let mut cands: PgVec<(bool, usize, u32)> = (0..nv)
-            .filter(|&v| (header_phi[v] || blocks_using[v] >= 4) && !func.values[v].is_float() && self.const_of[v].is_none())
-            .map(|v| (header_phi[v], blocks_using[v] as usize, v as u32))
+            .filter(|&v| (header_phi[v] || reads[v].blocks >= 4) && !func.values[v].is_float() && self.const_of[v].is_none())
+            .map(|v| (header_phi[v], reads[v].blocks as usize, v as u32))
             .collect_hot(m);
         // descending; the values are distinct, so the order is the stable sort's
         cands.sort_unstable_by(|x, y| y.cmp(x));
@@ -3057,67 +3082,43 @@ impl<'s> FnView<'s> {
         let nb = func.blocks.len();
         self.preds.clear();
         resize_with_in(&mut self.preds, nb, || PgVec::new_in(m));
+        let entry = func.entry.index();
+        // The iterative DFS supplies both reachability and reverse
+        // postorder. The dominator fixed point is independent of sibling
+        // order. Build predecessor lists later in original block order.
+        let mut rpo = filled_in(m, u32::MAX, nb);
+        let mut order: PgVec<u32> = reserved_in(nb, m);
+        rpo[entry] = 0;
+        let mut st = pg_vec![in m; (entry as u32, func.blocks[entry].term.edges().enumerate())];
+        while let Some((block, edges)) = st.last_mut() {
+            if let Some((ei, edge)) = edges.next() {
+                let t = edge.target.index();
+                if t < nb && rpo[t] == u32::MAX && !self.term_const[*block as usize].is_some_and(|n| n != ei) {
+                    rpo[t] = 0;
+                    st.push_hot((t as u32, func.blocks[t].term.edges().enumerate()));
+                }
+            } else {
+                order.push_hot(*block);
+                st.pop();
+            }
+        }
         for (bi, b) in func.blocks.iter().enumerate() {
+            if rpo[bi] == u32::MAX { continue; }
             for (ei, e) in b.term.edges().enumerate() {
                 if e.target.index() < nb && !self.term_const[bi].is_some_and(|t| t != ei) {
                     self.preds[e.target.index()].push_hot(bi as u32);
                 }
             }
         }
-        // D414: only blocks the entry reaches are predecessors. A block nothing branches to (the lowerer leaves such
-        // blocks: 58-120 in the live count(DISTINCT), grouped-average and join row bodies) has the dominator set {itself}; intersected into
-        // the live block it joins, it erased the loop header from every block past the join, the back edge vanished and
-        // the whole row loop compiled as straight-line code run once (phis and invariants through stack slots, calls
-        // counted cold). Unreachable code never runs, so dropping it from every predecessor list is exact.
-        let entry = func.entry.index();
-        let mut reach = filled_in(m, false, nb);
-        let mut work = pg_vec![in m; entry];
-        reach[entry] = true;
-        while let Some(x) = work.pop() {
-            for (ei, e) in func.blocks[x].term.edges().enumerate() {
-                let t = e.target.index();
-                if t < nb && !reach[t] && !self.term_const[x].is_some_and(|c| c != ei) {
-                    reach[t] = true;
-                    work.push_hot(t);
-                }
-            }
-        }
-        for ps in self.preds.iter_mut() {
-            ps.retain(|p| reach[*p as usize]);
+        let headers = self.loop_headers(func);
+        if headers.is_empty() {
+            self.loops.clear();
+            return;
         }
         let preds = &self.preds;
-        // D1939: the immediate dominators by Cooper, Harvey and Kennedy's iteration over the reverse postorder of the
-        // reachable blocks, and `h` dominates `p` when `h` is on `p`'s idom chain. The bit-set fixpoint this replaces held
-        // a set per block (nb x nb bits, nb^2 / 64 words per pass): a fifth of a function of 8,000 compares' compile.
-        // Both answer the same relation; an unreachable block is dominated by itself alone, as before.
-        let mut succs: PgVec<PgVec<u32>> = filled_in(m, PgVec::new_in(m), nb);
-        for (b, ps) in preds.iter().enumerate() {
-            for &p in ps {
-                succs[p as usize].push_hot(b as u32);
-            }
-        }
-        let mut rpo = filled_in(m, u32::MAX, nb);
-        let mut order: PgVec<u32> = reserved_in(nb, m);
-        {
-            let mut seen = filled_in(m, false, nb);
-            let mut st: PgVec<(u32, usize)> = pg_vec![in m; (entry as u32, 0)];
-            seen[entry] = true;
-            while let Some(&mut (b, ref mut i)) = st.last_mut() {
-                if let Some(&s) = succs[b as usize].get(*i) {
-                    *i += 1;
-                    if !seen[s as usize] {
-                        seen[s as usize] = true;
-                        st.push_hot((s, 0));
-                    }
-                } else {
-                    order.push_hot(b);
-                    st.pop();
-                }
-            }
-            order.reverse();
-            for (n, &b) in order.iter().enumerate() {
-                rpo[b as usize] = n as u32;
-            }
+        order.reverse();
+        for (n, &b) in order.iter().enumerate() {
+            rpo[b as usize] = n as u32;
         }
         let mut idom = filled_in(m, u32::MAX, nb);
         idom[entry] = entry as u32;
@@ -3154,30 +3155,33 @@ impl<'s> FnView<'s> {
         // D3698: `h` dominates `p` when `h` is on `p`'s idom chain: read from the dominator tree's preorder intervals
         // (`h` encloses `p`). A walk of the chain per test was the tree's depth: a chain of loops, each header testing its
         // entry edge's source, walked from every header to the function's entry.
-        let mut kids: PgVec<PgVec<u32>> = filled_in(m, PgVec::new_in(m), nb);
-        for &b in order.iter().skip(1) {
-            if idom[b as usize] != u32::MAX {
-                kids[idom[b as usize] as usize].push_hot(b);
+        // A dominator has one parent. Use dense sibling links so a
+        // dominator chain does not allocate a vector for every child.
+        let mut first = filled_in(m, u32::MAX, nb);
+        let mut next = filled_in(m, u32::MAX, nb);
+        for &b in order.iter().skip(1).rev() {
+            let parent = idom[b as usize];
+            if parent != u32::MAX {
+                next[b as usize] = core::mem::replace(&mut first[parent as usize], b);
             }
         }
         let mut pre = filled_in(m, u32::MAX, nb);
         let mut post = filled_in(m, 0u32, nb);
         {
-            let mut clock = 0u32;
-            let mut st: PgVec<(u32, usize)> = pg_vec![in m; (entry as u32, 0)];
-            pre[entry] = clock;
-            clock += 1;
-            while let Some(&mut (b, ref mut i)) = st.last_mut() {
-                if let Some(&k) = kids[b as usize].get(*i) {
-                    *i += 1;
+            let mut clock = 1u32;
+            let mut st = pg_vec![in m; entry as u32];
+            pre[entry] = 0;
+            while let Some(&b) = st.last() {
+                let k = first[b as usize];
+                if k != u32::MAX {
+                    first[b as usize] = next[k as usize];
                     pre[k as usize] = clock;
-                    clock += 1;
-                    st.push_hot((k, 0));
+                    st.push_hot(k);
                 } else {
                     post[b as usize] = clock;
-                    clock += 1;
                     st.pop();
                 }
+                clock += 1;
             }
         }
         let dominates = |h: usize, p: usize| {
@@ -3188,7 +3192,6 @@ impl<'s> FnView<'s> {
         };
         let mut out = PgVec::new_in(m);
         let mut stack: PgVec<u32> = PgVec::new_in(m);
-        let headers = self.loop_headers(func);
         // D3698: a body's blocks are marked with its loop's stamp in one table for every loop and gathered into a bit set
         // over their own range (`Body::of`), not a table of the function's size per header
         let mut mark = filled_in(m, 0u32, nb);
@@ -3273,29 +3276,44 @@ impl<'s> FnView<'s> {
                 _ => 1.0 / n.max(1) as f32,
             }
         };
+        // Edge probabilities and the loop boundary do not change
+        // between rounds. Keep predecessor order and duplicate edges:
+        // summing a weight first would change floating point rounding.
+        let mut flow = PgVec::new_in(m);
+        let mut active = PgVec::new_in(m);
+        for (b, &li) in innermost.iter().enumerate() {
+            let Some(li) = li else { continue };
+            let header = bodies[li].0 == b;
+            for &pred in &self.preds[b] {
+                let pi = pred as usize;
+                if in_range(li, pi) == header { continue; }
+                match &func.blocks[pi].term {
+                    Terminator::Br(_) => flow.push_hot((pi, 1.0f32, 1usize)),
+                    Terminator::CondBr { then_edge, else_edge, .. } => {
+                        if then_edge.target.index() == b { flow.push_hot((pi, weight(pi, 0, b), 1)); }
+                        if else_edge.target.index() == b { flow.push_hot((pi, weight(pi, 1, b), 1)); }
+                    }
+                    Terminator::Switch { cases, .. } => {
+                        // Keep linear space when many arms have one target.
+                        let count = func.blocks[pi].term.edges().filter(|e| e.target.index() == b).count();
+                        flow.push_hot((pi, 1.0 / (cases.len() + 1) as f32, count));
+                    }
+                    _ => {}
+                }
+            }
+            active.push_hot((b, flow.len(), header));
+        }
         for _ in 0..8 {
             let mut changed = false;
-            for b in 0..nb {
-                let Some(li) = innermost[b] else { continue };
-                let h = bodies[li].0;
+            let mut from = 0;
+            for &(b, end, header) in &active {
                 let mut sum = 0.0f32;
-                for &pi in &self.preds[b] {
-                    let pi = pi as usize;
-                    for (ei, e) in func.blocks[pi].term.edges().enumerate() {
-                        if e.target.index() != b {
-                            continue;
-                        }
-                        // The header counts its entries (the back edges are
-                        // the loop's own), a body block its in-range
-                        // predecessors (a nested loop's exit carries 1/100
-                        // of its scaled frequency: the outer's again).
-                        let counts = if b == h { !in_range(li, pi) } else { in_range(li, pi) };
-                        if counts {
-                            sum += freq[pi] * weight(pi, ei, b);
-                        }
-                    }
+                for &(pi, w, count) in &flow[from..end] {
+                    let f = freq[pi] * w;
+                    for _ in 0..count { sum += f; }
                 }
-                let f = if b == h { sum * 100.0 } else { sum };
+                from = end;
+                let f = if header { sum * 100.0 } else { sum };
                 let f = f.max(0.001);
                 if (f - freq[b]).abs() > freq[b] * 1e-3 {
                     freq[b] = f;
