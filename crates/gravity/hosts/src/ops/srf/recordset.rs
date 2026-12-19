@@ -160,7 +160,7 @@ pub fn fetch(
     let blank = || Row { values: [0; MAX_COLS], nulls: [1; MAX_COLS] };
     if n == 1 {
         let mut row = blank();
-        super::store::projected_rows(ps, scan, params, env, &attrs[..len], &types[..len], core::slice::from_mut(&mut row))?;
+        projected_rows(ps, scan, params, env, &attrs[..len], &types[..len], core::slice::from_mut(&mut row))?;
         return Ok(Some(Fetch::One(row)));
     }
     // Include resjunk sort keys in the private tail, never in the SPI descriptor.
@@ -194,10 +194,120 @@ pub fn fetch(
     }
     let mut rows = mcx::std_vec_with_capacity("gravity_hosts", n)?; // alloc: Exec
     rows.resize_with(n, blank);
-    super::store::projected_rows(ps, scan, params, env, &attrs[..len + k], &types[..len + k], &mut rows)?;
+    projected_rows(ps, scan, params, env, &attrs[..len + k], &types[..len + k], &mut rows)?;
     cancelpoll::interrupts::check()?;
     order(&mut rows, len, sort.sortOperators, sort.nullsFirst);
     Ok(Some(Fetch::Few(rows)))
+}
+
+// supported_projection has limited these expressions to columns and
+// searched integer cases over strict built-in comparisons.
+fn field(
+    mcx: mcx::Mcx<'_>, expr: Node<'_>, values: &[datum::Datum], nulls: &[bool],
+) -> types_error::PgResult<(u64, u8)> {
+    if let Some(v) = expr.as_var() {
+        let i = v.varattno as usize - 1;
+        return Ok((values[i].as_u64(), u8::from(nulls[i])));
+    }
+    let case = expr.as_case_expr().expect("checked case");
+    let mut result = case.defresult.expect("checked default");
+    for arm in case.args.iter() {
+        let w = arm.as_case_when().expect("checked arm");
+        let op = w.expr.and_then(|e| e.as_op_expr()).expect("checked comparison");
+        let i = op.args.nth(0).as_var().expect("checked column").varattno as usize - 1;
+        let rhs = op.args.nth(1).as_const().expect("checked constant");
+        if nulls[i] || rhs.constisnull { continue; }
+        let mut f = fmgr_core::fmgr_info(op.opfuncid)?;
+        if fmgr_core::function_call2_coll_in(&mut f, 0, mcx, values[i], rhs.constvalue)?.as_u64() != 0 {
+            result = w.result.expect("checked result");
+            break;
+        }
+    }
+    let c = result.as_const().expect("checked integer");
+    Ok((c.constvalue.as_u64(), u8::from(c.constisnull)))
+}
+
+fn typed_case(expr: Node<'_>) -> bool {
+    let integer = |x: Option<Node<'_>>| x.and_then(|e| e.as_const()).is_some_and(|c|
+        c.consttype == INT4OID && c.constbyval && c.constlen == 4);
+    let Some(case) = expr.as_case_expr() else { return expr.as_var().is_some() };
+    integer(case.defresult) && case.args.iter().all(|a| {
+        let Some(w) = a.as_case_when() else { return false };
+        let Some(op) = w.expr.and_then(|e| e.as_op_expr()) else { return false };
+        let Some(v) = op.args.nth(0).as_var() else { return false };
+        let Some(c) = op.args.nth(1).as_const() else { return false };
+        integer(w.result) && c.constbyval && op.opresulttype == types_core::BOOLOID
+            && matches!((op.opfuncid, v.vartype, c.consttype),
+                (65 | 66 | 144 | 147 | 149 | 150, INT4OID, INT4OID)
+                | (467..=472, INT8OID, INT8OID)
+                | (474..=479, INT8OID, INT4OID)
+                | (852..=857, INT4OID, INT8OID)
+                | (1152..=1157, TIMESTAMPTZOID, TIMESTAMPTZOID))
+    })
+}
+
+fn projected_rows(
+    ps: &'static PlannedStmt<'static>, plan: Node<'static>, args: ParamListHandle,
+    env: types_portal::QueryEnvHandle, attrs: &[usize], types: &[u32], rows: &mut [Row],
+) -> types_error::PgResult<()> {
+    let normal = |rows: &mut [Row]| super::store::projected_rows(ps, plan, args, env, attrs, types, rows);
+    let scan = plan.as_function_scan().expect("checked scan");
+    let rt = scan.functions.nth(0).as_range_tbl_function().expect("checked function");
+    let n = rt.funccoltypes.len();
+    let targets = &scan.scan.plan.targetlist;
+    if n > MAX_COLS || rt.funccolnames.len() != n || rt.funccoltypmods.len() != n
+        || rt.funccolcollations.len() != n || !targets.iter().all(|t| {
+            t.as_target_entry().is_some_and(|te| typed_case(te.expr))
+        })
+    {
+        return normal(rows);
+    }
+    for (&i, &ty) in attrs.iter().zip(types) {
+        let expr = targets.nth(i).as_target_entry().expect("checked field").expr;
+        if expr.as_var().map_or(INT4OID, |v| v.vartype) != ty {
+            return normal(rows);
+        }
+    }
+    let mut names = [""; MAX_COLS];
+    for (i, name) in rt.funccolnames.iter().enumerate() {
+        let Some(s) = name.as_string() else { return normal(rows) };
+        names[i] = s.sval;
+    }
+    let func = rt.funcexpr.and_then(|e| e.as_func_expr()).expect("checked function");
+    let input = func.args.nth(0).as_param().expect("checked parameter");
+    let Some(slot) = params::slot(args, input.paramid) else { return normal(rows) };
+    if slot.isnull || slot.ptype != JSONBOID { return normal(rows); }
+    let cx = gravity_driver::mem::root::Root::new("GravitySrfScan");
+    let mcx = cx.mcx();
+    // Replay FunctionScan's gates in init order, including every arm
+    // even if its key will never be evaluated.
+    execexpr::recheck_execute_acls(mcx, &[JSONB_TO_RECORDSET])?;
+    let mut td = tupdesc::BuildDescFromLists(mcx, &names[..n], rt.funccoltypes.as_slice(),
+        rt.funccoltypmods.as_slice(), rt.funccolcollations.as_slice())?;
+    typcache::assign_record_type_typmod(&mut td)?;
+    for target in targets.iter() {
+        let expr = target.as_target_entry().expect("checked target").expr;
+        if let Some(c) = expr.as_case_expr() {
+            for arm in c.args.iter() {
+                let op = arm.as_case_when().and_then(|w| w.expr).and_then(|e| e.as_op_expr()).expect("checked arm");
+                execexpr::recheck_execute_acls(mcx, &[op.opfuncid])?;
+            }
+        }
+    }
+    // The original SRF materializes the entire input before projecting
+    // its first row. A conversion error in a later object must still win.
+    let mut material = [([datum::Datum::null(); MAX_COLS], [true; MAX_COLS]); MAX_ROWS];
+    let material = &mut material[..rows.len()];
+    cancelpoll::interrupts::check()?;
+    super::raw::jsonb_rows(mcx, slot.value, &td, material)?;
+    for (row, (values, nulls)) in rows.iter_mut().zip(material.iter()) {
+        cancelpoll::interrupts::check()?;
+        for (j, &index) in attrs.iter().enumerate() {
+            let expr = targets.nth(index).as_target_entry().expect("checked field").expr;
+            (row.values[j], row.nulls[j]) = field(mcx, expr, values, nulls)?;
+        }
+    }
+    Ok(())
 }
 
 /// As in pg_qsort for n < 7, only exchange strictly inverted pairs.

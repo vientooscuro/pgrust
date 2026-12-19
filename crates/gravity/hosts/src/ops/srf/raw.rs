@@ -210,6 +210,20 @@ pub(super) fn small_jsonb_array(value: datum::Datum) -> Option<usize> {
     }
 }
 
+/// Keep the aligned image (including an unpacked short varlena) inside
+/// the fetch. The returned built-in values contain no borrowed data.
+pub(super) fn jsonb_rows<const N: usize>(
+    mcx: Mcx<'_>,
+    value: datum::Datum,
+    desc: &types_tuple::TupleDescData<'_>,
+    rows: &mut [([datum::Datum; N], [bool; N])],
+) -> PgResult<()> {
+    // SAFETY: the checked non-null jsonb parameter is pinned for the entire
+    // fetch. Its scratch context ends before that parameter can change.
+    let image = unsafe { adt_jsonb::builtins::jsonb_payload_from_datum(mcx, value)? };
+    adt_jsonb::populate::jsonb_to_recordset_rows(mcx, image.as_bytes(), desc, rows)
+}
+
 /// Borrow the live parameter's non-null, one-dimensional composite elements.
 /// Both a flat image and any expanded elements remain owned by the SPI parameter.
 pub(super) fn composites(value: datum::Datum, element: u32, output: &mut [datum::Datum]) -> Option<usize> {

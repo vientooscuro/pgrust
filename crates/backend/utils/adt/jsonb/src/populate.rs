@@ -1982,3 +1982,34 @@ pub fn fc_json_to_recordset(
     let flinfo = require_flinfo(flinfo, "json_to_recordset");
     populate_recordset_worker(flinfo, fcinfo, "json_to_recordset", true, false)
 }
+
+/// Materialize the by-value fields of a bounded jsonb_to_recordset into
+/// caller-provided slots. Convert every column in declaration order, even
+/// columns the receiver will not project. Reuse the ordinary input routines.
+pub fn jsonb_to_recordset_rows<const N: usize>(
+    mcx: Mcx<'_>,
+    payload: &[u8],
+    desc: &TupleDescData<'_>,
+    rows: &mut [([Datum; N], [bool; N])],
+) -> PgResult<()> {
+    if container_is_scalar(payload) || !container_is_array(payload) {
+        return Err(cannot_call_on("jsonb_to_recordset", "a non-array"));
+    }
+    if desc.natts as usize > N || container_size(payload) as usize != rows.len()
+        || desc.attrs.iter().any(|a| !a.attbyval || a.attisdropped)
+    {
+        return Err(Box::new(PgError::error("jsonb_to_recordset slot shape mismatch")
+            .with_sqlstate(ERRCODE_DATATYPE_MISMATCH)));
+    }
+    let mut io = None;
+    for (i, (values, nulls)) in rows.iter_mut().enumerate() {
+        let obj = match crate::container::get_ith_value(payload, i as u32) {
+            Some(JsonbItem::Binary(c)) if container_is_object(c) => JsObject::Jsonb(Some(c)),
+            _ => return Err(Box::new(PgError::error(
+                "argument of jsonb_to_recordset must be an array of objects",
+            ).with_sqlstate(ERRCODE_INVALID_PARAMETER_VALUE))),
+        };
+        populate_record(desc, &mut io, mcx, None, mcx, &obj, None, values, nulls)?;
+    }
+    Ok(())
+}

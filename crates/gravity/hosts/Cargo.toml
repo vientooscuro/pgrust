@@ -10,6 +10,7 @@ name = "gravity_hosts"
 path = "src/lib.rs"
 
 [dependencies]
+adt_jsonb = { path = "../../backend/utils/adt/jsonb" }
 adt_timestamp = { path = "../../backend/utils/adt/adt_timestamp" }
 adt_datetime = { path = "../../backend/utils/adt/adt_datetime" }
 # D3887: the abort poll of host loops and the poll-gap probe.
@@ -171,7 +172,6 @@ pg_locale = { path = "../../backend/utils/adt/pg_locale" }
 guc_tables = { path = "../../backend/utils/misc/guc_tables" }
 mbutils = { path = "../../backend/utils/mb/mbutils" }
 indexcmds_seams = { path = "../../backend/commands/indexcmds_seams" }
-adt_jsonb = { path = "../../backend/utils/adt/jsonb" }
 postgres_seams = { path = "../../backend/tcop/postgres_seams" }
 wchar = { path = "../../common/wchar" }
 memchr = "2"
