@@ -45,6 +45,11 @@ fn stub_planner<'a, 'mcx>(
             resconstantqual: None,
         },
     )?;
+    let tree = if _query_string == LOOKUP_SQL {
+        lookup_fixture(mcx, _bound_params)?
+    } else {
+        tree
+    };
     let mut relation_oids = types_nodes::list::OidList::nil();
     relation_oids.lappend(mcx, TEST_RELID)?;
     // The generic plan carries a PROCOID PlanInvalItem the way setrefs records
@@ -1191,4 +1196,167 @@ fn saved_list_and_plan_pins_track_drops_in_any_order() {
     DropCachedPlan(hs[1]);
     DropCachedPlan(hs[2]);
     with_cache(|pc| assert!(pc.saved_plan_list.is_empty()));
+}
+
+const LOOKUP_SQL: &str = "select wrap((select sum(v) from input where k = $1))";
+
+fn lookup_fixture<'m>(m: mcx::Mcx<'m>, params: ParamListHandle) -> PgResult<Node<'m>> {
+    use types_nodes::list::NodeList;
+    use types_nodes::plannodes::{Agg, IndexScan};
+    use types_nodes::primnodes::{Aggref, FuncExpr, OpExpr, Param, ParamKind, Var, INDEX_VAR, OUTER_VAR};
+
+    fn target<'a>(m: mcx::Mcx<'a>, expr: Node<'a>) -> PgResult<Node<'a>> {
+        Node::mk(m, TargetEntry {
+            expr, resno: 1, resname: None, ressortgroupref: 0, resorigtbl: 0, resorigcol: 0, resjunk: false,
+        })
+    }
+
+    let key = types_portal::params::slot(params, 1);
+    let lhs = Node::mk(m, Var { varno: INDEX_VAR, varattno: 1, vartype: INT4OID, ..Var::default() })?;
+    let rhs = match key {
+        Some(k) => Node::mk(m, Const {
+            consttype: INT4OID, consttypmod: -1, constcollid: 0, constlen: 4, constvalue: k.value,
+            constisnull: false, constbyval: true, location: -1,
+        })?,
+        None => Node::mk(m, Param {
+            paramkind: ParamKind::PARAM_EXTERN, paramid: 1, paramtype: INT4OID, ..Param::default()
+        })?,
+    };
+    let eq = Node::mk(m, OpExpr {
+        opno: 96, opfuncid: 65, opresulttype: types_core::BOOLOID,
+        args: NodeList::make2(m, lhs, rhs)?, ..OpExpr::default()
+    })?;
+    let mut scan = IndexScan::default();
+    scan.indexid = 50004;
+    scan.scan.scanrelid = 1;
+    scan.scan.plan.plan_rows = match key.map(|k| k.value.as_i32()) {
+        Some(-1) => 1.0,
+        Some(-9) => 100.0,
+        _ => 2.0,
+    };
+    scan.indexqual = NodeList::make1(m, eq)?;
+    let ag = Node::mk(m, Aggref { aggfnoid: 2108, aggtype: types_core::INT8OID, ..Aggref::default() })?;
+    let mut agg = Agg::default();
+    agg.plan.lefttree = Some(Node::mk(m, scan)?);
+    agg.plan.targetlist = NodeList::make1(m, target(m, ag)?)?;
+    let row = Node::mk(m, Var {
+        varno: OUTER_VAR, varattno: 1, vartype: types_core::INT8OID, ..Var::default()
+    })?;
+    let call = Node::mk(m, FuncExpr {
+        funcid: 50005, funcresulttype: INT4OID, args: NodeList::make1(m, row)?, ..FuncExpr::default()
+    })?;
+    Node::mk(m, ResultPlan {
+        plan: Plan {
+            total_cost: PLANNER_COST.with(Cell::get), lefttree: Some(Node::mk(m, agg)?),
+            targetlist: NodeList::make1(m, target(m, call)?)?, ..Plan::default()
+        },
+        resconstantqual: None,
+    })
+}
+
+fn lookup_source(argc: usize) -> CachedPlanSourceHandle {
+    let raw = select_raw(test_mcx());
+    let h = CreateCachedPlan(Some(&raw), LOOKUP_SQL, CommandTag::SELECT).unwrap();
+    let m = SourceQueryMcx(h);
+    let mut list = PgVec::new_in(m);
+    let mut q = select_query(m, true);
+    q.hasSubLinks = true;
+    list.push(q);
+    CompleteCachedPlan(h, list, &vec![INT4OID; argc], types_portal::CURSOR_OPT_NO_SCROLL, true).unwrap();
+    SaveCachedPlan(h).unwrap();
+    h
+}
+
+fn lookup_call(h: CachedPlanSourceHandle, key: i32, argc: usize) -> (CachedPlanHandle, bool, bool) {
+    use types_portal::params;
+    let slots = vec![params::ParamExternData {
+        value: datum::Datum::from_i32(key), isnull: false, pflags: params::PARAM_FLAG_CONST, ptype: INT4OID,
+    }; argc];
+    // SAFETY: all datums are by value, and slots stay in scope through free.
+    let params = unsafe { params::register_pl_owned(&slots) };
+    let result = GetFunctionPlan(h, params);
+    params::free(params);
+    let plan = result.unwrap();
+    let proof = with_plan(plan, |p| p.function_lookup);
+    let generic = CachedPlanIsSourceGeneric(plan);
+    ReleaseCachedPlan(plan);
+    (plan, proof, generic)
+}
+
+#[test]
+fn function_lookup_requires_one_changed_binding_and_rechecks_invalidation() {
+    install();
+    InitPlanCache().unwrap();
+    push_snapshot();
+    let h = lookup_source(1);
+    let first = lookup_call(h, 1, 1);
+    assert_eq!(first, (first.0, false, false));
+    assert_eq!(lookup_call(h, 1, 1), first);
+    let next = lookup_call(h, 2, 1);
+    assert_eq!(next, (next.0, true, true));
+    assert_eq!(lookup_call(h, 3, 1), next);
+    assert_eq!(CachedPlanCounts(h), (2, 1));
+    assert_eq!(PLANNER_CALLS.with(Cell::get), 2);
+
+    inval::invalidate::CallSyscacheCallbacks(PROCOID, TEST_FUNC_HASH).unwrap();
+    assert!(CachedPlanIsValid(h));
+    let fresh = lookup_call(h, 3, 1);
+    assert_ne!(fresh.0, next.0);
+    assert_eq!(fresh, (fresh.0, false, false));
+    assert_eq!(lookup_call(h, 3, 1), fresh);
+    assert_eq!(CachedPlanCounts(h), (2, 2));
+    assert_eq!(PLANNER_CALLS.with(Cell::get), 3);
+    assert_eq!(with_source(h, |s| s.live_plans), 1);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn function_lookup_cannot_inherit_a_forced_generic() {
+    install();
+    push_snapshot();
+    let h = lookup_source(1);
+    lookup_call(h, 1, 1);
+    PLAN_CACHE_MODE_VAR.with(|v| v.set(guc_tables::consts::PLAN_CACHE_MODE_FORCE_GENERIC_PLAN));
+    let forced = lookup_call(h, 2, 1);
+    PLAN_CACHE_MODE_VAR.with(|v| v.set(guc_tables::consts::PLAN_CACHE_MODE_AUTO));
+    assert_eq!(forced, (forced.0, false, true));
+    let next = lookup_call(h, 3, 1);
+    assert_eq!(next, (next.0, false, false));
+    assert_eq!(lookup_call(h, 3, 1), next);
+    assert_eq!(CachedPlanCounts(h), (1, 2));
+    assert_eq!(PLANNER_CALLS.with(Cell::get), 3);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn function_lookup_rejected_skew_keeps_second_key() {
+    install();
+    push_snapshot();
+    for first in [-1, -9] {
+        let calls = PLANNER_CALLS.with(Cell::get);
+        let h = lookup_source(1);
+        lookup_call(h, first, 1);
+        let second = lookup_call(h, 2, 1);
+        assert_eq!(second, (second.0, false, false));
+        assert_eq!(lookup_call(h, 2, 1), second);
+        assert_eq!(PLANNER_CALLS.with(Cell::get) - calls, 3);
+        assert_eq!(CachedPlanCounts(h), (0, 2));
+        assert_eq!(with_source(h, |s| s.live_plans), 1);
+        DropCachedPlan(h);
+    }
+}
+
+#[test]
+fn function_lookup_key_width_boundary() {
+    install();
+    push_snapshot();
+    for argc in [64, 65] {
+        let h = lookup_source(argc);
+        lookup_call(h, 1, argc);
+        let next = lookup_call(h, 2, argc);
+        assert_eq!(next, (next.0, argc == 64, argc == 64));
+        assert_eq!(CachedPlanCounts(h), if argc == 64 { (1, 1) } else { (0, 2) });
+        assert_eq!(with_source(h, |s| s.live_plans), if argc == 64 { 1 } else { 0 });
+        DropCachedPlan(h);
+    }
 }
