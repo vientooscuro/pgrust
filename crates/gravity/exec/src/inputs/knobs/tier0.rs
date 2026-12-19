@@ -1083,7 +1083,7 @@ pub(crate) fn page_price(
         return Some(gravity_backend::PagePrice::Sites(sites));
     }
     if pstmt.commandType != types_nodes::CmdType::CMD_SELECT || pstmt.hasModifyingCTE
-        || !pstmt.rowMarks.is_nil() || pstmt.subplans.is_nil()
+        || !pstmt.rowMarks.is_nil()
         || super::width::forced_width().is_some()
     {
         return None;
@@ -1109,6 +1109,7 @@ struct FormNode {
     scan: Option<u32>,
     charged: bool,
     catalog: CatalogUse,
+    hash_build: bool,
     extra: bool,
     opens: Option<(u64, bool)>,
 }
@@ -1135,7 +1136,7 @@ fn form_bitmap(n: Node<'_>, times: u64, out: &mut Vec<FormNode>) -> Option<u64> 
     // The bitmap tree has a single heap source. Its index and boolean
     // nodes appear in that pipeline's node_ops, with their own plan ids.
     let rows = read.checked_mul(2)?.checked_mul(times)?;
-    out.push(FormNode { id: n.as_plan()?.plan_node_id, rows, scan: None, charged: false, catalog: CatalogUse::Other, extra: false, opens: None }); // alloc: Cold
+    out.push(FormNode { id: n.as_plan()?.plan_node_id, rows, scan: None, charged: false, catalog: CatalogUse::Other, hash_build: false, extra: false, opens: None }); // alloc: Cold
     Some(read)
 }
 
@@ -1168,6 +1169,62 @@ impl<'p> Walk<'_, 'p, '_> {
             }
             n = p.lefttree?;
         }
+    }
+
+
+    // A right join with a unique outer key can emit at most one
+    // match per preserved tuple, including in the unmatched drain.
+    // A unique inner alone says nothing about outer duplicates.
+    fn page_join(&self, n: Node<'p>, facts: &impl gravity_decompose::catalog::Facts) -> Option<u64> {
+        use gravity_decompose::catalog::KeyBind;
+        use types_nodes::{jointype::JoinType, primnodes::{INNER_VAR, OUTER_VAR}};
+        let j = join_of(n)?;
+        let (l, r) = (j.plan.lefttree?, j.plan.righttree?);
+        let merge = n.as_merge_join();
+        let keys = if let Some(h) = n.as_hash_join() {
+            r.as_hash()?;
+            &h.hashclauses
+        } else {
+            &merge?.mergeclauses
+        };
+        if keys.len() != 1 { return None; }
+        let probe = form_rows(l)?;
+        let build = form_rows(r)?;
+        let pairs = match j.jointype {
+            JoinType::JOIN_INNER | JoinType::JOIN_LEFT if j.inner_unique => probe,
+            JoinType::JOIN_RIGHT => {
+                let op = keys.nth(0).as_op_expr()?;
+                if op.opno != 96 || op.inputcollid != 0 || op.args.len() != 2 { return None; }
+                let a = op.args.nth(0).as_var()?;
+                let b = op.args.nth(1).as_var()?;
+                if a.varno != OUTER_VAR || b.varno != INNER_VAR
+                    || [a, b].iter().any(|v| v.varlevelsup != 0 || v.varattno <= 0 || v.vartype != types_core::INT4OID)
+                {
+                    return None;
+                }
+                let scan = l.as_seq_scan().map(|v| &v.scan).or_else(|| l.as_index_scan().map(|v| &v.scan))?;
+                let col = scan.plan.targetlist.iter().filter_map(|x| x.as_target_entry()).find(|x| x.resno == a.varattno)?;
+                let key = col.expr.as_var()?;
+                if key.varno as u32 != scan.scanrelid || key.varlevelsup != 0 || key.varattno <= 0
+                    || key.vartype != types_core::INT4OID { return None; }
+                let i = (scan.scanrelid as usize).checked_sub(1)?;
+                if i >= self.pstmt.rtable.len() { return None; }
+                let relid = self.pstmt.rtable.nth(i).as_range_tbl_entry()?.relid;
+                let eq = KeyBind { col: 0, opno: op.opno, collid: op.inputcollid, nullable: false };
+                let mut unique = false;
+                facts.indexes_of(relid, &mut |idx| {
+                    if !unique && idx.unique && idx.immediate && !idx.partial && idx.keys() == [key.varattno] {
+                        unique = facts.unique_bound(idx.indexid, &[eq], false);
+                    }
+                });
+                if !unique { return None; }
+                build
+            }
+            _ => return None,
+        };
+        // The hash build and probe have separate entries. A merge
+        // advances both inputs in its probe entry.
+        if merge.is_some() { probe.checked_add(build) } else { Some(pairs) }
     }
 
     fn form_work(
@@ -1232,6 +1289,12 @@ impl<'p> Walk<'_, 'p, '_> {
             let child = s.subplan?;
             rows = rows.max(form_rows(child)?);
             self.form_work(child, times, facts, out, cells, direct)?;
+        } else if !cells && direct && times == 1 && self.pstmt.subplans.is_nil()
+            && (n.as_hash_join().is_some() || n.as_merge_join().is_some())
+        {
+            rows = rows.max(self.page_join(n, facts)?);
+            self.form_work(p.lefttree?, times, facts, out, cells, direct)?;
+            self.form_work(p.righttree?, times, facts, out, cells, direct)?;
         } else if let Some(j) = n.as_hash_join().filter(|_| cells) {
             let (l, r) = (p.lefttree?, p.righttree?);
             if j.join.jointype != JOIN_INNER || r.as_hash().is_none() || form_rows(r)? > 1 {
@@ -1243,6 +1306,8 @@ impl<'p> Walk<'_, 'p, '_> {
         } else if let Some(j) = n.as_nest_loop() {
             if !matches!(j.join.jointype, JOIN_LEFT | JOIN_INNER)
                 && !(cells && j.join.jointype == types_nodes::jointype::JoinType::JOIN_SEMI)
+                && !(self.pstmt.subplans.is_nil() && matches!(j.join.jointype,
+                    types_nodes::jointype::JoinType::JOIN_SEMI | types_nodes::jointype::JoinType::JOIN_ANTI))
             {
                 return None;
             }
@@ -1253,7 +1318,7 @@ impl<'p> Walk<'_, 'p, '_> {
                 opens = Some((rows.max(outer.checked_mul(form_rows(r)?)?), true));
             }
             self.form_work(l, times, facts, out, cells, direct)?;
-            self.form_work(r, times.checked_mul(outer)?, facts, out, cells, direct)?;
+            self.form_work(r, times.checked_mul(outer)?, facts, out, cells, cells && direct)?;
             // map_catalog can turn an immediate unique dimension
             // under a Nest into a separate build and a hash probe. Keep
             // the full physical scan, even when it has a residual filter.
@@ -1286,7 +1351,10 @@ impl<'p> Walk<'_, 'p, '_> {
                 self.form_work(l, times, facts, out, cells, direct)?;
             }
         } else if n.as_sort().is_some() || n.as_group().is_some()
-            || cells && (n.as_hash().is_some() || n.as_unique().is_some())
+            // Price the whole child on every rescan, even if the spool can rewind.
+            || self.pstmt.subplans.is_nil() && n.as_material().is_some()
+            || (cells || direct && self.pstmt.subplans.is_nil()) && n.as_hash().is_some()
+            || cells && n.as_unique().is_some()
             || n.as_limit().is_some() || n.as_window_agg().is_some()
             || n.as_agg().is_some_and(|a| a.groupingSets.is_nil())
         {
@@ -1302,7 +1370,7 @@ impl<'p> Walk<'_, 'p, '_> {
         if rows == u64::MAX {
             return None;
         }
-        out.push(FormNode { id: p.plan_node_id, rows, scan, charged: false, catalog: CatalogUse::Other, extra, opens }); // alloc: Cold
+        out.push(FormNode { id: p.plan_node_id, rows, scan, charged: false, catalog: CatalogUse::Other, hash_build: n.as_hash().is_some(), extra, opens }); // alloc: Cold
         Some(())
     }
 
@@ -1315,26 +1383,47 @@ impl<'p> Walk<'_, 'p, '_> {
             && self.pstmt.planTree?.as_result().is_some_and(|r|
                 r.plan.lefttree.is_none() && r.plan.righttree.is_none())
             && graph.init_plans.iter().any(|s| s.slot.is_some());
+        // A terminal descriptor may replace its row estimate and lose
+        // rows_of. With a single source, entry and pipeline the mapping
+        // is unambiguous. Account for both the graph and the new estimate.
+        let sole = self.pstmt.subplans.is_nil() && pipes.len() == 1;
         if pipes.len() != lowered.funcs.len() || !cells && lowered.funcs.len() != lowered.ir.funcs.len()
             || graph.pipelines.len() != pipes.len()
             || !graph.refills.is_empty() || !graph.unions.is_empty()
             || pipes.iter().enumerate().any(|(i, p)| p.post || p.pass_of != u16::MAX
-                || p.rows_of as usize != i
-                || p.source_of != u16::MAX && p.source_of != p.rows_of
-                || p.build_of != u16::MAX && p.build_of != p.rows_of)
+                || p.rows_of as usize != i && !(sole && p.rows_of == u16::MAX)
+                || p.source_of != u16::MAX && p.source_of as usize != i
+                || p.build_of != u16::MAX && p.build_of as usize != i)
         {
             return None;
         }
         let facts = gravity_hosts::facts::RelcacheFacts::new(self.mcx);
         let mut owners = Vec::new(); // alloc: Cold
-        self.form_driver(self.pstmt.planTree?, &facts, &mut owners)?;
+        if self.pstmt.subplans.is_nil() {
+            use gravity_decompose::ops::{limit_bounds, page_rows};
+            use types_nodes::nodes_enums::LimitOption;
+            // A bounded page without reruns needs no scalar driver.
+            // Charge the reads under the limit, including bitmap arms
+            // and every restart of the inner side of a nested loop.
+            let lim = self.pstmt.planTree?.as_limit()?;
+            let (count, offset) = limit_bounds(lim);
+            if !graph.init_plans.is_empty()
+                || page_rows(count, offset, lim.limitOption != LimitOption::LIMIT_OPTION_COUNT)? > 64
+            { return None; }
+            if !graph.reruns.is_empty() {
+                self.form_driver(self.pstmt.planTree?, &facts, &mut owners)?;
+            }
+        } else {
+            self.form_driver(self.pstmt.planTree?, &facts, &mut owners)?;
+        }
+        let mut reopened = Vec::new(); // alloc: Cold
         if !cells && !graph.reruns.is_empty() {
             // Only a Nest on the main scalar driver or a row sublink
             // attached to that same spine can reopen a priced entry.
             // No repeat under an inner branch, another subplan, a join
             // qual or an aggregate. Charge kept entries as ordinary ones.
             owners.sort_unstable_by_key(|&(id, _)| id);
-            let mut assigned = vec![false; pipes.len()]; // alloc: Cold
+            reopened.resize(pipes.len(), false);
             for set in graph.reruns.iter() {
                 let i = owners.binary_search_by_key(&set.node_id, |&(id, _)| id).ok()?;
                 let sub = usize::try_from(set.plan_id).ok()?;
@@ -1342,7 +1431,7 @@ impl<'p> Walk<'_, 'p, '_> {
                     return None;
                 }
                 for &id in set.pipelines.iter() {
-                    if core::mem::replace(assigned.get_mut(usize::from(id))?, true) {
+                    if core::mem::replace(reopened.get_mut(usize::from(id))?, true) {
                         return None;
                     }
                 }
@@ -1350,7 +1439,7 @@ impl<'p> Walk<'_, 'p, '_> {
         }
         let mut nodes = Vec::new(); // alloc: Cold
         let root = self.pstmt.planTree?;
-        self.form_work(root, 1, &facts, &mut nodes, cells, true)?;
+        self.form_work(root, 1, &facts, &mut nodes, cells, cells || graph.reruns.is_empty())?;
         let mut once = Vec::new(); // alloc: Cold
         if cells {
             once.resize(self.pstmt.subplans.len(), false);
@@ -1387,9 +1476,11 @@ impl<'p> Walk<'_, 'p, '_> {
             }
         }
         let mut visits = Vec::with_capacity(pipes.len()); // alloc: Cold
-        for p in pipes.iter() {
-            let q = graph.pipelines.get(p.rows_of as usize)?;
-            let factor = if cells { counts[p.rows_of as usize] } else { 1 };
+        for (i, p) in pipes.iter().enumerate() {
+            let q = graph.pipelines.get(i)?;
+            // The initial pass and one reopen by a single-row driver.
+            let factor = if cells { counts[i] }
+                else if self.pstmt.subplans.is_nil() && reopened.get(i) == Some(&true) { 2 } else { 1 };
             let visits_here = form_pipeline(q, &mut nodes, cells)?.max(p.predicted_rows).max(p.build_rows).checked_mul(factor)?;
             visits.push(visits_here); // alloc: Cold
         }
@@ -1406,8 +1497,11 @@ fn form_pipeline(q: &gravity_decompose::PipelineNode<'_>, nodes: &mut [FormNode]
     let lookup = |id: i32| nodes.binary_search_by_key(&id, |x| x.id).ok();
     let found = lookup(q.node_id);
     let mut rows = q.desc.predicted_rows.max(q.desc.build_rows).max(1);
+    let mut builds_hash = false;
     for n in q.node_ops.iter() {
-        rows = rows.max(nodes[lookup(n.node_id)?].rows);
+        let at = &nodes[lookup(n.node_id)?];
+        builds_hash |= at.hash_build;
+        rows = rows.max(at.rows);
     }
     if let Some(id) = found { rows = rows.max(nodes[id].rows); }
     match &q.source {
@@ -1443,6 +1537,8 @@ fn form_pipeline(q: &gravity_decompose::PipelineNode<'_>, nodes: &mut [FormNode]
                     rows = rows.max(input.checked_mul(form_pipeline(inner, nodes, cells)?)?);
                 }
             }
+            Op::Join(JoinDesc::Build { .. }) if !cells && builds_hash => {}
+            Op::Join(JoinDesc::Probe { catalog: false, .. } | JoinDesc::Drain { .. } | JoinDesc::Merge { .. }) if !cells => {}
             Op::Join(JoinDesc::Build { keys, decls, .. }) if !cells => {
                 let i = found?;
                 if !matches!(&q.source, Source::Range { .. }) || !nodes[i].charged
