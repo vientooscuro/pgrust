@@ -55,7 +55,6 @@ pub fn store_mutation_count() -> u64 {
 /// transaction was parsed and planned anew each time. Computed once per store mutation (a walk of the registry), then
 /// answered from the thread's memo.
 pub fn plan_settings_fingerprint() -> u64 {
-    use std::hash::{Hash, Hasher};
     thread_local! {
         static MEMO: Cell<(u64, u64, u64)> = const { Cell::new((u64::MAX, u64::MAX, 0)) };
     }
@@ -65,16 +64,14 @@ pub fn plan_settings_fingerprint() -> u64 {
         return fp;
     }
     let fp = with_store(|reg| {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = 0u64;
         for var in reg.iter() {
-            let name = var.name();
-            if matches!(name, "transaction_isolation" | "transaction_read_only" | "transaction_deferrable") {
+            if matches!(var.name(), "transaction_isolation" | "transaction_read_only" | "transaction_deferrable") {
                 continue;
             }
-            name.hash(&mut h);
-            crate::registry::show_guc_option(var, false).hash(&mut h);
+            crate::registry::mix_current_value(var, &mut h);
         }
-        h.finish()
+        h
     })
     .unwrap_or(at.0);
     MEMO.set((at.0, at.1, fp));

@@ -1074,6 +1074,49 @@ pub fn show_guc_option(record: &GucVariable, use_units: bool) -> String {
     }
 }
 
+/// A setting's current value mixed into `h` (`store::plan_settings_fingerprint`): what `show_guc_option` would print
+/// decides it, without building the text for a plain number, flag or enum (the walk of every setting ran once per
+/// transaction under a driver that names an isolation level at BEGIN, and the formatting was most of its cost).
+pub(crate) fn mix_current_value(record: &GucVariable, h: &mut u64) {
+    #[inline]
+    fn mix(h: &mut u64, x: u64) {
+        // a multiply and a fold per word: every input bit reaches the whole state (the fingerprint is part of the key of
+        // caches shared between backends, where two different setting sets must not meet)
+        let m = u128::from(*h ^ x ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        *h = (m as u64) ^ ((m >> 64) as u64);
+    }
+    fn mix_str(h: &mut u64, s: &str) {
+        let b = s.as_bytes();
+        mix(h, b.len() as u64);
+        for c in b.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            mix(h, u64::from_le_bytes(w));
+        }
+    }
+    let hook = match record {
+        GucVariable::Bool(c) => c.show_hook,
+        GucVariable::Int(c) => c.show_hook,
+        GucVariable::Real(c) => c.show_hook,
+        GucVariable::String(c) => c.show_hook,
+        GucVariable::Enum(c) => c.show_hook,
+    };
+    mix_str(h, record.name());
+    if let Some(slot) = hook.filter(|s| s.installed()) {
+        return mix_str(h, &(slot.get())());
+    }
+    match record {
+        GucVariable::Bool(c) => mix(h, u64::from(current_bool(c))),
+        GucVariable::Int(c) => mix(h, current_int(c) as u64),
+        GucVariable::Real(c) => mix(h, current_real(c).to_bits()),
+        GucVariable::Enum(c) => mix(h, current_enum(c) as u64),
+        GucVariable::String(c) => match current_string(c) {
+            Some(v) => mix_str(h, &v),
+            None => mix(h, u64::MAX),
+        },
+    }
+}
+
 pub fn reset_value_string(record: &GucVariable) -> Option<String> {
     Some(match record {
         GucVariable::Bool(c) => {
