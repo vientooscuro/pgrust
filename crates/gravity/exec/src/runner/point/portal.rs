@@ -147,6 +147,7 @@ impl<'m> Source<'m> {
 enum What {
     Empty(&'static NodeList<'static>),
     NoFrom(&'static NodeList<'static>),
+    InitConst(&'static NodeList<'static>, types_nodes::Node<'static>),
     Probe(Shape<'static>),
     SerializableProbe(Shape<'static>, u16),
     Heap(small::Shape<'static>),
@@ -201,7 +202,8 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
             Verdict::Not => small::shape(pstmt, ps).map(What::Heap)
                 .or_else(|| ordered::shape(pstmt, ps).map(What::Ordered))
                 .or_else(|| one_join::shape(pstmt, ps).map(What::OneJoin))
-                .or_else(|| lookup::shape(pstmt, ps).map(What::Lookup)),
+                .or_else(|| lookup::shape(pstmt, ps).map(What::Lookup))
+                .or_else(|| constant_init(pstmt, ps)),
             Verdict::Declined(why) => {
                 declined(why);
                 None
@@ -273,11 +275,102 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     open(portal, pstmt, what, params, page).transpose()
 }
 
+fn keeps_first_row(limit: &types_nodes::plannodes::Limit<'_>, ps: &[ParamExternData]) -> bool {
+    use types_nodes::nodes_enums::LimitOption;
+    let bound = |n: types_nodes::Node<'_>| {
+        let Some(c) = n.as_const() else {
+            return Some(select::bound_param(n, types_core::INT8OID, ps)?.as_i64());
+        };
+        (c.consttype == types_core::INT8OID && c.constbyval && c.constlen == 8 && !c.constisnull).then(|| c.constvalue.as_i64())
+    };
+    limit.limitOption == LimitOption::LIMIT_OPTION_COUNT
+        && limit.limitCount.and_then(&bound).is_some_and(|n| n > 0)
+        && limit.limitOffset.is_none_or(|n| bound(n) == Some(0))
+}
+
+/// Limit -> Result($exec0) with its sole InitPlan -> Result(Const). No
+/// quals, relations or calls; both Results produce exactly one row. The
+/// bound portal holds the plan (and its by-reference Const) through Execute.
+fn constant_init(p: &'static PlannedStmt<'static>, ps: &[ParamExternData]) -> Option<What> {
+    use types_nodes::nodes_enums::CmdType;
+    use types_nodes::parsenodes::RTEKind;
+    use types_nodes::primnodes::{ParamKind, SubLinkType, OUTER_VAR};
+    if p.subplans.len() != 1 || p.paramExecTypes.len() != 1 || p.rtable.len() != 2
+        || p.commandType != CmdType::CMD_SELECT || p.utilityStmt.is_some() || !p.canSetTag || p.hasReturning
+        || p.hasModifyingCTE || p.dependsOnRole || p.transientPlan || p.parallelModeNeeded
+        || !p.rowMarks.is_nil() || !p.resultRelations.is_nil() || !p.permInfos.is_nil() || !p.relationOids.is_nil()
+        || !p.partPruneInfos.is_nil() || !p.appendRelations.is_nil() || !p.rewindPlanIDs.is_empty()
+    {
+        return None;
+    }
+    for n in p.rtable.iter() {
+        let r = n.as_range_tbl_entry()?;
+        if r.rtekind != RTEKind::RTE_RESULT || r.relid != 0 || r.perminfoindex != 0 || r.inh || r.lateral
+            || r.security_barrier || !r.securityQuals.is_nil() || r.subquery.is_some() || r.tablesample.is_some()
+        {
+            return None;
+        }
+    }
+    let limit = p.planTree?.as_limit()?;
+    let top = &limit.plan;
+    if !keeps_first_row(limit, ps) || top.initPlan.len() != 1 || !top.qual.is_nil() || top.righttree.is_some()
+        || !top.extParam.is_empty() || top.allParam.iter().any(|id| id != 0)
+    {
+        return None;
+    }
+    let init = top.initPlan.nth(0).as_sub_plan()?;
+    if init.plan_id != 1 || init.subLinkType != SubLinkType::EXPR_SUBLINK || init.setParam.as_slice() != [0]
+        || init.testexpr.is_some() || !init.paramIds.is_nil() || !init.parParam.is_nil() || !init.args.is_nil()
+        || init.useHashTable
+    {
+        return None;
+    }
+    let outer = top.lefttree?.as_result()?;
+    let inner = p.subplans.nth(0)?.as_result()?;
+    for r in [outer, inner] {
+        let plan = &r.plan;
+        if r.resconstantqual.is_some() || !plan.qual.is_nil() || !plan.initPlan.is_nil()
+            || plan.lefttree.is_some() || plan.righttree.is_some()
+        {
+            return None;
+        }
+    }
+    if !inner.plan.extParam.is_empty() || !inner.plan.allParam.is_empty()
+        || outer.plan.extParam.iter().chain(outer.plan.allParam.iter()).any(|id| id != 0)
+    {
+        return None;
+    }
+    for plan in [top, &outer.plan, &inner.plan] {
+        if plan.parallel_aware || plan.async_capable || plan.targetlist.len() != 1 {
+            return None;
+        }
+        let te = plan.targetlist.nth(0).as_target_entry()?;
+        if te.resjunk || te.resno != 1 || te.resorigtbl != 0 || te.resorigcol != 0 {
+            return None;
+        }
+    }
+    let first = top.targetlist.nth(0).as_target_entry()?;
+    let var = first.expr.as_var()?;
+    let prm = outer.plan.targetlist.nth(0).as_target_entry()?.expr.as_param()?;
+    let value = inner.plan.targetlist.nth(0).as_target_entry()?.expr;
+    let c = value.as_const()?;
+    let ty = (c.consttype, c.consttypmod, c.constcollid);
+    if first.resname.is_some_and(|n| n.len() >= gravity_program::program::NAME_LEN)
+        || var.varno != OUTER_VAR || var.varattno != 1 || var.varlevelsup != 0 || !var.varnullingrels.is_empty()
+        || prm.paramkind != ParamKind::PARAM_EXEC || prm.paramid != 0 || p.paramExecTypes.nth(0) != c.consttype
+        || (var.vartype, var.vartypmod, var.varcollid) != ty || (prm.paramtype, prm.paramtypmod, prm.paramcollid) != ty
+        || (init.firstColType, init.firstColTypmod, init.firstColCollation) != ty || !probe::ssi_output(c.consttype)
+    {
+        return None;
+    }
+    Some(What::InitConst(&top.targetlist, value))
+}
+
 /// A childless Result with a single, constant one-time gate. No scan is
 /// opened and no target can run. A false conjunct after another expression
 /// is insufficient: that earlier expression might raise or have effects.
 fn closed_result<'p>(p: &PlannedStmt<'p>, ps: &[ParamExternData]) -> Option<&'p NodeList<'p>> {
-    use types_nodes::nodes_enums::{CmdType, LimitOption};
+    use types_nodes::nodes_enums::CmdType;
     let limit = p.planTree?.as_limit()?;
     let mut node = limit.plan.lefttree?;
     if node.as_result().is_none() && node.as_sort().is_none() {
@@ -291,14 +384,7 @@ fn closed_result<'p>(p: &PlannedStmt<'p>, ps: &[ParamExternData]) -> Option<&'p 
     }
     // Limit runs before its child. Only use bounds already known for this
     // portal. A generic plan can hit a different path on the next Bind.
-    let bound = |n: types_nodes::Node<'_>| {
-        let Some(c) = n.as_const() else {
-            return Some(select::bound_param(n, types_core::INT8OID, ps)?.as_i64());
-        };
-        (c.consttype == types_core::INT8OID && c.constbyval && c.constlen == 8 && !c.constisnull).then(|| c.constvalue.as_i64())
-    };
-    if limit.limitOption != LimitOption::LIMIT_OPTION_COUNT || bound(limit.limitCount?)? <= 0
-        || limit.limitOffset.is_some_and(|n| bound(n) != Some(0))
+    if !keeps_first_row(limit, ps)
         || !limit.plan.qual.is_nil() || limit.plan.righttree.is_some() || !limit.plan.initPlan.is_nil()
     {
         return None;
@@ -393,7 +479,8 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
     let built = snapmgr::PushActiveSnapshot(&snap).and_then(|()| {
         let r = McxOwned::<BoundTy>::try_new(ctx, |mcx| match what {
             What::Empty(tlist) => open_empty(mcx, pstmt, tlist),
-            What::NoFrom(tlist) => build(mcx, pstmt, tlist, params),
+            What::NoFrom(tlist) => build(mcx, pstmt, tlist, params, None),
+            What::InitConst(cols, value) => build(mcx, pstmt, cols, ParamListHandle::NULL, Some(value)),
             What::Probe(s) => build_probe(mcx, pstmt, &s, params, page, None),
             // No parked scan or layout. The AM owns SIREADs and conflict checks.
             What::SerializableProbe(s, count) => build_probe(mcx, pstmt, &s, params, None, Some(count)),
@@ -524,8 +611,11 @@ fn open_kept(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, s: 
 
 /// ExecutorStart's part in the portal's context: the permission checks, the parameters copied where the states read them,
 /// each entry's ExprState (ExecInitResult's projection: an EXECUTE privilege error raises here), the out columns.
-fn build<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, tlist: &'static NodeList<'static>, params: ParamListHandle) -> PgResult<Bound<'m>> {
+fn build<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, tlist: &'static NodeList<'static>, params: ParamListHandle, init: Option<types_nodes::Node<'static>>) -> PgResult<Bound<'m>> {
     super::super::start_checks(pstmt, Cmd::Select, mcx)?;
+    if init.is_some() {
+        super::super::start_gates::plan_gates(pstmt, None)?;
+    }
     let n = types_portal::params::num_params(params);
     let mut ext: PgVec<'m, ParamExternData> = PgVec::new_in(mcx);
     ext.try_reserve_exact(n).map_err(|_| mcx.oom(n * core::mem::size_of::<ParamExternData>()))?;
@@ -542,7 +632,8 @@ fn build<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, tlist: &'static
     for t in tlist.iter() {
         let te = t.as_target_entry().expect("checked by bound_result");
         cols.push(out_col(te)?);
-        states.push(execexpr::exec_init_expr(mcx, Some(te.expr), bind)?.expect("a target entry has an expression"));
+        // Only the value comes from the InitPlan. Describe and the wire use the outer label.
+        states.push(execexpr::exec_init_expr(mcx, Some(init.unwrap_or(te.expr)), bind)?.expect("a target entry has an expression"));
     }
     Ok(Bound { body: Body::NoFrom(states), cols: Columns::New(cols) })
 }
