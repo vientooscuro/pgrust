@@ -579,3 +579,32 @@ fn session_operator_cache_reclaims_complete_context() {
         assert_eq!(mcx::global_footprint::bytes(), before);
     }
 }
+
+/// C3: the operator memo's fill records what its hit records (the two lists the memo follows), never the pg_type rows
+/// its candidate walk read: a recording is the same whether this backend had resolved the operator before or not. A
+/// lookup the memo does not keep (no key, no operator found) stays recorded, as every call of it is.
+#[test]
+fn a_memo_fill_records_as_its_hit_does() {
+    use super::{CASTSOURCETARGET, OPERNAMENSP};
+    use gravity_deps::Dep;
+    use types_core::Oid;
+    use types_error::PgResult;
+    let row = Dep::Cat { cache: 82, hash: 0x5eed };
+    let read = |oid: Oid| move || -> PgResult<(Oid, bool)> {
+        gravity_deps::note_cat(82, 0x5eed);
+        Ok((oid, false))
+    };
+    let (found, fill) = gravity_deps::recording(|| super::memoized_fill(true, read(96)));
+    assert_eq!(found.unwrap(), (96, false));
+    let ((), hit) = gravity_deps::recording(super::note_cached_lookup);
+    assert!(!fill.contains(row) && fill.contains(Dep::CatList(OPERNAMENSP as i16)) && fill.contains(Dep::CatList(CASTSOURCETARGET as i16)));
+    assert_eq!(fill, hit, "the fill and the hit record alike");
+    let (_, none) = gravity_deps::recording(|| super::memoized_fill(true, read(InvalidOid)));
+    assert!(none.contains(row), "no operator: nothing is kept, the walk's reads are recorded");
+    let (_, keyless) = gravity_deps::recording(|| super::memoized_fill(false, read(96)));
+    assert!(keyless.contains(row) && !keyless.contains(Dep::CatList(OPERNAMENSP as i16)), "no key: nothing is kept");
+    // off a recording the fill runs once, untouched
+    let mut runs = 0;
+    assert_eq!(super::memoized_fill(true, || { runs += 1; Ok((InvalidOid, true)) }).unwrap(), (InvalidOid, true));
+    assert_eq!(runs, 1);
+}

@@ -94,6 +94,24 @@ fn note_cached_lookup() {
     }
 }
 
+/// C3: the memo's fill under a Gravity recording, recorded as its hit is (`note_cached_lookup`). The candidate walk reads
+/// the pg_type row of every candidate's argument types, which a hit never reads: recorded only by the fill, they made a
+/// recording depend on whether this backend had resolved the operator before (a backend with a warm memo recorded 30 to
+/// 100 rows fewer for the same statement, and the front key's shadow check refused its variant in a cold backend). The
+/// fill of an entry the memo will keep (`key_ok`, an operator found) is suppressed and noted as the two lists the memo
+/// follows; a lookup the memo does not keep (no key, no operator) runs recorded, as it does at every call.
+fn memoized_fill(key_ok: bool, mut resolve: impl FnMut() -> PgResult<(Oid, bool)>) -> PgResult<(Oid, bool)> {
+    if !(key_ok && gravity_deps::armed()) {
+        return resolve();
+    }
+    let found = gravity_deps::suppressed(&mut resolve)?;
+    if OidIsValid(found.0) {
+        note_cached_lookup();
+        return Ok(found);
+    }
+    resolve()
+}
+
 fn InvalidateOprCacheCallBack(_arg: Datum, _cacheid: i32, _hashvalue: u32) {
     OPR_CACHE.with(|cell| {
         if let Some(cache) = cell.borrow_mut().as_mut() {
@@ -317,37 +335,43 @@ pub fn oper(
         }
     }
 
-    let mut fd_multiple = false;
-    let mut operOid = binary_oper_exact(parts, ltypeId, rtypeId)?;
-    if !OidIsValid(operOid) {
-        // Per-call scratch: cold path behind the OprCache memo (C pallocs the
-        // candidate space per call too).
-        let scratch = MemoryContext::new("oper candidates");
-        let clist =
-            catalog_namespace::OpernameGetCandidates(scratch.mcx(), parts, b'b' as i8, false)?;
-        if !clist.is_empty() {
-            if rtypeId == InvalidOid {
-                rtypeId = ltypeId;
-            } else if ltypeId == InvalidOid {
-                ltypeId = rtypeId;
+    let asked = (ltypeId, rtypeId);
+    let (operOid, fd_multiple) = memoized_fill(key_ok, || {
+        // a second run (`memoized_fill`) starts from the types asked, as the first did
+        (ltypeId, rtypeId) = asked;
+        let mut fd_multiple = false;
+        let mut operOid = binary_oper_exact(parts, ltypeId, rtypeId)?;
+        if !OidIsValid(operOid) {
+            // Per-call scratch: cold path behind the OprCache memo (C pallocs the
+            // candidate space per call too).
+            let scratch = MemoryContext::new("oper candidates");
+            let clist =
+                catalog_namespace::OpernameGetCandidates(scratch.mcx(), parts, b'b' as i8, false)?;
+            if !clist.is_empty() {
+                if rtypeId == InvalidOid {
+                    rtypeId = ltypeId;
+                } else if ltypeId == InvalidOid {
+                    ltypeId = rtypeId;
+                }
+                let input_typeids = [ltypeId, rtypeId];
+                // oper_select_candidate (parse_oper.c).
+                let matched =
+                    parse_func::func_match_argtypes(scratch.mcx(), &input_typeids, clist.as_slice())?;
+                operOid = match matched.len() {
+                    0 => InvalidOid,
+                    1 => matched[0].oid,
+                    _ => match parse_func::func_select_candidate(&input_typeids, matched)? {
+                        Some(c) => c.oid,
+                        None => {
+                            fd_multiple = true;
+                            InvalidOid
+                        }
+                    },
+                };
             }
-            let input_typeids = [ltypeId, rtypeId];
-            // oper_select_candidate (parse_oper.c).
-            let matched =
-                parse_func::func_match_argtypes(scratch.mcx(), &input_typeids, clist.as_slice())?;
-            operOid = match matched.len() {
-                0 => InvalidOid,
-                1 => matched[0].oid,
-                _ => match parse_func::func_select_candidate(&input_typeids, matched)? {
-                    Some(c) => c.oid,
-                    None => {
-                        fd_multiple = true;
-                        InvalidOid
-                    }
-                },
-            };
         }
-    }
+        Ok((operOid, fd_multiple))
+    })?;
 
     let shape =
         if OidIsValid(operOid) { syscache_seams::lookup_pg_operator_shape::call(operOid)? } else { None };
@@ -391,34 +415,37 @@ pub fn left_oper(
         }
     }
 
-    let mut fd_multiple = false;
-    let mut operOid = catalog_namespace::OpernameGetOprid(parts, InvalidOid, arg)?;
-    if !OidIsValid(operOid) {
-        let scratch = MemoryContext::new("oper candidates");
-        let mut clist =
-            catalog_namespace::OpernameGetCandidates(scratch.mcx(), parts, b'l' as i8, false)?;
-        if !clist.is_empty() {
-            // candidates carry (0, oprright); move the data into args[0] so
-            // the 1-arg selection walk stays simple (C does the same shift)
-            for c in clist.iter_mut() {
-                c.args[0] = c.args[1];
+    let (operOid, fd_multiple) = memoized_fill(key_ok, || {
+        let mut fd_multiple = false;
+        let mut operOid = catalog_namespace::OpernameGetOprid(parts, InvalidOid, arg)?;
+        if !OidIsValid(operOid) {
+            let scratch = MemoryContext::new("oper candidates");
+            let mut clist =
+                catalog_namespace::OpernameGetCandidates(scratch.mcx(), parts, b'l' as i8, false)?;
+            if !clist.is_empty() {
+                // candidates carry (0, oprright); move the data into args[0] so
+                // the 1-arg selection walk stays simple (C does the same shift)
+                for c in clist.iter_mut() {
+                    c.args[0] = c.args[1];
+                }
+                let input_typeids = [arg];
+                let matched =
+                    parse_func::func_match_argtypes(scratch.mcx(), &input_typeids, clist.as_slice())?;
+                operOid = match matched.len() {
+                    0 => InvalidOid,
+                    1 => matched[0].oid,
+                    _ => match parse_func::func_select_candidate(&input_typeids, matched)? {
+                        Some(c) => c.oid,
+                        None => {
+                            fd_multiple = true;
+                            InvalidOid
+                        }
+                    },
+                };
             }
-            let input_typeids = [arg];
-            let matched =
-                parse_func::func_match_argtypes(scratch.mcx(), &input_typeids, clist.as_slice())?;
-            operOid = match matched.len() {
-                0 => InvalidOid,
-                1 => matched[0].oid,
-                _ => match parse_func::func_select_candidate(&input_typeids, matched)? {
-                    Some(c) => c.oid,
-                    None => {
-                        fd_multiple = true;
-                        InvalidOid
-                    }
-                },
-            };
         }
-    }
+        Ok((operOid, fd_multiple))
+    })?;
 
     let shape = if OidIsValid(operOid) {
         syscache_seams::lookup_pg_operator_shape::call(operOid)?
