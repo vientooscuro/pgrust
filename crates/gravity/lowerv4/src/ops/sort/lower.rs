@@ -189,6 +189,51 @@ pub(crate) fn make_end_over<'g>(px: &mut Px<'g, '_>, k: usize, keys: &[SortKey],
 /// read no row. Refused by name, never an empty answer.
 pub(crate) const WIDE_KEPT_LATE: &str = "a wide group emit kept on the leader after its row sort or top chose to take section ends (D3024 (b): a pool-unsafe call made past the end)";
 
+/// A client page can pick any members of a tied group. If the sort feeds
+/// only left lookups and a plain limit, there is no aggregate, window or
+/// distinct on that would observe the order of those members.
+fn lookup_page(px: &Px<'_, '_>, k: usize) -> bool {
+    use gravity_decompose::catalog::Am;
+    use gravity_decompose::join::JoinDesc;
+    use gravity_decompose::ops::shared::sort::SortForm;
+    use types_nodes::jointype::JoinType;
+    let gx = px.gx;
+    let root = gx.graph.root as usize;
+    let p = &gx.pipelines()[k];
+    if px.ident(k) != k || root <= k || !matches!(p.source, Source::Range { am: Am::Heap, .. })
+        || !p.ops.iter().all(|o| match o {
+            Op::Project(_) | Op::Filter(_) => true,
+            Op::Join(JoinDesc::Probe { jointype, .. } | JoinDesc::Nest { jointype, .. }) =>
+                matches!(jointype, JoinType::JOIN_LEFT | JoinType::JOIN_INNER),
+            Op::Sort(d) => d.presorted == 0 && matches!(d.form, SortForm::Runs | SortForm::TopK { ties: false, .. })
+                && d.keys.iter().all(|a| !a.own_family && !a.per_row && !a.compare_fn()),
+            _ => false,
+        })
+    {
+        return false;
+    }
+    // Other producers can sit between the scan and its reader. Reject a
+    // shared run even if its other reader is not on the main output path.
+    if gx.pipelines().iter().enumerate().skip(k + 1).any(|(i, q)| {
+        i != root && q.desc.consumes.iter().any(|&s| gx.life_of(i, s).is_some_and(|l| l.0 as usize == k))
+    }) {
+        return false;
+    }
+    let mut lookup = false;
+    let mut limit = false;
+    for op in gx.pipelines()[root].ops.iter() {
+        match op {
+            Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT, .. }) if !limit => lookup = true,
+            Op::Limit { ties: None, .. } if lookup && !limit => limit = true,
+            Op::Project(_) | Op::Filter(_) => {}
+            _ => return false,
+        }
+    }
+    limit && crate::effects::visible::calls_visible(gx, root).is_none()
+        && crate::effects::visible::calls_visible(gx, k).is_none()
+        && (!p.ops.iter().any(|o| matches!(o, Op::Join(_))) || crate::effects::visible::wide_visible(gx, k).is_none())
+}
+
 /// A direct filtered heap scan below a final row limit. The runner can
 /// choose its width from this execution's row estimates. Ordered consumers,
 /// incremental sorts and WITH TIES retain the single input stream.
@@ -223,11 +268,12 @@ impl RunEnd {
         let (node, finishing) = (p.node_id, p.desc.finish || arm.finish);
         // a feeding sort's run orders by PostgreSQL's qsort in arrival order, its rows taken serially in heap order
         let (shape, exact) = crate::ops::sort::exact_feed::shape(px, k, keys, tlist, cols);
-        // A final Sort over a single input has a reproducible PostgreSQL
-        // permutation. Parallel arrival would change both ties and page membership.
+        // Preserve the PostgreSQL permutation unless the consumer can
+        // accept arbitrary members from the boundary tie group.
         let pg_sort = tlist.is_some() && !exact && !shape.keys.is_empty() && union_arm(p).is_none()
             && (arm.resident || !finishing) && crate::effects::visible::sort::client_sort(px.gx, k)
-            && !crate::effects::visible::sort::unique_order(px.gx, k, keys, tlist, cols);
+            && !crate::effects::visible::sort::unique_order(px.gx, k, keys, tlist, cols)
+            && !(arm.resident && lookup_page(px, k));
         let pg_width = if pg_sort && shape.keys.len() == keys.len() {
             let key = &shape.keys[0];
             if key.user || key.proc != 0 || key.tail != 0 || keys[0].own_family || keys[0].per_row {
