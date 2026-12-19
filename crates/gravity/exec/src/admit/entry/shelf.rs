@@ -211,7 +211,11 @@ pub(crate) fn retire_from(depth: usize) {
 const AT_XACT_END: xact::XactCallback = |event, _| {
     use types_core::xact::XactEvent::*;
     if matches!(event, XACT_EVENT_COMMIT | XACT_EVENT_PARALLEL_COMMIT | XACT_EVENT_ABORT | XACT_EVENT_PARALLEL_ABORT | XACT_EVENT_PREPARE) {
-        end_of_statement(matches!(event, XACT_EVENT_COMMIT | XACT_EVENT_PARALLEL_COMMIT));
+        // An abort of a transaction that wrote nothing (no XID: a read a driver ends with ROLLBACK, as OzmaDB's every
+        // request) leaves what a commit leaves: each shelved serve ran clean (a failed run is never shelved), so its
+        // program goes back to its memo slot. One that took an XID drops them, as before.
+        let clean = matches!(event, XACT_EVENT_COMMIT | XACT_EVENT_PARALLEL_COMMIT) || matches!(event, XACT_EVENT_ABORT) && xact::GetTopTransactionIdIfAny() == types_core::InvalidTransactionId;
+        end_of_statement(clean);
     }
     Ok(())
 };
