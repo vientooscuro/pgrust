@@ -1470,7 +1470,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     let base = if unsalted { base } else { salted(base) };
     // the pipelines this statement's plan runs on a handful of rows are lowered lean (`install`): another program than
     // the same graph's over many rows, so the mask is in the key
-    let lean = if is_instrumented() || is_publishing() || lean_off() { 0 } else { crate::inputs::knobs::tier0::lean_mask(pstmt, mcx, &graph) };
+    let lean = if is_instrumented() || is_publishing() || lean_mode() == 0 { 0 } else { crate::inputs::knobs::tier0::lean_mask(pstmt, mcx, &graph, lean_mode() == 2) };
     crate::inputs::knobs::tier0::set_lean(lean);
     let base = if lean == 0 { base } else { ContentKey(base.0 ^ (lean ^ lean.rotate_left(61)).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c6a1_2f4e_d5b3).rotate_left(47) ^ 0x6c65_616e) };
     let key = instrumented_key(published(tier_key(base, plan_names(pstmt, &graph).identity())));
@@ -1796,13 +1796,19 @@ const PAST_WORDS: &str = "more than 32768 parameter words (the word plan's bound
 const SIDE_USER_KEYS: &str = "a user key in an InitPlan or arm program (its road lays no keys.user run)";
 const _: () = assert!(limits::PARAM_WORDS == 32768, "PAST_WORDS names the bound");
 
-/// Lean pipelines are off unless `PGRUST_GRAVITY_LEAN_ROWS=on` (read once). MEASURED on 265 OzmaDB views (2026-12-19):
-/// the mask takes 10.4% of the lowered IR off (every pipeline lean: 26%), but a pipeline the plan prices at a few rows and
-/// the data feeds thousands then runs its general body for good: repeats of some views slowed two to three times. It
-/// needs a way back to the fast bodies (a re-lowering once the rows are seen) before it can be the default.
-fn lean_off() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| gravity_driver::env::text("PGRUST_GRAVITY_LEAN_ROWS").as_deref().map(str::trim) != Some("on"))
+/// `PGRUST_GRAVITY_LEAN_ROWS` (read once): unset = 0, no pipeline is lowered lean; `bounded` = 1, the pipelines whose
+/// rows the graph bounds (`tier0::lean_mask`: 0.5% of the IR on the same views, so not worth another program key by
+/// default); `on` = 2, also the ones the plan only prices at a few rows. MEASURED on 265
+/// OzmaDB views (2026-12-19) for `on`: 10.4% of the lowered IR off (every pipeline lean: 26%), but a pipeline the plan
+/// prices at a few rows and the data feeds thousands then runs its general body for good: repeats of some views slowed two
+/// to three times. It needs a way back to the fast bodies before it can be the default.
+fn lean_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match gravity_driver::env::text("PGRUST_GRAVITY_LEAN_ROWS").as_deref().map(str::trim) {
+        Some("bounded") => 1,
+        Some("on") => 2,
+        _ => 0,
+    })
 }
 
 /// The miss path: the lowering, the backend, the template, the program filed under the key with its recipes (one relation open per site here, none on a hit).
