@@ -83,11 +83,12 @@ fn join<'p>(node: Node<'p>) -> Option<&'p Join<'p>> {
 fn column<'p>(mut node: Node<'p>, mut level: usize, mut v: &'p Var<'p>) -> Option<Column> {
     while let Some(j) = join(node) {
         let p = &j.plan;
+        // Input zero is always the preserved side of a right hash join.
+        if (v.varno == OUTER_VAR) != (j.jointype == JoinType::JOIN_RIGHT) {
+            level = level.checked_sub(1)?;
+        }
         node = match v.varno {
-            OUTER_VAR => {
-                level = level.checked_sub(1)?;
-                p.lefttree?
-            }
+            OUTER_VAR => p.lefttree?,
             INNER_VAR => p.righttree?,
             _ => return None,
         };
@@ -160,12 +161,24 @@ fn heap_inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>, n: Node<'p>) -> O
     Some(Inner::Heap { scan, param, attno: col.varattno })
 }
 
-// The Hash is only a positional pass-through to a bare scan. Check
+fn right_build(node: Node<'_>) -> bool {
+    node.as_hash_join().is_some_and(|j| j.join.jointype == JoinType::JOIN_RIGHT)
+}
+
+fn driver_node<'p>(j: &Join<'p>) -> Option<Node<'p>> {
+    if j.jointype == JoinType::JOIN_RIGHT {
+        j.plan.righttree?.as_hash()?.plan.lefttree
+    } else {
+        j.plan.lefttree
+    }
+}
+
+// The Hash is only a positional pass-through to its scan. Check
 // both sets of keys and recheck the immediate primary key at Bind.
 fn hash_inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
     let j = node.as_hash_join()?;
     let join = &j.join;
-    if join.jointype != JoinType::JOIN_LEFT || !join.inner_unique
+    if !matches!(join.jointype, JoinType::JOIN_LEFT | JoinType::JOIN_RIGHT) || !join.inner_unique
         || !join.joinqual.is_nil() || !join.plan.qual.is_nil()
         || !j.hashoperators.iter().eq([INT4_EQ]) || !j.hashcollations.iter().eq([0])
         || j.hashkeys.len() != 1
@@ -177,10 +190,15 @@ fn hash_inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
     let hash = h.as_hash()?;
     let c = hash.plan.lefttree?;
     simple(c)?;
-    let scan = &c.as_seq_scan()?.scan;
-    let targets = &scan.plan.targetlist;
+    let targets = &c.as_plan()?.targetlist;
+    // A right join preserves the build tuple. Its filter must be a point
+    // lookup. The opposite key must be unique independently of inner_unique.
+    let right = join.jointype == JoinType::JOIN_RIGHT;
+    let lookup = if right { join.plan.lefttree? } else { c };
+    simple(lookup)?;
+    let scan = &lookup.as_seq_scan()?.scan;
     if hash.hashkeys.len() != 1 || hash.plan.righttree.is_some() || !hash.plan.qual.is_nil()
-        || !scan.plan.qual.is_nil() || !vars(targets)
+        || !scan.plan.qual.is_nil() || !vars(targets) || right && !vars(&scan.plan.targetlist)
         || hash.plan.targetlist.len() != targets.len() || !vars(&hash.plan.targetlist)
     {
         return None;
@@ -204,7 +222,8 @@ fn hash_inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
     {
         return None;
     }
-    let col = slot(targets, key)?;
+    let (param, key) = if right { (key, param) } else { (param, key) };
+    let col = slot(&scan.plan.targetlist, key)?;
     Some(Inner::Heap { scan, param, attno: col.varattno })
 }
 
@@ -308,6 +327,10 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     }
     let (_, count @ 1..=64) = select::fixed_limit(limit, ps)? else { return None };
     simple(limit)?;
+    let right = right_build(root);
+    if right && (sorted || ssi || !p.paramExecTypes.is_nil() || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery()) {
+        return None;
+    }
     let mut joins = 0;
     while let Some(j) = join(node) {
         // Sorting the driver first requires exactly one output per row.
@@ -320,7 +343,7 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         }
         simple(node)?;
         let rhs = inner(p, node)?;
-        if node.as_hash_join().is_some() && (ssi || joins != 0 || !vars(cols)) {
+        if node.as_hash_join().is_some() && (ssi || joins != 0 || !right && !vars(cols)) {
             return None;
         }
         // No memo hits or heap readers. ExecNestLoop's inner_unique takes
@@ -331,14 +354,20 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
             return None;
         }
         joins += 1;
-        node = j.plan.lefttree?;
+        node = driver_node(j)?;
+        if right { break; }
     }
-    if root.as_hash_join().is_some() && (joins != 1 || !sorted || result.is_some()) {
+    if root.as_hash_join().is_some() && (joins != 1 || !right && !sorted || result.is_some()) {
         return None;
     }
     simple(node)?;
     let driver = if let Some(i) = node.as_index_scan() {
         if !plain_index(i) || !vars(&i.scan.plan.targetlist) || i.indexqual.is_nil() != i.indexqualorig.is_nil() {
+            return None;
+        }
+        if right && (i.indexqual.len() != 1 || i.indexqualorig.len() != 1
+            || i.indexqualorig.nth(0).node_tag() != NodeTag::T_OpExpr)
+        {
             return None;
         }
         let (relid, lockmode) = scan_relation(p, &i.scan)?;
@@ -353,6 +382,7 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         if !vars(&scan.plan.targetlist) { return None; }
         let (relid, _) = scan_relation(p, scan)?;
         let filter = if scan.plan.qual.is_nil() { None } else { Some(small::filtered(scan, relid, count as u16)?) };
+        if right && filter.is_none() { return None; }
         Driver::Heap(scan, relid, filter)
     };
     let order = if sorted {
@@ -399,7 +429,8 @@ pub(super) struct Scan<'m> {
 
 impl<'m> Scan<'m> {
     pub(super) fn begin(mcx: Mcx<'m>, p: &'static PlannedStmt<'static>, s: &Shape<'static>, ps: &[ParamExternData]) -> PgResult<Option<Self>> {
-        if s.ssi && snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC {
+        let right = right_build(s.root);
+        if (s.ssi || right) && snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC {
             return Ok(None);
         }
         super::super::start_checks(p, gravity_program::Cmd::Select, mcx)?;
@@ -407,7 +438,7 @@ impl<'m> Scan<'m> {
         let mut n = s.root;
         for cell in nodes[..s.joins].iter_mut().rev() {
             *cell = n;
-            n = join(n).expect("checked join").plan.lefttree.expect("checked outer");
+            n = driver_node(join(n).expect("checked join")).expect("checked driver");
         }
         let mut inputs = PgVec::new_in(mcx);
         inputs.try_reserve_exact(s.joins + 1)
@@ -456,7 +487,9 @@ impl<'m> Scan<'m> {
         }
         let check_input = if s.projects_before_sort() && computed { steps.len() } else { s.input_steps };
         let hidden = if s.input_steps == 0 { 0 } else { s.sorted_slots.expect("input columns").len() };
-        Ok(Some(Self { inputs, steps, calls, computed, required, check_input, hidden, remaining: s.count, ssi: s.ssi }))
+        // Only Bind can prove both the driver and its lookup are unique.
+        let remaining = if right { 1 } else { s.count };
+        Ok(Some(Self { inputs, steps, calls, computed, required, check_input, hidden, remaining, ssi: s.ssi }))
     }
 
     fn lookup(&mut self) -> PgResult<bool> {

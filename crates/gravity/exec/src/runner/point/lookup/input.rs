@@ -124,7 +124,7 @@ impl<'m> Input<'m> {
                 if !accepts(&heap, &i.scan.scan) || select::relation_refusal(&heap, &index, i, ps, &mut ops)?.is_some() {
                     return Ok(None);
                 }
-                if s.ssi && !probe::ssi_index(&heap, &index, i.scan) { return Ok(None); }
+                if (s.ssi || super::right_build(s.root)) && !probe::ssi_index(&heap, &index, i.scan) { return Ok(None); }
                 // A missing inner key can force an unbounded walk before
                 // LIMIT. Keep a full index scan on the ordinary path unless
                 // the heap also passes the direct scan size guard.
@@ -147,6 +147,7 @@ impl<'m> Input<'m> {
                 }
                 let (attno, key) = if let Some(h) = filter {
                     let Some(key) = h.key(&heap, ps) else { return Ok(None) };
+                    if super::right_build(s.root) && !rel::single_i32_key(&heap, h.attno)? { return Ok(None); }
                     (h.attno, key)
                 } else { (0, 0) };
                 let scan = small::Scan::begin_checked(mcx, &heap, attno, key)?;
@@ -171,7 +172,8 @@ impl<'m> Input<'m> {
             Inner::Heap { scan, attno, .. } => {
                 let (relid, _) = scan_relation(p, scan).expect("checked base relation");
                 let heap = table::table_open(mcx, relid, NoLock)?;
-                let hash = node.as_hash_join().is_some();
+                // The one-row right build needs just one seek into the lookup.
+                let hash = node.as_hash_join().is_some() && !super::right_build(node);
                 let pages = if hash { 1 } else { 64 };
                 if !accepts(&heap, scan) || !rel::single_i32_key(&heap, attno)? || !rel::walk_fits(&heap, pages)? {
                     return Ok(None);

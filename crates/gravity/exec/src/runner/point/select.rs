@@ -105,6 +105,7 @@ pub(super) fn identity_projection<'p>(plan: &types_nodes::plannodes::Plan<'p>, c
             (Some(a), None) if (src.expr.as_func_expr().is_some() && child.as_result().is_some())
                 || (src.expr.as_op_expr().is_some() && child.as_hash_join().is_some())
                 || ((child.as_nest_loop().is_some()
+                    || child.as_hash_join().is_some_and(|h| h.join.jointype == types_nodes::jointype::JoinType::JOIN_RIGHT)
                     || child.as_result().is_some_and(|r| r.plan.lefttree.is_some_and(|n| n.as_sort().is_some())))
                     && (src.expr.as_op_expr().is_some() || src.expr.as_null_test().is_some()
                     || src.expr.as_coalesce_expr().is_some() || src.expr.as_case_expr().is_some() || src.expr.as_bool_expr().is_some()
