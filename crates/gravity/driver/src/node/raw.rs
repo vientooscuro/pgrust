@@ -266,6 +266,7 @@ impl Node {
         // G1-B: the regions the call draws count under its pipeline's breaker kind in the ledger's per-kind split
         let _kind = memledger::with_kind(crate::mem::region::pipeline_kind(&*program, pipeline));
         (*this).swept.set(false);
+        crate::entry::ran_log(&*program, pipeline);
         let (v, stopped) = lent(ctx, || (*program).code_of(pipeline).call(ctx));
         // D3586: the call's (and a nested run's inside it) site words may be live again
         (*this).swept.set(false);
@@ -323,6 +324,7 @@ impl Node {
         // G1-B: the regions the call draws count under its pipeline's breaker kind in the ledger's per-kind split
         let _kind = memledger::with_kind(crate::mem::region::pipeline_kind(&*program, pipeline));
         (*this).swept.set(false);
+        crate::entry::ran_log(&*program, pipeline);
         let (v, stopped) = lent(ctx, || (*program).code_of(pipeline).call(ctx));
         // D3586: the call's (and a nested run's inside it) site words may be live again
         (*this).swept.set(false);

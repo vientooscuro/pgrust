@@ -4416,6 +4416,7 @@ pub(crate) fn copy_IndexScan<'d>(mcx: Mcx<'d>, s: &IndexScan<'_>) -> PgResult<In
         indexorderbyorig: copy_node_list(mcx, &s.indexorderbyorig)?,
         indexorderbyops: OidList::from_slice(mcx, s.indexorderbyops.as_slice())?,
         indexorderdir: s.indexorderdir,
+        index_rows: s.index_rows,
     })
 }
 

@@ -778,6 +778,7 @@ fn build_scan<'m>(mcx: Mcx<'m>, q: &Query<'m>, quals: &NodeList<'m>, s0: &IndexS
         indexorderbyorig: NodeList::nil(),
         indexorderbyops: OidList::nil(),
         indexorderdir: s0.indexorderdir,
+        index_rows: 0.0,
     })
 }
 

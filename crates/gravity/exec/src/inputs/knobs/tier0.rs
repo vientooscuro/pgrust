@@ -229,7 +229,22 @@ impl Walk<'_, '_, '_> {
         most = most.max(planned.min(emits));
         if let (Some((tuples, _)), false) = (scan, p.qual.is_nil()) {
             let facts = gravity_hosts::facts::RelcacheFacts::new(self.mcx);
-            most = most.max(gravity_decompose::catalog::rows::probe_rows(&facts, n).unwrap_or(tuples));
+            let probe = gravity_decompose::catalog::rows::probe_rows(&facts, n);
+            if gravity_driver::env::set("PGRUST_GRAVITY_TIERLOG") {
+                let kind = if n.as_seq_scan().is_some() { "seq" }
+                    else if let Some(s) = n.as_index_scan() { if s.indexqual.is_nil() { "index_noqual" } else { "index_qual" } }
+                    else if let Some(s) = n.as_index_only_scan() { if s.indexqual.is_nil() { "ionly_noqual" } else { "ionly_qual" } }
+                    else if n.as_bitmap_heap_scan().is_some() { "bitmap_heap" }
+                    else { "other" };
+                eprintln!("TIERLOG scan kind={kind} tuples={} planned={planned} probe={:?} cost={:.1}", tuples as i64, probe, p.total_cost);
+            }
+            // what the index quals select, where the plan says: a residual filter runs on those rows only, not on the
+            // relation's (an index scan's `index_rows`, a bitmap heap scan's bitmap: its child's `plan_rows`)
+            let fetched = n.as_index_scan().filter(|s| !s.indexqual.is_nil()).map(|s| s.index_rows)
+                .or_else(|| n.as_bitmap_heap_scan().and_then(|_| p.lefttree?.as_plan().map(|c| c.plan_rows)))
+                .filter(|r| r.is_finite() && *r >= 1.0)
+                .map_or(tuples, |r| (r.ceil() as u64).min(tuples));
+            most = most.max(probe.unwrap_or(fetched));
         }
         Rows { most, emits, all: all.max(emits) }
     }
@@ -1358,6 +1373,36 @@ pub(crate) fn page_price(
     if let Some(price) = walk.sorted_page(graph, lowered) {
         return Some(price);
     }
+    if let Some(price) = shaped_entries(&walk, pstmt, graph, lowered) {
+        return Some(price);
+    }
+    let reads = walk.entry_reads(graph, lowered);
+    if gravity_driver::env::set("PGRUST_GRAVITY_TIERLOG") {
+        let pipes = &lowered.descs.pipelines;
+        eprintln!("TIERLOG reads pipes={} funcs={} irfuncs={} graph={} reruns={} visits={:?}", pipes.len(), lowered.funcs.len(), lowered.ir.funcs.len(), graph.pipelines.len(), graph.reruns.len(), reads.as_ref().map(|v| v.iter().map(|&r| r as i64).collect::<Vec<_>>())); // alloc: Cold
+        if reads.is_none() && pipes.len() == graph.pipelines.len() {
+            let mut nodes = Vec::new(); // alloc: Cold
+            if let Some(t) = pstmt.planTree { plan_nodes(t, &mut nodes); }
+            for sub in pstmt.subplans.iter().flatten() { plan_nodes(sub, &mut nodes); }
+            nodes.sort_unstable_by_key(|n| n.0);
+            let dup = nodes.windows(2).any(|w| w[0].0 == w[1].0);
+            let fails: Vec<(usize, i32, &str)> = graph.pipelines.iter().enumerate().filter(|(_, q)| walk.pipeline_reads(q, &nodes).is_none()).map(|(i, q)| (i, q.node_id, match &q.source { // alloc: Cold
+                gravity_decompose::Source::Range { .. } => "range", gravity_decompose::Source::Index { .. } => "index", gravity_decompose::Source::Bitmap { .. } => "bitmap",
+                gravity_decompose::Source::Const => "const", gravity_decompose::Source::Values { .. } => "values", gravity_decompose::Source::Breaker { .. } => "breaker",
+                gravity_decompose::Source::Named { .. } => "named", gravity_decompose::Source::Tid { .. } => "tid", gravity_decompose::Source::Sample { .. } => "sample", gravity_decompose::Source::TableFunc { .. } => "tablefunc" })).collect();
+            eprintln!("TIERLOG readsfail dup={dup} nodes={} fails={fails:?}", nodes.len());
+        }
+    }
+    reads.map(gravity_backend::PagePrice::Reads)
+}
+
+/// The shape-specific entry prices (a form's cells, a small tree, a split page), tried before the general per-entry reads.
+fn shaped_entries(
+    walk: &Walk<'_, '_, '_>,
+    pstmt: &PlannedStmt<'_>,
+    graph: &gravity_decompose::PipelineGraph<'_>,
+    lowered: &gravity_lower::Lowered,
+) -> Option<gravity_backend::PagePrice> {
     let visits = walk.form_entries(graph, lowered)
         .or_else(|| walk.small_entries(graph, lowered, SmallPlan::Regular))
         .or_else(|| {
@@ -1372,6 +1417,115 @@ pub(crate) fn page_price(
         })?;
     let ceiling = lowered.descs.pipelines.iter().map(|p| p.predicted_rows.max(p.build_rows)).max()?.max(1);
     Some(gravity_backend::PagePrice::Entries { visits, ceiling })
+}
+
+/// Every plan node of a tree by its id (the main tree's and each subplan's), for `Walk::entry_reads`.
+fn plan_nodes<'n>(root: Node<'n>, out: &mut Vec<(i32, Node<'n>)>) {
+    stack_depth_core::check_stack_depth_or_panic();
+    let Some(p) = root.as_plan() else { return };
+    out.push((p.plan_node_id, root)); // alloc: Cold
+    let sub = root.as_subquery_scan().and_then(|s| s.subplan);
+    for child in [p.lefttree, p.righttree, sub].into_iter().flatten() {
+        plan_nodes(child, out);
+    }
+    let lists = [
+        root.as_append().map(|a| &a.appendplans), root.as_merge_append().map(|a| &a.mergeplans),
+        root.as_bitmap_and().map(|a| &a.bitmapplans), root.as_bitmap_or().map(|a| &a.bitmapplans),
+    ];
+    for child in lists.into_iter().flatten().flat_map(|q| q.iter()) {
+        plan_nodes(child, out);
+    }
+}
+
+impl Walk<'_, '_, '_> {
+    /// The rows each pipeline entry visits over the whole first execution, for a per-entry tier choice: a statement of
+    /// many pipelines usually reads many rows in a few of them (a filtered scan, a build) and a handful in the rest
+    /// (lookups, InitPlans, CTE readers), so compiling the whole module before the first row pays for code that runs on
+    /// a few rows. A pipeline's visits are the most rows any of its plan nodes handles (a scan with a residual filter:
+    /// its relation's tuples, `rows`), times the rows that restart it (a nested loop's or a per-row SubPlan's inner side,
+    /// a rerun set's driver). Only a price for the tier: it bounds nothing the executor reads. `None` (the whole-module
+    /// path) for any shape or estimate this does not know.
+    fn entry_reads(&self, graph: &gravity_decompose::PipelineGraph<'_>, lowered: &gravity_lower::Lowered) -> Option<Vec<u64>> {
+        let pipes = &lowered.descs.pipelines;
+        if pipes.len() < 2 || pipes.len() != lowered.funcs.len() || lowered.ir.funcs.len() != pipes.len()
+            || graph.pipelines.len() != pipes.len() || self.pstmt.parallelModeNeeded
+        {
+            return None;
+        }
+        let mut nodes = Vec::new(); // alloc: Cold
+        plan_nodes(self.pstmt.planTree?, &mut nodes);
+        for sub in self.pstmt.subplans.iter().flatten() {
+            plan_nodes(sub, &mut nodes);
+        }
+        nodes.sort_unstable_by_key(|n| n.0);
+        if nodes.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        let mut times = vec![1u64; pipes.len()]; // alloc: Cold
+        for set in graph.reruns.iter() {
+            // every row of the set's owner may run its pipelines again (and its first pass)
+            let i = nodes.binary_search_by_key(&set.node_id, |n| n.0).ok()?;
+            let runs = self.rows(Some(nodes[i].1), u64::MAX).most.checked_add(1)?;
+            for &id in set.pipelines.iter() {
+                let t = times.get_mut(usize::from(id))?;
+                *t = t.checked_mul(runs)?;
+            }
+        }
+        let mut visits = Vec::with_capacity(pipes.len()); // alloc: Cold
+        for (i, p) in pipes.iter().enumerate() {
+            let rows = self.pipeline_reads(graph.pipelines.get(i)?, &nodes)?.max(p.predicted_rows).max(p.build_rows);
+            visits.push(rows.checked_mul(times[i]).filter(|&r| r != u64::MAX)?); // alloc: Cold
+        }
+        Some(visits)
+    }
+
+    /// One graph pipeline's visits per run (`entry_reads`), its nested inner sides included.
+    fn pipeline_reads(&self, q: &gravity_decompose::PipelineNode<'_>, nodes: &[(i32, Node<'_>)]) -> Option<u64> {
+        use gravity_decompose::{Op, Source, join::JoinDesc, ops::shared::subplan::SubForm};
+        stack_depth_core::check_stack_depth_or_panic();
+        let node = |id: i32| nodes.binary_search_by_key(&id, |n| n.0).ok().map(|i| nodes[i].1);
+        // a node's own rows: what a scan reads (`rows`: the relation's tuples under a residual filter), else its plan's
+        let own = |n: Node<'_>| -> Option<u64> {
+            if unbounded_srf(n) {
+                return None;
+            }
+            match scan_of(n) {
+                Some(_) => Some(self.rows(Some(n), u64::MAX).most),
+                None => form_rows(n),
+            }
+        };
+        let mut rows = q.desc.predicted_rows.max(q.desc.build_rows).max(1);
+        match &q.source {
+            Source::Range { .. } | Source::Index { .. } | Source::Bitmap { .. } | Source::Tid { .. } => {
+                let n = node(q.node_id)?;
+                scan_of(n)?;
+                rows = rows.max(own(n)?);
+            }
+            Source::Values { lists, .. } => rows = rows.max(lists.len() as u64),
+            Source::Const | Source::Breaker { .. } => {}
+            _ => return None,
+        }
+        for n in q.node_ops.iter() {
+            rows = rows.max(own(node(n.node_id)?)?);
+        }
+        if rows == u64::MAX {
+            return None;
+        }
+        let input = rows;
+        for op in q.ops.iter() {
+            let inner = match op {
+                Op::Join(JoinDesc::Nest { inner, .. }) => inner,
+                Op::SubPlan(sp) => match &sp.form {
+                    SubForm::Nested { inner } => inner,
+                    _ => continue,
+                },
+                Op::Srf(_) | Op::Write(_) | Op::Lock(_) => return None,
+                _ => continue,
+            };
+            rows = rows.max(input.checked_mul(self.pipeline_reads(inner, nodes)?)?);
+        }
+        Some(rows)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

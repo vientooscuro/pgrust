@@ -1787,6 +1787,11 @@ fn create_indexscan_plan<'mcx>(
     plan.indexorderbyorig = indexorderbys;
     plan.indexorderbyops = indexorderbyops;
     plan.indexorderdir = indexscandir;
+    plan.index_rows = {
+        let PathNode::IndexPath(ip) = run.root.path(best_path) else { unreachable!() };
+        let fetched = ip.indexselectivity * run.root.rel(ip.path.parent).tuples;
+        if fetched.is_finite() && fetched >= 0.0 { crate::costsize::clamp_row_est(fetched) } else { 0.0 }
+    };
     copy_generic_path_info(run, &mut plan.scan.plan, best_path);
     Ok(plan.seal())
 }

@@ -464,6 +464,20 @@ pub struct Entry {
     record: Option<Box<record::Record>>,
 }
 
+/// `PGRUST_GRAVITY_TIERLOG`: the first call of each pipeline of a program on this thread (which entries a statement runs).
+pub(crate) fn ran_log(program: &Program, pipeline: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| crate::env::set("PGRUST_GRAVITY_TIERLOG")) {
+        return;
+    }
+    thread_local! { static SEEN: std::cell::RefCell<std::collections::HashSet<(usize, usize)>> = Default::default(); }
+    let at = program as *const Program as usize;
+    if SEEN.with(|s| s.borrow_mut().insert((at, pipeline))) {
+        let (n, id) = (program.pipelines.len(), program.code_of(pipeline).identity().0 as u64 ^ pipeline as u64);
+        eprintln!("TIERLOG ran prog={at:x} pipe={pipeline} of={n} id={id:x}");
+    }
+}
+
 /// H16 (d): a tier-0 program's tier for this execution, decided at its start and never changed inside it.
 /// Small serial executions may interpret again while the pool still owns the compile.
 /// Recheck widths and predicted rows on every execution. A compile that fails
@@ -490,6 +504,7 @@ fn settle_tier(program: &Program, widths: Widths<'_>) {
     let interpret = can_interpret && cap != 0 && program.pipelines.iter().enumerate().all(|(i, p)| {
         program.code_of(i).tier0().is_none() || widths.serial(i, p) && p.predicted_rows.min(bound) <= cap
     });
+    let log = crate::env::set("PGRUST_GRAVITY_TIERLOG").then(std::time::Instant::now);
     for i in 0..program.pipelines.len() {
         if let Some(t) = program.code_of(i).tier0() {
             // a failed compile interprets this execution and every later one (never the statement's error)
@@ -497,6 +512,10 @@ fn settle_tier(program: &Program, widths: Widths<'_>) {
                 t.note_run();
             }
         }
+    }
+    if let Some(t0) = log {
+        let rows: Vec<(i64, bool)> = program.pipelines.iter().enumerate().map(|(i, p)| (p.predicted_rows as i64, widths.serial(i, p))).collect(); // alloc: Cold
+        eprintln!("TIERLOG settle interpret={interpret} can={can_interpret} cap={cap} bound={} us={} rows={rows:?}", bound as i64, t0.elapsed().as_micros());
     }
 }
 

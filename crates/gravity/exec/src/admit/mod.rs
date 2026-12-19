@@ -1893,6 +1893,10 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
         && is_nested()
         && gravity_hosts::ops::srf::recordset::may_complete_inline(pstmt, params)
         && entry::partial_reader(pstmt);
+    if gravity_driver::env::set("PGRUST_GRAVITY_TIERLOG") {
+        let rows: Vec<(i64, i64)> = lowered.descs.pipelines.iter().map(|p| (p.predicted_rows as i64, p.build_rows as i64)).collect(); // alloc: Cold
+        eprintln!("TIERLOG descs nested={} pipes={} rows={:?}", is_nested(), rows.len(), rows);
+    }
     let codes = match backend(&lowered.ir, &lowered.funcs, lowered.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &lowered.tagged), &price, on_demand)? {
         Ok(c) => c,
         Err(r) => return Ok(r),

@@ -72,6 +72,9 @@ pub enum PagePrice {
     Entries { visits: Vec<u64>, ceiling: u64 },
     /// Only the first entry reads the whole input. The rest read a page.
     SortedPage { read: u64, visits: u64 },
+    /// The rows every entry visits over the whole first execution (exec knobs/tier0.rs `entry_reads`): the entries whose
+    /// interpretation would cost more than their own compile are compiled alone, the rest interpret.
+    Reads(Vec<u64>),
 }
 
 fn entry_cap(program: &Program, entries: &[Func], visits: &[u64]) -> Option<u64> {
@@ -272,6 +275,81 @@ fn split_work(sizes: impl ExactSizeIterator<Item = (usize, u64)>, visits: &[u64]
     Some(InitialNative { slots, peak: ceiling })
 }
 
+/// `PagePrice::Reads`: the entries to compile before the first row, by each entry's own break-even (the interpreter's
+/// extra over its rows against the compile of its lines, tier 0's twofold margin on the interpreter's side), and the row
+/// cap of the rest. Refused (the whole-module compile) unless the split saves a quarter of that compile at least: every
+/// extra module pays the compiler's fixed cost, and the pool compiles the whole module besides.
+fn reads_split(program: &Program, entries: &[Func], visits: &[u64]) -> Option<InitialNative> {
+    if entries.len() != program.funcs.len() || visits.len() != entries.len()
+        || cfg!(target_family = "wasm") || cache::budget_bytes() == 0
+        || !entries.iter().enumerate().all(|(i, e)| e.index() == i)
+    {
+        return None;
+    }
+    if program.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, gravity_ir::Op::Call { .. })))) {
+        return None;
+    }
+    let sizes = entries.iter().map(|&e| program.func(e).blocks.iter().map(|b| b.insts.len() as u64 + 1).sum::<u64>());
+    split_reads(sizes, visits)
+}
+
+fn split_reads(sizes: impl ExactSizeIterator<Item = u64>, visits: &[u64]) -> Option<InitialNative> {
+    use gravity_program::cost::compile::{COMPILE_FIXED, COMPILE_PER_LINE, INTERP_ROW_FLOOR, INTERP_ROW_PER_LINE};
+    if visits.len() != sizes.len() {
+        return None;
+    }
+    let (mut native, mut interp, mut lines, mut peak) = (0.0, 0.0, 0u64, 0u64);
+    let mut slots = Vec::new(); // alloc: Cold
+    for (i, (n, &rows)) in sizes.zip(visits).enumerate() {
+        if n == 0 || rows == u64::MAX {
+            return None;
+        }
+        lines = lines.checked_add(n)?;
+        let compile = COMPILE_FIXED.ns + COMPILE_PER_LINE.ns * n as f64;
+        let cost = (INTERP_ROW_PER_LINE.ns * n as f64).max(INTERP_ROW_FLOOR.ns) * rows.max(1) as f64;
+        if 2.0 * cost > compile {
+            native += compile;
+            slots.push(i); // alloc: Cold
+        } else {
+            interp += cost;
+            peak = peak.max(rows.max(1));
+        }
+    }
+    let full = COMPILE_FIXED.ns + COMPILE_PER_LINE.ns * lines as f64;
+    if peak == 0 || native + 2.0 * interp > 0.75 * full {
+        return None;
+    }
+    Some(InitialNative { slots, peak })
+}
+
+#[cfg(test)]
+mod split_reads_tests {
+    use super::split_reads;
+
+    #[test]
+    fn only_the_entries_that_read_many_rows_compile() {
+        // a 158k-row filtered scan beside three wide entries of a few rows each
+        let plan = split_reads([900u64, 12_000, 9_000, 7_000].into_iter(), &[158_000, 3, 1, 40]).unwrap();
+        assert_eq!(plan.slots, [0]);
+        assert_eq!(plan.peak, 40);
+        // nothing heavy: every entry interprets
+        let all = split_reads([900u64, 12_000].into_iter(), &[20, 3]).unwrap();
+        assert!(all.slots.is_empty());
+        assert_eq!(all.peak, 20);
+    }
+
+    #[test]
+    fn a_split_that_saves_little_or_knows_too_little_is_refused() {
+        // the heavy entries are most of the module
+        assert!(split_reads([20_000u64, 1_000].into_iter(), &[50_000, 2]).is_none());
+        // every entry heavy
+        assert!(split_reads([2_000u64, 3_000].into_iter(), &[50_000, 90_000]).is_none());
+        // an unknown estimate, or a mismatch
+        assert!(split_reads([2_000u64, 3_000].into_iter(), &[u64::MAX, 2]).is_none());
+        assert!(split_reads([2_000u64, 3_000].into_iter(), &[2]).is_none());
+    }
+}
+
 /// Compile selected leaves synchronously through the standard mapping
 /// cache. Failure of this optional path falls back to the ordinary module
 /// compile, except that resource errors and cancellation must propagate.
@@ -386,6 +464,12 @@ pub fn mapped_cached_for_plan(
     let key = key.unwrap_or_else(|| cache::key_of(program));
     let (cap, derived) = tier0_rows(program);
     let (rows, bound) = if cap != 0 { rows_read() } else { (u64::MAX, u64::MAX) };
+    if tier_log() {
+        let sizes: Vec<u64> = entries.iter().map(|&e| program.func(e).blocks.iter().map(|b| b.insts.len() as u64 + 1).sum()).collect(); // alloc: Cold
+        let calls = program.funcs.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, gravity_ir::Op::Call { .. }))));
+        eprintln!("TIERLOG admit key={:x} lines={} funcs={} entries={} calls={} cap={} derived={} rows={} bound={} on_demand={} hit={} sizes={:?}",
+            key.0 as u64, ir_lines(program), program.funcs.len(), entries.len(), calls, cap, derived, rows as i64, bound as i64, on_demand, cache::lookup_keyed(key, entries).is_some(), sizes);
+    }
     if on_demand && derived && rows == u64::MAX && !cfg!(target_family = "wasm")
         && tier0_hold_ms() == 0 && cache::budget_bytes() != 0
     {
@@ -411,6 +495,16 @@ pub fn mapped_cached_for_plan(
                     if policy.slots != [0] { return None; }
                     split = Some(policy);
                     Some(visits)
+                }
+                PagePrice::Reads(visits) => {
+                    let policy = reads_split(program, entries, &visits);
+                    if tier_log() { eprintln!("TIERLOG split key={:x} got={:?}", key.0 as u64, policy.as_ref().map(|p| (p.slots.clone(), p.peak))); }
+                    let policy = policy?;
+                    let max = policy.peak;
+                    if !policy.slots.is_empty() {
+                        split = Some(policy);
+                    }
+                    Some(max)
                 }
                 PagePrice::Sites(_) if rows == u64::MAX => None,
                 PagePrice::Sites(charges) => page_cap(ir_lines(program), rows, &charges),
@@ -441,6 +535,7 @@ pub fn mapped_cached_for_plan(
                     None => Some(Vec::new()),
                 };
                 if let Some(leaves) = leaves {
+                    if tier_log() { eprintln!("TIERLOG path key={:x} tier0 cap={} alt={} native_leaves={}", key.0 as u64, cap, alternative.is_some(), leaves.len()); }
                     fires::fire("tier0.interpreted"); // shapecheck fire signal (REGISTRY EX-18): a miss runs its first execution interpreted
                     let (mut codes, outcome) = tiered_codes(program, entries, cap, bound, key, alternative.is_some())?;
                     for (i, code) in leaves {
@@ -456,7 +551,19 @@ pub fn mapped_cached_for_plan(
     }
     #[cfg(not(target_family = "wasm"))]
     if derived && !cfg!(target_os = "macos") {
-        if let Some(codes) = parallel_native(program, entries, key)? { return Ok(codes); }
+        let t = std::time::Instant::now();
+        if let Some(codes) = parallel_native(program, entries, key)? {
+            if tier_log() { eprintln!("TIERLOG path key={:x} parallel us={} lookup={:?}", key.0 as u64, t.elapsed().as_micros(), codes.1.lookup as u8); }
+            return Ok(codes);
+        }
+    }
+    if tier_log() {
+        let t = std::time::Instant::now();
+        let r = compiled_keyed(key, program, entries);
+        let tm = r.as_ref().map(|c| c.1.timing).unwrap_or_default();
+        let passes: Vec<u64> = gravity_tpde::view::PASS_TOTAL_NS.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed) / 1000).collect(); // alloc: Cold
+        eprintln!("TIERLOG path key={:x} sync us={} view={} analysis={} encode={} install={} total={} passes_us={:?}", key.0 as u64, t.elapsed().as_micros(), tm.view_ns / 1000, tm.analysis_ns / 1000, tm.encode_ns / 1000, tm.install_ns / 1000, tm.total_ns / 1000, passes);
+        return r;
     }
     #[cfg(not(target_os = "macos"))]
     return compiled_keyed(key, program, entries);
@@ -640,6 +747,22 @@ pub const TIER0_ENV: &str = "PGRUST_GRAVITY_TIER0";
 /// many ms before it compiles (at most the cost home's `TIER0_HOLD_MAX_MS`), so the program's next execution waits for it
 /// (cache `Flight::wait`) as for a long compile. Unset, unparsable or 0 = no hold (read once).
 pub const TIER0_HOLD_ENV: &str = "PGRUST_GRAVITY_TIER0_HOLD_MS";
+
+/// `PGRUST_GRAVITY_TIERLOG`: one stderr line per backend admission with the tier inputs (read once).
+fn tier_log() -> bool {
+    static ON: pgsync::OnceLock<bool> = pgsync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = gravity_driver::env::set("PGRUST_GRAVITY_TIERLOG");
+        if on {
+            fn clock() -> u64 {
+                static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+            }
+            gravity_tpde::set_clock(clock);
+        }
+        on
+    })
+}
 
 fn tier0_hold_ms() -> u64 {
     static HOLD: pgsync::OnceLock<u64> = pgsync::OnceLock::new();

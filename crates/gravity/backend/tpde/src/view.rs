@@ -155,6 +155,9 @@ pub struct Phi<'s> {
     pub incoming: PgVec<'s, (u32, Value)>,
 }
 
+/// Every view build's `pass_ns`, summed over the process (a diagnostic counter: `PGRUST_GRAVITY_TIERLOG` prints it).
+pub static PASS_TOTAL_NS: [core::sync::atomic::AtomicU64; 19] = [const { core::sync::atomic::AtomicU64::new(0) }; 19];
+
 /// The passes of `FnView::build_in`, in order, for `FnView::pass_ns`.
 pub const PASS_NAMES: [&str; 19] = ["blocks", "loop_bodies", "insts_edges", "layout_succs", "block_freqs", "consts", "propagate_copies", "forward_phis", "eliminate_dead", "fuse_compares", "fuse_immediates", "fuse_narrow_ops", "fuse_narrow_moves", "fuse_addresses", "fuse_stores", "fuse_flags", "pick_fixed", "compute_weights", "pick_phi_reuse"];
 
@@ -954,6 +957,7 @@ impl<'s> FnView<'s> {
         marks[19] = pass_end();
         for i in 0..19 {
             view.pass_ns[i] = marks[i + 1] - marks[i];
+            PASS_TOTAL_NS[i].fetch_add(view.pass_ns[i], core::sync::atomic::Ordering::Relaxed);
         }
     }
 

@@ -208,6 +208,10 @@ pub struct IndexScan<'mcx> {
     pub indexorderbyorig: NodeList<'mcx>,
     pub indexorderbyops: OidList<'mcx>,
     pub indexorderdir: i32,
+    /// pgrust: the planner's estimate of the heap tuples the index quals select per scan, before the residual `qual`
+    /// (`indexSelectivity * rel->tuples`, what a BitmapIndexScan's `plan_rows` carries); 0 = unknown. Not printed or read
+    /// back: only the executor's first-run tier choice weighs it.
+    pub index_rows: f64,
 }
 
 /// `indexorderdir` carries the C ScanDirection value (-1/0/1).

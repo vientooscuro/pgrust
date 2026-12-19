@@ -966,6 +966,7 @@ impl<'m> Rd<'m> {
                 indexorderbyorig: self.list(f.raw("indexorderbyorig")?)?,
                 indexorderbyops: self.oid_list(f.raw("indexorderbyops")?)?,
                 indexorderdir: f.i32("indexorderdir")?,
+                index_rows: 0.0,
             }),
             Kind::IndexOnlyScan => self.mk(IndexOnlyScan {
                 scan: self.scan_base(f)?,
