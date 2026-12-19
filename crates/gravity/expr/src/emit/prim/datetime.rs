@@ -289,45 +289,54 @@ impl Dt<'_, '_> {
         self.sub(x, qd)
     }
 
-    /// `(year, month, day)` of the Julian day `jd` (`-LOW_DAYS ≤ jd < 2^27`, a date's `2^31` under `wide`), PostgreSQL's `j2date`; the year is
-    /// astronomical (0 = 1 BC).
-    fn j2date(&mut self, jd: Value) -> (Value, Value, Value) {
+    /// Astronomical year and the requested day or month. A year-only
+    /// field needs no conversion past the four-year cycle.
+    fn calendar(&mut self, jd: Value, unit: Unit) -> (Value, Value) {
+        // PostgreSQL's j2date. With J = 146097*q + r, 0 <= r < 146097,
+        // c = (4*J + 3)/146097 = 4*q + (4*r + 3)/146097. Its low two
+        // bits are the century correction, so c - c/4 replaces 3*q + extra.
         let julian = self.addk(jd, 32044);
-        let quad = self.udiv(julian, 146_097, self.jb(28));
-        let qd = self.mulk(quad, 146_097);
-        let rest = self.sub(julian, qd);
-        let rest4 = self.mulk(rest, 4);
-        let extra = self.addk(rest4, 3);
-        let ex = self.udiv(extra, 146_097, 20);
-        let q3 = self.mulk(quad, 3);
-        let j2 = self.addk(julian, 60);
-        let j2 = self.add(j2, q3);
-        let j2 = self.add(j2, ex);
-        let quad2 = self.udiv(j2, 1461, self.jb(28));
-        let q2d = self.mulk(quad2, 1461);
-        let j3 = self.sub(j2, q2d);
-        let j34 = self.mulk(j3, 4);
-        let y = self.udiv(j34, 1461, 13);
-        let a = self.addk(j3, 305);
-        let a = self.urem(a, 365, 11);
-        let c = self.addk(j3, 306);
-        let c = self.urem(c, 366, 11);
+        let four = self.mulk(julian, 4);
+        let biased = self.addk(four, 3);
+        let c = self.udiv(biased, 146_097, self.jb(30));
+        let q = self.ushr(c, 2);
+        let delta = self.sub(c, q);
+        let base = self.addk(julian, 60);
+        let days = self.add(base, delta);
+        let four = self.mulk(days, 4);
+        let years = self.udiv(four, 1461, self.jb(30));
+        let year = self.addk(years, -4800);
+        if !matches!(unit, Unit::Day | Unit::Month | Unit::Quarter) {
+            return (year, self.k(1));
+        }
+        // In this adjusted calendar the first year of each cycle has
+        // ordinal 0..365, the others 1..365. Rotate at March 1 (60).
+        let base = self.mulk(years, 365);
+        let cycles = self.ushr(years, 2);
+        let start = self.add(base, cycles);
+        let ordinal = self.sub(days, start);
+        let mask = self.k(3);
+        let y = self.bin(IntBinOp::And, years, mask);
         let zero = self.k(0);
-        let y0 = self.b.icmp(IntCond::Eq, y, zero);
-        let j4 = self.b.select(y0, c, a);
-        let j4 = self.addk(j4, 123);
-        let q24 = self.mulk(quad2, 4);
-        let y2 = self.add(y, q24);
-        let year = self.addk(y2, -4800);
+        let leap = self.b.icmp(IntCond::Eq, y, zero);
+        let full = self.k(366);
+        let normal = self.k(365);
+        let span = self.b.select(leap, full, normal);
+        let march = self.k(60);
+        let winter = self.b.icmp(IntCond::Slt, ordinal, march);
+        let shift = self.b.select(winter, span, zero);
+        let j4 = self.add(ordinal, shift);
+        let j4 = self.addk(j4, 63);
         let m2141 = self.mulk(j4, 2141);
-        let quad3 = self.ushr(m2141, 16);
-        let d7834 = self.mulk(quad3, 7834);
-        let d7834 = self.ushr(d7834, 8);
-        let day = self.sub(j4, d7834);
-        let m10 = self.addk(quad3, 10);
+        let quad = self.ushr(m2141, 16);
+        if unit == Unit::Day {
+            let d7834 = self.mulk(quad, 7834);
+            let d7834 = self.ushr(d7834, 8);
+            return (year, self.sub(j4, d7834));
+        }
+        let m10 = self.addk(quad, 10);
         let m10 = self.urem(m10, 12, 5);
-        let month = self.addk(m10, 1);
-        (year, month, day)
+        (year, self.addk(m10, 1))
     }
 
     /// The Julian day of `(year, month, 1)`, PostgreSQL's `date2j` (`year ≥ −4713`, `1 ≤ month ≤ 12`).
@@ -429,10 +438,9 @@ impl Dt<'_, '_> {
             let sunday = self.b.icmp(IntCond::Eq, dow, zero);
             return self.b.select(sunday, seven, dow);
         }
-        let (year, month, day) = self.j2date(jd);
+        let (year, part) = self.calendar(jd, unit);
         match unit {
-            Unit::Day => day,
-            Unit::Month => month,
+            Unit::Day | Unit::Month => part,
             Unit::Year => {
                 // there is no year 0: 1 BC (astronomical 0) is -1
                 let zero = self.k(0);
@@ -441,7 +449,7 @@ impl Dt<'_, '_> {
                 self.b.select(ad, year, bc)
             }
             Unit::Quarter => {
-                let m = self.addk(month, -1);
+                let m = self.addk(part, -1);
                 let q = self.udiv(m, 3, 4);
                 self.addk(q, 1)
             }
@@ -512,7 +520,7 @@ impl Dt<'_, '_> {
             Unit::Day => USECS_PER_DAY,
             _ => {
                 let (jd, _) = self.split_day(ts);
-                let (year, month, _) = self.j2date(jd);
+                let (year, month) = self.calendar(jd, unit);
                 let m = match unit {
                     Unit::Month => month,
                     Unit::Quarter => {
@@ -664,7 +672,7 @@ impl Dt<'_, '_> {
         if unit == Unit::Day {
             return jd;
         }
-        let (year, month, _) = self.j2date(jd);
+        let (year, month) = self.calendar(jd, unit);
         match unit {
             Unit::Year => year,
             Unit::Quarter => {
@@ -763,7 +771,7 @@ mod tests {
     /// Every `(d, bits)` pair the single-product route uses has a magic, exact over a dense sample.
     #[test]
     fn magics_exist_and_divide() {
-        for (d, bits) in [(234_375u64, 24u32), (3_515_625, 27), (146_097, 28), (146_097, 20), (1461, 28), (1461, 13), (365, 11), (366, 11), (12, 5), (7, 28), (100, 20), (3, 4), (10, 20), (1000, 20), (7, 9)] {
+        for (d, bits) in [(234_375u64, 24u32), (3_515_625, 27), (146_097, 30), (1461, 30), (12, 5), (7, 28), (100, 20), (3, 4), (10, 20), (1000, 20), (7, 9)] {
             let (m, s) = magic(d, bits).unwrap_or_else(|| panic!("no magic for {d} / {bits}"));
             let top = 1u64 << bits;
             let step = (top / 4_000_000).max(1);
@@ -781,7 +789,7 @@ mod tests {
     /// of reach `udiv` takes the high product over the operand's bound; it exists and divides the range exactly.
     #[test]
     fn wide_divisors_divide() {
-        for (d, bits) in [(146_097u64, 33u32), (1461, 33), (146_097, 20), (1461, 13), (365, 11), (366, 11), (7, 33), (100, 24), (100, 25), (10, 24), (1000, 24), (4, 24)] {
+        for (d, bits) in [(146_097u64, 35u32), (1461, 35), (7, 33), (100, 24), (100, 25), (10, 24), (1000, 24), (4, 24)] {
             let top = 1u64 << bits;
             let step = (top / 4_000_000).max(1);
             let xs = || (0..top).step_by(step as usize).chain(top.saturating_sub(1000)..top).chain(0..top.min(1000));
