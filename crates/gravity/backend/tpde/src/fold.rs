@@ -13,57 +13,68 @@ use crate::view::const_canon;
 /// The program with its constant instructions folded, `None` when nothing folds (the caller compiles the original); the
 /// constant tables in `m` (the compile's scratch).
 pub fn program(p: &Program, m: Mcx<'_>) -> Option<Program> {
-    let hit = |f: &Function| {
-        let c = consts(f, m);
-        f.blocks.iter().flat_map(|b| &b.insts).any(|i| i.result.is_some_and(|r| c[r.index()].is_none()) && eval(f, &c, &i.op, i.result.map_or(Type::I64, |r| f.values[r.index()])).is_some())
-    };
-    if !p.funcs.iter().any(hit) {
-        return None;
+    let mut out: Option<Program> = None;
+    for (fi, f) in p.funcs.iter().enumerate() {
+        let mut c = consts(f, m);
+        loop {
+            let mut revisit = false;
+            for (bi, b) in f.blocks.iter().enumerate() {
+                for (ii, inst) in b.insts.iter().enumerate() {
+                    let Some(r) = inst.result else { continue };
+                    if matches!(c[r.index()], Fact::Known(..)) {
+                        continue;
+                    }
+                    let ty = f.values[r.index()];
+                    let Some(bits) = eval(&mut c, &inst.op, ty) else { continue };
+                    let bits = const_canon(ty, bits) as u64;
+                    // Block numbers need not follow dominance. Another
+                    // sweep is necessary only if a previous evaluation
+                    // asked for a value before it became constant.
+                    revisit |= matches!(c[r.index()], Fact::Awaited);
+                    c[r.index()] = Fact::Known(ty, bits);
+                    let q = out.get_or_insert_with(|| p.clone());
+                    q.funcs[fi].blocks[bi].insts[ii].op = Op::Const { ty, bits };
+                }
+            }
+            if !revisit {
+                break;
+            }
+        }
     }
-    let mut q = p.clone();
-    q.funcs.iter_mut().for_each(|f| function(f, m));
-    Some(q)
+    out
 }
 
-fn consts<'m>(f: &Function, m: Mcx<'m>) -> PgVec<'m, Option<(Type, u64)>> {
-    let mut c = pg_vec![in m; None; f.values.len()];
+
+#[derive(Clone, Copy)]
+enum Fact {
+    Unknown,
+    Awaited,
+    Known(Type, u64),
+}
+
+fn consts<'m>(f: &Function, m: Mcx<'m>) -> PgVec<'m, Fact> {
+    let mut c = pg_vec![in m; Fact::Unknown; f.values.len()];
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
         if let (Some(r), Op::Const { ty, bits }) = (i.result, &i.op) {
-            c[r.index()] = Some((*ty, *bits));
+            c[r.index()] = Fact::Known(*ty, *bits);
         }
     }
     c
 }
 
-/// `f`'s foldable instructions rewritten as `Op::Const` in place.
-fn function(f: &mut Function, m: Mcx<'_>) {
-    let mut c = consts(f, m);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in 0..f.blocks.len() {
-            for ii in 0..f.blocks[bi].insts.len() {
-                let Some(r) = f.blocks[bi].insts[ii].result else { continue };
-                let ty = f.values[r.index()];
-                if c[r.index()].is_some() {
-                    continue;
-                }
-                let Some(bits) = eval(f, &c, &f.blocks[bi].insts[ii].op, ty) else { continue };
-                let bits = const_canon(ty, bits) as u64;
-                f.blocks[bi].insts[ii].op = Op::Const { ty, bits };
-                c[r.index()] = Some((ty, bits));
-                changed = true;
-            }
-        }
-    }
-}
-
 /// The constant `op` computes at result type `ty` when its operands are constants, else `None`.
-fn eval(_f: &Function, c: &[Option<(Type, u64)>], op: &Op, ty: Type) -> Option<u64> {
+fn eval(c: &mut [Fact], op: &Op, ty: Type) -> Option<u64> {
     if !(ty == Type::Bool || ty.is_int()) {
         return None;
     }
-    let k = |v: gravity_ir::Value| c[v.index()];
+    let mut k = |v: gravity_ir::Value| match c[v.index()] {
+        Fact::Known(t, x) => Some((t, x)),
+        Fact::Awaited => None,
+        Fact::Unknown => {
+            c[v.index()] = Fact::Awaited;
+            None
+        }
+    };
     match *op {
         Op::IntBin { op, a, b } => k(a).zip(k(b)).and_then(|(x, y)| bin(op, ty, x.1, y.1)),
         Op::Icmp { cond, a, b } => k(a).zip(k(b)).and_then(|(x, y)| cmp(cond, x.0, x.1, y.1)),
@@ -172,5 +183,39 @@ mod tests {
         assert!(consts.contains(&100) && consts.contains(&0), "1 x 100 and 0 x 10^4 folded: {consts:?}");
         assert_eq!(p.funcs[0].blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, Op::IntBin { op: IntBinOp::Mul, .. })).count(), 1, "the original keeps its ops");
         assert!(super::program(&q, ctx.mcx()).is_none(), "a folded program folds no further");
+    }
+
+    #[test]
+    fn earlier_block_waits_for_a_later_definition_and_only_the_chosen_arm() {
+        let mut pb = ProgramBuilder::new();
+        let f = pb.declare_func("backwards", &[Type::I64], &[Type::I64]);
+        let mut fb = pb.define(f);
+        let live = fb.params()[0];
+        let out = fb.create_block(&[]);
+        let mid = fb.create_block(&[]);
+        let first = fb.create_block(&[]);
+        let one = fb.iconst(Type::I64, 1);
+        let four = fb.iconst(Type::I64, 4);
+        fb.br(first, &[]);
+        fb.switch_to(first);
+        let two = fb.int_bin(IntBinOp::Add, one, one);
+        fb.br(mid, &[]);
+        fb.switch_to(mid);
+        let square = fb.int_bin(IntBinOp::Mul, two, two);
+        let yes = fb.icmp(IntCond::Eq, square, four);
+        fb.br(out, &[]);
+        fb.switch_to(out);
+        let pick = fb.select(yes, square, live);
+        let answer = fb.int_bin(IntBinOp::Sub, pick, one);
+        fb.ret(&[answer]);
+        let p = pb.finish();
+        let ctx = mcx::MemoryContext::new("fold-backwards");
+        let q = super::program(&p, ctx.mcx()).unwrap();
+        let original = &p.funcs[0].blocks[out.index()].insts;
+        let folded = &q.funcs[0].blocks[out.index()].insts;
+        assert!(matches!(original[0].op, Op::Select { .. }));
+        assert!(matches!(folded[0].op, Op::Const { ty: Type::I64, bits: 4 }));
+        assert!(matches!(folded[1].op, Op::Const { ty: Type::I64, bits: 3 }));
+        assert!(super::program(&q, ctx.mcx()).is_none());
     }
 }
