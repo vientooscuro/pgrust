@@ -152,20 +152,21 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, checks: &m
             return Ok(());
         }
     }
-    let keys = crate::relnode::pgvec_clone_shallow(run.mcx, keys);
-    let limit = root.limit_tuples;
-    if !grouped && checks.projection.is_none() {
+    // A skewed join already validates each cheap output through preserve.
+    if !grouped && !short_estimate && checks.projection.is_none() {
         checks.projection = Some(page_order::projection_may_stop(run)?);
     }
-    if !grouped && checks.projection == Some(false) {
-        return Ok(());
-    }
-    let path = if short_estimate {
-        let Some(checked) = page_order::preserve(run, path)? else { return Ok(()) };
-        checked
+    let source = if short_estimate {
+        page_order::preserve(run, path)?
+    } else if !grouped && checks.projection == Some(false) {
+        page_order::preserve_leaf(run, path)?
     } else {
-        path
+        Some(path)
     };
+    let Some(path) = source else { return Ok(()) };
+    let keys = if grouped { &run.root.group_pathkeys } else { &run.root.sort_pathkeys };
+    let keys = crate::relnode::pgvec_clone_shallow(run.mcx, keys);
+    let limit = run.root.limit_tuples;
     let sorted = crate::pathnode::create_sort_path(run, rel, path, keys, limit);
     // The sort references a live member of this same pathlist. add_path
     // can recycle its child on a fuzzy cost tie, invalidating both the

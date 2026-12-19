@@ -8,7 +8,7 @@ use types_pathnodes::{PathId, PathNode, PlannerInfo, PtId, AGG_SORTED};
 use crate::run::PlannerRun;
 
 mod validation;
-pub(super) use validation::preserve;
+pub(super) use validation::{preserve, preserve_leaf};
 
 const TEXT_BTREE_FAMILY: u32 = 1994;
 const INTEGER_BTREE_FAMILY: u32 = 1976;
@@ -109,26 +109,31 @@ pub(super) fn projection_may_stop<'m>(run: &mut PlannerRun<'m>) -> types_error::
     let Some(list) = run.processed_tlist else { return Ok(false) };
     for n in list.iter() {
         let t = n.as_target_entry().expect("processed target");
-        let e = t.expr;
-        if matches!(e.node_tag(), NodeTag::T_Var | NodeTag::T_Const | NodeTag::T_Param) {
-            continue;
+        if !may_stop_column(run, t.expr, t.ressortgroupref != 0)? {
+            return Ok(false);
         }
-        // make_sort_input_target postpones volatile and costly non-key
-        // projections on a limited query. Keep that decision unchanged.
-        if t.ressortgroupref == 0 && clauses::contain_volatile_functions(e)? {
-            continue;
-        }
-        if safe::<true>(None, e, 64) || fixed_json(run.mcx, e, 8, &mut 256)? || crate::decorrelate::eager_safe(e)? || literal_like_tree(run.mcx, e)? {
-            continue;
-        }
-        if t.ressortgroupref == 0 && run.parse().limitCount.is_some()
-            && crate::grouping::expensive_sort_projection(run, e)?
-        {
-            continue;
-        }
-        return Ok(false);
     }
     Ok(true)
+}
+
+fn may_stop_column<'m>(run: &mut PlannerRun<'m>, e: Node<'m>, sort: bool) -> types_error::PgResult<bool> {
+    if matches!(e.node_tag(), NodeTag::T_Var | NodeTag::T_Const | NodeTag::T_Param) {
+        return Ok(true);
+    }
+    // make_sort_input_target postpones volatile and costly non-key
+    // projections on a limited query. Keep that decision unchanged.
+    if !sort && clauses::contain_volatile_functions(e)? {
+        return Ok(true);
+    }
+    if safe::<true>(None, e, 64) || fixed_json(run.mcx, e, 8, &mut 256)? || crate::decorrelate::eager_safe(e)? || literal_like_tree(run.mcx, e)? {
+        return Ok(true);
+    }
+    if !sort && run.parse().limitCount.is_some()
+        && crate::grouping::expensive_sort_projection(run, e)?
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Moving the sort below a lateral lookup can make an aggregate stream
