@@ -50,6 +50,20 @@ def verify(db):
             for col in ("id", "tag"):
                 suffix = f" where s.{col}=%s::int order by s.id desc limit %s"
                 stmt = fields + suffix
+                computed = (
+                    "select case when s.id > 0 then t.label else 'x' end::varchar(12) as title, "
+                    "coalesce(s.n, 0)::bigint as amount, s.id as key_id"
+                    + sql + suffix
+                )
+                hits = [("alpha", 11, 1)] if col == "id" else [(None, 8, 2), ("alpha", 11, 1)]
+                for value in (13, None, 1 if col == "id" else 3, 13):
+                    args = (None if value is None else Int4(value), Int8(12))
+                    cur = db.execute(computed, args, binary=True, prepare=True)
+                    assert [(c.name, c.type_code) for c in cur.description] == [
+                        ("title", 1043), ("amount", 20), ("key_id", 23)
+                    ]
+                    assert cur.description[0].display_size == 12
+                    assert cur.fetchall() == ([] if value in (13, None) else hits)
                 want = [(1, "alpha", 11)] if col == "id" else [(2, None, 8), (1, "alpha", 11)]
                 for binary in (False, True):
                     assert fetch(stmt, 13, binary=binary) == []

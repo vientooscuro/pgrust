@@ -474,7 +474,14 @@ fn outer_key(p: &'static PlannedStmt<'static>, ps: &[ParamExternData], cplan: Ca
     if crate::glue::plan_key(cplan, 0).is_some_and(|k| crate::with_existing_backend(|b| b.memo.peek(k).is_some()) == Some(true)) {
         return None;
     }
-    let (mut n, _) = select::fixed_limit(root, ps)?;
+    // No child slot is copied for a proven miss. The top target list
+    // supplies the wire metadata even for computed columns.
+    if !keeps_first_row(limit, ps) || !limit.plan.qual.is_nil()
+        || limit.plan.righttree.is_some() || !limit.plan.initPlan.is_nil()
+    {
+        return None;
+    }
+    let mut n = limit.plan.lefttree?;
     let mut joined = false;
     let index = loop {
         let plan = n.as_plan()?;
