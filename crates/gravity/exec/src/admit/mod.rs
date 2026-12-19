@@ -1749,7 +1749,7 @@ fn bind(mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamLi
 
 /// A lowered program through the backend, with its recipes (an InitPlan program of a composed statement).
 fn compile_program(l: &gravity_lower::Lowered, graph: &PipelineGraph<'static>, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>) -> PgResult<Result<(Arc<Program>, Arc<RecipeSet>), Refused>> {
-    let codes = match backend(&l.ir, &l.funcs, l.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &l.tagged), None, false)? {
+    let codes = match backend(&l.ir, &l.funcs, l.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &l.tagged), &|_| None, false)? {
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
@@ -1770,10 +1770,10 @@ fn compile_program(l: &gravity_lower::Lowered, graph: &PipelineGraph<'static>, p
 /// compiles again, as the lowering does (`install`); a failure while an interrupt is pending takes it first; any other
 /// failure refuses "backend".
 /// `sites`: the program's tagged lines with their nodes' planned rows (knobs/tier0.rs `site_rows`), tier 0's weighing.
-fn backend<T>(ir: &gravity_backend::gravity_ir::Program, funcs: &[gravity_backend::gravity_ir::Func], key: Option<u128>, sites: &[(u32, u64)], page: Option<&dyn Fn() -> Option<gravity_backend::PagePrice>>, on_demand: bool) -> PgResult<Result<Vec<gravity_program::Code>, Result<T, Refused>>> {
+fn backend<T>(ir: &gravity_backend::gravity_ir::Program, funcs: &[gravity_backend::gravity_ir::Func], key: Option<u128>, sites: &[(u32, u64)], page: &dyn Fn(u64) -> Option<gravity_backend::PagePrice>, on_demand: bool) -> PgResult<Result<Vec<gravity_program::Code>, Result<T, Refused>>> {
     loop {
         cancelpoll::interrupts::check()?;
-        match gravity_backend::mapped_cached_for_execution(ir, funcs, key.map(gravity_backend::cache::CodeKey), sites, page, on_demand) {
+        match gravity_backend::mapped_cached_for_plan(ir, funcs, key.map(gravity_backend::cache::CodeKey), sites, page, on_demand) {
             Ok((c, _)) => return Ok(Ok(c)),
             Err(e) if e.message() == gravity_backend::cache::INTERRUPTED => {}
             Err(e) => {
@@ -1880,14 +1880,20 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
         };
         tpl_push(&mut arms, ArmTpl { program, recipes }, GRAPH_ROOT);
     }
-    let page = || crate::inputs::knobs::tier0::page_price(pstmt, mcx, graph, lowered);
+    let price = |rows| {
+        if rows == u64::MAX {
+            crate::inputs::knobs::tier0::nested_set_price(pstmt, mcx, graph, lowered)
+        } else {
+            crate::inputs::knobs::tier0::page_price(pstmt, mcx, graph, lowered)
+        }
+    };
     // An SPI cursor can exhaust the set before the first driver
     // start. Rebinding and suspension both retain the normal driver.
     let on_demand = !params.is_null() && !is_instrumented() && !is_publishing()
         && is_nested()
         && gravity_hosts::ops::srf::recordset::may_complete_inline(pstmt, params)
         && entry::partial_reader(pstmt);
-    let codes = match backend(&lowered.ir, &lowered.funcs, lowered.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &lowered.tagged), Some(&page), on_demand)? {
+    let codes = match backend(&lowered.ir, &lowered.funcs, lowered.key, &crate::inputs::knobs::tier0::site_rows(pstmt, &lowered.tagged), &price, on_demand)? {
         Ok(c) => c,
         Err(r) => return Ok(r),
     };

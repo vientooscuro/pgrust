@@ -1075,28 +1075,77 @@ mod ordered_probe_tests {
 const SMALL_ROWS: u64 = 64;
 const RANDOM_PAGE: f64 = 4.0;
 
-fn small_price(rows: u64, cost: f64) -> Option<u64> {
-    // Reserve at least one visit per random-page cost unit at the default
-    // setting. Very selective estimates over expensive scans stay native.
-    if !cost.is_finite() || cost < 0.0 || rows > SMALL_ROWS || cost > RANDOM_PAGE * SMALL_ROWS as f64 {
-        return None;
-    }
-    Some(rows.max((cost / RANDOM_PAGE).ceil() as u64).max(1))
+const READ_BUDGET: u64 = SMALL_ROWS * 2;
+
+#[derive(Clone, Copy)]
+enum SmallPlan {
+    Regular,
+    Nested { internal_set: bool },
 }
 
+impl SmallPlan {
+    fn charge(&self, rows: u64, cost: f64) -> Option<u64> {
+        let budget = match self {
+            Self::Regular => SMALL_ROWS,
+            Self::Nested { .. } => READ_BUDGET,
+        };
+        // Reserve at least one visit per random-page cost unit at the default
+        // setting. Very selective estimates over expensive scans stay native.
+        if !cost.is_finite() || cost < 0.0 || rows > budget || cost > RANDOM_PAGE * budget as f64 {
+            return None;
+        }
+        Some(rows.max((cost / RANDOM_PAGE).ceil() as u64).max(1))
+    }
+
+    fn input(&mut self, n: Node<'_>) -> Option<u64> {
+        use gravity_decompose::catalog::srf::{F_JSONB_ARRAY_ELEMENTS, F_JSONB_ARRAY_ELEMENTS_TEXT, F_UNNEST_ANYARRAY};
+        use types_nodes::primnodes::ParamKind;
+
+        let rows = form_rows(n)?;
+        if let Some(scan) = n.as_function_scan() {
+            let Self::Nested { internal_set } = self else { return None };
+            if scan.functions.len() != 1 { return None; }
+            let f = scan.functions.nth(0).as_range_tbl_function()?.funcexpr?.as_func_expr()?;
+            if !matches!(f.funcid, F_UNNEST_ANYARRAY | F_JSONB_ARRAY_ELEMENTS | F_JSONB_ARRAY_ELEMENTS_TEXT)
+                || !f.funcretset || f.args.len() != 1
+            {
+                return None;
+            }
+            // An external parameter can switch from an empty array to a large
+            // document on the same generic plan. Never estimate it here.
+            let arg = strip(f.args.nth(0));
+            let mut external = false;
+            gravity_decompose::expr::walk(arg, &mut |x| {
+                external |= x.as_param().is_some_and(|p| p.paramkind != ParamKind::PARAM_EXEC);
+                !external
+            });
+            if external { return None; }
+            *internal_set |= arg.as_param().is_some_and(|p| p.paramkind == ParamKind::PARAM_EXEC);
+        }
+        // For a derived join the two scan estimates can multiply. Price
+        // its work through total_cost, keeping the full charge on sources.
+        if matches!(self, Self::Nested { .. }) && n.as_nest_loop().is_some() && rows <= READ_BUDGET * READ_BUDGET {
+            return Some(1);
+        }
+        Some(rows)
+    }
+}
+
+
 impl Walk<'_, '_, '_> {
-    fn small_node(&self, n: Node<'_>, left: &mut usize, mut peak: u64) -> Option<u64> {
+    fn small_node(&self, n: Node<'_>, left: &mut usize, mut peak: u64, mode: &mut SmallPlan) -> Option<u64> {
         stack_depth_core::check_stack_depth_or_panic();
         *left = left.checked_sub(1)?;
         let p = n.as_plan()?;
         if p.parallel_aware || p.async_capable || n.as_recursive_union().is_some()
-            || n.as_function_scan().is_some() || n.as_project_set().is_some()
+            || n.as_project_set().is_some()
             || n.as_table_func_scan().is_some() || n.as_foreign_scan().is_some()
             || n.as_work_table_scan().is_some()
         {
             return None;
         }
-        peak = small_price(peak.max(form_rows(n)?), p.total_cost)?;
+        let input = mode.input(n)?;
+        peak = mode.charge(peak.max(input), p.total_cost)?;
         // No index restriction: the output estimate may hide an entire
         // filtered table. Include its grown tuple count even under LIMIT.
         if n.as_seq_scan().is_some()
@@ -1104,37 +1153,45 @@ impl Walk<'_, '_, '_> {
             || n.as_index_only_scan().is_some_and(|s| s.indexqual.is_nil())
         {
             let (rows, _) = self.scan_rows(scan_of(n)?.scanrelid);
-            peak = small_price(peak.max(rows), p.total_cost)?;
+            peak = mode.charge(peak.max(rows), p.total_cost)?;
         }
         let sub = n.as_subquery_scan().and_then(|s| s.subplan);
         for child in [p.lefttree, p.righttree, sub].into_iter().flatten() {
-            peak = self.small_node(child, left, peak)?;
+            peak = self.small_node(child, left, peak, mode)?;
         }
         let lists = [
             n.as_append().map(|a| &a.appendplans), n.as_merge_append().map(|a| &a.mergeplans),
             n.as_bitmap_and().map(|a| &a.bitmapplans), n.as_bitmap_or().map(|a| &a.bitmapplans),
         ];
         for child in lists.into_iter().flatten().flat_map(|q| q.iter()) {
-            peak = self.small_node(child, left, peak)?;
+            peak = self.small_node(child, left, peak, mode)?;
         }
         Some(peak)
     }
 
     fn small_entries(
-        &self, graph: &gravity_decompose::PipelineGraph<'_>, lowered: &gravity_lower::Lowered,
+        &self, graph: &gravity_decompose::PipelineGraph<'_>, lowered: &gravity_lower::Lowered, mut mode: SmallPlan,
     ) -> Option<Vec<u64>> {
         let pipes = &lowered.descs.pipelines;
-        if pipes.len() < 2 || pipes.len() != lowered.funcs.len() || lowered.ir.funcs.len() != pipes.len()
+        if pipes.len() < 2 || pipes.len() != lowered.funcs.len()
+            || matches!(mode, SmallPlan::Regular) && lowered.ir.funcs.len() != pipes.len()
             || graph.pipelines.len() != pipes.len() || !graph.refills.is_empty() || self.pstmt.parallelModeNeeded
         {
             return None;
         }
         let peak = pipes.iter().map(|p| p.predicted_rows.max(p.build_rows)).max()?;
-        if peak > SMALL_ROWS { return None; }
+        let limit = if matches!(mode, SmallPlan::Regular) { SMALL_ROWS } else { 1 };
+        if peak > limit { return None; }
         let mut left = 128;
-        let mut visits = self.small_node(self.pstmt.planTree?, &mut left, peak)?;
-        for n in self.pstmt.subplans.iter() {
-            visits = self.small_node(n?, &mut left, visits)?;
+        if self.pstmt.subplans.len() > left { return None; }
+        let mut visits = self.small_node(self.pstmt.planTree?, &mut left, peak, &mut mode)?;
+        // Pruned subplans leave holes to preserve plan IDs. Charge each
+        // live root just as site_rows does, without shifting any IDs.
+        for n in self.pstmt.subplans.iter().flatten() {
+            visits = self.small_node(n, &mut left, visits, &mut mode)?;
+        }
+        if matches!(mode, SmallPlan::Nested { internal_set: false }) {
+            return None;
         }
         Some(vec![visits; pipes.len()]) // alloc: Cold
     }
@@ -1142,20 +1199,52 @@ impl Walk<'_, '_, '_> {
 
 #[cfg(test)]
 mod small_price_tests {
-    use super::{SMALL_ROWS, RANDOM_PAGE, small_price};
+    use super::{READ_BUDGET, SMALL_ROWS, RANDOM_PAGE, SmallPlan};
+
+    #[test]
+    fn internal_set_price_counts_both_read_and_cost_limits() {
+        let mode = SmallPlan::Nested { internal_set: true };
+        let cap = READ_BUDGET as f64 * RANDOM_PAGE;
+        assert_eq!(mode.charge(READ_BUDGET, cap), Some(READ_BUDGET));
+        assert_eq!(mode.charge(READ_BUDGET + 1, 0.0), None);
+        assert_eq!(mode.charge(1, cap + 0.01), None);
+        assert_eq!(mode.charge(1, f64::NAN), None);
+        assert_eq!(SmallPlan::Regular.charge(1, cap), None);
+    }
 
     #[test]
     fn estimate_includes_reads_and_rejects_unknown_or_expensive_nodes() {
         let limit = SMALL_ROWS as f64 * RANDOM_PAGE;
-        assert_eq!(small_price(0, 0.0), Some(1));
-        assert_eq!(small_price(1, RANDOM_PAGE + 0.1), Some(2));
-        assert_eq!(small_price(1, limit), Some(SMALL_ROWS));
-        assert_eq!(small_price(SMALL_ROWS + 1, 0.0), None);
+        assert_eq!(SmallPlan::Regular.charge(0, 0.0), Some(1));
+        assert_eq!(SmallPlan::Regular.charge(1, RANDOM_PAGE + 0.1), Some(2));
+        assert_eq!(SmallPlan::Regular.charge(1, limit), Some(SMALL_ROWS));
+        assert_eq!(SmallPlan::Regular.charge(SMALL_ROWS + 1, 0.0), None);
         for cost in [limit + 0.1, -1.0, f64::INFINITY, f64::NAN] {
-            assert_eq!(small_price(1, cost), None);
+            assert_eq!(SmallPlan::Regular.charge(1, cost), None);
         }
     }
 }
+
+/// Only small serial subqueries with internal arrays may use their plan
+/// costs in place of a missing scan estimate. Keep the true row bound
+/// unknown. The backend prices helper calls and the driver rechecks widths.
+pub(crate) fn nested_set_price(
+    pstmt: &PlannedStmt<'_>,
+    mcx: Mcx<'_>,
+    graph: &gravity_decompose::PipelineGraph<'_>,
+    lowered: &gravity_lower::Lowered,
+) -> Option<gravity_backend::PagePrice> {
+    if !crate::admit::is_nested() || pstmt.commandType != types_nodes::CmdType::CMD_SELECT
+        || pstmt.hasModifyingCTE || !pstmt.rowMarks.is_nil() || super::width::forced_width().is_some()
+        || graph.init_plans.is_empty() || graph.reruns.is_empty() || form_rows(pstmt.planTree?)? != 1
+    {
+        return None;
+    }
+    let walk = Walk { pstmt, mcx };
+    let visits = walk.small_entries(graph, lowered, SmallPlan::Nested { internal_set: false })?;
+    Some(gravity_backend::PagePrice::Entries { visits, ceiling: 1 })
+}
+
 
 /// Preserve the established page estimate whenever one exists. Price a
 /// separate class of serial, scalar queries only after that path declines.
@@ -1178,7 +1267,7 @@ pub(crate) fn page_price(
         return None;
     }
     let walk = Walk { pstmt, mcx };
-    let visits = walk.form_entries(graph, lowered).or_else(|| walk.small_entries(graph, lowered))?;
+    let visits = walk.form_entries(graph, lowered).or_else(|| walk.small_entries(graph, lowered, SmallPlan::Regular))?;
     let ceiling = lowered.descs.pipelines.iter().map(|p| p.predicted_rows.max(p.build_rows)).max()?.max(1);
     Some(gravity_backend::PagePrice::Entries { visits, ceiling })
 }

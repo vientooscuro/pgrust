@@ -356,6 +356,22 @@ pub fn mapped_cached_for_execution(
     page: Option<&dyn Fn() -> Option<PagePrice>>,
     on_demand: bool,
 ) -> PgResult<(Vec<Code>, Outcome)> {
+    let estimate = |rows| {
+        if rows == u64::MAX { None } else { page.and_then(|f| f()) }
+    };
+    mapped_cached_for_plan(program, entries, key, sites, &estimate, on_demand)
+}
+
+/// The estimate is consulted only after the ordinary first-run price
+/// declined. An unknown scan count requires its own cost model.
+pub fn mapped_cached_for_plan(
+    program: &Program,
+    entries: &[Func],
+    key: Option<cache::CodeKey>,
+    sites: &[(u32, u64)],
+    price: &dyn Fn(u64) -> Option<PagePrice>,
+    on_demand: bool,
+) -> PgResult<(Vec<Code>, Outcome)> {
     check_entries(program, entries)?;
     debug_assert!(key.map_or(true, |k| k == cache::key_of(program)), "gravity backend: a code key that is not the program's");
     let key = key.unwrap_or_else(|| cache::key_of(program));
@@ -375,11 +391,15 @@ pub fn mapped_cached_for_execution(
     }
     let cap = if derived { sited_cap(program, rows, sites).unwrap_or(cap) } else { cap };
     let mut split = None;
-    let alternative = if derived && rows != u64::MAX && rows > cap {
-        page.and_then(|estimate| estimate())
+    let alternative = if derived && rows > cap {
+        price(rows)
             .and_then(|price| match price {
+                PagePrice::Sites(_) if rows == u64::MAX => None,
                 PagePrice::Sites(charges) => page_cap(ir_lines(program), rows, &charges),
                 PagePrice::Entries { visits, ceiling } => entry_cap(program, entries, &visits).or_else(|| {
+                    if rows == u64::MAX {
+                        return None;
+                    }
                     let policy = initial_native(program, entries, &visits, ceiling)?;
                     let max = policy.peak;
                     split = Some(policy);
