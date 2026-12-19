@@ -94,9 +94,15 @@ pub(crate) fn test_lists() -> mcx::Mcx<'static> {
     Box::leak(Box::new(mcx::MemoryContext::new_bump("lowerv4-test lists"))).mcx() // alloc: Cold
 }
 
-/// `node` compiled, its program's lists in `m` (memsig E-prog: `args::compile_scan`).
+/// `node` compiled, its program's lists in `m` (memsig E-prog: `args::compile_scan_as`).
 pub(crate) fn compiled<'p>(m: mcx::Mcx<'p>, gx: &Gx<'_, 'p>, node: Node<'p>, outer: Outer<'_, 'p>, id: i32, tableoid: Option<(i32, gravity_expr::TableOid)>, returning: Option<gravity_expr::nodes::Returning>) -> Compiled<'p> {
-    match crate::ops::agg::trans::args::compile_scan(m, node, gx.catalog, outer, tableoid, returning) { // V4R-178: an order-free ORDER BY's cell
+    compiled_as(m, gx, node, outer, id, tableoid, returning, false)
+}
+
+/// `compiled`, `island`: as one interpreter island at its root (`compile_island`).
+#[allow(clippy::too_many_arguments)]
+fn compiled_as<'p>(m: mcx::Mcx<'p>, gx: &Gx<'_, 'p>, node: Node<'p>, outer: Outer<'_, 'p>, id: i32, tableoid: Option<(i32, gravity_expr::TableOid)>, returning: Option<gravity_expr::nodes::Returning>, island: bool) -> Compiled<'p> {
+    match crate::ops::agg::trans::args::compile_scan_as(m, node, gx.catalog, outer, tableoid, returning, island) { // V4R-178: an order-free ORDER BY's cell
         Ok(c) => c,
         Err(gravity_expr::CompileError::Unsupported(k)) => shape(id, k.compile_refusal()),
         Err(gravity_expr::CompileError::Pg(_)) => shape(id, "an expression the catalog refused"),
@@ -173,6 +179,14 @@ pub(crate) fn compile_at<'p>(px: &mut Px<'_, 'p>, k: usize, j: usize, node: Node
     })
 }
 
+/// A projection entry of op `j` of pipeline `k` that gravity_lower `project_island::root_island` names (step/project.rs):
+/// the whole expression one interpreter call. No extension claims it (an island's nodes are the interpreter's, never
+/// rewritten after its arguments are laid); where gravity_expr declines the island the entry compiles as `compile_at`'s
+/// plain form, its constants words the key hashes by value too.
+pub(crate) fn compile_island<'p>(px: &mut Px<'_, 'p>, k: usize, j: usize, node: Node<'p>, id: i32) -> ExId {
+    compile_in_at_as(px, node, None, id, ((k, j), (k, j)), None, true, |_, _, _, _| None)
+}
+
 /// D531: `compile` of a projection entry a group keys by its integer word (step/project.rs): the numeric `extract` at its
 /// root emits that word (`RowRefs::word_root`, gravity_expr's datetime form), marked by its `Ex::ext`.
 /// P1b: its number path casts read their int8 path lanes as step `j` of pipeline `k` would (strategies/jsonb_nums.rs).
@@ -241,9 +255,16 @@ fn compile_in<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, outer: Outer<'_, 'p>,
 
 /// `compile_in` whose number path casts read their int8 path lanes as step `rw` would (`rw`: compile_word's step, whose
 /// own compile keeps no step: strategies/jsonb_nums.rs).
-fn compile_in_at<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, outer: Outer<'_, 'p>, id: i32, (at, rw): ((usize, usize), (usize, usize)), root: Option<Node<'p>>, attach: impl FnOnce(&mut Px<'g, 'p>, &mut Compiled<'p>, ExId, &mut Claims<'g, 'p>) -> Option<Rc<dyn Any>>) -> ExId {
+fn compile_in_at<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, outer: Outer<'_, 'p>, id: i32, at: ((usize, usize), (usize, usize)), root: Option<Node<'p>>, attach: impl FnOnce(&mut Px<'g, 'p>, &mut Compiled<'p>, ExId, &mut Claims<'g, 'p>) -> Option<Rc<dyn Any>>) -> ExId {
+    compile_in_at_as(px, node, outer, id, at, root, false, attach)
+}
+
+/// `compile_in_at`, `island`: the expression one interpreter island at its root (`compile_island`).
+#[allow(clippy::too_many_arguments)]
+fn compile_in_at_as<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, outer: Outer<'_, 'p>, id: i32, (at, rw): ((usize, usize), (usize, usize)), root: Option<Node<'p>>, island: bool, attach: impl FnOnce(&mut Px<'g, 'p>, &mut Compiled<'p>, ExId, &mut Claims<'g, 'p>) -> Option<Rc<dyn Any>>) -> ExId {
     crate::admit::refusal::check_interrupts(id); // D231, D2909: each expression's compile is a cancel point
     let mut cl = Claims::new(px.mcx());
+    cl.island = island;
     let node = node.as_target_entry().map_or(node, |te| te.expr);
     // a claim operand (`root` given: step/expr_ext.rs `compile_subs`) is read VOLATILE by its plan node too, here where
     // the node is: its claim's emit asks (effects/visible/expr.rs `volatile`, `volatile_sub`) and holds no node
@@ -299,7 +320,9 @@ fn compile_parts<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, root: Node<'p>, ou
     // M4-RET R4a (V4R-286): a RETURNING projection's OLD / NEW Vars read the images write.returning lays out
     let returning = crate::ops::kind_as::<crate::face::end::RetImages>(KindId::WriteReturning).and_then(|f| (f.0)(gx, at.0, at.1));
     // memsig E-prog: built in place in the lowering's lists root, where a hosted program's lists stay (`hir::finish_keeping`)
-    let mut c = compiled(px.lists_mcx(), gx, node, outer, id, tableoid, returning);
+    let mut c = compiled_as(px.lists_mcx(), gx, node, outer, id, tableoid, returning, cl.island);
+    // an island at the root takes no claim: its nodes are the interpreter's (`compile_island`)
+    let island = c.prog.islands.iter().any(|i| i.root == c.root && i.first.0 == 0);
     // P1b: a `text::bigint` cast of a declared int8 path lane reads the lane where it is valid (strategies/jsonb_nums.rs)
     crate::ops::scan::pgrc::strategies::jsonb_nums::rewrite(px, rw, &mut c);
     // P1c: a path read at a group over the forwarded column reads the lane its projection carries (strategies/jsonb_fwd.rs)
@@ -329,7 +352,7 @@ fn compile_parts<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, root: Node<'p>, ou
     // (a claim reads its columns from the row, which carries none); the plain form compiles and `cols_of` reads nothing
     // C06: a code set PG hashed over a code column the row step reads by code is the per-code road's first (`attach`)
     cl.sets = !dummy && outer.is_none() && at.0 != usize::MAX && crate::dict::percode::sets_first(px, at.0, at.1, &c, node);
-    let pre = if (dummy && c.emit_check().is_ok()) || cl.sets { None } else { crate::step::expr_ext::pre_claim(px, at, node, &mut c, ex, cl, id) };
+    let pre = if (dummy && c.emit_check().is_ok()) || cl.sets || (cl.island && island) { None } else { crate::step::expr_ext::pre_claim(px, at, node, &mut c, ex, cl, id) };
     if let Err(e) = c.emit_check() {
         shape(id, emit_what(e));
     }

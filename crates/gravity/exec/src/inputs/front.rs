@@ -1509,6 +1509,10 @@ struct Entry {
     tl: Option<u128>,
     zone: Option<u128>,
     baked: Box<[(u32, Box<[u8]>)]>, // alloc: Cold charged the session (Entry::_charge)
+    /// The by-value constants a root-island projection holds as its program's own Const nodes (gravity_lower
+    /// project_island.rs `island_consts`; the content key hashes them by value): their positions and words, which a hit
+    /// needs equal (the walk keeps them words of the shape).
+    words: Box<[(u32, u64)]>, // alloc: Cold charged the session (Entry::_charge)
     /// D644: the key-walk positions (in `pos` order) of the nodes decompose synthesized (carry.rs `after`: a partial-width
     /// UPDATE's carried column, a Var and its resjunk TargetEntry), which no front walk holds: `pos` has `SYNTH` there. A
     /// hit hands a stand-in at each; the fill proved no word or check locator reads one (`file`).
@@ -1627,6 +1631,11 @@ leader_tls::leader_tls! {
 }
 
 /// This statement's image at front position `p` (a by-reference word's; `None` for any other node).
+/// The word of the by-value constant at front position `p` (`Entry::words`).
+fn word_at(f: &Front<'_>, p: u32) -> Option<u64> {
+    f.nodes.get(p as usize)?.as_const().filter(|k| !k.constisnull && k.constbyval).map(|k| k.constvalue.as_u64())
+}
+
 fn image_at<'a>(f: &Front<'a>, p: u32) -> Option<&'a [u8]> {
     let k = f.nodes.get(p as usize)?.as_const().filter(|k| !k.constisnull && !k.constbyval)?;
     super::raw::image(k)
@@ -1658,7 +1667,7 @@ pub fn hit_est<'p>(f: &Front<'p>, arena: ArenaRef, mcx: Option<mcx::Mcx<'p>>) ->
             }
         }
         let v = m.get_mut(&f.main)?;
-        let alike = |e: &Entry| e.tl.is_none_or(|t| t == f.tl) && e.zone.is_none_or(|z| z == f.zone) && e.baked.iter().all(|(p, img)| image_at(f, *p) == Some(&img[..]));
+        let alike = |e: &Entry| e.tl.is_none_or(|t| t == f.tl) && e.zone.is_none_or(|z| z == f.zone) && e.baked.iter().all(|(p, img)| image_at(f, *p) == Some(&img[..])) && e.words.iter().all(|&(p, w)| word_at(f, p) == Some(w));
         let sites = |e: &Entry| e.morsel.len() == f.morsel.len() && e.morsel.iter().zip(f.morsel.iter()).all(|(a, b)| a.0 == b.0);
         let i = v.iter().position(|e| alike(e) && e.morsel[..] == f.morsel[..]).or_else(|| v.iter().position(|e| alike(e) && e.sites.is_some() && sites(e)))?;
         v[..=i].rotate_right(1);
@@ -1687,7 +1696,7 @@ pub fn hit_est<'p>(f: &Front<'p>, arena: ArenaRef, mcx: Option<mcx::Mcx<'p>>) ->
 /// classes read. Every by-reference word is taken as baked (a hit needs all their images equal: today's key). A shape with
 /// a synthesized node is not filed here (no locator proof: `fill_reading`, which also says why a shape was not filed).
 pub fn fill(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool)) {
-    let _ = file(f, key, nodes, needs, &f.byref, None, None, None, None, &gravity_deps::Deps::default());
+    let _ = file(f, key, nodes, needs, &f.byref, &[], None, None, None, None, &gravity_deps::Deps::default());
 }
 
 /// V4R-18: `fill` after this admission lowered the program (`ir`: its `ir_hash`): the by-reference words baked are
@@ -1700,30 +1709,31 @@ pub fn fill_lowered(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (
 /// D644: `fill` with `reads`, every key-walk position the program's template binds from (its word and check locators,
 /// admit.rs `template_reads`): a synthesized key-walk node (`synthesized`) at none of them is filed as `SYNTH`.
 pub fn fill_reading(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), reads: &[u32]) -> Result<(), &'static str> {
-    fill_reading_est(f, key, nodes, needs, reads, None, None, &gravity_deps::Deps::default())
+    fill_reading_est(f, key, nodes, needs, reads, None, None, &gravity_deps::Deps::default(), &[])
 }
 
 /// `fill_reading` with the statement's estimates (KEY-PREDICTED-ROWS road (b), `Entry::est`), (D3104) its index morsel
 /// sites' `Sites` (`morsel_sites`; `None`: a hit needs this statement's rows) and (C3 S4d) what the admission read from the
-/// catalog from the walk on (`Entry::deps`; the `fill*` forms without it file none: a test's memo).
+/// catalog from the walk on (`Entry::deps`; the `fill*` forms without it file none: a test's memo); `words`: the addresses
+/// of the root-island constants a hit needs equal (`Entry::words`).
 #[allow(clippy::too_many_arguments)]
-pub fn fill_reading_est(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), reads: &[u32], est: Option<&[PipeEst]>, sites: Option<Sites>, deps: &gravity_deps::Deps) -> Result<(), &'static str> {
-    file(f, key, nodes, needs, &f.byref, None, Some(reads), est, sites, deps)
+pub fn fill_reading_est(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), reads: &[u32], est: Option<&[PipeEst]>, sites: Option<Sites>, deps: &gravity_deps::Deps, words: &[usize]) -> Result<(), &'static str> {
+    file(f, key, nodes, needs, &f.byref, words, None, Some(reads), est, sites, deps)
 }
 
 /// D644: `fill_lowered` with `reads` (`fill_reading`).
 pub fn fill_lowered_reading(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), ir: u128, reads: Option<&[u32]>) -> Result<(), &'static str> {
-    fill_lowered_reading_est(f, key, nodes, needs, ir, reads, None, None, &gravity_deps::Deps::default())
+    fill_lowered_reading_est(f, key, nodes, needs, ir, reads, None, None, &gravity_deps::Deps::default(), &[])
 }
 
 /// `fill_lowered_reading` with the statement's estimates (KEY-PREDICTED-ROWS road (b), `Entry::est`), `Sites` (D3104) and
 /// the admission's catalog reads (C3 S4d, `fill_reading_est`).
 #[allow(clippy::too_many_arguments)]
-pub fn fill_lowered_reading_est(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), ir: u128, reads: Option<&[u32]>, est: Option<&[PipeEst]>, sites: Option<Sites>, deps: &gravity_deps::Deps) -> Result<(), &'static str> {
+pub fn fill_lowered_reading_est(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), ir: u128, reads: Option<&[u32]>, est: Option<&[PipeEst]>, sites: Option<Sites>, deps: &gravity_deps::Deps, words: &[usize]) -> Result<(), &'static str> {
     let (by_ir, by_plan) = (f.ir_reads(), f.plan_reads());
     let read = |p: &u32| f.nodes[*p as usize].as_const().is_some_and(|k| by_ir.binary_search(&k.constvalue.as_usize()).is_ok() || by_plan.binary_search(&k.constvalue.as_usize()).is_ok());
     let baked: Vec<u32> = f.byref.iter().copied().filter(read).collect(); // alloc: Cold
-    file(f, key, nodes, needs, &baked, Some(ir), reads, est, sites, deps)
+    file(f, key, nodes, needs, &baked, words, Some(ir), reads, est, sites, deps)
 }
 
 /// The IR hash of a lowered program (`fill_lowered`, the shadow check): the IR and its functions, which bind every
@@ -1900,7 +1910,7 @@ fn derived_at(n: &Node<'_>, k: u32, by: &Positions, nodes: &[Node<'_>], read: bo
 }
 
 #[allow(clippy::too_many_arguments)]
-fn file(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), baked: &[u32], ir: Option<u128>, reads: Option<&[u32]>, est: Option<&[PipeEst]>, sites: Option<Sites>, deps: &gravity_deps::Deps) -> Result<(), &'static str> {
+fn file(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), baked: &[u32], words: &[usize], ir: Option<u128>, reads: Option<&[u32]>, est: Option<&[PipeEst]>, sites: Option<Sites>, deps: &gravity_deps::Deps) -> Result<(), &'static str> {
     // C3 S4d: reads that may straddle a commit this backend has not processed (or another transaction's state: a parallel
     // worker, a historic snapshot) never hold; such a variant is not filed
     if deps.lagged() {
@@ -1940,6 +1950,11 @@ fn file(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool),
             },
         }
     }
+    let mut kept = Vec::with_capacity(words.len()); // alloc: Cold charged the session (Entry::_charge)
+    for &a in words {
+        let Some(w) = by.get(a).and_then(|p| Some((p, word_at(f, p)?))) else { return Err("a root-island constant outside the front walk") };
+        kept.push(w); // alloc: Cold charged the session (Entry::_charge)
+    }
     let mut images = Vec::with_capacity(baked.len()); // alloc: Cold charged the session (Entry::_charge)
     for &p in baked {
         let Some(img) = image_at(f, p) else { return Err("a baked by-reference word without a readable image") };
@@ -1949,11 +1964,12 @@ fn file(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool),
         + synth.len() * core::mem::size_of::<u32>()
         + built.len() * core::mem::size_of::<Built>()
         + images.iter().map(|(_, b): &(u32, Box<[u8]>)| core::mem::size_of::<(u32, Box<[u8]>)>() + b.len()).sum::<usize>()
+        + kept.len() * core::mem::size_of::<(u32, u64)>()
         + est.map_or(0, |e| e.len() * core::mem::size_of::<PipeEst>())
         + f.morsel.len() * core::mem::size_of::<(i32, u64)>()
         + sites.as_ref().map_or(0, |t| t.pipes.len() * core::mem::size_of::<u16>() + t.rates.iter().map(|(_, r)| core::mem::size_of::<(u16, Box<[i32]>)>() + r.len() * core::mem::size_of::<i32>()).sum::<usize>());
     let charge = memledger::Charge::open(memledger::Owner::Session(memledger::current()), memledger::Release::Session, memledger::Kind::Region, memledger::charge::Door::Heap, heap as u64);
-    let e = Entry { _charge: charge, key, pos: pos.into_boxed_slice(), tl: needs.0.then_some(f.tl), zone: needs.1.then_some(f.zone), baked: images.into_boxed_slice(), synth: synth.into_boxed_slice(), built: built.into_boxed_slice(), ir, est: est.map(Box::from), morsel: Box::from(&f.morsel[..]), sites, held: gravity_deps::Held::of(deps.clone()) }; // alloc: Cold charged the session (Entry::_charge)
+    let e = Entry { _charge: charge, key, pos: pos.into_boxed_slice(), tl: needs.0.then_some(f.tl), zone: needs.1.then_some(f.zone), baked: images.into_boxed_slice(), words: kept.into_boxed_slice(), synth: synth.into_boxed_slice(), built: built.into_boxed_slice(), ir, est: est.map(Box::from), morsel: Box::from(&f.morsel[..]), sites, held: gravity_deps::Held::of(deps.clone()) }; // alloc: Cold charged the session (Entry::_charge)
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() >= FRONT_ENTRIES && !m.contains_key(&f.main) {

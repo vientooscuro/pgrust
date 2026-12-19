@@ -16,12 +16,13 @@ pub static KNOBS: &[Knob] = &[
         doc: "a code-cache miss whose pipelines are serial and each predict at most this many rows interprets its first execution and serial repeats within the cap while its asynchronous compile is pending; 0 = off (every miss compiles at once, as before); unset = the rows whose interpretation costs half the compile of the program's IR (a projection's lines counted on the rows its plan node emits)",
     },
     Knob { name: "PGRUST_GRAVITY_TIER0", kind: Kind::Env, default: "unset", doc: "force: every miss the interpreter can take is tier 0 whatever its rows (the agreement run); off: tier 0 off whatever the option says; fail: force, and every promotion's compile fails (fault injection: the code stays interpreted) (read once)" },
+    Knob { name: "PGRUST_GRAVITY_TIER0_HOLD_MS", kind: Kind::Env, default: "unset (no hold)", doc: "fault injection (D3811): the compile pool's compile of a module a tier-0 miss hands it holds the module's key this many ms (at most 60000, the cost home's TIER0_HOLD_MAX_MS) before it compiles, so the program's next execution waits for it as for a long compile; server start only (read once)" },
     Knob { name: "PGRUST_GRAVITY_CODE_DISK", kind: Kind::Env, default: "2048 (MiB)", doc: "the persistent code cache (gravity_backend disk.rs): every compiled module's relocatable image filed under the data directory's pg_gravity_code, mapped instead of compiled by a later process of the same binary; off = none; a number = its budget in MiB (read once)" },
     Knob { name: "PGRUST_GRAVITY_COMPILE_THREADS", kind: Kind::Env, default: "a quarter of the machine's threads, 1 to 4", doc: "the width of tier 0's compile pool (gravity_backend promote.rs) (read once)" },
     Knob { name: "PGRUST_GRAVITY_LEAN_ROWS", kind: Kind::Env, default: "unset (off)", doc: "bounded: a pipeline whose rows the graph bounds at 256 (a constant LIMIT, a constant source) is lowered with its row loop's general body alone (lowerv4 frame.rs LEAN_MASK; the mask is in the program's key); on: also one the plan only prices that low; all: every pipeline (a measurement lever) (read once)" },
+    Knob { name: "PGRUST_GRAVITY_PROJECT_ISLAND", kind: Kind::Env, default: "unset (off)", doc: "on: a target entry of a projection that provably runs on at most 256 rows a run (gravity_lower inputs/project_island.rs) is evaluated by one call of the expression interpreter instead of inline IR; the decision is in the program's key (read once)" },
     Knob { name: "PGRUST_GRAVITY_CONST_REUSE", kind: Kind::Env, default: "unset (on)", doc: "off: the IR builder defines every constant anew instead of reusing a block's (a measurement lever; read once)" },
     Knob { name: "PGRUST_GRAVITY_TIERLOG", kind: Kind::Env, default: "unset", doc: "one stderr line per backend admission, tier settle and first pipeline call with the tier's inputs and choice (a measurement lever; read once)" },
-    Knob { name: "PGRUST_GRAVITY_TIER0_HOLD_MS", kind: Kind::Env, default: "unset (no hold)", doc: "fault injection (D3811): the compile pool's compile of a module a tier-0 miss hands it holds the module's key this many ms (at most 60000, the cost home's TIER0_HOLD_MAX_MS) before it compiles, so the program's next execution waits for it as for a long compile; server start only (read once)" },
 ];
 
 /// The rows a statement reads, tier 0's gate (`gravity_backend::with_row_estimate`, main 09-24): over every plan node (the
@@ -1454,7 +1455,7 @@ pub(crate) fn lean_mask(pstmt: &PlannedStmt<'_>, mcx: Mcx<'_>, graph: &gravity_d
     }
     let mut mask = 0u128;
     for (i, q) in graph.pipelines.iter().enumerate().take(128) {
-        if bounded_rows(q).is_some_and(|n| n <= LEAN_ROWS) {
+        if bounded_rows(q, graph).is_some_and(|n| n <= LEAN_ROWS) {
             mask |= 1 << i;
         }
     }
@@ -1500,26 +1501,39 @@ pub(crate) fn lean_mask(pstmt: &PlannedStmt<'_>, mcx: Mcx<'_>, graph: &gravity_d
 /// A bound on the rows one run of the pipeline's row loop takes from its source, from the graph alone: a constant LIMIT
 /// (no ties) reached through steps that hand on at least one row for every row they take (a projection, a LEFT nested
 /// loop) stops the loop after `count + offset` rows; a constant source has one row, a VALUES list its rows.
-fn bounded_rows(q: &gravity_decompose::PipelineNode<'_>) -> Option<u64> {
-    use gravity_decompose::{Bound, Op, Source, join::JoinDesc};
+pub(crate) fn bounded_rows(q: &gravity_decompose::PipelineNode<'_>, graph: &gravity_decompose::PipelineGraph<'_>) -> Option<u64> {
+    use gravity_decompose::{Bound, Op, Source, join::JoinDesc, ops::shared::sort::SortForm};
     use types_nodes::jointype::JoinType;
+    let page = |count: &Bound<'_>, offset: &Bound<'_>| -> Option<u64> {
+        let Bound::Const(n) = count else { return None };
+        let skip = match offset {
+            Bound::All => 0,
+            Bound::Const(o) => u64::try_from(*o).ok()?,
+            Bound::Expr(_) => return None,
+        };
+        u64::try_from(*n).ok()?.checked_add(skip)
+    };
     match &q.source {
         Source::Const => return Some(1),
         Source::Values { lists, .. } => return Some(lists.len() as u64),
+        // a reader of a top-k sort (a constant LIMIT folded into the Sort, no ties): the breaker holds at most the page
+        Source::Breaker { slot } => {
+            let producer = graph.pipelines.get(usize::from(graph.breakers.get(usize::from(*slot))?.producer))?;
+            if let Some(Op::Sort(sort)) = producer.ops.last() {
+                if let SortForm::TopK { count, offset, ties: false } = &sort.form {
+                    if let Some(n) = page(count, offset) {
+                        return Some(n);
+                    }
+                }
+            }
+        }
         _ => {}
     }
     for op in q.ops.iter() {
         match op {
             Op::Project(_) => {}
             Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT, .. }) => {}
-            Op::Limit { count: Bound::Const(n), offset, ties: None } => {
-                let skip = match offset {
-                    Bound::All => 0,
-                    Bound::Const(o) => u64::try_from(*o).ok()?,
-                    Bound::Expr(_) => return None,
-                };
-                return u64::try_from(*n).ok()?.checked_add(skip);
-            }
+            Op::Limit { count, offset, ties: None } => return page(count, offset),
             _ => return None,
         }
     }

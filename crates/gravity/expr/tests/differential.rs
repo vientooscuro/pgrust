@@ -1674,6 +1674,7 @@ fn differential() {
     stable_bits();
     islands();
     store_emitted::run();
+    store_emitted::root_islands();
 }
 
 /// D901: `PgCatalog` with pg_proc's volatility for the listed functions (a unit run has no syscache: PgCatalog says None).
@@ -2204,6 +2205,99 @@ mod store_emitted {
                 let interp = run_code(gravity_backend::interp(ir.clone(), f).unwrap(), &mut state, &consts, &consts_null, typ);
                 assert_eq!(interp.0, want, "{what}: binding {k} ({b:?}): the IR interpreter vs the incumbent");
             }
+        }
+    }
+
+    /// Root islands (gravity_lower project_island.rs, `Builder::compile_root_island`): each expression compiled inline and as
+    /// one interpreter island at its root, both emitted and run on TPDE and the IR interpreter over every row: the
+    /// incumbent's value, NULL and error on each, so the island changes no answer.
+    pub(super) fn root_islands() {
+        fn compiled<'m>(expr: Node<'m>, island: bool) -> Compiled<'m> {
+            let (mut prog, mut state) = (gravity_expr::Program::empty_in(lists()), gravity_expr::State::empty());
+            let mut b = gravity_expr::nodes::Builder { prog: &mut prog, state: &mut state, catalog: &PgCatalog, outer: None, tableoid: None, aggorder: false, returning: None, folded: false };
+            let root = if island { b.compile_root_island(expr) } else { b.compile(expr) }.unwrap_or_else(|e| panic!("compile: {e:?}"));
+            Compiled { prog, state, root, params: ParamBind::NONE, callback_arg: core::ptr::null_mut(), result_type: nodes_core::expr_type(expr) }
+        }
+        fn lt<'m>(m: Mcx<'m>, a: Node<'m>, b: Node<'m>) -> Node<'m> {
+            opexpr(m, 66, BOOLOID, 0, &[a, b])
+        }
+        fn gt<'m>(m: Mcx<'m>, a: Node<'m>, b: Node<'m>) -> Node<'m> {
+            opexpr(m, 147, BOOLOID, 0, &[a, b])
+        }
+        fn add<'m>(m: Mcx<'m>, a: Node<'m>, b: Node<'m>) -> Node<'m> {
+            opexpr(m, 177, INT4OID, 0, &[a, b])
+        }
+        fn sub<'m>(m: Mcx<'m>, a: Node<'m>, b: Node<'m>) -> Node<'m> {
+            opexpr(m, 181, INT4OID, 0, &[a, b])
+        }
+        fn mul<'m>(m: Mcx<'m>, a: Node<'m>, b: Node<'m>) -> Node<'m> {
+            opexpr(m, 141, INT4OID, 0, &[a, b])
+        }
+        fn cat<'m>(m: Mcx<'m>, a: Node<'m>, b: Node<'m>) -> Node<'m> {
+            opexpr(m, 1258, TEXTOID, C_COLLATION, &[a, b])
+        }
+        fn txt(m: Mcx<'_>, k: i16) -> Node<'_> {
+            coerce_via_io(m, v(m, k), TEXTOID)
+        }
+        fn bx(f: impl for<'m> Fn(Mcx<'m>) -> Node<'m> + 'static) -> Build {
+            Box::new(f)
+        }
+        let cases: Vec<(&str, Build)> = vec![
+            ("CASE WHEN a < b THEN a + b WHEN a IS NULL THEN -1 ELSE b * 2 END", bx(|m| {
+                case(m, None, &[when(m, lt(m, v(m, 1), v(m, 2)), add(m, v(m, 1), v(m, 2))), when(m, null_test(m, v(m, 1), NullTestType::IS_NULL), i(m, -1))], Some(mul(m, v(m, 2), i(m, 2))))
+            })),
+            ("COALESCE(a / b, b - a, 0)", bx(|m| coalesce(m, &[div(m, v(m, 1), v(m, 2)), sub(m, v(m, 2), v(m, 1)), i(m, 0)]))),
+            ("a::text || '-' || b::text", bx(|m| cat(m, cat(m, txt(m, 1), text_const(m, "-", false)), txt(m, 2)))),
+            ("('1' || a::text)::int4 + b", bx(|m| add(m, coerce_via_io(m, cat(m, text_const(m, "1", false), txt(m, 1)), INT4OID), v(m, 2)))),
+            ("('x' || a::text)::int4: an invalid cast", bx(|m| coerce_via_io(m, cat(m, text_const(m, "x", true), txt(m, 1)), INT4OID))),
+            ("(a + b) * (a - b)", bx(|m| mul(m, add(m, v(m, 1), v(m, 2)), sub(m, v(m, 1), v(m, 2))))),
+            ("100 / (a - b): division by zero", bx(|m| div(m, i(m, 100), sub(m, v(m, 1), v(m, 2))))),
+            ("(a > 0 AND b > 0) OR a IS NULL", bx(|m| {
+                let and = boolexpr(m, BoolExprType::AND_EXPR, &[gt(m, v(m, 1), i(m, 0)), gt(m, v(m, 2), i(m, 0))]);
+                boolexpr(m, BoolExprType::OR_EXPR, &[and, null_test(m, v(m, 1), NullTestType::IS_NULL)])
+            })),
+            ("NOT (a < b) AND b IS NOT NULL", bx(|m| {
+                let not = boolexpr(m, BoolExprType::NOT_EXPR, &[lt(m, v(m, 1), v(m, 2))]);
+                boolexpr(m, BoolExprType::AND_EXPR, &[not, null_test(m, v(m, 2), NullTestType::IS_NOT_NULL)])
+            })),
+        ];
+        for (name, build) in cases {
+            let ctx = MemoryContext::new("root-islands");
+            let mcx = ctx.mcx();
+            let expr = build(mcx);
+            let typ = nodes_core::expr_type(expr);
+            let want: Vec<Outcome> = ROWS.iter().map(|r| run_incumbent(mcx, expr, ParamBind::NONE, Some(r), false, typ, &[])).collect();
+            let mut forms = Vec::new();
+            for island in [false, true] {
+                let mut c = compiled(expr, island);
+                assert_eq!(c.prog.islands.iter().any(|x| x.root == c.root && x.first.0 == 0), island, "{name}: an island at the root iff asked");
+                c.emit_check().unwrap_or_else(|e| panic!("{name}: emit_check: {e:?}"));
+                let needs = c.param_needs(scratch()).unwrap();
+                let (mut consts, mut consts_null) = (Vec::new(), Vec::new());
+                for n in &needs {
+                    let ParamNeed::Const(d) = n else { panic!("{name}: a need other than a literal: {n:?}") };
+                    consts.push(d.value.as_u64());
+                    consts_null.push(d.isnull as u8);
+                }
+                // the island's literals are still words of the plan walk (emit::plan descends from a root with children, as
+                // it does into a coverage island's), bound and never read: the interpreter reads its own Const nodes
+                let (ir, f) = program(&c, needs.len());
+                gravity_ir::verify::verify(&ir).unwrap_or_else(|e| panic!("{name}: verify: {e:?}"));
+                let mut state = c.emit_state(emit_cx());
+                let tpde = run_code(gravity_backend::mapped(&ir, f).unwrap_or_else(|e| panic!("{name}: tpde: {}", e.message())), &mut state, &consts, &consts_null, typ);
+                assert_eq!(tpde.0, want, "{name} (island {island}): TPDE vs the incumbent");
+                let interp = run_code(gravity_backend::interp(ir, f).unwrap(), &mut state, &consts, &consts_null, typ);
+                assert_eq!(interp.0, want, "{name} (island {island}): the IR interpreter vs the incumbent");
+                forms.push(tpde.0);
+            }
+            assert_eq!(forms[0], forms[1], "{name}: inline vs root island");
+            let brief: Vec<String> = want.iter().map(|o| match o {
+                Outcome::Value(b) => format!("V{}", b.len()),
+                Outcome::Null => "N".into(),
+                Outcome::Error(_, m) => format!("E({m})"),
+                other => format!("{other:?}"),
+            }).collect();
+            println!("root island {name}: {brief:?}");
         }
     }
 

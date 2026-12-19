@@ -25,11 +25,13 @@ pub(crate) struct Claims<'g, 'p> {
     pub skip: PgVec<'g, usize>,
     pub subs: PgVec<'g, Node<'p>>,
     pub sets: bool,
+    /// The expression compiles as one interpreter island at its root (step/expr.rs `compile_island`): no claim.
+    pub island: bool,
 }
 
 impl<'g, 'p> Claims<'g, 'p> {
     pub(crate) fn new(mcx: Mcx<'g>) -> Self {
-        Claims { skip: PgVec::new_in(mcx), subs: PgVec::new_in(mcx), sets: false }
+        Claims { skip: PgVec::new_in(mcx), subs: PgVec::new_in(mcx), sets: false, island: false }
     }
 }
 

@@ -550,6 +550,21 @@ impl<'b, 'mcx> Builder<'b, 'mcx> {
         if !island_capable(n) {
             return root;
         }
+        self.island_over(first, sites, root, n)
+    }
+
+    /// `n` compiled whole as one interpreter island at its root, whatever its kind: a target entry the lowerer evaluates
+    /// through one interpreter call (gravity_lower project_island.rs `root_island`, whose key walks hash the entry's
+    /// constants by value). `island`'s refusals leave the plain program (its constants are then words the key also
+    /// hashes: never wrong).
+    pub fn compile_root_island(&mut self, n: Node<'mcx>) -> CompileResult<NodeId> {
+        let (first, sites) = (self.prog.nodes.len(), self.prog.sites.len());
+        let root = self.compile(n)?;
+        Ok(self.island_over(first, sites, root, n))
+    }
+
+    /// `island` past its kind test: the caller answers for the key (`island_capable`, `compile_root_island`).
+    fn island_over(&mut self, first: usize, sites: usize, root: NodeId, n: Node<'_>) -> NodeId {
         // the island's arguments, in this order: each column read (by source and attno), each aggregate or SubPlan cell, each
         // parameter, the first node of each; written straight into the program's `kids` (one pass per kind)
         for n in self.prog.nodes[first..].iter() {

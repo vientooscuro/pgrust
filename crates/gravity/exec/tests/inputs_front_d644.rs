@@ -76,7 +76,7 @@ fn a_front_variant_serves_while_its_recorded_reads_stand() {
     let needs = front::needs(&f, fx.stmt, &fx.facts);
     front::clear();
     let ((), read) = gravity_deps::recording(|| gravity_deps::note_rel(r));
-    assert_eq!(front::fill_reading_est(&f, key, &nodes, needs, &[], None, None, &read), Ok(()));
+    assert_eq!(front::fill_reading_est(&f, key, &nodes, needs, &[], None, None, &read, &[]), Ok(()));
     let main = f.main;
     let (hit, replayed) = gravity_deps::recording(|| front::hit(&f, arena.handle()).map(|h| h.0));
     assert_eq!(hit, Some(key), "nothing moved: a hit");
@@ -89,7 +89,7 @@ fn a_front_variant_serves_while_its_recorded_reads_stand() {
     assert!(front::hit(&f2, arena.handle()).is_none(), "its read moved: no hit");
     assert_eq!(front::memo_len(), 0, "and the variant is gone");
     let ((), again) = gravity_deps::recording(|| gravity_deps::note_rel(r));
-    assert_eq!(front::fill_reading_est(&f2, key, &nodes, needs, &[], None, None, &again), Ok(()));
+    assert_eq!(front::fill_reading_est(&f2, key, &nodes, needs, &[], None, None, &again, &[]), Ok(()));
     assert_eq!(front::hit(&f2, arena.handle()).map(|h| h.0), Some(key), "filed again after the change: a hit");
     front::clear();
 }

@@ -211,6 +211,11 @@ pub(crate) fn rewrite<'g>(px: &Px<'g, '_>, node: Node<'_>, c: &mut Compiled<'_>)
     out
 }
 
+/// Whether `rewrite` would replace a call of `node` now (step/project.rs: a root island's nodes are never rewritten).
+pub(crate) fn touches(px: &Px<'_, '_>, node: Node<'_>) -> bool {
+    px.ext::<JoinExt>(Face::Join).is_some_and(|e| e.shapes.iter().filter_map(|s| s.hoist.get()).any(|h| holds(node, h.call)))
+}
+
 fn holds(n: Node<'_>, call: usize) -> bool {
     crate::stack_check();
     let mut hit = n.as_raw().as_ptr() as usize == call;

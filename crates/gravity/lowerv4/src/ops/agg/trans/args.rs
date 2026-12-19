@@ -131,7 +131,8 @@ pub(crate) fn read_arg(t: types_nodes::Node<'_>) -> bool {
 /// src/regroup.rs `sorted_ref`), and a RETURNING list's
 /// OLD / NEW Vars read `returning`'s sources (M4-RET R4a, V4R-286). memsig E-prog: the program's lists are built in `m`
 /// (`Program::empty_in`): the lowering's lists root for a program it may host (`Px::lists_mcx`), else its planning context.
-pub(crate) fn compile_scan<'p>(m: mcx::Mcx<'p>, n: types_nodes::Node<'p>, catalog: &dyn gravity_expr::Catalog<'p>, outer: Option<(i32, &types_nodes::list::NodeList<'p>)>, tableoid: Option<(i32, gravity_expr::TableOid)>, returning: Option<gravity_expr::nodes::Returning>) -> gravity_expr::CompileResult<gravity_expr::Compiled<'p>> {
+/// `island`: the whole of `n` one interpreter island (`Builder::compile_root_island`, step/project.rs).
+pub(crate) fn compile_scan_as<'p>(m: mcx::Mcx<'p>, n: types_nodes::Node<'p>, catalog: &dyn gravity_expr::Catalog<'p>, outer: Option<(i32, &types_nodes::list::NodeList<'p>)>, tableoid: Option<(i32, gravity_expr::TableOid)>, returning: Option<gravity_expr::nodes::Returning>, island: bool) -> gravity_expr::CompileResult<gravity_expr::Compiled<'p>> {
     let (mut any, mut free) = (false, true);
     gravity_decompose::expr::walk(n, &mut |x| {
         if let Some(r) = x.as_aggref().filter(|r| !r.aggorder.is_nil()) {
@@ -140,7 +141,8 @@ pub(crate) fn compile_scan<'p>(m: mcx::Mcx<'p>, n: types_nodes::Node<'p>, catalo
         true
     });
     let (mut prog, mut state) = (gravity_expr::Program::empty_in(m), gravity_expr::State::empty());
-    let root = gravity_expr::nodes::Builder { prog: &mut prog, state: &mut state, catalog, outer, tableoid, aggorder: any && free, returning, folded: true }.compile(n)?;
+    let mut b = gravity_expr::nodes::Builder { prog: &mut prog, state: &mut state, catalog, outer, tableoid, aggorder: any && free, returning, folded: true };
+    let root = if island { b.compile_root_island(n)? } else { b.compile(n)? };
     let result_type = gravity_decompose::catalog::expr_type::result_type(n);
     Ok(gravity_expr::Compiled { prog, state, root, params: types_portal::params::ParamBind::NONE, callback_arg: core::ptr::null_mut(), result_type })
 }

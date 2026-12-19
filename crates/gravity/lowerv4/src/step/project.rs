@@ -219,10 +219,16 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
         if direct {
             crate::admit::refusal::check_interrupts(node);
         }
+        // a few-rows projection's entry one interpreter call (gravity_lower project_island.rs, the key's own predicate); a
+        // hoisted call in it is the build's verdict, a node rewrite an island cannot take: inline, its constants keyed anyway
+        let island = need && !direct && key.is_none() && !word && int_text.is_none()
+            && gravity_lower::inputs::project_island::root_island(gx.graph, k, j, te.expr)
+            && !crate::ops::hashjoin::strategies::hoist::touches(px, te.expr);
         let ex = (need && !direct).then(|| match key {
             Some(coll) => crate::dict::strategies::percode_key::compile(px, k, j, te.expr, coll, node),
             None if word => crate::step::expr::compile_word(px, (k, j), te.expr, node),
             None if int_text.is_some() => crate::step::expr::compile_at(px, k, j, int_text.unwrap_or(te.expr), None, node),
+            None if island => crate::step::expr::compile_island(px, k, j, te.expr, node),
             None => crate::step::expr::compile_at(px, k, j, te.expr, None, node),
         });
         let srf = srf.and_then(|d| d.functions.iter().position(|f| f.resno == te.resno)).map(|i| i as u16);

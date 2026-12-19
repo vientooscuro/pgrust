@@ -1399,6 +1399,7 @@ fn shape_as_filed<'p>(pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mcx<'p>, 
 /// salt (`gravity_decompose::admit::externs_salt`, a fold over those three) is 0 and is not computed.
 #[allow(clippy::too_many_arguments)]
 fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, unsalted: bool, out: &mut Option<Admitted>) -> PgResult<Result<Timing, Refused>> {
+    levers();
     // the front key (front.rs): a filed shape's program and words without decompose_in or key_and_nodes (no timer of its
     // own: the report line's total is the walk, the lookup and the bind)
     // v5 errorhold: the plan-order program (every licence denied, `runner::recheck`) is the statement's own: never looked
@@ -1568,9 +1569,12 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
                 let locators = template_reads(g);
                 let needs = crate::inputs::front::needs(f, pstmt, &facts);
                 let deps = reads.finish();
+                // a root island's constants are its program's own, never words (gravity_lower project_island.rs)
+                let mut words: Vec<usize> = Vec::new(); // alloc: Cold
+                gravity_lower::inputs::project_island::island_consts(&graph, &mut |n| words.push(n.as_raw().as_ptr() as usize));
                 match t.ir {
-                    Some(ir) => crate::inputs::front::fill_lowered_reading_est(f, key, &nodes, needs, ir, Some(&locators), est.as_deref(), sites, &deps),
-                    None => crate::inputs::front::fill_reading_est(f, key, &nodes, needs, &locators, est.as_deref(), sites, &deps),
+                    Some(ir) => crate::inputs::front::fill_lowered_reading_est(f, key, &nodes, needs, ir, Some(&locators), est.as_deref(), sites, &deps, &words),
+                    None => crate::inputs::front::fill_reading_est(f, key, &nodes, needs, &locators, est.as_deref(), sites, &deps, &words),
                 }
                 .err()
             }
@@ -1811,21 +1815,31 @@ fn lean_mode() -> u8 {
     })
 }
 
+/// The lowering's process-wide levers, read once, before the statement's first key (`admit_in`: the content key reads
+/// `PGRUST_GRAVITY_PROJECT_ISLAND`) and its first lowering.
+fn levers() {
+    static LEVER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    LEVER.get_or_init(|| {
+        // `PGRUST_GRAVITY_CONST_REUSE=off`: every constant defined anew, as before the builder reused a block's
+        if gravity_driver::env::text("PGRUST_GRAVITY_CONST_REUSE").as_deref().map(str::trim) == Some("off") {
+            gravity_backend::gravity_ir::builder::set_const_reuse(false);
+        }
+        if gravity_driver::env::text("PGRUST_GRAVITY_LEAN_ROWS").as_deref().map(str::trim) == Some("all") {
+            gravity_lowerv4::frame::frame::set_lean_rows(true);
+        }
+        // `PGRUST_GRAVITY_PROJECT_ISLAND=on`: a few-rows projection's entries evaluated by one interpreter call each (key
+        // and lowering both). Off unless asked: MEASURED on 265 OzmaDB views (2026-12-19) it takes 2.0% of the lowered IR
+        // off with no change in first-run time, because an island keeps its whole program serial and private to its
+        // backend, so the rule has to leave out every statement with a heap scan. Worth turning on once a program can
+        // keep one pipeline serial without the others.
+        gravity_lower::inputs::project_island::set_project_island(gravity_driver::env::text("PGRUST_GRAVITY_PROJECT_ISLAND").as_deref().map(str::trim) == Some("on"));
+    });
+}
+
 /// The miss path: the lowering, the backend, the template, the program filed under the key with its recipes (one relation open per site here, none on a hit).
 #[allow(clippy::too_many_arguments)]
 fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &PipelineGraph<'static>, facts: &RelcacheFacts, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>, key: ContentKey, nodes: &[Node<'static>], t: &mut Timing, plan_deps: Option<&gravity_deps::Deps>, shared: Option<u128>, salt: Option<ContentKey>, params: ParamListHandle) -> PgResult<Result<Filed, Refused>> {
-    {
-        // `PGRUST_GRAVITY_CONST_REUSE=off` (read once): every constant defined anew, as before the builder reused a block's
-        static LEVER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        LEVER.get_or_init(|| {
-            if gravity_driver::env::text("PGRUST_GRAVITY_CONST_REUSE").as_deref().map(str::trim) == Some("off") {
-                gravity_backend::gravity_ir::builder::set_const_reuse(false);
-            }
-            if gravity_driver::env::text("PGRUST_GRAVITY_LEAN_ROWS").as_deref().map(str::trim) == Some("all") {
-                gravity_lowerv4::frame::frame::set_lean_rows(true);
-            }
-        });
-    }
+    levers();
     let t0 = Instant::now();
     // C3: what this lowering reads from the catalog (gravity_deps: the caches note each read while it is armed)
     let recording = gravity_deps::Recording::start();
@@ -1927,6 +1941,13 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
         && gravity_hosts::ops::srf::recordset::may_complete_inline(pstmt, params)
         && entry::partial_reader(pstmt);
     if gravity_driver::env::set("PGRUST_GRAVITY_TIERLOG") {
+        use gravity_decompose::{Op, Source};
+        let shape: Vec<String> = graph.pipelines.iter().map(|q| { // alloc: Cold
+            let src = match &q.source { Source::Range { .. } => "range", Source::Index { .. } => "index", Source::Const => "const", Source::Values { .. } => "values", Source::Breaker { .. } => "breaker", Source::Named { .. } => "named", Source::Bitmap { .. } => "bitmap", Source::Tid { .. } => "tid", Source::Sample { .. } => "sample", Source::TableFunc { .. } => "tablefunc" };
+            let ops: Vec<&str> = q.ops.iter().map(|o| match o { Op::Filter(_) => "filter", Op::Gate(_) => "gate", Op::Project(_) => "project", Op::Limit { .. } => "limit", Op::Sort(_) => "sort", Op::Join(_) => "join", Op::Window(_) => "window", Op::SetOp(_) => "setop", Op::SubPlan(_) => "subplan", Op::Append(_) => "append", Op::Write(_) => "write", Op::Lock(_) => "lock", Op::Srf(_) => "srf", Op::FirstOfRun(_) => "firstofrun", Op::GroupRun(_) => "grouprun" }).collect(); // alloc: Cold
+            format!("{src}>{}", ops.join(","))
+        }).collect();
+        eprintln!("TIERLOG graph {:?}", shape);
         let rows: Vec<(i64, i64)> = lowered.descs.pipelines.iter().map(|p| (p.predicted_rows as i64, p.build_rows as i64)).collect(); // alloc: Cold
         eprintln!("TIERLOG descs nested={} pipes={} rows={:?}", is_nested(), rows.len(), rows);
     }

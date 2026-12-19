@@ -22,6 +22,12 @@ use gravity_program::{ArenaRef, ArenaVec, ContentKey};
 use types_nodes::primnodes::ParamKind;
 use types_nodes::{Node, NodeTag};
 
+use crate::inputs::project_island;
+
+/// The mark ahead of a root-island entry (project_island.rs): its program is one interpreter call, never the tree a key
+/// without the mark (the lever off) names.
+const ROOT_ISLAND: u32 = 0x524f_4f54;
+
 struct Fnv128 {
     /// The key's two lanes: the hash home's content identity hash (abi `hash::Fnv128`, a byte at a time).
     h: gravity_abi::hash::Fnv128,
@@ -58,12 +64,15 @@ struct Fnv128 {
     pos: u32,
     code: bool,
     tables: Runs,
+    /// The graph pipeline being walked: bit `j` for each op `j` that is a few-rows projection (project_island.rs
+    /// `few_mask`); taken by `pipeline`, so an embedded inner walks with none.
+    few: u128,
 }
 
 impl Fnv128 {
     /// A hasher whose scratch is arena `a`'s (`ArenaRef::EMPTY` for one that hashes words only and never pushes).
     fn new(lo: u64, hi: u64, a: ArenaRef) -> Fnv128 {
-        Fnv128 { h: gravity_abi::hash::Fnv128 { lo, hi }, lists: false, island: 0, list: 0, a, listed: ArenaVec::new_in(a), lit: false, faces: ArenaVec::new_in(a), words: None, refs: ArenaVec::new_in(a), prune: 0, pos: 0, code: false, tables: Runs::NONE }
+        Fnv128 { h: gravity_abi::hash::Fnv128 { lo, hi }, lists: false, island: 0, list: 0, a, listed: ArenaVec::new_in(a), lit: false, faces: ArenaVec::new_in(a), words: None, refs: ArenaVec::new_in(a), prune: 0, pos: 0, code: false, tables: Runs::NONE, few: 0 }
     }
 
     /// The 128-bit key: the high lane above the low.
@@ -566,7 +575,8 @@ fn pipeline<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, p: &PipelineNode<'p>) {
     if let Source::Range { site, am: gravity_decompose::Am::Pgrcolumnar, scanrelid, .. } = &p.source {
         h.refs = bound_refs(p, *scanrelid as i32, site.lanes(), h.a);
     }
-    pipeline_body(h, v, p);
+    let few = core::mem::take(&mut h.few);
+    pipeline_body(h, v, p, few);
     h.lists = outer;
     h.words = words;
     h.refs = refs;
@@ -1052,7 +1062,7 @@ pub fn variant(key: u128, guards: &[EstGuard], graph: Option<(&PipelineGraph<'_>
     h.key()
 }
 
-fn pipeline_body<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, p: &PipelineNode<'p>) {
+fn pipeline_body<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, p: &PipelineNode<'p>, few: u128) {
     // the planner's estimates are no part of the key (`estimates_out`: the program's bind key leaves out the same ones), nor
     // the end's spill answer (C10 `holds`: the graph it is settled from is)
     gravity_program::Pipeline { holds: None, ..gravity_program::estimates_out(&p.desc) }.hash(h);
@@ -1140,7 +1150,7 @@ fn pipeline_body<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, p: &PipelineNode<'p>) {
             table_func(h, v, func);
         }
     }
-    for op in p.ops.iter() {
+    for (j, op) in p.ops.iter().enumerate() {
         match op {
             Op::Filter(n) => {
                 0u8.hash(h);
@@ -1152,8 +1162,19 @@ fn pipeline_body<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, p: &PipelineNode<'p>) {
             }
             Op::Project(t) => {
                 2u8.hash(h);
+                let few = j < project_island::MAX_OPS && (few >> j) & 1 != 0;
                 for e in t.iter() {
-                    node(h, v, e);
+                    // a root island's constants are its program's own Const nodes (project_island.rs `root_island`: this
+                    // test is `few_rows` of this op and `worth` of the entry), keyed by value as an island's (D337)
+                    if few && project_island::worth(e) {
+                        ROOT_ISLAND.hash(h);
+                        island_consts(h, e);
+                        h.island += 1;
+                        node(h, v, e);
+                        h.island -= 1;
+                    } else {
+                        node(h, v, e);
+                    }
                 }
             }
             Op::Limit { count, offset, ties } => {
@@ -1626,8 +1647,9 @@ fn walk_graph<'p>(graph: &PipelineGraph<'p>, visit: Visit<'_, 'p>) -> (ContentKe
     if graph.partial {
         0x4355_5253_4f52u64.hash(&mut h);
     }
-    for p in graph.pipelines.iter() {
+    for (k, p) in graph.pipelines.iter().enumerate() {
         h.lists = true;
+        h.few = project_island::few_mask(graph, k);
         pipeline(&mut h, visit, p);
     }
     // a group's, breaker's or init plan's expression may run in any pipeline: class keys only when every one is heap's
