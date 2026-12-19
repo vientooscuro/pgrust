@@ -9,25 +9,47 @@ use types_portal::params::ParamExternData;
 use types_rel::{NoLock, Relation, RELKIND_RELATION};
 use types_scan::sdir::ScanDirection;
 
-use super::{column, inner, ordered, probe, rel, scan_relation, select, small, Column, Driver, Inner, Shape};
+use super::{column, inner, ordered, probe, rel, scan_relation, select, small, Driver, Inner, Shape, Source};
 
 fn accepts(heap: &Relation<'_>, scan: &BaseScan<'_>) -> bool {
     if rel::table_refusal(heap).is_some() || heap.rd_rel.relkind != RELKIND_RELATION {
         return false;
     }
-    scan.plan.targetlist.iter().all(|t| {
+    attributes(heap, scan.scanrelid as i32, &scan.plan.targetlist)
+}
+
+fn attributes(heap: &Relation<'_>, varno: i32, cols: &types_nodes::list::NodeList<'_>) -> bool {
+    cols.iter().all(|t| {
         let Some(v) = t.as_target_entry().and_then(|t| t.expr.as_var()) else { return false };
-        v.varno == scan.scanrelid as i32 && v.varattno > 0
-            && heap.rd_att.attrs.get(v.varattno as usize - 1).is_some_and(|a| {
-                !a.attisdropped && a.atttypid == v.vartype && a.atttypmod == v.vartypmod && a.attcollation == v.varcollid
-                    && (a.atttypid != INT4OID || a.attbyval && a.attlen == 4)
-            })
+        v.varno == varno && v.varattno > 0
+            && valid_attribute(heap, v)
     })
+}
+
+fn valid_attribute(heap: &Relation<'_>, v: &types_nodes::primnodes::Var<'_>) -> bool {
+    v.varattno > 0 && heap.rd_att.attrs.get(v.varattno as usize - 1).is_some_and(|a| {
+        !a.attisdropped && a.atttypid == v.vartype && a.atttypmod == v.vartypmod && a.attcollation == v.varcollid
+            && (a.atttypid != INT4OID || a.attbyval && a.attlen == 4)
+    })
+}
+
+fn accepts_driver(heap: &Relation<'_>, scan: &BaseScan<'_>, shape: &Shape<'_>) -> bool {
+    if shape.joins == 0 {
+        rel::table_refusal(heap).is_none() && heap.rd_rel.relkind == RELKIND_RELATION
+    } else {
+        accepts(heap, scan)
+    }
 }
 
 // A planner estimate of one row, even with inner_unique, is not a proof
 // that dropping the rest of an index scan is sound.
 fn unique_key(heap: &Relation<'_>, index: &Relation<'_>, s: &IndexScan<'_>) -> bool {
+    let op = s.indexqualorig.nth(0).as_op_expr().expect("checked equality");
+    let key = op.args.nth(0).as_var().expect("checked column").varattno;
+    unique_column(heap, index, key)
+}
+
+fn unique_column(heap: &Relation<'_>, index: &Relation<'_>, key: i16) -> bool {
     const INTEGER_OPS: Oid = 1976;
     if !rel::index_of(heap, index) || probe::btree_refusal(index).is_some()
         || index.rd_opfamily.first() != Some(&INTEGER_OPS)
@@ -35,15 +57,13 @@ fn unique_key(heap: &Relation<'_>, index: &Relation<'_>, s: &IndexScan<'_>) -> b
         return false;
     }
     let form = index.rd_index.as_ref().expect("validated btree");
-    let op = s.indexqualorig.nth(0).as_op_expr().expect("checked equality");
-    let key = op.args.nth(0).as_var().expect("checked column").varattno;
     form.indnkeyatts == 1 && form.indkey.get(0) == Some(&key)
         && heap.rd_att.attrs.get(key as usize - 1).is_some_and(|a| {
             !a.attisdropped && a.atttypid == INT4OID && a.attbyval && a.attlen == 4
         })
 }
 
-// A one-page unique hash input is cheaper to read once than to
+// A one-page unique dimension is cheaper to read once than to
 // rescan per driver row. Copy under the active snapshot on first use.
 // Keep the images for the portal lifetime: output values may borrow them.
 struct Lookup<'m> {
@@ -104,15 +124,19 @@ pub(super) struct Input<'m> {
     mcx: Mcx<'m>,
     reader: Reader<'m>,
     heap: Relation<'m>,
-    pub(super) source: Option<Column>,
+    pub(super) source: Source,
     present: bool,
     memo: bool,
     last: Option<i32>,
 }
 
 impl<'m> Input<'m> {
-    fn new(mcx: Mcx<'m>, heap: Relation<'m>, reader: Reader<'m>, source: Option<Column>, memo: bool) -> Self {
+    fn new(mcx: Mcx<'m>, heap: Relation<'m>, reader: Reader<'m>, source: Source, memo: bool) -> Self {
         Self { mcx, heap, reader, source, present: false, memo, last: None }
+    }
+
+    pub(super) fn accepts_var(&self, v: &types_nodes::primnodes::Var<'_>) -> bool {
+        valid_attribute(&self.heap, v)
     }
 
     pub(super) fn driver(mcx: Mcx<'m>, s: &Shape<'_>, ps: &[ParamExternData], filters_rows: bool) -> PgResult<Option<Self>> {
@@ -121,7 +145,7 @@ impl<'m> Input<'m> {
                 let heap = table::table_open(mcx, i.relid, NoLock)?;
                 let index = indexam::index_open(mcx, i.scan.indexid, select::index_lockmode(i))?;
                 let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
-                if !accepts(&heap, &i.scan.scan) || select::relation_refusal(&heap, &index, i, ps, &mut ops)?.is_some() {
+                if !accepts_driver(&heap, &i.scan.scan, s) || select::relation_refusal(&heap, &index, i, ps, &mut ops)?.is_some() {
                     return Ok(None);
                 }
                 if (s.ssi || super::right_build(s.root)) && !probe::ssi_index(&heap, &index, i.scan) { return Ok(None); }
@@ -133,16 +157,20 @@ impl<'m> Input<'m> {
                 let direction = if i.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
                 (heap, Reader::Index { scan: Some(scan), _index: index, direction })
             }
-            Driver::Heap(base, relid, None) if s.order.is_some() => {
+            Driver::Heap(base, relid, filter) if s.order.is_some() => {
                 let heap = table::table_open(mcx, *relid, NoLock)?;
-                if !accepts(&heap, base) { return Ok(None); }
+                if !accepts_driver(&heap, base, s) { return Ok(None); }
                 let key = s.order.expect("checked ordered driver");
-                let Some(scan) = ordered::Scan::begin_key(mcx, &heap, key, s.count, s.root.as_hash_join().is_some())? else { return Ok(None) };
+                let bound = if let Some(h) = filter {
+                    let Some(value) = h.key(&heap, ps) else { return Ok(None) };
+                    Some((h.attno, value))
+                } else { None };
+                let Some(scan) = ordered::Scan::begin_key(mcx, &heap, key, s.count, s.root.as_hash_join().is_some(), bound)? else { return Ok(None) };
                 (heap, Reader::Ordered(scan))
             }
             Driver::Heap(base, relid, filter) => {
                 let heap = table::table_open(mcx, *relid, NoLock)?;
-                if !accepts(&heap, base) || !rel::small_walk(&heap)? {
+                if !accepts_driver(&heap, base, s) || !rel::small_walk(&heap)? {
                     return Ok(None);
                 }
                 let (attno, key) = if let Some(h) = filter {
@@ -154,36 +182,67 @@ impl<'m> Input<'m> {
                 (heap, Reader::Heap(scan))
             }
         };
-        let mut input = Self::new(mcx, heap, reader, None, false);
+        let mut input = Self::new(mcx, heap, reader, Source::Driver, false);
         if let Reader::Index { scan: Some(ref mut scan), .. } = input.reader {
             scan.rescan()?;
         }
         Ok(Some(input))
     }
 
-    pub(super) fn attach<'p>(mcx: Mcx<'m>, p: &'p PlannedStmt<'p>, node: Node<'p>, level: usize, ssi: bool) -> PgResult<Option<Self>> {
+    pub(super) fn attach<'p>(mcx: Mcx<'m>, p: &'p PlannedStmt<'p>, node: Node<'p>, level: usize, ssi: bool, ps: &[ParamExternData]) -> PgResult<Option<Self>> {
         let inner = inner(p, node).expect("checked equality");
-        let param = match inner {
-            Inner::Index { param, .. } | Inner::Heap { param, .. } => param,
+        let source = match inner {
+            Inner::Only { param, .. } | Inner::Index { param: Some(param), .. } | Inner::Heap { param, .. } => {
+                let Some(col) = column(node, level, param) else { return Ok(None) };
+                if col.input >= level { return Ok(None); }
+                Source::Outer(col)
+            }
+            Inner::Index { scan, param: None, .. } => {
+                if snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC { return Ok(None); }
+                let key = probe::key_of(scan.indexqual.nth(0)).expect("checked equality");
+                let Some((d, null)) = key.value.get(ps) else { return Ok(None) };
+                Source::Fixed((!null).then(|| d.as_i32()))
+            }
         };
-        let Some(source) = column(node, level, param) else { return Ok(None) };
-        if source.input >= level { return Ok(None); }
         let (scan, memo) = match inner {
             Inner::Heap { scan, attno, .. } => {
                 let (relid, _) = scan_relation(p, scan).expect("checked base relation");
                 let heap = table::table_open(mcx, relid, NoLock)?;
                 // The one-row right build needs just one seek into the lookup.
-                let hash = node.as_hash_join().is_some() && !super::right_build(node);
-                let pages = if hash { 1 } else { 64 };
+                let material = node.as_nest_loop().is_some_and(|j| j.join.plan.righttree.is_some_and(|r| r.as_material().is_some()));
+                if material && snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC {
+                    return Ok(None);
+                }
+                let keep = material || node.as_hash_join().is_some() && !super::right_build(node);
+                let pages = if keep { 1 } else { 64 };
                 if !accepts(&heap, scan) || !rel::single_i32_key(&heap, attno)? || !rel::walk_fits(&heap, pages)? {
                     return Ok(None);
                 }
-                if hash {
+                if keep {
                     let lookup = Lookup::new(mcx, attno)?;
-                    return Ok(Some(Self::new(mcx, heap, Reader::Lookup(lookup), Some(source), true)));
+                    return Ok(Some(Self::new(mcx, heap, Reader::Lookup(lookup), source, true)));
                 }
                 let pending = small::Scan::pending(mcx, &heap, attno, 0)?;
-                return Ok(Some(Self::new(mcx, heap, Reader::Heap(pending), Some(source), hash)));
+                return Ok(Some(Self::new(mcx, heap, Reader::Heap(pending), source, false)));
+            }
+            Inner::Only { scan, memo, .. } => {
+                if snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC { return Ok(None); }
+                let (relid, lockmode) = scan_relation(p, &scan.scan).expect("checked index-only input");
+                let heap = table::table_open(mcx, relid, NoLock)?;
+                let mode = if lmgr_seams::check_relation_locked_by_me::call(scan.indexid, lockmode, false) {
+                    NoLock
+                } else {
+                    lockmode
+                };
+                let index = indexam::index_open(mcx, scan.indexid, mode)?;
+                let key = scan.indextlist.nth(0).as_target_entry().and_then(|t| t.expr.as_var()).expect("checked index key");
+                if rel::table_refusal(&heap).is_some() || heap.rd_rel.relkind != RELKIND_RELATION
+                    || !attributes(&heap, scan.scan.scanrelid as i32, &scan.indextlist)
+                    || index.rd_opcintype.first() != Some(&INT4OID) || !unique_column(&heap, &index, key.varattno)
+                {
+                    return Ok(None);
+                }
+                return Self::open_index(mcx, heap, index, source, memo);
             }
             Inner::Index { scan, memo, .. } => (scan, memo),
         };
@@ -194,9 +253,13 @@ impl<'m> Input<'m> {
         if !accepts(&heap, &i.scan.scan) || !unique_key(&heap, &index, scan) || ssi && !probe::ssi_index(&heap, &index, scan) {
             return Ok(None);
         }
+        Self::open_index(mcx, heap, index, source, memo)
+    }
+
+    fn open_index(mcx: Mcx<'m>, heap: Relation<'m>, index: Relation<'m>, source: Source, memo: bool) -> PgResult<Option<Self>> {
         let scan = probe::Scan::begin_join_i32(mcx, &heap, &index)?;
         let reader = Reader::Index { scan: Some(scan), _index: index, direction: ScanDirection::ForwardScanDirection };
-        Ok(Some(Self::new(mcx, heap, reader, Some(source), memo)))
+        Ok(Some(Self::new(mcx, heap, reader, source, memo)))
     }
 
     pub(super) fn collect_one(&mut self) -> PgResult<bool> {

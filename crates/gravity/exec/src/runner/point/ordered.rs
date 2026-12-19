@@ -27,7 +27,7 @@ pub(super) struct Key {
     nulls_first: bool,
 }
 
-pub(super) fn key<'p>(child: Node<'p>, base: impl FnOnce(&'p Var<'p>) -> Option<i16>) -> Option<Key> {
+pub(super) fn key<'p>(child: Node<'p>, projection: bool, base: impl FnOnce(&'p Var<'p>) -> Option<i16>) -> Option<Key> {
     if child.node_tag() != NodeTag::T_Sort {
         return None;
     }
@@ -46,7 +46,7 @@ pub(super) fn key<'p>(child: Node<'p>, base: impl FnOnce(&'p Var<'p>) -> Option<
         return None;
     }
     let input = sort.plan.lefttree?;
-    select::identity_projection(&sort.plan, input)?;
+    select::identity_projection(&sort.plan, input, projection)?;
     let plan = input.as_plan()?;
     let slot = usize::try_from(sort.sortColIdx[0]).ok()?.checked_sub(1)?;
     let te = plan.targetlist.as_slice().get(slot)?.as_target_entry()?;
@@ -86,7 +86,7 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, params: &[ParamExternData]) -> O
         return None;
     }
     let (relid, _) = select::plain_relation(p, scan).ok()?;
-    let key = key(child, |v| (v.varno == scan.scanrelid as i32 && v.varlevelsup == 0).then_some(v.varattno))?;
+    let key = key(child, false, |v| (v.varno == scan.scanrelid as i32 && v.varlevelsup == 0).then_some(v.varattno))?;
     // The only junk position allowed is the trailing int4 key validated
     // above. Both projections, including the junk bit, must be identities.
     let all = plan.targetlist.as_slice();
@@ -173,14 +173,14 @@ fn sort_page<T>(rows: &mut PgVec<'_, (i64, T)>, count: usize, hidden: bool) {
 
 impl<'m> Scan<'m> {
     pub(super) fn begin(mcx: Mcx<'m>, heap: &Relation<'m>, s: &Shape<'_>) -> PgResult<Option<PgBox<'m, Self>>> {
-        let mut scan = Self::begin_key(mcx, heap, s.key, s.count, false)?;
+        let mut scan = Self::begin_key(mcx, heap, s.key, s.count, false, None)?;
         if let Some(open) = &mut scan {
             open.hidden = s.hidden;
         }
         Ok(scan)
     }
 
-    pub(super) fn begin_key(mcx: Mcx<'m>, heap: &Relation<'m>, key: Key, count: u16, hash_driver: bool) -> PgResult<Option<PgBox<'m, Self>>> {
+    pub(super) fn begin_key(mcx: Mcx<'m>, heap: &Relation<'m>, key: Key, count: u16, hash_driver: bool, filter: Option<(i16, i32)>) -> PgResult<Option<PgBox<'m, Self>>> {
         // A one-page dimension joins even when a few wide outer rows span
         // several blocks. Budget for the copies, tuple wrappers and vector
         // capacity, and stay below the synchronized scan threshold.
@@ -200,7 +200,8 @@ impl<'m> Scan<'m> {
         {
             return Ok(None);
         }
-        let input = small::Scan::begin_checked(mcx, heap, 0, 0)?;
+        let (attno, value) = filter.unwrap_or((0, 0));
+        let input = small::Scan::begin_checked(mcx, heap, attno, value)?;
         let slot = exectuples::make_tuple_table_slot(mcx, TupleSlotKind::HeapTuple, Some(heap.rd_att.clone()));
         let scan = Self {
             input: Some(input),

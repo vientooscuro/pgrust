@@ -64,6 +64,12 @@ pub(super) fn bound_param(n: Node<'_>, typ: Oid, params: &[ParamExternData]) -> 
 }
 
 pub(super) fn fixed_limit<'p>(root: Node<'p>, params: &[ParamExternData]) -> Option<(Node<'p>, i64)> {
+    page_limit(root, params, false)
+}
+
+// Only the lookup executor has an expression tape for scan projections.
+// Keep the other page and point paths on their original target contract.
+pub(super) fn page_limit<'p>(root: Node<'p>, params: &[ParamExternData], projection: bool) -> Option<(Node<'p>, i64)> {
     let limit = root.as_limit()?;
     let plan = &limit.plan;
     let child = plan.lefttree?;
@@ -81,11 +87,11 @@ pub(super) fn fixed_limit<'p>(root: Node<'p>, params: &[ParamExternData]) -> Opt
         return None;
     }
 
-    identity_projection(plan, child)?;
+    identity_projection(plan, child, projection)?;
     Some((child, count))
 }
 
-pub(super) fn identity_projection<'p>(plan: &types_nodes::plannodes::Plan<'p>, child: Node<'p>) -> Option<()> {
+pub(super) fn identity_projection<'p>(plan: &types_nodes::plannodes::Plan<'p>, child: Node<'p>, projection: bool) -> Option<()> {
     // set_dummy_tlist_references projects the child slots by position.
     // The portal builds its wire columns from the child, including labels.
     let cols = &child.as_plan()?.targetlist;
@@ -105,6 +111,7 @@ pub(super) fn identity_projection<'p>(plan: &types_nodes::plannodes::Plan<'p>, c
             (Some(a), None) if (src.expr.as_func_expr().is_some() && child.as_result().is_some())
                 || (src.expr.as_op_expr().is_some() && child.as_hash_join().is_some())
                 || ((child.as_nest_loop().is_some()
+                    || projection && (child.as_seq_scan().is_some() || child.as_index_scan().is_some() || child.as_hash_join().is_some())
                     || child.as_hash_join().is_some_and(|h| h.join.jointype == types_nodes::jointype::JoinType::JOIN_RIGHT)
                     || child.as_result().is_some_and(|r| r.plan.lefttree.is_some_and(|n| n.as_sort().is_some())))
                     && (src.expr.as_op_expr().is_some() || src.expr.as_null_test().is_some()

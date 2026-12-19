@@ -38,11 +38,12 @@ pub(super) struct Tape<'a, 'm, 'p> {
     buf: Option<&'a mut PgVec<'m, Op<'p>>>,
     n: usize,
     below: bool,
+    direct: Option<&'a Input<'m>>,
 }
 
 impl<'p> Tape<'_, '_, 'p> {
     pub(super) fn count() -> Self {
-        Self { buf: None, n: 0, below: false }
+        Self { buf: None, n: 0, below: false, direct: None }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -104,6 +105,7 @@ impl<'p> Tape<'_, '_, 'p> {
             } else {
                 v
             };
+            if self.direct.is_some_and(|input| !input.accepts_var(v)) { return None; }
             self.emit(Op::Read(column(s.root, s.joins, v)?));
         } else if let Some(c) = n.as_const() {
             self.emit(Op::Constant(c.constvalue.as_u64(), c.constisnull));
@@ -262,20 +264,20 @@ impl<'p> Tape<'_, '_, 'p> {
     }
 }
 
-pub(super) fn make<'m, 'p>(mcx: Mcx<'m>, s: &Shape<'p>) -> PgResult<PgVec<'m, Op<'p>>> {
+pub(super) fn make<'m, 'p>(mcx: Mcx<'m>, s: &Shape<'p>, direct: Option<&Input<'m>>) -> PgResult<Option<PgVec<'m, Op<'p>>>> {
     let mut steps = PgVec::new_in(mcx);
     steps.try_reserve_exact(s.steps).map_err(|_| mcx.oom(s.steps * core::mem::size_of::<Op>()))?;
-    let mut tape = Tape { buf: Some(&mut steps), n: 0, below: false };
+    let mut tape = Tape { buf: Some(&mut steps), n: 0, below: false, direct };
     if s.input_steps != 0 {
-        tape.input(s, s.sorted_slots.expect("input columns")).expect("sort input checked at Bind");
+        if tape.input(s, s.sorted_slots.expect("input columns")).is_none() { return Ok(None); }
         debug_assert_eq!(tape.len(), s.input_steps);
     }
     for t in s.tlist.iter() {
         let te = t.as_target_entry().expect("target checked at Bind");
-        tape.lower(s, te.expr, 0).expect("projection checked at Bind");
+        if tape.lower(s, te.expr, 0).is_none() { return Ok(None); }
     }
     debug_assert_eq!(steps.len(), s.steps);
-    Ok(steps)
+    Ok(Some(steps))
 }
 
 fn pop(values: &mut PgVec<'_, u64>, nulls: &mut PgVec<'_, u8>) -> (u64, bool) {

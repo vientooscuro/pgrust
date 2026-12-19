@@ -8,7 +8,7 @@ use types_error::PgResult;
 use types_nodes::jointype::JoinType;
 use types_nodes::list::NodeList;
 use types_nodes::parsenodes::RTEKind;
-use types_nodes::plannodes::{IndexScan, Join, NestLoop, PlannedStmt, Scan as BaseScan};
+use types_nodes::plannodes::{IndexOnlyScan, IndexScan, Join, NestLoop, PlannedStmt, Scan as BaseScan};
 use types_nodes::primnodes::{ParamKind, Var, INDEX_VAR, INNER_VAR, OUTER_VAR};
 use types_nodes::{CmdType, Node, NodeTag};
 use types_portal::params::ParamExternData;
@@ -32,6 +32,13 @@ struct Column {
     att: i16,
 }
 
+#[derive(Clone, Copy)]
+enum Source {
+    Driver,
+    Outer(Column),
+    Fixed(Option<i32>),
+}
+
 enum Driver<'p> {
     Index(select::Shape<'p>),
     Heap(&'p BaseScan<'p>, Oid, Option<small::Shape<'p>>),
@@ -49,6 +56,7 @@ pub(super) struct Shape<'p> {
     // Nonzero when the final projection reads a computed sort input.
     input_steps: usize,
     joins: usize,
+    hash_inputs: usize,
     steps: usize,
 }
 
@@ -93,7 +101,9 @@ fn column<'p>(mut node: Node<'p>, mut level: usize, mut v: &'p Var<'p>) -> Optio
             _ => return None,
         };
         v = slot(&node.as_plan()?.targetlist, v)?;
-        if let Some(pass) = node.as_memoize().map(|m| &m.plan).or_else(|| node.as_hash().map(|h| &h.plan)) {
+        if let Some(pass) = node.as_memoize().map(|m| &m.plan).or_else(|| node.as_hash().map(|h| &h.plan))
+            .or_else(|| node.as_material().map(|m| &m.plan))
+        {
             if v.varno != OUTER_VAR {
                 return None;
             }
@@ -101,7 +111,13 @@ fn column<'p>(mut node: Node<'p>, mut level: usize, mut v: &'p Var<'p>) -> Optio
             v = slot(&node.as_plan()?.targetlist, v)?;
         }
     }
-    let s = node.as_index_scan().map(|i| &i.scan).or_else(|| node.as_seq_scan().map(|s| &s.scan))?;
+    let s = if let Some(i) = node.as_index_only_scan() {
+        if v.varno != INDEX_VAR { return None; }
+        v = slot(&i.indextlist, v)?;
+        &i.scan
+    } else {
+        node.as_index_scan().map(|i| &i.scan).or_else(|| node.as_seq_scan().map(|s| &s.scan))?
+    };
     (v.varno == s.scanrelid as i32 && v.varlevelsup == 0 && v.varattno > 0).then_some(Column { input: level, att: v.varattno })
 }
 
@@ -131,13 +147,41 @@ fn vars(cols: &NodeList<'_>) -> bool {
 }
 
 enum Inner<'p> {
-    Index { scan: &'p IndexScan<'p>, param: &'p Var<'p>, memo: bool },
+    Only { scan: &'p IndexOnlyScan<'p>, param: &'p Var<'p>, memo: bool },
+    Index { scan: &'p IndexScan<'p>, param: Option<&'p Var<'p>>, memo: bool },
     Heap { scan: &'p BaseScan<'p>, param: &'p Var<'p>, attno: i16 },
 }
 
-fn heap_inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>, n: Node<'p>) -> Option<Inner<'p>> {
-    let scan = &n.as_seq_scan()?.scan;
+fn unmaterialize<'p>(n: Node<'p>) -> Option<Node<'p>> {
     simple(n)?;
+    if let Some(m) = n.as_material() {
+        // Only unwrap positional pass-throughs. Bind proves uniqueness
+        // and caps the size of any materialized heap dimension.
+        if !m.plan.qual.is_nil() || m.plan.righttree.is_some() || !vars(&m.plan.targetlist)
+            || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery()
+        {
+            return None;
+        }
+        let child = m.plan.lefttree?;
+        simple(child)?;
+        let cols = &child.as_plan()?.targetlist;
+        if cols.len() != m.plan.targetlist.len() { return None; }
+        for n in m.plan.targetlist.iter() {
+            let t = n.as_target_entry()?;
+            let v = t.expr.as_var()?;
+            if v.varno != OUTER_VAR || v.varattno != t.resno { return None; }
+            slot(cols, v)?;
+        }
+        Some(child)
+    } else {
+        Some(n)
+    }
+}
+
+fn heap_inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>, n: Node<'p>) -> Option<Inner<'p>> {
+    let base = unmaterialize(n)?;
+    let material = n.as_material();
+    let scan = &base.as_seq_scan()?.scan;
     scan_relation(p, scan)?;
     if !j.nestParams.is_nil() || j.join.joinqual.len() != 1 || !scan.plan.qual.is_nil() || !vars(&scan.plan.targetlist) {
         return None;
@@ -157,6 +201,7 @@ fn heap_inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>, n: Node<'p>) -> O
     if param.varlevelsup != 0 || param.vartype != INT4OID || key.vartype != INT4OID {
         return None;
     }
+    let key = if let Some(m) = material { slot(&m.plan.targetlist, key)? } else { key };
     let col = slot(&scan.plan.targetlist, key)?;
     Some(Inner::Heap { scan, param, attno: col.varattno })
 }
@@ -227,6 +272,79 @@ fn hash_inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
     Some(Inner::Heap { scan, param, attno: col.varattno })
 }
 
+fn equality<'p>(expr: Node<'p>, varno: i32, is_arg: &impl Fn(Node<'p>) -> bool) -> Option<()> {
+    if expr.node_tag() != NodeTag::T_OpExpr { return None; }
+    let op = expr.as_op_expr()?;
+    if op.opno != INT4_EQ || op.opfuncid != F_INT4EQ || op.opresulttype != BOOLOID || op.opretset
+        || op.args.len() != 2 || !is_arg(op.args.nth(1))
+    {
+        return None;
+    }
+    let a = op.args.nth(0).as_var()?;
+    if a.varno != varno || a.varlevelsup != 0 || a.vartype != INT4OID || a.varattno <= 0
+        || (varno == INDEX_VAR && a.varattno != 1)
+    {
+        return None;
+    }
+    Some(())
+}
+
+// A one-column index-only input projects its key. Resolve INDEX_VAR
+// through indextlist before reading the visible heap row with the same
+// btree probe and snapshot as an ordinary index input.
+fn index_only_key<'p>(p: &'p PlannedStmt<'p>, i: &'p IndexOnlyScan<'p>, is_arg: impl Fn(Node<'p>) -> bool) -> Option<()> {
+    if xact::IsolationIsSerializable() || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery()
+        || !i.scan.plan.qual.is_nil() || !i.indexorderby.is_nil() || !matches!(i.indexorderdir, -1 | 1)
+        || i.indexqual.len() != 1 || i.recheckqual.len() != 1 || i.indextlist.len() != 1
+        || !vars(&i.scan.plan.targetlist) || !vars(&i.indextlist)
+    {
+        return None;
+    }
+    scan_relation(p, &i.scan)?;
+    for n in i.scan.plan.targetlist.iter() {
+        let v = n.as_target_entry()?.expr.as_var()?;
+        if v.varno != INDEX_VAR { return None; }
+        slot(&i.indextlist, v)?;
+    }
+    equality(i.indexqual.nth(0), INDEX_VAR, &is_arg)?;
+    equality(i.recheckqual.nth(0), INDEX_VAR, &is_arg)
+}
+
+fn index_key<'p>(p: &'p PlannedStmt<'p>, n: Node<'p>, is_arg: impl Fn(Node<'p>) -> bool) -> Option<&'p IndexScan<'p>> {
+    let s = n.as_index_scan()?;
+    if !plain_index(s) || s.indexqual.len() != 1 || s.indexqualorig.len() != 1 || !vars(&s.scan.plan.targetlist) {
+        return None;
+    }
+    scan_relation(p, &s.scan)?;
+    for (quals, varno) in [(&s.indexqual, INDEX_VAR), (&s.indexqualorig, s.scan.scanrelid as i32)] {
+        equality(quals.nth(0), varno, &is_arg)?;
+    }
+    Some(s)
+}
+
+// A join whose two keys were reduced to constants can have a
+// non-parameterized inner. Both copies of its equality must agree.
+fn fixed_inner<'p>(p: &'p PlannedStmt<'p>, n: Node<'p>) -> Option<Inner<'p>> {
+    if xact::IsolationIsSerializable() || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery() {
+        return None;
+    }
+    let base = unmaterialize(n)?;
+    let i = base.as_index_scan()?;
+    if i.indexqual.len() != 1 { return None; }
+    let key = probe::key_of(i.indexqual.nth(0))?;
+    let is_arg = |n: Node<'_>| match key.value {
+        probe::Value::Param(p) => n.as_param().is_some_and(|a| {
+            a.paramkind == ParamKind::PARAM_EXTERN && a.paramtype == INT4OID && a.paramid == p.paramid
+        }),
+        probe::Value::Const(c) => n.as_const().is_some_and(|a| {
+            a.consttype == INT4OID && a.constbyval && a.constlen == 4 && !a.constisnull
+                && a.constvalue.as_i32() == c.constvalue.as_i32()
+        }),
+    };
+    let scan = index_key(p, base, is_arg)?;
+    Some(Inner::Index { scan, param: None, memo: true })
+}
+
 fn inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
     let Some(j) = node.as_nest_loop() else { return hash_inner(p, node) };
     let plan = &j.join.plan;
@@ -237,6 +355,9 @@ fn inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
     }
     if !j.join.joinqual.is_nil() {
         return heap_inner(p, j, plan.righttree?);
+    }
+    if j.nestParams.is_nil() {
+        return fixed_inner(p, plan.righttree?);
     }
     if j.nestParams.len() != 1 {
         return None;
@@ -264,28 +385,12 @@ fn inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
         n = m.plan.lefttree?;
     }
     simple(n)?;
-    let s = n.as_index_scan()?;
-    if !plain_index(s) || s.indexqual.len() != 1 || s.indexqualorig.len() != 1 || !vars(&s.scan.plan.targetlist) {
-        return None;
+    if let Some(i) = n.as_index_only_scan() {
+        index_only_key(p, i, is_arg)?;
+        return Some(Inner::Only { scan: i, param: v, memo: memo.is_some() });
     }
-    scan_relation(p, &s.scan)?;
-    for (quals, varno) in [(&s.indexqual, INDEX_VAR), (&s.indexqualorig, s.scan.scanrelid as i32)] {
-        let expr = quals.nth(0);
-        if expr.node_tag() != NodeTag::T_OpExpr { return None; }
-        let op = expr.as_op_expr()?;
-        if op.opno != INT4_EQ || op.opfuncid != F_INT4EQ || op.opresulttype != BOOLOID || op.opretset
-            || op.args.len() != 2 || !is_arg(op.args.nth(1))
-        {
-            return None;
-        }
-        let a = op.args.nth(0).as_var()?;
-        if a.varno != varno || a.varlevelsup != 0 || a.vartype != INT4OID || a.varattno <= 0
-            || (varno == INDEX_VAR && a.varattno != 1)
-        {
-            return None;
-        }
-    }
-    Some(Inner::Index { scan: s, param: v, memo: memo.is_some() })
+    let scan = index_key(p, n, is_arg)?;
+    Some(Inner::Index { scan, param: Some(v), memo: memo.is_some() })
 }
 
 pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Option<Shape<'p>> {
@@ -304,7 +409,14 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     let sorted = child.node_tag() == NodeTag::T_Sort;
     let mut node = if sorted { child.as_sort()?.plan.lefttree? } else { child };
     let root = node;
-    let cols = &join(root)?.plan.targetlist;
+    let single = join(root).is_none();
+    if single && ((root.as_seq_scan().is_none() && root.as_index_scan().is_none())
+        || !p.paramExecTypes.is_nil() || xact::IsolationIsSerializable()
+        || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery())
+    {
+        return None;
+    }
+    let cols = &root.as_plan()?.targetlist;
     let (tlist, sorted_slots) = if let Some(r) = result {
         if !sorted {
             return None;
@@ -325,12 +437,18 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     {
         return None;
     }
-    let (_, count @ 1..=64) = select::fixed_limit(limit, ps)? else { return None };
+    let (_, count @ 1..=64) = select::page_limit(limit, ps, single)? else { return None };
     simple(limit)?;
     let right = right_build(root);
     if right && (sorted || ssi || !p.paramExecTypes.is_nil() || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery()) {
         return None;
     }
+    // These build sides are bounded by a physical page and an immediate
+    // primary key each. As with nested loops, the ordered outer stream
+    // supplies exactly one row for each left join.
+    let hash_page = sorted && !right && !ssi
+        && !xact::IsInParallelMode() && !xact::TransactionStartedDuringRecovery();
+    let mut hash_inputs = 0;
     let mut joins = 0;
     while let Some(j) = join(node) {
         // Sorting the driver first requires exactly one output per row.
@@ -343,8 +461,13 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         }
         simple(node)?;
         let rhs = inner(p, node)?;
-        if node.as_hash_join().is_some() && (ssi || joins != 0 || !right && !vars(cols)) {
-            return None;
+        if node.as_hash_join().is_some() {
+            if hash_page {
+                hash_inputs += 1;
+                if hash_inputs > 4 { return None; }
+            } else if ssi || joins != 0 || !right && !vars(cols) {
+                return None;
+            }
         }
         // No memo hits or heap readers. ExecNestLoop's inner_unique takes
         // just the first visible match, in this exact scan direction.
@@ -357,12 +480,12 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         node = driver_node(j)?;
         if right { break; }
     }
-    if root.as_hash_join().is_some() && (joins != 1 || !right && !sorted || result.is_some()) {
+    if !hash_page && root.as_hash_join().is_some() && (joins != 1 || !right && !sorted || result.is_some()) {
         return None;
     }
     simple(node)?;
     let driver = if let Some(i) = node.as_index_scan() {
-        if !plain_index(i) || !vars(&i.scan.plan.targetlist) || i.indexqual.is_nil() != i.indexqualorig.is_nil() {
+        if !plain_index(i) || !single && !vars(&i.scan.plan.targetlist) || i.indexqual.is_nil() != i.indexqualorig.is_nil() {
             return None;
         }
         if right && (i.indexqual.len() != 1 || i.indexqualorig.len() != 1
@@ -379,22 +502,27 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     } else {
         if ssi { return None; }
         let scan = &node.as_seq_scan()?.scan;
-        if !vars(&scan.plan.targetlist) { return None; }
+        if !single && !vars(&scan.plan.targetlist) { return None; }
         let (relid, _) = scan_relation(p, scan)?;
         let filter = if scan.plan.qual.is_nil() { None } else { Some(small::filtered(scan, relid, count as u16)?) };
         if right && filter.is_none() { return None; }
         Driver::Heap(scan, relid, filter)
     };
     let order = if sorted {
-        if !matches!(driver, Driver::Heap(_, _, None)) { return None; }
-        Some(ordered::key(child, |v| {
+        let Driver::Heap(_, _, ref filter) = driver else { return None };
+        if (single || filter.is_some() || hash_inputs != 0) && (child.as_sort()?.gravity_rewrite.is_some()
+            || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery())
+        {
+            return None;
+        }
+        Some(ordered::key(child, single || hash_inputs != 0, |v| {
             let key = column(root, joins, v)?;
             (key.input == 0).then_some(key.att)
         })?)
     } else {
         None
     };
-    let mut s = Shape { ssi, tlist, root, count: count as u16, driver, order, sorted_slots, input_steps: 0, joins, steps: 0 };
+    let mut s = Shape { ssi, tlist, root, count: count as u16, driver, order, sorted_slots, input_steps: 0, joins, hash_inputs, steps: 0 };
     let mut tape = project::Tape::count();
     if sorted_slots.is_some() && !vars(cols) {
         // Keep the original evaluation boundary: the input must be valid
@@ -430,7 +558,13 @@ pub(super) struct Scan<'m> {
 impl<'m> Scan<'m> {
     pub(super) fn begin(mcx: Mcx<'m>, p: &'static PlannedStmt<'static>, s: &Shape<'static>, ps: &[ParamExternData]) -> PgResult<Option<Self>> {
         let right = right_build(s.root);
-        if (s.ssi || right) && snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC {
+        let filtered_sort = s.order.is_some() && matches!(s.driver, Driver::Heap(_, _, Some(_)));
+        if s.hash_inputs > 1 && (s.hash_inputs as u64) * 16 * types_core::BLCKSZ as u64 > crate::inputs::hash_mem::work_mem_bytes() {
+            return Ok(None);
+        }
+        if (s.ssi || right || s.joins == 0 || filtered_sort || s.hash_inputs != 0)
+            && snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC
+        {
             return Ok(None);
         }
         super::super::start_checks(p, gravity_program::Cmd::Select, mcx)?;
@@ -456,7 +590,7 @@ impl<'m> Scan<'m> {
             if join(node).expect("checked join").jointype == JoinType::JOIN_INNER {
                 required |= 1u32 << level;
             }
-            let Some(inner) = Input::attach(mcx, p, node, level, s.ssi)? else { return Ok(None) };
+            let Some(inner) = Input::attach(mcx, p, node, level, s.ssi, ps)? else { return Ok(None) };
             inputs.push(inner);
         }
         if !s.ssi {
@@ -464,7 +598,11 @@ impl<'m> Scan<'m> {
             inputs.insert(0, driver);
         }
         super::super::start_gates::plan_gates(p, None)?;
-        let mut steps = project::make(mcx, s)?;
+        // With no join, the scan itself owns arbitrary projection expressions.
+        // Check each physical attribute while binding them, including the
+        // operands of branches that may never run.
+        let direct = (s.joins == 0).then(|| &inputs[0]);
+        let Some(mut steps) = project::make(mcx, s, direct)? else { return Ok(None) };
         let mut calls = builtin::Calls::new(mcx);
         let mut computed = false;
         for op in &mut steps {
@@ -494,9 +632,15 @@ impl<'m> Scan<'m> {
 
     fn lookup(&mut self) -> PgResult<bool> {
         for i in 1..self.inputs.len() {
-            let k = self.inputs[i].source.expect("parameterized index");
-            let (d, null) = self.inputs[k.input].read(k.att);
-            let matched = self.inputs[i].seek((!null).then(|| Datum::from_u64(d).as_i32()), self.ssi)?;
+            let key = match self.inputs[i].source {
+                Source::Outer(k) => {
+                    let (d, null) = self.inputs[k.input].read(k.att);
+                    (!null).then(|| Datum::from_u64(d).as_i32())
+                }
+                Source::Fixed(key) => key,
+                Source::Driver => unreachable!("driver cannot be an inner input"),
+            };
+            let matched = self.inputs[i].seek(key, self.ssi)?;
             if !matched && self.required & (1 << i) != 0 { return Ok(false); }
         }
         Ok(true)
