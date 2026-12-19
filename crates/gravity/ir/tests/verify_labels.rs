@@ -213,3 +213,26 @@ fn an_edge_into_the_entry_block_is_named() {
     }))
     .unwrap();
 }
+
+#[test]
+fn later_structural_error_precedes_first_type_error() {
+    let mut pb = ProgramBuilder::new();
+    let a = pb.declare_func("a", &[Type::I64], &[Type::I64]);
+    let b = pb.declare_func("b", &[Type::I64], &[Type::I64]);
+    for f in [a, b] {
+        let mut body = pb.define(f);
+        let x = body.params()[0];
+        body.ret(&[x]);
+    }
+    let mut p = pb.finish();
+    let x = p.funcs[0].blocks[0].params[0];
+    p.funcs[0].values[x.index()] = Type::I32;
+    assert_eq!(verify(&p).unwrap_err().func, "a");
+    let y = p.funcs[1].blocks[0].params[0];
+    let m = p.mint();
+    p.funcs[1].blocks[0].params = m.slice_from(&[y, y]);
+    let expected = verify_structure(&p).unwrap_err();
+    assert_eq!(expected.func, "b");
+    assert_eq!(verify(&p).unwrap_err(), expected);
+    assert_eq!(verify_dominance(&p).unwrap_err(), expected);
+}

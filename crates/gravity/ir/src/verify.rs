@@ -73,22 +73,40 @@ pub fn verify_structure(program: &Program) -> Result<(), VerifyError> {
 /// `verify_structure` with its tables in `m`.
 pub fn verify_structure_in(program: &Program, m: Mcx<'_>) -> Result<(), VerifyError> {
     for f in program.funcs.iter() {
-        verify_function_structure(f, m).map_err(|m| VerifyError { func: String::from(f.name.as_str()), message: m })?; // alloc: Cold
+        structure::<false>(f, m).map_err(|m| VerifyError { func: String::from(f.name.as_str()), message: m })?; // alloc: Cold
     }
     Ok(())
 }
 
-fn verify_function_structure(f: &Function, m: Mcx<'_>) -> Result<(), String> { // alloc: Cold
+struct Structure<'m> {
+    // Definition (block, position), with parameters at position zero.
+    def: PgVec<'m, (u32, u32)>,
+    start: PgVec<'m, u32>,
+    succ: PgVec<'m, u32>,
+}
+
+fn structure<'m, const FULL: bool>(f: &Function, m: Mcx<'m>) -> Result<Structure<'m>, String> { // alloc: Cold
     let nv = f.values.len();
-    let mut defined = filled(m, false, nv);
+    let nb = f.blocks.len();
+    let mut defined = filled(m, false, if FULL { 0 } else { nv });
+    let mut def = filled(m, (u32::MAX, 0u32), if FULL { nv } else { 0 });
     let mut define = |v: Value, what: Site| -> Result<(), String> { // alloc: Cold
         if v.index() >= nv {
             return Err(format!("{what}: value v{} out of range", v.0)); // alloc: Cold
         }
-        if defined[v.index()] {
+        let duplicate = if FULL { def[v.index()].0 != u32::MAX } else { defined[v.index()] };
+        if duplicate {
             return Err(format!("{what}: value v{} defined twice", v.0)); // alloc: Cold
         }
-        defined[v.index()] = true;
+        if FULL {
+            def[v.index()] = match what {
+                Site::Params(b) => (b as u32, 0),
+                Site::Inst(b, i) => (b as u32, i as u32 + 1),
+                _ => unreachable!("not a definition"),
+            };
+        } else {
+            defined[v.index()] = true;
+        }
         Ok(())
     };
     if f.blocks.is_empty() {
@@ -107,8 +125,16 @@ fn verify_function_structure(f: &Function, m: Mcx<'_>) -> Result<(), String> { /
             }
         }
     }
+    let mut start = PgVec::with_capacity_in(if FULL { nb + 1 } else { 0 }, m);
+    let mut succ = PgVec::with_capacity_in(if FULL { nb * 2 } else { 0 }, m);
     for (bi, b) in f.blocks.iter().enumerate() {
+        if FULL {
+            start.push(succ.len() as u32);
+        }
         for e in b.term.edges() {
+            if FULL {
+                succ.push(e.target.0);
+            }
             let Some(tb) = f.blocks.get(e.target.index()) else {
                 return Err(format!("b{bi} terminator: edge to b{} out of range", e.target.0)); // alloc: Cold
             };
@@ -125,8 +151,10 @@ fn verify_function_structure(f: &Function, m: Mcx<'_>) -> Result<(), String> { /
             }
         }
     }
-    let _ = defined;
-    Ok(())
+    if FULL {
+        start.push(succ.len() as u32);
+    }
+    Ok(Structure { def, start, succ })
 }
 
 /// Every use is dominated by its definition. Dominators by the iterative
@@ -138,50 +166,26 @@ fn verify_function_structure(f: &Function, m: Mcx<'_>) -> Result<(), String> { /
 /// named, never a panic. Flat tables throughout (successors, predecessors,
 /// dominator subtree intervals): one query per use is two
 /// compares, and the only allocations are a handful of vectors per function.
-fn verify_function_dominance(f: &Function, m: Mcx<'_>) -> Result<(), String> { // alloc: Cold
+fn dominance(f: &Function, m: Mcx<'_>, facts: Structure<'_>) -> Result<(), String> { // alloc: Cold
     const NONE: u32 = u32::MAX;
     let nb = f.blocks.len();
     let nv = f.values.len();
-    // Where each value is defined: (block, position); params at 0, the
-    // i-th instruction at i + 1.
-    let mut def = filled(m, (NONE, 0u32), nv);
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for &v in b.params.iter() {
-            def[v.index()] = (bi as u32, 0);
-        }
-        for (ii, inst) in b.insts.iter().enumerate() {
-            if let Some(r) = inst.result {
-                def[r.index()] = (bi as u32, ii as u32 + 1);
-            }
-        }
-    }
-    // Successors, flat: succ[start[b] .. start[b + 1]].
-    let mut start: PgVec<'_, u32> = PgVec::with_capacity_in(nb + 1, m);
-    let mut succ: PgVec<'_, u32> = PgVec::with_capacity_in(nb * 2, m);
-    for b in f.blocks.iter() {
-        start.push(succ.len() as u32);
-        for e in b.term.edges() {
-            succ.push(e.target.0);
-        }
-    }
-    start.push(succ.len() as u32);
-    // Reverse postorder from the entry: order[b] is b's position, NONE when
-    // the entry does not reach it.
+    let Structure { def, start, succ } = facts;
     let entry = f.entry.0;
     let mut order = filled(m, NONE, nb);
     let mut rpo: PgVec<'_, u32> = PgVec::with_capacity_in(nb, m);
     {
-        let mut seen = filled(m, false, nb);
+        // The final RPO indices replace the visitation marks below.
         let mut stack: PgVec<'_, (u32, u32)> = PgVec::with_capacity_in(nb, m);
         stack.push((entry, start[entry as usize]));
-        seen[entry as usize] = true;
+        order[entry as usize] = 0;
         while let Some(top) = stack.last_mut() {
             let (b, i) = *top;
             if i < start[b as usize + 1] {
                 top.1 += 1;
                 let s = succ[i as usize];
-                if !seen[s as usize] {
-                    seen[s as usize] = true;
+                if order[s as usize] == NONE {
+                    order[s as usize] = 0;
                     stack.push((s, start[s as usize]));
                 }
             } else {
@@ -203,27 +207,33 @@ fn verify_function_dominance(f: &Function, m: Mcx<'_>) -> Result<(), String> { /
             pstart[order[s as usize] as usize + 1] += 1;
         }
     }
-    for i in 0..n {
-        pstart[i + 1] += pstart[i];
+    // Write cursors become the final slice ends, including empty rows.
+    let mut count = 0;
+    for cursor in &mut pstart[1..] {
+        let next = count + *cursor;
+        *cursor = count;
+        count = next;
     }
-    let mut pred = filled(m, 0u32, pstart[n] as usize);
-    {
-        let mut fill = PgVec::with_capacity_in(n + 1, m);
-        fill.extend_from_slice(&pstart);
-        for (bo, &b) in rpo.iter().enumerate() {
-            for &s in &succ[start[b as usize] as usize..start[b as usize + 1] as usize] {
-                let so = order[s as usize] as usize;
-                pred[fill[so] as usize] = bo as u32;
-                fill[so] += 1;
+    let mut pred = filled(m, 0u32, count as usize);
+    let mut first_back = n;
+    for (bo, &b) in rpo.iter().enumerate() {
+        for &s in &succ[start[b as usize] as usize..start[b as usize + 1] as usize] {
+            let so = order[s as usize] as usize;
+            if so <= bo {
+                first_back = first_back.min(so);
             }
+            let cursor = &mut pstart[so + 1];
+            pred[*cursor as usize] = bo as u32;
+            *cursor += 1;
         }
     }
     let mut idom = filled(m, NONE, n);
     idom[0] = 0;
+    let mut from = 1;
     let mut changed = true;
     while changed {
         changed = false;
-        for b in 1..n {
+        for b in from..n {
             let mut new = NONE;
             for &p in &pred[pstart[b] as usize..pstart[b + 1] as usize] {
                 if idom[p as usize] == NONE {
@@ -249,6 +259,9 @@ fn verify_function_dominance(f: &Function, m: Mcx<'_>) -> Result<(), String> { /
                 changed = true;
             }
         }
+        // All predecessors before the first retreating edge have
+        // already converged in RPO. On a DAG this ends the iteration.
+        from = first_back;
     }
     // The entry is reachable. Both buffers are dead after the idom fixed point.
     let mut pre = idom;
@@ -383,9 +396,20 @@ pub fn verify(program: &Program) -> Result<(), VerifyError> {
 /// `verify` with its tables in `m`: a lowering's planning context (lowerv4 frame::program::verify), so they are the
 /// statement's plan bytes by construction, freed as each check ends.
 pub fn verify_in(program: &Program, m: Mcx<'_>) -> Result<(), VerifyError> {
-    verify_structure_in(program, m)?;
+    verify_functions(program, m, true)
+}
+
+fn verify_functions(program: &Program, m: Mcx<'_>, check_types: bool) -> Result<(), VerifyError> {
     for f in program.funcs.iter() {
-        verify_types(program, f).and_then(|()| verify_function_dominance(f, m)).map_err(|m| VerifyError { func: String::from(f.name.as_str()), message: m })?; // alloc: Cold
+        let err = |message| VerifyError { func: String::from(f.name.as_str()), message }; // alloc: Cold
+        let facts = structure::<true>(f, m).map_err(err)?;
+        // Calls only consult other functions' signatures. Check one body
+        // at a time and keep the original priority of structural errors.
+        let typed = if check_types { verify_types(program, f) } else { Ok(()) };
+        if let Err(message) = typed.and_then(|()| dominance(f, m, facts)) {
+            verify_structure_in(program, m)?;
+            return Err(err(message));
+        }
     }
     Ok(())
 }
@@ -401,16 +425,10 @@ pub fn verify_in(program: &Program, m: Mcx<'_>) -> Result<(), VerifyError> {
 /// lowers has one); this is the structural checks and dominance alone,
 /// without the types, for a test that builds ill-typed programs.
 pub fn verify_dominance(program: &Program) -> Result<(), VerifyError> {
-    let mut cx = tables();
-    let m = cx.mcx();
-    verify_structure_in(program, m)?;
-    for f in program.funcs.iter() {
-        verify_function_dominance(f, m).map_err(|m| VerifyError { func: String::from(f.name.as_str()), message: m })?; // alloc: Cold
-    }
-    Ok(())
+    verify_functions(program, tables().mcx(), false)
 }
 
-/// Called only after `verify_structure_in` validated all entry blocks and SSA definitions.
+/// The current function's entry block and SSA definitions have been validated.
 fn verify_types(p: &Program, f: &Function) -> Result<(), String> { // alloc: Cold
     if !f.blocks[f.entry.index()].params.iter().map(|&v| f.values[v.index()]).eq(f.params.iter().copied()) {
         return Err(String::from("entry block parameters do not match function parameters")); // alloc: Cold
@@ -434,7 +452,7 @@ fn verify_types(p: &Program, f: &Function) -> Result<(), String> { // alloc: Col
     fn bad_result(what: Site, result_ty: Option<Type>, t: Option<Type>) -> String { // alloc: Cold
         format!("{what}: result type {result_ty:?}, expected {t:?}") // alloc: Cold
     }
-    // Types (dominance: `verify_function_dominance`, which `verify` runs after).
+    // Types (dominance: `dominance`, which `verify` runs after).
     let ty = |v: Value| -> Result<Type, String> { // alloc: Cold
         f.values.get(v.index()).copied().ok_or_else(|| bad_operand(v)) // alloc: Cold
     };
