@@ -104,13 +104,21 @@ impl<'p> Interp<'p> {
                 continue;
             }
             // Common loop edges need only low words until a vector writes a high word.
-            if frame.hi.is_empty() && edge.args.len() <= 3 {
-                let mut tmp = [0u64; 3];
-                for (to, &a) in tmp.iter_mut().zip(&edge.args) {
-                    *to = frame.get(f, func, a)?;
-                }
-                for (&p, &v) in target.params.iter().zip(&tmp[..edge.args.len()]) {
-                    frame.set(p, v);
+            if frame.hi.is_empty() && edge.args.len() <= 3 && edge.args.len() == target.params.len() {
+                match &edge.args[..] {
+                    [a] => frame.set(target.params[0], frame.get(f, func, *a)?),
+                    [a, b] => {
+                        let (x, y) = (frame.get(f, func, *a)?, frame.get(f, func, *b)?);
+                        frame.set(target.params[0], x);
+                        frame.set(target.params[1], y);
+                    }
+                    [a, b, c] => {
+                        let (x, y, z) = (frame.get(f, func, *a)?, frame.get(f, func, *b)?, frame.get(f, func, *c)?);
+                        frame.set(target.params[0], x);
+                        frame.set(target.params[1], y);
+                        frame.set(target.params[2], z);
+                    }
+                    _ => unreachable!(),
                 }
                 block = edge.target;
                 continue;
@@ -133,16 +141,10 @@ impl<'p> Interp<'p> {
         }
     }
 
+    // Dispatch each instruction once in the block loop. Only bitcasts to a
+    // vector and the vector instructions need the frame's high words.
+    #[inline(always)]
     fn exec(&self, f: &Function, func: Func, block: Block, fr: &mut Frame, inst: &Instruction, depth: usize) -> Result<(), Trap> {
-        if is_vec_op(&inst.op) {
-            let r = exec_vec(f, func, fr, &inst.op)?;
-            match (inst.result, r) {
-                (Some(res), Some(v)) => fr.set2(res, v),
-                (None, None) => {}
-                _ => unreachable!("verified: vector op result shape"),
-            }
-            return Ok(());
-        }
         let get = |v: Value| fr.get(f, func, v);
         let result: Option<u64> = match &inst.op {
             Op::Const { ty, bits } => Some(canon(*ty, *bits)),
@@ -274,7 +276,7 @@ impl<'p> Interp<'p> {
                 };
                 Some(r as u64)
             }
-            Op::Conv { op, to, a } => {
+            Op::Conv { op, to, a } if *op != ConvOp::Bitcast || !to.is_vector() => {
                 let from = f.value_type(*a);
                 if from.is_vector() {
                     unreachable!("vector bitcast is a vector op");
@@ -354,8 +356,14 @@ impl<'p> Interp<'p> {
                 let raw = call_host(decl.addr, &av[..args.len()], host_narrow(&decl.params), host_ret(decl.ret));
                 decl.ret.map(|t| canon(t, raw))
             }
-            Op::VecLoad { .. } | Op::VecStore { .. } | Op::VecBin { .. } | Op::VecShift { .. } | Op::VecCmp { .. } | Op::VecSelect { .. } | Op::VecReduceAdd { .. } | Op::VecMovmask { .. } | Op::VecSplat { .. } | Op::VecExtract { .. } | Op::VecInsert { .. } | Op::VecWiden { .. } | Op::VecNarrow { .. } => {
-                unreachable!("vector ops run in exec_vec")
+            Op::Conv { .. } | Op::VecLoad { .. } | Op::VecStore { .. } | Op::VecBin { .. } | Op::VecShift { .. } | Op::VecCmp { .. } | Op::VecSelect { .. } | Op::VecReduceAdd { .. } | Op::VecMovmask { .. } | Op::VecSplat { .. } | Op::VecExtract { .. } | Op::VecInsert { .. } | Op::VecWiden { .. } | Op::VecNarrow { .. } => {
+                let r = exec_vec(f, func, fr, &inst.op)?;
+                match (inst.result, r) {
+                    (Some(res), Some(v)) => fr.set2(res, v),
+                    (None, None) => {}
+                    _ => unreachable!("verified: vector op result shape"),
+                }
+                return Ok(());
             }
         };
         if let Some(r) = inst.result {
@@ -368,14 +376,6 @@ impl<'p> Interp<'p> {
 // ----------------------------------------------------------------------------
 // Vectors (lane by lane; docs/design/gravity-simple/simd.md)
 // ----------------------------------------------------------------------------
-
-fn is_vec_op(op: &Op) -> bool {
-    match op {
-        Op::VecLoad { .. } | Op::VecStore { .. } | Op::VecBin { .. } | Op::VecShift { .. } | Op::VecCmp { .. } | Op::VecSelect { .. } | Op::VecReduceAdd { .. } | Op::VecMovmask { .. } | Op::VecSplat { .. } | Op::VecExtract { .. } | Op::VecInsert { .. } | Op::VecWiden { .. } | Op::VecNarrow { .. } => true,
-        Op::Conv { op: ConvOp::Bitcast, to, .. } => to.is_vector(),
-        _ => false,
-    }
-}
 
 /// A 128-bit vector as its lanes, zero-extended to `u64` each (lane 0
 /// first). `n` lanes of `w` bits.
