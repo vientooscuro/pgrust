@@ -10,6 +10,8 @@ use tpde_assembler::{elf::*, Architecture, AssemblerElf, SecRef, SectionKind, Sy
 const BASE: usize = 0x10_0000_0000;
 const PAGE: usize = 4096;
 const TARGETS: [Architecture; 2] = [Architecture::Aarch64, Architecture::X86_64];
+/// Serializes the tests that map through the shared code arena.
+static ARENA_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
@@ -1473,6 +1475,7 @@ fn arena_reuses_a_released_range_zeroed_and_keeps_live_images_apart() {
     let architecture = Architecture::Aarch64;
     #[cfg(target_arch = "x86_64")]
     let architecture = Architecture::X86_64;
+    let _arena = ARENA_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let context = MemoryContext::new_bump("arena test");
     let build = |text: &[u8]| {
         let mut a = AssemblerElf::new(context.mcx(), architecture).unwrap();
@@ -1509,4 +1512,303 @@ fn arena_reuses_a_released_range_zeroed_and_keeps_live_images_apart() {
     let text3 = at(&a3, text3);
     assert_eq!(bytes3[text3], 0x70);
     assert!(bytes3[text3 + 1..text3 + 4].iter().all(|&b| b == 0), "the previous image's bytes survived the reuse");
+}
+
+/// An image with every symbol case and the relocation kinds of `architecture`: external calls far enough for PLT
+/// slots, GOT loads, internal PC-relative and page references, ABS64 data, a weak undefined, an absolute, defined
+/// locals and globals, EH frame bytes and BSS. The symbols are returned in creation order.
+fn rich<'m>(mcx: Mcx<'m>, architecture: Architecture) -> (AssemblerElf<'m>, Vec<SymRef>) {
+    let mut a = AssemblerElf::new(mcx, architecture).unwrap();
+    let text: Vec<u8> = (0..64u8).collect();
+    let text = add(&mut a, SectionKind::Text, &text);
+    let data = add(&mut a, SectionKind::Data, &[0x5a; 32]);
+    a.get_section_mut(data).unwrap().align = 16;
+    let eh = a.get_default_section(SectionKind::EHFrame).unwrap();
+    a.get_section_mut(eh).unwrap().write(&[1u8; 12]).unwrap();
+    let bss = a.create_section(SectionKind::BSS).unwrap();
+    a.get_section_mut(bss).unwrap().vsize = 40;
+    let far = a.sym_add_undef(b"far", SymBinding::Global).unwrap();
+    let second = a.sym_add_undef(b"second", SymBinding::Global).unwrap();
+    let weak = a.sym_add_undef(b"weak", SymBinding::Weak).unwrap();
+    let unused = a.sym_add_undef(b"unused", SymBinding::Global).unwrap();
+    let abs = a.sym_add_undef(b"abs", SymBinding::Global).unwrap();
+    a.sym_def_absolute(abs, 0x1234_5678_9abc, 0).unwrap();
+    let entry = a.sym_predef_func(b"entry", SymBinding::Global).unwrap();
+    a.sym_def(entry, text, 32, 32).unwrap();
+    let local = a.sym_predef_func(b"local", SymBinding::Local).unwrap();
+    a.sym_def(local, text, 40, 8).unwrap();
+    let table = a.sym_predef_data(b"table", SymBinding::Local).unwrap();
+    a.sym_def(table, data, 0, 32).unwrap();
+    let lazy = a.sym_predef_data(b"lazy", SymBinding::Local).unwrap();
+    a.sym_def(lazy, bss, 8, 8).unwrap();
+    let r = |a: &mut AssemblerElf<'_>, sec, sym, kind, off, addend| a.reloc_sec(sec, sym, kind, off, addend).unwrap();
+    match architecture {
+        Architecture::Aarch64 => {
+            r(&mut a, text, far, R_AARCH64_CALL26, 0, 0);
+            r(&mut a, text, local, R_AARCH64_CALL26, 4, 0);
+            r(&mut a, text, far, R_AARCH64_ADR_GOT_PAGE, 8, 0);
+            r(&mut a, text, far, R_AARCH64_LD64_GOT_LO12_NC, 12, 0);
+            r(&mut a, text, table, R_AARCH64_ADR_PREL_PG_HI21, 16, 0);
+            r(&mut a, text, table, R_AARCH64_ADD_ABS_LO12_NC, 20, 0);
+            r(&mut a, text, table, R_AARCH64_LDST64_ABS_LO12_NC, 24, 8);
+            r(&mut a, text, table, R_AARCH64_LDST128_ABS_LO12_NC, 28, 16);
+            r(&mut a, text, weak, R_AARCH64_CALL26, 36, 0);
+            r(&mut a, text, second, R_AARCH64_CALL26, 44, 0);
+        }
+        Architecture::X86_64 => {
+            r(&mut a, text, far, R_X86_64_PLT32, 0, -4);
+            r(&mut a, text, far, R_X86_64_GOTPCREL, 4, -4);
+            r(&mut a, text, table, R_X86_64_PC32, 8, -4);
+            r(&mut a, text, local, R_X86_64_PLT32, 12, -4);
+            r(&mut a, text, second, R_X86_64_GOTPCREL, 16, -4);
+            r(&mut a, text, weak, R_X86_64_PLT32, 20, -4);
+        }
+    }
+    let wide = abs_kind(architecture);
+    r(&mut a, data, entry, wide, 0, 0);
+    r(&mut a, data, far, wide, 8, 5);
+    r(&mut a, data, entry, pc_kind(architecture), 16, 0);
+    r(&mut a, data, abs, wide, 20, -1);
+    r(&mut a, eh, lazy, wide, 0, 0);
+    let symbols = vec![far, second, weak, unused, abs, entry, local, table, lazy];
+    (a, symbols)
+}
+/// A resolver naming every external of `rich` (`weak` stays unresolved), counting its calls.
+fn resolver(far: usize, calls: &mut usize) -> impl FnMut(&[u8]) -> usize + '_ {
+    move |name| {
+        *calls += 1;
+        match name {
+            b"far" | b"second" => far,
+            b"weak" => 0,
+            other => panic!("unexpected lookup {other:?}"),
+        }
+    }
+}
+/// Rewrites the trailing checksum after a test edited the blob, so the edit itself is what `parse` meets.
+fn reseal(blob: &mut [u8]) {
+    let body = blob.len() - 8;
+    let sum = crate::blob::fnv1a(&blob[..body]);
+    blob[body..].copy_from_slice(&sum.to_le_bytes());
+}
+fn exported(mcx: Mcx<'_>, architecture: Architecture) -> Vec<u8> {
+    let (mut a, _) = rich(mcx, architecture);
+    let mut mapper = MapperImage::new(mcx).unwrap();
+    let mut bytes = vec![0; mapper.layout(&mut a, PAGE).unwrap()];
+    let mut calls = 0;
+    assert!(mapper.relocate(&a, &mut bytes, BASE, resolver(BASE + (1 << 40), &mut calls)).unwrap());
+    let mut blob = Vec::new();
+    mapper.export(&a, &mut blob).unwrap();
+    blob
+}
+
+#[test]
+fn a_blob_relocates_byte_identically_to_the_assembler_walk_at_any_base_and_resolution() {
+    for architecture in TARGETS {
+        let context = MemoryContext::new_bump("blob round trip");
+        let (mut a, symbols) = rich(context.mcx(), architecture);
+        let mut mapper = MapperImage::new(context.mcx()).unwrap();
+        let size = mapper.layout(&mut a, PAGE).unwrap();
+        let mut direct = vec![0xa5; size + 16];
+        let (mut first, mut replayed) = (0, 0);
+        assert!(mapper.relocate(&a, &mut direct, BASE, resolver(BASE + (1 << 40), &mut first)).unwrap());
+        let mut blob = vec![0xee; 3];
+        mapper.export(&a, &mut blob).unwrap();
+        // `export` appends.
+        assert_eq!(&blob[..3], &[0xee; 3]);
+        let blob = blob.split_off(3);
+        let mut other = MapperImage::new(context.mcx()).unwrap();
+        let mut copy = vec![0xa5; size + 16];
+        assert!(other.relocate_blob(&blob, &mut copy, BASE, resolver(BASE + (1 << 40), &mut replayed)).unwrap());
+        assert_eq!(direct, copy, "{architecture:?}");
+        assert_eq!(first, replayed);
+        assert_eq!((other.size(), other.code_end(), other.permissions()), (mapper.size(), mapper.code_end(), mapper.permissions()));
+        for &symbol in &symbols {
+            assert_eq!(other.symbol_address(symbol), mapper.symbol_address(symbol), "{architecture:?} {symbol:?}");
+        }
+        // The PLT slots were used (far calls) and the page-crossing relocations were applied.
+        assert_ne!(&direct[..16], &[0; 16]);
+        // Another base and other external addresses: the blob replays what a fresh assembler walk writes there.
+        let base = BASE + 0x7000_0000;
+        for far in [base + 0x1000, BASE - (1 << 35)] {
+            let (mut c1, mut c2) = (0, 0);
+            let mut direct = vec![0x11; size];
+            let mut copy = vec![0x22; size];
+            assert!(mapper.relocate(&a, &mut direct, base, resolver(far, &mut c1)).unwrap());
+            assert!(other.relocate_blob(&blob, &mut copy, base, resolver(far, &mut c2)).unwrap());
+            assert_eq!(direct, copy, "{architecture:?} far={far:#x}");
+            assert_eq!(c1, c2);
+            for &symbol in &symbols {
+                assert_eq!(other.symbol_address(symbol), mapper.symbol_address(symbol));
+            }
+        }
+        // A strong external left unresolved fails both walks alike.
+        let fail = |name: &[u8]| if name == b"second" { 0 } else { BASE + (1 << 40) };
+        assert!(!mapper.relocate(&a, &mut direct, BASE, fail).unwrap());
+        assert!(!other.relocate_blob(&blob, &mut copy, BASE, fail).unwrap());
+        for &symbol in &symbols {
+            assert_eq!(other.symbol_address(symbol), None);
+        }
+    }
+}
+
+#[test]
+fn export_needs_a_successful_assembler_walk() {
+    let context = MemoryContext::new_bump("export state");
+    let (mut a, _) = rich(context.mcx(), Architecture::Aarch64);
+    let mut mapper = MapperImage::new(context.mcx()).unwrap();
+    let mut out = Vec::new();
+    assert!(mapper.export(&a, &mut out).is_err());
+    let mut bytes = vec![0; mapper.layout(&mut a, PAGE).unwrap()];
+    assert!(mapper.export(&a, &mut out).is_err());
+    assert!(!mapper.relocate(&a, &mut bytes, BASE, |_| 0).unwrap());
+    assert!(mapper.export(&a, &mut out).is_err());
+    let blob = exported(context.mcx(), Architecture::Aarch64);
+    let mut other = MapperImage::new(context.mcx()).unwrap();
+    assert!(other.relocate_blob(&blob, &mut bytes, BASE, |_| BASE).unwrap());
+    // An imported image has no assembler roster to export from.
+    assert!(other.export(&a, &mut out).is_err());
+}
+
+#[test]
+fn malformed_blobs_are_refused_without_panicking() {
+    let context = MemoryContext::new_bump("blob robustness");
+    let good = exported(context.mcx(), Architecture::X86_64);
+    let mut mapper = MapperImage::new(context.mcx()).unwrap();
+    let mut image = vec![0; 1 << 16];
+    let mut check = |blob: &[u8]| mapper.relocate_blob(blob, &mut image, BASE, |_| BASE).unwrap();
+    assert!(check(&good));
+    for len in [0, 7, 8, crate::blob::HEADER, good.len() / 2, good.len() - 8, good.len() - 1] {
+        assert!(!check(&good[..len]), "truncated to {len}");
+    }
+    let mut longer = good.clone();
+    longer.push(0);
+    assert!(!check(&longer));
+    for at in 0..good.len() {
+        let mut flipped = good.clone();
+        flipped[at] ^= 0x40;
+        assert!(!check(&flipped), "flipped byte {at}");
+    }
+    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
+    let (n_perm, n_sym, n_reloc) = (u64_at(&good, 56), u64_at(&good, 64), u64_at(&good, 72));
+    let size = u64_at(&good, 24);
+    let syms = crate::blob::HEADER + n_perm * 16;
+    let relocs = syms + n_sym * 16;
+    let chunks = relocs + n_reloc * 24;
+    let edits: [(&str, usize, &[u8]); 14] = [
+        ("magic", 0, b"TPDEBLOX"),
+        ("version", 8, &2u32.to_le_bytes()),
+        ("machine", 12, &3u32.to_le_bytes()),
+        ("page", 16, &3000u64.to_le_bytes()),
+        ("size", 24, &0u64.to_le_bytes()),
+        ("eh frame", 40, &(size as u64 - 3).to_le_bytes()),
+        ("symbol count", 64, &u64::MAX.to_le_bytes()),
+        ("relocation count", 72, &(n_reloc as u64 + 1).to_le_bytes()),
+        ("permission end", syms - 16, &(size as u64 + 1).to_le_bytes()),
+        ("symbol kind", syms, &9u32.to_le_bytes()),
+        ("relocation offset", relocs, &(size as u64 - 2).to_le_bytes()),
+        ("relocation symbol", relocs + 16, &(n_sym as u64).to_le_bytes()),
+        ("chunk offset", chunks, &(size as u64).to_le_bytes()),
+        ("chunk length", chunks + 8, &(1u64 << 40).to_le_bytes()),
+    ];
+    for (what, at, bytes) in edits {
+        let mut edited = good.clone();
+        edited[at..at + bytes.len()].copy_from_slice(bytes);
+        reseal(&mut edited);
+        assert!(!check(&edited), "{what}");
+    }
+    // An undefined symbol's name past the names pool.
+    let far = (0..n_sym).find(|i| u32::from_le_bytes(good[syms + i * 16..][..4].try_into().unwrap()) & 0xff == crate::blob::SYM_STRONG).unwrap();
+    let mut edited = good.clone();
+    edited[syms + far * 16 + 8..][..8].copy_from_slice(&(1u64 << 32).to_le_bytes());
+    reseal(&mut edited);
+    assert!(!check(&edited));
+}
+
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+extern "C" fn triple_plus(a: u64, b: u64) -> u64 {
+    a.wrapping_mul(3).wrapping_add(b)
+}
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+extern "C" fn quintuple_plus(a: u64, b: u64) -> u64 {
+    a.wrapping_mul(5).wrapping_add(b)
+}
+
+/// `map`, `export`, then `import` in a second mapper: both images run, the imported one calling through its own
+/// resolution of the external.
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[test]
+fn an_exported_mapping_imports_and_runs_beside_the_original() {
+    // Mapping beside the arena test would move the range it expects back.
+    let _arena = ARENA_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let context = MemoryContext::new_bump("import");
+    #[cfg(target_arch = "aarch64")]
+    let (architecture, code, reloc, offset, addend): (_, &[u8], _, _, _) = (
+        Architecture::Aarch64,
+        // stp x29, x30, [sp, #-16]!; bl host; ldp x29, x30, [sp], #16; ret
+        &[0xfd, 0x7b, 0xbf, 0xa9, 0x00, 0x00, 0x00, 0x94, 0xfd, 0x7b, 0xc1, 0xa8, 0xc0, 0x03, 0x5f, 0xd6],
+        R_AARCH64_CALL26,
+        4,
+        0,
+    );
+    #[cfg(target_arch = "x86_64")]
+    let (architecture, code, reloc, offset, addend): (_, &[u8], _, _, _) =
+        (Architecture::X86_64, &[0xe9, 0, 0, 0, 0], R_X86_64_PLT32, 1, -4);
+    let mut a = AssemblerElf::new(context.mcx(), architecture).unwrap();
+    let text = add(&mut a, SectionKind::Text, &[0; 8]);
+    a.get_section_mut(text).unwrap().write(code).unwrap();
+    let host = a.sym_add_undef(b"host", SymBinding::Global).unwrap();
+    let entry = a.sym_predef_func(b"entry", SymBinding::Global).unwrap();
+    a.sym_def(entry, text, 8, code.len() as u64).unwrap();
+    a.reloc_sec(text, host, reloc, 8 + offset, addend).unwrap();
+    let mut mapper = ElfMapper::new(context.mcx()).unwrap();
+    let mut out = Vec::new();
+    assert!(mapper.export(&a, &mut out).is_err(), "nothing mapped yet");
+    let triple = triple_plus as extern "C" fn(u64, u64) -> u64 as usize;
+    let quintuple = quintuple_plus as extern "C" fn(u64, u64) -> u64 as usize;
+    // SAFETY: no unwind records beyond the terminator; the external is a live extern "C" fn(u64, u64) -> u64.
+    assert!(unsafe { mapper.map(&mut a, |_| triple) }.unwrap());
+    mapper.export(&a, &mut out).unwrap();
+    let blob = out;
+    let mut imported = ElfMapper::new(context.mcx()).unwrap();
+    // SAFETY: as above.
+    assert!(unsafe { imported.import(&blob, |name| if name == b"host" { quintuple } else { 0 }) }.unwrap());
+    let range = mapper.get_mapped_range().unwrap();
+    let original = mapper.get_sym_addr(entry).unwrap();
+    let offset = original.address() - range.address();
+    let copy = imported.address_at(offset).unwrap();
+    assert_ne!(copy, original.address());
+    assert_eq!(imported.get_mapped_range().unwrap().len(), range.len());
+    assert_eq!(imported.address_at(range.len()), None);
+    assert_eq!(mapper.address_at(offset), Some(original.address()));
+    // SAFETY: the mapped code is an extern "C" fn(u64, u64) -> u64 calling the live host function.
+    let run = |address: usize, a: u64, b: u64| unsafe {
+        let f: unsafe extern "C" fn(u64, u64) -> u64 = core::mem::transmute(address);
+        f(a, b)
+    };
+    for (x, y) in [(1, 2), (7, 100), (u64::MAX, 3)] {
+        // SAFETY: as `run`.
+        assert_eq!(unsafe { original.call2_u64(x, y) }, triple_plus(x, y));
+        assert_eq!(run(copy, x, y), quintuple_plus(x, y));
+    }
+    // Refused: a corrupted blob, a blob of the other architecture, an unresolved strong external.
+    let mut refused = ElfMapper::new(context.mcx()).unwrap();
+    let mut corrupt = blob.clone();
+    corrupt[crate::blob::HEADER] ^= 1;
+    // SAFETY: refused before anything is mapped.
+    assert!(!unsafe { refused.import(&corrupt, |_| quintuple) }.unwrap());
+    let foreign = exported(context.mcx(), if architecture == Architecture::Aarch64 { Architecture::X86_64 } else { Architecture::Aarch64 });
+    // SAFETY: as above.
+    assert!(!unsafe { refused.import(&foreign, |_| quintuple) }.unwrap());
+    let mut other_page = blob.clone();
+    let page = u64::from_le_bytes(other_page[16..24].try_into().unwrap());
+    other_page[16..24].copy_from_slice(&(page * 2).to_le_bytes());
+    reseal(&mut other_page);
+    // SAFETY: as above.
+    assert!(!unsafe { refused.import(&other_page, |_| quintuple) }.unwrap());
+    // SAFETY: as above.
+    assert!(!unsafe { refused.import(&blob, |_| 0) }.unwrap());
+    assert!(refused.get_mapped_range().is_none());
+    // The imported image survives the original's release.
+    drop(mapper);
+    assert_eq!(run(copy, 2, 1), quintuple_plus(2, 1));
 }

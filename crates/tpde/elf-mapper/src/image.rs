@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2025 Contributors to TPDE <https://tpde.org>
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+use crate::blob::{self, BlobView};
 use crate::{ensure, invalid};
+use alloc::vec::Vec;
 use mcx::{Mcx, PgBox};
 use tpde_assembler::{elf::*, Architecture, AssemblerElf, Relocation, SecRef, SectionKind, SymRef};
 use tpde_util::SmallVec;
@@ -252,10 +254,12 @@ impl<'m> MapperImage<'m> {
             if sym.st_shndx != SHN_UNDEF
                 && (sym.st_shndx < SHN_LORESERVE || sym.st_shndx == SHN_XINDEX)
             {
+                let reference = SymRef::new(0x8000_0000 | idx as u32);
+                let symbol_idx = s.local_count + idx;
                 resolve_symbol(
                     s,
-                    assembler,
-                    SymRef::new(0x8000_0000 | idx as u32),
+                    symbol_idx,
+                    || assembler_symbol(assembler, reference),
                     base,
                     &mut resolver,
                     &mut success,
@@ -280,26 +284,18 @@ impl<'m> MapperImage<'m> {
                 image[start..end].copy_from_slice(&section.data);
             }
             for reloc in section.relocations() {
+                let symbol_idx = symbol_index(reloc.symbol, s.local_count)
+                    .ok_or_else(|| invalid("invalid local symbol index"))?;
                 let symbol = resolve_symbol(
                     s,
-                    assembler,
-                    reloc.symbol,
+                    symbol_idx,
+                    || assembler_symbol(assembler, reloc.symbol),
                     base,
                     &mut resolver,
                     &mut success,
                 )?;
-                let symbol_idx = symbol_index(reloc.symbol, s.local_count)
-                    .ok_or_else(|| invalid("symbol index overflow"))?;
                 let relative = reloc.offset as usize;
-                let width = if reloc.kind
-                    == match s.architecture {
-                        Architecture::Aarch64 => R_AARCH64_ABS64,
-                        Architecture::X86_64 => R_X86_64_64,
-                    } {
-                    8
-                } else {
-                    4
-                };
+                let width = relocation_width(reloc.kind, s.architecture);
                 if relative.checked_add(width).is_none_or(|v| v > size) {
                     success = false;
                     continue;
@@ -325,6 +321,219 @@ impl<'m> MapperImage<'m> {
         state.resolved = success;
         Ok(success)
     }
+    /// The relocatable blob (format in the `blob` module) of this image, as the last successful `relocate` of
+    /// `assembler` laid it out, appended to `out`: the pre-relocation bytes, the symbols and the relocations in walk
+    /// order, so `relocate_blob` (or `ElfMapper::import`) replays the same walk without the assembler. Re-walks the
+    /// assembler after the fact: nothing is recorded while relocating.
+    pub fn export(&self, assembler: &AssemblerElf<'_>, out: &mut Vec<u8>) -> PgResult<()> {
+        let s = &*self.state;
+        ensure(
+            s.resolved && !s.sections.is_empty(),
+            "export requires an image relocated from an assembler",
+        )?;
+        ensure(
+            assembler.local_symbol_count() == s.local_count
+                && assembler.global_symbols().len() + s.local_count == s.addresses.len(),
+            "symbol table changed after layout",
+        )?;
+        let machine = match s.architecture {
+            Architecture::Aarch64 => EM_AARCH64,
+            Architecture::X86_64 => EM_X86_64,
+        };
+        let eh_frame = assembler.get_section(s.eh_frame)?.addr;
+        let start = out.len();
+        out.extend_from_slice(&blob::MAGIC);
+        put32(out, blob::VERSION);
+        put32(out, u32::from(machine));
+        for value in [s.page as u64, s.size as u64, s.code_end as u64, eh_frame, s.local_count as u64] {
+            put64(out, value);
+        }
+        // The counts, patched in below.
+        out.resize(start + blob::HEADER, 0);
+        for p in &*s.permissions {
+            put64(out, p.offset as u64);
+            put32(out, p.flags);
+            put32(out, 0);
+        }
+        let reference = |idx: usize| {
+            if idx < s.local_count {
+                SymRef::new(idx as u32)
+            } else {
+                SymRef::new(0x8000_0000 | (idx - s.local_count) as u32)
+            }
+        };
+        // A symbol the assembler cannot describe (the null local) was never referenced by the successful walk.
+        let info = |idx: usize| assembler_symbol(assembler, reference(idx)).unwrap_or(SymbolInfo::Invalid);
+        let mut names = 0usize;
+        for idx in 0..s.addresses.len() {
+            let eager = idx >= s.local_count
+                && assembler
+                    .symbol(reference(idx))
+                    .is_ok_and(|sym| symbol_section(sym) == SymbolSection::Defined);
+            let (kind, len, value) = match info(idx) {
+                SymbolInfo::Undefined { name, strong } => {
+                    let len = u32::try_from(name.len()).map_err(|_| invalid("symbol name too long"))?;
+                    let offset = names as u64;
+                    names += name.len();
+                    (if strong { blob::SYM_STRONG } else { blob::SYM_WEAK }, len, offset)
+                }
+                SymbolInfo::Absolute(value) => (blob::SYM_ABSOLUTE, 0, value as u64),
+                SymbolInfo::Offset(offset) => (blob::SYM_OFFSET, 0, offset),
+                SymbolInfo::Invalid => (blob::SYM_INVALID, 0, 0),
+            };
+            put32(out, kind | if eager { blob::SYM_EAGER } else { 0 });
+            put32(out, len);
+            put64(out, value);
+        }
+        let mut relocations = 0u64;
+        for entry in &*s.sections {
+            let section = assembler.get_section(entry.reference)?;
+            for reloc in section.relocations() {
+                let idx = symbol_index(reloc.symbol, s.local_count)
+                    .ok_or_else(|| invalid("invalid local symbol index"))?;
+                let at = section
+                    .addr
+                    .checked_add(u64::from(reloc.offset))
+                    .ok_or_else(|| invalid("relocation offset overflow"))?;
+                put64(out, at);
+                put32(out, reloc.kind);
+                put32(out, reloc.addend as u32);
+                put64(out, idx as u64);
+                relocations += 1;
+            }
+        }
+        let initialized = || {
+            s.sections.iter().filter_map(|entry| {
+                let section = assembler.get_section(entry.reference).ok()?;
+                (section.kind != SHT_NOBITS && !section.data.is_empty()).then_some(section)
+            })
+        };
+        let (mut chunks, mut data) = (0u64, 0u64);
+        for section in initialized() {
+            put64(out, section.addr);
+            put64(out, section.data.len() as u64);
+            chunks += 1;
+            data += section.data.len() as u64;
+        }
+        for idx in 0..s.addresses.len() {
+            if let SymbolInfo::Undefined { name, .. } = info(idx) {
+                out.extend_from_slice(name);
+            }
+        }
+        for section in initialized() {
+            out.extend_from_slice(&section.data);
+        }
+        let counts = [
+            s.permissions.len() as u64,
+            s.addresses.len() as u64,
+            relocations,
+            chunks,
+            names as u64,
+            data,
+        ];
+        for (i, count) in counts.into_iter().enumerate() {
+            let at = start + blob::COUNTS + i * 8;
+            out[at..at + 8].copy_from_slice(&count.to_le_bytes());
+        }
+        let checksum = blob::fnv1a(&out[start..]);
+        put64(out, checksum);
+        Ok(())
+    }
+    /// `relocate` for a blob made by `export` (by this or an earlier process): `image` zeroed and relocated at `base`,
+    /// external symbols through `resolver`. `Ok(false)` for a malformed blob (framing, checksum, version, a table or a
+    /// relocation out of bounds) or a failed resolution, as `relocate`; the layout taken is the blob's, of either
+    /// architecture.
+    pub fn relocate_blob(
+        &mut self,
+        blob: &[u8],
+        image: &mut [u8],
+        base: usize,
+        resolver: impl FnMut(&[u8]) -> usize,
+    ) -> PgResult<bool> {
+        self.reset();
+        let Some(view) = BlobView::parse(blob) else {
+            return Ok(false);
+        };
+        self.load_blob(&view)?;
+        self.admit_buffer(image.len(), base)?;
+        image[..self.size()].fill(0);
+        self.relocate_blob_zeroed(&view, image, base, resolver)
+    }
+    /// Takes the blob's layout: size, permissions, symbol tables.
+    pub(crate) fn load_blob(&mut self, view: &BlobView<'_>) -> PgResult<()> {
+        self.reset();
+        let s = &mut *self.state;
+        s.architecture = view.architecture;
+        s.page = view.page;
+        s.local_count = view.local_count;
+        s.size = view.size;
+        s.code_end = view.code_end;
+        s.addresses.resize(view.symbol_count(), 0)?;
+        s.slots.resize(view.symbol_count(), 0)?;
+        for i in 0..view.permission_count() {
+            s.permissions.push(view.permission(i))?;
+        }
+        Ok(())
+    }
+    /// `relocate_zeroed`'s walk replayed from a loaded blob (`load_blob`): the same symbol resolution, relocation
+    /// and PLT-slot code, in the same order.
+    pub(crate) fn relocate_blob_zeroed(
+        &mut self,
+        view: &BlobView<'_>,
+        image: &mut [u8],
+        base: usize,
+        mut resolver: impl FnMut(&[u8]) -> usize,
+    ) -> PgResult<bool> {
+        self.state.resolved = false;
+        self.admit_buffer(image.len(), base)?;
+        let state = &mut *self.state;
+        ensure(
+            view.size == state.size && view.symbol_count() == state.addresses.len(),
+            "blob changed after load",
+        )?;
+        for (offset, bytes) in view.chunks() {
+            image[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+        state.addresses.fill(0);
+        state.slots.fill(0);
+        let s = &mut Fixups {
+            addresses: &mut state.addresses,
+            slots: &mut state.slots,
+            local_count: state.local_count,
+            size: state.size,
+            architecture: state.architecture,
+        };
+        let mut success = true;
+        let mut next_slot = 0;
+        for idx in view.local_count..view.symbol_count() {
+            if view.eager(idx) {
+                resolve_symbol(s, idx, || Ok(view.symbol(idx)), base, &mut resolver, &mut success)?;
+            }
+        }
+        for (at, kind, addend, idx) in view.relocations() {
+            let symbol =
+                resolve_symbol(s, idx, || Ok(view.symbol(idx)), base, &mut resolver, &mut success)?;
+            let reloc = Relocation {
+                kind,
+                addend,
+                ..Relocation::default()
+            };
+            if !apply_relocation(s, image, base, at, &reloc, idx, symbol, &mut next_slot)? {
+                success = false;
+            }
+        }
+        if !success {
+            state.addresses.fill(0);
+        }
+        state.resolved = success;
+        Ok(success)
+    }
+}
+fn put32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+fn put64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
 }
 /// The relocation walk's view of the image state: the symbol-address and
 /// PLT-slot tables as slices plus the layout constants.
@@ -364,16 +573,50 @@ pub(crate) fn symbol_section(symbol: &Elf64_Sym) -> SymbolSection {
         _ => SymbolSection::Unsupported,
     }
 }
-fn resolve_symbol(
+/// What resolving a symbol reads of it: from the assembler (`assembler_symbol`) or from a blob
+/// (`BlobView::symbol`), so both walks resolve through one `resolve_symbol`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SymbolInfo<'a> {
+    /// Resolved by name; a zero address fails the walk only for a strong (`STB_GLOBAL`) symbol.
+    Undefined { name: &'a [u8], strong: bool },
+    Absolute(usize),
+    /// Defined at this image offset; past the image end it fails the walk.
+    Offset(u64),
+    /// Fails the walk when referenced: a non-allocated or past-the-end section offset, an unsupported section index.
+    Invalid,
+}
+fn assembler_symbol<'a>(assembler: &'a AssemblerElf<'_>, reference: SymRef) -> PgResult<SymbolInfo<'a>> {
+    let symbol = assembler.symbol(reference)?;
+    Ok(match symbol_section(symbol) {
+        SymbolSection::Undefined => SymbolInfo::Undefined {
+            name: assembler.sym_name(reference)?,
+            strong: symbol.st_bind() == STB_GLOBAL,
+        },
+        SymbolSection::Absolute => SymbolInfo::Absolute(symbol.st_value as usize),
+        SymbolSection::Defined => {
+            let sec = assembler.get_section(assembler.sym_section(reference)?)?;
+            if sec.flags & SHF_ALLOC == 0 || symbol.st_value > sec.size() {
+                SymbolInfo::Invalid
+            } else {
+                SymbolInfo::Offset(
+                    sec.addr
+                        .checked_add(symbol.st_value)
+                        .ok_or_else(|| invalid("symbol offset overflow"))?,
+                )
+            }
+        }
+        SymbolSection::Unsupported => SymbolInfo::Invalid,
+    })
+}
+/// Symbol `idx`'s address, cached when nonzero; `info` is read only on a cache miss.
+fn resolve_symbol<'a>(
     state: &mut Fixups<'_>,
-    assembler: &AssemblerElf<'_>,
-    reference: SymRef,
+    idx: usize,
+    info: impl FnOnce() -> PgResult<SymbolInfo<'a>>,
     base: usize,
     resolver: &mut impl FnMut(&[u8]) -> usize,
     success: &mut bool,
 ) -> PgResult<usize> {
-    let idx = symbol_index(reference, state.local_count)
-        .ok_or_else(|| invalid("invalid local symbol index"))?;
     let cached = *state
         .addresses
         .get(idx)
@@ -381,41 +624,42 @@ fn resolve_symbol(
     if cached != 0 {
         return Ok(cached);
     }
-    let symbol = assembler.symbol(reference)?;
-    let address = match symbol_section(symbol) {
-        SymbolSection::Undefined => {
-            let address = resolver(assembler.sym_name(reference)?);
-            if address == 0 && symbol.st_bind() == STB_GLOBAL {
+    let address = match info()? {
+        SymbolInfo::Undefined { name, strong } => {
+            let address = resolver(name);
+            if address == 0 && strong {
                 *success = false;
             }
             address
         }
-        SymbolSection::Absolute => symbol.st_value as usize,
-        SymbolSection::Defined => {
-            let sec = assembler.get_section(assembler.sym_section(reference)?)?;
-            if sec.flags & SHF_ALLOC == 0 || symbol.st_value > sec.size() {
+        SymbolInfo::Absolute(value) => value,
+        SymbolInfo::Offset(offset) => {
+            if offset > state.size as u64 {
                 *success = false;
                 0
             } else {
-                let offset = sec
-                    .addr
-                    .checked_add(symbol.st_value)
-                    .ok_or_else(|| invalid("symbol offset overflow"))?;
-                if offset > state.size as u64 {
-                    *success = false;
-                    0
-                } else {
-                    base + offset as usize
-                }
+                base + offset as usize
             }
         }
-        SymbolSection::Unsupported => {
+        SymbolInfo::Invalid => {
             *success = false;
             0
         }
     };
     state.addresses[idx] = address;
     Ok(address)
+}
+/// Bytes a relocation of `kind` writes: the 64-bit absolute kind 8, every other 4.
+pub(crate) fn relocation_width(kind: u32, architecture: Architecture) -> usize {
+    let wide = match architecture {
+        Architecture::Aarch64 => R_AARCH64_ABS64,
+        Architecture::X86_64 => R_X86_64_64,
+    };
+    if kind == wide {
+        8
+    } else {
+        4
+    }
 }
 fn sign_fits(value: usize, width: u32) -> bool {
     ((value << (usize::BITS - width)) as isize >> (usize::BITS - width)) == value as isize

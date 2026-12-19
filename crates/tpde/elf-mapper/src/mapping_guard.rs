@@ -54,6 +54,17 @@ impl<'m> ElfMapper<'m> {
             self.image.reset();
             return Ok(false);
         }
+        let section = assembler.get_section(self.image.eh_frame_section())?;
+        let offset = usize::try_from(section.addr)
+            .map_err(|_| crate::invalid("EH frame offset overflow"))?;
+        // SAFETY: the caller supplies valid unwind records; layout adds their terminator.
+        Ok(unsafe { self.install(mapping, offset) })
+    }
+    /// The relocated image published, protected and its unwind records registered; it is kept on success.
+    ///
+    /// # Safety
+    /// As `map`: the records at `eh_frame` must be valid, terminated unwind records.
+    unsafe fn install(&mut self, mut mapping: MappingGuard<'m>, eh_frame: usize) -> bool {
         // The arena can reuse previously executable pages. A permission
         // flip alone need not synchronize the instruction cache again for
         // an already published page. Flush the rewritten code before RX.
@@ -63,20 +74,64 @@ impl<'m> ElfMapper<'m> {
             let from = window[0];
             mapping.protect(from.offset, window[1].offset - from.offset, from.flags)
         });
-        if !protected {
+        // SAFETY: the caller guarantees the records; registration checks their bounds.
+        if !protected || !unsafe { mapping.register(eh_frame) } {
             self.image.reset();
-            return Ok(false);
-        }
-        let section = assembler.get_section(self.image.eh_frame_section())?;
-        let offset = usize::try_from(section.addr)
-            .map_err(|_| crate::invalid("EH frame offset overflow"))?;
-        // SAFETY: the caller supplies valid unwind records; layout adds their terminator.
-        if !unsafe { mapping.register(offset) } {
-            self.image.reset();
-            return Ok(false);
+            return false;
         }
         self.mapping = Some(mapping);
-        Ok(true)
+        true
+    }
+    /// The relocatable blob of the current mapping (`MapperImage::export`), appended to `out`: `assembler` must be
+    /// the one the successful `map` laid out, unchanged since.
+    pub fn export(&self, assembler: &AssemblerElf<'_>, out: &mut alloc::vec::Vec<u8>) -> PgResult<()> {
+        crate::ensure(self.mapping.is_some(), "export requires a mapped image")?;
+        self.image.export(assembler, out)
+    }
+    /// Maps a blob made by `export`, possibly by an earlier process of the same binary, external symbols through
+    /// `resolver`, replaying `map`'s relocation walk. `Ok(false)` when the blob is malformed (framing, checksum,
+    /// version, bounds), was made for another architecture or page size, or a resolution or the mapping fails.
+    ///
+    /// # Safety
+    /// As `map`: the blob's EH frame records must be valid for the platform unwinder (a blob exported by this binary's
+    /// `map` qualifies), resolved external addresses and everything they reference must remain valid until reset or
+    /// destruction, and no execution may overlap importing or reset.
+    pub unsafe fn import(
+        &mut self,
+        blob: &[u8],
+        resolver: impl FnMut(&[u8]) -> usize,
+    ) -> PgResult<bool> {
+        self.reset();
+        if !platform::SUPPORTED {
+            return Ok(false);
+        }
+        let page = platform::page_size();
+        let Some(view) = crate::blob::BlobView::parse(blob) else {
+            return Ok(false);
+        };
+        if page == 0 || view.machine != platform::MACHINE || view.page != page {
+            return Ok(false);
+        }
+        self.image.load_blob(&view)?;
+        let Some(mut mapping) = MappingGuard::allocate(self.mcx, view.size, page)? else {
+            self.image.reset();
+            return Ok(false);
+        };
+        let base = mapping.address();
+        if !self
+            .image
+            .relocate_blob_zeroed(&view, mapping.writable_bytes(), base, resolver)?
+        {
+            self.image.reset();
+            return Ok(false);
+        }
+        // SAFETY: the caller supplies valid unwind records; the exported layout includes their terminator.
+        Ok(unsafe { self.install(mapping, view.eh_frame) })
+    }
+    /// The address of image offset `offset` in the current mapping (an entry point of an imported image).
+    pub fn address_at(&self, offset: usize) -> Option<usize> {
+        let mapping = self.mapping.as_ref()?;
+        (offset < mapping.size).then(|| mapping.address() + offset)
     }
     pub fn get_sym_addr(&self, symbol: SymRef) -> Option<MappedSymbol<'_>> {
         let mapping = self.mapping.as_ref()?;

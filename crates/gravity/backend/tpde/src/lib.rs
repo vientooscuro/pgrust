@@ -130,9 +130,20 @@ pub struct Compiled<'m> {
     regalloc: Vec<RegEvent>,
     timing: CompileTiming,
     fusions: u8,
+    /// An exporting compile's image (`compile_exporting`): what `load_owned` maps again.
+    blob: Option<Vec<u8>>,
 }
 
 impl<'m> Compiled<'m> {
+    /// The image an exporting compile (`compile_exporting`) produced: the mapper's relocatable blob with the entries'
+    /// trailer, for `load_owned`; `None` for every other compile and for a loaded one.
+    pub fn blob(&self) -> Option<&[u8]> {
+        self.blob.as_deref()
+    }
+    /// `blob`, moved out.
+    pub fn take_blob(&mut self) -> Option<Vec<u8>> {
+        self.blob.take()
+    }
     /// Native address of function `f`. Its ABI is `extern "C"` with the
     /// crate-level value convention.
     pub fn entry(&self, f: Func) -> usize {
@@ -355,7 +366,91 @@ pub fn compile_owned<'m>(mcx: Mcx<'m>, program: &Program, own: impl Fn(&mcx::Mem
 /// `compile_owned`, recording which code range each of the lowering's tags made (`Compiled::ranges`, the JIT map's):
 /// the frontend reads each instruction's text offset, the code itself is the same.
 pub fn compile_tagged<'m>(mcx: Mcx<'m>, program: &Program, own: impl Fn(&mcx::MemoryContext), tags: Option<&gravity_ir::JitTags>) -> PgResult<Compiled<'m>> {
-    compile_in(mcx, program, &mut Scratch::owned(own), tags)
+    compile_in(mcx, program, &mut Scratch::owned(own), tags, false)
+}
+
+/// `compile_tagged`, also exporting the mapped image (`Compiled::blob`) so a later process of this binary can map it
+/// again with `load_owned` instead of compiling. The code is the same.
+pub fn compile_exporting<'m>(mcx: Mcx<'m>, program: &Program, own: impl Fn(&mcx::MemoryContext), tags: Option<&gravity_ir::JitTags>) -> PgResult<Compiled<'m>> {
+    compile_in(mcx, program, &mut Scratch::owned(own), tags, true)
+}
+
+/// The blob's trailer after the mapper's blob: per function by `Func` index `(entry offset in the image u64, size
+/// u32)`, then the function count u64, the target features u32, `TRAILER_MAGIC`, and FNV-1a 64 of the trailer before it.
+const TRAILER_MAGIC: [u8; 8] = *b"GRVTPDE1";
+const TRAILER_FIXED: usize = 8 + 4 + 8 + 8;
+
+/// What the emitted code assumes of the CPU beyond the architecture: the x86-64 compiler's feature bits.
+fn target_features() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    return host_cpu_features();
+    #[cfg(not(target_arch = "x86_64"))]
+    0
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+fn append_trailer(out: &mut Vec<u8>, entries: &[usize], sizes: &[u32], base: usize) {
+    let start = out.len();
+    for (&entry, &size) in entries.iter().zip(sizes) {
+        out.extend_from_slice(&((entry - base) as u64).to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+    }
+    out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    out.extend_from_slice(&target_features().to_le_bytes());
+    out.extend_from_slice(&TRAILER_MAGIC);
+    let sum = fnv1a(&out[start..]);
+    out.extend_from_slice(&sum.to_le_bytes());
+}
+
+/// Maps `blob`, an exporting compile's image of `program` (`compile_exporting`, possibly by an earlier process of this
+/// binary), instead of compiling: host functions resolved to `program`'s addresses as a compile's are, the code in `mcx`.
+/// `Ok(None)` when the blob is refused: malformed or corrupted, made for another architecture, page size or CPU
+/// feature set, or for a program with another function count, or a host function left unresolved. A loaded program
+/// has no tagged ranges (`Compiled::ranges` is empty), no register-allocation events, no fusions and no blob; its
+/// timing is the install only. Loading needs no compile scratch: `own` is taken for `compile_owned`'s shape and names
+/// no context.
+pub fn load_owned<'m>(mcx: Mcx<'m>, program: &Program, blob: &[u8], own: impl Fn(&mcx::MemoryContext)) -> PgResult<Option<Compiled<'m>>> {
+    let _ = own;
+    let t_start = now_ns();
+    let funcs = program.funcs.len();
+    let Some(body) = blob.len().checked_sub(TRAILER_FIXED) else {
+        return Ok(None);
+    };
+    let fixed = &blob[body..];
+    let count = u64::from_le_bytes(fixed[..8].try_into().unwrap());
+    let features = u32::from_le_bytes(fixed[8..12].try_into().unwrap());
+    if fixed[12..20] != TRAILER_MAGIC || count != funcs as u64 || features != target_features() {
+        return Ok(None);
+    }
+    let Some(records) = funcs.checked_mul(12).and_then(|n| body.checked_sub(n)) else {
+        return Ok(None);
+    };
+    if fnv1a(&blob[records..blob.len() - 8]) != u64::from_le_bytes(blob[blob.len() - 8..].try_into().unwrap()) {
+        return Ok(None);
+    }
+    let mut mapper = ElfMapper::new(mcx)?;
+    if !raw::import(&mut mapper, &blob[..records], program)? {
+        return Ok(None);
+    }
+    let code_bytes = mapper.get_mapped_range().map_or(0, |r| r.len());
+    let mut entries = mcx::reserved_in(funcs, mcx);
+    let mut sizes = mcx::reserved_in(funcs, mcx);
+    for record in blob[records..body].chunks_exact(12) {
+        let offset = u64::from_le_bytes(record[..8].try_into().unwrap());
+        let size = u32::from_le_bytes(record[8..].try_into().unwrap());
+        let inside = usize::try_from(offset).ok().filter(|&o| o.checked_add(size as usize).is_some_and(|end| end <= code_bytes));
+        let Some(entry) = inside.and_then(|o| mapper.address_at(o)) else {
+            return Ok(None);
+        };
+        entries.push_in(entry);
+        sizes.push_in(size);
+    }
+    let install_ns = now_ns() - t_start;
+    let timing = CompileTiming { install_ns, total_ns: install_ns, ..CompileTiming::default() };
+    Ok(Some(Compiled { mapper, entries, sizes, ranges: mcx::PgVec::new_in(mcx), code_bytes, regalloc: Vec::new(), timing, fusions: 0, blob: None }))
 }
 
 /// `compile`, recording the register-allocation events (`Compiled::regalloc`): the tests' and the debugging tools' road.
@@ -368,15 +463,16 @@ pub fn compile_recording<'m>(mcx: Mcx<'m>, program: &Program) -> PgResult<Compil
 /// copy of the compiler.
 #[inline(never)]
 pub fn compile_with<'m>(mcx: Mcx<'m>, program: &Program, scratch: &mut Scratch) -> PgResult<Compiled<'m>> {
-    compile_in(mcx, program, scratch, None)
+    compile_in(mcx, program, scratch, None, false)
 }
 
-/// `compile_with`, recording the tags' ranges when `tags` (`compile_tagged`).
+/// `compile_with`, recording the tags' ranges when `tags` (`compile_tagged`), exporting the image when `export`
+/// (`compile_exporting`).
 /// Never inlined: every compile (the promotion pool's thread, a miss compiled inline) calls this one copy. Fat LTO + PGO
 /// inlined the whole TPDE compiler into the pool thread's entry (`__rust_begin_short_backtrace`, 1.7 MB of .text beside
 /// the outlined copy the other callers keep; reports/binsize-20261015 §2).
 #[inline(never)]
-fn compile_in<'m>(mcx: Mcx<'m>, program: &Program, scratch: &mut Scratch, tags: Option<&gravity_ir::JitTags>) -> PgResult<Compiled<'m>> {
+fn compile_in<'m>(mcx: Mcx<'m>, program: &Program, scratch: &mut Scratch, tags: Option<&gravity_ir::JitTags>, export: bool) -> PgResult<Compiled<'m>> {
     #[cfg(target_arch = "aarch64")]
     let rules: &'static dyn view::ImmRules = &frontend::A64_IMM;
     #[cfg(target_arch = "x86_64")]
@@ -400,7 +496,7 @@ fn compile_in<'m>(mcx: Mcx<'m>, program: &Program, scratch: &mut Scratch, tags: 
     // architecture tags differ, so it is spelled once as a macro.
     macro_rules! run {
         ($compiler:expr, $writer:expr, $arch:expr, $events:expr) => {
-            with_compiler_base(smcx, adaptor, $compiler, $writer, $arch, |mut compiler| -> PgResult<(mcx::PgVec<'m, usize>, mcx::PgVec<'m, u32>, mcx::PgVec<'m, (u32, u32, u32)>, usize, Vec<RegEvent>, CompileTiming, u8)> {
+            with_compiler_base(smcx, adaptor, $compiler, $writer, $arch, |mut compiler| -> PgResult<(mcx::PgVec<'m, usize>, mcx::PgVec<'m, u32>, mcx::PgVec<'m, (u32, u32, u32)>, usize, Vec<RegEvent>, CompileTiming, u8, Option<Vec<u8>>)> {
                 let t0 = now_ns();
                 if !compiler.compile()? {
                     return Err(invalid("gravity_tpde: compilation failed"));
@@ -453,22 +549,30 @@ fn compile_in<'m>(mcx: Mcx<'m>, program: &Program, scratch: &mut Scratch, tags: 
                     entries.push_in(mapper.get_sym_addr(s).ok_or_else(|| invalid("gravity_tpde: symbol not mapped"))?.address());
                 }
                 let code_bytes = mapper.get_mapped_range().map_or(0, |r| r.len());
-                Ok((entries, sizes, ranges, code_bytes, regalloc, timing, fusions))
+                let blob = if export {
+                    let mut out = Vec::new();
+                    mapper.export(assembler, &mut out)?;
+                    append_trailer(&mut out, &entries, &sizes, mapper.get_mapped_range().map_or(0, |r| r.address()));
+                    Some(out)
+                } else {
+                    None
+                };
+                Ok((entries, sizes, ranges, code_bytes, regalloc, timing, fusions, blob))
             })??
         };
     }
     #[cfg(target_arch = "aarch64")]
-    let (entries, sizes, ranges, code_bytes, regalloc, mut timing, fusions) = run!(CompilerA64::new(smcx, frontend::GravityFrontend::with_record(record), 0), A64Target::new(smcx), Architecture::Aarch64, take_events);
+    let (entries, sizes, ranges, code_bytes, regalloc, mut timing, fusions, blob) = run!(CompilerA64::new(smcx, frontend::GravityFrontend::with_record(record), 0), A64Target::new(smcx), Architecture::Aarch64, take_events);
     #[cfg(target_arch = "x86_64")]
-    let (entries, sizes, ranges, code_bytes, regalloc, mut timing, fusions) = run!(CompilerX64::new(smcx, frontend_x64::GravityFrontendX64::with_record(record), host_cpu_features()), X64Target::new(), Architecture::X86_64, take_events);
+    let (entries, sizes, ranges, code_bytes, regalloc, mut timing, fusions, blob) = run!(CompilerX64::new(smcx, frontend_x64::GravityFrontendX64::with_record(record), host_cpu_features()), X64Target::new(), Architecture::X86_64, take_events);
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let (entries, sizes, ranges, code_bytes, regalloc, mut timing, fusions): (mcx::PgVec<'m, usize>, mcx::PgVec<'m, u32>, mcx::PgVec<'m, (u32, u32, u32)>, usize, Vec<RegEvent>, CompileTiming, u8) = {
-        let _ = (adaptor, &mut mapper, smcx, record);
+    let (entries, sizes, ranges, code_bytes, regalloc, mut timing, fusions, blob): (mcx::PgVec<'m, usize>, mcx::PgVec<'m, u32>, mcx::PgVec<'m, (u32, u32, u32)>, usize, Vec<RegEvent>, CompileTiming, u8, Option<Vec<u8>>) = {
+        let _ = (adaptor, &mut mapper, smcx, record, export);
         return Err(invalid("gravity_tpde: unsupported target architecture"));
     };
     scratch.mctx.reset();
     timing.total_ns = now_ns() - t_start;
-    Ok(Compiled { mapper, entries, sizes, ranges, code_bytes, regalloc, timing, fusions })
+    Ok(Compiled { mapper, entries, sizes, ranges, code_bytes, regalloc, timing, fusions, blob })
 }
 
 /// A tagged compile's ranges: `done`'s `(function, text offset, tag)` (each function's in the order emitted) made

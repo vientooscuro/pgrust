@@ -69,17 +69,27 @@ pub(crate) fn values_u32(params: &[Value]) -> &[u32] {
     unsafe { core::slice::from_raw_parts(params.as_ptr() as *const u32, params.len()) }
 }
 
-/// Maps the assembled code, each host symbol (`h<i>`) resolved to `program`'s host function `i`'s address.
+/// Each host symbol (`h<i>`) resolved to `program`'s host function `i`'s address, anything else to 0.
+fn host_resolver(program: &Program) -> impl FnMut(&[u8]) -> usize + '_ {
+    move |name| match adaptor::LinkNames::parse(name) {
+        Some((true, hi)) => program.host_fns.get(hi).map_or(0, |h| h.addr),
+        _ => 0,
+    }
+}
+
+/// Maps the assembled code, each host symbol resolved by `host_resolver`.
 pub(crate) fn map(mapper: &mut ElfMapper<'_>, assembler: &mut AssemblerElf<'_>, program: &Program) -> PgResult<bool> {
-    let resolve = |name: &[u8]| -> usize {
-        match adaptor::LinkNames::parse(name) {
-            Some((true, hi)) => program.host_fns.get(hi).map_or(0, |h| h.addr),
-            _ => 0,
-        }
-    };
     // SAFETY: host addresses are live `extern "C"` functions supplied by
     // the lowerer; nothing executes while mapping.
-    unsafe { mapper.map(assembler, resolve) }
+    unsafe { mapper.map(assembler, host_resolver(program)) }
+}
+
+/// Maps an image exported by a compile of this binary (`ElfMapper::export`), host symbols resolved as `map` does.
+pub(crate) fn import(mapper: &mut ElfMapper<'_>, blob: &[u8], program: &Program) -> PgResult<bool> {
+    // SAFETY: the blob's unwind records are the ones a compile of this binary emitted (the mapper refuses a blob of
+    // another architecture or page size, or one whose checksum fails); host addresses are as in `map`; nothing executes
+    // while mapping.
+    unsafe { mapper.import(blob, host_resolver(program)) }
 }
 
 /// The view tables' growth at `std::vec::Vec`'s speed (`view::GrowHot`). allocator-api2's `Vec` (a stable crate: no

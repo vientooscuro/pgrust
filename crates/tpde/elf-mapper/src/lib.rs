@@ -4,6 +4,7 @@
 #![doc = include_str!("../tests/ownership.md")]
 extern crate alloc;
 
+mod blob;
 mod image;
 mod mapping_guard;
 pub use image::{MapperImage, Permission};
