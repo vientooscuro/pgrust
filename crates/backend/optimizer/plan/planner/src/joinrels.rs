@@ -136,7 +136,7 @@ pub fn standard_join_search<'mcx>(
     }
 
     // All join subsets in this search share one preprocessed query.
-    let mut needs_drain = None;
+    let mut order_checks = crate::allpaths::OrderChecks::default();
     for lev in 2..=levels_needed {
         join_search_one_level(run, lev)?;
         let rels = crate::relnode::pgvec_clone_shallow(
@@ -152,7 +152,7 @@ pub fn standard_join_search<'mcx>(
             }
             crate::pathnode::set_cheapest(run, rel)?;
             if lev < levels_needed {
-                crate::allpaths::add_ordered_outer(run, rel, &mut needs_drain)?;
+                crate::allpaths::add_ordered_outer(run, rel, &mut order_checks)?;
             }
         }
     }

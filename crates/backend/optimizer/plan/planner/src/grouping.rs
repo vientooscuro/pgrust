@@ -3271,6 +3271,11 @@ fn preprocess_limit<'mcx>(
     Ok(tuple_fraction)
 }
 
+pub(crate) fn expensive_sort_projection<'m>(run: &mut PlannerRun<'m>, expr: types_nodes::Node<'m>) -> PgResult<bool> {
+    let cost = crate::costsize::cost_qual_eval_node(Some(run), expr)?;
+    Ok(cost.per_tuple > 10.0 * crate::gucs::cpu_operator_cost())
+}
+
 // make_sort_input_target (planner.c); returns (target, have_postponed_srfs).
 fn make_sort_input_target<'mcx>(
     run: &mut PlannerRun<'mcx>,
@@ -3306,8 +3311,7 @@ fn make_sort_input_target<'mcx>(
             postpone = true;
             have_volatile = true;
         } else {
-            let cost = crate::costsize::cost_qual_eval_node(Some(&mut *run), expr)?;
-            if cost.per_tuple > 10.0 * crate::gucs::cpu_operator_cost() {
+            if expensive_sort_projection(run, expr)? {
                 postpone = true;
                 have_expensive = true;
             }

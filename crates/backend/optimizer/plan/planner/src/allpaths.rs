@@ -53,10 +53,16 @@ pub fn make_one_rel<'mcx>(
 
 mod group_outer;
 
+#[derive(Default)]
+pub(crate) struct OrderChecks {
+    needs_drain: Option<bool>,
+    projection: Option<bool>,
+}
+
 // Offer the requested order as soon as the preserved input can supply
 // all keys. A key from a nullable lookup may only appear after the join.
 // The limit is a costing hint only: later filters can reject any prefix.
-pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, needs_drain: &mut Option<bool>) -> PgResult<()> {
+pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, checks: &mut OrderChecks) -> PgResult<()> {
     use crate::relnode::{relids_equal, relids_is_subset, relids_overlap};
     use types_pathnodes::{JOIN_LEFT, RELOPT_JOINREL};
 
@@ -139,15 +145,21 @@ pub(crate) fn add_ordered_outer(run: &mut PlannerRun<'_>, rel: RelId, needs_drai
     // Stopping after a page can skip volatile calls in a later lookup.
     // Walk the query only for an otherwise usable alternative.
     if computed || short_estimate {
-        if needs_drain.is_none() {
-            *needs_drain = Some(page_order::needs_drain(run) || crate::analyzejoins::observes_row_count(run.parse())?);
+        if checks.needs_drain.is_none() {
+            checks.needs_drain = Some(page_order::needs_drain(run) || crate::analyzejoins::observes_row_count(run.parse())?);
         }
-        if *needs_drain == Some(true) {
+        if checks.needs_drain == Some(true) {
             return Ok(());
         }
     }
     let keys = crate::relnode::pgvec_clone_shallow(run.mcx, keys);
     let limit = root.limit_tuples;
+    if !grouped && checks.projection.is_none() {
+        checks.projection = Some(page_order::projection_may_stop(run)?);
+    }
+    if !grouped && checks.projection == Some(false) {
+        return Ok(());
+    }
     let path = if short_estimate {
         let Some(checked) = page_order::preserve(run, path)? else { return Ok(()) };
         checked
@@ -631,7 +643,7 @@ fn set_rel_pathlist(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> PgResul
     }
 
     set_cheapest(run, rel)?;
-    add_ordered_outer(run, rel, &mut None)
+    add_ordered_outer(run, rel, &mut OrderChecks::default())
 }
 
 // set_append_rel_size (allpaths.c): size each live child, then aggregate.
