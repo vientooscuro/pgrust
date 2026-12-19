@@ -55,6 +55,173 @@ fn binding(params: ParamListHandle) -> Option<Vec<u8>> {
     })
 }
 
+/// Only the access path is retained across planning, never a node, datum
+/// or pointer into a released custom plan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Index { only: bool, direction: i32 },
+    Bitmap,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LookupPath {
+    index: Oid,
+    column: i16,
+    opcode: Oid,
+    access: Access,
+    sorted: bool,
+    aggregate: Oid,
+    wrapper: Oid,
+}
+
+#[derive(Clone, Copy)]
+struct Lookup {
+    path: LookupPath,
+    rows: f64,
+}
+
+fn lookup(p: &CachedPlan, bound: bool) -> Option<Lookup> {
+    use types_nodes::primnodes::{AGGSPLIT_SIMPLE, INDEX_VAR, ParamKind};
+    let [stmt] = p.stmt_list else { return None };
+    if !p.is_valid || p.depends_on_role || !plain_read(stmt)
+        || stmt.parallelModeNeeded || stmt.transientPlan || !stmt.partPruneInfos.is_nil()
+    { return None; }
+    let r = stmt.planTree?.as_result()?;
+    let t = &r.plan;
+    if r.resconstantqual.is_some() || !t.qual.is_nil() || t.righttree.is_some()
+        || t.targetlist.len() != 1
+    { return None; }
+    let f = t.targetlist.nth(0).as_target_entry()?.expr.as_func_expr()?;
+    if f.funcretset || f.args.is_nil() || !f.args.iter().skip(1).all(|v| {
+        v.as_const().is_some() || v.as_param().is_some_and(|p| p.paramkind == ParamKind::PARAM_EXTERN)
+    }) { return None; }
+    // A scalar InitPlan can already have been made the Result's only child.
+    let node = match t.lefttree {
+        Some(n) if stmt.subplans.is_nil() && t.initPlan.is_nil() => n,
+        None if t.initPlan.len() == 1 && stmt.subplans.len() == 1 => stmt.subplans.nth(0)?,
+        _ => return None,
+    };
+    let agg = node.as_agg()?;
+    let a = &agg.plan;
+    if agg.numCols != 0 || agg.aggsplit != AGGSPLIT_SIMPLE || !agg.groupingSets.is_nil()
+        || !agg.chain.is_nil() || !a.qual.is_nil() || !a.initPlan.is_nil()
+        || a.righttree.is_some() || a.targetlist.len() != 1
+    { return None; }
+    let aggregate = a.targetlist.nth(0).as_target_entry()?.expr.as_aggref()?.aggfnoid;
+    let child = a.lefttree?;
+    let sort = child.as_sort();
+    let leaf = match sort { Some(s) => s.plan.lefttree?, None => child };
+    let (scan, index, quals, access) = if let Some(s) = leaf.as_index_scan() {
+        (&s.scan.plan, s.indexid, &s.indexqual, Access::Index { only: false, direction: s.indexorderdir })
+    } else if let Some(s) = leaf.as_index_only_scan() {
+        (&s.scan.plan, s.indexid, &s.indexqual, Access::Index { only: true, direction: s.indexorderdir })
+    } else {
+        // A bitmap path qualifies only if it carries one equality to the
+        // same heap. A bitmap union, intersection or residual filter does not.
+        let heap = leaf.as_bitmap_heap_scan()?;
+        let base = &heap.scan.plan;
+        let idx = base.lefttree?.as_bitmap_index_scan()?;
+        if base.righttree.is_some() || heap.bitmapqualorig.len() != 1 || idx.isshared
+            || idx.scan.scanrelid != heap.scan.scanrelid || idx.indexqualorig.len() != 1
+            || !idx.scan.plan.qual.is_nil() || !idx.scan.plan.initPlan.is_nil()
+            || idx.scan.plan.plan_rows != base.plan_rows
+        { return None; }
+        (base, idx.indexid, &idx.indexqual, Access::Bitmap)
+    };
+    if !scan.qual.is_nil() || !scan.initPlan.is_nil() || quals.len() != 1
+        || !scan.plan_rows.is_finite() || scan.plan_rows < 1.0
+    { return None; }
+    let op = quals.nth(0).as_op_expr()?;
+    if op.args.len() != 2 || op.opretset || op.inputcollid != 0 { return None; }
+    let key = op.args.nth(0).as_var()?;
+    if key.varno != INDEX_VAR || key.varattno <= 0 { return None; }
+    let rhs = op.args.nth(1);
+    let ty = if bound {
+        let c = rhs.as_const()?;
+        if c.constisnull { return None; }
+        c.consttype
+    } else {
+        let param = rhs.as_param()?;
+        if param.paramkind != ParamKind::PARAM_EXTERN || param.paramid <= 0 { return None; }
+        param.paramtype
+    };
+    if !matches!((key.vartype, ty, op.opno),
+        (INT2OID, INT2OID, 94) | (INT4OID, INT4OID, 96) | (INT8OID, INT8OID, 410)
+        | (INT8OID, INT4OID, 416) | (INT4OID, INT8OID, 15))
+    { return None; }
+    let path = LookupPath { index, column: key.varattno, opcode: op.opno,
+        access, sorted: sort.is_some(), aggregate, wrapper: f.funcid };
+    Some(Lookup { path, rows: scan.plan_rows })
+}
+
+fn can_probe(s: &CachedPlanSource) -> bool {
+    s.is_saved && s.is_valid && s.requires_reval && !s.is_oneshot && !s.depends_on_rls
+        && s.num_custom_plans == 1 && s.cursor_options & (CURSOR_OPT_CUSTOM_PLAN | CURSOR_OPT_GENERIC_PLAN) == 0
+        && guc_tables::vars::plan_cache_mode.read() == guc_tables::consts::PLAN_CACHE_MODE_AUTO
+        && matches!(s.query_list, [q] if q.commandType == CmdType::CMD_SELECT && q.canSetTag
+            && q.hasSubLinks && q.utilityStmt.is_none() && !q.hasModifyingCTE && !q.hasForUpdate
+            && q.rowMarks.is_nil() && !q.hasRowSecurity && q.limitCount.is_none() && q.limitOffset.is_none())
+}
+
+/// This bit belongs to the accepted plan generation. A later forced
+/// generic or an executor alternative cannot inherit its predecessor's proof.
+fn verified(h: CachedPlanSourceHandle) -> Option<CachedPlanHandle> {
+    with_cache(|pc| {
+        let s = source_mut(pc, h);
+        if s.binding.is_some() || !can_probe(s) { return None; }
+        let id = s.gplan?;
+        let p = plan_mut(pc, id);
+        (p.function_lookup && p.is_valid && p.is_saved).then_some(id)
+    })
+}
+
+fn previous_lookup(h: CachedPlanSourceHandle) -> Option<Lookup> {
+    with_cache(|pc| {
+        let s = source_mut(pc, h);
+        if s.binding.is_none() || !can_probe(s) { return None; }
+        let id = s.gplan?;
+        let p = plan_mut(pc, id);
+        if !p.is_saved || p.unnest_mode != guc_tables::backing::pgrust_gravity_unnest() {
+            return None;
+        }
+        lookup(p, true)
+    })
+}
+
+/// Only a changed, encodable binding reaches this point. Build an ordinary
+/// unbound plan and keep it only when both access and estimated cardinality
+/// agree. A skewed first key can bias the estimate in either direction.
+fn try_lookup(h: CachedPlanSourceHandle, previous: Lookup) -> PgResult<Option<CachedPlanHandle>> {
+    ReleaseGenericPlan(h);
+    let trial = BuildCachedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL)?;
+    let accepted = with_cache(|pc| {
+        let p = plan_mut(pc, trial);
+        p.refcount += 1; // The caller's pin, released below on rejection.
+        let shape = lookup(p, false);
+        let same = shape.is_some_and(|q| q.path == previous.path && q.rows == previous.rows);
+        let cost = cached_plan_cost(p.stmt_list, false);
+        let s = source_mut(pc, h);
+        let cheap = cost >= 0.0 && cost < s.total_custom_cost;
+        if !same || !cheap || !can_probe(s) || s.gplan.is_some() { return false; }
+        s.gplan = Some(trial);
+        s.generic_cost = cost;
+        s.num_generic_plans += 1;
+        let p = plan_mut(pc, trial);
+        p.refcount += 1; // The source owns the second pin.
+        p.is_saved = true;
+        p.function_lookup = true;
+        true
+    });
+    if accepted {
+        Ok(Some(trial))
+    } else {
+        // The discarded sample cannot affect the five-plan estimator.
+        // The normal bound path below keeps the second key and its cost.
+        ReleaseCachedPlan(trial);
+        Ok(None)
+    }
+}
+
 /// A function source uses the same slot as the extended protocol, but
 /// only for the initial custom plans. Once the estimator has had enough
 /// distinct bindings, keep its generic choice on the normal path.
@@ -71,7 +238,17 @@ pub fn GetFunctionPlan(
                     && q.rowMarks.is_nil() && !q.hasRowSecurity)
         })
     {
-        return GetBoundPlan(h, params).map(|(plan, _)| plan);
+        if let Some(id) = verified(h) {
+            RevalidateCachedQuery(h, QueryEnvHandle::NULL, true)?;
+            if CheckCachedPlan(h)? && verified(h) == Some(id) {
+                with_cache(|pc| {
+                    source_mut(pc, h).num_generic_plans += 1;
+                    plan_mut(pc, id).refcount += 1;
+                });
+                return Ok(id);
+            }
+        }
+        return bound_plan(h, params, true).map(|(plan, _)| plan);
     }
     GetCachedPlan(h, params, None, QueryEnvHandle::NULL)
 }
@@ -89,6 +266,14 @@ pub(super) fn matching_plan(
 pub fn GetBoundPlan(
     h: CachedPlanSourceHandle,
     params: ParamListHandle,
+) -> PgResult<(CachedPlanHandle, bool)> {
+    bound_plan(h, params, false)
+}
+
+fn bound_plan(
+    h: CachedPlanSourceHandle,
+    params: ParamListHandle,
+    function: bool,
 ) -> PgResult<(CachedPlanHandle, bool)> {
     let normal_plan = || GetCachedPlan(h, params, None, QueryEnvHandle::NULL).map(|p| (p, false));
     // After five custom builds the standard estimator can amortize a
@@ -108,6 +293,13 @@ pub fn GetBoundPlan(
         let plan = with_source(h, |s| s.gplan.expect("checked plan"));
         IncrCachedPlan(plan);
         return Ok((plan, true));
+    }
+    if function && custom && !matched {
+        if let Some(previous) = previous_lookup(h) {
+            if let Some(plan) = try_lookup(h, previous)? {
+                return Ok((plan, false));
+            }
+        }
     }
     ReleaseGenericPlan(h);
     let plan = BuildCachedPlan(h, params, QueryEnvHandle::NULL)?;

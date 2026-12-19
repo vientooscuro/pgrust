@@ -118,6 +118,8 @@ struct CachedPlan {
     handle_gen: u32,
     source: CachedPlanSourceHandle,
     admitting_for: Option<CachedPlanHandle>,
+    // Only a generic plan checked against its first custom index lookup.
+    function_lookup: bool,
     stmt_list: &'static [PlannedStmt<'static>],
     executor_locks: Option<&'static [(Oid, i32)]>,
     plan_role_id: Oid,
@@ -1559,6 +1561,7 @@ fn BuildCachedPlan(
             handle_gen: pc.handle_gen,
             source: h,
             admitting_for: None,
+            function_lookup: false,
             stmt_list,
             executor_locks: None,
             plan_role_id,
