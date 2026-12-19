@@ -702,6 +702,7 @@ fn match_unsorted_outer<'mcx>(
     // Reuse only the inner rescan estimate across alternative outer orders.
     // A long list still gets the same paths and the usual uncached costing.
     let mut estimates = [crate::costsize::MemoRescan::default(); 4];
+    let mut previous: [Option<LocalMemo>; 4] = [None; 4];
     // the outer and inner rels' lists are read in place, as C does: the paths made here go to joinrel's lists
     for k in 0..run.root.rel(outerrel).pathlist.len() {
         let mut outerpath = run.root.rel(outerrel).pathlist[k];
@@ -727,16 +728,29 @@ fn match_unsorted_outer<'mcx>(
             for c in 0..run.root.rel(innerrel).cheapest_parameterized_paths.len() {
                 let innerpath = run.root.rel(innerrel).cheapest_parameterized_paths[c];
                 try_nestloop_path(run, joinrel, outerpath, innerpath, &merge_pathkeys, jointype, inner_unique, sjinfo, restrictlist, param_source_rels, semifactors, None)?;
-                if let Some(mpath) = get_memoize_path(
-                    run,
-                    innerrel,
-                    outerrel,
-                    innerpath,
-                    outerpath,
-                    jointype,
-                    inner_unique,
-                    restrictlist,
-                )? {
+                let out = run.root.path(outerpath).base();
+                let probes = out.rows.to_bits();
+                let local = c < previous.len() && out.parent == outerrel && out.param_info.is_none();
+                let cached = if local { previous[c] } else { None };
+                let mpath = if let Some(last) = cached.filter(|m| m.index == innerpath && m.probes == probes
+                    && gucs::enable_memoize() && m.tuple_cost == gucs::cpu_tuple_cost().to_bits())
+                {
+                    // Preserve the side effect of clause_sides_match_join.
+                    run.root.rinfo_mut(last.clause).outer_is_left = last.left;
+                    Some(last.path)
+                } else {
+                    let path = get_memoize_path(run, innerrel, outerrel, innerpath, outerpath,
+                        jointype, inner_unique, restrictlist)?;
+                    if let Some(slot) = previous.get_mut(c) {
+                        *slot = if local {
+                            path.and_then(|p| LocalMemo::remember(run, outerrel, innerrel, innerpath, p, probes))
+                        } else {
+                            None
+                        };
+                    }
+                    path
+                };
+                if let Some(mpath) = mpath {
                     try_nestloop_path(run, joinrel, outerpath, mpath, &merge_pathkeys, jointype, inner_unique, sjinfo, restrictlist, param_source_rels, semifactors, estimates.get_mut(c))?;
                 }
             }
@@ -1157,6 +1171,53 @@ fn paraminfo_get_equal_hashops<'mcx>(
         binary_mode = true;
     }
     Ok(Some((param_exprs, operators, binary_mode)))
+}
+
+// One match_unsorted_outer call has fixed relations, join clauses,
+// uniqueness and inner paths. A plain Memoize over one equality is
+// identical across outer orders with the same number of probes. Hold
+// the path only beside its MemoRescan, never across a join or planner.
+#[derive(Clone, Copy)]
+struct LocalMemo {
+    path: PathId,
+    index: PathId,
+    probes: u64,
+    tuple_cost: u64,
+    clause: RinfoId,
+    left: bool,
+}
+
+impl LocalMemo {
+    fn remember(run: &PlannerRun<'_>, outer: RelId, inner: RelId, index: PathId, path: PathId, probes: u64) -> Option<Self> {
+        use types_pathnodes::{PathNode, RELOPT_BASEREL, RTE_RELATION};
+        let root = &run.root;
+        let (a, b) = (root.rel(outer), root.rel(inner));
+        if root.hasLateralRTEs || !b.lateral_vars.is_empty() || b.reloptkind != RELOPT_BASEREL
+            || b.rtekind != RTE_RELATION || b.fdwroutine.is_some()
+            || a.top_parent.is_some() || b.top_parent.is_some()
+            || !crate::relnode::relids_is_empty(&a.top_parent_relids)
+            || !crate::relnode::relids_is_empty(&b.top_parent_relids)
+            || !matches!(root.path(index), PathNode::IndexPath(_))
+        {
+            return None;
+        }
+        let PathNode::MemoizePath(mp) = root.path(path) else { return None };
+        let pi = mp.path.param_info.as_ref()?;
+        let [clause] = pi.ppi_clauses[..] else { return None };
+        let [key] = mp.param_exprs[..] else { return None };
+        // Only a completely bound lookup. A path parameterized on
+        // a parent can be rewritten in place for a partition at create_plan.
+        if !crate::relnode::relids_is_subset(&pi.ppi_req_outer, &a.relids)
+            || mp.path.parent != inner || mp.binary_mode || mp.hash_operators[..] != [96]
+            || !root.expr_node(key).as_var().is_some_and(|v| v.varlevelsup == 0 && v.varattno > 0
+                && v.vartype == types_core::INT4OID && v.varnullingrels.is_empty())
+            || !root.expr_node(root.rinfo(clause).clause).as_op_expr().is_some_and(|o| o.opno == 96)
+        {
+            return None;
+        }
+        Some(Self { path, index, probes, tuple_cost: gucs::cpu_tuple_cost().to_bits(),
+            clause, left: root.rinfo(clause).outer_is_left })
+    }
 }
 
 // get_memoize_path (joinpath.c).

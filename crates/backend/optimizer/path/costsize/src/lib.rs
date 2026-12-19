@@ -3967,8 +3967,7 @@ pub fn final_cost_nestloop(
         ntuples = outer_path_rows * inner_path_rows;
     }
 
-    let quals = types_pathnodes::relids::pgvec_clone_shallow(run.mcx, &path.jpath.joinrestrictinfo);
-    let restrict_qual_cost = crate::cost_qual_eval(run, &quals)?;
+    let restrict_qual_cost = crate::cost_qual_eval(run, &path.jpath.joinrestrictinfo)?;
     startup_cost += restrict_qual_cost.startup;
     let cpu_per_tuple = gucs::cpu_tuple_cost() + restrict_qual_cost.per_tuple;
     let target = run.root.pathtarget(path.jpath.path.pathtarget_id.unwrap());

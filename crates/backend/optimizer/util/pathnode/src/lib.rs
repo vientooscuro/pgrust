@@ -740,6 +740,20 @@ fn pgrc_hashed_tie(run: &PlannerRun<'_>, new_id: PathId, old_id: PathId) -> Opti
     Some(n)
 }
 
+// Most join paths carry zero or one key. Different leading keys
+// are incomparable, regardless of the suffix.
+#[inline]
+fn path_order(a: &[PathKey], b: &[PathKey]) -> PathKeysComparison {
+    match (a.first(), b.first()) {
+        (None, None) => PathKeysComparison::Equal,
+        (Some(_), None) => PathKeysComparison::Better1,
+        (None, Some(_)) => PathKeysComparison::Better2,
+        (Some(lhs), Some(rhs)) if lhs != rhs => PathKeysComparison::Different,
+        _ if a.len() == 1 && b.len() == 1 => PathKeysComparison::Equal,
+        _ => compare_pathkeys(&a[1..], &b[1..]),
+    }
+}
+
 pub fn add_path<'mcx>(run: &mut PlannerRun<'mcx>, rel_id: RelId, new_id: PathId) -> PathId {
     use types_pathnodes::relids::SubsetCmp;
     check_for_interrupts();
@@ -754,11 +768,24 @@ pub fn add_path<'mcx>(run: &mut PlannerRun<'mcx>, rel_id: RelId, new_id: PathId)
 
     // the new path's costs do not change while it is compared
     let new_costs = costs_of(run, new_id);
+    let aggregate = matches!(run.root.path(new_id), PathNode::AggPath(_));
+    // The new path does not change during comparison. Reborrow it only
+    // when recycling a discarded path mutates the arena.
+    let mut new_path = run.root.path(new_id).base();
+    let width_costs = gwcost::active(run);
     let mut i = 0usize;
     while i < working.len() {
-        let old_costs = costs_of(run, working[i]);
-        let new_path = run.root.path(new_id).base();
         let old_path = run.root.path(working[i]).base();
+        let old_costs = if width_costs {
+            costs_of(run, working[i])
+        } else {
+            Costs {
+                disabled_nodes: old_path.disabled_nodes,
+                startup_cost: old_path.startup_cost,
+                total_cost: old_path.total_cost,
+                param: old_path.param_info.is_some(),
+            }
+        };
         let mut remove_old = false;
 
         let costcmp = compare_path_costs_fuzzily(
@@ -780,13 +807,19 @@ pub fn add_path<'mcx>(run: &mut PlannerRun<'mcx>, rel_id: RelId, new_id: PathId)
                 if new_path.param_info.is_some() { &[] } else { &new_path.pathkeys };
             let old_keys: &[PathKey] =
                 if old_path.param_info.is_some() { &[] } else { &old_path.pathkeys };
-            let keyscmp = compare_pathkeys(new_keys, old_keys);
+            let keyscmp = path_order(new_keys, old_keys);
             if keyscmp != PathKeysComparison::Different {
                 // D4564: one out-of-line comparison; the closure is called from 5 arms and inlined each
                 // relids_subset_compare (#[inline]) into add_path (C calls bms_subset_compare out of line)
-                let outercmp = || req_outer_subset_compare(path_req_outer(new_path), path_req_outer(old_path));
+                let outercmp = || {
+                    if !new_costs.param && !old_costs.param {
+                        SubsetCmp::Equal
+                    } else {
+                        req_outer_subset_compare(path_req_outer(new_path), path_req_outer(old_path))
+                    }
+                };
                 let hashed_tie =
-                    if costcmp == PathCostComparison::Equal { pgrc_hashed_tie(run, new_id, working[i]) } else { None };
+                    if aggregate && costcmp == PathCostComparison::Equal { pgrc_hashed_tie(run, new_id, working[i]) } else { None };
                 match hashed_tie {
                     Some(true) => remove_old = true,
                     Some(false) => accept_new = false,
@@ -884,6 +917,7 @@ pub fn add_path<'mcx>(run: &mut PlannerRun<'mcx>, rel_id: RelId, new_id: PathId)
         if remove_old {
             let old_id = working.remove(i);
             recycle_path(run, old_id);
+            new_path = run.root.path(new_id).base();
         } else {
             // working[i] is the path compared above (nothing was removed)
             if new_costs.disabled_nodes > old_costs.disabled_nodes
@@ -1186,7 +1220,7 @@ pub fn get_joinrel_parampathinfo<'mcx>(
         types_pathnodes::relids::relids_empty()
     };
 
-    let joininfo = types_pathnodes::relids::pgvec_clone_shallow(mcx, &run.root.rel(joinrel).joininfo);
+    let joininfo = &run.root.rel(joinrel).joininfo;
     let mut pclauses: PgVec<'mcx, types_pathnodes::RinfoId> = PgVec::new_in(mcx);
     for &rid in joininfo.iter() {
         if join_clause_is_movable_into(run, rid, &joinrel_relids, &join_and_req)
@@ -1241,8 +1275,10 @@ pub fn get_joinrel_parampathinfo<'mcx>(
         }
     }
 
-    pclauses.extend(restrict_clauses.iter().copied());
-    core::mem::swap(restrict_clauses, &mut pclauses);
+    if !pclauses.is_empty() {
+        pclauses.extend(restrict_clauses.iter().copied());
+        core::mem::swap(restrict_clauses, &mut pclauses);
+    }
 
     if let Some(i) = find_param_path_info(run, joinrel, required_outer) {
         let ppi = run.root.rel(joinrel).ppilist[i].clone();
@@ -3741,8 +3777,7 @@ pub fn create_minmaxagg_path<'mcx>(
     })))
 }
 
-// add_path_precheck (pathnode.c); required_outer is NULL on every path this
-// lane can build.
+// add_path_precheck (pathnode.c).
 #[allow(clippy::too_many_arguments)]
 pub fn add_path_precheck(
     run: &PlannerRun<'_>,
@@ -3754,9 +3789,9 @@ pub fn add_path_precheck(
     required_outer: &Relids<'_>,
 ) -> bool {
     // C: "Pretend parameterized paths have no pathkeys, per add_path policy".
-    let new_keys: &[PathKey] =
-        if types_pathnodes::relids::relids_is_empty(required_outer) { pathkeys } else { &[] };
-    let consider_startup = if types_pathnodes::relids::relids_is_empty(required_outer) {
+    let unparameterized = types_pathnodes::relids::relids_is_empty(required_outer);
+    let ordered = unparameterized && !pathkeys.is_empty();
+    let consider_startup = if unparameterized {
         run.root.rel(joinrel).consider_startup
     } else {
         run.root.rel(joinrel).consider_param_startup
@@ -3765,20 +3800,28 @@ pub fn add_path_precheck(
     let (startup_cost, total_cost) = gwcost::bound(run, startup_cost, total_cost);
     for &old_id in run.root.rel(joinrel).pathlist.iter() {
         let old = run.root.path(old_id).base();
-        let oc = costs_of(run, old_id);
+        let (old_startup, old_total) = if gwcost::active(run) {
+            gwcost::costs(run, old_id)
+        } else {
+            (old.startup_cost, old.total_cost)
+        };
         if old.disabled_nodes != disabled_nodes {
             if disabled_nodes < old.disabled_nodes {
                 break;
             }
-        } else if total_cost <= oc.total_cost * STD_FUZZ_FACTOR {
+        } else if total_cost <= old_total * STD_FUZZ_FACTOR {
             break;
         }
-        if startup_cost > oc.startup_cost * STD_FUZZ_FACTOR || !consider_startup {
-            let old_keys: &[PathKey] =
-                if old.param_info.is_some() { &[] } else { &old.pathkeys };
-            let keyscmp = compare_pathkeys(new_keys, old_keys);
-            if (keyscmp == PathKeysComparison::Equal || keyscmp == PathKeysComparison::Better2)
-                && types_pathnodes::relids::relids_equal(required_outer, path_req_outer(old))
+        if startup_cost > old_startup * STD_FUZZ_FACTOR || !consider_startup {
+            // A new empty key list is a prefix of every old one. An
+            // old parameterized path is unordered even if its physical
+            // scan has keys. It cannot dominate a new ordered path.
+            if let Some(pi) = &old.param_info {
+                if !ordered && types_pathnodes::relids::relids_equal(required_outer, &pi.ppi_req_outer) {
+                    return false;
+                }
+            } else if unparameterized && (!ordered || matches!(compare_pathkeys(pathkeys, &old.pathkeys),
+                PathKeysComparison::Equal | PathKeysComparison::Better2))
             {
                 return false;
             }
@@ -3892,32 +3935,29 @@ pub fn create_nestloop_path<'mcx>(
     required_outer: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<PathId> {
-    use types_pathnodes::relids::{relids_copy, relids_is_empty, relids_is_member, relids_overlap};
+    use types_pathnodes::relids::{relids_is_empty, relids_is_member, relids_overlap};
     let mcx = run.mcx;
 
     // Clauses already enforced inside the parameterized inner path (matched by
     // rinfo_serial) are removed from the join's own restrict list now: the
     // list feeds this path's size and cost estimates.
     let mut restrict_vec: PgVec<'mcx, RinfoId> = PgVec::new_in(mcx);
-    restrict_vec.extend(restrict_clauses.iter().copied());
-    let inner_req_outer = relids_copy(mcx, path_req_outer(run.root.path(inner_path).base()));
-    let outerrelids = {
-        let r = run.root.path(outer_path).base().parent;
-        if relids_is_empty(&run.root.rel(r).top_parent_relids) {
-            relids_copy(mcx, &run.root.rel(r).relids)
-        } else {
-            relids_copy(mcx, &run.root.rel(r).top_parent_relids)
-        }
+    let inner_req_outer = path_req_outer(run.root.path(inner_path).base());
+    let outer = run.root.rel(run.root.path(outer_path).base().parent);
+    let outerrelids = if relids_is_empty(&outer.top_parent_relids) {
+        &outer.relids
+    } else {
+        &outer.top_parent_relids
     };
-    if relids_overlap(&inner_req_outer, &outerrelids) {
+    if relids_overlap(inner_req_outer, outerrelids) {
         let enforced_serials = get_param_path_clause_serials(run, inner_path);
-        let mut jclauses: PgVec<'mcx, RinfoId> = PgVec::new_in(mcx);
-        for &rid in restrict_vec.iter() {
+        for &rid in restrict_clauses {
             if !relids_is_member(run.root.rinfo(rid).rinfo_serial, &enforced_serials) {
-                jclauses.push(rid);
+                restrict_vec.push(rid);
             }
         }
-        restrict_vec = jclauses;
+    } else {
+        restrict_vec.extend(restrict_clauses.iter().copied());
     }
 
     let param_info = get_joinrel_parampathinfo(
