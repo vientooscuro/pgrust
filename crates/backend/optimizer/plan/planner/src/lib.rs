@@ -62,6 +62,7 @@ pub mod prepagg;
 pub mod relnode;
 pub mod restriction_rows;
 pub mod run;
+mod scalar_aggregate;
 pub mod setrefs;
 pub mod srf;
 pub mod cte;
@@ -519,7 +520,9 @@ pub fn standard_planner<'mcx>(
     };
     crate::gravity_width_cost::trace(run, best_path)?;
     let top_plan = create_plan(&mut run, best_path)?;
-    finalize_plan(mcx, run, top_plan, &mut partition_directory)
+    let mut stmt = finalize_plan(mcx, run, top_plan, &mut partition_directory)?;
+    scalar_aggregate::apply(mcx, &mut stmt, cursor_options)?;
+    Ok(stmt)
 }
 
 fn finalize_plan<'mcx>(
