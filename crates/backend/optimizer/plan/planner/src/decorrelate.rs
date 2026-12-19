@@ -81,6 +81,85 @@ const SUBQUERY_ALIAS: &str = "gravity_decorrelated";
 const JOIN_ALIAS: &str = "unnamed_join";
 const EMPTY_NULL_AGGS: [&str; 7] = ["sum", "avg", "min", "max", "bool_and", "bool_or", "every"];
 
+// The two aggregate rewrites can emit the same query with different
+// internal relation aliases. Compare complete trees before any planning
+// mutates them, ignoring only those generated names.
+pub(super) fn same_group<'m>(
+    mcx: Mcx<'m>, first: usize, a: &Query<'m>, b: &Query<'m>,
+) -> PgResult<bool> {
+    use types_nodes::NodeEqual;
+    if a.rtable.len() <= first || a.rtable.len() != b.rtable.len()
+        || !a.targetList.node_equal(&b.targetList)
+    {
+        return Ok(false);
+    }
+    let mut copy = crate::subselect::query_cells_copy(mcx, b)?;
+    for i in first..a.rtable.len() {
+        let (Some(x), Some(y)) = (a.rtable.nth(i).as_range_tbl_entry(), b.rtable.nth(i).as_range_tbl_entry())
+            else { return Ok(false) };
+        if x.rtekind != RTEKind::RTE_SUBQUERY { continue; }
+        let (Some(xa), Some(ya), Some(xe), Some(ye)) = (x.alias, y.alias, x.eref, y.eref)
+            else { return Ok(false) };
+        if xa.aliasname != Some(SUBQUERY_ALIAS) || ya.aliasname != Some(crate::unnest::SUBQUERY_ALIAS)
+            || xa.aliasname != xe.aliasname || ya.aliasname != ye.aliasname
+            || !xa.colnames.node_equal(&ya.colnames) || !xe.colnames.node_equal(&ye.colnames)
+        {
+            return Ok(false);
+        }
+        let generated = |alias, eref| RangeTblEntry {
+            rtekind: RTEKind::RTE_SUBQUERY, subquery: y.subquery, alias, eref, inFromCl: true, ..Default::default()
+        };
+        if !y.node_equal(&generated(y.alias, y.eref)) { return Ok(false); }
+        copy.rtable.as_mut_slice()[i] = Node::mk(mcx, generated(x.alias, x.eref))?;
+    }
+    Ok(a.node_equal(&copy))
+}
+
+// A full grouped pass with no remaining filter must read the entire
+// relation. Use the direct plan's index estimate for the same relation
+// and the ordinary tuple cost as a conservative planning heuristic.
+pub(super) fn costly_group(
+    run: &crate::run::PlannerRun<'_>, best: types_pathnodes::PathId, first: usize, alt: &Query<'_>,
+) -> bool {
+    let p = run.root.path(best).base();
+    let limit = run.root.limit_tuples;
+    if first + 2 != alt.rtable.len() || !(limit > 0.0 && limit <= 64.0)
+        || p.rows > 1.0 || p.disabled_nodes != 0 || !(p.total_cost > 0.0)
+        || run.glob.has_alternative_subplans || run.glob.subplans.len() != run.subroots.len()
+        || alt.hasRowSecurity || alt.hasModifyingCTE || !alt.rowMarks.is_nil() || alt.hasTargetSRFs
+    {
+        return false;
+    }
+    let Some(g) = alt.rtable.nth(first).as_range_tbl_entry().and_then(|r| r.subquery) else { return false };
+    if g.rtable.len() != 1 || !g.hasAggs || g.groupClause.len() != 1 || g.hasRowSecurity
+        || g.limitCount.is_some() || g.limitOffset.is_some() || !g.groupingSets.is_nil()
+        || g.jointree.is_none_or(|j| j.quals.is_some() || j.fromlist.len() != 1)
+    {
+        return false;
+    }
+    let Some(r) = g.rtable.nth(0).as_range_tbl_entry() else { return false };
+    if r.rtekind != RTEKind::RTE_RELATION || !r.securityQuals.is_nil() || r.tablesample.is_some() { return false; }
+    run.glob.subplans.iter().zip(run.subroots.iter()).any(|(n, state)| {
+        let Some(a) = n.and_then(|node| node.as_agg()) else { return false };
+        let Some(child) = a.plan.lefttree else { return false };
+        let Some((scan, quals)) = child.as_index_scan().map(|s| (&s.scan, &s.indexqual))
+            .or_else(|| child.as_index_only_scan().map(|s| (&s.scan, &s.indexqual)))
+            else { return false };
+        if scan.scanrelid != 1 || quals.is_nil() || scan.plan.disabled_nodes != 0
+            || scan.plan.plan_rows * limit > 256.0 || a.plan.total_cost > 64.0
+        {
+            return false;
+        }
+        let sub = &state.root;
+        let q = run.queries[sub.parse.0 as usize];
+        if q.rtable.len() != 1 || !q.rtable.nth(0).as_range_tbl_entry().is_some_and(|t| t.relid == r.relid) {
+            return false;
+        }
+        let Some(id) = sub.simple_rel_array.get(1).copied().flatten() else { return false };
+        sub.rel(id).tuples * crate::gucs::cpu_tuple_cost() > 2.0 * p.total_cost
+    })
+}
+
 // An ordered page can evaluate its projected scalar aggregates after
 // the sort. A grouped join would aggregate even the keys outside the
 // page, and plan the same join search again. Keep the direct plan

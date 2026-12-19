@@ -38,7 +38,7 @@ use types_nodes::{Bitmapset, JoinType, Node, NodeTag};
 use crate::decorrelate::{self, AggLift, KEY_NAMES, MAX_KEYS};
 
 const BOOLOID: Oid = 16;
-const SUBQUERY_ALIAS: &str = "gravity_unnested";
+pub(super) const SUBQUERY_ALIAS: &str = "gravity_unnested";
 const DOMAIN_ALIAS: &str = "gravity_domain";
 const SCOPE_ALIAS: &str = "gravity_scope";
 const D_NAMES: [&str; MAX_KEYS] = ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"];

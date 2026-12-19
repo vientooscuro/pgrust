@@ -431,10 +431,18 @@ pub fn standard_planner<'mcx>(
         0.0
     };
 
+    let original = parse.rtable.len();
+    let duplicate = match (&alternative, &unnested) {
+        (Some(a), Some(b)) if probe.is_none() => decorrelate::same_group(mcx, original, a, b)?,
+        _ => false,
+    };
     let best_path = plan_query(&mut run_owner, &mut partition_directory, parse, bound_params, tuple_fraction)?;
     let indexed_page = (alternative.is_some() || unnested.is_some() || restricted.is_some())
         && decorrelate::indexed_page(&run_owner)?;
-    let (run, best_path) = match alternative.filter(|_| !indexed_page) {
+    let skip = |q: &Query<'_>| decorrelate::costly_group(&run_owner, best_path, original, q);
+    let skip_alt = !indexed_page && alternative.as_deref().is_some_and(skip);
+    let skip_unnest = duplicate || (!indexed_page && probe.is_none() && unnested.as_deref().is_some_and(skip));
+    let (run, best_path) = match alternative.filter(|_| !indexed_page && !skip_alt) {
         Some(alt) => {
             let alt_owner = alt_owner.insert(mcx::ArenaForget::new(PlannerRun::new(mcx)));
             let alt_path = plan_query(alt_owner, &mut alt_directory, alt, bound_params, tuple_fraction)?;
@@ -447,7 +455,7 @@ pub fn standard_planner<'mcx>(
         None => (&mut *run_owner, best_path),
     };
     let order = probe.and_then(|p| p.order(run, best_path, true));
-    let (run, best_path) = match unnested.filter(|_| !indexed_page && (probe.is_none() || order.is_some())) {
+    let (run, best_path) = match unnested.filter(|_| !indexed_page && !skip_unnest && (probe.is_none() || order.is_some())) {
         Some(u) => match plan_query(
             unnest_owner.insert(mcx::ArenaForget::new(PlannerRun::new(mcx))),
             &mut unnest_directory,
