@@ -34,7 +34,6 @@ fn lookup_chain<'mcx>(
             && root.rel(inputs[0]).rows < root.limit_tuples)
         || root.limit_tuples <= 0.0
         || root.limit_tuples > 256.0
-        || root.join_info_list.len() < inputs.len() - 1
         || !root.join_info_list.iter().all(|sj| sj.jointype == JOIN_LEFT)
         || !root.placeholder_list.is_empty()
         || !run.parse().rowMarks.is_nil()
@@ -43,20 +42,40 @@ fn lookup_chain<'mcx>(
             !crate::relnode::relids_is_empty(&rel.lateral_relids)
                 || rel.fdwroutine.is_some()
         })
-        || inputs[1..].iter().any(|&id| {
-            let rel = root.rel(id);
-            rel.reloptkind != types_pathnodes::RELOPT_BASEREL
-                || rel.rtekind != types_pathnodes::RTE_RELATION
-                || !rel.indexlist.iter().any(|idx| idx.unique && idx.immediate && idx.indpred.is_empty())
-                || !root.join_info_list.iter().any(|sj| relids_equal(&sj.min_righthand, &rel.relids))
-        })
     {
+        return Ok(None);
+    }
+    // The driving input can itself be a selective join. Keep the normal
+    // search for that prefix, then try the unique left lookups in order.
+    let lookups = inputs[1..].iter().rev().take_while(|&&id| {
+        let rel = root.rel(id);
+        rel.reloptkind == types_pathnodes::RELOPT_BASEREL
+            && rel.rtekind == types_pathnodes::RTE_RELATION
+            && rel.indexlist.iter().any(|idx| idx.unique && idx.immediate && idx.indpred.is_empty())
+            && root.join_info_list.iter().any(|sj| relids_equal(&sj.min_righthand, &rel.relids))
+    }).count();
+    let prefix = inputs.len() - lookups;
+    if prefix > 1 && (lookups < 4 || prefix > 3 || inputs.len() > 8) {
         return Ok(None);
     }
     let mark = run.root.join_search_mark();
     let before = run.root.join_rel_list.len();
     let hash = core::mem::take(&mut run.root.join_rel_hash);
-    let rel = build_lookup_chain(run, inputs)?;
+    let driver = if prefix == 1 {
+        Some(inputs[0])
+    } else {
+        let short = crate::relnode::pgvec_clone_shallow(run.mcx, &inputs[..prefix]);
+        let saved = core::mem::replace(&mut run.root.initial_rels, crate::relnode::pgvec_clone_shallow(run.mcx, &short));
+        let level = run.root.join_cur_level;
+        let trial = search_levels(run, prefix, short)?;
+        run.root.initial_rels = saved;
+        run.root.join_cur_level = level;
+        trial.filter(|&rel| run.root.rel(rel).rows <= run.root.limit_tuples)
+    };
+    let rel = match driver {
+        Some(start) => build_lookup_chain(run, start, &inputs[prefix..])?,
+        None => None,
+    };
     if rel.is_some() {
         run.root.keep_join_search(mark);
     } else {
@@ -69,9 +88,8 @@ fn lookup_chain<'mcx>(
     Ok(rel)
 }
 
-fn build_lookup_chain(run: &mut PlannerRun<'_>, inputs: &[RelId]) -> PgResult<Option<RelId>> {
-    let mut left = inputs[0];
-    for &right in &inputs[1..] {
+fn build_lookup_chain(run: &mut PlannerRun<'_>, mut left: RelId, lookups: &[RelId]) -> PgResult<Option<RelId>> {
+    for &right in lookups {
         let Some(join) = make_join_rel(run, left, right)? else { return Ok(None) };
         let outer = run.root.rel(left);
         if !run.root.rel(right).unique_for_rels.iter().any(|proof| {
@@ -125,6 +143,17 @@ pub fn standard_join_search<'mcx>(
     levels_needed: usize,
     initial_rels: PgVec<'mcx, RelId>,
 ) -> PgResult<RelId> {
+    Ok(search_levels(run, levels_needed, initial_rels)?
+        .unwrap_or_else(|| panic!("failed to build any {levels_needed}-way joins")))
+}
+
+// An optional prefix may not form a legal join on its own. Always
+// detach its level lists before further search or rollback.
+fn search_levels<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    levels_needed: usize,
+    initial_rels: PgVec<'mcx, RelId>,
+) -> PgResult<Option<RelId>> {
     debug_assert!(run.root.join_rel_level.is_empty());
     // room for the join rels of a chain of levels_needed rels and the upper rels after them, so the rel arena (large
     // entries) is not copied at each doubling while the search fills it; a bushier search grows it as before
@@ -157,11 +186,9 @@ pub fn standard_join_search<'mcx>(
         }
     }
 
-    if run.root.join_rel_level[levels_needed].is_empty() {
-        panic!("failed to build any {levels_needed}-way joins");
-    }
-    debug_assert!(run.root.join_rel_level[levels_needed].len() == 1);
-    let rel = run.root.join_rel_level[levels_needed][0];
+    let last = &run.root.join_rel_level[levels_needed];
+    debug_assert!(last.len() <= 1);
+    let rel = last.first().copied();
     run.root.join_rel_level.clear();
     Ok(rel)
 }
