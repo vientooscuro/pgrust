@@ -58,6 +58,7 @@ pub fn init_seams() {
     es::note_cplan_for_query_desc::set(note_cplan_for_query_desc);
     es::release_query_desc::set(release_query_desc);
     es::executor_start::set(executor_start);
+    es::try_spi_array::set(try_spi_array);
     gravity_entry_seams::start_bound::set(start_bound);
     es::executor_run::set(executor_run);
     es::executor_finish::set(executor_finish);
@@ -943,6 +944,51 @@ fn start_bound(h: QueryDescHandle, eflags: i32) -> PgResult<gravity_entry_seams:
             _ => Err(error),
         },
     }
+}
+
+/// Execute only SPI's relation-free scalar array expression. All values
+/// belong to the live parameter list or to the receiver's per-call context.
+#[inline(never)]
+fn try_spi_array(
+    stmt: &'static PlannedStmt<'static>,
+    params: ParamListHandle,
+    target: (types_core::Oid, bool, i32),
+    dest: &mut DestReceiver<'_>,
+) -> PgResult<bool> {
+    let DestReceiver::SpiScalar { mcx, value } = dest else { return Ok(false) };
+    if value.is_some() || stmt.commandType != CmdType::CMD_SELECT || !stmt.canSetTag
+        || stmt.utilityStmt.is_some() || stmt.hasModifyingCTE || !stmt.rowMarks.is_nil()
+        || !stmt.relationOids.is_nil() || !stmt.permInfos.is_nil()
+        || stmt.subplans.len() != 1 || !stmt.partPruneInfos.is_nil()
+        || stmt.parallelModeNeeded || stmt.dependsOnRole || stmt.transientPlan
+        || xact::IsInParallelMode() || !snapmgr::ActiveSnapshotSet() || reached_later(stmt)
+        || crate::runner::executor_hooks_active() || crate::runner::in_plan_order()
+        || crate::admit::mode() != crate::admit::Mode::Graph
+        || !gravity_expr::nodes::func::standalone_execute_checks()
+    {
+        return Ok(false);
+    }
+    stack_depth_core::check_stack_depth()?;
+    let _nested = Nesting::enter(true);
+    let ready = crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| !b.reporting());
+    if !matches!(ready, Ok(Some(true))) { return Ok(false); }
+
+    // Use the same per-execution checks as a regular start, with the
+    // plan walk used for plans that have no compiled program.
+    crate::runner::grant_start();
+    crate::runner::start_checks(stmt, gravity_program::Cmd::Select, *mcx)?;
+    crate::runner::start_gates::plan_gates(stmt, None)?;
+    let _running = Running::enter();
+    let _sent = gravity_driver::ahead_trace::statement(false);
+    let (oid, byval, typmod) = target;
+    let Some(d) = gravity_hosts::ops::srf::empty::scalar_in(stmt, params, *mcx, Some((oid, byval)))? else {
+        return Ok(false);
+    };
+    gravity_driver::ahead_trace::sent();
+    *value = Some((d.as_u64(), oid, typmod));
+    // Match Serve::complete_step even without a producer to tear down.
+    crate::runner::check_after_teardown()?;
+    Ok(true)
 }
 
 fn executor_start(h: QueryDescHandle, eflags: i32) -> PgResult<()> {

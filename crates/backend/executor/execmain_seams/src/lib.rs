@@ -46,6 +46,16 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
+    // Synchronous only. The caller pins the statement and owns the result context.
+    pub fn try_spi_array<'d, 'mcx>(
+        stmt: &'static PlannedStmt<'static>,
+        params: ParamListHandle,
+        target: (types_core::Oid, bool, i32),
+        dest: &'d mut DestReceiver<'mcx>,
+    ) -> PgResult<bool>
+);
+
+seam_core::seam!(
     pub fn executor_start(query_desc: QueryDescHandle, eflags: i32) -> PgResult<()>
 );
 
@@ -400,4 +410,3 @@ seam_core::seam!(
 );
 
 pub mod p8ctx;
-

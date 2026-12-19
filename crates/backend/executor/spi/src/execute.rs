@@ -511,7 +511,37 @@ fn _SPI_execute_plan(
                     _ => &mut own_dest,
                 };
 
-                let res = if stmt.utilityStmt.is_none() {
+                // The receiver was restricted above to one SELECT with no
+                // row limit. SPI still owns snapshots, errors and the plan pin.
+                let direct = if matches!(*dest, DestReceiver::SpiScalar { value: None, .. })
+                    && snapshot.is_none() && crosscheck_snapshot.is_none()
+                    && !allow_nonatomic && plan.oneshot.is_none()
+                    && execmain_seams::try_spi_array::is_installed()
+                {
+                    let target = plancache::FixedSpiScalarTarget(psrc, cplan, options.params);
+                    let served = if let Some(t) = target {
+                        let _p8 = execmain_seams::p8ctx::spi_scope();
+                        execmain_seams::try_spi_array::call(stmt, options.params, t, dest)?
+                    } else {
+                        false
+                    };
+                    served
+                } else {
+                    false
+                };
+                let res = if direct {
+                    let valid = with_current(|c| {
+                        c.processed = 1;
+                        c.tuptable.is_none()
+                    }).unwrap_or(false);
+                    if !valid || !matches!(*dest, DestReceiver::SpiScalar { value: Some(_), .. }) {
+                        return Err(ereport(ERROR)
+                            .errmsg_internal("consistency check on SPI tuple count failed")
+                            .into_error()
+                            .into());
+                    }
+                    SPI_OK_SELECT
+                } else if stmt.utilityStmt.is_none() {
                     let snap = snapmgr::ActiveSnapshotSet().then(snapmgr::GetActiveSnapshot);
                     if execmain_seams::note_cplan_for_query_desc::is_installed() {
                         execmain_seams::note_cplan_for_query_desc::call(cplan);

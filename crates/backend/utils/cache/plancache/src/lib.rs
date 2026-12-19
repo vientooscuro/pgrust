@@ -2214,6 +2214,36 @@ pub fn CachedPlanCounts(h: CachedPlanSourceHandle) -> (i64, i64) {
     with_source(h, |src| (src.num_generic_plans, src.num_custom_plans))
 }
 
+/// Reuse the planner's proof for an uncorrelated scalar expression over
+/// unnest. The argument list and the plan generation are checked on each call.
+pub fn FixedSpiScalarTarget(
+    h: CachedPlanSourceHandle,
+    plan: CachedPlanHandle,
+    params: ParamListHandle,
+) -> Option<(Oid, bool, i32)> {
+    with_cache(|pc| {
+        // The snapshot and command counter may have moved since selection.
+        let selected = plan_mut(pc, plan);
+        if selected.source != h || !selected.is_valid || !selected.is_saved || selected.depends_on_role
+            || selected.unnest_mode != guc_tables::backing::pgrust_gravity_unnest()
+        {
+            return None;
+        }
+        let s = source_mut(pc, h);
+        if s.gplan != Some(plan) || s.binding.is_some() || s.is_oneshot
+            || s.cursor_options & (CURSOR_OPT_CUSTOM_PLAN | CURSOR_OPT_GENERIC_PLAN) != 0
+            || guc_tables::vars::plan_cache_mode.read() != guc_tables::consts::PLAN_CACHE_MODE_AUTO
+            || !pl_fixed::prefer(s, params, false)
+        {
+            return None;
+        }
+        let td = s.result_desc.as_deref()?;
+        if td.natts != 1 || td.attrs[0].attisdropped { return None; }
+        let a = &td.attrs[0];
+        Some((a.atttypid, a.attbyval, a.atttypmod))
+    })
+}
+
 pub fn CachedPlanResultDesc(h: CachedPlanSourceHandle) -> Option<Rc<TupleDescData<'static>>> {
     with_source(h, |src| src.result_desc.clone())
 }

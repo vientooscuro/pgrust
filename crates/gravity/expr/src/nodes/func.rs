@@ -316,6 +316,12 @@ impl Drop for AclDefer {
     }
 }
 
+/// A speculative scalar execution may fall back to a normal start.
+/// Never duplicate an observable hook or check while admission defers ACLs.
+pub fn standalone_execute_checks() -> bool {
+    !ACL_DEFERRED.with(|d| d.get()) && objectaccess::object_access_hook().is_none()
+}
+
 /// The in-process test rigs' bare pair; production lowering holds an `AclDefer` (D4112).
 pub fn acl_defer_begin() {
     ACL_DEFERRED.with(|d| d.set(true));
