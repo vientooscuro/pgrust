@@ -110,6 +110,7 @@ struct PWin<'g> {
 }
 
 pub(crate) struct PagesMech<'g> {
+    compact: bool,
     day_gate: Option<date_guard::Gate>,
     check: Option<Check>,
     cols: PgVec<'g, PageCol>,
@@ -162,7 +163,7 @@ fn dropped_att(l: gravity_decompose::catalog::AttLayout) -> Option<Att> {
 
 /// The page form of heap site `s`, or `None` when the walk cannot reach a read column (v2 `pages_of`). Publishes the site
 /// raw on success.
-pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, s: &SiteDesc, relid: u32, off: Option<usize>, ctid: bool) -> Option<PgBox<'g, dyn SourceMech + 'g>> {
+pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, s: &SiteDesc, relid: u32, off: Option<usize>, ctid: bool, compact: bool) -> Option<PgBox<'g, dyn SourceMech + 'g>> {
     let off = off?;
     let mcx = px.mcx();
     let facts = px.gx.facts;
@@ -238,7 +239,7 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, s: &SiteDesc, relid: u32, 
     let required = if day_gate.is_none() && !ctid && !set && !tableoid {
         presence::plan(px, k, &walk[..], &cols[..])
     } else { None };
-    Some(mcx::pg_box_dyn!(mcx, PagesMech { day_gate, check: required.map(Check::Present), cols, walk, late_at, early, all, first, rest, mcx, early_fast: Once::new(false), early_off: Once::new(Off::K(0)), last_fast: Once::new(false), natts, node, off, ctid, set, tableoid, reverse, hosts: Once::new(None), win: RefCell::new(None) } => dyn SourceMech + 'g))
+    Some(mcx::pg_box_dyn!(mcx, PagesMech { compact, day_gate, check: required.map(Check::Present), cols, walk, late_at, early, all, first, rest, mcx, early_fast: Once::new(false), early_off: Once::new(Off::K(0)), last_fast: Once::new(false), natts, node, off, ctid, set, tableoid, reverse, hosts: Once::new(None), win: RefCell::new(None) } => dyn SourceMech + 'g))
 }
 
 /// decode.late: pipeline `k`'s leading filter ops and the last attribute their quals read, when every column they read is
@@ -918,6 +919,11 @@ impl<'g> SourceMech for PagesMech<'g> {
         let lanes = self.lane_descs(b, env, arr);
         let last = b.int_bin(IntBinOp::Sub, end, env.one);
         *self.win.borrow_mut() = Some(PWin { page, offs, block, flags, sel, sel_null, last, lanes });
+        // The general loop checks the page, short rows and validity
+        // and can read late columns after the filter. Emit it once.
+        if self.compact {
+            return Win { cursor, end, facts: WinConds::default() };
+        }
         Win { cursor, end, facts: WinConds { nonulls: Some(nonulls), nosel: Some(sel_null), page_full: Some(fast), ..WinConds::default() } }
     }
 

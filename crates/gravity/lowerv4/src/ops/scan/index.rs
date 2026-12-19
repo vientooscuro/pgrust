@@ -163,6 +163,30 @@ fn joined_loop(gx: &crate::graph::Gx<'_, '_>, k: usize) -> bool {
     false
 }
 
+/// A serial B-tree on the leading side is opened once. A complete
+/// equality bind on an immediate unique index can deliver at most one
+/// visible row. Neither the block path nor a second loop can pay off.
+/// The host still seeks, checks visibility and rebinds every key.
+fn outer_point(gx: &crate::graph::Gx<'_, '_>, k: usize) -> bool {
+    use gravity_decompose::catalog::{IndexAm, rows::probe_rows};
+    use types_nodes::nodes_enums::LimitOption;
+
+    let p = &gx.pipelines()[k];
+    let Source::Index { am: Am::Heap, iam: IndexAm::Btree, only: false, keys, indexid, scanrelid, .. } = &p.source else { return false };
+    if p.desc.is_eligible() || keys.is_empty()
+        || !keys.iter().all(|key| matches!(key.form, KeyForm::Op) && key.attno > 0)
+    {
+        return false;
+    }
+    let Some((limit, node)) = super::page_driver(gx, k) else { return false };
+    let Some(scan) = node.as_index_scan() else { return false };
+    // Require equality in the index family and collation on every key.
+    // IS NULL, array and row comparisons were excluded above.
+    limit.limitOption == LimitOption::LIMIT_OPTION_COUNT
+        && scan.indexid == *indexid && scan.scan.scanrelid == u32::from(*scanrelid)
+        && probe_rows(gx.facts, node) == Some(1)
+}
+
 fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     let gx = px.gx;
     let p = &gx.pipelines()[k];
@@ -221,9 +245,12 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     s.add_lane(LaneDesc::rowid(), false);
     let rd = Reader::new(px, &s, *relid, node, Some(slots), ctid.then_some(CTID_AT));
     let joined = joined_loop(gx, k);
-    let one_body = joined || single_loop(gx, k);
+    let single = joined || single_loop(gx, k);
+    let filter = matches!(p.ops.first(), Some(gravity_decompose::Op::Filter(_)));
+    let point = !joined && (!single || filter) && outer_point(gx, k);
+    let one_body = single || point;
     px.set_site(k, s);
-    mcx::pg_box_dyn!(px.mcx(), Index { rd, one_body, skip_blocks: joined } => dyn SourceMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Index { rd, one_body, skip_blocks: joined || point } => dyn SourceMech + 'g)
 }
 
 impl SourceMech for Index<'_> {

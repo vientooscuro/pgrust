@@ -183,6 +183,41 @@ pub(crate) fn push_ctid(row: &mut RowVals, img: Value) {
     row.vals.push_in((img, None));
 }
 
+fn small_outer(px: &Px<'_, '_>, k: usize, site: &SiteDesc, relid: u32) -> bool {
+    use gravity_decompose::ops::{limit_bounds, page_rows};
+    use gravity_lower::inputs::key;
+    use types_nodes::nodes_enums::LimitOption;
+
+    fn small_estimate(rows: u64, _: &[u64; 4]) -> u64 {
+        u64::from(rows <= 128)
+    }
+    fn small_fork(max: u64, _: &[u64; 4]) -> u64 {
+        u64::from(max <= 1024)
+    }
+
+    let gx = px.gx;
+    let p = &gx.pipelines()[k];
+    if !site.set.is_empty() || site.is_merged()
+        || !site.lanes().iter().any(|l| matches!(l.id, SiteLane::Attr(_)))
+        || !site.lanes().iter().all(|l| matches!(l.id, SiteLane::Offset) || matches!(l.id, SiteLane::Attr(a) if a > 0 && a < CTID_AT))
+    {
+        return false;
+    }
+    let Some((lim, scan)) = super::page_driver(gx, k) else { return false };
+    if scan.as_seq_scan().is_none() { return false; }
+    let (count, offset) = limit_bounds(lim);
+    if !page_rows(count, offset, lim.limitOption != LimitOption::LIMIT_OPTION_COUNT).is_some_and(|n| n <= 64) {
+        return false;
+    }
+    // Estimates count survivors only. Recheck the physical bound even on
+    // a served plan: INSERT can extend the fork without invalidating it.
+    if key::decide(k, false, p.desc.predicted_rows, small_estimate, [0; 4]) == 0 {
+        return false;
+    }
+    let Some(bound) = gx.facts.rel_rows_bound(relid) else { return false };
+    key::rel_decide(relid, bound, small_fork, [0; 4]) != 0
+}
+
 fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     let p = &px.gx.pipelines()[k];
     let node = p.node_id;
@@ -210,8 +245,10 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
         }
     }
     declare_stream(px, k);
-    if LaneForm::HeapPages.on() && !site.rows_via_am {
-        if let Some(m) = crate::ops::scan::strategies::heap_pages::make(px, k, &s, *relid, off, ctid) {
+    let pages = LaneForm::HeapPages.on() && !site.rows_via_am;
+    let compact = pages && !ctid && off.is_some() && small_outer(px, k, &s, *relid);
+    if pages {
+        if let Some(m) = crate::ops::scan::strategies::heap_pages::make(px, k, &s, *relid, off, ctid, compact) {
             return m;
         }
     }
