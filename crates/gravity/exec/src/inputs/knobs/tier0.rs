@@ -18,6 +18,8 @@ pub static KNOBS: &[Knob] = &[
     Knob { name: "PGRUST_GRAVITY_TIER0", kind: Kind::Env, default: "unset", doc: "force: every miss the interpreter can take is tier 0 whatever its rows (the agreement run); off: tier 0 off whatever the option says; fail: force, and every promotion's compile fails (fault injection: the code stays interpreted) (read once)" },
     Knob { name: "PGRUST_GRAVITY_CODE_DISK", kind: Kind::Env, default: "2048 (MiB)", doc: "the persistent code cache (gravity_backend disk.rs): every compiled module's relocatable image filed under the data directory's pg_gravity_code, mapped instead of compiled by a later process of the same binary; off = none; a number = its budget in MiB (read once)" },
     Knob { name: "PGRUST_GRAVITY_COMPILE_THREADS", kind: Kind::Env, default: "a quarter of the machine's threads, 1 to 4", doc: "the width of tier 0's compile pool (gravity_backend promote.rs) (read once)" },
+    Knob { name: "PGRUST_GRAVITY_LEAN_ROWS", kind: Kind::Env, default: "unset (off)", doc: "on: a pipeline the plan runs on at most 256 rows is lowered with its row loop's general body alone (lowerv4 frame.rs LEAN_MASK; the mask is in the program's key); all: every pipeline (a measurement lever) (read once)" },
+    Knob { name: "PGRUST_GRAVITY_CONST_REUSE", kind: Kind::Env, default: "unset (on)", doc: "off: the IR builder defines every constant anew instead of reusing a block's (a measurement lever; read once)" },
     Knob { name: "PGRUST_GRAVITY_TIERLOG", kind: Kind::Env, default: "unset", doc: "one stderr line per backend admission, tier settle and first pipeline call with the tier's inputs and choice (a measurement lever; read once)" },
     Knob { name: "PGRUST_GRAVITY_TIER0_HOLD_MS", kind: Kind::Env, default: "unset (no hold)", doc: "fault injection (D3811): the compile pool's compile of a module a tier-0 miss hands it holds the module's key this many ms (at most 60000, the cost home's TIER0_HOLD_MAX_MS) before it compiles, so the program's next execution waits for it as for a long compile; server start only (read once)" },
 ];
@@ -1420,6 +1422,63 @@ fn shaped_entries(
         })?;
     let ceiling = lowered.descs.pipelines.iter().map(|p| p.predicted_rows.max(p.build_rows)).max()?.max(1);
     Some(gravity_backend::PagePrice::Entries { visits, ceiling })
+}
+
+/// The rows at most a pipeline visits (`Walk::pipeline_reads`, its restarts counted) to be lowered lean (lowerv4
+/// frame.rs `LEAN_MASK`). CHOSEN, not fitted: about tier 0's break-even for a program of a few thousand lines; the fast
+/// bodies it leaves out pay per row.
+const LEAN_ROWS: u64 = 256;
+
+thread_local! {
+    /// The admission's lean mask, from its key (`admit_in`) to its lowering (`install`).
+    static LEAN: core::cell::Cell<u128> = const { core::cell::Cell::new(0) };
+}
+
+pub(crate) fn set_lean(mask: u128) {
+    LEAN.with(|m| m.set(mask));
+}
+
+/// The mask `set_lean` left, taken once (the next lowering on this thread is another admission's).
+pub(crate) fn take_lean() -> u128 {
+    LEAN.with(|m| m.replace(0))
+}
+
+/// The graph pipelines (bit `i`: pipeline `i`, the first 128) a statement's plan runs on at most `LEAN_ROWS` rows over its
+/// whole execution; 0 for a statement this cannot price (a write, a lock, an unknown shape or estimate).
+pub(crate) fn lean_mask(pstmt: &PlannedStmt<'_>, mcx: Mcx<'_>, graph: &gravity_decompose::PipelineGraph<'_>) -> u128 {
+    if pstmt.commandType != types_nodes::CmdType::CMD_SELECT || pstmt.hasModifyingCTE || !pstmt.rowMarks.is_nil()
+        || pstmt.parallelModeNeeded || super::width::forced_width().is_some()
+    {
+        return 0;
+    }
+    let walk = Walk { pstmt, mcx };
+    let mut nodes = Vec::new(); // alloc: Cold
+    let Some(top) = pstmt.planTree else { return 0 };
+    plan_nodes(top, &mut nodes);
+    for sub in pstmt.subplans.iter().flatten() {
+        plan_nodes(sub, &mut nodes);
+    }
+    nodes.sort_unstable_by_key(|n| n.0);
+    if nodes.windows(2).any(|w| w[0].0 == w[1].0) {
+        return 0;
+    }
+    let n = graph.pipelines.len();
+    let mut times = vec![1u64; n]; // alloc: Cold
+    for set in graph.reruns.iter() {
+        let Ok(i) = nodes.binary_search_by_key(&set.node_id, |x| x.0) else { return 0 };
+        let runs = walk.rows(Some(nodes[i].1), u64::MAX).most.saturating_add(1);
+        for &id in set.pipelines.iter() {
+            let Some(t) = times.get_mut(usize::from(id)) else { return 0 };
+            *t = t.saturating_mul(runs);
+        }
+    }
+    let mut mask = 0u128;
+    for (i, q) in graph.pipelines.iter().enumerate().take(128) {
+        if walk.pipeline_reads(q, &nodes).is_some_and(|r| r.saturating_mul(times[i]) <= LEAN_ROWS) {
+            mask |= 1 << i;
+        }
+    }
+    mask
 }
 
 /// Every plan node of a tree by its id (the main tree's and each subplan's), for `Walk::entry_reads`.

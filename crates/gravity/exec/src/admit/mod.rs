@@ -1468,6 +1468,11 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     // its key. Its gates and relation pins must belong to this execution.
     let base = if empty { ContentKey(base.0 ^ 0x7ba8_a4dd_6d75_4cff_8676_fd47_65b0_1fc5) } else { base };
     let base = if unsalted { base } else { salted(base) };
+    // the pipelines this statement's plan runs on a handful of rows are lowered lean (`install`): another program than
+    // the same graph's over many rows, so the mask is in the key
+    let lean = if is_instrumented() || is_publishing() || lean_off() { 0 } else { crate::inputs::knobs::tier0::lean_mask(pstmt, mcx, &graph) };
+    crate::inputs::knobs::tier0::set_lean(lean);
+    let base = if lean == 0 { base } else { ContentKey(base.0 ^ (lean ^ lean.rotate_left(61)).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c6a1_2f4e_d5b3).rotate_left(47) ^ 0x6c65_616e) };
     let key = instrumented_key(published(tier_key(base, plan_names(pstmt, &graph).identity())));
     // KEY-PREDICTED-ROWS road (b): the filed program whose estimate decisions this graph's estimates make alike (`find`)
     let mut hit = if plan_order { None } else { find(b, key, &graph, &facts) };
@@ -1791,6 +1796,15 @@ const PAST_WORDS: &str = "more than 32768 parameter words (the word plan's bound
 const SIDE_USER_KEYS: &str = "a user key in an InitPlan or arm program (its road lays no keys.user run)";
 const _: () = assert!(limits::PARAM_WORDS == 32768, "PAST_WORDS names the bound");
 
+/// Lean pipelines are off unless `PGRUST_GRAVITY_LEAN_ROWS=on` (read once). MEASURED on 265 OzmaDB views (2026-12-19):
+/// the mask takes 10.4% of the lowered IR off (every pipeline lean: 26%), but a pipeline the plan prices at a few rows and
+/// the data feeds thousands then runs its general body for good: repeats of some views slowed two to three times. It
+/// needs a way back to the fast bodies (a re-lowering once the rows are seen) before it can be the default.
+fn lean_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| gravity_driver::env::text("PGRUST_GRAVITY_LEAN_ROWS").as_deref().map(str::trim) != Some("on"))
+}
+
 /// The miss path: the lowering, the backend, the template, the program filed under the key with its recipes (one relation open per site here, none on a hit).
 #[allow(clippy::too_many_arguments)]
 fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &PipelineGraph<'static>, facts: &RelcacheFacts, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>, key: ContentKey, nodes: &[Node<'static>], t: &mut Timing, plan_deps: Option<&gravity_deps::Deps>, shared: Option<u128>, salt: Option<ContentKey>, params: ParamListHandle) -> PgResult<Result<Filed, Refused>> {
@@ -1801,17 +1815,21 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
             if gravity_driver::env::text("PGRUST_GRAVITY_CONST_REUSE").as_deref().map(str::trim) == Some("off") {
                 gravity_backend::gravity_ir::builder::set_const_reuse(false);
             }
+            if gravity_driver::env::text("PGRUST_GRAVITY_LEAN_ROWS").as_deref().map(str::trim) == Some("all") {
+                gravity_lowerv4::frame::frame::set_lean_rows(true);
+            }
         });
     }
     let t0 = Instant::now();
     // C3: what this lowering reads from the catalog (gravity_deps: the caches note each read while it is armed)
     let recording = gravity_deps::Recording::start();
+    let lean = crate::inputs::knobs::tier0::take_lean();
     let (plan, composed) = loop {
         let mut plan = Located::new(arena);
         // the compiler's EXECUTE gates are deferred: the check is every execution's (`eval_keys`)
         let (composed, guards) = {
             let _defer = gravity_expr::nodes::func::acl_defer();
-            gravity_lower::inputs::key::guarded(|| gravity_lower::lower_composed(arena, pcx.mcx(), graph, facts, &gravity_expr::PgCatalog, &mut plan, gravity_lower::LowerOpts { instrument: is_instrumented(), publish: is_publishing(), shape: Some(key.0) }))
+            gravity_lowerv4::frame::frame::with_lean(lean, || gravity_lower::inputs::key::guarded(|| gravity_lower::lower_composed(arena, pcx.mcx(), graph, facts, &gravity_expr::PgCatalog, &mut plan, gravity_lower::LowerOpts { instrument: is_instrumented(), publish: is_publishing(), shape: Some(key.0) })))
         };
         match composed {
             // a pending interrupt stopped the lowerer (D231): a cancel is the statement's error; one that raised nothing, lower again
@@ -2423,6 +2441,7 @@ fn progcache_check_on() -> bool {
 
 fn progcache_check(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &PipelineGraph<'static>, facts: &RelcacheFacts, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>, key: ContentKey, nodes: &[Node<'static>], h: &Filed) -> PgResult<()> {
     let mut t = Timing { decompose: 0, key: 0, lower: 0, backend: 0, hit: false, front: false, ir: None, shared: false, tier: "-", unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false };
+    crate::inputs::knobs::tier0::set_lean(0); // this key carries no lean mask
     let why = match install(b, pcx, arena, graph, facts, pstmt, mcx, key, nodes, &mut t, None, None, None, ParamListHandle::NULL)? {
         Err(r) => Some(format!("the lowering here refuses a shared shape ({r})")), // alloc: Cold
         // the shared program as this statement runs it: its estimates bound (`estimates`), so compared by `bind_key`

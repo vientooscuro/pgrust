@@ -745,6 +745,38 @@ fn body_guard(b: &mut FunctionBuilder<'_>, env: &mut Env, facts: &WinConds) -> O
     out
 }
 
+/// Lean pipelines (exec knobs/tier0.rs `lean_mask`): a pipeline the statement's plan runs on a handful of rows emits its
+/// row loop's general body alone (and a covered window's general body), none of the fast bodies. Each fast body is one more
+/// copy of the whole step chain (every projection and probe lowered again), paid in lowering, verify and compile on the
+/// statement's first execution, and it pays back only per row. Bit `k` names graph pipeline `k`; the admission that sets
+/// the mask also keys the program by it.
+thread_local! {
+    static LEAN_MASK: core::cell::Cell<u128> = const { core::cell::Cell::new(0) };
+}
+
+/// A measurement lever (`PGRUST_GRAVITY_LEAN_ROWS=all`): every pipeline lean.
+static LEAN_ALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_lean_rows(on: bool) {
+    LEAN_ALL.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// `f` with `mask`'s pipelines lowered lean on this thread.
+pub fn with_lean<R>(mask: u128, f: impl FnOnce() -> R) -> R {
+    struct Reset(u128);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEAN_MASK.with(|m| m.set(self.0));
+        }
+    }
+    let _reset = Reset(LEAN_MASK.with(|m| m.replace(mask)));
+    f()
+}
+
+fn lean_rows(k: usize) -> bool {
+    LEAN_ALL.load(core::sync::atomic::Ordering::Relaxed) || k < 128 && LEAN_MASK.with(core::cell::Cell::get) >> k & 1 != 0
+}
+
 /// `row_loop_in` under the JIT map's body `row` (frame/jit.rs).
 fn row_loop(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &Win, x: &Exits) {
     let (body, t) = (core::mem::replace(&mut env.jit_body, "row"), super::jit::tag(b, "row", format_args!("loop"), ""));
@@ -763,6 +795,7 @@ fn row_loop(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &Win
 /// The end may take the window whole first (`EndMech::whole`). Row loops are bounded by the window, so their back edges
 /// carry no check (§3.6). The rows counted leave at every write-back (stop.rs).
 fn row_loop_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &Win, x: &Exits) {
+    let lean = lean_rows(m.k);
     let mut carry0 = Carry::new(env.zero, env.mcx);
     carry0.accs = m.end.carried(b, env);
     let types: mcx::PgVec<'_, Type> = core::iter::once(Type::I64).chain(carry0.params().iter().map(|&v| b.value_type(v))).collect_in(env.mcx);
@@ -806,7 +839,7 @@ fn row_loop_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &
         b.cond_br(c, (l_cov, &start), (l_rest, &[]));
         b.switch_to(l_cov);
         let (p, skip) = (mcx::to_vec_in(b.block_params(l_cov), env.mcx), Walk { skip: covers, fill: None, late: None });
-        match body_guard(b, env, &win.facts) {
+        match (!lean).then(|| body_guard(b, env, &win.facts)).flatten() {
             Some((g, fast)) => {
                 let l_cfast = b.create_block(&types);
                 b.cond_br(g, (l_cfast, &p), (l_cgen, &p));
@@ -819,9 +852,9 @@ fn row_loop_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &
         straight(b, env, m, win, x, skip, l_cgen, l_wend);
         b.switch_to(l_rest);
     }
-    let guard = body_guard(b, env, &win.facts);
+    let guard = (!lean).then(|| body_guard(b, env, &win.facts)).flatten();
     // an instrumented frame takes the block path when no node's rows leave inside its masked steps (`instr::clear_before`)
-    let ww = m.steps.first().and_then(|_| m.source.word_win(b, env, win));
+    let ww = m.steps.first().filter(|_| !lean).and_then(|_| m.source.word_win(b, env, win));
     let blk = ww.as_ref().and_then(|w| block_span(b, env, m, w, general.fill).filter(|s| instr::clear_before(s.1)).map(|(ok, span)| (w, ok, span)));
     // the packed body (body.form, H06 b): a window whose filter lanes are ByteFor at width 1 / 2 runs the block path with
     // the span's masks on the raw deltas where a qual allows (mask_vec.rs); its tail and every other window below
