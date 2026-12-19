@@ -1079,6 +1079,9 @@ pub(crate) fn page_price(
     if let Some(sites) = page_sites(pstmt, mcx, graph, lowered) {
         return Some(gravity_backend::PagePrice::Sites(sites));
     }
+    if let Some(sites) = (Walk { pstmt, mcx }).scan_page(graph, lowered) {
+        return Some(gravity_backend::PagePrice::Sites(sites));
+    }
     if pstmt.commandType != types_nodes::CmdType::CMD_SELECT || pstmt.hasModifyingCTE
         || !pstmt.rowMarks.is_nil() || pstmt.subplans.is_nil()
         || super::width::forced_width().is_some()
@@ -1472,4 +1475,96 @@ fn form_pipeline(q: &gravity_decompose::PipelineNode<'_>, nodes: &mut [FormNode]
         }
     }
     Some(rows)
+}
+
+impl<'p> Walk<'_, 'p, '_> {
+    // Charge a leading scan ending directly at the page, possibly with
+    // point lookups and a single sort. A sort or a rejecting join can
+    // consume the whole scan, including every non-matching input row.
+    fn scan_page(&self, graph: &gravity_decompose::PipelineGraph<'_>, lowered: &gravity_lower::Lowered)
+        -> Option<Vec<(u32, u64)>> {
+        use gravity_decompose::{Op, Source, catalog::rows::probe_rows, ops::{limit_bounds, page_rows}};
+        use types_nodes::{CmdType, jointype::JoinType, nodes_enums::LimitOption};
+
+        let ps = self.pstmt;
+        let pipes = &lowered.descs.pipelines;
+        let n = pipes.len();
+        if !(1..=2).contains(&n) || ps.commandType != CmdType::CMD_SELECT || ps.hasModifyingCTE
+            || !ps.rowMarks.is_nil() || !ps.subplans.is_nil() || super::width::forced_width().is_some()
+            || !graph.reruns.is_empty() || !graph.refills.is_empty() || !graph.unions.is_empty()
+            || graph.pipelines.len() != n || lowered.ir.funcs.len() != n || lowered.funcs.len() != n
+        {
+            return None;
+        }
+        let lim = ps.planTree?.as_limit()?;
+        let (count, offset) = limit_bounds(lim);
+        let page = page_rows(count, offset, lim.limitOption != LimitOption::LIMIT_OPTION_COUNT)?;
+        let budget = gravity_backend::tier0_cap(&lowered.ir);
+        if page > budget { return None; }
+        let mut node = lim.plan.lefttree?;
+        let mut sort = None;
+        let mut stream = true;
+        let facts = gravity_hosts::facts::RelcacheFacts::new(self.mcx);
+        loop {
+            let p = node.as_plan()?;
+            if node.as_sort().is_some() {
+                if sort.replace(p.plan_node_id).is_some() { return None; }
+                stream = false;
+            } else if let Some(j) = node.as_nest_loop() {
+                if !matches!(j.join.jointype, JoinType::JOIN_LEFT | JoinType::JOIN_INNER) || !j.join.inner_unique { return None; }
+                let mut inner = p.righttree?;
+                while inner.as_memoize().is_some() || inner.as_material().is_some() {
+                    inner = inner.as_plan()?.lefttree?;
+                }
+                if probe_rows(&facts, inner)? != 1 { return None; }
+                stream &= j.join.jointype == JoinType::JOIN_LEFT && p.qual.is_nil();
+            } else if node.as_result().is_some_and(|r| r.resconstantqual.is_none()) {
+                stream &= p.qual.is_nil();
+            } else {
+                break;
+            }
+            node = p.lefttree?;
+        }
+        if sort.is_some() != (n == 2) { return None; }
+        let p = node.as_plan()?;
+        let scan = scan_of(node)?.scanrelid;
+        let heap = node.as_seq_scan().is_some();
+        let qual = if let Some(s) = node.as_index_scan() {
+            !s.indexqual.is_nil()
+        } else if let Some(s) = node.as_index_only_scan() {
+            !s.indexqual.is_nil()
+        } else if heap { false } else { return None };
+        let visits = if let Some(rows) = probe_rows(&facts, node) {
+            rows
+        } else if stream && p.qual.is_nil() {
+            page
+        } else {
+            let available = if qual { self.equality_rows(node)? } else { self.scan_rows(scan).0 };
+            if stream && !qual {
+                available.min(filtered_prefix(page, p.plan_rows, available)?)
+            } else { available }
+        }.max(1);
+        if visits > budget { return None; }
+        let mut charges = Vec::with_capacity(n); // alloc: Cold
+        for (i, (&entry, desc)) in lowered.funcs.iter().zip(pipes.iter()).enumerate() {
+            if entry.index() != i || desc.post || desc.pass_of != u16::MAX || desc.predicted_rows.max(desc.build_rows) > budget {
+                return None;
+            }
+            let q = graph.pipelines.get(i)?;
+            if q.union.is_some() { return None; }
+            match &q.source {
+                Source::Range { scanrelid, .. } if i == 0 && heap && u32::from(*scanrelid) == scan => (),
+                Source::Index { scanrelid, .. } if i == 0 && !heap && u32::from(*scanrelid) == scan => (),
+                Source::Breaker { .. } if i == 1 && Some(q.node_id) == sort => (),
+                _ => return None,
+            }
+            if i == 0 && (q.node_id != p.plan_node_id || desc.source_of != 0 && desc.source_of != u16::MAX) { return None; }
+            if i + 1 == n && (!matches!(desc.ends_in, gravity_program::End::Sink) || !q.ops.iter().any(|op| matches!(op, Op::Limit { .. }))) {
+                return None;
+            }
+            let lines = lowered.ir.func(entry).blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
+            charges.push((u32::try_from(lines).ok()?, visits.max(desc.predicted_rows).max(desc.build_rows))); // alloc: Cold
+        }
+        Some(charges)
+    }
 }
