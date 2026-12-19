@@ -62,12 +62,31 @@ fn on() -> bool {
 /// Return a non-owning handle to the queued or running compile. A refused job
 /// leaves the driver's synchronous fallback available on the next execution.
 pub(crate) fn submit(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, key: crate::cache::CodeKey) -> Weak<()> {
+    enqueue(program, entries, hold_ms, key, false)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn spare() -> bool {
+    if !on() { return false; }
+    let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    !q.stopped && q.jobs.is_empty() && q.running < COMPILE_POOL_THREADS
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn submit_spare(program: Arc<Program>, entries: Arc<[Func]>, key: crate::cache::CodeKey) {
+    let _ = enqueue(program, entries, 0, key, true);
+}
+
+fn enqueue(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, key: crate::cache::CodeKey, idle: bool) -> Weak<()> {
     if !on() {
         return Weak::new();
     }
     let active = Arc::new(()); // alloc: Program
     let pending = Arc::downgrade(&active);
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle && (q.running >= COMPILE_POOL_THREADS || !q.jobs.is_empty()) {
+        return Weak::new();
+    }
     if !q.push(Job { program, entries, hold_ms, key, _active: active }, COMPILE_QUEUE_MAX) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return Weak::new();

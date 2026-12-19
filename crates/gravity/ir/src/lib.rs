@@ -929,17 +929,27 @@ impl Program {
     /// D3168 S0: function `f` alone as a program of its own (its entry `Func(0)`), with every host function at its index,
     /// named `owner`'s at its birth; `None` when `f` calls a function of this program (that callee's index would not hold).
     pub fn leaf(&self, f: Func, owner: Option<memledger::Owner>) -> Option<Program> {
-        let src = &self.funcs[f.index()];
-        if src.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, Op::Call { .. }))) {
-            return None;
+        self.leaves(&[f], owner)
+    }
+
+    /// An independently compilable module. Preserve host function indices.
+    /// Moving a direct call would invalidate its callee's function number.
+    pub fn leaves(&self, selected: &[Func], owner: Option<memledger::Owner>) -> Option<Program> {
+        for &f in selected {
+            let src = self.funcs.get(f.index())?;
+            if src.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, Op::Call { .. }))) {
+                return None;
+            }
         }
         let mut p = match owner {
             Some(o) => Program::new_owned(o),
             None => Program::new(),
         };
         let m = p.mint();
-        let mut funcs = m.vec_with_capacity(1);
-        funcs.push(src.clone_in(&m));
+        let mut funcs = m.vec_with_capacity(selected.len());
+        for &f in selected {
+            funcs.push(self.funcs[f.index()].clone_in(&m));
+        }
         p.funcs = funcs;
         p.host_fns = clone_vec(&self.host_fns, &m);
         Some(p)

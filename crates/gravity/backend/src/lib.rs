@@ -454,6 +454,10 @@ pub fn mapped_cached_for_plan(
             }
         }
     }
+    #[cfg(not(target_family = "wasm"))]
+    if derived && !cfg!(target_os = "macos") {
+        if let Some(codes) = parallel_native(program, entries, key)? { return Ok(codes); }
+    }
     #[cfg(not(target_os = "macos"))]
     return compiled_keyed(key, program, entries);
     #[cfg(target_os = "macos")]
@@ -478,6 +482,98 @@ fn compiled_or_interpreted(key: cache::CodeKey, program: &Program, entries: &[Fu
         }
         r => r,
     }
+}
+
+// Partition only independent native entries. A break-even estimate based
+// on the smaller half keeps small modules on the ordinary compile path.
+#[cfg(not(target_family = "wasm"))]
+fn halves(sizes: impl ExactSizeIterator<Item = (Func, usize)>) -> Option<[Vec<Func>; 2]> {
+    const MIN_LINES: usize = 1500;
+    let mut ranked: Vec<_> = sizes.collect(); // alloc: Cold
+    ranked.sort_unstable_by_key(|&(f, n)| (core::cmp::Reverse(n), f.0));
+    let mut parts = [Vec::new(), Vec::new()];
+    let mut cost = [0usize; 2];
+    for (f, n) in ranked {
+        let i = usize::from(cost[1] < cost[0]);
+        cost[i] = cost[i].checked_add(n)?;
+        parts[i].push(f); // alloc: Cold
+    }
+    if cost[0].min(cost[1]) < MIN_LINES { return None; }
+    // Submit the smaller one, leaving time for the worker to claim it.
+    if cost[0] < cost[1] { parts.swap(0, 1); }
+    Some(parts)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parallel_native(program: &Program, entries: &[Func], key: cache::CodeKey) -> PgResult<Option<(Vec<Code>, Outcome)>> {
+    use std::sync::Arc;
+    if entries.len() < 2 || entries.len() != program.funcs.len()
+        || !entries.iter().enumerate().all(|(i, e)| e.index() == i)
+    {
+        return Ok(None);
+    }
+    let start = std::time::Instant::now();
+    let sizes = entries.iter().map(|&f| {
+        let n = program.func(f).blocks.iter().map(|b| b.insts.len() + 1).sum::<usize>();
+        (f, n)
+    });
+    let Some([front, back]) = halves(sizes) else { return Ok(None) };
+    if cache::budget_bytes() == 0 || tier0_hold_ms() != 0 || perfmap::mode() != 0 || dump::dir().is_some() {
+        return Ok(None);
+    }
+    if let Some(hit) = cache::lookup_keyed(key, entries) { return Ok(Some(hit)); }
+    let ka = cache::part_key(key, &front);
+    let kb = cache::part_key(key, &back);
+    let ia = &entries[..front.len()];
+    let ib = &entries[..back.len()];
+    let cached_a = cache::lookup_keyed(ka, ia);
+    let cached_b = cache::lookup_keyed(kb, ib);
+    let cold = cached_a.is_none() && cached_b.is_none();
+    if cold && !promote::spare() { return Ok(None); }
+    let pending = if cached_b.is_none() {
+        let Some(b) = program.leaves(&back, Some(cache::PROGRAM_CACHES)) else { return Ok(None) };
+        Some(Arc::new(b)) // alloc: Program
+    } else {
+        None
+    };
+    let (ca, oa) = match cached_a {
+        Some(pair) => pair,
+        None => {
+            let Some(a) = program.leaves(&front, Some(cache::birth_owner())) else { return Ok(None) };
+            if let Some(b) = &pending {
+                promote::submit_spare(b.clone(), ib.into(), kb); // alloc: Program
+            }
+            compiled_keyed(ka, &a, ia)?
+        }
+    };
+    // A normal cache claim joins the worker. It handles interrupts, a
+    // busy or stopped worker, eviction and a failed speculative compile.
+    let (cb, ob) = match (cached_b, pending) {
+        (Some(pair), _) => pair,
+        (None, Some(b)) => compiled_keyed(kb, &b, ib)?,
+        (None, None) => unreachable!(),
+    };
+    let mut out = Vec::with_capacity(entries.len()); // alloc: Cold
+    for (which, codes) in [(&front, ca), (&back, cb)] {
+        for (&f, code) in which.iter().zip(codes) {
+            out.push((f.0, code.with_identity(key.0 ^ f.0 as u128))); // alloc: Cold
+        }
+    }
+    out.sort_unstable_by_key(|i| i.0);
+    let codes = out.into_iter().map(|(_, c)| c).collect(); // alloc: Program
+    let lookup = match (oa.lookup, ob.lookup) {
+        (Lookup::Hit, Lookup::Hit) => Lookup::Hit,
+        (Lookup::Miss, _) | (_, Lookup::Miss) => Lookup::Miss,
+        _ => Lookup::Lost,
+    };
+    let mut timing = oa.timing;
+    timing.view_ns += ob.timing.view_ns;
+    timing.analysis_ns += ob.timing.analysis_ns;
+    timing.encode_ns += ob.timing.encode_ns;
+    timing.install_ns += ob.timing.install_ns;
+    timing.total_ns += ob.timing.total_ns;
+    let total = Outcome { key, lookup, bytes: oa.bytes + ob.bytes, timing, ns: start.elapsed().as_nanos() as u64 };
+    Ok(Some((codes, total)))
 }
 
 /// Misses whose compile the platform refused to map, run interpreted instead (`compiled_or_interpreted`, macOS only).

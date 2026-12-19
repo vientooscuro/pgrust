@@ -42,6 +42,21 @@ pub fn key_of(program: &Program) -> CodeKey {
     CodeKey(h.key128())
 }
 
+/// Cache a subset under the full program's content key and the exact
+/// local-to-original index map. The reserved length cannot name a program.
+/// Both keys are available before cloning any IR, even on a partial hit.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn part_key(parent: CodeKey, functions: &[Func]) -> CodeKey {
+    let mut h = Mix128::new();
+    h.word(KEY_VERSION);
+    h.word(TARGET);
+    h.word(u64::MAX);
+    h.word(parent.0 as u64);
+    h.word((parent.0 >> 64) as u64);
+    functions.hash(&mut h);
+    CodeKey(h.key128())
+}
+
 /// One cached mapping: immutable, executable, shared by `Arc`; the mapper's tables in the entry's own root context (`root`,
 /// an mcx `SendRoot`: parentless, in no thread's root forest, dropped by the last `Arc` on whichever thread) (code-cache.md §2).
 pub struct Entry {
@@ -740,6 +755,77 @@ mod tests {
             b.ret(&[r]);
         }
         (pb.finish(), [f, g])
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn parallel_native_preserves_entries_and_reuses_partial_hits() {
+        let _l = TEST_LOCK.lock().unwrap();
+        reset();
+        set_budget_bytes(64 << 20);
+        let mut pb = ProgramBuilder::new();
+        let funcs = ["f", "g", "h", "i"].map(|name| pb.declare_func(name, &[Type::Ptr], &[Type::I64]));
+        for (i, f) in funcs.iter().enumerate() {
+            let mut b = pb.define(*f);
+            let ptr = b.params()[0];
+            let x = b.load(Type::I64, ptr, 0);
+            for j in 0..(960 + 80 * i) {
+                b.iconst(Type::I64, j as i64);
+            }
+            let k = b.iconst(Type::I64, 23 + i as i64);
+            let y = b.int_bin(IntBinOp::Add, x, k);
+            b.ret(&[y]);
+        }
+        let p = pb.finish();
+        let key = key_of(&p);
+        let compile = || crate::parallel_native(&p, &funcs, key).unwrap().unwrap();
+        let (mut first, info) = compile();
+        crate::promote::quiesce();
+        assert_eq!((info.lookup, info.key, stats().entries), (Lookup::Miss, key, 2));
+        let (hits, again) = compile();
+        assert!(again.hit());
+        for (i, (a, b)) in first.iter().zip(&hits).enumerate() {
+            assert_eq!(run(a, 19), 42 + i as i64);
+            assert_eq!(a.entry() as usize, b.entry() as usize);
+            assert_eq!(a.identity(), ((key.0 as usize) ^ i, (key.0 >> 64) as usize));
+        }
+        drop(hits);
+        let held = first.remove(1);
+        drop(first);
+        assert!(trim_to(0) > 0);
+        assert_eq!(stats().entries, 1);
+        let (again, info) = compile();
+        assert!(!info.hit());
+        assert_eq!(again[1].entry() as usize, held.entry() as usize);
+        assert_eq!(run(&again[3], 19), 45);
+        drop((again, held));
+        trim_to(0);
+        assert_eq!(stats().entries, 0);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn native_groups_skip_small_duplicate_or_cross_calling_entries() {
+        let (p, entries) = program2(17);
+        let key = key_of(&p);
+        assert!(crate::parallel_native(&p, &entries, key).unwrap().is_none());
+        assert!(crate::parallel_native(&p, &[entries[0]; 2], key).unwrap().is_none());
+        let mut pb = ProgramBuilder::new();
+        let f = pb.declare_func("a", &[Type::Ptr], &[Type::I64]);
+        let g = pb.declare_func("b", &[Type::Ptr], &[Type::I64]);
+        let mut b = pb.define(f);
+        let n = b.iconst(Type::I64, 1);
+        b.ret(&[n]);
+        drop(b);
+        let mut b = pb.define(g);
+        let p = b.params()[0];
+        let r = b.call(f, &[p], Some(Type::I64)).unwrap();
+        b.ret(&[r]);
+        drop(b);
+        let p = pb.finish();
+        assert!(p.leaves(&[g], None).is_none());
+        assert!(p.leaves(&[f, g], None).is_none());
+        assert!(p.leaves(&[f], None).is_some());
     }
 
     #[test]
