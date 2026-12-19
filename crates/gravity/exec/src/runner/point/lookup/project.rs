@@ -11,7 +11,7 @@ use types_nodes::{Node, NodeTag};
 
 use super::{builtin, column, Column, Input, Shape};
 
-const MAX_ARMS: usize = 8;
+const MAX_ARMS: usize = 32;
 pub(crate) const MAX_DEPTH: usize = 24;
 
 #[derive(Clone, Copy)]
@@ -26,6 +26,7 @@ pub(super) enum Op<'p> {
     Json(Node<'p>, usize),
     Any(&'p ScalarArrayOpExpr<'p>, usize),
     AsText(Oid),
+    FromText(Oid),
     ShortCircuit(bool, usize),
     Combine(bool),
     Branch(usize),
@@ -155,7 +156,7 @@ impl<'p> Tape<'_, '_, 'p> {
             }
         } else if let Some(c) = n.as_coalesce_expr() {
             let len = c.args.len();
-            if !(2..=MAX_ARMS).contains(&len)
+            if !(1..=MAX_ARMS).contains(&len)
                 || !c.args.iter().all(|a| expr_type(a) == c.coalescetype)
             {
                 return None;
@@ -170,6 +171,13 @@ impl<'p> Tape<'_, '_, 'p> {
                 self.patch(exit);
             }
         } else if let Some(io) = n.as_coerce_via_io() {
+            if !before_sort && expr_type(io.arg) == TEXTOID
+                && matches!(io.resulttype, INT4OID | INTERVALOID | NUMERICOID)
+            {
+                self.lower(s, io.arg, child)?;
+                self.emit(Op::FromText(io.resulttype));
+                return Some(());
+            }
             if io.resulttype != TEXTOID { return None; }
             let f = builtin::text_output(expr_type(io.arg))?;
             if before_sort && !matches!(f, 39 | 43 | 461) { return None; }
@@ -186,8 +194,8 @@ impl<'p> Tape<'_, '_, 'p> {
                 return Some(());
             }
             if !builtin::supported(f) { return None; }
-            for arg in f.args.iter() {
-                self.lower(s, arg, child)?;
+            for (i, arg) in f.args.iter().enumerate() {
+                self.lower(s, arg, depth + i.max(1))?;
             }
             self.emit(Op::Call(f.funcid, f.inputcollid, f.args.len() as u8, 0));
         } else if let Some(a) = n.as_scalar_array_op_expr() {
@@ -215,6 +223,9 @@ impl<'p> Tape<'_, '_, 'p> {
                 (1322, 1154, BOOLOID) | (1325, 1156, BOOLOID) | (1328, 1188, INTERVALOID)
                 | (1327, 1189, TIMESTAMPTZOID) => TIMESTAMPTZOID,
                 (1332, 1164, BOOLOID) => INTERVALOID,
+                (2384, 2377, BOOLOID) | (2385, 2378, BOOLOID) | (2386, 2379, BOOLOID)
+                | (2387, 2381, BOOLOID) | (2388, 2380, BOOLOID) | (2389, 2382, BOOLOID) => TIMESTAMPTZOID,
+                (1101, 1142, DATEOID) => DATEOID,
                 (1096, 1088, BOOLOID) => DATEOID,
                 (528, 154, INT4OID) | (551, 177, INT4OID) => INT4OID,
                 (592, 219, types_core::FLOAT8OID) | (593, 217, types_core::FLOAT8OID)
@@ -229,12 +240,17 @@ impl<'p> Tape<'_, '_, 'p> {
                 | (674, 297, BOOLOID) | (675, 298, BOOLOID) => types_core::FLOAT8OID,
                 _ => return None,
             };
-            let right = if op.opfuncid == 1189 { INTERVALOID } else { left };
+            let right = match op.opfuncid {
+                1142 => INT4OID,
+                1189 => INTERVALOID,
+                2377..=2382 => DATEOID,
+                _ => left,
+            };
             for (arg, ty) in op.args.iter().zip([left, right]) {
                 if expr_type(arg) != ty { return None; }
                 self.lower(s, arg, child)?;
             }
-            if matches!(op.opfuncid, 141 | 154 | 177 | 216..=219 | 1189 | 1156 | 1164 | 1718..=1726) {
+            if matches!(op.opfuncid, 141 | 154 | 177 | 216..=219 | 1142 | 1189 | 1156 | 1164 | 1718..=1726 | 2377..=2382) {
                 self.emit(Op::Call(op.opfuncid, op.inputcollid, 2, 0));
             } else {
                 self.emit(Op::StrictBinary(op.opfuncid, op.inputcollid));
@@ -298,6 +314,10 @@ pub(super) fn execute(inputs: &mut [Input<'_>], steps: &[Op<'_>], calls: &mut bu
                 let (b, bn) = pop(values, nulls);
                 let (_, an) = pop(values, nulls);
                 (b, bn || an && (b != 0) != decisive)
+            }
+            Op::FromText(ty) => {
+                let (v, null) = pop(values, nulls);
+                if null { (0, true) } else { (builtin::from_text(row, ty, v)?, false) }
             }
             Op::AsText(func) => {
                 let (v, null) = pop(values, nulls);

@@ -481,7 +481,7 @@ impl<'m> Scan<'m> {
                     *i = calls.bind_any(mcx, a)?;
                     computed = true;
                 }
-                project::Op::StrictBinary(..) | project::Op::AsText(_) => computed = true,
+                project::Op::StrictBinary(..) | project::Op::AsText(_) | project::Op::FromText(_) => computed = true,
                 _ => {}
             }
         }

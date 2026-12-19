@@ -11,7 +11,7 @@ use types_nodes::primnodes::{FuncExpr, ScalarArrayOpExpr};
 // These strict builtins don't call SQL or inspect the calling expression.
 // Preserve the original argument types and collation, including for text.
 pub(super) fn supported(f: &FuncExpr<'_>) -> bool {
-    if f.funcretset || f.funcvariadic || !(1..=2).contains(&f.args.len()) {
+    if f.funcretset || f.funcvariadic || !(1..=3).contains(&f.args.len()) {
         return false;
     }
     let first = expr_type(f.args.nth(0));
@@ -23,9 +23,14 @@ pub(super) fn supported(f: &FuncExpr<'_>) -> bool {
             | (1740, INT4OID, NUMERICOID)
             | (1174, DATEOID, TIMESTAMPTZOID)
             | (317, FLOAT8OID, INT4OID)
-            | (1743, FLOAT8OID, NUMERICOID));
+            | (1743, FLOAT8OID, NUMERICOID)
+            | (1746, NUMERICOID, FLOAT8OID));
     }
     let second = expr_type(f.args.nth(1));
+    if f.args.len() == 3 {
+        return f.funcid == 877 && first == TEXTOID && second == INT4OID
+            && expr_type(f.args.nth(2)) == INT4OID && f.funcresulttype == TEXTOID;
+    }
     // date_part(text,date) is a SQL wrapper, unlike the variants below.
     matches!((f.funcid, first, second, f.funcresulttype),
         (1171, TEXTOID, TIMESTAMPTZOID, FLOAT8OID)
@@ -102,6 +107,20 @@ pub(super) fn as_text(row: Mcx<'_>, func: Oid, d: u64) -> PgResult<u64> {
     crate::runner::raw::lookup_text(row, func, d)
 }
 
+// Keep both halves of CoerceViaIO inside the row context. The input
+// routines take the type's own I/O parameter and unconstrained typmod.
+pub(super) fn from_text(row: Mcx<'_>, ty: Oid, word: u64) -> PgResult<u64> {
+    let text = fmgr_core::oid_function_call1_coll_in(47, 0, row, Datum::from_u64(word))?;
+    let input = match ty {
+        INT4OID => return Ok(fmgr_core::oid_function_call1_coll_in(42, 0, row, text)?.as_u64()),
+        INTERVALOID => 1160,
+        NUMERICOID => 1701,
+        _ => unreachable!("checked cast target"),
+    };
+    let mut f = fmgr_core::fmgr_info(input)?;
+    Ok(fmgr_core::function_call3_coll_in(&mut f, 0, row, text, Datum::from_u32(ty), Datum::from_i32(-1))?.as_u64())
+}
+
 struct Candidates<'m> {
     values: PgVec<'m, Datum>,
     nulls: Option<PgVec<'m, bool>>,
@@ -133,8 +152,8 @@ impl<'m> Calls<'m> {
 
     pub(super) fn eval(&mut self, row: Mcx<'_>, i: usize, values: &[u64], nulls: &[u8]) -> PgResult<(u64, bool)> {
         if nulls.iter().any(|&n| n != 0) { return Ok((0, true)); }
-        let args = [Datum::from_u64(values[0]), Datum::from_u64(*values.get(1).unwrap_or(&0))];
-        let d = self.frames[i].call(row, &args[..values.len()], &[false; 2][..values.len()])?;
+        let args = [Datum::from_u64(values[0]), Datum::from_u64(*values.get(1).unwrap_or(&0)), Datum::from_u64(*values.get(2).unwrap_or(&0))];
+        let d = self.frames[i].call(row, &args[..values.len()], &[false; 3][..values.len()])?;
         Ok((d.value.as_u64(), d.isnull))
     }
 
