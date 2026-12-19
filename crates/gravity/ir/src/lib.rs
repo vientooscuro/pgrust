@@ -846,7 +846,7 @@ pub const KERNEL_POLL: &str = "kernel_poll";
 
 /// A host function reachable from generated code. The lowerer binds the
 /// address in-process; there is no symbol resolution at runtime.
-#[derive(Debug, Eq, PartialEq, Hash)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct HostFnDecl {
     /// For printing and diagnostics, and one layout rule: `KERNEL_POLL`.
     pub name: IrStr,
@@ -856,6 +856,21 @@ pub struct HostFnDecl {
     /// Address of an `extern "C"` function with exactly this signature.
     pub addr: usize,
     pub flags: HostFlags,
+}
+
+/// The host's address hashes as its distance from this image's anchor, so a program's content key is the same in every
+/// process of one binary whatever base the loader gave it (address-space randomization moves every host of the image by
+/// one slide): the key names a persistent code-cache file (gravity_backend `disk`). Within a process the mapping from
+/// address to hashed word is one-to-one, so two programs' keys differ exactly where they did.
+impl core::hash::Hash for HostFnDecl {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        static ANCHOR: u8 = 0;
+        self.name.hash(state);
+        self.params.hash(state);
+        self.ret.hash(state);
+        self.addr.wrapping_sub(&ANCHOR as *const u8 as usize).hash(state);
+        self.flags.hash(state);
+    }
 }
 
 /// A compilation unit: functions plus the host functions they call. Every vector in it lives in its own root context

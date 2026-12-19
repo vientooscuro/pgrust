@@ -188,7 +188,7 @@ pub const COMPILE_POOL_THREADS: usize = 1;
 
 /// The compile pool's queue, in modules waiting. CHOSEN, not measured: a memory bound, not a speed knob (each waiting job
 /// keeps its tier-0 IR copy alive until compiled); a miss past it is not queued and promotes inline.
-pub const COMPILE_QUEUE_MAX: usize = 16;
+pub const COMPILE_QUEUE_MAX: usize = 48;
 
 /// The JIT perf map (`gravity_backend` perfmap.rs, `pgrust.gravity_jit_perfmap`): the lowerings' notes it keeps, the
 /// oldest replaced first. CHOSEN, not measured: a note waits for its module's compile, inline in its own admission or on

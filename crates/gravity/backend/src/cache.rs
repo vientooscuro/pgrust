@@ -20,7 +20,7 @@ mod raw;
 use raw::codes_of;
 
 pub const CODE_CACHE_GUC: &str = "pgrust.gravity_code_cache_mb";
-const KEY_VERSION: u64 = 2;
+pub(crate) const KEY_VERSION: u64 = 2;
 #[cfg(target_arch = "aarch64")]
 const TARGET: u64 = 0xa64;
 #[cfg(target_arch = "x86_64")]
@@ -147,6 +147,8 @@ fn new_root() -> SendRoot {
 /// released like a failed compile's, nothing is filed, and the caller takes the interrupt (PostgreSQL's own error).
 /// D3811: also a wait for another thread's compile of the module ended by one (`Flight::wait`): that compile goes on and
 /// files its module, the waiter takes the interrupt.
+/// A persistent image the mapper refused (`disk::reject`): the module compiles instead.
+const DISK_REFUSED: &str = "gravity backend: the persistent image was refused";
 pub const INTERRUPTED: &str = "gravity backend: the compile stopped for a pending interrupt";
 
 /// D3811: the pending interrupt taken through the interrupt facade's CHECK_FOR_INTERRUPTS (`cancelpoll::interrupts::check`,
@@ -543,7 +545,31 @@ fn compile_and_file(program: &Program, entries: &[Func], key: CodeKey, compile: 
     // filing adopts the root
     let entered = if birth_owner() == PROGRAM_CACHES { home().enter() } else { None };
     let homed = entered.is_some();
-    let (compiled, root) = compile_caught(new_root(), compile)?;
+    // the persistent cache first: an image a process of this binary filed for the key maps without a compile
+    #[cfg(not(target_family = "wasm"))]
+    let filed = crate::disk::load(key).and_then(|blob| match compile_caught(new_root(), |ctx| {
+        gravity_tpde::load_owned(ctx.mcx(), program, &blob, |c| c.set_owner(birth_owner()))?.ok_or_else(|| backend_error(String::from(DISK_REFUSED))) // alloc: Cold
+    }) {
+        Ok(made) => {
+            crate::disk::LOADED.fetch_add(1, Ordering::Relaxed);
+            Some(made)
+        }
+        Err(e) if e.message() == INTERRUPTED => None,
+        Err(_) => {
+            crate::disk::reject(key);
+            None
+        }
+    });
+    #[cfg(target_family = "wasm")]
+    let filed: Option<(gravity_tpde::Compiled<'static>, SendRoot)> = None;
+    let (mut compiled, root) = match filed {
+        Some(made) => made,
+        None => compile_caught(new_root(), compile)?,
+    };
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(blob) = compiled.take_blob() {
+        crate::disk::store(key, &blob);
+    }
     crate::dump::on_compile(program, key.0, &compiled);
     let timing = compiled.timing();
     let bytes = compiled.code_bytes();

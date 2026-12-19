@@ -137,6 +137,15 @@ pub fn code_key(ir: &gravity_ir::Program) -> u128 {
     gravity_backend::cache::key_of(ir).0
 }
 
+/// A module of this code key is in the persistent code cache (gravity_backend `disk`): a process of this binary verified
+/// and compiled that IR.
+pub fn code_filed(key: u128) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    return gravity_backend::disk::has(gravity_backend::cache::CodeKey(key));
+    #[cfg(target_family = "wasm")]
+    return false;
+}
+
 /// The JIT perf map's note of a lowering (gravity_backend `perfmap::note`), filed only while the map is on: the plan
 /// node of each pipeline function (`funcs[i]` runs pipeline `i`, `nodes[i]` its plan node) and the IR's tags (mode
 /// `tags`: `jit_tags_on`), under the program's code key.

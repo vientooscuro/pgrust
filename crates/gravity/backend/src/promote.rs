@@ -59,6 +59,18 @@ fn on() -> bool {
     !matches!(gravity_driver::env::text(ASYNC_ENV).as_deref().map(str::trim), Some("off"))
 }
 
+/// The pool's width: `PGRUST_GRAVITY_COMPILE_THREADS` (read once), else a quarter of the machine's threads, from the cost
+/// home's `COMPILE_POOL_THREADS` to four. One thread left a burst of first executions (a session opening many screens)
+/// queued behind each other's compiles, each interpreting its repeats until its turn; the pool's threads sleep when
+/// nothing waits.
+fn pool_threads() -> usize {
+    static N: pgsync::OnceLock<usize> = pgsync::OnceLock::new();
+    *N.get_or_init(|| {
+        gravity_driver::env::num::<usize>("PGRUST_GRAVITY_COMPILE_THREADS").filter(|&n| n != 0)
+            .unwrap_or_else(|| (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).clamp(COMPILE_POOL_THREADS, 4))
+    })
+}
+
 /// Return a non-owning handle to the queued or running compile. A refused job
 /// leaves the driver's synchronous fallback available on the next execution.
 pub(crate) fn submit(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, key: crate::cache::CodeKey) -> Weak<()> {
@@ -69,7 +81,7 @@ pub(crate) fn submit(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, 
 pub(crate) fn spare() -> bool {
     if !on() { return false; }
     let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    !q.stopped && q.jobs.is_empty() && q.running < COMPILE_POOL_THREADS
+    !q.stopped && q.jobs.is_empty() && q.running < pool_threads()
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -84,14 +96,14 @@ fn enqueue(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, key: crate
     let active = Arc::new(()); // alloc: Program
     let pending = Arc::downgrade(&active);
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if idle && (q.running >= COMPILE_POOL_THREADS || !q.jobs.is_empty()) {
+    if idle && (q.running >= pool_threads() || !q.jobs.is_empty()) {
         return Weak::new();
     }
     if !q.push(Job { program, entries, hold_ms, key, _active: active }, COMPILE_QUEUE_MAX) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return Weak::new();
     }
-    if q.threads < COMPILE_POOL_THREADS.min(q.running + q.jobs.len()) {
+    if q.threads < pool_threads().min(q.running + q.jobs.len()) {
         match pgsync::thread::Builder::new().name("gravity-tier0-compile".into()).spawn(pagegive::pinned(worker)) {
             Ok(_) => q.threads += 1,
             Err(_) if q.threads == 0 => {

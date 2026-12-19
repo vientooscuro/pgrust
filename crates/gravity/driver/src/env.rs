@@ -35,6 +35,12 @@ pub fn guc_num<T: core::str::FromStr>(name: &str) -> Option<T> {
     guc_installed().then(|| guc_seams::get_config_option_missing_ok::call(name).ok().flatten().and_then(|v| v.trim().parse::<T>().ok())).flatten()
 }
 
+/// An option's value as text, read at run time through the GUC seam; `None` when the seam is not installed or the option
+/// is missing.
+pub fn guc_text(name: &str) -> Option<String> {
+    guc_installed().then(|| guc_seams::get_config_option_missing_ok::call(name).ok().flatten().map(|v| v.to_string())).flatten() // alloc: Cold
+}
+
 /// pglserve (D4601): the serve-path cuts' switch, `PGRUST_GRAVITY_SERVE_LEAN` (default on; exactly `0` = the old paths:
 /// a hosted aggregate's 64 home shards made at its arena's start, a parallel run's census read every statement). Both
 /// paths give the same rows, errors and charges; only the instructions differ. Read once per process.

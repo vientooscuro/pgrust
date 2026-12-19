@@ -16,6 +16,9 @@ pub static KNOBS: &[Knob] = &[
         doc: "a code-cache miss whose pipelines are serial and each predict at most this many rows interprets its first execution and serial repeats within the cap while its asynchronous compile is pending; 0 = off (every miss compiles at once, as before); unset = the rows whose interpretation costs half the compile of the program's IR (a projection's lines counted on the rows its plan node emits)",
     },
     Knob { name: "PGRUST_GRAVITY_TIER0", kind: Kind::Env, default: "unset", doc: "force: every miss the interpreter can take is tier 0 whatever its rows (the agreement run); off: tier 0 off whatever the option says; fail: force, and every promotion's compile fails (fault injection: the code stays interpreted) (read once)" },
+    Knob { name: "PGRUST_GRAVITY_CODE_DISK", kind: Kind::Env, default: "2048 (MiB)", doc: "the persistent code cache (gravity_backend disk.rs): every compiled module's relocatable image filed under the data directory's pg_gravity_code, mapped instead of compiled by a later process of the same binary; off = none; a number = its budget in MiB (read once)" },
+    Knob { name: "PGRUST_GRAVITY_COMPILE_THREADS", kind: Kind::Env, default: "a quarter of the machine's threads, 1 to 4", doc: "the width of tier 0's compile pool (gravity_backend promote.rs) (read once)" },
+    Knob { name: "PGRUST_GRAVITY_TIERLOG", kind: Kind::Env, default: "unset", doc: "one stderr line per backend admission, tier settle and first pipeline call with the tier's inputs and choice (a measurement lever; read once)" },
     Knob { name: "PGRUST_GRAVITY_TIER0_HOLD_MS", kind: Kind::Env, default: "unset (no hold)", doc: "fault injection (D3811): the compile pool's compile of a module a tier-0 miss hands it holds the module's key this many ms (at most 60000, the cost home's TIER0_HOLD_MAX_MS) before it compiles, so the program's next execution waits for it as for a long compile; server start only (read once)" },
 ];
 

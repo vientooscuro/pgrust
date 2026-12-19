@@ -191,9 +191,14 @@ pub fn verify(ir: &gravity_ir::Program, carried: Option<u128>, funcs: &[Func], b
     tests::VERIFY_RUNS.with(|c| c.set(c.get() + 1));
     let scratch = m.context().new_child("GravityVerify");
     let m = scratch.mcx();
-    if let Err(e) = gravity_ir::verify::verify_in(ir, m) {
-        eprintln!("gravity lowerv4: IR verify failed: {e:?}");
-        crate::refuse!(node, Reason::Bug { payload: "the frame emitted IR that does not verify" });
+    // an IR whose module the persistent code cache holds was verified by the process of this binary that compiled it (the
+    // verdict is the IR's alone): only the cancel checks, which also read this lowering's bounded loops, run again
+    let filed = code.is_some_and(gravity_lower::code_filed) && !crate::inputs::verify_always();
+    if !filed {
+        if let Err(e) = gravity_ir::verify::verify_in(ir, m) {
+            eprintln!("gravity lowerv4: IR verify failed: {e:?}");
+            crate::refuse!(node, Reason::Bug { payload: "the frame emitted IR that does not verify" });
+        }
     }
     for (i, &f) in funcs.iter().enumerate() {
         check_interrupts(node);

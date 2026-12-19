@@ -12,6 +12,8 @@ pub use gravity_ir;
 pub use gravity_tpde;
 
 pub mod cache;
+#[cfg(not(target_family = "wasm"))]
+pub mod disk;
 pub mod dump;
 pub mod perfmap;
 pub mod promote;
@@ -482,6 +484,13 @@ pub fn mapped_cached_for_plan(
             return tiered_codes(program, entries, 0, u64::MAX, key, true);
         }
     }
+    // a module a process of this binary already compiled maps from the persistent cache: native code from the first run,
+    // whatever the rows (no interpreter, no pool job)
+    #[cfg(not(target_family = "wasm"))]
+    if tier0_env() == Tier0Env::Unset && tier0_hold_ms() == 0 && cache::budget_bytes() != 0 && disk_pays(program, rows) && disk::has(key) {
+        if tier_log() { eprintln!("TIERLOG path key={:x} disk", key.0 as u64); }
+        return compiled_keyed(key, program, entries);
+    }
     let cap = if derived { sited_cap(program, rows, sites).unwrap_or(cap) } else { cap };
     let mut split = None;
     let alternative = if derived && rows > cap {
@@ -693,9 +702,29 @@ fn own_scratch(c: &MemoryContext) {
     c.set_owner(cache::birth_owner());
 }
 
+/// Mapping a filed image (a file read, the relocation walk, the page protections: about `DISK_LOAD_NS`) beats
+/// interpreting the first execution only when the interpreter's extra over the statement's rows costs more; a statement of
+/// a few rows over a small program interprets as before and the compile pool maps the image beside it.
+#[cfg(not(target_family = "wasm"))]
+fn disk_pays(program: &Program, rows: u64) -> bool {
+    use gravity_program::cost::compile::{INTERP_ROW_FLOOR, INTERP_ROW_PER_LINE};
+    const DISK_LOAD_NS: f64 = 150_000.0;
+    rows == u64::MAX || (INTERP_ROW_PER_LINE.ns * ir_lines(program) as f64).max(INTERP_ROW_FLOOR.ns) * rows.max(1) as f64 > DISK_LOAD_NS
+}
+
+/// The TPDE compile of a module for the code cache, with the mapper's relocatable image when the persistent cache is on
+/// (`disk`: the cache files it under the module's key).
+#[cfg(not(target_family = "wasm"))]
+fn tpde_compile(ctx: &'static MemoryContext, program: &Program, tags: Option<&gravity_ir::JitTags>) -> PgResult<gravity_tpde::Compiled<'static>> {
+    match disk::on() {
+        true => gravity_tpde::compile_exporting(ctx.mcx(), program, own_scratch, tags),
+        false => gravity_tpde::compile_tagged(ctx.mcx(), program, own_scratch, tags),
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn compiled_all(program: &Program, entries: &[Func]) -> PgResult<(Vec<Code>, Outcome)> {
-    cache::get_or_compile_all(program, entries, |ctx| gravity_tpde::compile_owned(ctx.mcx(), program, own_scratch))
+    cache::get_or_compile_all(program, entries, |ctx| tpde_compile(ctx, program, None))
 }
 
 /// The compile pool's compile of a module (promote.rs `run`): `compiled_all`, with the key held `hold_ms` first inside its
@@ -707,7 +736,7 @@ pub(crate) fn pool_compiled_all(program: &Program, entries: &[Func], hold_ms: u6
         if hold_ms != 0 {
             pgsync::thread::sleep(std::time::Duration::from_millis(hold_ms));
         }
-        perfmap::with_tags(key.0, |tags| gravity_tpde::compile_tagged(ctx.mcx(), program, own_scratch, tags))
+        perfmap::with_tags(key.0, |tags| tpde_compile(ctx, program, tags))
     })
 }
 
@@ -719,7 +748,7 @@ pub(crate) fn pool_compiled_all(program: &Program, entries: &[Func], _hold_ms: u
 /// `compiled_all` under the program's key, taken once by the caller (`tiered_codes`).
 #[cfg(not(target_family = "wasm"))]
 fn compiled_keyed(key: cache::CodeKey, program: &Program, entries: &[Func]) -> PgResult<(Vec<Code>, Outcome)> {
-    cache::get_or_compile_keyed(key, program, entries, |ctx| perfmap::with_tags(key.0, |tags| gravity_tpde::compile_tagged(ctx.mcx(), program, own_scratch, tags)))
+    cache::get_or_compile_keyed(key, program, entries, |ctx| perfmap::with_tags(key.0, |tags| tpde_compile(ctx, program, tags)))
 }
 
 /// wasm32: one gravity_wasm module installed into the server's function table (`wasm`, lane wasmjit stage 2); TPDE is
