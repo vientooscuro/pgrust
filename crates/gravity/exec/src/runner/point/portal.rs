@@ -413,27 +413,35 @@ fn closed_result<'p>(p: &PlannedStmt<'p>, ps: &[ParamExternData]) -> Option<&'p 
         } else {
             // Only known, noncollatable ordering operators. A user-defined
             // sort support procedure may have work to do at initialization.
-            plain_sort(node)?;
+            plain_sort(node, false)?;
         }
         node = plan.lefttree?;
     }
     empty_columns(&limit.plan.targetlist)
 }
 
-fn plain_sort(node: types_nodes::Node<'_>) -> Option<()> {
+fn plain_sort(node: types_nodes::Node<'_>, extended: bool) -> Option<()> {
     let plan = node.as_plan()?;
-    let sort = node.as_sort()?;
+    let sort = if extended {
+        node.as_sort().or_else(|| node.as_incremental_sort().map(|s| &s.sort))?
+    } else {
+        node.as_sort()?
+    };
     let n = usize::try_from(sort.numCols).ok()?;
     if sort.gravity_rewrite.is_some() || n == 0 || sort.sortColIdx.len() != n || sort.sortOperators.len() != n
-        || sort.collations.len() != n || sort.nullsFirst.len() != n || sort.collations.iter().any(|&c| c != 0)
+        || sort.collations.len() != n || sort.nullsFirst.len() != n
     {
         return None;
     }
     let src = &plan.lefttree?.as_plan()?.targetlist;
-    for (&idx, &op) in sort.sortColIdx.iter().zip(sort.sortOperators) {
+    for ((&idx, &op), &collation) in sort.sortColIdx.iter().zip(sort.sortOperators).zip(sort.collations) {
         if idx <= 0 || idx as usize > src.len() { return None; }
         let te = src.nth(idx as usize - 1).as_target_entry()?;
         let typ = gravity_expr::nodes::func::expr_type(te.expr);
+        if extended && matches!((typ, op), (25 | 1043, 664 | 666)) && probe::plain_collation(collation) {
+            continue;
+        }
+        if collation != 0 { return None; }
         if !matches!((typ, op), (23, 97 | 521) | (20, 412 | 413) | (1082, 1095 | 1097) | (1114, 2062 | 2064) | (1184, 1322 | 1324)) {
             return None;
         }
@@ -497,7 +505,7 @@ fn outer_key(p: &'static PlannedStmt<'static>, ps: &[ParamExternData], cplan: Ca
         } else if let Some(r) = n.as_result() {
             if r.resconstantqual.is_some() { return None; }
         } else {
-            plain_sort(n)?;
+            plain_sort(n, true)?;
         }
         n = plan.lefttree?;
     };
@@ -506,11 +514,14 @@ fn outer_key(p: &'static PlannedStmt<'static>, ps: &[ParamExternData], cplan: Ca
         || !matches!(index.indexorderdir, 1 | -1) || !probe::params_fit(&index.indexqual, ps)
     { return None; }
     let key = probe::key_of(index.indexqual.nth(0))?;
-    if key.attno != 1 || key.opno != 96 || key.opfuncid != types_core::fmgr::F_INT4EQ { return None; }
+    if key.attno != 1 || index.indexqual.nth(0).node_tag() != types_nodes::NodeTag::T_OpExpr
+        || ((key.opno, key.opfuncid) != (96, types_core::fmgr::F_INT4EQ)
+            && probe::time_strategy(key.opno, key.opfuncid).is_none())
+    { return None; }
     for item in p.rtable.iter() {
         let r = item.as_range_tbl_entry()?;
         if !r.securityQuals.is_nil() || r.security_barrier || r.tablesample.is_some()
-            || !matches!(r.rtekind, RTEKind::RTE_RELATION | RTEKind::RTE_JOIN | RTEKind::RTE_SUBQUERY | RTEKind::RTE_RESULT)
+            || !matches!(r.rtekind, RTEKind::RTE_RELATION | RTEKind::RTE_JOIN | RTEKind::RTE_SUBQUERY | RTEKind::RTE_RESULT | RTEKind::RTE_GROUP)
             || r.rtekind == RTEKind::RTE_RELATION && r.relkind != types_rel::RELKIND_RELATION
         { return None; }
     }
@@ -530,22 +541,46 @@ fn outer_absent<'m>(
     let heap = table::table_open(mcx, s.relid, NoLock)?;
     let index = indexam::index_open(mcx, s.scan.indexid, select::index_lockmode(s))?;
     if super::rel::table_refusal(&heap).is_some() || !super::rel::index_of(&heap, &index)
-        || !probe::ssi_index(&heap, &index, s.scan) || index.rd_rel.relam != types_core::BTREE_AM_OID
+        || index.rd_rel.relam != types_core::BTREE_AM_OID
         || !index.rd_index.as_ref().is_some_and(|f| f.indisvalid && f.indisready && !f.indcheckxmin
-            && !f.has_indpred && f.indexprs_src.is_none())
+            && f.indimmediate && f.indexprs_src.is_none())
     { return Ok(false); }
-    let Some((value, null)) = probe::key_of(s.scan.indexqual.nth(0)).and_then(|k| k.value.get(ps)) else {
+    let filter = small::filtered(&s.scan.scan, s.relid, 1)
+        .and_then(|f| f.bound_key(&heap, ps).map(|k| (i32::from(f.attno), k)));
+    let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
+    ops[0] = if probe::ssi_index(&heap, &index, s.scan)
+        && index.rd_index.as_ref().is_some_and(|f| !f.has_indpred)
+    {
+        (probe::BT_EQUAL, types_core::INT4OID)
+    } else if let Some(op) = filter.and_then(|_| probe::time_range(&heap, &index, s.scan)) {
+        op
+    } else {
         return Ok(false);
     };
     // Check the entire statement, including expressions and subplans
     // that a miss will never execute.
     super::super::start_gates::plan_gates(pstmt, None)?;
-    let mut scan = probe::Scan::begin_join_i32(mcx, &heap, &index)?;
-    let found = if null { scan.seek_null_join_i32(mcx) } else { scan.seek_join_i32(mcx, value.as_i32()) };
+    let mut scan = probe::Scan::begin(mcx, &heap, &index, &s.scan.indexqual, ps, &ops, snapmgr::GetActiveSnapshot())?;
+    let absent = (|| -> PgResult<bool> {
+        let direction = if s.scan.indexorderdir > 0 { ScanDirection::ForwardScanDirection } else { ScanDirection::BackwardScanDirection };
+        scan.rescan()?;
+        let mut found = scan.next_in(mcx, direction)?;
+        let Some((attno, key)) = filter else { return Ok(!found); };
+        // Only a fully exhausted scan proves absence. Bound the extra
+        // work on a hit or an unexpectedly large range.
+        for _ in 0..64 {
+            if !found { return Ok(true); }
+            let mut isnull = false;
+            let v = exectuples::slot_getattr(&mut scan.slot, attno, &mut isnull);
+            if !isnull && v.as_i32() == key { return Ok(false); }
+            found = scan.next_in(mcx, direction)?;
+        }
+        Ok(!found)
+    })();
     let ended = scan.end(mcx);
-    let found = found?;
+    let absent = absent?;
     ended?;
-    Ok(!found)
+    Ok(absent)
 }
 
 fn open_empty<'m>(mcx: Mcx<'m>, pstmt: &PlannedStmt<'_>, tlist: &NodeList<'_>) -> PgResult<Bound<'m>> {

@@ -189,6 +189,47 @@ pub(super) fn int4_prefix(heap: &Relation<'_>, index: &Relation<'_>, s: &types_n
     true
 }
 
+pub(super) fn time_strategy(op: Oid, func: Oid) -> Option<i32> {
+    match (op, func) {
+        (1322, 1154) => Some(1), // <
+        (1323, 1155) => Some(2), // <=
+        (1325, 1156) => Some(4), // >=
+        (1324, 1157) => Some(5), // >
+        _ => None,
+    }
+}
+
+// The planner has selected this exact range on this index. In particular,
+// a partial index needs no extra predicate on rows outside the index.
+pub(super) fn time_range(
+    heap: &Relation<'_>, index: &Relation<'_>, scan: &types_nodes::plannodes::IndexScan<'_>,
+) -> Option<(i32, Oid)> {
+    use types_core::catalog::{RELPERSISTENCE_PERMANENT, TIMESTAMPTZOID};
+    const DATETIME_OPS: Oid = 434;
+    let f = index.rd_index.as_ref()?;
+    let col = f.indkey0();
+    if heap.rd_rel.relkind != types_rel::RELKIND_RELATION || heap.rd_rel.relpersistence != RELPERSISTENCE_PERMANENT
+        || index.rd_opfamily.first() != Some(&DATETIME_OPS) || index.rd_opcintype.first() != Some(&TIMESTAMPTZOID)
+        || f.indnkeyatts != 1 || col <= 0 || !heap.rd_att.attrs.get(col as usize - 1).is_some_and(|a| {
+            !a.attisdropped && a.atttypid == TIMESTAMPTZOID && a.attbyval && a.attlen == 8
+        })
+    { return None; }
+    let mut bound = None;
+    for (keys, varno, attno) in [(&scan.indexqual, INDEX_VAR, 1), (&scan.indexqualorig, scan.scan.scanrelid as i32, col)] {
+        if keys.len() != 1 || keys.nth(0).node_tag() != types_nodes::NodeTag::T_OpExpr { return None; }
+        let op = keys.nth(0).as_op_expr()?;
+        if op.inputcollid != 0 || op.opretset || op.opresulttype != types_core::BOOLOID || op.args.len() != 2
+            || !op.args.nth(0).as_var().is_some_and(|v| {
+                v.varno == varno && v.varattno == attno && v.varlevelsup == 0 && v.vartype == TIMESTAMPTZOID
+            }) || gravity_expr::nodes::func::expr_type(op.args.nth(1)) != TIMESTAMPTZOID
+        { return None; }
+        let strategy = time_strategy(op.opno, op.opfuncid)?;
+        if bound.is_some_and(|s| s != strategy) { return None; }
+        bound = Some(strategy);
+    }
+    Some((bound?, TIMESTAMPTZOID))
+}
+
 /// Every key of `indexqual` (`index_refusal` passed it for the plan) has a value in `params` of the type the plan was made
 /// for (`Value::get`): a kept probe's per-portal half of `index_refusal`'s "parameter" test (pkeep.rs).
 pub(super) fn params_fit(indexqual: &NodeList<'_>, params: &[ParamExternData]) -> bool {
@@ -210,7 +251,7 @@ pub(super) fn key_gates(indexqual: &NodeList<'_>) -> PgResult<()> {
 }
 
 /// No collation, the database default, C or POSIX.
-fn plain_collation(c: Oid) -> bool {
+pub(super) fn plain_collation(c: Oid) -> bool {
     const DEFAULT_COLLATION_OID: Oid = 100;
     const C_COLLATION_OID: Oid = 950;
     const POSIX_COLLATION_OID: Oid = 951;
