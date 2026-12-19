@@ -71,7 +71,7 @@ impl ProgramBuilder {
         let Scratch { consts, marks } = &mut self.scratch;
         consts.clear();
         marks.clear();
-        let mut fb = FunctionBuilder { func: f, host_fns, tagged, jit, mint, current: None, consts, marks, pushed: 0, filled: 0 };
+        let mut fb = FunctionBuilder { func: f, host_fns, tagged, jit, mint, current: None, consts, marks, pushed: 0, filled: 0, block_consts: (None, 0, [(Type::I64, 0, Value(0)); BLOCK_CONSTS]) };
         let params = fb.mint.vec_from(&fb.func.params);
         let entry = fb.create_block(&params);
         fb.func.entry = entry;
@@ -136,6 +136,21 @@ pub struct FunctionBuilder<'a> {
     /// Instructions pushed and blocks that have one, for a block's first reservation (`push`).
     pushed: u32,
     filled: u32,
+    /// The constants the current block already defines (`const_raw` hands one back instead of defining it again): the
+    /// block they are in and the last `BLOCK_CONSTS` of them. A definition earlier in the same block dominates every later
+    /// use in it, so the reuse is always well formed; it is never carried to another block (a backend keeps a constant in
+    /// a register from its definition on).
+    block_consts: (Option<Block>, u8, [(Type, u64, Value); BLOCK_CONSTS]),
+}
+
+const BLOCK_CONSTS: usize = 16;
+
+/// Whether `const_raw` reuses a block's constants (on unless the process turned it off: a measurement lever).
+static CONST_REUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Turns the per-block constant reuse on or off for programs built from here on.
+pub fn set_const_reuse(on: bool) {
+    CONST_REUSE.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// D3698: which blocks / values each of the function's hint lists holds, so a mark tests membership in one read: a scan
@@ -417,7 +432,21 @@ impl<'a> FunctionBuilder<'a> {
     // -- constants -----------------------------------------------------------
 
     pub fn const_raw(&mut self, ty: Type, bits: u64) -> Value {
+        let reuse = CONST_REUSE.load(core::sync::atomic::Ordering::Relaxed);
+        if reuse {
+            let (block, n, held) = &mut self.block_consts;
+            if *block != self.current {
+                (*block, *n) = (self.current, 0);
+            } else if let Some(&(_, _, v)) = held[..usize::from(*n).min(BLOCK_CONSTS)].iter().find(|c| c.0 == ty && c.1 == bits) {
+                return v;
+            }
+        }
         let v = self.push_val(ty, Op::Const { ty, bits });
+        if reuse {
+            let (_, n, held) = &mut self.block_consts;
+            held[usize::from(*n) % BLOCK_CONSTS] = (ty, bits, v);
+            *n = if usize::from(*n) + 1 >= 2 * BLOCK_CONSTS { BLOCK_CONSTS as u8 } else { *n + 1 };
+        }
         if self.consts.len() <= v.index() {
             self.consts.resize(v.index() + 1, None);
         }

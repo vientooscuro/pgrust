@@ -1794,6 +1794,15 @@ const _: () = assert!(limits::PARAM_WORDS == 32768, "PAST_WORDS names the bound"
 /// The miss path: the lowering, the backend, the template, the program filed under the key with its recipes (one relation open per site here, none on a hit).
 #[allow(clippy::too_many_arguments)]
 fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &PipelineGraph<'static>, facts: &RelcacheFacts, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>, key: ContentKey, nodes: &[Node<'static>], t: &mut Timing, plan_deps: Option<&gravity_deps::Deps>, shared: Option<u128>, salt: Option<ContentKey>, params: ParamListHandle) -> PgResult<Result<Filed, Refused>> {
+    {
+        // `PGRUST_GRAVITY_CONST_REUSE=off` (read once): every constant defined anew, as before the builder reused a block's
+        static LEVER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        LEVER.get_or_init(|| {
+            if gravity_driver::env::text("PGRUST_GRAVITY_CONST_REUSE").as_deref().map(str::trim) == Some("off") {
+                gravity_backend::gravity_ir::builder::set_const_reuse(false);
+            }
+        });
+    }
     let t0 = Instant::now();
     // C3: what this lowering reads from the catalog (gravity_deps: the caches note each read while it is armed)
     let recording = gravity_deps::Recording::start();
