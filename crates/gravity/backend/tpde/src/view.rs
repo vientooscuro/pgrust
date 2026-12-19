@@ -128,9 +128,9 @@ pub struct FnView<'s> {
     pub pass_ns: [u64; 19],
     /// Per value (allocas after the real values): the operand slots and
     /// edge arguments naming it, exact at every moment (`set_operands`
-    /// keeps it). The passes' use counts through the rename map and their
-    /// definition tables are snapshots of it (`uses_snapshot`,
-    /// `defs_snapshot`) in storage reused across builds.
+    /// keeps it). Use counts follow the rename map at each snapshot.
+    /// After dead-code elimination the SSA definition table is stable.
+    /// A fusion can retire a definition, never replace its producer.
     pub direct_uses: PgVec<'s, u32>,
     uses: PgVec<'s, u32>,
     def_inst: PgVec<'s, u32>,
@@ -753,7 +753,15 @@ impl<'s> FnView<'s> {
             });
         }
         marks[1] = pass_end();
-        view.term_const = const_terms(func, m);
+        refill(&mut view.const_of, func.values.len() + view.num_slots as usize, None);
+        for b in &func.blocks {
+            for i in &b.insts {
+                if let (Some(r), Op::Const { ty, bits }) = (i.result, &i.op) {
+                    view.const_of[r.index()] = Some((*ty, *bits));
+                }
+            }
+        }
+        view.term_const = const_terms(func, &view.const_of, m);
         // The natural loops first: an edge into a loop header from outside
         // its body is split below (a preheader).
         view.loop_bodies(func);
@@ -858,15 +866,7 @@ impl<'s> FnView<'s> {
         marks[5] = pass_end();
         refill(&mut view.fused, view.insts.len(), false);
         resize_with_in(&mut view.term_fuse, nb, || None);
-        refill(&mut view.const_of, func.values.len() + view.num_slots as usize, None);
         refill(&mut view.const_fused, func.values.len() + view.num_slots as usize, false);
-        for b in &func.blocks {
-            for i in &b.insts {
-                if let (Some(r), Op::Const { ty, bits }) = (i.result, &i.op) {
-                    view.const_of[r.index()] = Some((*ty, *bits));
-                }
-            }
-        }
         marks[6] = pass_end();
         view.propagate_copies(func, rules);
         marks[7] = pass_end();
@@ -917,7 +917,6 @@ impl<'s> FnView<'s> {
         let nv = func.values.len();
         let total = nv + self.num_slots as usize;
         refill(&mut self.phi_reuse, total, u32::MAX);
-        let def_inst = self.defs_snapshot(true);
         let rn = |v: usize| self.rename.get(v).map_or(v, |r| *r as usize);
         // Only edge arguments can share a phi register. Until the
         // region walk writes its answers, phi_reuse can index this
@@ -929,7 +928,7 @@ impl<'s> FnView<'s> {
                 let split = self.blocks[bi].succs.get(ei) != Some(&e.target.0);
                 for (i, a) in e.args.iter().enumerate() {
                     let v = rn(a.index());
-                    if v >= nv || def_inst[v] == u32::MAX { continue; }
+                    if v >= nv || self.live_def(v) == u32::MAX { continue; }
                     let k = &mut self.phi_reuse[v];
                     if *k == u32::MAX {
                         *k = incoming.len() as u32;
@@ -965,7 +964,7 @@ impl<'s> FnView<'s> {
             if target == u32::MAX || rn(r) != r || func.values[r].is_float() {
                 continue;
             }
-            let d = def_inst[r];
+            let d = self.def_inst[r];
             let VInst::Op { block, idx } = self.insts[d as usize] else { continue };
             let inst = &func.blocks[block as usize].insts[idx as usize];
             // Result written after the last operand read (one instruction,
@@ -1080,7 +1079,6 @@ impl<'s> FnView<'s> {
             // its own source chain and looks up readers by phi ID.
             cands.retain(|c| info[c.value as usize].def != u32::MAX);
             if cands.is_empty() {
-                self.def_inst = def_inst;
                 return;
             }
             cands.sort_unstable();
@@ -1167,7 +1165,6 @@ impl<'s> FnView<'s> {
                 g = end;
             }
         }
-        self.def_inst = def_inst;
     }
 
     /// Phi forwarding: a block `J` whose terminator is an unconditional
@@ -1717,14 +1714,13 @@ impl<'s> FnView<'s> {
         self.rename = rename;
     }
 
-    /// `direct_uses` from the instructions' current operand ranges and the
-    /// edge arguments (built once; `set_operands` keeps it exact).
+    /// Count once in the initial dense arena, then maintain in `set_operands`.
     fn build_direct_uses(&mut self, func: &Function) {
         refill(&mut self.direct_uses, self.num_values as usize + self.num_slots as usize, 0);
-        for i in 0..self.insts.len() as u32 {
-            for k in self.ops_begin[i as usize]..self.ops_end[i as usize] {
-                self.direct_uses[self.operands[k as usize] as usize] += 1;
-            }
+        // Before the first set_operands every slot belongs to exactly
+        // one instruction, including repeated reads of the same value.
+        for &v in &self.operands {
+            self.direct_uses[v as usize] += 1;
         }
         for b in &func.blocks {
             for e in b.term.edges() {
@@ -1747,25 +1743,33 @@ impl<'s> FnView<'s> {
         uses
     }
 
-    /// Defining instruction per value (`u32::MAX`: a parameter, or none),
-    /// as of now; `live_only` leaves fused instructions out. Taken and
-    /// put back like `uses_snapshot`.
-    fn defs_snapshot(&mut self, live_only: bool) -> PgVec<'s, u32> {
+    /// The live producer per SSA value before dead-code elimination.
+    /// Parameters and removed results have no producer.
+    fn defs_snapshot(&mut self) -> PgVec<'s, u32> {
         let mut def_inst = core::mem::replace(&mut self.def_inst, PgVec::new_in(self.mcx));
         refill(&mut def_inst, self.num_values as usize + self.num_slots as usize, u32::MAX);
         for (i, &r) in self.results.iter().enumerate() {
-            if r != u32::MAX && !(live_only && self.fused[i]) {
+            if r != u32::MAX && !self.fused[i] {
                 def_inst[r as usize] = i as u32;
             }
         }
         def_inst
     }
 
+    /// From dead-code elimination onward each removed result also
+    /// belongs to a fused instruction. One lookup filters the original
+    /// table without rebuilding it at every fusion pass.
+    #[inline]
+    fn live_def(&self, v: usize) -> u32 {
+        let d = self.def_inst[v];
+        if d != u32::MAX && self.fused[d as usize] { u32::MAX } else { d }
+    }
+
     /// Remove pure instructions after their last use disappears. Edge
     /// arguments count as uses, as do operands renamed to another value.
     fn eliminate_dead(&mut self, func: &Function) {
         let mut uses = self.uses_snapshot();
-        let defs = self.defs_snapshot(true);
+        let defs = self.defs_snapshot();
         let mut work = PgVec::new_in(self.mcx);
         for (v, &i) in defs.iter().enumerate() {
             if i != u32::MAX && uses[v] == 0 {
@@ -2107,7 +2111,6 @@ impl<'s> FnView<'s> {
         // Folding constants marks instructions but changes no operands
         // or aliases. The preceding pass already counted their uses.
         let uses = core::mem::replace(&mut self.uses, PgVec::new_in(self.mcx));
-        let def_inst = self.defs_snapshot(true);
         let rn = |v: usize| self.rename.get(v).map_or(v, |r| *r as usize);
         let nv = func.values.len();
         let mut self_ext: PgVec<(u32, u32)> = PgVec::new_in(m);
@@ -2123,10 +2126,10 @@ impl<'s> FnView<'s> {
             match inst.op {
                 Op::Icmp { cond: IntCond::Eq | IntCond::Ne, a, b } if rules.self_ext_cmp() => {
                     let (a, b) = (rn(a.index()), rn(b.index()));
-                    if a >= nv || b >= nv || uses[b] != 1 || def_inst[b] == u32::MAX {
+                    if a >= nv || b >= nv || uses[b] != 1 || self.live_def(b) == u32::MAX {
                         continue;
                     }
-                    let db = def_inst[b];
+                    let db = self.def_inst[b];
                     let VInst::Op { block: tb, idx: tidx } = self.insts[db as usize] else { continue };
                     let Op::Conv { op: ConvOp::Trunc, to, a: src } = func.blocks[tb as usize].insts[tidx as usize].op else { continue };
                     if rn(src.index()) != a || !matches!(to, Type::I8 | Type::I16 | Type::I32) || !matches!(func.values[a], Type::I64) {
@@ -2140,10 +2143,10 @@ impl<'s> FnView<'s> {
                     // one `sbfx` for the shift, the move and the extension.
                     let s = rn(s.index());
                     let w = to.bytes() * 8;
-                    if s >= nv || w >= 64 || uses[s] != 1 || def_inst[s] == u32::MAX {
+                    if s >= nv || w >= 64 || uses[s] != 1 || self.live_def(s) == u32::MAX {
                         continue;
                     }
-                    let ds = def_inst[s];
+                    let ds = self.def_inst[s];
                     let VInst::Op { block: sb, idx: sidx } = self.insts[ds as usize] else { continue };
                     let Op::IntBin { op: IntBinOp::Ushr, a: x, b: k } = func.blocks[sb as usize].insts[sidx as usize].op else { continue };
                     let Some((kt, kb)) = self.const_of[k.index()] else { continue };
@@ -2161,10 +2164,10 @@ impl<'s> FnView<'s> {
                     let candidates: &[(Value, Value)] = if op == IntBinOp::Sub { &[(b, a)] } else { &[(b, a), (a, b)] };
                     for &(c, other) in candidates {
                         let c = rn(c.index());
-                        if c >= nv || uses[c] != 1 || def_inst[c] == u32::MAX {
+                        if c >= nv || uses[c] != 1 || self.live_def(c) == u32::MAX {
                             continue;
                         }
-                        let dc = def_inst[c];
+                        let dc = self.def_inst[c];
                         let VInst::Op { block: sb, idx: sidx } = self.insts[dc as usize] else { continue };
                         let Op::IntBin { op: IntBinOp::Shl, a: x, b: k } = func.blocks[sb as usize].insts[sidx as usize].op else { continue };
                         let Some((kt, kb)) = self.const_of[k.index()] else { continue };
@@ -2199,7 +2202,6 @@ impl<'s> FnView<'s> {
             self.results[d as usize] = u32::MAX;
         }
         self.uses = uses;
-        self.def_inst = def_inst;
     }
 
     /// Narrow moves that cost nothing in the register convention:
@@ -2212,7 +2214,6 @@ impl<'s> FnView<'s> {
     ///   (`load_zext`; `ldr w` / `movzx`) and the `zext` is renamed to it.
     fn fuse_narrow_moves(&mut self, func: &Function) {
         let uses = self.uses_snapshot();
-        let def_inst = self.defs_snapshot(true);
         let nv = func.values.len();
         let total = nv + self.num_slots as usize;
         refill(&mut self.load_zext, self.insts.len(), false);
@@ -2257,10 +2258,12 @@ impl<'s> FnView<'s> {
                 }
                 Op::Conv { op: ConvOp::Zext, to: Type::I64, a } => {
                     let a = self.rename[a.index()] as usize;
-                    if a >= nv || self.rename[r] as usize != r || uses[a] != 1 || def_inst[a] == u32::MAX || !matches!(func.values[a], Type::I8 | Type::I16 | Type::I32) {
+                    if a >= nv || self.rename[r] as usize != r || uses[a] != 1 || self.live_def(a) == u32::MAX || !matches!(func.values[a], Type::I8 | Type::I16 | Type::I32) {
                         continue;
                     }
-                    let li = def_inst[a];
+                    // This pass only removes conversions. A surviving
+                    // load is also a live definition at pass entry.
+                    let li = self.def_inst[a];
                     let VInst::Op { block: lb, idx: lidx } = self.insts[li as usize] else { continue };
                     if !matches!(func.blocks[lb as usize].insts[lidx as usize].op, Op::Load { .. }) {
                         continue;
@@ -2285,7 +2288,6 @@ impl<'s> FnView<'s> {
             self.rename[v] = t;
         }
         self.uses = uses;
-        self.def_inst = def_inst;
     }
 
     /// Store pairs (`ImmRules::store_pairs`, AArch64): two stores to
@@ -2310,7 +2312,6 @@ impl<'s> FnView<'s> {
         let rn = |v: usize| rename.get(v).map_or(v, |r| *r as usize);
         let nv = func.values.len();
         let is_zero = |this: &Self, v: Value| -> bool { v.index() < nv && this.const_fused[v.index()] && this.const_of[v.index()].is_some_and(|(t, b)| !t.is_float() && const_canon(t, b) == 0) };
-        let def_inst = self.defs_snapshot(false);
         for bi in 0..self.blocks.len() {
             let (begin, end) = (self.blocks[bi].inst_begin, self.blocks[bi].inst_end);
             // Effective (type, offset) of every live store of the block, as
@@ -2376,7 +2377,12 @@ impl<'s> FnView<'s> {
                     let pairable = matches!(ty, Type::I64 | Type::Ptr) && offset % 8 == 0 && (-512..=504).contains(&offset);
                     // The second value must be available at the first store.
                     let v2r = rn(v2.index());
-                    let v2_ready = z2 || v2r >= nv || def_inst[v2r] == u32::MAX || def_inst[v2r] < i;
+                    // Even a fused producer still counts until its
+                    // result is removed (the unfiltered definition).
+                    let v2_ready = z2 || v2r >= nv || {
+                        let d = self.def_inst[v2r];
+                        d == u32::MAX || d < i || self.results[d as usize] == u32::MAX
+                    };
                     if both_zero && size < 8 && offset % (2 * size as i64) == 0 {
                         let wide = match ty {
                             Type::I8 => Type::I16,
@@ -2402,7 +2408,6 @@ impl<'s> FnView<'s> {
             }
         }
         self.rename = rename;
-        self.def_inst = def_inst;
     }
 
     /// Address folds (`ImmRules::address_folds`, AArch64):
@@ -2420,7 +2425,6 @@ impl<'s> FnView<'s> {
             return;
         }
         let uses = self.uses_snapshot();
-        let def_inst = self.defs_snapshot(true);
         let m = self.mcx;
         let nv = func.values.len();
         let rename = core::mem::replace(&mut self.rename, PgVec::new_in(m));
@@ -2446,8 +2450,16 @@ impl<'s> FnView<'s> {
             match op_of(self, ii) {
                 Some(Op::IntBin { op: IntBinOp::Shl, .. }) => shifts.push_hot(ii),
                 Some(Op::PtrAdd { .. }) => pointers.push_hot(ii),
-                Some(Op::Load { .. } | Op::LoadZext { .. }) => {
-                    loads.push_hot(ii);
+                Some(Op::Load { ptr, .. } | Op::LoadZext { ptr, .. }) => {
+                    // Retain the definition from before any address
+                    // folds. The multi-user fold can retire it first.
+                    let p = rn(ptr.index());
+                    if p < nv && uses[p] == 1 {
+                        let pa = self.live_def(p);
+                        if pa != u32::MAX {
+                            loads.push_hot((ii, pa));
+                        }
+                    }
                     continue;
                 }
                 _ => continue,
@@ -2616,7 +2628,7 @@ impl<'s> FnView<'s> {
             self.ptr_add_override.remove(&pa);
         }
         // (2) ptr_add into its only load.
-        for ii in loads {
+        for (ii, pa) in loads {
             if self.fused[ii as usize] {
                 continue;
             }
@@ -2628,10 +2640,6 @@ impl<'s> FnView<'s> {
                 continue;
             }
             let p = rn(ptr.index());
-            if p >= nv || uses[p] != 1 || def_inst[p] == u32::MAX {
-                continue;
-            }
-            let pa = def_inst[p];
             let (base, index, scale, off_p) = match self.ptr_add_override.get(&pa) {
                 Some(&(i, sc, off)) => match op_of(self, pa) {
                     Some(&Op::PtrAdd { base, .. }) => (rn(base.index()) as u32, i, sc, off),
@@ -2674,7 +2682,6 @@ impl<'s> FnView<'s> {
         }
         self.uses = uses;
         self.rename = rename;
-        self.def_inst = def_inst;
     }
 
     /// Flag reuse (`ImmRules::flag_reuse`, AArch64): an `Icmp` producing a
@@ -3470,39 +3477,32 @@ impl<'s> FnView<'s> {
     }
 }
 
-/// Canonical (sign-extended) value of a constant.
-/// Per block, the edge a `CondBr` always takes: its condition a `Const`, or
-/// an `Icmp` of this block over two `Const`s read by nothing else (the
-/// lowerer's raise test on a lane whose error word is the constant zero:
-/// `icmp ne 0 0` → the raise never taken). The compare and the other edge
-/// leave the view: no compare, no branch, the dead block never laid out.
-fn const_terms<'s>(func: &Function, m: Mcx<'s>) -> PgVec<'s, Option<usize>> {
-    let nv = func.values.len();
-    let mut consts: PgVec<Option<(Type, u64)>> = filled_in(m, None, nv);
-    let mut uses = filled_in(m, 0u32, nv);
-    let mut ops: PgVec<u32> = reserved_in(4, m);
+/// Uses before dropping a constant comparison and its dead edge.
+/// Count repeated arguments on both edges, even to the same target.
+#[cold]
+fn original_uses<'s>(func: &Function, m: Mcx<'s>) -> PgVec<'s, u32> {
+    let mut uses = filled_in(m, 0u32, func.values.len());
     for b in &func.blocks {
         for i in &b.insts {
-            if let (Some(r), Op::Const { ty, bits }) = (i.result, &i.op) {
-                consts[r.index()] = Some((*ty, *bits));
-            }
-            op_operands_into(&i.op, &mut ops);
-            for &v in &ops {
-                uses[v as usize] += 1;
-            }
+            i.op.for_each_operand(|v| uses[v.index()] += 1);
         }
         for e in b.term.edges() {
             for a in &e.args {
                 uses[a.index()] += 1;
             }
         }
-        match &b.term {
-            Terminator::CondBr { cond, .. } => uses[cond.index()] += 1,
-            Terminator::Switch { value, .. } => uses[value.index()] += 1,
-            Terminator::Return(vs) => vs.iter().for_each(|v| uses[v.index()] += 1),
-            _ => {}
-        }
+        b.term.for_each_operand(|v| uses[v.index()] += 1);
     }
+    uses
+}
+
+/// Per block, the edge a `CondBr` always takes: its condition a `Const`, or
+/// an `Icmp` of this block over two `Const`s read by nothing else (the
+/// lowerer's raise test on a lane whose error word is the constant zero:
+/// `icmp ne 0 0` → the raise never taken). The compare and the other edge
+/// leave the view: no compare, no branch, the dead block never laid out.
+fn const_terms<'s>(func: &Function, consts: &[Option<(Type, u64)>], m: Mcx<'s>) -> PgVec<'s, Option<usize>> {
+    let mut uses = None;
     let taken = |t: bool| Some(usize::from(!t));
     func.blocks
         .iter()
@@ -3511,12 +3511,14 @@ fn const_terms<'s>(func: &Function, m: Mcx<'s>) -> PgVec<'s, Option<usize>> {
             if let Some((_, bits)) = consts[cond.index()] {
                 return taken(bits & 1 != 0);
             }
-            if uses[cond.index()] != 1 {
-                return None;
-            }
             let Op::Icmp { cond: c, a, b: rhs } = &b.insts.iter().rev().find(|i| i.result == Some(*cond))?.op else { return None };
             let (ta, x) = consts[a.index()]?;
             let (tb, y) = consts[rhs.index()]?;
+            // Pre-folding normally eliminates these comparisons. The
+            // single-use check is needed only if one actually survives.
+            if uses.get_or_insert_with(|| original_uses(func, m))[cond.index()] != 1 {
+                return None;
+            }
             let (x, y) = (const_canon(ta, x), const_canon(tb, y));
             let (ux, uy) = (x as u64, y as u64);
             taken(match c {
@@ -3535,6 +3537,7 @@ fn const_terms<'s>(func: &Function, m: Mcx<'s>) -> PgVec<'s, Option<usize>> {
         .collect_hot(m)
 }
 
+/// Canonical (sign-extended) value of a constant.
 pub fn const_canon(ty: Type, bits: u64) -> i64 {
     match ty {
         Type::Bool => (bits & 1) as i64,

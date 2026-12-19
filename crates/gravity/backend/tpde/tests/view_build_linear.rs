@@ -197,3 +197,49 @@ fn phi_last_reader_distinguishes_definition_late_operand_and_parallel_copy() {
         assert_eq!(view.phi_reuse[candidate.index()], expected, "case {case}");
     }
 }
+
+
+#[test]
+fn branch_constants_and_use_counts_survive_rebuilds() {
+    let ctx = mcx::MemoryContext::new("branch constants and uses");
+    let mut view = FnView::new_in(ctx.mcx());
+    for case in [0, 1, 2, 3, 4, 0] {
+        let mut pb = ProgramBuilder::new();
+        let f = pb.declare_func("branch", &[Type::Bool, Type::I8], &[Type::Bool]);
+        let mut fb = pb.define(f);
+        let [flag, input]: [Value; 2] = fb.params().try_into().unwrap();
+        let join = fb.create_block(&[Type::Bool]);
+        let literal = fb.const_raw(Type::I8, 255);
+        let zero = fb.iconst(Type::I8, 0);
+        let arg = if case == 4 { input } else { literal };
+        let cmp = fb.icmp(if case == 1 { IntCond::Ult } else { IntCond::Slt }, arg, zero);
+        // A second read on the otherwise dead edge prevents dropping
+        // the comparison, even when the two targets are identical.
+        let other = if case == 2 { cmp } else { flag };
+        fb.cond_br(cmp, (join, &[flag]), (join, &[other]));
+        fb.switch_to(join);
+        let returned = fb.block_params(join)[0];
+        fb.ret(&[returned]);
+        let mut p = pb.finish();
+        let func = &mut p.funcs[f.index()];
+        if case == 3 {
+            // Model the pre-folded IR, retaining its original terminator.
+            let inst = func.blocks[0].insts.iter_mut().find(|i| i.result == Some(cmp)).unwrap();
+            inst.op = Op::Const { ty: Type::Bool, bits: 0 };
+        }
+        view.rebuild(func, &NoImm);
+        let taken = match case { 0 => Some(0), 1 | 3 => Some(1), _ => None };
+        assert_eq!(view.term_const[0], taken, "case {case}");
+        assert_eq!(view.const_of[cmp.index()], (case == 3).then_some((Type::Bool, 0)));
+        let mut counted = vec![0u32; view.direct_uses.len()];
+        for i in 0..view.insts.len() as u32 {
+            for &v in view.inst_operands(i) { counted[v as usize] += 1; }
+        }
+        for b in &func.blocks {
+            for e in b.term.edges() {
+                for v in &e.args { counted[v.index()] += 1; }
+            }
+        }
+        assert_eq!(&view.direct_uses[..], &counted[..], "case {case}");
+    }
+}
