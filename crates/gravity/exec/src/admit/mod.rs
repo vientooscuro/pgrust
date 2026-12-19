@@ -128,6 +128,7 @@ pub type Bind = fn(&RecipeTpl, &mut HostRegistry, &BindCx<'_>, &mut KeyExprs) ->
 const RUNGS: &[(&[Admit], &[Bind])] = crate::ops::RUNGS;
 pub mod entry;
 pub mod explain;
+pub mod front_tier;
 mod gates;
 pub mod kept;
 pub mod lean;
@@ -1250,6 +1251,9 @@ struct Timing {
     ir_bytes: usize,
     /// D4786: the program is filed (or was found) under the key salted with its class-keyed lists' bytes (`list_salted`).
     salted: bool,
+    /// A front hit whose variant, program and recipes another backend published (`front_tier`): this backend's first
+    /// execution of the shape, with no decompose (the report's `hit shared front`, the phases line's `front=2`).
+    wide: bool,
 }
 
 /// The per-backend memos by content key (templates, recipes, refusals) are cleared when full (C3 S4b: a filing whose recorded dependencies moved stays until its key is filed again or the memo is cleared).
@@ -1410,31 +1414,44 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     // state, records nothing; a miss walks again under `reads` below.
     let empty = gravity_decompose::ops::empty_page(pstmt);
     let front = if empty || is_instrumented() || is_publishing() || crate::inputs::knobs::seam::facts_on() || plan_order { None } else { crate::inputs::front::walk(arena, pstmt, None).map(|f| reader_front(f, unsalted)) };
-    if let Some((key, nodes, est, shift)) = front.as_ref().and_then(|f| crate::inputs::front::hit_est(f, arena, Some(mcx))) {
-        // a program's literal guards (lower key.rs `lit_decide`) decide on this statement's literals here: the front key
-        // holds a by-value literal as a word, so a statement whose literal decides otherwise takes the content-key path.
-        // PS1-05: its cost guards (`cost_decide`) decide on this plan's charges, which the walk read (the key holds none).
-        // PS1-21 step 1b: a relation guard decides on its relation's pages now (no plan or key follows them)
-        let costs = |g: &[gravity_lower::inputs::key::EstGuard]| front.as_ref().is_some_and(|f| gravity_lower::inputs::key::costs_hold(g, &f.scans, &f.inits));
-        // D3104: a variant's index morsel sites bind this plan's rows where they differ, and its estimate guards decide on them
-        // (fire record: `front.morsel_rows.guard` when a guard decides otherwise on them: the graph path admits it)
-        let moves = |g: &[gravity_lower::inputs::key::EstGuard]| shift.as_ref().is_none_or(|m| crate::inputs::front::moved_hold(g, m, pstmt) || (fires::fire("front.morsel_rows.guard"), false).1);
-        if let Some(h) = lookup(b, key).filter(|h| gravity_lower::inputs::key::lits_hold(&h.1.guards, &nodes) && costs(&h.1.guards) && rels_hold(&h.1.guards) && moves(&h.1.guards)) {
-            let est = match &shift {
-                Some(m) => {
-                    fires::fire("front.morsel_rows"); // D3104: a front hit bound an index morsel site's rows from the plan
-                    moved_est(&h.0, est.as_deref(), m)
+    // the process-wide front tier (`front_tier`): a miss of this backend's memo files what another backend published for
+    // the shape as this backend's own, and the second look below is the first's code, every guard decided here
+    let mut wide = false;
+    loop {
+        let hit = front.as_ref().and_then(|f| crate::inputs::front::hit_est(f, arena, Some(mcx)));
+        let missed = hit.is_none();
+        if let Some((key, nodes, est, shift)) = hit {
+            // a program's literal guards (lower key.rs `lit_decide`) decide on this statement's literals here: the front key
+            // holds a by-value literal as a word, so a statement whose literal decides otherwise takes the content-key path.
+            // PS1-05: its cost guards (`cost_decide`) decide on this plan's charges, which the walk read (the key holds none).
+            // PS1-21 step 1b: a relation guard decides on its relation's pages now (no plan or key follows them)
+            let costs = |g: &[gravity_lower::inputs::key::EstGuard]| front.as_ref().is_some_and(|f| gravity_lower::inputs::key::costs_hold(g, &f.scans, &f.inits));
+            // D3104: a variant's index morsel sites bind this plan's rows where they differ, and its estimate guards decide on them
+            // (fire record: `front.morsel_rows.guard` when a guard decides otherwise on them: the graph path admits it)
+            let moves = |g: &[gravity_lower::inputs::key::EstGuard]| shift.as_ref().is_none_or(|m| crate::inputs::front::moved_hold(g, m, pstmt) || (fires::fire("front.morsel_rows.guard"), false).1);
+            if let Some(h) = lookup(b, key).filter(|h| gravity_lower::inputs::key::lits_hold(&h.1.guards, &nodes) && costs(&h.1.guards) && rels_hold(&h.1.guards) && moves(&h.1.guards)) {
+                let est = match &shift {
+                    Some(m) => {
+                        fires::fire("front.morsel_rows"); // D3104: a front hit bound an index morsel site's rows from the plan
+                        moved_est(&h.0, est.as_deref(), m)
+                    }
+                    None => est,
+                };
+                if crate::inputs::front::check_on() {
+                    let synth = front.as_ref().map(crate::inputs::front::filed_synth).unwrap_or_default();
+                    let derived = front.as_ref().map(crate::inputs::front::filed_derived).unwrap_or_default();
+                    let deps = front.as_ref().and_then(crate::inputs::front::filed_deps);
+                    front_check(pcx, arena, mcx, pstmt, (key, &h.1.guards), &nodes, front.as_ref().and_then(crate::inputs::front::filed_ir), (&synth, &derived), deps.as_ref())?;
                 }
-                None => est,
-            };
-            if crate::inputs::front::check_on() {
-                let synth = front.as_ref().map(crate::inputs::front::filed_synth).unwrap_or_default();
-                let derived = front.as_ref().map(crate::inputs::front::filed_derived).unwrap_or_default();
-                let deps = front.as_ref().and_then(crate::inputs::front::filed_deps);
-                front_check(pcx, arena, mcx, pstmt, (key, &h.1.guards), &nodes, front.as_ref().and_then(crate::inputs::front::filed_ir), (&synth, &derived), deps.as_ref())?;
+                return bind(mcx, pstmt, params, key, &nodes, h, None, est, Timing { decompose: 0, key: 0, lower: 0, backend: 0, hit: true, front: true, ir: None, shared: false, tier: if wide { "front" } else { "-" }, unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false, wide }, out);
             }
-            return bind(mcx, pstmt, params, key, &nodes, h, None, est, Timing { decompose: 0, key: 0, lower: 0, backend: 0, hit: true, front: true, ir: None, shared: false, tier: "-", unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false }, out);
         }
+        // only a miss of the memo asks the tier: a variant this backend holds whose program or guards refuse the
+        // statement is the content-key path's, as before (and is not filed over at every execution)
+        if wide || !missed || !front.as_ref().is_some_and(|f| front_tier::adopt(b, f)) {
+            break;
+        }
+        wide = true;
     }
     // D4600 (`lean`): the plan's removed families (a Foreign Scan, a Custom Scan, a foreign result relation) raise their
     // 0A000 here, ahead of every other read (runner admission.rs `admit_either` no longer checks first). A front hit
@@ -1511,7 +1528,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
         None => None,
     };
     let t_key = us(t0);
-    let mut t = Timing { decompose: t_dec, key: t_key, lower: 0, backend: 0, hit: hit.is_some() || from_shared.is_some(), front: false, ir: None, shared: from_shared.is_some(), tier: if from_shared.is_some() { "hit" } else if shared.is_some() { "miss" } else { "off" }, unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false };
+    let mut t = Timing { decompose: t_dec, key: t_key, lower: 0, backend: 0, hit: hit.is_some() || from_shared.is_some(), front: false, ir: None, shared: from_shared.is_some(), tier: if from_shared.is_some() { "hit" } else if shared.is_some() { "miss" } else { "off" }, unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false, wide: false };
     if salted_hit {
         (t.salted, t.tier) = (true, "local:list");
         // the check the process-wide tier's hits take: a program that kept a plan image's address would differ here
@@ -1572,11 +1589,15 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
                 // a root island's constants are its program's own, never words (gravity_lower project_island.rs)
                 let mut words: Vec<usize> = Vec::new(); // alloc: Cold
                 gravity_lower::inputs::project_island::island_consts(&graph, &mut |n| words.push(n.as_raw().as_ptr() as usize));
-                match t.ir {
+                let filed = match t.ir {
                     Some(ir) => crate::inputs::front::fill_lowered_reading_est(f, key, &nodes, needs, ir, Some(&locators), est.as_deref(), sites, &deps, &words),
                     None => crate::inputs::front::fill_reading_est(f, key, &nodes, needs, &locators, est.as_deref(), sites, &deps, &words),
+                };
+                // filed here, with a program the process-wide tier holds: the other backends' front hit too
+                if filed.is_ok() {
+                    front_tier::publish(f, key, &program, &tpl, &recipes);
                 }
-                .err()
+                filed.err()
             }
         },
     };
@@ -2300,6 +2321,7 @@ pub fn forget_database(db: Oid) {
     gravity_driver::mem::feedback::forget_db(db);
     if SHARED.get().is_some() {
         drop_shared_where(|v| v.1 .0.db == db);
+        front_tier::forget_database(db);
         gravity_backend::cache::evict_doomed();
     }
 }
@@ -2330,6 +2352,8 @@ fn sweep_superseded() {
     let moves = l2cache::committed_moves();
     if moves != SWEPT_MOVES.swap(moves, Relaxed) {
         drop_shared_where(|v| v.1 .0.deps.superseded_in(v.1 .0.db));
+        // the front tier holds the same programs: its superseded variants go before the doomed modules are asked
+        front_tier::sweep_superseded();
     }
     // the doomed modules a holder let go since (nothing doomed: one load)
     gravity_backend::cache::evict_doomed();
@@ -2467,7 +2491,7 @@ fn progcache_check_on() -> bool {
 }
 
 fn progcache_check(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &PipelineGraph<'static>, facts: &RelcacheFacts, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>, key: ContentKey, nodes: &[Node<'static>], h: &Filed) -> PgResult<()> {
-    let mut t = Timing { decompose: 0, key: 0, lower: 0, backend: 0, hit: false, front: false, ir: None, shared: false, tier: "-", unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false };
+    let mut t = Timing { decompose: 0, key: 0, lower: 0, backend: 0, hit: false, front: false, ir: None, shared: false, tier: "-", unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false, wide: false };
     crate::inputs::knobs::tier0::set_lean(0); // this key carries no lean mask
     let why = match install(b, pcx, arena, graph, facts, pstmt, mcx, key, nodes, &mut t, None, None, None, ParamListHandle::NULL)? {
         Err(r) => Some(format!("the lowering here refuses a shared shape ({r})")), // alloc: Cold
@@ -2711,7 +2735,7 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
                     }
                     None => {}
                 }
-                b.report_line(&format!("gravity: graph admit {} key={:032x} decompose={}us key+lookup={}us lower={}us backend={}us total={}us words={} sites={} pipelines={} tier={} plan_peak={} plan_held={} ir_bytes={}{}", if t.front { "hit front" } else if t.shared { "hit shared" } else if t.hit { "hit" } else { "lowered" }, a.graph.as_ref().map_or(0, |g| g.key.0), t.decompose, t.key, t.lower, t.backend, t0.map_or(0, us), a.nkparams, a.program.sites.len(), a.program.pipelines.len(), t.tier, t.plan.0, t.plan.1, t.ir_bytes, stale.as_deref().map(|w| format!(" stale=[{w}]")).unwrap_or_default())) // alloc: Cold
+                b.report_line(&format!("gravity: graph admit {} key={:032x} decompose={}us key+lookup={}us lower={}us backend={}us total={}us words={} sites={} pipelines={} tier={} plan_peak={} plan_held={} ir_bytes={}{}", if t.wide { "hit shared front" } else if t.front { "hit front" } else if t.shared { "hit shared" } else if t.hit { "hit" } else { "lowered" }, a.graph.as_ref().map_or(0, |g| g.key.0), t.decompose, t.key, t.lower, t.backend, t0.map_or(0, us), a.nkparams, a.program.sites.len(), a.program.pipelines.len(), t.tier, t.plan.0, t.plan.1, t.ir_bytes, stale.as_deref().map(|w| format!(" stale=[{w}]")).unwrap_or_default())) // alloc: Cold
             }
             Err(r) => crate::runner::refusal_report(b, format!("gravity: graph refused ({r}) total={}us", t0.map_or(0, us))), // alloc: Cold
         }
@@ -2723,13 +2747,14 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
     Ok(r.map(|_| ()))
 }
 
-// Keep PHASES numeric. The full report also includes the query text.
+// Keep PHASES numeric. The full report also includes the query text. `front=2`: a front hit from the process-wide
+// front tier (`Timing::wide`).
 #[cold]
 #[inline(never)]
 fn admission_phases(t: &Timing, total: u64) {
     eprintln!(
         "PHASES admit us: decompose={} lookup={} lower={} backend={} total={} hit={} front={} shared={} ir_bytes={}",
-        t.decompose, t.key, t.lower, t.backend, total, u8::from(t.hit), u8::from(t.front), u8::from(t.shared), t.ir_bytes
+        t.decompose, t.key, t.lower, t.backend, total, u8::from(t.hit), u8::from(t.front) + u8::from(t.wide), u8::from(t.shared), t.ir_bytes
     );
 }
 

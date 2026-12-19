@@ -1500,10 +1500,20 @@ pub fn needs(f: &Front<'_>, stmt: &PlannedStmt<'_>, facts: &dyn Facts) -> (bool,
 /// classes' values it was filed under (`None`: not read for it), and the by-reference words it baked with their images
 /// (V4R-18: a hit needs this statement's images equal at those positions; the other words bind per execution).
 struct Entry {
-    /// The entry's heap bytes (the boxed slices below), on the filing backend's session: this memo is that thread's
+    /// The entry's heap bytes (the shape's boxed slices), on the filing backend's session: this memo is that thread's
     /// (`leader_tls`), bounded by `FRONT_ENTRIES` x `FRONT_VARIANTS`, not evictable. Declared FIRST (D4627): a drop on
     /// another lone thread takes the bytes back before the slices free.
     _charge: memledger::Charge,
+    s: Shape,
+    /// C3 S4d: what the admission that filed it read from the catalog (the walk, decompose, the key walk; gravity_deps): a
+    /// hit serves it only while they stand, and replays them into the admission's recording.
+    held: gravity_deps::Held,
+}
+
+/// What a filed variant holds of its shape, by position (no pointer into a plan): this backend's memo keeps one per
+/// `Entry`, and the process-wide front tier (admit front_tier.rs) a copy another backend files as its own (`adopt`).
+#[derive(Clone)]
+pub struct Shape {
     key: ContentKey,
     pos: Box<[u32]>, // alloc: Cold charged the session (Entry::_charge)
     tl: Option<u128>,
@@ -1530,14 +1540,56 @@ struct Entry {
     /// D3104: the filed statement's index morsel sites (`Front::morsel`), and `Sites` when a hit may bind other rows there.
     morsel: Box<[(i32, u64)]>, // alloc: Cold charged the session (Entry::_charge)
     sites: Option<Sites>,
-    /// C3 S4d: what the admission that filed it read from the catalog (the walk, decompose, the key walk; gravity_deps): a
-    /// hit serves it only while they stand, and replays them into the admission's recording.
-    held: gravity_deps::Held,
+}
+
+// plain data: a copy is read from any thread (the process-wide front tier)
+const _: () = {
+    const fn ok<T: Send + Sync>() {}
+    ok::<Shape>();
+};
+
+impl Shape {
+    /// The content key its program is filed under (the guard variant's).
+    pub fn key(&self) -> ContentKey {
+        self.key
+    }
+
+    /// The boxed slices' bytes (the holder's charge).
+    pub fn heap_bytes(&self) -> usize {
+        self.pos.len() * core::mem::size_of::<u32>()
+            + self.synth.len() * core::mem::size_of::<u32>()
+            + self.built.len() * core::mem::size_of::<Built>()
+            + self.baked.iter().map(|(_, b): &(u32, Box<[u8]>)| core::mem::size_of::<(u32, Box<[u8]>)>() + b.len()).sum::<usize>()
+            + self.words.len() * core::mem::size_of::<(u32, u64)>()
+            + self.est.as_ref().map_or(0, |e| e.len() * core::mem::size_of::<PipeEst>())
+            + self.morsel.len() * core::mem::size_of::<(i32, u64)>()
+            + self.sites.as_ref().map_or(0, |t| t.pipes.len() * core::mem::size_of::<u16>() + t.rates.iter().map(|(_, r)| core::mem::size_of::<(u16, Box<[i32]>)>() + r.len() * core::mem::size_of::<i32>()).sum::<usize>())
+    }
+
+    /// Whether `other` serves exactly the statements this one serves, by the same program (the tier keeps one of them).
+    pub fn same(&self, other: &Shape) -> bool {
+        self.key == other.key && self.tl == other.tl && self.zone == other.zone && self.baked == other.baked && self.words == other.words && self.morsel == other.morsel && self.sites.is_some() == other.sites.is_some()
+    }
+}
+
+/// A shape under content key `key` with one baked image `[image]` at position 0 (the process-wide front tier's tests).
+#[cfg(test)]
+pub(crate) fn shape_for_test(key: ContentKey, image: u8) -> Shape {
+    Shape { key, pos: Box::new([0, 1, 2]), tl: None, zone: None, baked: Box::new([(0, Box::from([image]))]), words: Box::new([]), synth: Box::new([]), built: Box::new([]), ir: None, est: None, morsel: Box::new([]), sites: None } // alloc: Cold
+}
+
+/// The variant of `v` a hit of `f` takes (`hit_est`): one whose classes' values, baked images and island words equal this
+/// statement's and whose index morsel rows do too, else (D3104) one filed with `Sites` over the same sites.
+pub fn pick<'a>(mut v: impl Iterator<Item = &'a Shape> + Clone, f: &Front<'_>) -> Option<usize> {
+    let alike = |e: &Shape| e.tl.is_none_or(|t| t == f.tl) && e.zone.is_none_or(|z| z == f.zone) && e.baked.iter().all(|(p, img)| image_at(f, *p) == Some(&img[..])) && e.words.iter().all(|&(p, w)| word_at(f, p) == Some(w));
+    let sites = |e: &Shape| e.morsel.len() == f.morsel.len() && e.morsel.iter().zip(f.morsel.iter()).all(|(a, b)| a.0 == b.0);
+    v.clone().position(|e| alike(e) && e.morsel[..] == f.morsel[..]).or_else(|| v.position(|e| alike(e) && e.sites.is_some() && sites(e)))
 }
 
 /// D3104: where a variant's hit may bind its index morsel sites' rows from the plan (`morsel_sites`): each site's graph
 /// pipeline, in `Front::morsel` order, and each pipeline an end-rate guard of the program decides on with the plan nodes
 /// its rate is read over (decompose ops/agg `end_rate_over`).
+#[derive(Clone)]
 pub struct Sites {
     pipes: Box<[u16]>, // alloc: Cold charged the session (Entry::_charge)
     rates: Box<[(u16, Box<[i32]>)]>, // alloc: Cold charged the session (Entry::_charge)
@@ -1667,12 +1719,10 @@ pub fn hit_est<'p>(f: &Front<'p>, arena: ArenaRef, mcx: Option<mcx::Mcx<'p>>) ->
             }
         }
         let v = m.get_mut(&f.main)?;
-        let alike = |e: &Entry| e.tl.is_none_or(|t| t == f.tl) && e.zone.is_none_or(|z| z == f.zone) && e.baked.iter().all(|(p, img)| image_at(f, *p) == Some(&img[..])) && e.words.iter().all(|&(p, w)| word_at(f, p) == Some(w));
-        let sites = |e: &Entry| e.morsel.len() == f.morsel.len() && e.morsel.iter().zip(f.morsel.iter()).all(|(a, b)| a.0 == b.0);
-        let i = v.iter().position(|e| alike(e) && e.morsel[..] == f.morsel[..]).or_else(|| v.iter().position(|e| alike(e) && e.sites.is_some() && sites(e)))?;
+        let i = pick(v.iter().map(|e| &e.s), f)?;
         v[..=i].rotate_right(1);
-        let e = &v[0];
-        e.held.replay();
+        v[0].held.replay();
+        let e = &v[0].s;
         let moved = match &e.sites {
             Some(s) if e.morsel[..] != f.morsel[..] => {
                 let rows = e.morsel.iter().zip(f.morsel.iter()).zip(s.pipes.iter()).filter(|((a, b), _)| a.1 != b.1).map(|((_, b), &j)| (j, b.1)).collect(); // alloc: Cold
@@ -1762,14 +1812,14 @@ pub fn variant_ir_ok(filed: u128, hash: impl FnOnce() -> u128) -> bool {
 /// pipelines: when a program is filed under `key` (admit.rs `file_local`), the variants filed for the one before it go.
 pub fn forget(key: ContentKey) {
     MEMO.with(|m| m.borrow_mut().retain(|_, v| {
-        v.retain(|e| e.key != key);
+        v.retain(|e| e.s.key != key);
         !v.is_empty()
     }));
 }
 
 /// The IR hash of the variant `hit` last answered for `f`'s shape (`None`: filed without a lowering).
 pub fn filed_ir(f: &Front<'_>) -> Option<u128> {
-    MEMO.with(|m| m.borrow().get(&f.main).and_then(|v| v.first()).and_then(|e| e.ir))
+    MEMO.with(|m| m.borrow().get(&f.main).and_then(|v| v.first()).and_then(|e| e.s.ir))
 }
 
 /// C3 S4d: what the admission that filed the variant `hit` last answered for `f`'s shape read (the shadow check's).
@@ -1786,6 +1836,7 @@ const DERIVED: u32 = u32::MAX - 1;
 /// A key-walk constant decompose built (gravity_decompose bake `Derived`), as a hit builds it again at key-walk position
 /// `at`: from the plan constant at front position `src` (`How::Fixed`: none), of type `ty` (typmod, collation, length and
 /// by-value as the filed one).
+#[derive(Clone)]
 struct Built {
     at: u32,
     src: u32,
@@ -1860,13 +1911,13 @@ pub(crate) fn synthesized(n: Node<'_>) -> bool {
 
 /// The sentinel positions of the variant `hit` last answered for `f`'s shape (the shadow check compares them by kind).
 pub fn filed_synth(f: &Front<'_>) -> Vec<u32> {
-    MEMO.with(|m| m.borrow().get(&f.main).and_then(|v| v.first()).map(|e| e.synth.to_vec()).unwrap_or_default()) // alloc: Cold
+    MEMO.with(|m| m.borrow().get(&f.main).and_then(|v| v.first()).map(|e| e.s.synth.to_vec()).unwrap_or_default()) // alloc: Cold
 }
 
 /// The key-walk positions of the constants decompose built of the variant `hit` last answered for `f`'s shape (the
 /// shadow check compares them by value: `node_matches`).
 pub fn filed_derived(f: &Front<'_>) -> Vec<u32> {
-    MEMO.with(|m| m.borrow().get(&f.main).and_then(|v| v.first()).map(|e| e.built.iter().map(|b| b.at).collect()).unwrap_or_default()) // alloc: Cold
+    MEMO.with(|m| m.borrow().get(&f.main).and_then(|v| v.first()).map(|e| e.s.built.iter().map(|b| b.at).collect()).unwrap_or_default()) // alloc: Cold
 }
 
 /// The shadow check's compare of a fresh decompose's key-walk node with a hit's at one position: a synthesized one by kind
@@ -1960,26 +2011,36 @@ fn file(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool),
         let Some(img) = image_at(f, p) else { return Err("a baked by-reference word without a readable image") };
         images.push((p, Box::from(img))); // alloc: Cold charged the session (Entry::_charge)
     }
-    let heap = pos.len() * core::mem::size_of::<u32>()
-        + synth.len() * core::mem::size_of::<u32>()
-        + built.len() * core::mem::size_of::<Built>()
-        + images.iter().map(|(_, b): &(u32, Box<[u8]>)| core::mem::size_of::<(u32, Box<[u8]>)>() + b.len()).sum::<usize>()
-        + kept.len() * core::mem::size_of::<(u32, u64)>()
-        + est.map_or(0, |e| e.len() * core::mem::size_of::<PipeEst>())
-        + f.morsel.len() * core::mem::size_of::<(i32, u64)>()
-        + sites.as_ref().map_or(0, |t| t.pipes.len() * core::mem::size_of::<u16>() + t.rates.iter().map(|(_, r)| core::mem::size_of::<(u16, Box<[i32]>)>() + r.len() * core::mem::size_of::<i32>()).sum::<usize>());
-    let charge = memledger::Charge::open(memledger::Owner::Session(memledger::current()), memledger::Release::Session, memledger::Kind::Region, memledger::charge::Door::Heap, heap as u64);
-    let e = Entry { _charge: charge, key, pos: pos.into_boxed_slice(), tl: needs.0.then_some(f.tl), zone: needs.1.then_some(f.zone), baked: images.into_boxed_slice(), words: kept.into_boxed_slice(), synth: synth.into_boxed_slice(), built: built.into_boxed_slice(), ir, est: est.map(Box::from), morsel: Box::from(&f.morsel[..]), sites, held: gravity_deps::Held::of(deps.clone()) }; // alloc: Cold charged the session (Entry::_charge)
+    let shape = Shape { key, pos: pos.into_boxed_slice(), tl: needs.0.then_some(f.tl), zone: needs.1.then_some(f.zone), baked: images.into_boxed_slice(), words: kept.into_boxed_slice(), synth: synth.into_boxed_slice(), built: built.into_boxed_slice(), ir, est: est.map(Box::from), morsel: Box::from(&f.morsel[..]), sites }; // alloc: Cold charged the session (Entry::_charge)
+    insert(f.main, shape, deps);
+    Ok(())
+}
+
+/// The process-wide front tier's hit (admit front_tier.rs): the variant another backend published, filed here as this
+/// backend's own (its program is filed under `Shape::key` first, admit `front_tier::adopt`), so the hit that follows is
+/// this memo's, guard for guard.
+pub fn adopt(f: &Front<'_>, shape: &Shape, deps: &gravity_deps::Deps) {
+    insert(f.main, shape.clone(), deps); // alloc: Cold charged the session (Entry::_charge)
+}
+
+/// The variant last filed (or hit) for `f`'s shape and what its admission read: what the process-wide front tier
+/// publishes of it.
+pub fn filed_shape(f: &Front<'_>) -> Option<(Shape, gravity_deps::Deps)> {
+    MEMO.with(|m| m.borrow().get(&f.main).and_then(|v| v.first()).map(|e| (e.s.clone(), e.held.deps().clone()))) // alloc: Cold
+}
+
+fn insert(main: u128, shape: Shape, deps: &gravity_deps::Deps) {
+    let charge = memledger::Charge::open(memledger::Owner::Session(memledger::current()), memledger::Release::Session, memledger::Kind::Region, memledger::charge::Door::Heap, shape.heap_bytes() as u64);
+    let e = Entry { _charge: charge, s: shape, held: gravity_deps::Held::of(deps.clone()) }; // alloc: Cold charged the session (Entry::_charge)
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
-        if m.len() >= FRONT_ENTRIES && !m.contains_key(&f.main) {
+        if m.len() >= FRONT_ENTRIES && !m.contains_key(&main) {
             m.clear();
         }
-        let v = m.entry(f.main).or_default(); // alloc: Cold
+        let v = m.entry(main).or_default(); // alloc: Cold
         v.truncate(FRONT_VARIANTS - 1);
         v.insert(0, e); // alloc: Cold
     });
-    Ok(())
 }
 
 /// Empties the memo: at session end (`invalidate::session_end`) and in tests.

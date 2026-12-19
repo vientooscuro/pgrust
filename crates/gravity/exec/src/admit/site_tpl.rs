@@ -74,6 +74,12 @@ impl SiteTpl {
         SiteRecipe::assemble(self.core.clone(), lists) // alloc: Program
     }
 
+    /// The admitted recipe again with cells of its own (`SiteRecipe::detached`), for the process-wide front tier: what
+    /// another backend files as its recipe. `None`: this backend's alone.
+    pub(crate) fn portable(&self) -> Option<SiteRecipe> {
+        self.bind_copy().detached()
+    }
+
     /// No qual pre-check compiled into the recipe (`SiteRecipe::filter`).
     pub(crate) fn unfiltered(&self) -> bool {
         self.core.unfiltered()

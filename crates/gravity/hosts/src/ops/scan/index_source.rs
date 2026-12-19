@@ -514,6 +514,26 @@ impl SiteRecipe {
         self.ranges.as_deref()
     }
 
+    /// A copy that shares no cell with this recipe (its counters and its run cell are its own, its pool forms count into
+    /// them), for a holder on another backend (exec admit's process-wide front tier). `None` when the recipe holds what
+    /// only the backend that built it may read: a compiled qual pre-check, a shared empty probe, an any-AM walk's ORDER
+    /// BY keys, or a key whose function-manager frame names an expression. A key's frame cache never travels
+    /// (`FmgrInfo::clone` drops it), and a search array's image is the copy's too (its `Arc`).
+    pub fn detached(&self) -> Option<SiteRecipe> {
+        let plain = |k: &ScanKeyData| k.sk_func.fn_expr.is_none();
+        let keys = self.keys.iter().all(plain) && self.rows.iter().all(|r| r.members.iter().all(plain)) && self.worker.as_ref().is_none_or(|w| w.keys.iter().all(plain));
+        if !keys || self.filter.is_some() || self.misses.is_some() || self.am.is_some() {
+            return None;
+        }
+        let mut r = self.clone(); // alloc: Program
+        r.heap_fetches = Arc::default(); // alloc: Program
+        r.bitmap = Arc::default(); // alloc: Program
+        r.run = self.run.as_ref().map(|_| Arc::new(AtomicU64::new(RUN_NONE))); // alloc: Program
+        r.leaves = self.leaves.as_ref().map(|l| Arc::new(l.counting(r.heap_fetches.clone()))); // alloc: Program
+        r.ranges = self.ranges.as_ref().map(|l| Arc::new(l.counting(r.heap_fetches.clone()))); // alloc: Program
+        Some(r)
+    }
+
     /// The recipe's keys bound to one execution's key words (`words` / `nulls`, the site's key cells as a seek reads
     /// them; a search array's compressed or external image detoasted into `mcx`): `None` when a key's argument is NULL,
     /// which matches nothing (`seek`'s rule). Plain keys only: a row comparison member or an ORDER BY word is refused.
@@ -1580,6 +1600,32 @@ mod tests {
         let mut q = Prefilter::default();
         (0..10_000).for_each(|i| _ = q.check(Ok(i % 400 == 0)));
         assert!(q.on(), "a selective qual keeps it on");
+    }
+
+    /// A detached copy (the process-wide front tier's, another backend's) shares no cell an execution writes: its
+    /// counters and its run cell are its own; a search array's image is shared; a recipe with a compiled pre-check is
+    /// this backend's alone.
+    #[test]
+    fn a_detached_copy_counts_and_bounds_its_runs_apart() {
+        use super::{KeyWord, ScanKeyData, SiteRecipe, BTREE_AM_OID, RUN_NONE};
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::Arc;
+        let image: Arc<[u8]> = Arc::from(&[1u8, 2, 3][..]); // alloc: Cold
+        let r = SiteRecipe { heap: 7, index: 8, index_lockmode: 1, nkeys: 1, keys: vec![ScanKeyData::empty()], natts: 1, attnos: vec![1], key_heap_attnos: vec![1], host_keys: vec![true], host_args: vec![Some(image.clone())], filter: None, misses: None, point: false, copy_dear: false, plan_node: 3, backward: false, only: true, rows: Vec::new(), words: vec![KeyWord::Key(0)], heap_natts: 1, index_am: BTREE_AM_OID, am: None, heap_fetches: Arc::default(), bitmap: Arc::default(), row_budget: Some(5), run_bound: Default::default(), run: None, worker: None, leaves: None, ranges: None }; // alloc: Cold
+        let r = r.with_run_bound(crate::ops::scan::index_window::RunBound { limit: None, root: true });
+        let d = r.detached().expect("a plain recipe travels");
+        assert_eq!((d.heap, d.index, d.nkeys, d.plan_node, d.only, d.row_budget, d.words.len()), (7, 8, 1, 3, true, Some(5), 1), "the recipe as admitted");
+        assert!(!Arc::ptr_eq(&d.heap_fetches, &r.heap_fetches) && !Arc::ptr_eq(&d.bitmap, &r.bitmap), "its own counters");
+        r.heap_fetches.fetch_add(9, Relaxed);
+        assert_eq!((r.heap_fetches(), d.heap_fetches()), (9, 0));
+        r.set_run(Some(4));
+        assert_eq!(d.run.as_ref().map(|c| c.load(Relaxed)), Some(RUN_NONE), "another backend's run bound never reaches it");
+        d.set_run(Some(2));
+        assert_eq!(r.run.as_ref().map(|c| c.load(Relaxed)), Some(4));
+        assert!(d.host_args[0].as_ref().is_some_and(|i| Arc::ptr_eq(i, &image)), "the search array's image is the copy's too");
+        assert!(d.keys[0].sk_func.fn_extra.is_none() && d.detached().is_some(), "a copy of a copy, as each adopter takes one");
+        let filtered = r.clone().with_filter(Some(std::rc::Rc::new(|_| Ok(true)))); // alloc: Cold
+        assert!(filtered.detached().is_none(), "a compiled pre-check is its backend's");
     }
 
     /// An error from the row keeps it for the program and turns the pre-check off; an interrupt is raised.

@@ -282,6 +282,18 @@ impl<V: Clone> SharedCache<V> {
         self.shard(key).read().unwrap_or_else(|e| e.into_inner()).contains_key(&key)
     }
 
+    /// The value under `key` without a use: no stamp, no census (a holder asking what the tier holds, not serving it).
+    pub fn peek(&self, key: u128) -> Option<V> {
+        self.shard(key).read().unwrap_or_else(|e| e.into_inner()).get(&key).map(|e| e.value.clone())
+    }
+
+    /// Takes out the value under `key` (one that can never be served again), dropped outside the shard's lock by the caller.
+    pub fn remove(&self, key: u128) -> Option<V> {
+        let e = self.shard(key).write().unwrap_or_else(|e| e.into_inner()).remove(&key)?;
+        self.evictions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(e.value)
+    }
+
     /// D4579: takes out every entry whose value `doomed` names (one that can never be served again: its database dropped,
     /// a relation it read superseded) and hands each to `gone` outside the shard's lock, where the tier's `Arc` drops. Per
     /// shard: ONE read pass collects up to `PASS` doomed keys, ONE write lock takes them (`doomed` asked again there),

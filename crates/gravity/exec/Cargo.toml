@@ -191,6 +191,10 @@ name = "inputs_front_session_charge"
 path = "tests/inputs_front_session_charge.rs"
 
 [[test]]
+name = "inputs_front_shared"
+path = "tests/inputs_front_shared.rs"
+
+[[test]]
 name = "invalidate_seams"
 path = "tests/invalidate_seams.rs"
 

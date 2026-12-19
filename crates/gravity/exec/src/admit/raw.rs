@@ -17,6 +17,21 @@ use super::SharedTpl;
 unsafe impl Send for SharedTpl {}
 unsafe impl Sync for SharedTpl {}
 
+// SAFETY: a `Portable` is built by `front_tier::portable` alone and never mutated after: each recipe is one its rung
+// admitted, copied for the tier, and a reader only clones it (`front_tier::recipes`: `SiteRecipe::detached`, a kind's
+// `Clone`). A heap-fetch and a bitmap-word recipe is `Send + Sync` by its type (`_WIDE_PARTS`). A range recipe
+// (`RangeRecipe`) is not for one field: its attributes' `attcacheoff` (`CompactAttribute`, a `Cell`), which the recipe's
+// build sets to -1 (hosts heap_source.rs) and nothing in Gravity reads or writes after (its deform keeps no offset
+// cache), as the pool's worker threads rely on today. An index walk's (`SiteRecipe`) is not, for three fields, each empty in a copy `SiteRecipe::detached` gave: its shared empty probe
+// (`misses`, an `Rc`: `None`), its compiled qual pre-check (`filter`: `None`) and its keys' function-manager frames
+// (`FmgrInfo`: `fn_extra` is dropped by every clone, `fn_expr` is `None` or `detached` refuses). Its other fields are
+// scalars, std lists of plain data, images behind `Arc<[u8]>` (a search array's, which its key's argument points
+// into: alive with the copy) and `Arc` cells and pool forms (atomics, and the forms worker threads read today), which
+// `detached` makes anew per copy where an execution writes them (the counters, the run cell). Nothing of it is in a
+// memory context, so its drop is any thread's.
+unsafe impl Send for super::front_tier::Portable {}
+unsafe impl Sync for super::front_tier::Portable {}
+
 /// planprod P6-b: a new list of a template (`GraphTpl`; P6-c1: a `RecipeSet`) in its root `root`, which `install` (or
 /// `registry`) builds the template beside.
 pub(super) fn tpl_list<T>(root: &mut mcx::SendRoot) -> super::TplVec<T> {

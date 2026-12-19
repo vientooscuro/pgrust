@@ -117,6 +117,11 @@ pub struct RangesRecipe {
 }
 
 impl RangesRecipe {
+    /// The form counting its heap fetches into `cell` (`SiteRecipe::detached`: a copy of the recipe counts apart).
+    pub(crate) fn counting(&self, cell: Arc<AtomicU64>) -> RangesRecipe {
+        RangesRecipe { heap_fetches: cell, ..self.clone() } // alloc: Program
+    }
+
     /// `None` when the recipe's walk is not one the pool may cut: a forward btree walk, every key a plain key a thread
     /// rebuilds (no row comparison, no ORDER BY operator; arrays and NULL tests are nbtree's own), table columns only,
     /// over relations the heap range source reads by locator (not temporary).
