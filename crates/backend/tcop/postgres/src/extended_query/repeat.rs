@@ -25,7 +25,7 @@ impl Environment {
     fn current() -> Self {
         Self {
             user: miscinit::GetUserIdAndSecContext(),
-            gucs: guc::store::store_mutation_count(),
+            gucs: guc::store::plan_settings_fingerprint(),
             catalog: l2cache::view_moves(),
             plans: plancache::PlanCacheInvalCounter(),
         }
@@ -43,8 +43,11 @@ struct Previous {
 // The active unnamed statement is always separate. Charge each inactive
 // plan again when parking it: a new binding can change its footprint.
 const INACTIVE: usize = 31;
-const PLAN_BYTES: usize = 128 * 1024;
-const TOTAL_BYTES: usize = 896 * 1024;
+// A wide application statement (an OzmaDB view: tens of kilobytes of SQL) parks from 0.2 MB (the median of 265 heavy
+// views) to 5 MB; at 128 KiB none of them was ever kept, so a session that alternates two statements (a pooled request:
+// a version check, then the view) parsed and planned the view anew every time.
+pub(crate) const PLAN_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const TOTAL_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Default)]
 struct Recent {

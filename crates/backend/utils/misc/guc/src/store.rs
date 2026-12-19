@@ -48,6 +48,39 @@ pub fn store_mutation_count() -> u64 {
     STORE_MUTATIONS.get()
 }
 
+/// A fingerprint of every setting's current value but the transaction's own options (`transaction_isolation`,
+/// `transaction_read_only`, `transaction_deferrable`), which no parse analysis or plan reads. `store_mutation_count`
+/// moves at every BEGIN that names an isolation level and at that transaction's end, so a cache keyed by it alone never
+/// survives a driver that opens its transactions that way (Npgsql's `BeginTransaction`): a statement repeated once per
+/// transaction was parsed and planned anew each time. Computed once per store mutation (a walk of the registry), then
+/// answered from the thread's memo.
+pub fn plan_settings_fingerprint() -> u64 {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static MEMO: Cell<(u64, u64, u64)> = const { Cell::new((u64::MAX, u64::MAX, 0)) };
+    }
+    let at = (STORE_MUTATIONS.get(), STORE_GEN.get());
+    let (m, g, fp) = MEMO.get();
+    if (m, g) == at {
+        return fp;
+    }
+    let fp = with_store(|reg| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for var in reg.iter() {
+            let name = var.name();
+            if matches!(name, "transaction_isolation" | "transaction_read_only" | "transaction_deferrable") {
+                continue;
+            }
+            name.hash(&mut h);
+            crate::registry::show_guc_option(var, false).hash(&mut h);
+        }
+        h.finish()
+    })
+    .unwrap_or(at.0);
+    MEMO.set((at.0, at.1, fp));
+    fp
+}
+
 /// This thread's registry generation (see STORE_GEN).
 pub(crate) fn store_generation() -> u64 {
     STORE_GEN.get()

@@ -855,7 +855,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
     start_xact_command()?;
     crate::stmt_trace::probe("q.xact");
 
-    drop_unnamed_stmt();
+    crate::extended_query::park_unnamed_stmt();
 
 
     let parsetree_list = pg_parse_query(mcx, query_string)?;

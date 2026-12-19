@@ -975,6 +975,44 @@ fn unnamed_select_reuses_only_the_matching_custom_plan() {
     assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 2));
 }
 
+// A simple Query ends the unnamed statement for the protocol (a Bind of it is 26000, as in C), but its source is parked:
+// the same text parsed again takes it back with its plan (a driver's BEGIN / ROLLBACK around every request).
+#[test]
+fn unnamed_select_is_parked_over_a_simple_query() {
+    install_fixtures();
+    let mut input = Vec::new();
+    for _ in 0..3 {
+        input.extend(simple_query_msg("SET pgrust.point_path = off"));
+        input.extend(parse_msg("", "select $1", &[INT4OID]));
+        input.extend(bind_msg("", "", &[b"42"]));
+        input.extend(execute_msg("", 0));
+        input.extend(sync_msg());
+    }
+    let all = frames(&run_session(input));
+    assert_eq!(all.iter().filter(|(t, _)| *t == b'D').count(), 3);
+    assert!(all.iter().all(|(t, _)| *t != b'E'));
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 1));
+}
+
+#[test]
+fn a_bind_of_the_unnamed_statement_after_a_simple_query_is_an_error() {
+    install_fixtures();
+    let input: Vec<u8> = [
+        parse_msg("", "select $1", &[INT4OID]),
+        bind_msg("", "", &[b"42"]),
+        execute_msg("", 0),
+        sync_msg(),
+        simple_query_msg("SET pgrust.point_path = off"),
+        bind_msg("", "", &[b"42"]),
+        sync_msg(),
+    ]
+    .concat();
+    let all = frames(&run_session(input));
+    let errs: Vec<_> = all.iter().filter(|(t, _)| *t == b'E').collect();
+    assert_eq!(errs.len(), 1);
+    assert_eq!(error_field(&errs[0].1, b'C').as_deref(), Some("26000"));
+}
+
 fn unnamed_switch(width: usize, padding: usize, expected_custom: i64) {
     install_fixtures();
     let mut input = Vec::new();
@@ -1020,12 +1058,13 @@ fn unnamed_select_keeps_sources_within_the_shared_budget() {
 
 #[test]
 fn unnamed_select_evicts_when_the_shared_budget_is_full() {
-    unnamed_switch(12, 96 * 1024, 1);
+    // eleven parked sources (the twelfth is the active one), each under the per-source cap, together over the shared budget
+    unnamed_switch(12, crate::extended_query::repeat::TOTAL_BYTES / 10, 1);
 }
 
 #[test]
 fn unnamed_select_discards_oversized_sources_on_replacement() {
-    unnamed_switch(2, 128 * 1024, 1);
+    unnamed_switch(2, crate::extended_query::repeat::PLAN_BYTES, 1);
 }
 
 #[test]
@@ -1202,6 +1241,8 @@ fn param_text_is_kept_when_the_input_function_enables_logging() {
     // session runs with the path off, the road the test was written on.
     let input: Vec<u8> = [
         simple_query_msg("SET pgrust.point_path = off"),
+        // nor with a bound plan (extended_query `repeat::bindable`), which Gravity serves the same way
+        simple_query_msg("SET plan_cache_mode = force_custom_plan"),
         parse_msg("k1", "SELECT $1", &[INT4OID]),
         bind_msg("", "k1", &[b"007"]),
         execute_msg("", 0),
@@ -1591,6 +1632,8 @@ fn execute_context_uses_stored_portal_name() {
     guc_tables::backing::set_log_parameter_max_length_on_error(0);
     let long = "q".repeat(70);
     let input: Vec<u8> = [
+        // the fixture int4out's error needs an fmgr call: a bound plan's row is written without one
+        simple_query_msg("SET plan_cache_mode = force_custom_plan"),
         parse_msg("k2", "SELECT $1", &[INT4OID]),
         bind_msg(&long, "k2", &[b"7"]),
         execute_msg(&long, 0),

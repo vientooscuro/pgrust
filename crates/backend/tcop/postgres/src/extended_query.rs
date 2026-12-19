@@ -34,7 +34,7 @@ use crate::simple_query::{
 };
 use crate::{check_for_interrupts, loc, ResetUsage, ShowUsage};
 
-mod repeat;
+pub(crate) mod repeat;
 
 mod pqmsg {
     pub const PARSE_COMPLETE: u8 = b'1';
@@ -66,6 +66,15 @@ fn replace_unnamed_stmt() {
             plancache::DropCachedPlan(source);
         }
     }
+}
+
+/// A simple Query ends the unnamed statement as the protocol has it (no later Bind can name it), but its source is
+/// parked like one a new Parse replaced, not destroyed with every parked source: a driver that wraps each request in
+/// simple BEGIN / COMMIT messages (Npgsql) otherwise parsed and planned every unnamed statement anew, each time. A parked
+/// source comes back only for a Parse of the same text and parameter types, under the same environment and after the
+/// same lock and revalidation checks as before (`repeat::try_parse`).
+pub fn park_unnamed_stmt() {
+    replace_unnamed_stmt();
 }
 
 pub fn drop_unnamed_stmt() {
