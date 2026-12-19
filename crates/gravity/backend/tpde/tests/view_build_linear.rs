@@ -158,3 +158,42 @@ fn a_chain_of_many_sibling_loops_builds_in_linear_time() {
     assert_eq!(loops, n);
     assert!(t < BOUND, "the view build of {n} sibling loops took {t:?} (bound {BOUND:?}): a test scans every loop");
 }
+
+#[test]
+fn phi_last_reader_distinguishes_definition_late_operand_and_parallel_copy() {
+    let ctx = mcx::MemoryContext::new("last use in phi block");
+    let mut view = FnView::new_in(ctx.mcx());
+    for case in 0..3 {
+        let mut pb = ProgramBuilder::new();
+        let f = pb.declare_func("f", &[Type::I64, Type::I64], &[Type::I64]);
+        let mut fb = pb.define(f);
+        let [start, n]: [Value; 2] = fb.params().try_into().unwrap();
+        let head = fb.create_block(&[Type::I64, Type::I64, Type::I64]);
+        let body = fb.create_block(&[]);
+        let done = fb.create_block(&[]);
+        let zero = fb.iconst(Type::I64, 0);
+        let one = fb.iconst(Type::I64, 1);
+        fb.br(head, &[start, n, zero]);
+        fb.switch_to(head);
+        fb.mark_loop_header(head);
+        let [p, i, acc]: [Value; 3] = fb.block_params(head).try_into().unwrap();
+        let more = fb.icmp(IntCond::Sgt, i, zero);
+        fb.cond_br(more, (body, &[]), (done, &[]));
+        fb.switch_to(body);
+        let dec = fb.int_bin(IntBinOp::Sub, i, one);
+        let before = (case == 0).then(|| fb.int_bin(IntBinOp::Xor, acc, p));
+        let candidate = fb.int_bin(IntBinOp::Add, p, one);
+        let out = match case {
+            0 => before.unwrap(),
+            1 => fb.int_bin(IntBinOp::Xor, acc, p),
+            _ => p,
+        };
+        fb.br(head, &[candidate, dec, out]);
+        fb.switch_to(done);
+        fb.ret(&[acc]);
+        let prog = pb.finish();
+        view.rebuild(&prog.funcs[0], &NoImm);
+        let expected = if case == 0 { p.0 } else { u32::MAX };
+        assert_eq!(view.phi_reuse[candidate.index()], expected, "case {case}");
+    }
+}

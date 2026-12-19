@@ -996,7 +996,12 @@ impl<'s> FnView<'s> {
             struct CandidateUse { def: u32, phi: u32 }
             let mut info = filled_in(m, CandidateUse { def: u32::MAX, phi: u32::MAX }, total);
             let mut np = 0usize;
+            // Before the region walks, link the candidates of each defining
+            // block in the two idle tables. Zero ends a chain. Each value
+            // occurs in one candidate and is restored to unassigned below.
+            let mut seen = filled_in(m, 0u32, nb);
             for (i, c) in cands.iter().enumerate() {
+                self.phi_reuse[c.value as usize] = core::mem::replace(&mut seen[c.block as usize], i as u32 + 1);
                 info[c.value as usize].def = i as u32;
                 if info[c.phi as usize].phi == u32::MAX {
                     info[c.phi as usize].phi = np as u32;
@@ -1004,19 +1009,21 @@ impl<'s> FnView<'s> {
                 }
             }
             // D3698: reader lists keep a chain of loops linear in storage.
-            // Reads need only an existence test. Chain distinct blocks
-            // per phi as we visit them, and keep every original source
-            // occurrence (including duplicates) per candidate.
+            // Scan instructions in order. The newest reader of a phi
+            // records its last use in this block. Edge arguments are read
+            // after every instruction, including simultaneous copies.
             let mut heads = filled_in(m, usize::MAX, np);
-            let mut reads: PgVec<(u32, usize)> = PgVec::new_in(m);
+            let mut reads: PgVec<(u32, u32, usize)> = PgVec::new_in(m);
             let mut sources: PgVec<(u32, usize)> = PgVec::new_in(m);
             for b in 0..nb {
-                let mut mark = |k: u32| {
+                let mut mark = |k: u32, at: u32| {
                     if k != u32::MAX {
                         let head = &mut heads[k as usize];
-                        if !reads.get(*head).is_some_and(|r| r.0 == b as u32) {
+                        if let Some(r) = reads.get_mut(*head).filter(|r| r.0 == b as u32) {
+                            r.1 = at;
+                        } else {
                             let prev = core::mem::replace(head, reads.len());
-                            reads.push_hot((b as u32, prev));
+                            reads.push_hot((b as u32, at, prev));
                         }
                     }
                 };
@@ -1026,7 +1033,7 @@ impl<'s> FnView<'s> {
                         if entry.def != u32::MAX && cands[entry.def as usize].block != b as u32 {
                             entry.def = u32::MAX;
                         }
-                        mark(entry.phi);
+                        mark(entry.phi, i);
                     }
                 }
                 match self.blocks[b].orig {
@@ -1037,7 +1044,7 @@ impl<'s> FnView<'s> {
                             for a in e.args.iter() {
                                 let v = rn(a.index());
                                 let entry = info[v];
-                                mark(entry.phi);
+                                mark(entry.phi, u32::MAX);
                                 if entry.def != u32::MAX {
                                     let head = &mut cands[entry.def as usize].source;
                                     let prev = core::mem::replace(head, sources.len());
@@ -1052,7 +1059,20 @@ impl<'s> FnView<'s> {
                             _ => unreachable!(),
                         }];
                         let e = func.blocks[sp.from as usize].term.edges().nth(sp.edge as usize).expect("a split's edge");
-                        e.args.iter().for_each(|a| mark(info[rn(a.index())].phi));
+                        e.args.iter().for_each(|a| mark(info[rn(a.index())].phi, u32::MAX));
+                    }
+                }
+                // A read after the definition disqualifies the candidate
+                // regardless of reachability. Resolve this before another
+                // block can append to the reader list.
+                let mut pending = core::mem::replace(&mut seen[b], 0);
+                while pending != 0 {
+                    let c = &cands[(pending - 1) as usize];
+                    let r = c.value as usize;
+                    pending = core::mem::replace(&mut self.phi_reuse[r], u32::MAX);
+                    let k = info[c.phi as usize].phi as usize;
+                    if reads.get(heads[k]).is_some_and(|&(block, last, _)| block == c.block && last > c.inst) {
+                        info[r].def = u32::MAX;
                     }
                 }
             }
@@ -1064,10 +1084,8 @@ impl<'s> FnView<'s> {
                 return;
             }
             cands.sort_unstable();
-            let mut seen = filled_in(m, 0u32, nb);
-            let mut in_x: PgVec<(u32, u32)> = filled_in(m, (0, 0), np);
             let mut stack: PgVec<u32> = PgVec::new_in(m);
-            let (mut epoch, mut x_epoch, mut cur_x) = (0u32, 0u32, usize::MAX);
+            let mut epoch = 0u32;
             let mut walks: Option<PhiWalks<'_>> = None;
             let (mut batch_end, mut work, mut lane) = (0usize, 0usize, 0u64);
             let mut g = 0;
@@ -1077,21 +1095,6 @@ impl<'s> FnView<'s> {
                 let mut end = g + 1;
                 while end < cands.len() && (cands[end].block as usize, cands[end].target) == (x, target) {
                     end += 1;
-                }
-                if x != cur_x {
-                    (cur_x, x_epoch) = (x, x_epoch + 1);
-                    for i in self.blocks[x].inst_begin..self.blocks[x].inst_end {
-                        for &v in self.inst_operands(i) {
-                            let k = info[rn(v as usize)].phi;
-                            if k != u32::MAX { in_x[k as usize] = (x_epoch, i); }
-                        }
-                    }
-                    for e in func.blocks[x].term.edges() {
-                        for a in e.args.iter() {
-                            let k = info[rn(a.index())].phi;
-                            if k != u32::MAX { in_x[k as usize] = (x_epoch, u32::MAX); }
-                        }
-                    }
                 }
                 // Small regions only need the scalar walk.
                 // Once repeated walks have covered the graph twice, batch
@@ -1142,11 +1145,10 @@ impl<'s> FnView<'s> {
                 // at the edge, after `s` would have taken it).
                 if !reached(x) {
                     for &c in &cands[g..end] {
-                        let Candidate { value: r, count, phi: p, inst: d, source: mut src, .. } = c;
+                        let Candidate { value: r, count, phi: p, source: mut src, .. } = c;
                         let k = info[p as usize].phi as usize;
-                        if in_x[k].0 == x_epoch && in_x[k].1 > d { continue; }
                         let mut head = heads[k];
-                        while let Some(&(b, prev)) = reads.get(head) {
+                        while let Some(&(b, _, prev)) = reads.get(head) {
                             if reached(b as usize) { break; }
                             head = prev;
                         }
