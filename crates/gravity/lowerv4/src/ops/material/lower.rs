@@ -86,7 +86,20 @@ fn make_step<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, j: usize) -> PgBox<'g, dyn S
 /// The fill pipeline's end: it reads nothing, so its function leaves at the open (the inner pulls its rows).
 struct Fused;
 
+fn fill_desc(d: Pipeline) -> Pipeline {
+    match gravity_program::step_serial(&gravity_program::StepShape::MaterialFill) {
+        Some(reason) => Pipeline { parallel: gravity_program::Parallel::Ineligible { site: d.driving_site, reason }, ..d },
+        None => d,
+    }
+}
+
 impl EndMech for Fused {
+    fn pipeline_desc(&self, _px: &Px<'_, '_>, _k: usize, d: Pipeline) -> Pipeline {
+        // The reader pulls the child. This site-less stub never has
+        // worker claims and must not force promotion of its whole module.
+        if d.is_eligible() { fill_desc(d) } else { d }
+    }
+
     fn open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) {
         b.br(env.x.l_done, &[]);
         let dead = b.create_block(&[]);
@@ -209,10 +222,7 @@ struct Fill<'g> {
 
 impl EndMech for Fill<'_> {
     fn pipeline_desc(&self, _px: &Px<'_, '_>, _k: usize, d: Pipeline) -> Pipeline {
-        match gravity_program::step_serial(&gravity_program::StepShape::MaterialFill) {
-            Some(reason) => Pipeline { parallel: gravity_program::Parallel::Ineligible { site: d.driving_site, reason }, ..d },
-            None => d,
-        }
+        fill_desc(d)
     }
 
     fn open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) {
