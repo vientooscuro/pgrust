@@ -180,11 +180,11 @@ impl<'m> Scan<'m> {
         Ok(scan)
     }
 
-    pub(super) fn begin_key(mcx: Mcx<'m>, heap: &Relation<'m>, key: Key, count: u16, hash_driver: bool, filter: Option<(i16, i32)>) -> PgResult<Option<PgBox<'m, Self>>> {
-        // A one-page dimension joins even when a few wide outer rows span
+    pub(super) fn begin_key(mcx: Mcx<'m>, heap: &Relation<'m>, key: Key, count: u16, budgeted: bool, filter: Option<(i16, i32)>) -> PgResult<Option<PgBox<'m, Self>>> {
+        // A bounded join can have only a few wide outer rows spanning
         // several blocks. Budget for the copies, tuple wrappers and vector
         // capacity, and stay below the synchronized scan threshold.
-        let pages = if hash_driver {
+        let pages = if budgeted {
             (crate::inputs::hash_mem::work_mem_bytes() / (16 * types_core::BLCKSZ as u64)).clamp(2, 16) as u32
         } else {
             2

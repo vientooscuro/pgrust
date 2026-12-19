@@ -20,7 +20,7 @@ use types_slot::SlotData;
 use types_snapshot::SnapshotData;
 
 /// btree's BTEqualStrategyNumber.
-const BT_EQUAL: i32 = 3;
+pub(super) const BT_EQUAL: i32 = 3;
 
 /// Each key's btree strategy and right-hand type (ExecIndexBuildScanKeys' get_op_opfamily_properties) in `indexqual`'s
 /// order: `index_refusal` looks them up once, `Scan::begin` builds the keys from them.
@@ -83,13 +83,17 @@ pub(super) fn key_of<'p>(clause: Node<'p>) -> Option<Key<'p>> {
 
 /// Common AM and catalog checks for point probes and unqualified page walks.
 pub(super) fn btree_refusal(index: &Relation<'_>) -> Option<&'static str> {
+    scan_refusal(index, true)
+}
+
+pub(super) fn scan_refusal(index: &Relation<'_>, unique: bool) -> Option<&'static str> {
     let Some(form) = index.rd_index.as_ref() else {
         return Some("not an index");
     };
     if index.rd_rel.relam != types_core::BTREE_AM_OID {
         return Some("not btree");
     }
-    if !form.indisunique || !form.indimmediate || !form.indisvalid || !form.indisready || form.indcheckxmin {
+    if unique && !form.indisunique || !form.indimmediate || !form.indisvalid || !form.indisready || form.indcheckxmin {
         return Some("index not unique, immediate and valid");
     }
     if form.has_indpred || form.indexprs_src.is_some() {
@@ -149,6 +153,12 @@ pub(super) fn ssi_output(oid: Oid) -> bool {
 // B-tree AMs. The caller still verifies table access, index ownership,
 // uniqueness and the scan key contract before starting a scan.
 pub(super) fn ssi_index(heap: &Relation<'_>, index: &Relation<'_>, s: &types_nodes::plannodes::IndexScan<'_>) -> bool {
+    index.rd_index.as_ref().is_some_and(|f| f.indnkeyatts == 1) && int4_prefix(heap, index, s)
+}
+
+// A bounded driver may consume every duplicate of its first btree key.
+// Additional key columns already appear in the AM's requested order.
+pub(super) fn int4_prefix(heap: &Relation<'_>, index: &Relation<'_>, s: &types_nodes::plannodes::IndexScan<'_>) -> bool {
     use types_core::INT4OID;
     const INT4_EQ: Oid = 96;
     const INTEGER_OPS: Oid = 1976;
@@ -157,7 +167,7 @@ pub(super) fn ssi_index(heap: &Relation<'_>, index: &Relation<'_>, s: &types_nod
     if heap.rd_rel.relkind != types_rel::RELKIND_RELATION
         || heap.rd_rel.relpersistence != types_core::catalog::RELPERSISTENCE_PERMANENT
         || index.rd_opfamily.first() != Some(&INTEGER_OPS) || index.rd_opcintype.first() != Some(&INT4OID)
-        || form.indnkeyatts != 1 || col <= 0 || !heap.rd_att.attrs.get(col as usize - 1).is_some_and(|a| {
+        || form.indnkeyatts < 1 || col <= 0 || !heap.rd_att.attrs.get(col as usize - 1).is_some_and(|a| {
             !a.attisdropped && a.atttypid == INT4OID && a.attbyval && a.attlen == 4
         })
     {

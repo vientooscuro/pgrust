@@ -73,6 +73,12 @@ impl Shape<'_> {
         {
             return None;
         }
+        self.bound_key(heap, params)
+    }
+
+    // The lookup executor has already checked the heap AM and physical
+    // scan budget. Its bound does not depend on a stale tuple estimate.
+    pub(super) fn bound_key(&self, heap: &Relation<'_>, params: &[ParamExternData]) -> Option<i32> {
         let a = heap.rd_att.attrs.get(self.attno as usize - 1)?;
         if a.attisdropped || a.atttypid != INT4OID || !a.attbyval || a.attlen != 4 {
             return None;

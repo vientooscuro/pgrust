@@ -57,6 +57,7 @@ pub(super) struct Shape<'p> {
     input_steps: usize,
     joins: usize,
     hash_inputs: usize,
+    text: Option<TextEq<'p>>,
     steps: usize,
 }
 
@@ -135,8 +136,49 @@ fn scan_relation(p: &PlannedStmt<'_>, scan: &BaseScan<'_>) -> Option<(Oid, types
     Some((r.relid, r.rellockmode))
 }
 
-fn plain_index(i: &IndexScan<'_>) -> bool {
-    i.scan.plan.qual.is_nil() && i.indexorderby.is_nil() && i.indexorderbyorig.is_nil()
+#[derive(Clone, Copy)]
+struct TextEq<'p> {
+    input: usize,
+    var: &'p Var<'p>,
+    value: u64,
+    coll: Oid,
+}
+
+// The scan qual is evaluated before null extension and before LIMIT.
+// Only one non-volatile, strict text equality is admitted. The executor
+// keeps the original collation, including for nondeterministic collations.
+fn text_eq<'p>(i: &'p IndexScan<'p>) -> Option<TextEq<'p>> {
+    use types_core::catalog::{TEXTOID, VARCHAROID};
+    let quals = &i.scan.plan.qual;
+    if quals.len() != 1 || quals.nth(0).node_tag() != NodeTag::T_OpExpr { return None; }
+    let op = quals.nth(0).as_op_expr()?;
+    if op.opno != 98 || op.opfuncid != 67 || op.opretset || op.opresulttype != BOOLOID
+        || op.inputcollid == 0 || op.args.len() != 2
+    {
+        return None;
+    }
+    let lhs = op.args.nth(0);
+    let var = if let Some(r) = lhs.as_relabel_type() {
+        let v = r.arg.as_var()?;
+        if r.resulttype != TEXTOID || r.resultcollid != op.inputcollid || v.vartype != VARCHAROID {
+            return None;
+        }
+        v
+    } else {
+        lhs.as_var().filter(|v| v.vartype == TEXTOID)?
+    };
+    let c = op.args.nth(1).as_const()?;
+    if var.varno != i.scan.scanrelid as i32 || var.varattno <= 0 || var.varlevelsup != 0
+        || var.varcollid != op.inputcollid || c.consttype != TEXTOID
+        || c.constisnull || c.constbyval || c.constlen != -1
+    {
+        return None;
+    }
+    Some(TextEq { input: 0, var, value: c.constvalue.as_u64(), coll: op.inputcollid })
+}
+
+fn plain_index<'p>(i: &'p IndexScan<'p>) -> bool {
+    (i.scan.plan.qual.is_nil() || text_eq(i).is_some()) && i.indexorderby.is_nil() && i.indexorderbyorig.is_nil()
         && i.indexorderbyops.is_nil() && matches!(i.indexorderdir, -1 | 1)
 }
 
@@ -149,7 +191,7 @@ fn vars(cols: &NodeList<'_>) -> bool {
 enum Inner<'p> {
     Only { scan: &'p IndexOnlyScan<'p>, param: &'p Var<'p>, memo: bool },
     Index { scan: &'p IndexScan<'p>, param: Option<&'p Var<'p>>, memo: bool },
-    Heap { scan: &'p BaseScan<'p>, param: &'p Var<'p>, attno: i16 },
+    Heap { scan: &'p BaseScan<'p>, param: Option<&'p Var<'p>>, attno: i16 },
 }
 
 fn unmaterialize<'p>(n: Node<'p>) -> Option<Node<'p>> {
@@ -203,7 +245,7 @@ fn heap_inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>, n: Node<'p>) -> O
     }
     let key = if let Some(m) = material { slot(&m.plan.targetlist, key)? } else { key };
     let col = slot(&scan.plan.targetlist, key)?;
-    Some(Inner::Heap { scan, param, attno: col.varattno })
+    Some(Inner::Heap { scan, param: Some(param), attno: col.varattno })
 }
 
 fn right_build(node: Node<'_>) -> bool {
@@ -269,7 +311,7 @@ fn hash_inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
     }
     let (param, key) = if right { (key, param) } else { (param, key) };
     let col = slot(&scan.plan.targetlist, key)?;
-    Some(Inner::Heap { scan, param, attno: col.varattno })
+    Some(Inner::Heap { scan, param: Some(param), attno: col.varattno })
 }
 
 fn equality<'p>(expr: Node<'p>, varno: i32, is_arg: &impl Fn(Node<'p>) -> bool) -> Option<()> {
@@ -329,6 +371,13 @@ fn fixed_inner<'p>(p: &'p PlannedStmt<'p>, n: Node<'p>) -> Option<Inner<'p>> {
         return None;
     }
     let base = unmaterialize(n)?;
+    if let Some(seq) = base.as_seq_scan() {
+        let scan = &seq.scan;
+        if !vars(&scan.plan.targetlist) { return None; }
+        let (relid, _) = scan_relation(p, scan)?;
+        let filter = small::filtered(scan, relid, 1)?;
+        return Some(Inner::Heap { scan, param: None, attno: filter.attno });
+    }
     let i = base.as_index_scan()?;
     if i.indexqual.len() != 1 { return None; }
     let key = probe::key_of(i.indexqual.nth(0))?;
@@ -448,6 +497,7 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     // supplies exactly one row for each left join.
     let hash_page = sorted && !right && !ssi
         && !xact::IsInParallelMode() && !xact::TransactionStartedDuringRecovery();
+    let mut text = None;
     let mut hash_inputs = 0;
     let mut joins = 0;
     while let Some(j) = join(node) {
@@ -461,6 +511,14 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         }
         simple(node)?;
         let rhs = inner(p, node)?;
+        if let Inner::Index { scan, .. } = rhs {
+            if !scan.scan.plan.qual.is_nil() {
+                if text.is_some() { return None; }
+                let mut qual = text_eq(scan)?;
+                qual.input = joins;
+                text = Some(qual);
+            }
+        }
         if node.as_hash_join().is_some() {
             if hash_page {
                 hash_inputs += 1;
@@ -483,6 +541,9 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     if !hash_page && root.as_hash_join().is_some() && (joins != 1 || !right && !sorted || result.is_some()) {
         return None;
     }
+    if let Some(qual) = &mut text {
+        qual.input = joins - qual.input;
+    }
     simple(node)?;
     let driver = if let Some(i) = node.as_index_scan() {
         if !plain_index(i) || !single && !vars(&i.scan.plan.targetlist) || i.indexqual.is_nil() != i.indexqualorig.is_nil() {
@@ -492,6 +553,19 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
             || i.indexqualorig.nth(0).node_tag() != NodeTag::T_OpExpr)
         {
             return None;
+        }
+        if !i.scan.plan.qual.is_nil() {
+            if text.is_some() { return None; }
+            // A point miss in the driving index can be proved before opening
+            // any joins. Defer that shape to the existing outer-key path.
+            if !single && i.indexqual.len() == 1 && i.indexqual.nth(0).node_tag() == NodeTag::T_OpExpr
+                && probe::key_of(i.indexqual.nth(0)).is_some_and(|k| {
+                    k.attno == 1 && k.opno == INT4_EQ && k.opfuncid == F_INT4EQ
+                })
+            {
+                return None;
+            }
+            text = Some(text_eq(i)?);
         }
         let (relid, lockmode) = scan_relation(p, &i.scan)?;
         let page = i.indexqual.is_nil().then_some(count as u16);
@@ -508,6 +582,9 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         if right && filter.is_none() { return None; }
         Driver::Heap(scan, relid, filter)
     };
+    if text.is_some() && (sorted || right || ssi || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery()) {
+        return None;
+    }
     let order = if sorted {
         let Driver::Heap(_, _, ref filter) = driver else { return None };
         if (single || filter.is_some() || hash_inputs != 0) && (child.as_sort()?.gravity_rewrite.is_some()
@@ -522,7 +599,7 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     } else {
         None
     };
-    let mut s = Shape { ssi, tlist, root, count: count as u16, driver, order, sorted_slots, input_steps: 0, joins, hash_inputs, steps: 0 };
+    let mut s = Shape { ssi, tlist, root, count: count as u16, driver, order, sorted_slots, input_steps: 0, joins, hash_inputs, text, steps: 0 };
     let mut tape = project::Tape::count();
     if sorted_slots.is_some() && !vars(cols) {
         // Keep the original evaluation boundary: the input must be valid
@@ -543,7 +620,16 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     Some(s)
 }
 
+struct Filter {
+    input: usize,
+    att: i16,
+    value: u64,
+    frame: usize,
+    scratch: mcx::MemoryContext,
+}
+
 pub(super) struct Scan<'m> {
+    filter: Option<mcx::PgBox<'m, Filter>>,
     inputs: PgVec<'m, Input<'m>>,
     steps: PgVec<'m, project::Op<'static>>,
     calls: builtin::Calls<'m>,
@@ -562,7 +648,7 @@ impl<'m> Scan<'m> {
         if s.hash_inputs > 1 && (s.hash_inputs as u64) * 16 * types_core::BLCKSZ as u64 > crate::inputs::hash_mem::work_mem_bytes() {
             return Ok(None);
         }
-        if (s.ssi || right || s.joins == 0 || filtered_sort || s.hash_inputs != 0)
+        if (s.ssi || right || s.joins == 0 || filtered_sort || s.hash_inputs != 0 || s.text.is_some())
             && snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC
         {
             return Ok(None);
@@ -594,7 +680,7 @@ impl<'m> Scan<'m> {
             inputs.push(inner);
         }
         if !s.ssi {
-            let Some(driver) = Input::driver(mcx, s, ps, required != 0)? else { return Ok(None) };
+            let Some(driver) = Input::driver(mcx, s, ps, required != 0 || s.text.is_some_and(|t| t.input == 0))? else { return Ok(None) };
             inputs.insert(0, driver);
         }
         super::super::start_gates::plan_gates(p, None)?;
@@ -604,6 +690,17 @@ impl<'m> Scan<'m> {
         let direct = (s.joins == 0).then(|| &inputs[0]);
         let Some(mut steps) = project::make(mcx, s, direct)? else { return Ok(None) };
         let mut calls = builtin::Calls::new(mcx);
+        let filter = if let Some(t) = s.text {
+            if !inputs[t.input].accepts_var(t.var) { return Ok(None); }
+            let filter = Filter {
+                input: t.input,
+                att: t.var.varattno,
+                value: t.value,
+                frame: calls.bind(mcx, 67, t.coll, 2)?,
+                scratch: super::portal::page_row_context(),
+            };
+            Some(mcx::PgBox::try_new_in(filter, mcx).map_err(|_| mcx.oom_boxed(core::mem::size_of::<Filter>()))?)
+        } else { None };
         let mut computed = false;
         for op in &mut steps {
             match op {
@@ -627,7 +724,16 @@ impl<'m> Scan<'m> {
         let hidden = if s.input_steps == 0 { 0 } else { s.sorted_slots.expect("input columns").len() };
         // Only Bind can prove both the driver and its lookup are unique.
         let remaining = if right { 1 } else { s.count };
-        Ok(Some(Self { inputs, steps, calls, computed, required, check_input, hidden, remaining, ssi: s.ssi }))
+        Ok(Some(Self { inputs, steps, calls, computed, filter, required, check_input, hidden, remaining, ssi: s.ssi }))
+    }
+
+    fn matches(&mut self, input: usize) -> PgResult<bool> {
+        let Some(f) = self.filter.as_mut().filter(|f| f.input == input) else { return Ok(true) };
+        let (d, null) = self.inputs[input].read(f.att);
+        if null { return Ok(false); }
+        let (ok, null) = self.calls.eval(f.scratch.mcx(), f.frame, &[d, f.value], &[0, 0])?;
+        f.scratch.reset();
+        Ok(!null && ok != 0)
     }
 
     fn lookup(&mut self) -> PgResult<bool> {
@@ -640,7 +746,11 @@ impl<'m> Scan<'m> {
                 Source::Fixed(key) => key,
                 Source::Driver => unreachable!("driver cannot be an inner input"),
             };
-            let matched = self.inputs[i].seek(key, self.ssi)?;
+            let mut matched = self.inputs[i].seek(key, self.ssi)?;
+            if matched && !self.matches(i)? {
+                self.inputs[i].present = false;
+                matched = false;
+            }
             if !matched && self.required & (1 << i) != 0 { return Ok(false); }
         }
         Ok(true)
@@ -666,7 +776,7 @@ impl<'m> Scan<'m> {
         loop {
             cancelpoll::interrupts::check()?;
             if self.remaining == 0 || !self.inputs[0].advance()? { return Ok(false); }
-            if self.lookup()? { break; }
+            if self.matches(0)? && self.lookup()? { break; }
         }
         project::execute(&mut self.inputs, &self.steps, &mut self.calls, row, values, nulls)?;
         if self.hidden != 0 {

@@ -41,6 +41,28 @@ fn accepts_driver(heap: &Relation<'_>, scan: &BaseScan<'_>, shape: &Shape<'_>) -
     }
 }
 
+fn ordinary_page() -> bool {
+    !xact::IsolationUsesXactSnapshot() && !xact::IsInParallelMode() && !xact::TransactionStartedDuringRecovery()
+        && snapmgr::GetActiveSnapshot().snapshot_type == types_snapshot::SNAPSHOT_MVCC
+}
+
+// A driver never discards further matches on its key. Keep unique probes
+// mandatory on the other side, and for one-row right joins and SSI.
+fn page_index(heap: &Relation<'_>, index: &Relation<'_>, i: &select::Shape<'_>, ps: &[ParamExternData], ops: &mut probe::KeyOps) -> bool {
+    if !ordinary_page() || !rel::index_of(heap, index) || probe::scan_refusal(index, false).is_some() {
+        return false;
+    }
+    if i.page.is_some() { return true; }
+    if i.scan.indexqualorig.len() != 1 || i.scan.indexqualorig.nth(0).node_tag() != types_nodes::NodeTag::T_OpExpr
+        || !probe::int4_prefix(heap, index, i.scan)
+        || !probe::params_fit(&i.scan.indexqual, ps)
+    {
+        return false;
+    }
+    ops[0] = (probe::BT_EQUAL, INT4OID);
+    true
+}
+
 // A planner estimate of one row, even with inner_unique, is not a proof
 // that dropping the rest of an index scan is sound.
 fn unique_key(heap: &Relation<'_>, index: &Relation<'_>, s: &IndexScan<'_>) -> bool {
@@ -125,7 +147,7 @@ pub(super) struct Input<'m> {
     reader: Reader<'m>,
     heap: Relation<'m>,
     pub(super) source: Source,
-    present: bool,
+    pub(super) present: bool,
     memo: bool,
     last: Option<i32>,
 }
@@ -145,8 +167,13 @@ impl<'m> Input<'m> {
                 let heap = table::table_open(mcx, i.relid, NoLock)?;
                 let index = indexam::index_open(mcx, i.scan.indexid, select::index_lockmode(i))?;
                 let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
-                if !accepts_driver(&heap, &i.scan.scan, s) || select::relation_refusal(&heap, &index, i, ps, &mut ops)?.is_some() {
-                    return Ok(None);
+                if !accepts_driver(&heap, &i.scan.scan, s) { return Ok(None); }
+                if select::relation_refusal(&heap, &index, i, ps, &mut ops)?.is_some() {
+                    if s.ssi || s.order.is_some() || super::right_build(s.root) || !page_index(&heap, &index, i, ps, &mut ops)
+                        || filters_rows && !rel::small_walk(&heap)?
+                    {
+                        return Ok(None);
+                    }
                 }
                 if (s.ssi || super::right_build(s.root)) && !probe::ssi_index(&heap, &index, i.scan) { return Ok(None); }
                 // A missing inner key can force an unbounded walk before
@@ -165,16 +192,26 @@ impl<'m> Input<'m> {
                     let Some(value) = h.key(&heap, ps) else { return Ok(None) };
                     Some((h.attno, value))
                 } else { None };
-                let Some(scan) = ordered::Scan::begin_key(mcx, &heap, key, s.count, s.root.as_hash_join().is_some(), bound)? else { return Ok(None) };
+                let budget = s.root.as_hash_join().is_some() || s.joins != 0 && ordinary_page();
+                let Some(scan) = ordered::Scan::begin_key(mcx, &heap, key, s.count, budget, bound)? else { return Ok(None) };
                 (heap, Reader::Ordered(scan))
             }
             Driver::Heap(base, relid, filter) => {
                 let heap = table::table_open(mcx, *relid, NoLock)?;
-                if !accepts_driver(&heap, base, s) || !rel::small_walk(&heap)? {
-                    return Ok(None);
+                if !accepts_driver(&heap, base, s) { return Ok(None); }
+                // With no rejecting predicate, LIMIT caps live tuples read.
+                // Still stay below the synchronized scan threshold.
+                if !rel::small_walk(&heap)? {
+                    if filters_rows || filter.is_some() || !ordinary_page() || !rel::walk_fits(&heap, 4096)? { return Ok(None); }
                 }
                 let (attno, key) = if let Some(h) = filter {
-                    let Some(key) = h.key(&heap, ps) else { return Ok(None) };
+                    let key = if let Some(key) = h.key(&heap, ps) {
+                        key
+                    } else {
+                        if !ordinary_page() || super::right_build(s.root) { return Ok(None); }
+                        let Some(key) = h.bound_key(&heap, ps) else { return Ok(None) };
+                        key
+                    };
                     if super::right_build(s.root) && !rel::single_i32_key(&heap, h.attno)? { return Ok(None); }
                     (h.attno, key)
                 } else { (0, 0) };
@@ -192,10 +229,22 @@ impl<'m> Input<'m> {
     pub(super) fn attach<'p>(mcx: Mcx<'m>, p: &'p PlannedStmt<'p>, node: Node<'p>, level: usize, ssi: bool, ps: &[ParamExternData]) -> PgResult<Option<Self>> {
         let inner = inner(p, node).expect("checked equality");
         let source = match inner {
-            Inner::Only { param, .. } | Inner::Index { param: Some(param), .. } | Inner::Heap { param, .. } => {
+            Inner::Only { param, .. } | Inner::Index { param: Some(param), .. } | Inner::Heap { param: Some(param), .. } => {
                 let Some(col) = column(node, level, param) else { return Ok(None) };
                 if col.input >= level { return Ok(None); }
                 Source::Outer(col)
+            }
+            Inner::Heap { scan, attno, param: None } => {
+                if snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC { return Ok(None); }
+                let (relid, _) = scan_relation(p, scan).expect("checked base relation");
+                let heap = table::table_open(mcx, relid, NoLock)?;
+                let filter = small::filtered(scan, relid, 1).expect("checked equality");
+                let Some(key) = filter.key(&heap, ps) else { return Ok(None) };
+                if !accepts(&heap, scan) || !rel::single_i32_key(&heap, attno)? || !rel::walk_fits(&heap, 4)? {
+                    return Ok(None);
+                }
+                let pending = small::Scan::pending(mcx, &heap, attno, 0)?;
+                return Ok(Some(Self::new(mcx, heap, Reader::Heap(pending), Source::Fixed(Some(key)), true)));
             }
             Inner::Index { scan, param: None, .. } => {
                 if snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC { return Ok(None); }
