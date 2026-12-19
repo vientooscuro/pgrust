@@ -209,6 +209,20 @@ pub(super) fn remember(source: CachedPlanSourceHandle, declared: &[Oid]) -> PgRe
     Ok(())
 }
 
+/// A named prepared statement whose Bind may take its source's bound plan (`plancache::GetBoundPlan`): a valid saved
+/// read-only SELECT. Drivers that prepare (Npgsql from a statement's fifth use) bind the same arguments again and again;
+/// without this every Bind planned a fresh custom plan (PostgreSQL's own behaviour), a quarter of the server's CPU under
+/// a pooled OzmaDB load. The plan is the source's own slot under its own invalidation and lock checks, so a changed
+/// argument, statistic, schema or setting plans again as before.
+pub(super) fn bindable(source: CachedPlanSourceHandle) -> bool {
+    if !enabled() || !plancache::CachedPlanIsValid(source) || plancache::CachedPlanNumParams(source) > 64 {
+        return false;
+    }
+    let [q] = plancache::CachedPlanQueryList(source) else { return false };
+    q.commandType == CmdType::CMD_SELECT && q.canSetTag && q.utilityStmt.is_none() && !q.hasModifyingCTE && !q.hasForUpdate
+        && q.rowMarks.is_nil() && !q.hasRowSecurity
+}
+
 pub(super) fn current(source: CachedPlanSourceHandle) -> bool {
     PREVIOUS.with(|prev| {
         prev.borrow()

@@ -996,7 +996,7 @@ pub fn exec_bind_message<'mcx>(
         pqformat::pq_getmsgend(input_message)?;
         crate::stmt_trace::probe("b.params");
 
-        let cplan = if stmt_name.is_empty() && repeat::current(psrc) && !params.is_null() {
+        let cplan = if !params.is_null() && if stmt_name.is_empty() { repeat::current(psrc) } else { repeat::bindable(psrc) } {
             let (plan, hit) = plancache::GetBoundPlan(psrc, params)?;
             if hit {
                 crate::stmt_trace::probe("b.reuse");

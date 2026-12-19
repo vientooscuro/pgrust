@@ -349,10 +349,12 @@ pub(crate) fn alternative_for(error: &types_error::PgError) -> Option<gravity_en
         Some(Avoid(&["enable_hashjoin", "enable_mergejoin"]))
     } else if shape.starts_with("a column the row does not carry ") {
         Some(Avoid(&["enable_nestloop", "enable_mergejoin"]))
-    } else if diagnostic("D2223") || diagnostic("D2212") || diagnostic("D1486") {
-        Some(BindParameters)
     } else {
-        None
+        // any other shape the lowering does not take (D2223, D2212, D1486, D2136, ...): a generic plan's shape is one of
+        // several for the statement, and the plan specialized to this Bind's arguments is usually another (every such
+        // statement ran its custom plans before the plan cache chose the generic one). The caller plans again only when
+        // the refused plan was the source's generic plan; a refused custom plan keeps its error.
+        Some(BindParameters)
     }
 }
 
