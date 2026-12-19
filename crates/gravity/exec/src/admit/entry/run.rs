@@ -91,6 +91,9 @@ pub struct Serve {
     pub fill_rows: bool,
     /// D622: the grants a nested statement reserved at its start (its caller holds one), handed to its sites while it runs.
     pub nested: Option<Rc<core::cell::RefCell<crate::runner::NestedGrants>>>,
+    // Only the hint survives shelving. A grant site belongs to one start.
+    pub(super) direct_scalar: bool,
+    pub(super) scalar_site: Option<(std::sync::Arc<gravity_program::Program>, u16)>,
     producers: Option<Box<crate::runner::Producers>>,
     /// D264: the granule relations of a pull no producers resolved (`resolve_pull`), kept while the adapter runs.
     pulled: Option<Box<dyn core::any::Any + Send + Sync>>,
@@ -204,7 +207,7 @@ impl Serve {
         let bitmap_base = (0..a.program.sites.len()).map(|i| a.registry.bitmap_recipe(i).or_else(|| a.registry.recipe(i)).map_or([0; 5], |r| r.bitmap().load())).collect(); // alloc: Exec
         let nw = crate::runner::key_words(&a);
         let hosted = a.program.owner.is_some() || a.registry.owner_of().is_some() || a.graph.as_ref().is_some_and(|g| g.arms.iter().any(|x| x.program.owner.is_some()) || g.inits.iter().any(|x| x.program.owner.is_some()));
-        Ok(Box::new(Serve { sent: 0, started: false, home: 0, key: None, completion: false, fill_rows: false, nested: None, producers: None, pulled: None, serial: None, limited: false, rechecked: 0, via: VIA, hosted, cmd: a.cmd, shape: a.shape, run: PullAdapter::new(natts, cap), a, kparams: vec![0; nw], knulls: vec![0; nw], keys_done: false, arm: 0, snap: core::ptr::null(), cid, tupdesc, ctx, es_processed: 0, rows: 0, entries: 0, done: false, elapsed_ns: 0, site_rows: Vec::new(), site_rels: Vec::new(), site_fetches: Vec::new(), site_skipped: Vec::new(), fetch_base, workers: 0, site_bitmap: Vec::new(), bitmap_base, instr: Vec::new(), bufusage: Default::default(), report: None, ident: false, last_tid: None, fetched: i64::MIN, rearmed: false, run_rows: None, root_bound: false, named_cursor: false, fetch_portal: false, images: Vec::new(), held: Default::default(), inits: Default::default(), soft: false, pin: crate::admit::reentry::Pin::NONE })) // alloc: Exec
+        Ok(Box::new(Serve { sent: 0, started: false, home: 0, key: None, completion: false, fill_rows: false, nested: None, direct_scalar: false, scalar_site: None, producers: None, pulled: None, serial: None, limited: false, rechecked: 0, via: VIA, hosted, cmd: a.cmd, shape: a.shape, run: PullAdapter::new(natts, cap), a, kparams: vec![0; nw], knulls: vec![0; nw], keys_done: false, arm: 0, snap: core::ptr::null(), cid, tupdesc, ctx, es_processed: 0, rows: 0, entries: 0, done: false, elapsed_ns: 0, site_rows: Vec::new(), site_rels: Vec::new(), site_fetches: Vec::new(), site_skipped: Vec::new(), fetch_base, workers: 0, site_bitmap: Vec::new(), bitmap_base, instr: Vec::new(), bufusage: Default::default(), report: None, ident: false, last_tid: None, fetched: i64::MIN, rearmed: false, run_rows: None, root_bound: false, named_cursor: false, fetch_portal: false, images: Vec::new(), held: Default::default(), inits: Default::default(), soft: false, pin: crate::admit::reentry::Pin::NONE })) // alloc: Exec
     }
 
     /// D761: the relations the plan's ExecutorStart opens, held from the served ExecutorStart on (before any key
@@ -273,6 +276,7 @@ impl Serve {
         self.producers = None;
         self.pulled = None;
         self.serial = None;
+        self.scalar_site = None;
         self.nested = None; // D726: a parked serve never holds a grant a completed run kept
         self.keys_done = false;
         self.limited = false;
@@ -432,6 +436,7 @@ impl Serve {
             let a = &td.attrs[0];
             gravity_driver::ahead_trace::sent();
             *value = Some((result.as_u64(), a.atttypid, a.atttypmod));
+            self.direct_scalar = true;
         } else {
             if td.natts != 1 || self.cmd != Cmd::Select || self.sent != 0 || self.named_cursor || self.report.is_some() || b.reporting() {
                 return Ok(false);
@@ -494,6 +499,12 @@ impl Serve {
             if count == 0 && !instrumented && !rewindable && matches!(*dest, DestReceiver::SpiPrintTup | DestReceiver::SpiScalar { .. })
                 && self.empty_unnest(b, params, dest)? {
                 return Ok(());
+            }
+            if let Some(site) = self.scalar_site.take() {
+                // The holder is already installed by hand(). A miss must
+                // reserve without waiting before any InitPlan or producer.
+                let grants = crate::inputs::knobs::grant::reserve_sites(&[site]);
+                self.nested.as_ref().expect("deferred SPI grant holder").replace(grants);
             }
             self.open(&mut b.entry, super::raw::snapshot(snap_ptr), params, amcx)?;
             // D2701: a rewindable run of a program marked `soft_rewind` keeps the emit's input slots for its rewind
@@ -637,6 +648,7 @@ impl Serve {
         self.serial = None;
         // D622: a grant no site took (an arm pruned at the run) goes back with the run (a rewind keeps the producers' own);
         // D726: the emptied set goes too, so a rerun is handed only what a rewind or a rewindable completion kept
+        self.scalar_site = None;
         if let Some(g) = self.nested.take() {
             g.replace(crate::runner::NestedGrants::default());
         }

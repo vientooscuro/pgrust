@@ -29,10 +29,25 @@ pub fn grant_sites(a: &Admitted, drive: bool) -> Vec<(std::sync::Arc<gravity_pro
         for x in a.graph.as_ref().map_or(&[][..], |g| &g.arms[..]) {
             run(&x.program, (0..x.program.sites.len()).any(|s| x.registry.bitmap_morsel(s).is_some()), &mut out);
         }
-    } else if a.is_parallel() && !crate::inputs::knobs::grant::inits_only(&a.program, a.bitmap_site()) {
+    } else if pull_grant(a) {
         out.push((a.program.clone(), crate::inputs::knobs::width::statement_width(&a.program)));
     }
     out
+}
+
+fn pull_grant(a: &Admitted) -> bool {
+    a.is_parallel() && !crate::inputs::knobs::grant::inits_only(&a.program, a.bitmap_site())
+}
+
+/// The single-site case of grant_sites(a, false), before any reservation.
+/// Capture the current program and width without building a temporary list.
+pub(crate) fn single_pull_site(a: &Admitted) -> Option<(std::sync::Arc<gravity_program::Program>, u16)> {
+    let inits = a.graph.as_ref().map_or(&[][..], |g| &g.inits[..]);
+    match (inits, pull_grant(a)) {
+        ([], true) => Some((a.program.clone(), crate::inputs::knobs::width::statement_width(&a.program))),
+        ([init], false) => Some((init.program.clone(), 1)),
+        _ => None,
+    }
 }
 
 /// A statement's admission starts with no narrowing recorded (D3034 (f3), `knobs::grant::clear_narrow`): one that a statement

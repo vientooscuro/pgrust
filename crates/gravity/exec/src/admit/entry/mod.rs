@@ -1335,7 +1335,27 @@ fn revive(qd: &mut QueryDesc, mut serve: Box<run::Serve>, home: usize, amcx: Opt
     // the pool (`gravity_driver::Admitted::Solo`)
     crate::runner::grant_start();
     let nested_start = crate::runner::caller_granted();
-    let nested = nested_start.then(|| Rc::new(core::cell::RefCell::new(crate::runner::reserve_nested(&serve.a, false))));
+    // A successful short result on the preceding call is only a hint.
+    // A cursor could be suspended or change width before its next fetch.
+    let direct = core::mem::take(&mut serve.direct_scalar);
+    let nested = nested_start.then(|| {
+        let scalar = direct && matches!(qd.dest, CommandDest::Spi)
+            && eflags & !EXEC_FLAG_SKIP_TRIGGERS == 0 && qd.instrument_options == 0
+            && types_portal::params::is_fetch_hooked(params)
+            && types_portal::params::fetch_hook(params).is_none()
+            && !reached_later(pstmt) && !crate::runner::executor_hooks_active();
+        if scalar {
+            serve.scalar_site = crate::runner::single_pull_site(&serve.a);
+        }
+        // Keep the holder even if this invocation can finish without a
+        // producer. Its presence excludes the whole-query execution route.
+        let grants = if serve.scalar_site.is_some() {
+            crate::runner::NestedGrants::default()
+        } else {
+            crate::runner::reserve_nested(&serve.a, false)
+        };
+        Rc::new(core::cell::RefCell::new(grants))
+    });
     let cmd = serve.a.cmd;
     if let Err(e) = prologue(pstmt, &serve.a, amcx) {
         keyed::release(home, key, cplan, pstmt, serve.a);
