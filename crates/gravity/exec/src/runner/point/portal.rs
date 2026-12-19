@@ -722,7 +722,7 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
         let mut isnull: PgVec<'_, u8> = PgVec::new_in(run);
         let direct = matches!(&b.body, Body::Probe(pr) if pr.page.is_some() && pr.projection.attrs.is_some());
         if !direct && !matches!(&b.body, Body::Empty) {
-            // A binary tree of depth d uses at most d extra stack slots.
+            // Projection lowering charges pending siblings against its depth bound.
             let n = match &b.body {
                 Body::OneJoin(s) if s.computed => n + one_join::MAX_DEPTH,
                 Body::Lookup(_) => n + lookup::MAX_DEPTH,

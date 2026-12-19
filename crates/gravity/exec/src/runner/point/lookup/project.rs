@@ -23,6 +23,7 @@ pub(super) enum Op<'p> {
     Not,
     StrictBinary(Oid, Oid),
     Call(Oid, Oid, u8, usize),
+    Json(Node<'p>, usize),
     Any(&'p ScalarArrayOpExpr<'p>, usize),
     AsText(Oid),
     ShortCircuit(bool, usize),
@@ -175,7 +176,16 @@ impl<'p> Tape<'_, '_, 'p> {
             self.lower(s, io.arg, child)?;
             self.emit(Op::AsText(f));
         } else if let Some(f) = n.as_func_expr() {
-            if before_sort || !builtin::supported(f) { return None; }
+            if before_sort { return None; }
+            if builtin::supports_json(f) {
+                // Each completed sibling still occupies a slot while lowering the next.
+                for (i, arg) in f.args.iter().enumerate() {
+                    self.lower(s, arg, depth + i.max(1))?;
+                }
+                self.emit(Op::Json(n, 0));
+                return Some(());
+            }
+            if !builtin::supported(f) { return None; }
             for arg in f.args.iter() {
                 self.lower(s, arg, child)?;
             }
@@ -206,6 +216,12 @@ impl<'p> Tape<'_, '_, 'p> {
                 | (1327, 1189, TIMESTAMPTZOID) => TIMESTAMPTZOID,
                 (1332, 1164, BOOLOID) => INTERVALOID,
                 (1096, 1088, BOOLOID) => DATEOID,
+                (528, 154, INT4OID) | (551, 177, INT4OID) => INT4OID,
+                (592, 219, types_core::FLOAT8OID) | (593, 217, types_core::FLOAT8OID)
+                | (594, 216, types_core::FLOAT8OID) => types_core::FLOAT8OID,
+                (1752, 1718, BOOLOID) | (1753, 1719, BOOLOID) | (1754, 1722, BOOLOID)
+                | (1755, 1723, BOOLOID) | (1756, 1720, BOOLOID) | (1757, 1721, BOOLOID)
+                | (1758, 1724, NUMERICOID) | (1759, 1725, NUMERICOID) => NUMERICOID,
                 (1761, 1727, NUMERICOID) | (1760, 1726, NUMERICOID) => NUMERICOID,
                 (514, 141, INT4OID) | (555, 181, INT4OID) | (96, 65, BOOLOID) | (518, 144, BOOLOID) | (97, 66, BOOLOID) | (523, 149, BOOLOID)
                 | (521, 147, BOOLOID) | (525, 150, BOOLOID) => INT4OID,
@@ -218,7 +234,7 @@ impl<'p> Tape<'_, '_, 'p> {
                 if expr_type(arg) != ty { return None; }
                 self.lower(s, arg, child)?;
             }
-            if matches!(op.opfuncid, 141 | 218 | 1189 | 1156 | 1164 | 1726) {
+            if matches!(op.opfuncid, 141 | 154 | 177 | 216..=219 | 1189 | 1156 | 1164 | 1718..=1726) {
                 self.emit(Op::Call(op.opfuncid, op.inputcollid, 2, 0));
             } else {
                 self.emit(Op::StrictBinary(op.opfuncid, op.inputcollid));
@@ -290,6 +306,13 @@ pub(super) fn execute(inputs: &mut [Input<'_>], steps: &[Op<'_>], calls: &mut bu
             Op::Call(_, _, arity, i) => {
                 let base = values.len() - arity as usize;
                 let d = calls.eval(row, i, &values[base..], &nulls[base..])?;
+                values.truncate(base);
+                nulls.truncate(base);
+                d
+            }
+            Op::Json(node, i) => {
+                let base = values.len() - node.as_func_expr().expect("JSON constructor").args.len();
+                let d = calls.json(row, i, &values[base..], &nulls[base..])?;
                 values.truncate(base);
                 nulls.truncate(base);
                 d

@@ -1,5 +1,5 @@
-//! Typed projection operations beyond simple variables. Only strict,
-//! built-in functions that cannot run SQL are eligible.
+//! Typed projection operations beyond simple variables. Only built-in
+//! functions that cannot run SQL are eligible.
 use datum::Datum;
 use gravity_expr::nodes::func::expr_type;
 use mcx::{Mcx, PgVec};
@@ -37,6 +37,25 @@ pub(super) fn supported(f: &FuncExpr<'_>) -> bool {
         | (1707, NUMERICOID, INT4OID, NUMERICOID)
         | (883, TEXTOID, INT4OID, TEXTOID)
         | (1770, TIMESTAMPTZOID, TEXTOID, TEXTOID))
+}
+
+const JSON_ARGS: usize = 16;
+
+pub(super) fn supports_json(f: &FuncExpr<'_>) -> bool {
+    use types_core::catalog::{BOOLOID, FLOAT4OID, JSONBOID, UNKNOWNOID, VARCHAROID};
+    if f.funcretset || f.funcvariadic || f.funcresulttype != JSONBOID { return false; }
+    match (f.funcid, f.args.len()) {
+        (3271, 1..=JSON_ARGS) | (3272 | 3274, 0) => {}
+        (3273, n @ 2..=JSON_ARGS) if n % 2 == 0 => {}
+        _ => return false,
+    }
+    // User types and composites can invoke arbitrary output functions.
+    f.args.iter().all(|a| match expr_type(a) {
+        BOOLOID | INT2OID | INT4OID | INT8OID | FLOAT4OID | FLOAT8OID | NUMERICOID
+        | TEXTOID | VARCHAROID | JSONBOID => true,
+        UNKNOWNOID => a.as_const().is_some(),
+        _ => false,
+    })
 }
 
 fn elements<'p>(a: &'p ScalarArrayOpExpr<'_>) -> Option<(&'p [u8], bool)> {
@@ -116,6 +135,29 @@ impl<'m> Calls<'m> {
         if nulls.iter().any(|&n| n != 0) { return Ok((0, true)); }
         let args = [Datum::from_u64(values[0]), Datum::from_u64(*values.get(1).unwrap_or(&0))];
         let d = self.frames[i].call(row, &args[..values.len()], &[false; 2][..values.len()])?;
+        Ok((d.value.as_u64(), d.isnull))
+    }
+
+    // A polymorphic call needs the original argument types and literal flags.
+    // Keep a separate frame per expression even when OID and arity match.
+    pub(super) fn bind_json(&mut self, mcx: Mcx<'m>, node: types_nodes::Node<'static>) -> PgResult<usize> {
+        let f = node.as_func_expr().expect("JSON constructor");
+        self.frames.try_reserve(1).map_err(|_| mcx.oom(core::mem::size_of::<gravity_fn::FmgrCall>()))?;
+        let mut frame = gravity_fn::FmgrCall::bind(f.funcid, f.args.len(), f.inputcollid)?;
+        frame.set_fn_expr(node);
+        self.frames.push(frame);
+        Ok(self.frames.len() - 1)
+    }
+
+    pub(super) fn json(&mut self, row: Mcx<'_>, i: usize, values: &[u64], nulls: &[u8]) -> PgResult<(u64, bool)> {
+        let n = values.len();
+        let mut args = [Datum::from_u64(0); JSON_ARGS];
+        let mut flags = [false; JSON_ARGS];
+        for j in 0..n {
+            args[j] = Datum::from_u64(values[j]);
+            flags[j] = nulls[j] != 0;
+        }
+        let d = self.frames[i].call(row, &args[..n], &flags[..n])?;
         Ok((d.value.as_u64(), d.isnull))
     }
 

@@ -442,6 +442,10 @@ impl<'m> Scan<'m> {
                     *i = calls.bind(mcx, *func, *coll, *arity as usize)?;
                     computed = true;
                 }
+                project::Op::Json(node, i) => {
+                    *i = calls.bind_json(mcx, *node)?;
+                    computed = true;
+                }
                 project::Op::Any(a, i) => {
                     *i = calls.bind_any(mcx, a)?;
                     computed = true;
