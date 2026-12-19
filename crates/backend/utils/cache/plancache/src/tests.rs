@@ -1360,3 +1360,335 @@ fn function_lookup_key_width_boundary() {
         DropCachedPlan(h);
     }
 }
+
+// Process-wide statements (shared.rs). The generations are the process's, so
+// these tests take turns.
+use super::shared::test_support::{entry_bytes, one_root_bytes, published_split, TestStore, SERIAL};
+
+fn shared_source(sql: &str) -> CachedPlanSourceHandle {
+    let raw = select_raw(test_mcx());
+    let h = CreateCachedPlan(Some(&raw), sql, CommandTag::SELECT).unwrap();
+    let m = SourceQueryMcx(h);
+    let mut list = PgVec::new_in(m);
+    list.push(select_query(m, true));
+    CompleteCachedPlan(h, list, &[INT4OID], types_portal::CURSOR_OPT_PARALLEL_OK, true).unwrap();
+    SaveCachedPlan(h).unwrap();
+    h
+}
+
+fn with_int_param<R>(key: i32, f: impl FnOnce(ParamListHandle) -> R) -> R {
+    use types_portal::params;
+    let slots = [params::ParamExternData {
+        value: datum::Datum::from_i32(key), isnull: false, pflags: params::PARAM_FLAG_CONST, ptype: INT4OID,
+    }];
+    // SAFETY: the datum is by value, and the slot outlives the handle.
+    let handle = unsafe { params::register_pl_owned(&slots) };
+    let out = f(handle);
+    params::free(handle);
+    out
+}
+
+fn bound(h: CachedPlanSourceHandle, key: i32) -> (CachedPlanHandle, bool) {
+    with_int_param(key, |params| GetBoundPlan(h, params).unwrap())
+}
+
+fn query_text(queries: &[Query<'static>]) -> Vec<String> {
+    let m = test_mcx();
+    queries.iter().map(|q| outfuncs::queryToStringWithLocations(m, q).unwrap().as_str().to_owned()).collect()
+}
+
+fn plan_text(plan: CachedPlanHandle) -> Vec<String> {
+    let m = test_mcx();
+    CachedPlanStmtList(plan)
+        .iter()
+        .map(|s| outfuncs::plannedStmtToStringWithLocations(m, s).unwrap().as_str().to_owned())
+        .collect()
+}
+
+fn shared_setup() -> std::sync::MutexGuard<'static, ()> {
+    let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    install();
+    InitPlanCache().unwrap();
+    push_snapshot();
+    serial
+}
+
+fn open_probe() -> SharedProbe {
+    SharedStatementProbe(test_mcx()).unwrap().expect("the store is open to this thread")
+}
+
+#[test]
+fn shared_statement_is_adopted_without_analysis_or_planning() {
+    let _serial = shared_setup();
+    let sql = "SELECT shared round trip";
+    let store = TestStore::new(64 << 20);
+    let probe = open_probe();
+    let h = shared_source(sql);
+    let (plan, hit) = bound(h, 7);
+    assert!(!hit);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Duplicate);
+    assert_eq!(store.len(), 1);
+
+    let reader = open_probe();
+    let found = store.candidates(&reader, sql, &[INT4OID]);
+    assert_eq!(found.len(), 1);
+    assert!(store.candidates(&reader, sql, &[]).is_empty(), "other declared types are another statement");
+    let planned = PLANNER_CALLS.with(Cell::get);
+    let h2 = AdoptCachedPlan(&found[0], reader.moves()).unwrap().expect("adopted");
+    assert_ne!(h2, h);
+    assert_eq!(CachedPlanQueryString(h2), sql);
+    assert_eq!(query_text(CachedPlanQueryList(h2)), query_text(CachedPlanQueryList(h)));
+    assert_eq!(CachedPlanParamTypes(h2), CachedPlanParamTypes(h));
+    assert_eq!(CachedPlanCommandTag(h2), CachedPlanCommandTag(h));
+    assert_eq!(CachedPlanFixedResult(h2), CachedPlanFixedResult(h));
+    assert_eq!(CachedPlanRequiresSnapshot(h2), CachedPlanRequiresSnapshot(h));
+    assert_eq!(CachedPlanIsTransactionExitStmt(h2), CachedPlanIsTransactionExitStmt(h));
+    assert!(CachedPlanRawParseTree(h2).is_some());
+    let deps = |h| with_source(h, |s| (s.relation_oids.to_vec(), s.inval_items.to_vec(), s.cursor_options, s.requires_reval));
+    assert_eq!(deps(h2), deps(h));
+    assert_eq!(deps(h2).0, vec![TEST_RELID]);
+    {
+        // The descriptors live in their sources' contexts: gone before the drops below.
+        let (d1, d2) = (CachedPlanResultDesc(h).unwrap(), CachedPlanResultDesc(h2).unwrap());
+        assert!(tupdesc::equalRowTypes(&d1, &d2));
+    }
+    assert!(with_source(h2, |s| s.is_complete && s.is_valid && !s.is_saved && s.search_path.is_some()));
+
+    SaveCachedPlan(h2).unwrap();
+    with_int_param(8, |params| assert!(!AdoptBoundPlan(h2, &found, params).unwrap(), "no entry for 8"));
+    let (plan2, hit) = with_int_param(7, |params| {
+        assert!(AdoptBoundPlan(h2, &found, params).unwrap());
+        GetBoundPlan(h2, params).unwrap()
+    });
+    assert!(hit, "the copied plan is the source's bound plan");
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned, "neither the source nor the plan was built here");
+    assert_eq!(plan_text(plan2), plan_text(plan));
+    assert_eq!(CachedPlanCounts(h2), (0, 1));
+    assert_eq!(CachedPlanBoundGeneration(h2), Some(CachedPlanGeneration(plan2)));
+
+    // The copy is under this backend's callbacks like any saved source.
+    PlanCacheRelCallback(datum::Datum::from_oid(types_core::InvalidOid), TEST_RELID);
+    assert!(!CachedPlanIsValid(h2));
+    ReleaseCachedPlan(plan2);
+    let (plan3, hit) = bound(h2, 7);
+    assert!(!hit);
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned + 1);
+    ReleaseCachedPlan(plan3);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h2);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn shared_statement_dies_with_a_dependency_generation() {
+    let _serial = shared_setup();
+    let sql = "SELECT shared generation";
+    let store = TestStore::new(64 << 20);
+    let probe = open_probe();
+    let h = shared_source(sql);
+    let (plan, _) = bound(h, 1);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+    assert_eq!(store.candidates(&open_probe(), sql, &[INT4OID]).len(), 1);
+
+    // A committed change to the relation: the sender bumps before it queues.
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    assert!(store.candidates(&open_probe(), sql, &[INT4OID]).is_empty());
+    assert_eq!((store.len(), store.bytes()), (0, 0), "a dead entry is removed");
+    // What was built before the view moved cannot be published after.
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Moved);
+    assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Published);
+
+    // A plan that is not the one in the source's slot is not published.
+    let (other, _) = bound(h, 2);
+    assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Ineligible);
+    ReleaseCachedPlan(other);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn shared_statement_waits_for_the_readers_view_and_crosses_threads() {
+    let _serial = shared_setup();
+    let sql = "SELECT shared threads";
+    let store = std::sync::Arc::new(TestStore::new(64 << 20));
+    // This thread's view, taken before the other thread's change.
+    let behind = open_probe();
+    let publisher = store.clone();
+    std::thread::spawn(move || {
+        install();
+        InitPlanCache().unwrap();
+        push_snapshot();
+        l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+        let probe = open_probe();
+        let h = shared_source(sql);
+        let (plan, _) = bound(h, 3);
+        assert_eq!(publisher.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+    })
+    .join()
+    .unwrap();
+
+    assert!(store.candidates(&behind, sql, &[INT4OID]).is_empty(), "an older view misses");
+    assert_eq!(store.len(), 1, "but the entry is current and stays");
+    assert!(l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID)));
+    let reader = open_probe();
+    let found = store.candidates(&reader, sql, &[INT4OID]);
+    assert_eq!(found.len(), 1);
+    let planned = PLANNER_CALLS.with(Cell::get);
+    let h = AdoptCachedPlan(&found[0], reader.moves()).unwrap().expect("adopted from another thread");
+    SaveCachedPlan(h).unwrap();
+    let (plan, hit) = with_int_param(3, |params| {
+        assert!(AdoptBoundPlan(h, &found, params).unwrap());
+        GetBoundPlan(h, params).unwrap()
+    });
+    assert!(hit);
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+    // The last references free the other thread's entry here.
+    drop(found);
+    drop(store);
+}
+
+#[test]
+fn shared_store_keeps_its_budget_and_two_bindings_per_statement() {
+    let _serial = shared_setup();
+    let probe = open_probe();
+    let measure = TestStore::new(64 << 20);
+    let h = shared_source("SELECT shared evict 0");
+    let (plan, _) = bound(h, 1);
+    assert_eq!(measure.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+    let one = entry_bytes(&measure.candidates(&probe, "SELECT shared evict 0", &[INT4OID])[0]);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+
+    let store = TestStore::new(one * 4 + one / 2);
+    for i in 1..=6 {
+        let sql = format!("SELECT shared evict {i}");
+        let h = shared_source(&sql);
+        let (plan, _) = bound(h, 1);
+        assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    }
+    assert!(store.bytes() <= one * 4 + one / 2, "{} bytes", store.bytes());
+    assert_eq!(store.len(), 4);
+    assert!(store.candidates(&probe, "SELECT shared evict 1", &[INT4OID]).is_empty(), "least recently used goes first");
+    assert_eq!(store.candidates(&probe, "SELECT shared evict 6", &[INT4OID]).len(), 1);
+
+    let tiny = TestStore::new(one * 2);
+    let h = shared_source("SELECT shared evict 7");
+    let (plan, _) = bound(h, 1);
+    assert_eq!(tiny.publish(h, plan, &probe, &[INT4OID]), SharedEvent::TooLarge);
+    ReleaseCachedPlan(plan);
+
+    let group = TestStore::new(64 << 20);
+    for key in 1..=3 {
+        let (plan, _) = bound(h, key);
+        assert_eq!(group.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+        ReleaseCachedPlan(plan);
+    }
+    let pair = group.candidates(&probe, "SELECT shared evict 7", &[INT4OID]);
+    assert_eq!(pair.len(), 2);
+    // Two bindings of one statement hold one source part, charged once.
+    assert!(group.bytes() < entry_bytes(&pair[0]) + entry_bytes(&pair[1]));
+    drop(pair);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn shared_store_evicts_never_adopted_entries_first() {
+    let _serial = shared_setup();
+    let probe = open_probe();
+    let measure = TestStore::new(64 << 20);
+    let h = shared_source("SELECT shared rank 0");
+    let (plan, _) = bound(h, 1);
+    assert_eq!(measure.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+    let one = entry_bytes(&measure.candidates(&probe, "SELECT shared rank 0", &[INT4OID])[0]);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+
+    // Room for four. One entry may take a quarter of the budget at most.
+    let store = TestStore::new(one * 4 + one / 2);
+    let publish = |i: usize| {
+        let sql = format!("SELECT shared rank {i}");
+        let h = shared_source(&sql);
+        let (plan, _) = bound(h, 1);
+        assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    };
+    // The oldest entry is the one another backend has copied.
+    publish(1);
+    let hot = store.candidates(&probe, "SELECT shared rank 1", &[INT4OID]);
+    let adopted = AdoptCachedPlan(&hot[0], probe.moves()).unwrap().expect("adopted");
+    DropCachedPlan(adopted);
+    drop(hot);
+    // A sweep of statements nobody copies.
+    for i in 2..=8 {
+        publish(i);
+    }
+    assert_eq!(store.len(), 4);
+    let held = |i: usize| store.candidates(&probe, &format!("SELECT shared rank {i}"), &[INT4OID]).len();
+    assert_eq!(held(1), 1, "the copied entry outlives the sweep");
+    assert_eq!((held(2), held(5), held(6), held(7), held(8)), (0, 0, 1, 1, 1));
+}
+
+fn wide_query<'m>(m: mcx::Mcx<'m>, columns: i16, relations: u32) -> Query<'m> {
+    let mut q = select_query(m, true);
+    for i in 0..columns {
+        let konst = Node::mk(m, Const {
+            consttype: INT4OID, consttypmod: -1, constcollid: types_core::InvalidOid, constlen: 4,
+            constvalue: datum::Datum::from_i32(i32::from(i)), constisnull: false, constbyval: true, location: -1,
+        }).unwrap();
+        let tle = Node::mk(m, TargetEntry {
+            expr: konst, resno: i + 2, resname: None, ressortgroupref: 0,
+            resorigtbl: types_core::InvalidOid, resorigcol: 0, resjunk: false,
+        }).unwrap();
+        q.targetList.lappend(m, tle).unwrap();
+    }
+    for i in 0..relations {
+        let rte = Node::mk(m, RangeTblEntry {
+            rtekind: RTEKind::RTE_RELATION, relid: TEST_RELID + 100 + i, rellockmode: 1, ..RangeTblEntry::default()
+        }).unwrap();
+        q.rtable.lappend(m, rte).unwrap();
+    }
+    q
+}
+
+// The byte split of one entry of a wider statement (run with --nocapture).
+#[test]
+fn shared_entry_fits_its_trees() {
+    let _serial = shared_setup();
+    let sql = "SELECT shared wide";
+    let probe = open_probe();
+    let raw = select_raw(test_mcx());
+    let h = CreateCachedPlan(Some(&raw), sql, CommandTag::SELECT).unwrap();
+    let m = SourceQueryMcx(h);
+    let mut list = PgVec::new_in(m);
+    list.push(wide_query(m, 400, 40));
+    CompleteCachedPlan(h, list, &[INT4OID], types_portal::CURSOR_OPT_PARALLEL_OK, true).unwrap();
+    SaveCachedPlan(h).unwrap();
+    let (plan, _) = bound(h, 1);
+
+    let before = published_split();
+    let store = TestStore::new(64 << 20);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+    let split: Vec<u64> = published_split().iter().zip(before).map(|(now, then)| now - then).collect();
+    let [raw, query, plan_bytes, other] = split[..] else { unreachable!() };
+    let total = store.bytes() as u64;
+    let grown = one_root_bytes(h, plan, &probe) as u64;
+    eprintln!("shared entry split: raw={raw} query={query} plan={plan_bytes} other={other} total={total} one_doubling_root={grown}");
+    assert_eq!(raw + query + plan_bytes + other, total);
+    let trees = raw + query + plan_bytes;
+    assert!(other <= trees / 4 + 3 * 4096, "slack {other} over trees {trees}");
+
+    // The fitted copies still adopt whole.
+    let found = store.candidates(&probe, sql, &[INT4OID]);
+    let h2 = AdoptCachedPlan(&found[0], probe.moves()).unwrap().expect("adopted");
+    assert_eq!(query_text(CachedPlanQueryList(h2)), query_text(CachedPlanQueryList(h)));
+    DropCachedPlan(h2);
+    drop(found);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}

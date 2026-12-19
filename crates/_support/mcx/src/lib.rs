@@ -1962,6 +1962,13 @@ impl MemoryContext {
         Self::with_backend_full(name, Backend::Aset(core::cell::UnsafeCell::new(a)), None, false, true)
     }
 
+    /// `new_unobserved_unpooled` whose first block holds `init` bytes: a write-once copy of known size fits one block.
+    pub fn new_unobserved_unpooled_sized(name: &'static str, init: usize) -> Self {
+        let init = init.max(ALLOCSET_SMALL_INITSIZE);
+        let a = aset::AllocSet::new_sized(init, init.max(aset::MAX_BLOCK_SIZE));
+        Self::with_backend_full(name, Backend::Aset(core::cell::UnsafeCell::new(a)), None, false, true)
+    }
+
     /// `new_unobserved` over `new_start_small`'s 1 KiB keeper: a root that holds a few small lists.
     pub fn new_unobserved_small(name: &'static str) -> Self {
         Self::with_backend_as(name, Backend::Aset(core::cell::UnsafeCell::new(aset::AllocSet::new_small(aset::MAX_BLOCK_SIZE))), None, false)

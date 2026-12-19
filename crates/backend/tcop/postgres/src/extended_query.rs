@@ -35,6 +35,7 @@ use crate::simple_query::{
 use crate::{check_for_interrupts, loc, ResetUsage, ShowUsage};
 
 pub(crate) mod repeat;
+mod shared;
 
 mod pqmsg {
     pub const PARSE_COMPLETE: u8 = b'1';
@@ -53,6 +54,7 @@ thread_local! {
 /// D4682: the handle points into the plan cache the last session's teardown dropped (see reset_session_statics).
 pub(crate) fn forget_unnamed_stmt() {
     repeat::forget();
+    shared::forget();
     UNNAMED_STMT_PSRC.with(|c| c.set(None));
 }
 
@@ -271,7 +273,48 @@ pub fn exec_parse_message<'mcx>(
         replace_unnamed_stmt();
     }
 
-    let psrc = plancache::ParseCachedPlan(
+    // Another backend of this process may have parsed, analyzed and planned
+    // this text already: copy its source instead of building one.
+    let shared_probe = shared::probe(_mcx)?;
+    let adopted = match &shared_probe {
+        Some(probe) => shared::adopt(probe, query_string, param_types)?,
+        None => None,
+    };
+    let (psrc, candidates, shared_probe) = if let Some((psrc, candidates)) = adopted {
+        crate::stmt_trace::probe("p.shared");
+        (psrc, candidates, shared_probe)
+    } else {
+        let shared_probe = match shared_probe {
+            Some(probe) => shared::refresh(probe, _mcx)?,
+            None => None,
+        };
+        (parse_plansource(query_string, param_types)?, Vec::new(), shared_probe)
+    };
+
+    check_for_interrupts()?;
+
+    if is_named {
+        if let Err(e) = prepare_seams::store_prepared_statement::call(stmt_name, psrc, false) {
+            plancache::DropCachedPlan(psrc);
+            return Err(e);
+        }
+    } else {
+        plancache::SaveCachedPlan(psrc)?;
+        if let Err(err) = repeat::remember(psrc, param_types) {
+            plancache::DropCachedPlan(psrc);
+            return Err(err);
+        }
+        UNNAMED_STMT_PSRC.with(|c| c.set(Some(psrc)));
+    }
+    if let Some(probe) = shared_probe {
+        shared::track(psrc, probe, param_types, candidates);
+    }
+
+    finish_parse_message(stmt_name, query_string, save_log_statement_stats, debug_query)
+}
+
+fn parse_plansource(query_string: &str, param_types: &[Oid]) -> PgResult<CachedPlanSourceHandle> {
+    plancache::ParseCachedPlan(
         query_string,
         |mcx| {
             let parsetree_list = pg_parse_query(mcx, query_string)?;
@@ -307,25 +350,7 @@ pub fn exec_parse_message<'mcx>(
                 true,
             ),
         },
-    )?;
-
-    check_for_interrupts()?;
-
-    if is_named {
-        if let Err(e) = prepare_seams::store_prepared_statement::call(stmt_name, psrc, false) {
-            plancache::DropCachedPlan(psrc);
-            return Err(e);
-        }
-    } else {
-        plancache::SaveCachedPlan(psrc)?;
-        if let Err(err) = repeat::remember(psrc, param_types) {
-            plancache::DropCachedPlan(psrc);
-            return Err(err);
-        }
-        UNNAMED_STMT_PSRC.with(|c| c.set(Some(psrc)));
-    }
-
-    finish_parse_message(stmt_name, query_string, save_log_statement_stats, debug_query)
+    )
 }
 
 fn finish_parse_message(
@@ -1005,7 +1030,11 @@ pub fn exec_bind_message<'mcx>(
         pqformat::pq_getmsgend(input_message)?;
         crate::stmt_trace::probe("b.params");
 
-        let cplan = if !params.is_null() && if stmt_name.is_empty() { repeat::current(psrc) } else { repeat::bindable(psrc) } {
+        let bound = !params.is_null() && if stmt_name.is_empty() { repeat::current(psrc) } else { repeat::bindable(psrc) };
+        if bound {
+            shared::before_bind(psrc, params)?;
+        }
+        let cplan = if bound {
             let (plan, hit) = plancache::GetBoundPlan(psrc, params)?;
             if hit {
                 crate::stmt_trace::probe("b.reuse");
@@ -1203,6 +1232,10 @@ pub fn exec_execute_message<'mcx>(
 
     // sourceText/prepStmtName copied into MessageContext: the portal may be
     // destroyed during finish_xact_command (C's pstrdup pair).
+    let (shared_source, shared_plan) = {
+        let p = portal.borrow();
+        (CachedPlanSourceHandle(p.plansource.0), p.cplan)
+    };
     let (is_xact_command, source_text, prep_stmt_name) = {
         let p = portal.borrow();
         let stmts = p.stmts;
@@ -1343,6 +1376,8 @@ pub fn exec_execute_message<'mcx>(
     receiver.destroy();
 
     if completed {
+        // Before the transaction can end under the portal.
+        shared::after_execute(shared_source, shared_plan);
         if is_xact_command
             || (xact::MyXactFlags() & types_core::xact::XACT_FLAGS_NEEDIMMEDIATECOMMIT) != 0
         {

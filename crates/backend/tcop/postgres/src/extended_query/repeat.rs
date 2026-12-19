@@ -137,7 +137,7 @@ fn restore(sql: &str, declared: &[Oid]) -> Option<CachedPlanSourceHandle> {
     Some(source)
 }
 
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     guc_tables::vars::plan_cache_mode.read() == guc_tables::consts::PLAN_CACHE_MODE_AUTO
         && !guc_tables::backing::log_parser_stats()
         && !guc_tables::backing::log_planner_stats()
@@ -224,6 +224,16 @@ pub(super) fn bindable(source: CachedPlanSourceHandle) -> bool {
     let [q] = plancache::CachedPlanQueryList(source) else { return false };
     q.commandType == CmdType::CMD_SELECT && q.canSetTag && q.utilityStmt.is_none() && !q.hasModifyingCTE && !q.hasForUpdate
         && q.rowMarks.is_nil() && !q.hasRowSecurity
+}
+
+/// A source another backend may copy (`super::shared`): what `remember` and `bindable` accept together. Row security
+/// and literals with context-dependent input are this session's own.
+pub(super) fn shareable(source: CachedPlanSourceHandle) -> bool {
+    if !bindable(source) {
+        return false;
+    }
+    let [q] = plancache::CachedPlanQueryList(source) else { return false };
+    matches!(nodes_core::query_tree_walker(q, &mut UnsafeLiteral, 0), Ok(false))
 }
 
 pub(super) fn current(source: CachedPlanSourceHandle) -> bool {

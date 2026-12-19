@@ -30,7 +30,13 @@ use types_tuple::TupleDescData;
 const REGCLASSOID: Oid = 2205;
 
 mod pl_fixed;
+mod shared;
 mod unnamed;
+pub use shared::{
+    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, NoteSharedStatement, ShareCachedPlan,
+    SharedEvent, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
+    SharedStatementStats,
+};
 pub use unnamed::{GetBoundPlan, GetFunctionPlan};
 
 #[cfg(test)]
@@ -100,6 +106,8 @@ struct CachedPlanSource {
     // Dropped source whose arenas must outlive it: custom plans share
     // query-arena subnodes (C copies; we defer the free to last plan release).
     dead: bool,
+    // The query arena is a copy sized to its tree: saving must not copy it again.
+    sized_query_ctx: bool,
     generation: i32,
     generic_cost: f64,
     total_custom_cost: f64,
@@ -273,7 +281,7 @@ fn compact_query_arena(h: CachedPlanSourceHandle) -> PgResult<()> {
     let (query_ctx, live_plans, query_list, relation_oids, inval_items) = with_source(h, |src| {
         (src.query_ctx, src.live_plans, src.query_list, src.relation_oids, src.inval_items)
     });
-    if live_plans != 0 || query_ctx.is_null() {
+    if live_plans != 0 || query_ctx.is_null() || with_source(h, |src| src.sized_query_ctx) {
         return Ok(());
     }
     let matcher = with_source(h, |src| src.search_path.take());
@@ -384,6 +392,7 @@ pub fn init_seams() {
 
 // C frees these by process death (plancache.c allocates under CacheMemoryContext); a thread-per-connection backend must free them itself or every prepared statement's CachedPlanSource/CachedPlanQuery/CachedPlan contexts leak into the postmaster's heap for the server's lifetime.
 fn ReleaseAllCachedPlansAtExit(_code: i32, _arg: usize) {
+    shared::log_at_exit();
     let ctxs = with_cache(|pc| {
         let mut ctxs = Vec::new();
         for slot in pc.plans.iter_mut() {
@@ -547,49 +556,54 @@ fn create_cached_plan_flags(
         None => None,
     };
 
-    Ok(with_cache(|pc| {
+    Ok(register_source(CachedPlanSource {
+        handle_gen: 0,
+        query_string,
+        commandTag,
+        param_types: &[],
+        cursor_options: 0,
+        fixed_result: false,
+        requires_reval,
+        requires_snapshot,
+        is_xact_exit_stmt,
+        raw_parse_tree,
+        analyzed_parse_tree,
+        reanalyze: None,
+        post_rewrite: None,
+        query_list: &[],
+        planner_locks: None,
+        relation_oids: &[],
+        inval_items: &[],
+        search_path: None,
+        result_desc: None,
+        gplan: None,
+        binding: None,
+        depends_on_rls: false,
+        rewrite_role_id: InvalidOid,
+        rewrite_row_security: false,
+        is_complete: false,
+        is_saved: false,
+        is_valid: false,
+        is_oneshot: false,
+        dead: false,
+        sized_query_ctx: false,
+        generation: 0,
+        live_plans: 0,
+        saved_pos: 0,
+        generic_cost: -1.0,
+        total_custom_cost: 0.0,
+        num_generic_plans: 0,
+        num_custom_plans: 0,
+        source_ctx,
+        query_ctx,
+        pending_query_ctxs: Vec::new(),
+    }))
+}
+
+fn register_source(mut source: CachedPlanSource) -> CachedPlanSourceHandle {
+    with_cache(|pc| {
         pc.handle_gen = pc.handle_gen.wrapping_add(1);
-        let source = CachedPlanSource {
-            handle_gen: pc.handle_gen,
-            query_string,
-            commandTag,
-            param_types: &[],
-            cursor_options: 0,
-            fixed_result: false,
-            requires_reval,
-            requires_snapshot,
-            is_xact_exit_stmt,
-            raw_parse_tree,
-            analyzed_parse_tree,
-            reanalyze: None,
-            post_rewrite: None,
-            query_list: &[],
-            planner_locks: None,
-            relation_oids: &[],
-            inval_items: &[],
-            search_path: None,
-            result_desc: None,
-            gplan: None,
-            binding: None,
-            depends_on_rls: false,
-            rewrite_role_id: InvalidOid,
-            rewrite_row_security: false,
-            is_complete: false,
-            is_saved: false,
-            is_valid: false,
-            is_oneshot: false,
-            dead: false,
-            generation: 0,
-            live_plans: 0,
-            saved_pos: 0,
-            generic_cost: -1.0,
-            total_custom_cost: 0.0,
-            num_generic_plans: 0,
-            num_custom_plans: 0,
-            source_ctx,
-            query_ctx,
-            pending_query_ctxs: Vec::new(),
-        };
+        source.handle_gen = pc.handle_gen;
         let idx = match pc.source_free.pop() {
             Some(i) => {
                 pc.sources[i as usize] = Some(source);
@@ -601,7 +615,7 @@ fn create_cached_plan_flags(
             }
         };
         CachedPlanSourceHandle(encode(idx, pc.handle_gen))
-    }))
+    })
 }
 
 /// Analysis output must be allocated with this Mcx so the plansource owns it with zero copies.

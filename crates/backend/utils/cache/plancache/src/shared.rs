@@ -1,0 +1,1295 @@
+//! Statements shared by every backend of the process: a parsed and analyzed
+//! source with one bound plan, published by the backend that built them and
+//! copied by another instead of running the parser, the analyzer and the
+//! planner. An entry is immutable; its trees live in its own root context.
+//!
+//! Validity follows l2cache's generations. An entry records the publisher's
+//! view of every domain its trees depend on, taken while that view was the
+//! process's current one and had not moved since before parse analysis. A
+//! reader copies it only while its own view of each domain is the recorded
+//! one, so both backends have processed the same invalidations. The copy then
+//! lives in the reader's plan cache under the usual callbacks and lock checks.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use l2cache::Domain;
+use mcx::SendRoot;
+
+use super::*;
+
+const DEFAULT_BUDGET: usize = 512 << 20;
+const SHARDS: usize = 16;
+// Changing arguments of one statement must not flood the store.
+const GROUP_MAX: usize = 2;
+
+// The syscaches the plancache callbacks listen to (InitPlanCache).
+const WATCHED: [i32; 10] = [
+    PROCOID,
+    TYPEOID,
+    NAMESPACEOID,
+    OPEROID,
+    AMOPOPID,
+    FOREIGNSERVEROID,
+    FOREIGNDATAWRAPPEROID,
+    AUTHMEMROLEMEM,
+    AUTHOID,
+    DATABASEOID,
+];
+
+const OWNER: memledger::Owner =
+    memledger::Owner::Cache(memledger::Holder::Of(memledger::Consumer::CatalogL2));
+
+// Entries are built by one backend and freed by any: their blocks are
+// allocated and freed on the cache's account, never on a session's.
+fn home() -> memledger::Home {
+    memledger::Home::of(OWNER.acct())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum SharedEvent {
+    /// A source was copied from the store.
+    SourceHit,
+    /// A bound plan was copied from the store.
+    PlanHit,
+    /// No entry for the statement.
+    Miss,
+    Published,
+    /// The store or the shared catalog cache is off.
+    Off,
+    /// Own uncommitted DDL, a parallel worker or a historic snapshot.
+    Private,
+    /// The transaction has an XID.
+    Transaction,
+    /// The statement, its source or its plan is not of the shared kind.
+    Ineligible,
+    /// The publisher has not processed every invalidation of a dependency.
+    Stale,
+    /// The view moved while the source and the plan were built or copied.
+    Moved,
+    /// The user, the settings or the search path changed since Parse.
+    Environment,
+    Duplicate,
+    TooLarge,
+    /// An entry older than a dependency's current generation was removed.
+    Dead,
+    /// The reader's view of a dependency is not the recorded one.
+    View,
+    /// No candidate has the Bind's arguments.
+    Binding,
+    /// A copied source failed its lock and invalidation check.
+    Lost,
+    CopyFailed,
+}
+
+const EVENTS: usize = SharedEvent::CopyFailed as usize + 1;
+const EVENT_NAMES: [&str; EVENTS] = [
+    "source_hits",
+    "plan_hits",
+    "misses",
+    "published",
+    "off",
+    "private",
+    "transaction",
+    "ineligible",
+    "stale",
+    "moved",
+    "environment",
+    "duplicate",
+    "too_large",
+    "dead",
+    "view",
+    "binding",
+    "lost",
+    "copy_failed",
+];
+
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO: AtomicU64 = AtomicU64::new(0);
+static COUNTS: [AtomicU64; EVENTS] = [ZERO; EVENTS];
+
+thread_local! {
+    static OWN_COUNTS: [core::cell::Cell<u64>; EVENTS] = const { [const { core::cell::Cell::new(0) }; EVENTS] };
+}
+
+// What this backend published, in bytes: the raw parse trees, the query
+// lists, the plans, and the rest (arena slack, block headers, keys).
+const SPLIT_NAMES: [&str; 4] = ["raw", "query", "plan", "other"];
+
+thread_local! {
+    static OWN_BYTES: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
+}
+
+fn note_bytes(split: [usize; 4]) {
+    OWN_BYTES.with(|c| {
+        for (cell, n) in c.iter().zip(split) {
+            cell.set(cell.get() + n as u64);
+        }
+    });
+}
+
+pub fn NoteSharedStatement(event: SharedEvent) {
+    COUNTS[event as usize].fetch_add(1, Ordering::Relaxed);
+    OWN_COUNTS.with(|c| c[event as usize].set(c[event as usize].get() + 1));
+}
+
+use NoteSharedStatement as note;
+
+/// Process-wide counts since the server started, by event name.
+pub fn SharedStatementStats() -> [(&'static str, u64); EVENTS] {
+    core::array::from_fn(|i| (EVENT_NAMES[i], COUNTS[i].load(Ordering::Relaxed)))
+}
+
+/// This backend's counts. Printed once at its exit under PGRUST_SHARED_STATEMENTS_LOG.
+pub(super) fn log_at_exit() {
+    static LOG: OnceLock<bool> = OnceLock::new();
+    let own: [u64; EVENTS] = OWN_COUNTS.with(|c| core::array::from_fn(|i| c[i].replace(0)));
+    let split: [u64; 4] = OWN_BYTES.with(|c| core::array::from_fn(|i| c[i].replace(0)));
+    if !*LOG.get_or_init(|| std::env::var_os("PGRUST_SHARED_STATEMENTS_LOG").is_some())
+        || own.iter().all(|&n| n == 0)
+    {
+        return;
+    }
+    let mut line = String::from("LOG:  shared statements:");
+    for (name, n) in EVENT_NAMES.iter().zip(own) {
+        line.push_str(&format!(" {name}={n}"));
+    }
+    line.push_str(" published_bytes");
+    for (name, n) in SPLIT_NAMES.iter().zip(split) {
+        line.push_str(&format!(" {name}={n}"));
+    }
+    if let Some(store) = store() {
+        line.push_str(&format!(" store_bytes={}", store.bytes.load(Ordering::Relaxed)));
+    }
+    // The error machinery may already be gone at backend exit.
+    eprintln!("{line}");
+}
+
+fn configured_budget() -> usize {
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| match std::env::var("PGRUST_SHARED_STATEMENTS") {
+        Ok(v) => {
+            let v = v.trim();
+            if v.eq_ignore_ascii_case("off") {
+                0
+            } else {
+                v.parse::<usize>().map_or(DEFAULT_BUDGET, |mib| mib.saturating_mul(1 << 20))
+            }
+        }
+        Err(_) => DEFAULT_BUDGET,
+    })
+}
+
+fn store() -> Option<&'static Store> {
+    static STORE: OnceLock<Option<Store>> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            let budget = configured_budget();
+            (budget > 0).then(|| {
+                let _home = home().enter();
+                Store::new(budget)
+            })
+        })
+        .as_ref()
+}
+
+// Why this backend may neither read nor publish now, if it may not.
+fn closed() -> Option<SharedEvent> {
+    if store().is_none() || !(cfg!(test) || l2cache::enabled()) {
+        return Some(SharedEvent::Off);
+    }
+    l2cache::private_build_mode().then_some(SharedEvent::Private)
+}
+
+/// What a statement's meaning depends on besides its text and types.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Env {
+    database: Oid,
+    user: Oid,
+    sec_context: i32,
+    settings: u64,
+    add_catalog: bool,
+    schemas: Vec<Oid>,
+}
+
+/// A backend's environment and its view count, taken before a lookup or
+/// before parse analysis begins.
+#[derive(Clone, Debug)]
+pub struct SharedProbe {
+    env: Env,
+    path_generation: u64,
+    moves: u64,
+}
+
+impl SharedProbe {
+    pub fn moves(&self) -> u64 {
+        self.moves
+    }
+}
+
+/// None when this backend may neither read nor publish now. `mcx` is scratch.
+pub fn SharedStatementProbe(mcx: Mcx<'_>) -> PgResult<Option<SharedProbe>> {
+    if let Some(why) = closed() {
+        note(why);
+        return Ok(None);
+    }
+    // A temporary schema is this session's alone, whatever its OID says.
+    if catalog_namespace::my_temp_namespace() != InvalidOid {
+        note(SharedEvent::Ineligible);
+        return Ok(None);
+    }
+    let path = catalog_namespace::GetSearchPathMatcher(mcx)?;
+    if path.addTemp {
+        note(SharedEvent::Ineligible);
+        return Ok(None);
+    }
+    let (user, sec_context) = miscinit::GetUserIdAndSecContext();
+    let env = Env {
+        database: init_small::globals::MyDatabaseId(),
+        user,
+        sec_context,
+        settings: guc::store::plan_settings_fingerprint(),
+        add_catalog: path.addCatalog,
+        schemas: path.schemas.to_vec(),
+    };
+    let path_generation = path.generation;
+    drop(path);
+    // The first read of a view adopts the current generations and counts as a move.
+    l2cache::view_gen(Domain::Cat(PROCOID));
+    Ok(Some(SharedProbe { env, path_generation, moves: l2cache::view_moves() }))
+}
+
+fn group_hash(env: &Env, sql: &str, declared: &[Oid]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    env.hash(&mut h);
+    sql.hash(&mut h);
+    declared.hash(&mut h);
+    h.finish()
+}
+
+// The parsed and analyzed statement. Entries of one statement that differ
+// only in their arguments hold it together.
+struct SourcePart {
+    command_tag: CommandTag,
+    param_types: Box<[Oid]>,
+    cursor_options: i32,
+    fixed_result: bool,
+    requires_snapshot: bool,
+    is_xact_exit_stmt: bool,
+    relation_oids: Box<[Oid]>,
+    inval_items: Box<[(i32, u32)]>,
+    // Size of the copy a reader makes of the query list.
+    query_bytes: usize,
+    bytes: usize,
+    raw: &'static RawStmt<'static>,
+    queries: &'static [Query<'static>],
+    // Holds the two trees above. Taken only by the drop.
+    root: Option<SendRoot>,
+}
+
+struct Entry {
+    hash: u64,
+    env: Env,
+    sql: Box<str>,
+    declared: Box<[Oid]>,
+    binding: Box<[u8]>,
+    source: Arc<SourcePart>,
+    unnest_mode: i32,
+    // Size of the copy a reader makes of the plan.
+    plan_bytes: usize,
+    // The publisher's view of each dependency, the current one at publication.
+    deps: Box<[(Domain, u64)]>,
+    // Without the source part, which the store charges once per statement.
+    bytes: usize,
+    last_use: AtomicU64,
+    // Copied by some backend at least once: evicted after those never copied.
+    adopted: AtomicBool,
+    stmts: &'static [PlannedStmt<'static>],
+    // Holds the plan. Taken only by the drop.
+    root: Option<SendRoot>,
+}
+
+// SAFETY: the trees are plain nodes allocated in `root` and reachable only
+// through this value. Nothing writes to them or allocates in the root after
+// it is built (readers copy out of it with copyfuncs, which only reads), and
+// the root is a parentless SendRoot that any thread may free.
+unsafe impl Send for SourcePart {}
+// SAFETY: as `Send`: shared references only read.
+unsafe impl Sync for SourcePart {}
+// SAFETY: as `SourcePart`, for the plan and its root.
+unsafe impl Send for Entry {}
+// SAFETY: as `Send`: shared references only read.
+unsafe impl Sync for Entry {}
+
+impl Drop for SourcePart {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            // SAFETY: the trees are unreachable once the last entry is gone.
+            unsafe { root.free_arena() };
+        }
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            // SAFETY: the plan is unreachable once the entry is gone.
+            unsafe { root.free_arena() };
+        }
+    }
+}
+
+enum Standing {
+    Current,
+    // The reader has processed more or fewer invalidations than the publisher.
+    OtherView,
+    Dead,
+}
+
+impl Entry {
+    fn standing(&self) -> Standing {
+        let mut standing = Standing::Current;
+        for &(domain, recorded) in self.deps.iter() {
+            if l2cache::current_gen(domain) != recorded {
+                return Standing::Dead;
+            }
+            if l2cache::view_gen(domain) != recorded {
+                standing = Standing::OtherView;
+            }
+        }
+        standing
+    }
+
+    fn same_statement(&self, env: &Env, sql: &str, declared: &[Oid]) -> bool {
+        *self.sql == *sql && *self.declared == *declared && self.env == *env
+    }
+
+    // Never copied entries go first, then the least recently used.
+    fn eviction_rank(&self) -> (bool, u64) {
+        (self.adopted.load(Ordering::Relaxed), self.last_use.load(Ordering::Relaxed))
+    }
+
+    // What the store holds for this entry beside `group`: its source part
+    // counts once, with the last entry of the group that holds it.
+    fn charge(&self, group: &[SharedStatement]) -> usize {
+        let shared = group.iter().any(|e| Arc::ptr_eq(&e.0.source, &self.source));
+        self.bytes + if shared { 0 } else { self.source.bytes }
+    }
+}
+
+/// A reference to a published statement.
+pub struct SharedStatement(core::mem::ManuallyDrop<Arc<Entry>>);
+
+impl SharedStatement {
+    fn new(entry: Entry) -> SharedStatement {
+        SharedStatement(core::mem::ManuallyDrop::new(Arc::new(entry)))
+    }
+}
+
+impl Clone for SharedStatement {
+    fn clone(&self) -> SharedStatement {
+        SharedStatement(core::mem::ManuallyDrop::new(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for SharedStatement {
+    fn drop(&mut self) {
+        // The last reference frees the entry, on whichever thread holds it.
+        let _home = home().enter();
+        // SAFETY: dropped once, here.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
+#[derive(Default)]
+struct Shard {
+    groups: HashMap<u64, Vec<SharedStatement>>,
+}
+
+struct Store {
+    shards: [Mutex<Shard>; SHARDS],
+    bytes: AtomicUsize,
+    budget: usize,
+    clock: AtomicU64,
+}
+
+impl Store {
+    fn new(budget: usize) -> Store {
+        Store {
+            shards: core::array::from_fn(|_| Mutex::new(Shard::default())),
+            bytes: AtomicUsize::new(0),
+            budget,
+            clock: AtomicU64::new(0),
+        }
+    }
+
+    fn shard(&self, hash: u64) -> std::sync::MutexGuard<'_, Shard> {
+        // A panic under the lock leaves the map whole: no step here unwinds midway.
+        self.shards[(hash >> 48) as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn holds(&self, hash: u64, env: &Env, sql: &str, declared: &[Oid], binding: &[u8]) -> bool {
+        self.shard(hash).groups.get(&hash).is_some_and(|group| {
+            group.iter().any(|e| e.0.same_statement(env, sql, declared) && *e.0.binding == *binding)
+        })
+    }
+
+    // The source part of a statement already published under the generations
+    // that are current now: analysis under them yields the same trees.
+    fn source_for(&self, hash: u64, env: &Env, sql: &str, declared: &[Oid]) -> Option<Arc<SourcePart>> {
+        self.shard(hash).groups.get(&hash).and_then(|group| {
+            group
+                .iter()
+                .find(|e| e.0.same_statement(env, sql, declared) && matches!(e.0.standing(), Standing::Current))
+                .map(|e| e.0.source.clone())
+        })
+    }
+
+    /// The entries of a statement this backend may copy now. Dead ones go.
+    fn candidates(&self, env: &Env, sql: &str, declared: &[Oid]) -> Vec<SharedStatement> {
+        let hash = group_hash(env, sql, declared);
+        let mut found = Vec::new();
+        let mut dead = Vec::new();
+        {
+            let mut shard = self.shard(hash);
+            let Some(group) = shard.groups.get_mut(&hash) else { return found };
+            let mut i = 0;
+            while i < group.len() {
+                if !group[i].0.same_statement(env, sql, declared) {
+                    i += 1;
+                    continue;
+                }
+                match group[i].0.standing() {
+                    Standing::Current => {
+                        group[i].0.last_use.store(self.tick(), Ordering::Relaxed);
+                        found.push(group[i].clone());
+                    }
+                    Standing::OtherView => note(SharedEvent::View),
+                    Standing::Dead => {
+                        let gone = group.swap_remove(i);
+                        self.bytes.fetch_sub(gone.0.charge(group), Ordering::Relaxed);
+                        dead.push(gone);
+                        note(SharedEvent::Dead);
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if group.is_empty() {
+                let _home = home().enter();
+                shard.groups.remove(&hash);
+            }
+        }
+        // Freed outside the lock.
+        drop(dead);
+        found
+    }
+
+    fn insert(&self, entry: Entry) -> SharedEvent {
+        if entry.bytes + entry.source.bytes > self.budget / 4 {
+            let _home = home().enter();
+            drop(entry);
+            return SharedEvent::TooLarge;
+        }
+        let hash = entry.hash;
+        entry.last_use.store(self.tick(), Ordering::Relaxed);
+        let mut displaced = Vec::new();
+        let outcome = {
+            let _home = home().enter();
+            let mut shard = self.shard(hash);
+            let group = shard.groups.entry(hash).or_default();
+            let twin = group.iter().any(|e| {
+                e.0.same_statement(&entry.env, &entry.sql, &entry.declared) && e.0.binding == entry.binding
+            });
+            if twin {
+                drop(entry);
+                SharedEvent::Duplicate
+            } else {
+                let same: Vec<usize> = (0..group.len())
+                    .filter(|&i| group[i].0.same_statement(&entry.env, &entry.sql, &entry.declared))
+                    .collect();
+                // The new entry may hold a displaced one's source part: charge it first.
+                self.bytes.fetch_add(entry.charge(group), Ordering::Relaxed);
+                let entry = SharedStatement::new(entry);
+                if same.len() >= GROUP_MAX {
+                    let oldest = same
+                        .into_iter()
+                        .min_by_key(|&i| group[i].0.eviction_rank())
+                        .expect("a full group");
+                    let gone = group.swap_remove(oldest);
+                    group.push(entry);
+                    self.bytes.fetch_sub(gone.0.charge(group), Ordering::Relaxed);
+                    displaced.push(gone);
+                } else {
+                    group.push(entry);
+                }
+                SharedEvent::Published
+            }
+        };
+        drop(displaced);
+        if self.bytes.load(Ordering::Relaxed) > self.budget {
+            self.evict();
+        }
+        outcome
+    }
+
+    // Until the store fits its budget again: the entries no backend ever
+    // copied go first, so a sweep of statements used once does not push out
+    // the ones every new connection takes. Least recently used first in each.
+    fn evict(&self) {
+        let mut ages: Vec<((bool, u64), usize, u64, *const Entry)> = Vec::new();
+        for (s, shard) in self.shards.iter().enumerate() {
+            let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (&hash, group) in &shard.groups {
+                for e in group {
+                    ages.push((e.0.eviction_rank(), s, hash, Arc::as_ptr(&e.0)));
+                }
+            }
+        }
+        ages.sort_unstable_by_key(|a| a.0);
+        for (_, s, hash, ptr) in ages {
+            if self.bytes.load(Ordering::Relaxed) <= self.budget {
+                break;
+            }
+            let gone = {
+                let _home = home().enter();
+                let mut shard = self.shards[s].lock().unwrap_or_else(|e| e.into_inner());
+                let Some(group) = shard.groups.get_mut(&hash) else { continue };
+                // Compared by address only: the entry may be gone already.
+                let Some(i) = group.iter().position(|e| Arc::as_ptr(&e.0) == ptr) else { continue };
+                let gone = group.swap_remove(i);
+                self.bytes.fetch_sub(gone.0.charge(group), Ordering::Relaxed);
+                if group.is_empty() {
+                    shard.groups.remove(&hash);
+                }
+                gone
+            };
+            drop(gone);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap().groups.values().map(Vec::len).sum::<usize>())
+            .sum()
+    }
+}
+
+fn source_opt(pc: &mut PlanCache, h: CachedPlanSourceHandle) -> Option<&mut CachedPlanSource> {
+    if h.0 as u32 == 0 {
+        return None;
+    }
+    let (idx, generation) = decode(h.0);
+    pc.sources.get_mut(idx).and_then(Option::as_mut).filter(|s| s.handle_gen == generation)
+}
+
+fn plan_opt(pc: &mut PlanCache, h: CachedPlanHandle) -> Option<&mut CachedPlan> {
+    if h.0 as u32 == 0 {
+        return None;
+    }
+    let (idx, generation) = decode(h.0);
+    pc.plans.get_mut(idx).and_then(Option::as_mut).filter(|p| p.handle_gen == generation)
+}
+
+/// The generation of the bound plan in the source's slot. None for a source
+/// that is gone or holds no such plan. The handle may be stale.
+pub fn CachedPlanBoundGeneration(h: CachedPlanSourceHandle) -> Option<i32> {
+    with_cache(|pc| {
+        let src = source_opt(pc, h)?;
+        if src.dead || src.binding.is_none() {
+            return None;
+        }
+        let gplan = src.gplan?;
+        plan_opt(pc, gplan).map(|p| p.generation)
+    })
+}
+
+fn dependencies(relation_oids: &[Oid], stmts: &[PlannedStmt<'_>]) -> Vec<Domain> {
+    let mut domains: Vec<Domain> = WATCHED.iter().map(|&id| Domain::Cat(id)).collect();
+    let mut stripes: Vec<usize> = Vec::new();
+    let plan_oids = stmts.iter().flat_map(|s| s.relationOids.iter());
+    for relid in relation_oids.iter().copied().chain(plan_oids) {
+        // One generation serves every relation of a stripe.
+        let stripe = l2cache::rel_stripe_of(relid);
+        if !stripes.contains(&stripe) {
+            stripes.push(stripe);
+            domains.push(Domain::Rel(relid));
+        }
+    }
+    domains
+}
+
+fn sized_ctx(name: &'static str, used: usize) -> *mut MemoryContext {
+    Box::into_raw(Box::new(MemoryContext::new_sized(name, used + used / 8 + 2048)))
+}
+
+struct Picked {
+    sql: &'static str,
+    command_tag: CommandTag,
+    param_types: &'static [Oid],
+    cursor_options: i32,
+    fixed_result: bool,
+    requires_snapshot: bool,
+    is_xact_exit_stmt: bool,
+    raw: &'static RawStmt<'static>,
+    queries: &'static [Query<'static>],
+    relation_oids: &'static [Oid],
+    inval_items: &'static [(i32, u32)],
+    binding: Vec<u8>,
+    stmts: &'static [PlannedStmt<'static>],
+    unnest_mode: i32,
+}
+
+// The source and the plan in its slot, if both are of the shared kind.
+fn pick(
+    h: CachedPlanSourceHandle,
+    cplan: CachedPlanHandle,
+    probe: &SharedProbe,
+) -> Result<Picked, SharedEvent> {
+    use SharedEvent::{Environment, Ineligible};
+    with_cache(|pc| {
+        let src = source_opt(pc, h).ok_or(Ineligible)?;
+        if src.dead || !src.is_complete || !src.is_saved || !src.is_valid || src.is_oneshot
+            || !src.requires_reval || src.depends_on_rls || src.reanalyze.is_some()
+            || src.post_rewrite.is_some() || src.analyzed_parse_tree.is_some()
+            || src.query_ctx.is_null() || !src.pending_query_ctxs.is_empty()
+            || src.gplan != Some(cplan)
+        {
+            return Err(Ineligible);
+        }
+        let [q] = src.query_list else { return Err(Ineligible) };
+        if q.commandType != CmdType::CMD_SELECT || !q.canSetTag || q.utilityStmt.is_some()
+            || q.hasModifyingCTE || q.hasForUpdate || !q.rowMarks.is_nil() || q.hasRowSecurity
+        {
+            return Err(Ineligible);
+        }
+        let (Some(raw), Some(binding)) = (src.raw_parse_tree, src.binding.clone()) else {
+            return Err(Ineligible);
+        };
+        // The source must have been analyzed under the probe's search path,
+        // and that path must still be the active one.
+        let path_stands = src.search_path.as_ref().is_some_and(|m| {
+            !m.addTemp && m.generation == probe.path_generation && m.addCatalog == probe.env.add_catalog
+                && m.schemas[..] == probe.env.schemas[..]
+        });
+        if !path_stands || src.rewrite_role_id != probe.env.user {
+            return Err(Environment);
+        }
+        let mut picked = Picked {
+            sql: src.query_string,
+            command_tag: src.commandTag,
+            param_types: src.param_types,
+            cursor_options: src.cursor_options,
+            fixed_result: src.fixed_result,
+            requires_snapshot: src.requires_snapshot,
+            is_xact_exit_stmt: src.is_xact_exit_stmt,
+            raw,
+            queries: src.query_list,
+            relation_oids: src.relation_oids,
+            inval_items: src.inval_items,
+            binding,
+            stmts: &[],
+            unnest_mode: 0,
+        };
+        let plan = plan_opt(pc, cplan).ok_or(Ineligible)?;
+        if !plan.is_valid || !plan.is_saved || plan.depends_on_role || plan.function_lookup
+            || plan.admitting_for.is_some() || TransactionIdIsValid(plan.saved_xmin)
+            || plan.plan_role_id != probe.env.user || plan.plan_ctx.is_null()
+            || plan.unnest_mode != guc_tables::backing::pgrust_gravity_unnest()
+            || !matches!(plan.stmt_list, [s] if plain_read(s) && !s.transientPlan && !s.dependsOnRole)
+        {
+            return Err(Ineligible);
+        }
+        picked.stmts = plan.stmt_list;
+        picked.unnest_mode = plan.unnest_mode;
+        Ok(picked)
+    })
+}
+
+fn static_mcx(root: &mut SendRoot) -> Mcx<'static> {
+    // SAFETY: what is allocated through it lives in the root's context, which
+    // its holder keeps until its own drop, and nothing reads it past the holder.
+    unsafe { core::mem::transmute::<Mcx<'_>, Mcx<'static>>(root.mcx()) }
+}
+
+fn ctx_used(ctx: &MemoryContext) -> usize {
+    let st = ctx.stats();
+    st.arena_footprint.saturating_sub(st.free_bytes)
+}
+
+fn root_used(root: &mut SendRoot) -> usize {
+    ctx_used(root.mcx().context())
+}
+
+// A root holding what `copy` leaves in it, with the bytes that takes. An
+// arena grows by doubling blocks, so a copy that leaves slack is made again
+// into a root of one block sized to it.
+fn fitted_root<T>(
+    copy: impl Fn(Mcx<'static>) -> PgResult<T>,
+) -> PgResult<(SendRoot, T, usize)> {
+    let mut root = SendRoot::new_owned_unpooled("SharedStatement", OWNER);
+    let first = match copy(static_mcx(&mut root)) {
+        Ok(first) => first,
+        Err(err) => {
+            // SAFETY: the partial copy is unreachable.
+            unsafe { root.free_arena() };
+            return Err(err);
+        }
+    };
+    let used = root_used(&mut root);
+    let fit = used + used / 32 + 1024;
+    if root.allocated() <= fit {
+        return Ok((root, first, used));
+    }
+    let mut sized = SendRoot::new_owned_unpooled_sized("SharedStatement", OWNER, fit);
+    let second = copy(static_mcx(&mut sized));
+    drop(first);
+    // SAFETY: the first copy was dropped above.
+    unsafe { root.free_arena() };
+    match second {
+        Ok(second) => {
+            let used = root_used(&mut sized);
+            Ok((sized, second, used))
+        }
+        Err(err) => {
+            // SAFETY: the partial copy is unreachable.
+            unsafe { sized.free_arena() };
+            Err(err)
+        }
+    }
+}
+
+type SourceCopy = (&'static RawStmt<'static>, &'static [Query<'static>], usize);
+
+// The raw tree and the query list, and the bytes the raw tree took.
+fn copy_source_trees(m: Mcx<'static>, p: &Picked) -> PgResult<SourceCopy> {
+    let before = ctx_used(m.context());
+    let raw = copy_raw_stmt_in(m, p.raw)?;
+    let raw_bytes = ctx_used(m.context()).saturating_sub(before);
+    let mut queries: PgVec<'static, Query<'static>> = PgVec::new_in(m);
+    queries.try_reserve_exact(p.queries.len()).map_err(|_| m.oom(p.queries.len()))?;
+    for q in p.queries {
+        queries.push(copyfuncs::copy_query(m, q)?);
+    }
+    Ok((raw, mcx::vec_borrow_in(m, queries)?, raw_bytes))
+}
+
+fn copy_plan(m: Mcx<'static>, stmts: &[PlannedStmt<'static>]) -> PgResult<&'static [PlannedStmt<'static>]> {
+    let mut copied: PgVec<'static, PlannedStmt<'static>> = PgVec::new_in(m);
+    copied.try_reserve_exact(stmts.len()).map_err(|_| m.oom(stmts.len()))?;
+    for s in stmts {
+        copied.push(copyfuncs::copy_planned_stmt(m, s)?);
+    }
+    mcx::vec_borrow_in(m, copied)
+}
+
+fn new_source_part(p: &Picked) -> PgResult<(SourcePart, [usize; 2])> {
+    let (root, (raw, queries, raw_bytes), used) = fitted_root(|m| copy_source_trees(m, p))?;
+    let bytes = root.allocated()
+        + SendRoot::HEADER_BYTES as usize
+        + core::mem::size_of::<SourcePart>()
+        + core::mem::size_of_val(p.param_types)
+        + core::mem::size_of_val(p.relation_oids)
+        + core::mem::size_of_val(p.inval_items);
+    let part = SourcePart {
+        command_tag: p.command_tag,
+        param_types: p.param_types.into(),
+        cursor_options: p.cursor_options,
+        fixed_result: p.fixed_result,
+        requires_snapshot: p.requires_snapshot,
+        is_xact_exit_stmt: p.is_xact_exit_stmt,
+        relation_oids: p.relation_oids.into(),
+        inval_items: p.inval_items.into(),
+        query_bytes: used.saturating_sub(raw_bytes),
+        bytes,
+        raw,
+        queries,
+        root: Some(root),
+    };
+    Ok((part, [raw_bytes, used.saturating_sub(raw_bytes)]))
+}
+
+// The source and the plan in its slot as an entry, if they may be published.
+fn snapshot(
+    store: &Store,
+    h: CachedPlanSourceHandle,
+    cplan: CachedPlanHandle,
+    probe: &SharedProbe,
+    declared: &[Oid],
+) -> Result<Entry, SharedEvent> {
+    if let Some(why) = closed() {
+        return Err(why);
+    }
+    // Everything the entry will own is allocated on the cache's account.
+    let _home = home().enter();
+    let (user, sec_context) = miscinit::GetUserIdAndSecContext();
+    if user != probe.env.user || sec_context != probe.env.sec_context
+        || init_small::globals::MyDatabaseId() != probe.env.database
+        || guc::store::plan_settings_fingerprint() != probe.env.settings
+        || catalog_namespace::my_temp_namespace() != InvalidOid
+    {
+        return Err(SharedEvent::Environment);
+    }
+    let picked = pick(h, cplan, probe)?;
+    let hash = group_hash(&probe.env, picked.sql, declared);
+    if store.holds(hash, &probe.env, picked.sql, declared, &picked.binding) {
+        return Err(SharedEvent::Duplicate);
+    }
+    // No catalog access and no lock from here on: the views checked below
+    // are the ones the copies are made under.
+    let domains = dependencies(picked.relation_oids, picked.stmts);
+    let mut deps = Vec::with_capacity(domains.len());
+    for domain in domains {
+        let view = l2cache::view_gen(domain);
+        if view != l2cache::current_gen(domain) {
+            return Err(SharedEvent::Stale);
+        }
+        deps.push((domain, view));
+    }
+    if l2cache::view_moves() != probe.moves {
+        return Err(SharedEvent::Moved);
+    }
+
+    let mut split = [0usize; 4];
+    let source = match store.source_for(hash, &probe.env, picked.sql, declared) {
+        // Another binding of this statement is published: hold its source part.
+        Some(source) => source,
+        None => {
+            let (part, [raw, query]) = new_source_part(&picked).map_err(|_| SharedEvent::CopyFailed)?;
+            (split[0], split[1], split[3]) = (raw, query, part.bytes.saturating_sub(raw + query));
+            Arc::new(part)
+        }
+    };
+    let (root, stmts, plan_bytes) =
+        fitted_root(|m| copy_plan(m, picked.stmts)).map_err(|_| SharedEvent::CopyFailed)?;
+    let bytes = root.allocated()
+        + SendRoot::HEADER_BYTES as usize
+        + picked.sql.len()
+        + picked.binding.len()
+        + core::mem::size_of::<Entry>()
+        + core::mem::size_of_val(&deps[..])
+        + core::mem::size_of_val(declared);
+    split[2] = plan_bytes;
+    split[3] += bytes.saturating_sub(plan_bytes);
+    note_bytes(split);
+    Ok(Entry {
+        hash,
+        env: probe.env.clone(),
+        sql: picked.sql.into(),
+        declared: declared.into(),
+        binding: picked.binding.into_boxed_slice(),
+        source,
+        unnest_mode: picked.unnest_mode,
+        plan_bytes,
+        deps: deps.into_boxed_slice(),
+        bytes,
+        last_use: AtomicU64::new(0),
+        adopted: AtomicBool::new(false),
+        stmts,
+        root: Some(root),
+    })
+}
+
+/// Publish a saved source with the bound plan `cplan` in its slot. `probe`
+/// was taken before the source's parse analysis began, `declared` are the
+/// Parse message's parameter types. The caller has checked the transaction
+/// (no XID) and the statement's kind. Both handles may be stale.
+pub fn ShareCachedPlan(
+    h: CachedPlanSourceHandle,
+    cplan: CachedPlanHandle,
+    probe: &SharedProbe,
+    declared: &[Oid],
+) -> bool {
+    let Some(store) = store() else {
+        note(SharedEvent::Off);
+        return false;
+    };
+    let outcome = match snapshot(store, h, cplan, probe, declared) {
+        Ok(entry) => store.insert(entry),
+        Err(why) => why,
+    };
+    note(outcome);
+    outcome == SharedEvent::Published
+}
+
+/// The published statements of this text and these declared types that this
+/// backend may copy now: its view of every dependency is the recorded one.
+pub fn SharedStatementCandidates(
+    probe: &SharedProbe,
+    sql: &str,
+    declared: &[Oid],
+) -> Vec<SharedStatement> {
+    let Some(store) = store() else { return Vec::new() };
+    let found = store.candidates(&probe.env, sql, declared);
+    if found.is_empty() {
+        note(SharedEvent::Miss);
+    }
+    found
+}
+
+struct SourceTrees {
+    query_string: &'static str,
+    raw: &'static RawStmt<'static>,
+    query_list: &'static [Query<'static>],
+    relation_oids: &'static [Oid],
+    inval_items: &'static [(i32, u32)],
+    search_path: SearchPathMatcher<'static>,
+    result_desc: Option<Rc<TupleDescData<'static>>>,
+    param_types: &'static [Oid],
+}
+
+fn copy_source(
+    e: &Entry,
+    source_mcx: Mcx<'static>,
+    query_mcx: Mcx<'static>,
+) -> PgResult<Option<SourceTrees>> {
+    let sql = mcx::slice_borrow_in(source_mcx, e.sql.as_bytes())?;
+    let query_string: &'static str = core::str::from_utf8(sql).expect("query_string is UTF-8");
+    let raw = copy_raw_stmt_in(source_mcx, e.source.raw)?;
+    let mut queries: PgVec<'static, Query<'static>> = PgVec::new_in(query_mcx);
+    queries.try_reserve_exact(e.source.queries.len()).map_err(|_| query_mcx.oom(e.source.queries.len()))?;
+    for q in e.source.queries {
+        queries.push(copyfuncs::copy_query(query_mcx, q)?);
+    }
+    let query_list: &'static [Query<'static>] = mcx::vec_borrow_in(query_mcx, queries)?;
+    let relation_oids = mcx::slice_borrow_in(query_mcx, &e.source.relation_oids)?;
+    let inval_items = mcx::slice_borrow_in(query_mcx, &e.source.inval_items)?;
+    // This backend's own matcher: its generation is thread-local. The path
+    // it names must be the one the entry was analyzed under.
+    let search_path = catalog_namespace::GetSearchPathMatcher(query_mcx)?;
+    if search_path.addTemp || search_path.addCatalog != e.env.add_catalog
+        || search_path.schemas[..] != e.env.schemas[..]
+    {
+        return Ok(None);
+    }
+    let result_desc = plan_cache_compute_result_desc(source_mcx, query_list)?;
+    let param_types = mcx::slice_borrow_in(source_mcx, &e.source.param_types)?;
+    Ok(Some(SourceTrees {
+        query_string,
+        raw,
+        query_list,
+        relation_oids,
+        inval_items,
+        search_path,
+        result_desc,
+        param_types,
+    }))
+}
+
+// The invalidation callbacks walk the saved list only.
+fn watch(h: CachedPlanSourceHandle) {
+    with_cache(|pc| {
+        let pos = pc.saved_plan_list.len();
+        let src = source_mut(pc, h);
+        src.is_saved = true;
+        src.saved_pos = pos;
+        pc.saved_plan_list.push(h);
+    });
+}
+
+fn unwatch(h: CachedPlanSourceHandle) {
+    with_cache(|pc| {
+        let src = source_mut(pc, h);
+        src.is_saved = false;
+        let pos = src.saved_pos;
+        pc.saved_plan_list.swap_remove(pos);
+        if let Some(&moved) = pc.saved_plan_list.get(pos) {
+            source_mut(pc, moved).saved_pos = pos;
+        }
+    });
+}
+
+// What parse analysis would have left behind: the relations locked for the
+// transaction, and every invalidation those locks delivered processed.
+fn verify(h: CachedPlanSourceHandle, moves: u64) -> PgResult<bool> {
+    watch(h);
+    let locked = (|| {
+        let mut snapshot_set = false;
+        if !snapmgr::ActiveSnapshotSet() {
+            let snap: snapmgr::Snapshot = snapmgr::GetTransactionSnapshot()?;
+            snapmgr::PushActiveSnapshot(&snap)?;
+            snapshot_set = true;
+        }
+        let locked = TryLockCachedQuery(h);
+        if snapshot_set {
+            snapmgr::PopActiveSnapshot()?;
+        }
+        locked
+    })();
+    let valid = with_source(h, |src| src.is_valid);
+    unwatch(h);
+    Ok(locked? && valid && l2cache::view_moves() == moves)
+}
+
+/// Build in this backend the complete, valid, unsaved source that Parse
+/// would have built for the statement (CreateCachedPlan + CompleteCachedPlan)
+/// without parsing or analyzing it. `moves` is the probe's view count from
+/// before the lookup. None when the entry no longer holds for this backend:
+/// the caller parses as usual.
+pub fn AdoptCachedPlan(
+    shared: &SharedStatement,
+    moves: u64,
+) -> PgResult<Option<CachedPlanSourceHandle>> {
+    let e: &Entry = &shared.0;
+    if closed().is_some() || !matches!(e.standing(), Standing::Current) {
+        note(SharedEvent::View);
+        return Ok(None);
+    }
+    rearm_after_exit_teardown();
+    let source_ctx = leak_ctx("CachedPlanSource");
+    let query_ctx = sized_ctx("CachedPlanQuery", e.source.query_bytes);
+    let trees = match copy_source(e, ctx_mcx(source_ctx), ctx_mcx(query_ctx)) {
+        Ok(Some(trees)) => trees,
+        // Whatever the copy held of the two arenas is dropped by now.
+        other => {
+            reclaim_ctx(query_ctx);
+            reclaim_ctx(source_ctx);
+            return other.map(|_| {
+                note(SharedEvent::Environment);
+                None
+            });
+        }
+    };
+    ctx_ref(source_ctx).set_ident(Some(ident_prefix(trees.query_string)));
+    let h = register_source(CachedPlanSource {
+        handle_gen: 0,
+        query_string: trees.query_string,
+        commandTag: e.source.command_tag,
+        param_types: trees.param_types,
+        cursor_options: e.source.cursor_options,
+        fixed_result: e.source.fixed_result,
+        requires_reval: true,
+        requires_snapshot: e.source.requires_snapshot,
+        is_xact_exit_stmt: e.source.is_xact_exit_stmt,
+        raw_parse_tree: Some(trees.raw),
+        analyzed_parse_tree: None,
+        reanalyze: None,
+        post_rewrite: None,
+        query_list: trees.query_list,
+        planner_locks: None,
+        relation_oids: trees.relation_oids,
+        inval_items: trees.inval_items,
+        search_path: Some(trees.search_path),
+        result_desc: trees.result_desc,
+        gplan: None,
+        binding: None,
+        depends_on_rls: false,
+        rewrite_role_id: miscinit::GetUserId(),
+        rewrite_row_security: guc_tables::backing::row_security(),
+        is_complete: true,
+        is_saved: false,
+        is_valid: true,
+        is_oneshot: false,
+        dead: false,
+        sized_query_ctx: true,
+        generation: 0,
+        live_plans: 0,
+        saved_pos: 0,
+        generic_cost: -1.0,
+        total_custom_cost: 0.0,
+        num_generic_plans: 0,
+        num_custom_plans: 0,
+        source_ctx,
+        query_ctx,
+        pending_query_ctxs: Vec::new(),
+    });
+    match verify(h, moves) {
+        Ok(true) => {
+            e.adopted.store(true, Ordering::Relaxed);
+            note(SharedEvent::SourceHit);
+            Ok(Some(h))
+        }
+        Ok(false) => {
+            DropCachedPlan(h);
+            note(SharedEvent::Lost);
+            Ok(None)
+        }
+        Err(err) => {
+            DropCachedPlan(h);
+            Err(err)
+        }
+    }
+}
+
+/// Put the plan of the candidate bound to exactly these arguments into the
+/// source's slot, as GetBoundPlan would after planning. The caller then calls
+/// GetBoundPlan, which revalidates the source, checks the plan and takes its
+/// locks as for any plan it finds there. False when nothing was installed.
+pub fn AdoptBoundPlan(
+    h: CachedPlanSourceHandle,
+    candidates: &[SharedStatement],
+    params: ParamListHandle,
+) -> PgResult<bool> {
+    if candidates.is_empty() || closed().is_some() {
+        return Ok(false);
+    }
+    let Some(key) = unnamed::binding(params) else { return Ok(false) };
+    let Some(e) = candidates.iter().map(|c| &*c.0).find(|e| *e.binding == key[..]) else {
+        note(SharedEvent::Binding);
+        return Ok(false);
+    };
+    // A named statement can be bound long after its Parse: the plan holds
+    // only under the environment its entry was built in.
+    let (user, sec_context) = miscinit::GetUserIdAndSecContext();
+    if user != e.env.user || sec_context != e.env.sec_context
+        || init_small::globals::MyDatabaseId() != e.env.database
+        || guc::store::plan_settings_fingerprint() != e.env.settings
+        || catalog_namespace::my_temp_namespace() != InvalidOid
+    {
+        note(SharedEvent::Environment);
+        return Ok(false);
+    }
+    let active_path = catalog_namespace::ActiveSearchPathGeneration()?;
+    let fits = with_source(h, |src| {
+        src.is_saved && src.is_valid && !src.dead && !src.is_oneshot && src.gplan.is_none()
+            && src.binding.is_none() && !src.depends_on_rls && src.pending_query_ctxs.is_empty()
+            && *src.query_string == *e.sql && *src.param_types == *e.source.param_types
+            && src.cursor_options == e.source.cursor_options && src.rewrite_role_id == user
+            && src.search_path.as_ref().is_some_and(|m| {
+                m.generation == active_path && !m.addTemp && m.addCatalog == e.env.add_catalog
+                    && m.schemas[..] == e.env.schemas[..]
+            })
+    });
+    if !fits || e.unnest_mode != guc_tables::backing::pgrust_gravity_unnest() {
+        note(SharedEvent::Ineligible);
+        return Ok(false);
+    }
+    if !matches!(e.standing(), Standing::Current) {
+        note(SharedEvent::View);
+        return Ok(false);
+    }
+    // Nothing below reads a catalog or takes a lock, so the views checked
+    // above still stand when the plan enters the source's slot.
+    let moves = l2cache::view_moves();
+    let plan_ctx = sized_ctx("CachedPlan", e.plan_bytes);
+    ctx_ref(plan_ctx).set_ident(Some(ident_prefix(&e.sql)));
+    let stmt_list: &'static [PlannedStmt<'static>] = match copy_plan(ctx_mcx(plan_ctx), e.stmts) {
+        Ok(list) => list,
+        Err(err) => {
+            reclaim_ctx(plan_ctx);
+            return Err(err);
+        }
+    };
+    if l2cache::view_moves() != moves {
+        reclaim_ctx(plan_ctx);
+        note(SharedEvent::Moved);
+        return Ok(false);
+    }
+    let plan_role_id = miscinit::GetUserId();
+    with_cache(|pc| {
+        pc.handle_gen = pc.handle_gen.wrapping_add(1);
+        let handle_gen = pc.handle_gen;
+        let cost = cached_plan_cost(stmt_list, true);
+        let src = source_mut(pc, h);
+        src.generation += 1;
+        src.live_plans += 1;
+        src.total_custom_cost += cost;
+        src.num_custom_plans += 1;
+        let plan = CachedPlan {
+            handle_gen,
+            source: h,
+            admitting_for: None,
+            function_lookup: false,
+            stmt_list,
+            executor_locks: None,
+            plan_role_id,
+            depends_on_role: false,
+            unnest_mode: e.unnest_mode,
+            saved_xmin: InvalidTransactionId,
+            // The source's pin. GetBoundPlan adds the portal's.
+            refcount: 1,
+            generation: src.generation,
+            is_saved: true,
+            is_valid: true,
+            plan_ctx,
+        };
+        let idx = match pc.plan_free.pop() {
+            Some(i) => {
+                pc.plans[i as usize] = Some(plan);
+                i
+            }
+            None => {
+                pc.plans.push(Some(plan));
+                (pc.plans.len() - 1) as u32
+            }
+        };
+        let src = source_mut(pc, h);
+        src.binding = Some(key);
+        src.gplan = Some(CachedPlanHandle(encode(idx, handle_gen)));
+    });
+    e.adopted.store(true, Ordering::Relaxed);
+    note(SharedEvent::PlanHit);
+    Ok(true)
+}
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// A private store of `budget` bytes, and the size of one entry in it.
+    pub(crate) struct TestStore(Store);
+
+    impl TestStore {
+        pub(crate) fn new(budget: usize) -> TestStore {
+            TestStore(Store::new(budget))
+        }
+
+        pub(crate) fn publish(
+            &self,
+            h: CachedPlanSourceHandle,
+            cplan: CachedPlanHandle,
+            probe: &SharedProbe,
+            declared: &[Oid],
+        ) -> SharedEvent {
+            match snapshot(&self.0, h, cplan, probe, declared) {
+                Ok(entry) => self.0.insert(entry),
+                Err(why) => why,
+            }
+        }
+
+        pub(crate) fn candidates(&self, probe: &SharedProbe, sql: &str, declared: &[Oid]) -> Vec<SharedStatement> {
+            self.0.candidates(&probe.env, sql, declared)
+        }
+
+        pub(crate) fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        pub(crate) fn bytes(&self) -> usize {
+            self.0.bytes.load(Ordering::Relaxed)
+        }
+    }
+
+    pub(crate) fn entry_bytes(shared: &SharedStatement) -> usize {
+        shared.0.bytes + shared.0.source.bytes
+    }
+
+    /// This thread's published bytes so far: raw, query, plan, other.
+    pub(crate) fn published_split() -> [u64; 4] {
+        OWN_BYTES.with(|c| core::array::from_fn(|i| c[i].get()))
+    }
+
+    /// What the entry took when its three trees shared one root grown by doubling.
+    pub(crate) fn one_root_bytes(h: CachedPlanSourceHandle, cplan: CachedPlanHandle, probe: &SharedProbe) -> usize {
+        let picked = pick(h, cplan, probe).ok().expect("a shareable pair");
+        let mut root = SendRoot::new_owned_unpooled("SharedStatement", OWNER);
+        let m = static_mcx(&mut root);
+        copy_source_trees(m, &picked).unwrap();
+        copy_plan(m, picked.stmts).unwrap();
+        let bytes = root.allocated();
+        // SAFETY: nothing kept of the copies.
+        unsafe { root.free_arena() };
+        bytes
+    }
+}

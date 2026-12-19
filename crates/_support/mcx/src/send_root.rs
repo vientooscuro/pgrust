@@ -56,6 +56,14 @@ impl SendRoot {
         r
     }
 
+    /// `new_owned_unpooled` whose first block holds `init` bytes (`MemoryContext::new_unobserved_unpooled_sized`).
+    #[cfg(feature = "std")]
+    pub fn new_owned_unpooled_sized(name: &'static str, o: memledger::Owner, init: usize) -> SendRoot {
+        let mut r = SendRoot::of(MemoryContext::new_unobserved_unpooled_sized(name, init));
+        r.set_owner(o);
+        r
+    }
+
     #[cfg(feature = "std")]
     pub fn new_owned_small(name: &'static str, o: memledger::Owner) -> SendRoot {
         let mut r = SendRoot::new_small(name);
@@ -95,6 +103,18 @@ impl SendRoot {
 
     pub fn holds(&self, a: &RootA) -> bool {
         a.0 == self.0
+    }
+
+    /// Frees a root used as an arena: values leaked into it (node trees, which have no destructors) go with its blocks,
+    /// where the plain drop keeps a root that still holds live bytes.
+    ///
+    /// # Safety
+    /// Nothing reaches a block of this root afterwards.
+    pub unsafe fn free_arena(self) {
+        let ctx = self.0;
+        core::mem::forget(self);
+        // SAFETY: made by `Box::leak` in `of` and taken back once; the caller answers for the blocks.
+        drop(unsafe { alloc::boxed::Box::from_raw(ctx.as_ptr()) });
     }
 }
 

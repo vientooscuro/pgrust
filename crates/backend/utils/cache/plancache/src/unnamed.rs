@@ -11,7 +11,7 @@ use types_core::{
 };
 use types_portal::params;
 
-fn binding(params: ParamListHandle) -> Option<Vec<u8>> {
+pub(super) fn binding(params: ParamListHandle) -> Option<Vec<u8>> {
     if params.is_null() || params::is_fetch_hooked(params) || params::num_params(params) > 64 {
         return None;
     }
