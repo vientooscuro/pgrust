@@ -347,6 +347,27 @@ impl<'g, 'p> Gx<'g, 'p> {
                     }
                     Op::Project(_) => {}
                     Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT, unique: true, .. }) if bounded => return true,
+                    // A unique LEFT probe also passes exactly one row. Preserve
+                    // the existing Memoize and nested-owner choices by admitting
+                    // only simple, non-expanding scan lookups before it.
+                    Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, unique: true, marks: false, .. }) if bounded => {
+                        let scan = |p: &PipelineNode<'_>| matches!(p.source, Source::Index { .. } | Source::Range { .. });
+                        if root != self.graph.root as usize || self.graph.recheck || !stmt.subplans.is_nil() || !scan(&ps[root]) {
+                            return false;
+                        }
+                        let mut joined = false;
+                        for op in ps[root].ops.iter() {
+                            match op {
+                                Op::Filter(_) if !joined => {}
+                                Op::Project(_) | Op::Limit { ties: None, .. } => {}
+                                Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, unique: true, marks: false, .. }) => joined = true,
+                                Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT, unique: true, inner, .. })
+                                    if scan(inner) && inner.ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_))) => joined = true,
+                                _ => return false,
+                            }
+                        }
+                        return true;
+                    }
                     _ => return false,
                 }
             }
