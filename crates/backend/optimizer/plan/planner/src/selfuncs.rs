@@ -4027,29 +4027,37 @@ fn eqjoinsel_inner(
         let mut hasmatch2: mcx::PgVec<'_, bool> = mcx::PgVec::new_in(run.mcx);
         hasmatch2.extend(core::iter::repeat_n(false, values2.len()));
 
-        // Armed frame: by-ref equality procs (jsonb, text, arrays) detoast
-        // and allocate their result. C leaks these into the planner context;
-        // a scratch AllocSet keeps the O(n*m) MCV cross-product bounded.
-        let scratch = ::mcx::MemoryContext::new_wholesale("eqjoinsel_inner");
-        let smcx = scratch.mcx();
-
         let mut matchprodfreq = 0.0f64;
-        let mut nmatches = 0i32;
-        for i in 0..values1.len() {
-            for j in 0..values2.len() {
-                if hasmatch2[j] {
-                    continue;
-                }
-                if op_test_raw(smcx, &mut eqproc, collation, values1[i], values2[j], true)? {
-                    hasmatch1[i] = true;
-                    hasmatch2[j] = true;
-                    // C accumulates the float4 product (f32 multiply).
-                    matchprodfreq += (numbers1[i] * numbers2[j]) as f64;
-                    nmatches += 1;
-                    break;
+        let nmatches = if let Some(n) = slot_compare::match_common_values(
+            &eqproc, values1, values2, &mut hasmatch1, &mut hasmatch2,
+            |i, j| matchprodfreq += (numbers1[i] * numbers2[j]) as f64,
+        ) {
+            n
+        } else {
+            // Armed frame: by-ref equality procs (jsonb, text, arrays) detoast
+            // and allocate their result. C leaks these into the planner context;
+            // a scratch AllocSet keeps the O(n*m) MCV cross-product bounded.
+            let scratch = ::mcx::MemoryContext::new_wholesale("eqjoinsel_inner");
+            let smcx = scratch.mcx();
+
+            let mut nmatches = 0i32;
+            for i in 0..values1.len() {
+                for j in 0..values2.len() {
+                    if hasmatch2[j] {
+                        continue;
+                    }
+                    if op_test_raw(smcx, &mut eqproc, collation, values1[i], values2[j], true)? {
+                        hasmatch1[i] = true;
+                        hasmatch2[j] = true;
+                        // C accumulates the float4 product (f32 multiply).
+                        matchprodfreq += (numbers1[i] * numbers2[j]) as f64;
+                        nmatches += 1;
+                        break;
+                    }
                 }
             }
-        }
+            nmatches
+        };
         matchprodfreq = clamp_probability(matchprodfreq);
         let mut matchfreq1 = 0.0f64;
         let mut unmatchfreq1 = 0.0f64;
@@ -4204,24 +4212,32 @@ fn eqjoinsel_semi(
         let mut hasmatch2: mcx::PgVec<'_, bool> = mcx::PgVec::new_in(run.mcx);
         hasmatch2.extend(core::iter::repeat_n(false, clamped_nvalues2));
 
-        // Armed frame: see eqjoinsel_inner.
-        let scratch = ::mcx::MemoryContext::new_wholesale("eqjoinsel_semi");
-        let smcx = scratch.mcx();
+        let nmatches = if let Some(n) = slot_compare::match_common_values(
+            &eqproc, values1, &values2[..clamped_nvalues2], &mut hasmatch1, &mut hasmatch2,
+            |_, _| {},
+        ) {
+            n
+        } else {
+            // Armed frame: see eqjoinsel_inner.
+            let scratch = ::mcx::MemoryContext::new_wholesale("eqjoinsel_semi");
+            let smcx = scratch.mcx();
 
-        let mut nmatches = 0i32;
-        for i in 0..values1.len() {
-            for j in 0..clamped_nvalues2 {
-                if hasmatch2[j] {
-                    continue;
-                }
-                if op_test_raw(smcx, &mut eqproc, collation, values1[i], values2[j], true)? {
-                    hasmatch1[i] = true;
-                    hasmatch2[j] = true;
-                    nmatches += 1;
-                    break;
+            let mut nmatches = 0i32;
+            for i in 0..values1.len() {
+                for j in 0..clamped_nvalues2 {
+                    if hasmatch2[j] {
+                        continue;
+                    }
+                    if op_test_raw(smcx, &mut eqproc, collation, values1[i], values2[j], true)? {
+                        hasmatch1[i] = true;
+                        hasmatch2[j] = true;
+                        nmatches += 1;
+                        break;
+                    }
                 }
             }
-        }
+            nmatches
+        };
         let mut matchfreq1 = 0.0f64;
         for i in 0..values1.len() {
             if hasmatch1[i] {
