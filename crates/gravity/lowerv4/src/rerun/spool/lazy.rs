@@ -42,6 +42,100 @@ pub(crate) fn declare(px: &mut Px<'_, '_>, k: usize, j: usize) -> (Option<Lazy>,
     (lazy, ahead)
 }
 
+/// A plan Sort reads all rows at the first fetch. A simple Group and
+/// a sorted count above it cannot call user code or raise on a later
+/// row. Keep the fill's usual error licence, but let the ordinary wait
+/// run this exclusive chain at the nest's first row, just as PG does.
+/// No hashed or shared table and no intervening life of a run's slot.
+fn grouped_count(gx: &crate::graph::Gx<'_, '_>, f: usize, k: usize, j: usize) -> bool {
+    use gravity_decompose::catalog::Am;
+    use gravity_decompose::ops::shared::agg::GroupForm;
+    use types_nodes::jointype::JoinType;
+    use crate::rerun::spool::form;
+    let ps = gx.pipelines();
+    if f < 2 || f >= k || gx.graph.acts { return false; }
+    let (a, b) = (f - 2, f - 1);
+    let Some(stmt) = gx.graph.stmt else { return false };
+    if stmt.commandType != types_nodes::CmdType::CMD_SELECT || stmt.hasModifyingCTE
+        || !stmt.rowMarks.is_nil() || !stmt.partPruneInfos.is_nil()
+        || !matches!(ps[k].ops.get(j), Some(Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT,
+                params, facts, .. })) if params.is_nil() && facts.invariant)
+        || gx.graph.reruns.iter().any(|r| [a, b, f, k].iter().any(|&i| r.pipelines.contains(&(i as u16))))
+        || gx.graph.init_plans.iter().any(|p| (a..=f).contains(&(p.pipeline as usize)))
+    {
+        return false;
+    }
+    // A full index walk is likely to need the material anyway. Wait
+    // only on a leading equality with no post-filter, estimated to fit
+    // on one page. This price gate never decides whether a row exists.
+    if !matches!(&ps[k].source, Source::Index { keys, only: false, .. }
+        if keys.len() == 1 && keys[0].col == 1 && keys[0].attno > 0
+            && keys[0].form == gravity_decompose::graph::KeyForm::Op
+            && matches!(keys[0].opno, 94 | 96 | 410)
+            && (keys[0].value.as_const().is_some()
+                || keys[0].value.as_param().is_some_and(|p| p.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXTERN)))
+    {
+        return false;
+    }
+    let page = stmt.planTree.and_then(|n| n.as_limit())
+        .filter(|l| l.limitOption == types_nodes::nodes_enums::LimitOption::LIMIT_OPTION_COUNT)
+        .and_then(|l| match gravity_decompose::ops::bound(l.limitCount) {
+            gravity_decompose::graph::Bound::Const(n) if n > 0 => Some(n as f64),
+            _ => None,
+        });
+    let scan = gravity_decompose::lifetime::node_of(stmt, ps[k].node_id)
+        .and_then(|(n, _)| n.as_index_scan());
+    if !scan.zip(page).is_some_and(|(s, n)| s.scan.plan.qual.is_nil()
+        && s.scan.plan.plan_rows > 0.0 && s.scan.plan.plan_rows <= n)
+    {
+        return false;
+    }
+    let (Some(dedup), Some(count)) = (gx.group_at(a), gx.group_at(b)) else { return false };
+    if dedup.form != GroupForm::Group || count.form != GroupForm::Sorted
+        || !dedup.aggs.is_empty() || count.aggs.is_empty()
+        || [(a, dedup), (b, count)].iter().any(|&(i, g)| {
+            let slot = g.slot;
+            g.producer.0 as usize != i || g.set.is_some() || g.two_pass.is_some() || g.keys.is_empty()
+                || g.keys.iter().any(|key| key.user_eq != 0 || !key.expr.node().as_var().is_some_and(|v|
+                    matches!(v.vartype, 16 | 20 | 21 | 23 | 1082 | 1114 | 1184)
+                        || v.vartype == 25 && matches!(key.coll, 100 | 950 | 951)))
+                || !matches!(ps[i+1].source, Source::Breaker { slot: s } if s == slot)
+                || gx.life_of(i+1, slot) != Some(g.producer) || ps[i+1].desc.consumes.len() != 1
+                || (i+1..=k).any(|t| ps[t].desc.produces() == Some(slot))
+        })
+    {
+        return false;
+    }
+    let real_sort = gravity_decompose::lifetime::node_of(stmt, dedup.node_id)
+        .and_then(|(n, _)| n.as_plan()?.lefttree)
+        .is_some_and(|n| n.node_tag() == types_nodes::NodeTag::T_Sort);
+    if !real_sort || !matches!(ps[a].source, Source::Range { am: Am::Heap, .. })
+        || !ps[a].desc.consumes.is_empty() || !ps[a].ops.iter().all(|op| match op {
+            Op::Filter(_) | Op::Project(_) => true,
+            Op::Join(JoinDesc::Nest { inner, .. }) =>
+                matches!(inner.source, Source::Index { .. }) && inner.desc.consumes.is_empty(),
+            _ => false,
+        })
+        || (a..=f).any(|i| form::reads_param(&ps[i]))
+        || crate::effects::fed_user_code(gx, f)
+    {
+        return false;
+    }
+    if !count.aggs.iter().all(|agg| agg.node.as_aggref().is_some_and(|r|
+        matches!(r.aggfnoid, 2147 | 2803) && r.aggfilter.is_none()
+        && crate::effects::visible::agg::walk_folds(gx, agg)
+        && crate::effects::visible::agg::final_quiet(agg))) {
+        return false;
+    }
+    let Some((Op::Join(JoinDesc::Spool), rest)) = ps[f].ops.split_last() else { return false };
+    if !ps[b].ops.iter().chain(rest.iter()).all(|op| matches!(op, Op::Project(l)
+        if l.iter().all(|t| t.as_target_entry().is_some_and(|e| e.expr.as_var().is_some()
+            || e.expr.as_const().is_some() || e.expr.as_aggref().is_some())))) {
+        return false;
+    }
+    true
+}
+
 /// `declare`'s wait, the licence of a loud fill's run ahead in pipeline order put in `ahead`.
 fn fill_wait(px: &mut Px<'_, '_>, k: usize, j: usize, ahead: &mut Option<gravity_decompose::effects::Licence>) -> Option<Lazy> {
     let gx = px.gx;
@@ -82,7 +176,11 @@ fn fill_wait(px: &mut Px<'_, '_>, k: usize, j: usize, ahead: &mut Option<gravity
     let copies = crate::rerun::spool::readers::copies(gx, kf).unwrap_or_else(|| PgVec::new_in(gx.mcx));
     // errorhold (D1108 row 2): a licensed fill stays in pipeline order (deferred, a fill over a hashed aggregate
     // and a merge join tripped breaker.rs's sort-run shape check at the wait; its recheck licence repairs an early raise)
-    if !matches!(crate::lifetime::material::spool_fill(gx, kf), Ok((r, false)) if r == ik || copies.contains(&ik)) || crate::rerun::spool::form::eager_licensed(gx, kf) {
+    if !matches!(crate::lifetime::material::spool_fill(gx, kf), Ok((r, false)) if r == ik || copies.contains(&ik)) {
+        return None;
+    }
+    let licensed = crate::rerun::spool::form::eager_licensed(gx, kf);
+    if licensed && !(copies.is_empty() && grouped_count(gx, kf, k, j)) {
         return None;
     }
     // D4569: a SELECT's union nest copies (readers.rs `union_nest`) read a calm fill run once in pipeline order ahead of

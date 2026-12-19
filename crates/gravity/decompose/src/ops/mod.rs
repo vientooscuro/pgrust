@@ -483,13 +483,68 @@ pub fn page_rows(count: Bound<'_>, offset: Bound<'_>, ties: bool) -> Option<u64>
     Some(count as u64 + offset)
 }
 
+/// An additional empty page proof for projections with correlated
+/// subplans. The gate must be the entire one-time qual. A false item
+/// after an effectful or fallible qual cannot close the page on its own.
+/// Leave every subplan in the original PlannedStmt for plan_gates and
+/// held::plan, exactly as for LIMIT 0.
+fn closed_projection(limit: &Limit<'_>) -> bool {
+    let mut next = limit.plan.lefttree;
+    while let Some(n) = next {
+        let Some(p) = n.as_plan() else { return false };
+        if p.righttree.is_some() || !p.initPlan.is_nil() || !p.qual.is_nil() || p.parallel_aware || p.async_capable {
+            return false;
+        }
+        next = p.lefttree;
+        if let Some(r) = n.as_result() {
+            let Some(mut gate) = r.resconstantqual else { continue };
+            if let Some(l) = gate.as_list() {
+                if l.len() != 1 { return false; }
+                gate = l.nth(0);
+            }
+            return next.is_none() && gate.as_const().is_some_and(|c| {
+                c.consttype == types_core::BOOLOID && c.constbyval && c.constlen == 1
+                    && (c.constisnull || !c.constvalue.as_bool())
+            });
+        }
+        // A Sort may initialize user code before reading its input.
+        // Only admit known built-in comparisons on their exact types.
+        let Some(s) = n.as_sort() else { return false };
+        let Some(child) = next.and_then(|t| t.as_plan()) else { return false };
+        let k = s.numCols as usize;
+        if k == 0 || s.gravity_rewrite.is_some() || s.sortColIdx.len() != k
+            || s.sortOperators.len() != k || s.collations.len() != k || s.nullsFirst.len() != k
+        {
+            return false;
+        }
+        for i in 0..k {
+            let slot = s.sortColIdx[i];
+            if slot <= 0 || slot as usize > child.targetlist.len() { return false; }
+            let Some(t) = child.targetlist.nth(slot as usize - 1).as_target_entry() else { return false };
+            if t.resno != slot || !matches!((nodes_core::expr_type(t.expr), s.sortOperators[i], s.collations[i]),
+                (23, 97 | 521, 0) | (20, 412 | 413, 0) | (16, 58 | 59, 0) | (1082, 1095 | 1097, 0)
+                | (1114, 2062 | 2064, 0) | (1184, 1322 | 1324, 0)
+                | (25, 664 | 666, 100 | 950 | 951))
+            {
+                return false;
+            }
+        }
+    }
+    false
+}
+
 /// No child of this literal, top-level LIMIT can be pulled. Do not fold
 /// parameters here: a generic plan must work for every future binding.
 /// OFFSET expressions, row locks, pruning and writes still take the full
 /// path, including writes in an otherwise unread WITH query.
 pub fn empty_page(stmt: &types_nodes::plannodes::PlannedStmt<'_>) -> bool {
     let Some(limit) = stmt.planTree.and_then(|n| n.as_limit()) else { return false };
-    matches!(bound(limit.limitCount), Bound::Const(0))
+    let count = bound(limit.limitCount);
+    (matches!(count, Bound::Const(0))
+        || (!stmt.subplans.is_nil() && matches!(count, Bound::Const(c) if c > 0)
+            && !stmt.parallelModeNeeded && !stmt.hasReturning && stmt.utilityStmt.is_none() && stmt.resultRelations.is_nil()
+            && limit.plan.initPlan.is_nil() && limit.plan.righttree.is_none()
+            && closed_projection(limit)))
         && matches!(bound(limit.limitOffset), Bound::All | Bound::Const(0..=i64::MAX))
         && limit.limitOption == LimitOption::LIMIT_OPTION_COUNT
         && limit.plan.qual.is_nil()

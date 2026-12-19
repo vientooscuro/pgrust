@@ -407,6 +407,69 @@ fn rerun_set_in(b: &Builder<'_, '_>, p0: usize, params: &[i32], k: Kind, owner: 
     Ok((set, slots))
 }
 
+/// A correlated subplan sometimes has just a hash build and a
+/// re-executed probe producing one plain aggregate. If the hash table
+/// was already proved independent of the subplan's changing parameters,
+/// charge its construction to the first call of that subplan. No need
+/// to narrow the probe to a single worker or change errors at first use:
+/// the build only copies heap columns and hashes a bare int4 key.
+fn first_hash(b: &Builder<'_, '_>, from: usize, node_id: i32, plan_id: i32,
+    inner: &crate::graph::PipelineNode<'_>) -> bool {
+    use crate::catalog::Am;
+    use crate::graph::{Op, Source};
+    use crate::join::{JoinDesc, KeyRaise};
+    use gravity_abi::breaker::BreakerKind;
+    use gravity_program::End;
+    use types_nodes::jointype::JoinType;
+    let g = &b.graph;
+    if plan_id <= 0 || from + 2 != g.pipelines.len() || from + 1 > u16::MAX as usize {
+        return false;
+    }
+    let build = &g.pipelines[from];
+    let probe = &g.pipelines[from + 1];
+    let Some(slot) = build.desc.produces() else { return false };
+    let Some(output) = probe.desc.produces() else { return false };
+    if slot == output || !matches!(build.desc.ends_in, End::Breaker(br) if br.kind == BreakerKind::HashBuild)
+        || !matches!(probe.desc.ends_in, End::Breaker(br) if br.kind == BreakerKind::PlainAgg)
+        || !matches!(build.source, Source::Range { am: Am::Heap, .. })
+        || !matches!(probe.source, Source::Range { am: Am::Heap, .. } | Source::Bitmap { .. })
+        || !matches!(inner.source, Source::Breaker { slot: x } if x == output)
+        || !build.desc.consumes.is_empty() || probe.desc.consumes.len() != 1
+        || !probe.desc.consumes.contains(&slot) || inner.desc.consumes.contains(&slot)
+        || b.stmt.commandType != types_nodes::CmdType::CMD_SELECT || b.stmt.hasModifyingCTE
+        || !b.stmt.rowMarks.is_nil() || !b.stmt.partPruneInfos.is_nil()
+    {
+        return false;
+    }
+    // Existing declaration is a single-member rerun. Keep the exact
+    // same reader and slot, with no other consumers or reset owners.
+    let x = from as u16;
+    let y = (from + 1) as u16;
+    let owner = |r: &crate::graph::Rerun| r.node_id == node_id && r.plan_id == plan_id;
+    if g.reruns.iter().filter(|r| owner(r)).count() != 1
+        || g.reruns.iter().any(|r| if owner(r) {
+            r.pipelines.len() != 1 || !r.pipelines.contains(&y) || !slot_has(&r.slots, slot)
+        } else { r.pipelines.contains(&x) || r.pipelines.contains(&y) })
+        || g.init_plans.iter().any(|p| p.pipeline == x || p.pipeline == y)
+        || g.kept.contains(&x) || g.kept.contains(&y) || sub_build(b, from)
+        || !g.kept_by.iter().any(|r| r.node_id == node_id && r.plan_id == plan_id && r.pipeline == x
+            && matches!(r.by, KeptBy::Pg { marks: false } | KeptBy::Usual { marks: false, .. }))
+    {
+        return false;
+    }
+    let Some((Op::Join(JoinDesc::Build { keys, decls, .. }), body)) = build.ops.split_last() else { return false };
+    if keys.len() != 1 || decls.len() != 1 || decls[0].raise != KeyRaise::None
+        || !keys.nth(0).as_var().is_some_and(|v| v.vartype == types_core::INT4OID)
+        || !body.iter().all(|op| matches!(op, Op::Project(l)
+            if l.iter().all(|n| n.as_target_entry().is_some_and(|t| t.expr.as_var().is_some()))))
+    {
+        return false;
+    }
+    probe.ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Probe {
+        slot: s, jointype: JoinType::JOIN_LEFT, clauses, marks: false, outer_first: true, catalog: false, ..
+    }) if *s == slot && clauses.len() == 1 && clauses.nth(0).as_op_expr().is_some_and(|op| op.opno == 96)))
+}
+
 /// D2117: the pipelines nested SubPlan `plan_id` (at node `node_id`, its plan mapped since pipeline `p0`, its embedded
 /// inner `inner`) reads, through its own rerun set's members, that no rerun set runs again run once, at the statement's
 /// start, where PostgreSQL 18.6 runs them at the SubPlan's first evaluation (its plan's first scan: a rescan with no changed
@@ -483,6 +546,9 @@ pub(crate) fn sub_kept_fills(b: &Builder<'_, '_>, p0: usize, node_id: i32, plan_
                 }
             }
         }
+    }
+    if keep.is_empty() && first_hash(b, p0, node_id, plan_id, inner) {
+        keep.push(p0 as u16);
     }
     keep
 }
