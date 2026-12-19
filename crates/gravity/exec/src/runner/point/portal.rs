@@ -146,6 +146,7 @@ impl<'m> Source<'m> {
 /// What C1 serves.
 enum What {
     Empty(&'static NodeList<'static>),
+    EmptyOuter(Shape<'static>, &'static NodeList<'static>),
     NoFrom(&'static NodeList<'static>),
     InitConst(&'static NodeList<'static>, types_nodes::Node<'static>),
     Probe(Shape<'static>),
@@ -232,7 +233,7 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
             }
             Verdict::Take(s) => Some(What::Probe(s)),
         },
-    });
+    }).or_else(|| outer_key(pstmt, ps, cplan));
     let what = if !params.is_null() && pstmt.planTree.is_some_and(|n| n.as_limit().is_some())
         && !types_portal::params::is_fetch_hooked(params)
     {
@@ -412,26 +413,35 @@ fn closed_result<'p>(p: &PlannedStmt<'p>, ps: &[ParamExternData]) -> Option<&'p 
         } else {
             // Only known, noncollatable ordering operators. A user-defined
             // sort support procedure may have work to do at initialization.
-            let sort = node.as_sort()?;
-            let n = usize::try_from(sort.numCols).ok()?;
-            if sort.gravity_rewrite.is_some() || n == 0 || sort.sortColIdx.len() != n || sort.sortOperators.len() != n
-                || sort.collations.len() != n || sort.nullsFirst.len() != n || sort.collations.iter().any(|&c| c != 0)
-            {
-                return None;
-            }
-            let src = &plan.lefttree?.as_plan()?.targetlist;
-            for (&idx, &op) in sort.sortColIdx.iter().zip(sort.sortOperators) {
-                if idx <= 0 || idx as usize > src.len() { return None; }
-                let te = src.nth(idx as usize - 1).as_target_entry()?;
-                let typ = gravity_expr::nodes::func::expr_type(te.expr);
-                if !matches!((typ, op), (23, 97 | 521) | (20, 412 | 413) | (1082, 1095 | 1097) | (1114, 2062 | 2064) | (1184, 1322 | 1324)) {
-                    return None;
-                }
-            }
+            plain_sort(node)?;
         }
         node = plan.lefttree?;
     }
-    let cols = &limit.plan.targetlist;
+    empty_columns(&limit.plan.targetlist)
+}
+
+fn plain_sort(node: types_nodes::Node<'_>) -> Option<()> {
+    let plan = node.as_plan()?;
+    let sort = node.as_sort()?;
+    let n = usize::try_from(sort.numCols).ok()?;
+    if sort.gravity_rewrite.is_some() || n == 0 || sort.sortColIdx.len() != n || sort.sortOperators.len() != n
+        || sort.collations.len() != n || sort.nullsFirst.len() != n || sort.collations.iter().any(|&c| c != 0)
+    {
+        return None;
+    }
+    let src = &plan.lefttree?.as_plan()?.targetlist;
+    for (&idx, &op) in sort.sortColIdx.iter().zip(sort.sortOperators) {
+        if idx <= 0 || idx as usize > src.len() { return None; }
+        let te = src.nth(idx as usize - 1).as_target_entry()?;
+        let typ = gravity_expr::nodes::func::expr_type(te.expr);
+        if !matches!((typ, op), (23, 97 | 521) | (20, 412 | 413) | (1082, 1095 | 1097) | (1114, 2062 | 2064) | (1184, 1322 | 1324)) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn empty_columns<'p>(cols: &'p NodeList<'p>) -> Option<&'p NodeList<'p>> {
     for t in cols.iter() {
         let te = t.as_target_entry()?;
         if !te.resjunk && (super::out::cstring(te) || te.resname.is_some_and(|n| n.len() >= gravity_program::program::NAME_LEN)) {
@@ -441,10 +451,104 @@ fn closed_result<'p>(p: &PlannedStmt<'p>, ps: &[ParamExternData]) -> Option<&'p 
     Some(cols)
 }
 
+// The outer side of a nested loop must yield a row before any
+// inner reader or projection runs. An empty B-tree equality range
+// proves the whole page empty, even with residual filters.
+fn outer_key(p: &'static PlannedStmt<'static>, ps: &[ParamExternData], cplan: CachedPlanHandle) -> Option<What> {
+    use types_nodes::jointype::JoinType;
+    use types_nodes::parsenodes::RTEKind;
+    use types_nodes::nodes_enums::CmdType;
+    let root = p.planTree?;
+    let limit = root.as_limit()?;
+    if p.commandType != CmdType::CMD_SELECT || !p.canSetTag || p.hasReturning || p.utilityStmt.is_some()
+        || p.hasModifyingCTE || p.dependsOnRole || p.transientPlan || p.parallelModeNeeded
+        || !p.rowMarks.is_nil() || !p.resultRelations.is_nil() || !p.partPruneInfos.is_nil()
+        || !p.appendRelations.is_nil() || p.rtable.len() < 2
+        || xact::IsolationIsSerializable() || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery()
+        || snapmgr::HistoricSnapshotActive()
+    {
+        return None;
+    }
+    // Leave an already compiled portal on its ordinary path without
+    // changing the admission counters or touching its LRU stamp.
+    if crate::glue::plan_key(cplan, 0).is_some_and(|k| crate::with_existing_backend(|b| b.memo.peek(k).is_some()) == Some(true)) {
+        return None;
+    }
+    let (mut n, _) = select::fixed_limit(root, ps)?;
+    let mut joined = false;
+    let index = loop {
+        let plan = n.as_plan()?;
+        if plan.parallel_aware || plan.async_capable || !plan.initPlan.is_nil() { return None; }
+        if let Some(i) = n.as_index_scan() { break i; }
+        if let Some(j) = n.as_nest_loop() {
+            if !matches!(j.join.jointype, JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI)
+                || plan.righttree.is_none()
+            { return None; }
+            joined = true;
+        } else if plan.righttree.is_some() {
+            return None;
+        } else if let Some(r) = n.as_result() {
+            if r.resconstantqual.is_some() { return None; }
+        } else {
+            plain_sort(n)?;
+        }
+        n = plan.lefttree?;
+    };
+    if !joined || !index.indexorderby.is_nil() || !index.indexorderbyorig.is_nil() || !index.indexorderbyops.is_nil()
+        || index.scan.plan.lefttree.is_some() || index.scan.plan.righttree.is_some() || index.indexqual.len() != 1
+        || !matches!(index.indexorderdir, 1 | -1) || !probe::params_fit(&index.indexqual, ps)
+    { return None; }
+    let key = probe::key_of(index.indexqual.nth(0))?;
+    if key.attno != 1 || key.opno != 96 || key.opfuncid != types_core::fmgr::F_INT4EQ { return None; }
+    for item in p.rtable.iter() {
+        let r = item.as_range_tbl_entry()?;
+        if !r.securityQuals.is_nil() || r.security_barrier || r.tablesample.is_some()
+            || !matches!(r.rtekind, RTEKind::RTE_RELATION | RTEKind::RTE_JOIN | RTEKind::RTE_SUBQUERY | RTEKind::RTE_RESULT)
+            || r.rtekind == RTEKind::RTE_RELATION && r.relkind != types_rel::RELKIND_RELATION
+        { return None; }
+    }
+    let pos = usize::try_from(index.scan.scanrelid).ok()?;
+    if pos == 0 || pos > p.rtable.len() { return None; }
+    let entry = p.rtable.nth(pos - 1).as_range_tbl_entry()?;
+    if entry.rtekind != RTEKind::RTE_RELATION || entry.inh { return None; }
+    let cols = empty_columns(&limit.plan.targetlist)?;
+    Some(What::EmptyOuter(Shape { scan: index, relid: entry.relid, lockmode: entry.rellockmode, page: None }, cols))
+}
+
+fn outer_absent<'m>(
+    mcx: Mcx<'m>, pstmt: &PlannedStmt<'_>, s: &Shape<'_>, ps: &[ParamExternData],
+) -> PgResult<bool> {
+    if snapmgr::GetActiveSnapshot().snapshot_type != types_snapshot::SNAPSHOT_MVCC { return Ok(false); }
+    super::super::start_checks(pstmt, Cmd::Select, mcx)?;
+    let heap = table::table_open(mcx, s.relid, NoLock)?;
+    let index = indexam::index_open(mcx, s.scan.indexid, select::index_lockmode(s))?;
+    if super::rel::table_refusal(&heap).is_some() || !super::rel::index_of(&heap, &index)
+        || !probe::ssi_index(&heap, &index, s.scan) || index.rd_rel.relam != types_core::BTREE_AM_OID
+        || !index.rd_index.as_ref().is_some_and(|f| f.indisvalid && f.indisready && !f.indcheckxmin
+            && !f.has_indpred && f.indexprs_src.is_none())
+    { return Ok(false); }
+    let Some((value, null)) = probe::key_of(s.scan.indexqual.nth(0)).and_then(|k| k.value.get(ps)) else {
+        return Ok(false);
+    };
+    // Check the entire statement, including expressions and subplans
+    // that a miss will never execute.
+    super::super::start_gates::plan_gates(pstmt, None)?;
+    let mut scan = probe::Scan::begin_join_i32(mcx, &heap, &index)?;
+    let found = if null { scan.seek_null_join_i32(mcx) } else { scan.seek_join_i32(mcx, value.as_i32()) };
+    let ended = scan.end(mcx);
+    let found = found?;
+    ended?;
+    Ok(!found)
+}
+
 fn open_empty<'m>(mcx: Mcx<'m>, pstmt: &PlannedStmt<'_>, tlist: &NodeList<'_>) -> PgResult<Bound<'m>> {
     super::super::start_checks(pstmt, Cmd::Select, mcx)?;
     // Never compiling a target must not omit ExecutorStart's EXECUTE checks.
     super::super::start_gates::plan_gates(pstmt, None)?;
+    empty_bound(mcx, tlist)
+}
+
+fn empty_bound<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>) -> PgResult<Bound<'m>> {
     let mut cols = PgVec::new_in(mcx);
     let k = tlist.len();
     cols.try_reserve_exact(k).map_err(|_| mcx.oom(k * core::mem::size_of::<OutCol>()))?;
@@ -479,6 +583,13 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
     let built = snapmgr::PushActiveSnapshot(&snap).and_then(|()| {
         let r = McxOwned::<BoundTy>::try_new(ctx, |mcx| match what {
             What::Empty(tlist) => open_empty(mcx, pstmt, tlist),
+            What::EmptyOuter(s, tlist) => {
+                if with_params(params, |ps| outer_absent(mcx, pstmt, &s, ps))? {
+                    empty_bound(mcx, tlist)
+                } else {
+                    Ok(Bound { body: Body::Declined("outer range"), cols: Columns::New(PgVec::new_in(mcx)) })
+                }
+            }
             What::NoFrom(tlist) => build(mcx, pstmt, tlist, params, None),
             What::InitConst(cols, value) => build(mcx, pstmt, cols, ParamListHandle::NULL, Some(value)),
             What::Probe(s) => build_probe(mcx, pstmt, &s, params, page, None),
