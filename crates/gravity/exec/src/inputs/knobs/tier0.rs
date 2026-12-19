@@ -1068,6 +1068,95 @@ mod ordered_probe_tests {
     }
 }
 
+// An inexpensive tree may have several small pipelines with shared or
+// repeated inputs. Charge every entry the same peak, including hidden
+// children of LIMIT, bitmap arms, and the roots of all subplans. This is
+// only a price for tier selection, never a bound on rows the executor reads.
+const SMALL_ROWS: u64 = 64;
+const RANDOM_PAGE: f64 = 4.0;
+
+fn small_price(rows: u64, cost: f64) -> Option<u64> {
+    // Reserve at least one visit per random-page cost unit at the default
+    // setting. Very selective estimates over expensive scans stay native.
+    if !cost.is_finite() || cost < 0.0 || rows > SMALL_ROWS || cost > RANDOM_PAGE * SMALL_ROWS as f64 {
+        return None;
+    }
+    Some(rows.max((cost / RANDOM_PAGE).ceil() as u64).max(1))
+}
+
+impl Walk<'_, '_, '_> {
+    fn small_node(&self, n: Node<'_>, left: &mut usize, mut peak: u64) -> Option<u64> {
+        stack_depth_core::check_stack_depth_or_panic();
+        *left = left.checked_sub(1)?;
+        let p = n.as_plan()?;
+        if p.parallel_aware || p.async_capable || n.as_recursive_union().is_some()
+            || n.as_function_scan().is_some() || n.as_project_set().is_some()
+            || n.as_table_func_scan().is_some() || n.as_foreign_scan().is_some()
+            || n.as_work_table_scan().is_some()
+        {
+            return None;
+        }
+        peak = small_price(peak.max(form_rows(n)?), p.total_cost)?;
+        // No index restriction: the output estimate may hide an entire
+        // filtered table. Include its grown tuple count even under LIMIT.
+        if n.as_seq_scan().is_some()
+            || n.as_index_scan().is_some_and(|s| s.indexqual.is_nil())
+            || n.as_index_only_scan().is_some_and(|s| s.indexqual.is_nil())
+        {
+            let (rows, _) = self.scan_rows(scan_of(n)?.scanrelid);
+            peak = small_price(peak.max(rows), p.total_cost)?;
+        }
+        let sub = n.as_subquery_scan().and_then(|s| s.subplan);
+        for child in [p.lefttree, p.righttree, sub].into_iter().flatten() {
+            peak = self.small_node(child, left, peak)?;
+        }
+        let lists = [
+            n.as_append().map(|a| &a.appendplans), n.as_merge_append().map(|a| &a.mergeplans),
+            n.as_bitmap_and().map(|a| &a.bitmapplans), n.as_bitmap_or().map(|a| &a.bitmapplans),
+        ];
+        for child in lists.into_iter().flatten().flat_map(|q| q.iter()) {
+            peak = self.small_node(child, left, peak)?;
+        }
+        Some(peak)
+    }
+
+    fn small_entries(
+        &self, graph: &gravity_decompose::PipelineGraph<'_>, lowered: &gravity_lower::Lowered,
+    ) -> Option<Vec<u64>> {
+        let pipes = &lowered.descs.pipelines;
+        if pipes.len() < 2 || pipes.len() != lowered.funcs.len() || lowered.ir.funcs.len() != pipes.len()
+            || graph.pipelines.len() != pipes.len() || !graph.refills.is_empty() || self.pstmt.parallelModeNeeded
+        {
+            return None;
+        }
+        let peak = pipes.iter().map(|p| p.predicted_rows.max(p.build_rows)).max()?;
+        if peak > SMALL_ROWS { return None; }
+        let mut left = 128;
+        let mut visits = self.small_node(self.pstmt.planTree?, &mut left, peak)?;
+        for n in self.pstmt.subplans.iter() {
+            visits = self.small_node(n?, &mut left, visits)?;
+        }
+        Some(vec![visits; pipes.len()]) // alloc: Cold
+    }
+}
+
+#[cfg(test)]
+mod small_price_tests {
+    use super::{SMALL_ROWS, RANDOM_PAGE, small_price};
+
+    #[test]
+    fn estimate_includes_reads_and_rejects_unknown_or_expensive_nodes() {
+        let limit = SMALL_ROWS as f64 * RANDOM_PAGE;
+        assert_eq!(small_price(0, 0.0), Some(1));
+        assert_eq!(small_price(1, RANDOM_PAGE + 0.1), Some(2));
+        assert_eq!(small_price(1, limit), Some(SMALL_ROWS));
+        assert_eq!(small_price(SMALL_ROWS + 1, 0.0), None);
+        for cost in [limit + 0.1, -1.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(small_price(1, cost), None);
+        }
+    }
+}
+
 /// Preserve the established page estimate whenever one exists. Price a
 /// separate class of serial, scalar queries only after that path declines.
 pub(crate) fn page_price(
@@ -1089,7 +1178,7 @@ pub(crate) fn page_price(
         return None;
     }
     let walk = Walk { pstmt, mcx };
-    let visits = walk.form_entries(graph, lowered)?;
+    let visits = walk.form_entries(graph, lowered).or_else(|| walk.small_entries(graph, lowered))?;
     let ceiling = lowered.descs.pipelines.iter().map(|p| p.predicted_rows.max(p.build_rows)).max()?.max(1);
     Some(gravity_backend::PagePrice::Entries { visits, ceiling })
 }
