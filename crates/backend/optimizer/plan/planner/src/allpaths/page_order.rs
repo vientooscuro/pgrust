@@ -54,6 +54,14 @@ fn fixed_json<'m>(mcx: mcx::Mcx<'m>, e: Node<'m>, depth: u8, left: &mut usize) -
         {
             continue;
         }
+        // A proven predicate has a built-in, bounded JSON output even
+        // if its inputs include variable-length data.
+        if matches!(a.node_tag(), NodeTag::T_OpExpr | NodeTag::T_BoolExpr | NodeTag::T_CaseExpr)
+            && ::costsize::expr_type_typmod(a).0 == BOOLOID
+            && safe_projection_tree(mcx, a)?
+        {
+            continue;
+        }
         if !fixed_json(mcx, a, depth - 1, left)? {
             return Ok(false);
         }
@@ -61,11 +69,24 @@ fn fixed_json<'m>(mcx: mcx::Mcx<'m>, e: Node<'m>, depth: u8, left: &mut usize) -
     Ok(true)
 }
 
+// Subtracting a numeric from zero cannot increase its magnitude.
+// Integer subtraction and nonzero minuends can overflow.
+fn zero_minus_column<'m>(mcx: mcx::Mcx<'m>, lhs: Node<'m>, rhs: Node<'m>) -> types_error::PgResult<bool> {
+    use types_core::catalog::NUMERICOID;
+    let (Some(c), Some(v)) = (lhs.as_const(), rhs.as_var()) else { return Ok(false) };
+    if c.constisnull || c.consttype != NUMERICOID || v.vartype != NUMERICOID {
+        return Ok(false);
+    }
+    let n = adt_numeric::Num::from_payload(crate::selfuncs::varlena_datum_payload_any(mcx, c.constvalue)?);
+    Ok(!n.is_special() && n.ndigits() == 0)
+}
+
 // A trailing escape or an indeterminate collation can fail only on
 // a later row. Prove simple LIKE predicates inside CASE separately.
-fn literal_like_tree<'m>(mcx: mcx::Mcx<'m>, e: Node<'m>) -> types_error::PgResult<bool> {
+fn safe_projection_tree<'m>(mcx: mcx::Mcx<'m>, e: Node<'m>) -> types_error::PgResult<bool> {
     use types_core::catalog::{DEFAULT_COLLATION_OID, C_COLLATION_OID, POSIX_COLLATION_OID, TEXTOID};
     const TEXT_LIKE: u32 = 1209;
+    const NUMERIC_SUB: u32 = 1759;
     struct Proof<'m>(mcx::Mcx<'m>);
     impl<'m> nodes_core::NodeWalker<'m> for Proof<'m> {
         fn visit(&mut self, n: Node<'m>) -> types_error::PgResult<bool> {
@@ -80,6 +101,7 @@ fn literal_like_tree<'m>(mcx: mcx::Mcx<'m>, e: Node<'m>) -> types_error::PgResul
                     }
                     match op.opno {
                         INT4_EQ => {}
+                        NUMERIC_SUB if zero_minus_column(self.0, op.args.nth(0), op.args.nth(1))? => {}
                         TEXT_EQ | TEXT_NE if op.inputcollid != 0 => {}
                         TEXT_LIKE if matches!(op.inputcollid, DEFAULT_COLLATION_OID | C_COLLATION_OID | POSIX_COLLATION_OID) => {
                             let Some(c) = op.args.nth(1).as_const() else { return Ok(true) };
@@ -125,7 +147,7 @@ fn may_stop_column<'m>(run: &mut PlannerRun<'m>, e: Node<'m>, sort: bool) -> typ
     if !sort && clauses::contain_volatile_functions(e)? {
         return Ok(true);
     }
-    if safe::<true>(None, e, 64) || fixed_json(run.mcx, e, 8, &mut 256)? || crate::decorrelate::eager_safe(e)? || literal_like_tree(run.mcx, e)? {
+    if safe::<true>(None, e, 64) || fixed_json(run.mcx, e, 8, &mut 256)? || crate::decorrelate::eager_safe(e)? || safe_projection_tree(run.mcx, e)? {
         return Ok(true);
     }
     if !sort && run.parse().limitCount.is_some()
@@ -277,6 +299,12 @@ fn safe<'mcx, const OUTPUT: bool>(target: Option<(&PlannerRun<'mcx>, PtId)>, exp
                 && target.is_none_or(|(run, pt)| run.root.pathtarget(pt).exprs.iter().any(|&id| {
                     types_nodes::equal(*run.root.expr_node(id), expr)
                 }))
+        }
+        // A pulled-up literal is either the original constant or null
+        // on the unmatched side. Never unwrap a computed placeholder.
+        NodeTag::T_PlaceHolderVar if OUTPUT => {
+            let ph = expr.as_place_holder_var().expect("PlaceHolderVar");
+            ph.phlevelsup == 0 && ph.phexpr.as_const().is_some()
         }
         NodeTag::T_CoerceViaIO if OUTPUT => {
             let io = expr.as_coerce_via_io().expect("CoerceViaIO");
