@@ -864,6 +864,9 @@ impl<'g, 'p> Gx<'g, 'p> {
         if (0..ps.len() + ps.inners().len()).any(|j| drains(j, &ps[j])) || self.drained_arms(k).is_some() {
             return KindId::JoinDrain;
         }
+        if crate::lifetime::cte::pulled_material(self, k) {
+            return KindId::NestCte;
+        }
         KindId::NestSpool
     }
 

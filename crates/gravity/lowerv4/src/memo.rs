@@ -50,6 +50,7 @@ pub(crate) struct Memo {
     pub(crate) last_lock: Option<Option<u32>>,
     /// `Gx::merge_inner`: the lives a merge join's op reads (`life_of` of its slot, in any pipeline or inner), sorted.
     pub(crate) merge_lives: Option<Rc<[u16]>>,
+    pub(crate) pulled_spools: Vec<(usize, bool)>,
     /// `Gx::set_role`: some graph pipeline holds a set operation's op.
     pub(crate) setops: Option<bool>,
     /// hashjoin `quiet_statement`, for the `Gx` whose overlay, facts and catalog are at the addresses `.0`.

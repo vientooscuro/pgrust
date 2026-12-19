@@ -456,14 +456,17 @@ pub(crate) fn rearmed_inner(gx: &Gx<'_, '_>, ik: usize) -> bool {
     rearms(gx, k) && gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(k as u16)) && holds(r))
 }
 
-/// The CTE whose pipeline is `k`: its InitPlan (link `Cte`).
-fn cte_of<'g, 'p>(px: &Px<'g, 'p>, k: usize, node: i32) -> &'g InitPlan<'p> {
+/// A named CTE has an InitPlan. A pulled Material owns its anonymous store.
+fn cte_of<'g, 'p>(px: &Px<'g, 'p>, k: usize, node: i32) -> Option<&'g InitPlan<'p>> {
     let gx = px.gx;
+    if !is_cte(gx, k) && crate::lifetime::cte::pulled_material(gx, k) {
+        return None;
+    }
     let Some(i) = gx.graph.init_plans.iter().find(|i| i.pipeline as usize == k && matches!(i.link, SubLink::Cte)) else { bug(node, "a nest.cte face over no CTE") };
     if let Some(why) = crate::lifetime::cte::rerun_refused(gx, k, i) {
         shape(node, why);
     }
-    i
+    Some(i)
 }
 
 /// A data-modifying CTE (its plan or a producer of it writes): drained to its end at the statement's end. D2182: the walk
@@ -494,8 +497,11 @@ pub(crate) fn pulled_write(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// The row the CTE's pipeline `k` hands its end: its projection's entries, the pipeline's LAST op (as nest.spool's end
 /// requires): a projection before a later row-changing op (a join's probe, a set function) is not the stored row.
 fn cols<'g, 'p>(px: &Px<'g, 'p>, k: usize, node: i32) -> &'g NodeList<'p> {
-    match px.gx.pipelines()[k].ops.last() {
-        Some(Op::Project(cols)) => cols,
+    let ops = &px.gx.pipelines()[k].ops;
+    match ops.split_last() {
+        Some((Op::Project(cols), _)) => cols,
+        Some((Op::Join(gravity_decompose::join::JoinDesc::Spool), [.., Op::Project(cols)]))
+            if crate::lifetime::cte::pulled_material(px.gx, k) => cols,
         _ => shape(node, "a stored CTE row whose pipeline does not end in its projection"),
     }
 }
@@ -574,6 +580,15 @@ fn object<'g>(px: &mut Px<'g, '_>, k: usize, node: i32) -> (Rec<'g>, Option<PgVe
     }
     let (rec, x) = declare(px);
     let h = px.proto_words(1);
+    if !is_cte(px.gx, k) {
+        // Anonymous, once-run Material: no pre-fill, no claims, no drain.
+        // Never take producers the recheck policy requires to run ahead.
+        if !matches!(plan_late(px, k), Late::No) {
+            shape(node, LICENSED_LATE);
+        }
+        px.declare_proto(Proto::new(ProtoKind::Cte, k as u16).words(h, 1).arg(x as u64));
+        return (rec, keep, h, x);
+    }
     let drain = if drains(px.gx, k) { DRAIN } else { 0 };
     let fill = fills_parallel(px, k);
     let rec = if fill { rec.owned(px, k) } else { rec };
@@ -724,7 +739,7 @@ struct CteEnd<'g> {
 
 fn make_end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
     let node = px.gx.pipelines()[k].node_id;
-    cte_of(px, k, node);
+    let _ = cte_of(px, k, node);
     let (rec, keep, _, x) = object(px, k, node);
     eager_resets(px, k, x, node);
     let fill = px.protos.iter().any(|p| p.kind == ProtoKind::Cte && p.pipeline as usize == k && p.arg & gravity_program::protos::CTE_FILL_PARALLEL != 0);
@@ -965,10 +980,10 @@ fn make_source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 
     let &Source::Breaker { slot } = &p.source else { bug(p.node_id, "a CteScan that reads no slot") };
     let Some(life) = gx.life_of(k, slot) else { bug(p.node_id, "a CteScan over no CTE's slot") };
     let q = life.0 as usize;
-    let cte = cte_of(px, q, p.node_id);
-    let pull = match crate::effects::visible::ctescan::quiet(gx, q, cte) {
-        true => Pull::Window,
-        false => batches(gx, q, cte).map(Pull::Batch).or_else(|| grows(gx, q, cte).map(Pull::Grow)).unwrap_or(Pull::One),
+    let pull = match cte_of(px, q, p.node_id) {
+        None => Pull::One,
+        Some(cte) if crate::effects::visible::ctescan::quiet(gx, q, cte) => Pull::Window,
+        Some(cte) => batches(gx, q, cte).map(Pull::Batch).or_else(|| grows(gx, q, cte).map(Pull::Grow)).unwrap_or(Pull::One),
     };
     let node = p.node_ops.first().map_or(p.node_id, |n| n.node_id);
     let bound = match px.request(node).bound {

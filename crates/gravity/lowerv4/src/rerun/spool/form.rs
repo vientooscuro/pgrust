@@ -140,6 +140,23 @@ pub(crate) fn deferred(gx: &Gx<'_, '_>, k: usize) -> bool {
     o < ps.len() && matches!(ps[o].ops.get(j).and_then(reader_facts), Some((inv, rf, vol)) if deferred_child(gx, k, o, inv, rf, vol))
 }
 
+/// A non-incremental root Sort drains its entire input before the
+/// client can stop at a row. Match both the physical plan and its
+/// direct, unbounded run, not a Limit, top-k, or streaming reader.
+pub(crate) fn drained_by_root_sort(gx: &Gx<'_, '_>, o: usize) -> bool {
+    let ps = gx.pipelines();
+    if o >= ps.len() || !crate::ops::mergejoin::lazy_outer::full(&ps[o]) || gx.graph.recheck {
+        return false;
+    }
+    let Some(s) = gx.graph.stmt else { return false };
+    let root = usize::from(gx.graph.root);
+    let Source::Breaker { slot } = ps[root].source else { return false };
+    s.commandType == types_nodes::CmdType::CMD_SELECT && !s.hasModifyingCTE && s.rowMarks.is_nil()
+        && s.planTree.is_some_and(|n| n.as_sort().is_some())
+        && gx.life_of(root, slot).is_some_and(|l| l.0 as usize == o)
+        && ps[root].ops.iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_)))
+}
+
 /// D1108 row 3: PostgreSQL's Material over fill pipeline `k` runs its child once, whole, inside the first outer row's inner
 /// scan of the nest at op `j` of pipeline `o`, and keeps it: the nest is the root pipeline's, INNER or LEFT, not unique, with
 /// no parameters (EXEC_FLAG_REWIND: ExecReScanMaterial rewinds the store), and the child (the fill and its producers)
@@ -159,6 +176,9 @@ pub(crate) fn whole_first(gx: &Gx<'_, '_>, k: usize, o: usize, j: usize) -> bool
     use types_nodes::jointype::JoinType;
     let ps = gx.pipelines();
     let Some(Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT, params, qual, unique: false, .. })) = ps[o].ops.get(j) else { return false };
+    if o >= ps.len() || !params.is_nil() || denying_bounded() && !drained_by_root_sort(gx, o) {
+        return false;
+    }
     let into = |to: usize| ps[o].ops[j + 1..to].iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_))) && crate::effects::span_quiet(gx, &ps[o], j + 1, to, false);
     let end = ps[o].ops.len();
     let root = o == usize::from(gx.graph.root);
@@ -168,19 +188,18 @@ pub(crate) fn whole_first(gx: &Gx<'_, '_>, k: usize, o: usize, j: usize) -> bool
     } else {
         let to = if crate::ops::mergejoin::lazy_outer::full(&ps[o]) { end - 1 } else { end };
         // a graph pipeline (lazy.rs defers no fill for a nest inside an inner: its owner's call runs it)
-        o < ps.len() && to > j && into(to) && crate::ops::mergejoin::lazy_outer::reached(gx, o, j + 1)
+        to > j && into(to) && crate::ops::mergejoin::lazy_outer::reached(gx, o, j + 1)
     };
     let acts = ps.iter().enumerate().any(|(i, p)| p.ops.iter().enumerate().any(|(x, op)| matches!(op, Op::Write(_) | Op::Lock(_)) && (i, Some(x)) != (o, write)));
+    if !tail || acts || gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(o as u16)))
+        || !qual.iter().all(|n| crate::effects::expr_quiet(gx, n))
+        || !crate::effects::span_quiet(gx, &ps[o], 0, j, false)
+    {
+        return false;
+    }
     let src = if let Source::Breaker { slot } = ps[k].source { Some(slot) } else { None };
     let child = crate::ops::hashjoin::build_class::feed(gx, k, ps[k].desc.consumes.iter().copied().chain(src));
-    params.is_nil()
-        && tail
-        && !acts
-        && !denying_bounded()
-        && qual.iter().all(|n| crate::effects::expr_quiet(gx, n))
-        && crate::effects::span_quiet(gx, &ps[o], 0, j, false)
-        && !gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(o as u16)))
-        && core::iter::once(k).chain(child).all(|x| !reads_param(&ps[x]))
+    core::iter::once(k).chain(child).all(|x| !reads_param_in(&ps[x], None, &exec_param, true))
 }
 
 /// D3718 (LOCK-FILL): fill pipeline `k` takes its own row locks, a LIMIT .. FOR UPDATE subquery PostgreSQL plans apart
@@ -362,7 +381,7 @@ pub(crate) fn whole_first_arms(gx: &Gx<'_, '_>, k: usize, o: usize, j: usize) ->
             // D3714: or over InitPlans that may raise (`late_param`), which the run whole decides at its first arm's
             // start and whose parameters the arms read after it, as PostgreSQL's first Append call runs them
             let loud: &dyn Fn(&PruneDesc<'_>) -> bool = &|d| d.exec && !init_prune(gx, x, d) && late_param(gx, x, d).is_none();
-            !reads_param_in(&ps[x], Some(loud), &|n| exec_param(n) && !init_read_by(n, &|id| init_late(gx, id)))
+            !reads_param_in(&ps[x], Some(loud), &|n| exec_param(n) && !init_read_by(n, &|id| init_late(gx, id)), false)
         })
 }
 
@@ -684,13 +703,13 @@ pub(crate) fn first_sorted(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// D1108 row 3: pipeline `p` (its embedded nest inners too) reads an executor parameter in its source or an op; a source or
 /// op this reading does not know counts as one.
 pub(crate) fn reads_param(p: &gravity_decompose::PipelineNode<'_>) -> bool {
-    reads_param_in(p, None, &exec_param)
+    reads_param_in(p, None, &exec_param, false)
 }
 
 /// `reads_param` where `param` names an expression that reads one; `union`: a settled union's Union op reads one only when
 /// its pruning is one `union` names (rowsecurity#343, the emit filling the Material the arm copies read: it reads its
 /// feeds' record; `None`: every Union op reads one).
-fn reads_param_in(p: &gravity_decompose::PipelineNode<'_>, union: Option<&dyn Fn(&PruneDesc<'_>) -> bool>, param: &dyn Fn(Node<'_>) -> bool) -> bool {
+fn reads_param_in(p: &gravity_decompose::PipelineNode<'_>, union: Option<&dyn Fn(&PruneDesc<'_>) -> bool>, param: &dyn Fn(Node<'_>) -> bool, whole: bool) -> bool {
     crate::stack_check(); // D3832
     use gravity_decompose::ops::shared::append::AppendDesc;
     use gravity_decompose::ops::shared::sort::SortForm;
@@ -719,7 +738,7 @@ fn reads_param_in(p: &gravity_decompose::PipelineNode<'_>, union: Option<&dyn Fn
         Op::Join(JoinDesc::Nest { inner, qual, params, .. }) => {
             let values = params.iter().any(|n| n.as_nest_loop_param().is_none_or(|x| param(x.paramval)));
             let outside = |n: Node<'_>| param(n) && exec_param_but(n, params);
-            any(qual) || values || reads_param_in(inner, None, &outside)
+            any(qual) || values || reads_param_in(inner, None, &outside, false)
         }
         // D3692: a nest inner's Memoize reads one through its cache keys; a right or full join's drain of the build rows no
         // probe matched reads the build's table only; a FROM function call through its arguments and target list
@@ -731,6 +750,22 @@ fn reads_param_in(p: &gravity_decompose::PipelineNode<'_>, union: Option<&dyn Fn
         // D1108: a Sort under the Material (PostgreSQL's Sort reads its whole input at its first fetch, a rescan of the
         // Material rewinds its store) reads one only through its target list or a computed bound
         Op::Sort(d) => any(d.tlist) || matches!(&d.form, SortForm::TopK { count, offset, .. } | SortForm::Walk { count, offset, .. } if bound(count) || bound(offset)),
+        // D1108: a ranking window with no frame offsets, early stop, or
+        // executor dependencies may fill once at the first complete read.
+        Op::Window(d) if whole => {
+            use gravity_decompose::ops::window::WinFnKind;
+            let plan = &d.plan.plan;
+            let builtin = |op| gravity_decompose::effects::builtin_oper(op).is_some_and(|f| !f.poly);
+            !plan.extParam.is_empty() || !plan.allParam.is_empty() || !plan.initPlan.is_nil()
+                || d.plan.startOffset.is_some() || d.plan.endOffset.is_some()
+                || !d.run_condition.is_nil() || !d.plan.runCondition.is_nil()
+                || d.volatile_args || d.volatile_proj || any(d.tlist) || any(&plan.qual)
+                || !d.partition.iter().chain(d.order.iter()).all(|key| builtin(key.opno))
+                || d.functions.iter().any(|f| {
+                    !matches!(f.kind, WinFnKind::RowNumber | WinFnKind::Rank | WinFnKind::DenseRank)
+                        || param(f.node) || !f.func.runCondition.is_nil()
+                })
+        }
         _ => true,
     }))
 }

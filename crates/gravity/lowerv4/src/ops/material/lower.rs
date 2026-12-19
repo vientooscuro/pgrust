@@ -79,7 +79,9 @@ fn make_step<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, j: usize) -> PgBox<'g, dyn S
     if !matches!(px.gx.pipelines()[k].ops.get(j), Some(Op::Join(JoinDesc::Spool))) {
         bug(px.gx.pipelines()[k].node_id, "a nest.spool step over another op");
     }
-    form(px, k);
+    if px.gx.spool_kind(k) != KindId::NestCte {
+        form(px, k);
+    }
     mcx::pg_box_dyn!(px.mcx(), Pass => dyn StepMech + 'g)
 }
 

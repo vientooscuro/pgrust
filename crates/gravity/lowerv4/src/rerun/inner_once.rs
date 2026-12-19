@@ -58,13 +58,58 @@ pub(crate) fn kept_run(gx: &crate::graph::Gx<'_, '_>, (k, j, ik): (usize, usize,
 /// producers until the first outer row so a throwing expression is
 /// never evaluated on behalf of an empty outer. Materialize no rows
 /// across changes to parameters or volatile input.
-pub(crate) fn delayed_fold(gx: &crate::graph::Gx<'_, '_>, k: usize, j: usize, ik: usize) -> bool {
+pub(crate) fn delayed_fold(px: &crate::frame::px::Px<'_, '_>, k: usize, j: usize, ik: usize) -> bool {
     use crate::face::kinds::KindId;
+    use gravity_decompose::effects::{Effects, Volatility};
+    let gx = px.gx;
     if k >= gx.pipelines().len() || gx.source_kind(ik) != KindId::FoldPlain {
         return false;
     }
-    let Some(Op::Join(JoinDesc::Nest { facts, params, .. })) = gx.pipelines()[k].ops.get(j) else { return false };
-    facts.invariant && params.is_nil() && crate::effects::waited_fill(facts.raise_free, facts.volatility)
+    let Some(Op::Join(JoinDesc::Nest { facts, params, inner_node, .. })) = gx.pipelines()[k].ops.get(j) else { return false };
+    if !params.is_nil() {
+        return false;
+    }
+    if facts.invariant && crate::effects::waited_fill(facts.raise_free, facts.volatility) {
+        return true;
+    }
+    // D1018: a CTE producer can act once while ExecReScan reads only its
+    // retained rows. Defer the fold and its producers until the first outer row.
+    if facts.volatility != Volatility::Volatile
+        || gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(k as u16)))
+    {
+        return false;
+    }
+    let Some(stmt) = gx.graph.stmt else { return false };
+    if stmt.commandType != types_nodes::CmdType::CMD_SELECT || stmt.hasModifyingCTE || !stmt.rowMarks.is_nil() {
+        return false;
+    }
+    let Source::Breaker { slot } = gx.pipelines()[ik].source else { return false };
+    let Some(fill) = gx.life_of(ik, slot).map(|l| l.0 as usize) else { return false };
+    if !crate::effects::visible::material::pulls_loud_cte(gx, fill) {
+        return false;
+    }
+    let Some((root, _)) = gravity_decompose::lifetime::node_of(stmt, *inner_node) else { return false };
+    if !root.as_plan().is_some_and(|p| p.extParam.is_empty() && p.allParam.is_empty() && p.initPlan.is_nil()) {
+        return false;
+    }
+    let clean = |f: gravity_decompose::rerun::Found| {
+        let fx = Effects::of_found(f);
+        fx.same_rows && !fx.acts && !f.user_call && !f.local_state && !f.may_write && !f.order_call
+    };
+    let again = gravity_decompose::rerun::of_rescan(stmt, gx.facts, px.arena, root, &[]);
+    if !clean(again) {
+        return false;
+    }
+    // A rescan can also retain a sort, a function scan or a subplan. Only
+    // effects behind once-run CTE stores are covered by this exception.
+    let mut stores: gravity_program::ArenaVec<i32> = gravity_program::ArenaVec::new_in(px.arena);
+    stores.extend(gx.graph.init_plans.iter().filter(|i| {
+        matches!(i.link, gravity_decompose::ops::shared::subplan::SubLink::Cte)
+            && !gx.graph.reruns.iter().any(|r| r.pipelines.contains(&i.pipeline))
+            && gravity_decompose::rerun::subplan_root(stmt, i.plan_id)
+                .and_then(|x| x.as_plan()).is_some_and(|p| p.extParam.is_empty())
+    }).map(|i| i.plan_id));
+    !stores.is_empty() && clean(gravity_decompose::rerun::of_inner_after(stmt, gx.facts, px.arena, root, (&stores, &[])))
 }
 
 /// D4101 (D1018's kept emit; S3 rkeep ra-hx3/g8-hagg-lat-exists): inner `ik` of op `j` of pipeline `k` reads a keyed
@@ -85,7 +130,7 @@ pub(crate) fn kept_emit(px: &crate::frame::px::Px<'_, '_>, (k, j, ik): (usize, u
     let keyed = matches!(gx.source_kind(ik), KindId::FoldPlain | KindId::KeyedEmitGroup | KindId::RunsGroup | KindId::RunsUnique);
     let producer = gx.life_of(ik, slot).map(|l| l.0 as usize).filter(|&q| q < ps.len());
     keyed
-        && (crate::effects::owner_quiet(gx, k, j) || delayed_fold(gx, k, j, ik))
+        && (crate::effects::owner_quiet(gx, k, j) || delayed_fold(px, k, j, ik))
         && crate::rerun::sets::owner_set(gx, ik).is_none()
         && producer.is_some_and(|q| !crate::rerun::sets::in_owner_set(gx, q))
         && ps.consumed_at(ik, slot).is_some_and(|at| px.consumed(ik, slot) == Some(at))

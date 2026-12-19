@@ -65,3 +65,79 @@ fn reads_once_run(gx: &Gx<'_, '_>, k: usize) -> Option<bool> {
     }
     once
 }
+
+/// A Material over a join that itself contains nests can be an embedded
+/// reader, where there is no graph boundary for a whole-fill wait. Keep the
+/// Material and its single cursor. As for a pulled CteScan, each request past
+/// the high-water mark advances the child by exactly one row.
+pub(crate) fn pulled_material(gx: &Gx<'_, '_>, k: usize) -> bool {
+    use gravity_decompose::join::JoinDesc;
+    use gravity_decompose::{Op, Source};
+    let ps = gx.pipelines();
+    if k >= ps.len() || !matches!(ps[k].source, Source::Breaker { .. }) {
+        return false;
+    }
+    let Some((Op::Join(JoinDesc::Spool), body)) = ps[k].ops.split_last() else { return false };
+    if !matches!(body.last(), Some(Op::Project(_))) || !body.iter().any(|o| matches!(o, Op::Join(JoinDesc::Nest { .. }))) {
+        return false;
+    }
+    let key = crate::memo::key_of(&gx.graph.pipelines);
+    if let Some(answer) = crate::memo::read(key, |m| m.pulled_spools.iter().find(|x| x.0 == k).map(|x| x.1)).flatten() {
+        return answer;
+    }
+    let mut joins = 0;
+    for op in body {
+        match op {
+            Op::Join(JoinDesc::Nest { inner, .. }) => {
+                joins += 1;
+                if inner.ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Nest { .. }))) {
+                    joins += 1;
+                }
+            }
+            Op::Filter(_) | Op::Project(_) | Op::SubPlan(_) => {}
+            _ => return false,
+        }
+    }
+    let answer = joins > 1 && rewindable_material(gx, k);
+    crate::memo::write(key, |m| m.pulled_spools.push((k, answer))); // alloc: Program
+    answer
+}
+
+fn rewindable_material(gx: &Gx<'_, '_>, k: usize) -> bool {
+    use gravity_decompose::join::JoinDesc;
+    use gravity_decompose::lifetime::{eflags_in, node_of, REWIND};
+    use gravity_decompose::Op;
+    use types_nodes::jointype::JoinType;
+    let ps = gx.pipelines();
+    let Some(s) = gx.graph.stmt else { return false };
+    let again = |q: usize| gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(q as u16)));
+    if s.commandType != types_nodes::CmdType::CMD_SELECT || s.hasModifyingCTE
+        || !s.rowMarks.is_nil() || gx.graph.recheck || again(k) || ps.iter().any(crate::lifetime::material::locks)
+    {
+        return false;
+    }
+    let Ok(r) = crate::rerun::spool::readers::reader(gx, k) else { return false };
+    let inners = ps.inners();
+    let Some((o, j)) = r.checked_sub(ps.len()).and_then(|i| inners.get(i).map(|x| x.0)) else { return false };
+    let Some(Op::Join(JoinDesc::Nest {
+        jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT, params, inner_node, unique: false, ..
+    })) = ps[o].ops.get(j) else { return false };
+    let mut owner = o;
+    while owner >= ps.len() {
+        let ((up, at), _) = inners[owner - ps.len()];
+        if up >= owner || !matches!(ps[up].ops.get(at), Some(Op::Join(JoinDesc::Nest { params, .. })) if params.is_nil()) {
+            return false;
+        }
+        owner = up;
+    }
+    if !params.is_nil() || again(owner) {
+        return false;
+    }
+    let Some((n, _)) = node_of(s, *inner_node) else { return false };
+    let Some(m) = n.as_material() else { return false };
+    let p = &m.plan;
+    p.qual.is_nil() && p.initPlan.is_nil() && p.allParam.is_empty() && p.extParam.is_empty()
+        && p.righttree.is_none() && p.lefttree.is_some_and(|x| x.as_nest_loop().is_some())
+        && eflags_in(s, *inner_node) == Some(REWIND)
+        && reads_once_run(gx, k) != Some(false)
+}

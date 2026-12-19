@@ -147,7 +147,7 @@ fn fill_wait(px: &mut Px<'_, '_>, k: usize, j: usize, ahead: &mut Option<gravity
     let ip = &ps[ik];
     let Source::Breaker { slot } = ip.source else { return None };
     let kf = ip.desc.consumes.iter().position(|&s| s == slot).and_then(|i| ip.desc.consumes_from.get(i)).map(|l| l.0 as usize)?;
-    if crate::rerun::inner_once::delayed_fold(gx, k, j, ik)
+    if crate::rerun::inner_once::delayed_fold(px, k, j, ik)
         && crate::rerun::sets::owner_set(gx, ik).is_none()
     {
         let Some(consumed) = group(px, k, kf, slot, true, &[]) else {
@@ -224,7 +224,12 @@ fn fill_wait(px: &mut Px<'_, '_>, k: usize, j: usize, ahead: &mut Option<gravity
         // first-sort form's (`first_sorted`, D4102), whose Sort PostgreSQL reads whole there; nor the first-run form's
         // (form.rs `first_ran`, D3803), whose per-row work is quiet
         Some(consumed) if loud => {
-            if crate::rerun::spool::form::held(gx, kf).is_none() && !crate::rerun::spool::form::first_pulled(gx, kf) && !crate::rerun::spool::form::first_sorted(gx, kf) && !crate::rerun::spool::form::first_ran(gx, kf) {
+            use crate::rerun::spool::form;
+            let drained = copies.is_empty() && form::drained_by_root_sort(gx, k)
+                && form::whole_first(gx, kf, k, j);
+            if !drained && form::held(gx, kf).is_none() && !form::first_pulled(gx, kf)
+                && !form::first_sorted(gx, kf) && !form::first_ran(gx, kf)
+            {
                 px.whole_read(k);
             }
             Some(Lazy { consumed })

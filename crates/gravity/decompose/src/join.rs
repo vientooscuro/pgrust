@@ -496,6 +496,86 @@ fn map_merge_join<'p>(b: &mut Builder<'p, '_>, mj: &'p MergeJoin<'p>) -> Result<
     Ok(probe)
 }
 
+/// D1108: a nested-loop replay over a scalar join may consume its child
+/// directly when every rescan returns the same rows in the same order.
+/// The estimates only cap the extra work. They never establish safety.
+fn repeatable_inner<'p>(b: &Builder<'p, '_>, nl: &'p NestLoop<'p>, inner: Node<'p>) -> bool {
+    use crate::effects::Effects;
+    use crate::ops::shared::agg::AGG_PLAIN;
+    let Some(m) = inner.as_material() else { return false };
+    let (s, p) = (b.stmt, &m.plan);
+    let Some(outer) = nl.join.plan.lefttree.and_then(|x| x.as_cte_scan()) else { return false };
+    let Some(child) = p.lefttree else { return false };
+    let Some(n) = child.as_nest_loop() else { return false };
+    let (Some(l), Some(r)) = (n.join.plan.lefttree, n.join.plan.righttree) else { return false };
+    fn scalar(x: Node<'_>) -> bool {
+        x.as_agg().is_some_and(|a| {
+            a.aggstrategy == AGG_PLAIN && a.numCols == 0 && a.aggsplit == 0
+                && a.groupingSets.is_nil() && a.chain.is_nil()
+        })
+    }
+    // Only stored CTE order and singleton aggregates may determine the stream.
+    fn ordered(x: Node<'_>) -> bool {
+        crate::walk::stack_check();
+        if x.as_cte_scan().is_some() || scalar(x) {
+            return true;
+        }
+        if let Some(m) = x.as_material() {
+            return m.plan.qual.is_nil() && m.plan.lefttree.is_some_and(ordered);
+        }
+        x.as_nest_loop().is_some_and(|j| {
+            matches!(j.join.jointype, JoinType::JOIN_INNER | JoinType::JOIN_LEFT)
+                && j.join.plan.lefttree.is_some_and(ordered)
+                && j.join.plan.righttree.is_some_and(ordered)
+        })
+    }
+    // Only read through the upper cross product. The lower Material
+    // remains a real store, including its parameterized scalar joins.
+    let Some(join) = r.as_nest_loop() else { return false };
+    let Some(held) = join.join.plan.righttree.and_then(|x| x.as_material()) else { return false };
+    let shape = scalar(l) && l.as_plan().and_then(|a| a.lefttree).is_some_and(|x| x.as_window_agg().is_some())
+        && nl.join.jointype == JoinType::JOIN_INNER && nl.join.joinqual.is_nil() && nl.join.plan.qual.is_nil()
+        && n.nestParams.is_nil() && n.join.joinqual.is_nil() && n.join.plan.qual.is_nil() && !n.join.inner_unique
+        && join.join.jointype == JoinType::JOIN_LEFT && join.nestParams.is_nil() && !join.join.inner_unique
+        && join.join.plan.lefttree.is_some_and(|x| x.as_cte_scan().is_some())
+        && held.plan.lefttree.is_some_and(|x| x.as_nest_loop().is_some())
+        && held.plan.allParam.is_empty() && held.plan.extParam.is_empty()
+        && crate::lifetime::eflags_in(s, held.plan.plan_node_id) == Some(crate::lifetime::REWIND);
+    let small = |rows: f64| rows > 0.0 && rows <= 4.0;
+    let eligible = shape && n.join.jointype == JoinType::JOIN_INNER
+        && !nl.join.inner_unique && nl.nestParams.is_nil()
+        && p.qual.is_nil() && p.initPlan.is_nil() && p.righttree.is_none()
+        && p.targetlist.iter().all(|x| x.as_target_entry().and_then(|t| t.expr.as_var()).is_some_and(|v| v.varno == OUTER_VAR))
+        && small(p.plan_rows) && small(outer.scan.plan.plan_rows)
+        && s.commandType == types_nodes::CmdType::CMD_SELECT && !s.hasModifyingCTE && s.rowMarks.is_nil()
+        && ordered(child)
+        && crate::lifetime::eflags_in(s, p.plan_node_id) == Some(crate::lifetime::REWIND);
+    if !eligible {
+        return false;
+    }
+    let first = crate::rerun::of_plan(s, b.facts, b.arena, child);
+    let again = crate::rerun::of_rescan(s, b.facts, b.arena, child, &[]);
+    let clean = |f: crate::rerun::Found| {
+        let e = Effects::of_found(f);
+        e.same_rows && !e.acts && !f.user_call && !f.may_write && !f.local_state && !f.order_call
+    };
+    // A CTE owns its producer. Removing this reader's optional Material must
+    // not expose user calls in a scan expression, subplan or nested Material.
+    // Check every node outside retained stores, in addition to PG's rescan.
+    let mut stored = ArenaVec::new_in(b.arena);
+    stored.extend(b.graph.init_plans.iter().filter(|i| {
+        matches!(i.link, crate::ops::shared::subplan::SubLink::Cte)
+            && !b.graph.reruns.iter().any(|r| r.pipelines.contains(&i.pipeline))
+            && crate::rerun::subplan_root(s, i.plan_id)
+                .and_then(|x| x.as_plan()).is_some_and(|p| p.extParam.is_empty())
+    }).map(|i| i.plan_id));
+    let own = crate::rerun::of_inner_after(s, b.facts, b.arena, child, (&stored, &[]));
+    let repeat = !first.local_state && !first.order_call && clean(again) && clean(own)
+        && child.as_plan().is_some_and(|x| x.allParam.is_empty() && x.extParam.is_empty())
+        && crate::rerun::invariant(s, b.arena, child, first);
+    repeat
+}
+
 fn map_nest_loop<'p>(b: &mut Builder<'p, '_>, nl: &'p NestLoop<'p>) -> Result<Open<'p>, Refusal> {
     let (plan, k) = (&nl.join.plan, Kind::NestLoop);
     let id = plan.plan_node_id;
@@ -519,7 +599,10 @@ fn map_nest_loop<'p>(b: &mut Builder<'p, '_>, nl: &'p NestLoop<'p>) -> Result<Op
     let held = crate::breakers::hold_range(&mut b.graph, p0);
     // D3227 K3: a plan Material inner the keyed form may read through maps as its child's rows alone
     let through = crate::self_spool::through_material(b, nl, inner_plan, &outer, eq_keyed(b, &nl.join.joinqual));
-    let saved = core::mem::replace(&mut b.keyed_material, through.map(|m| m.plan.plan_node_id));
+    let project = through.map(|m| m.plan.plan_node_id).or_else(|| {
+        repeatable_inner(b, nl, inner_plan).then_some(inner_node)
+    });
+    let saved = core::mem::replace(&mut b.keyed_material, project);
     let inner = b.plan(inner).map(|i| crate::ops::shared::union::settle(&mut b.graph, i)); // embedded: one pipeline
     b.keyed_material = saved;
     crate::breakers::release_range(&mut b.graph, p0, held);
