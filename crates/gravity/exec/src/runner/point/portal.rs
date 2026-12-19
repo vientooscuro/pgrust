@@ -82,7 +82,7 @@ enum Body<'mcx> {
 /// The probe's target list, its scan (taken and ended at the drop) and its relations, closed after it (index, then table:
 /// ExecEndIndexScan's index_close, then ExecCloseRangeTableRelations).
 struct Probe<'mcx> {
-    tlist: &'static NodeList<'static>,
+    tlist: &'static [types_nodes::Node<'static>],
     source: Option<Source<'mcx>>,
     page: Option<u16>,
     projection: Projection,
@@ -400,11 +400,11 @@ fn open(portal: &Portal<'static>, pstmt: &'static PlannedStmt<'static>, what: Wh
             What::Heap(s) => build_heap(mcx, pstmt, &s, params, page),
             What::Ordered(s) => build_ordered(mcx, pstmt, &s, page),
             What::Lookup(s) => match with_params(params, |ps| lookup::Scan::begin(mcx, pstmt, &s, ps))? {
-                Some(scan) => Ok(Bound { body: Body::Lookup(scan), cols: scan_cols(mcx, s.tlist, None)?.0 }),
+                Some(scan) => Ok(Bound { body: Body::Lookup(scan), cols: scan_cols(mcx, s.tlist.as_slice(), None)?.0 }),
                 None => Ok(Bound { body: Body::Declined("lookup inputs"), cols: Columns::New(PgVec::new_in(mcx)) }),
             },
             What::OneJoin(s) => match one_join::Scan::begin(mcx, pstmt, &s)? {
-                Some(scan) => Ok(Bound { body: Body::OneJoin(scan), cols: scan_cols(mcx, s.tlist, None)?.0 }),
+                Some(scan) => Ok(Bound { body: Body::OneJoin(scan), cols: scan_cols(mcx, s.tlist.as_slice(), None)?.0 }),
                 None => Ok(Bound { body: Body::Declined("hash build or heap"), cols: Columns::New(PgVec::new_in(mcx)) }),
             },
         });
@@ -587,7 +587,7 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
         Ok(scan) => scan,
         Err(why) => return Ok(Bound { body: Body::Declined(why), cols: Columns::New(PgVec::new_in(mcx)) }),
     };
-    let tlist: &'static NodeList<'static> = &s.scan.scan.plan.targetlist;
+    let tlist = s.scan.scan.plan.targetlist.as_slice();
     let r = scan_cols(mcx, tlist, page).and_then(|cols| scan.rescan().map(|()| cols));
     let (cols, projection) = match r {
         Ok(cols) => cols,
@@ -604,7 +604,7 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
     Ok(Bound { body: Body::Probe(Probe { tlist, source, page: remaining, projection, _heap: heap }), cols })
 }
 
-fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &NodeList<'_>, page: Option<pkeep::PageKey>) -> PgResult<(Columns<'m>, Projection)> {
+fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &[types_nodes::Node<'_>], page: Option<pkeep::PageKey>) -> PgResult<(Columns<'m>, Projection)> {
     if let Some(layout) = page.and_then(pkeep::PageKey::lookup) {
         let projection = layout.projection;
         return Ok((Columns::Page(layout), projection));
@@ -639,9 +639,10 @@ fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small:
         return Ok(Bound { body: Body::Declined("heap or parameter"), cols: Columns::New(PgVec::new_in(mcx)) });
     };
     let scan = small::Scan::begin(mcx, &heap, s, key)?;
-    let (cols, projection) = scan_cols(mcx, s.tlist, page)?;
+    let tlist = s.tlist.as_slice();
+    let (cols, projection) = scan_cols(mcx, tlist, page)?;
     let source = Some(Source::Heap(scan));
-    Ok(Bound { body: Body::Probe(Probe { tlist: s.tlist, source, page: Some(s.count), projection, _heap: heap }), cols })
+    Ok(Bound { body: Body::Probe(Probe { tlist, source, page: Some(s.count), projection, _heap: heap }), cols })
 }
 
 /// The portal's parameters as a slice (none: empty).
@@ -782,7 +783,7 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                             Projection::fill(slot, &attrs[..n], &mut packed, &mut nulls);
                             (&packed[..n], &nulls[..n])
                         } else {
-                            select::project(pr.tlist, slot, &mut values, &mut isnull);
+                            select::project_columns(pr.tlist, slot, &mut values, &mut isnull);
                             (&values[..], &isnull[..])
                         };
                         send_page_row(wire, &mut scratch, row_values, row_nulls)?;
@@ -797,7 +798,7 @@ fn project(portal: &Portal<'static>, state: &mut McxOwned<BoundTy>, max_rows: i6
                     let Some(slot) = source.next(mcx)? else {
                         return Ok((rows, true, true));
                     };
-                    select::project(pr.tlist, slot, &mut values, &mut isnull);
+                    select::project_columns(pr.tlist, slot, &mut values, &mut isnull);
                     wire.send_row_in(&values, &isnull, run)?;
                     rows += 1;
                 }

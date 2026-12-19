@@ -1,4 +1,5 @@
 """Test ordered primary keys and the planner's small sorted-page cost."""
+
 import json
 
 import psycopg
@@ -48,6 +49,18 @@ def check(db):
     db.execute("set local random_page_cost = 4")
     assert plan("select id, val from entries order by val limit 7") == "Sort"
     assert plan("select id from entries order by id, val limit 2") == "Sort"
+    # An unselected sort key must stay out of both row data and metadata.
+    db.execute("create temporary table hidden(id int, dropped int, label text, rank int)")
+    db.execute("alter table hidden drop column dropped")
+    db.execute("insert into hidden values (1, 'a', null), (2, 'b', -2147483648), (3, null, 2147483647), (4, 'd', 0)")
+    db.execute("analyze hidden")
+    for order, ids in (("desc nulls first", [1, 3, 4, 2]), ("asc nulls last", [2, 4, 3, 1])):
+        for count, binary in ((2, True), (50, False)):
+            c = db.execute(
+                f"select id, label from hidden order by rank {order} limit %s", (count,), prepare=True, binary=binary
+            )
+            assert [(col.name, col.type_code) for col in c.description] == [("id", 23), ("label", 25)]
+            assert c.fetchall() == [(v, {1: "a", 2: "b", 3: None, 4: "d"}[v]) for v in ids[:count]]
     db.execute("rollback")
 
 

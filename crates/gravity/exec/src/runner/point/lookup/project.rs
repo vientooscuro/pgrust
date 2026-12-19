@@ -17,6 +17,7 @@ pub(crate) const MAX_DEPTH: usize = 24;
 #[derive(Clone, Copy)]
 pub(super) enum Op<'p> {
     Read(Column),
+    Sorted(usize),
     Constant(u64, bool),
     IsNull(bool),
     Not,
@@ -34,11 +35,12 @@ pub(super) enum Op<'p> {
 pub(super) struct Tape<'a, 'm, 'p> {
     buf: Option<&'a mut PgVec<'m, Op<'p>>>,
     n: usize,
+    below: bool,
 }
 
 impl<'p> Tape<'_, '_, 'p> {
     pub(super) fn count() -> Self {
-        Self { buf: None, n: 0 }
+        Self { buf: None, n: 0, below: false }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -63,14 +65,39 @@ impl<'p> Tape<'_, '_, 'p> {
         }
     }
 
+    pub(super) fn input(&mut self, s: &Shape<'p>, cols: &'p types_nodes::list::NodeList<'p>) -> Option<()> {
+        self.below = true;
+        for (i, n) in cols.iter().enumerate() {
+            let t = n.as_target_entry()?;
+            if t.resno as usize != i + 1 || super::out::cstring(t) { return None; }
+            self.lower(s, t.expr, 0)?;
+        }
+        self.below = false;
+        Some(())
+    }
+
     pub(super) fn lower(&mut self, s: &Shape<'p>, n: Node<'p>, depth: usize) -> Option<()> {
         if depth > MAX_DEPTH {
             return None;
         }
         let child = depth + 1;
+        let before_sort = self.below || s.projects_before_sort();
         if let Some(v) = n.as_var() {
-            let v = if let Some(cols) = s.sorted_slots {
+            let v = if let Some(cols) = s.sorted_slots.filter(|_| !self.below) {
                 if v.varno != super::OUTER_VAR { return None; }
+                if s.input_steps != 0 {
+                    use gravity_expr::nodes::func::{expr_collation, expr_typmod};
+                    let i = usize::try_from(v.varattno).ok()?.checked_sub(1)?;
+                    let te = cols.as_slice().get(i)?.as_target_entry()?;
+                    if te.resjunk || te.resno != v.varattno || v.varlevelsup != 0
+                        || v.vartype != expr_type(te.expr) || v.vartypmod != expr_typmod(te.expr)
+                        || v.varcollid != expr_collation(te.expr)
+                    {
+                        return None;
+                    }
+                    self.emit(Op::Sorted(i));
+                    return Some(());
+                }
                 super::slot(cols, v)?
             } else {
                 v
@@ -144,17 +171,17 @@ impl<'p> Tape<'_, '_, 'p> {
         } else if let Some(io) = n.as_coerce_via_io() {
             if io.resulttype != TEXTOID { return None; }
             let f = builtin::text_output(expr_type(io.arg))?;
-            if s.projects_before_sort() && !matches!(f, 39 | 43 | 461) { return None; }
+            if before_sort && !matches!(f, 39 | 43 | 461) { return None; }
             self.lower(s, io.arg, child)?;
             self.emit(Op::AsText(f));
         } else if let Some(f) = n.as_func_expr() {
-            if s.projects_before_sort() || !builtin::supported(f) { return None; }
+            if before_sort || !builtin::supported(f) { return None; }
             for arg in f.args.iter() {
                 self.lower(s, arg, child)?;
             }
             self.emit(Op::Call(f.funcid, f.inputcollid, f.args.len() as u8, 0));
         } else if let Some(a) = n.as_scalar_array_op_expr() {
-            if s.projects_before_sort() || !builtin::supports_any(a) { return None; }
+            if before_sort || !builtin::supports_any(a) { return None; }
             self.lower(s, a.args.nth(0), child)?;
             self.emit(Op::Any(a, 0));
         } else if n.node_tag() == NodeTag::T_OpExpr {
@@ -162,8 +189,14 @@ impl<'p> Tape<'_, '_, 'p> {
             if op.opretset || op.args.len() != 2 { return None; }
             // Replay may span portal executions. Exclude operators relying
             // on session state, callbacks or locale-specific behavior.
-            if s.projects_before_sort() && !matches!(op.opfuncid, 1258 | 65 | 144 | 66 | 149 | 147 | 150 | 141 | 181) {
-                return None;
+            if before_sort && !matches!(op.opfuncid, 1258 | 65 | 144 | 66 | 149 | 147 | 150 | 141 | 181) {
+                use gravity_fn::typesem::collation::{C_COLLATION_OID, DEFAULT_COLLATION_OID, POSIX_COLLATION_OID};
+                // Replay text equality only for the fixed database default, C or POSIX.
+                if !matches!(op.opfuncid, 67 | 157)
+                    || !matches!(op.inputcollid, C_COLLATION_OID | DEFAULT_COLLATION_OID | POSIX_COLLATION_OID)
+                {
+                    return None;
+                }
             }
             // Strict built-ins with no SQL callbacks. Use the original
             // operator function and collation, also for nondeterministic text.
@@ -200,7 +233,11 @@ impl<'p> Tape<'_, '_, 'p> {
 pub(super) fn make<'m, 'p>(mcx: Mcx<'m>, s: &Shape<'p>) -> PgResult<PgVec<'m, Op<'p>>> {
     let mut steps = PgVec::new_in(mcx);
     steps.try_reserve_exact(s.steps).map_err(|_| mcx.oom(s.steps * core::mem::size_of::<Op>()))?;
-    let mut tape = Tape { buf: Some(&mut steps), n: 0 };
+    let mut tape = Tape { buf: Some(&mut steps), n: 0, below: false };
+    if s.input_steps != 0 {
+        tape.input(s, s.sorted_slots.expect("input columns")).expect("sort input checked at Bind");
+        debug_assert_eq!(tape.len(), s.input_steps);
+    }
     for t in s.tlist.iter() {
         let te = t.as_target_entry().expect("target checked at Bind");
         tape.lower(s, te.expr, 0).expect("projection checked at Bind");
@@ -223,6 +260,7 @@ pub(super) fn execute(inputs: &mut [Input<'_>], steps: &[Op<'_>], calls: &mut bu
         pc += 1;
         let (d, null) = match op {
             Op::Read(c) => inputs[c.input].read(c.att),
+            Op::Sorted(i) => (values[i], nulls[i] != 0),
             Op::Constant(v, null) => (v, null),
             Op::IsNull(test) => {
                 let (_, null) = pop(values, nulls);

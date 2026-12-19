@@ -343,6 +343,10 @@ fn probe_rows<'m>(s: &Shape<'_>, mcx: Mcx<'m>, wire: &mut gravity_wire::WireNode
 
 /// ExecProject over the scanned row: each entry's column (slot_getattr) or constant, into `values` / `isnull`.
 pub(super) fn project(tlist: &NodeList<'_>, slot: &mut SlotData<'_>, values: &mut PgVec<'_, u64>, isnull: &mut PgVec<'_, u8>) {
+    project_columns(tlist.as_slice(), slot, values, isnull)
+}
+
+pub(super) fn project_columns(tlist: &[Node<'_>], slot: &mut SlotData<'_>, values: &mut PgVec<'_, u64>, isnull: &mut PgVec<'_, u8>) {
     values.clear();
     isnull.clear();
     for t in tlist.iter() {

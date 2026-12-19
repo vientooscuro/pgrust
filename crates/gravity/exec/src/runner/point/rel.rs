@@ -25,8 +25,12 @@ pub(super) fn table_refusal(heap: &Relation<'_>) -> Option<&'static str> {
 /// thresholds are only admission hints. A later extension cannot truncate
 /// the walk or force a retry after its first read.
 pub(super) fn small_walk(heap: &Relation<'_>) -> PgResult<bool> {
+    walk_fits(heap, 64)
+}
+
+pub(super) fn walk_fits(heap: &Relation<'_>, pages: u32) -> PgResult<bool> {
     let buffers = bufmgr_seams::active_buffers_or(init_small::globals::NBuffers()).max(0) as u32;
-    let cap = 64.min(buffers / 4);
+    let cap = pages.min(buffers / 4);
     if heap.rd_rel.relpages > cap as i32 {
         return Ok(false);
     }

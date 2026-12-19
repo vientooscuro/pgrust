@@ -44,7 +44,7 @@ fn var<'p>(n: Node<'p>, source: i32) -> Option<&'p Var<'p>> {
     n.as_var().filter(|v| v.varno == source && v.varlevelsup == 0 && v.varattno > 0)
 }
 
-fn eq<'p>(list: &NodeList<'p>) -> Option<(Node<'p>, Node<'p>)> {
+pub(super) fn eq<'p>(list: &NodeList<'p>) -> Option<(Node<'p>, Node<'p>)> {
     if list.len() != 1 || list.nth(0).node_tag() != NodeTag::T_OpExpr {
         return None;
     }

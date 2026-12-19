@@ -1,4 +1,4 @@
-//! An unnamed portal over a short chain of unique, parameterized joins.
+//! An unnamed portal over a short chain of unique lookups.
 //! An outer tuple contributes at most one output. Bind opens scans under the portal
 //! snapshot, Execute drives the actual AMs and never fetches past its count.
 use datum::Datum;
@@ -8,7 +8,7 @@ use types_error::PgResult;
 use types_nodes::jointype::JoinType;
 use types_nodes::list::NodeList;
 use types_nodes::parsenodes::RTEKind;
-use types_nodes::plannodes::{IndexScan, NestLoop, PlannedStmt, Scan as BaseScan};
+use types_nodes::plannodes::{IndexScan, Join, NestLoop, PlannedStmt, Scan as BaseScan};
 use types_nodes::primnodes::{ParamKind, Var, INDEX_VAR, INNER_VAR, OUTER_VAR};
 use types_nodes::{CmdType, Node, NodeTag};
 use types_portal::params::ParamExternData;
@@ -46,6 +46,8 @@ pub(super) struct Shape<'p> {
     order: Option<ordered::Key>,
     // Input slots of a projection the planner postponed until after Sort.
     sorted_slots: Option<&'p NodeList<'p>>,
+    // Nonzero when the final projection reads a computed sort input.
+    input_steps: usize,
     joins: usize,
     steps: usize,
 }
@@ -72,11 +74,15 @@ fn slot<'p>(cols: &'p NodeList<'p>, v: &Var<'_>) -> Option<&'p Var<'p>> {
         && v.vartypmod == origin.vartypmod && v.varcollid == origin.varcollid).then_some(origin)
 }
 
+fn join<'p>(node: Node<'p>) -> Option<&'p Join<'p>> {
+    node.as_nest_loop().map(|n| &n.join).or_else(|| node.as_hash_join().map(|h| &h.join))
+}
+
 // Follow setrefs positions once at Bind. A PARAM_EXEC may draw its value
 // from an earlier inner, including one that was null-extended.
 fn column<'p>(mut node: Node<'p>, mut level: usize, mut v: &'p Var<'p>) -> Option<Column> {
-    while let Some(j) = node.as_nest_loop() {
-        let p = &j.join.plan;
+    while let Some(j) = join(node) {
+        let p = &j.plan;
         node = match v.varno {
             OUTER_VAR => {
                 level = level.checked_sub(1)?;
@@ -86,11 +92,11 @@ fn column<'p>(mut node: Node<'p>, mut level: usize, mut v: &'p Var<'p>) -> Optio
             _ => return None,
         };
         v = slot(&node.as_plan()?.targetlist, v)?;
-        if let Some(m) = node.as_memoize() {
+        if let Some(pass) = node.as_memoize().map(|m| &m.plan).or_else(|| node.as_hash().map(|h| &h.plan)) {
             if v.varno != OUTER_VAR {
                 return None;
             }
-            node = m.plan.lefttree?;
+            node = pass.lefttree?;
             v = slot(&node.as_plan()?.targetlist, v)?;
         }
     }
@@ -154,7 +160,56 @@ fn heap_inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>, n: Node<'p>) -> O
     Some(Inner::Heap { scan, param, attno: col.varattno })
 }
 
-fn inner<'p>(p: &'p PlannedStmt<'p>, j: &'p NestLoop<'p>) -> Option<Inner<'p>> {
+// The Hash is only a positional pass-through to a bare scan. Check
+// both sets of keys and recheck the immediate primary key at Bind.
+fn hash_inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
+    let j = node.as_hash_join()?;
+    let join = &j.join;
+    if join.jointype != JoinType::JOIN_LEFT || !join.inner_unique
+        || !join.joinqual.is_nil() || !join.plan.qual.is_nil()
+        || !j.hashoperators.iter().eq([INT4_EQ]) || !j.hashcollations.iter().eq([0])
+        || j.hashkeys.len() != 1
+    {
+        return None;
+    }
+    let h = join.plan.righttree?;
+    simple(h)?;
+    let hash = h.as_hash()?;
+    let c = hash.plan.lefttree?;
+    simple(c)?;
+    let scan = &c.as_seq_scan()?.scan;
+    let targets = &scan.plan.targetlist;
+    if hash.hashkeys.len() != 1 || hash.plan.righttree.is_some() || !hash.plan.qual.is_nil()
+        || !scan.plan.qual.is_nil() || !vars(targets)
+        || hash.plan.targetlist.len() != targets.len() || !vars(&hash.plan.targetlist)
+    {
+        return None;
+    }
+    scan_relation(p, scan)?;
+    for t in hash.plan.targetlist.iter() {
+        let te = t.as_target_entry()?;
+        let v = te.expr.as_var()?;
+        if v.varno != OUTER_VAR || v.varattno != te.resno { return None; }
+        slot(targets, v)?;
+    }
+    let (a, b) = super::one_join::eq(&j.hashclauses)?;
+    let param = a.as_var()?;
+    let key = b.as_var()?;
+    let matches = |expr: Node<'p>, var: &Var<'_>| expr.as_var().is_some_and(|v| {
+        v.varno == OUTER_VAR && v.varlevelsup == 0 && v.vartype == INT4OID
+            && v.varattno == var.varattno && var.vartype == INT4OID && var.varlevelsup == 0
+    });
+    if param.varno != OUTER_VAR || key.varno != INNER_VAR ||
+        !matches(j.hashkeys.nth(0), param) || !matches(hash.hashkeys.nth(0), key)
+    {
+        return None;
+    }
+    let col = slot(targets, key)?;
+    Some(Inner::Heap { scan, param, attno: col.varattno })
+}
+
+fn inner<'p>(p: &'p PlannedStmt<'p>, node: Node<'p>) -> Option<Inner<'p>> {
+    let Some(j) = node.as_nest_loop() else { return hash_inner(p, node) };
     let plan = &j.join.plan;
     if !matches!(j.join.jointype, JoinType::JOIN_LEFT | JoinType::JOIN_INNER)
         || !j.join.inner_unique || !plan.qual.is_nil()
@@ -230,11 +285,9 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     let sorted = child.node_tag() == NodeTag::T_Sort;
     let mut node = if sorted { child.as_sort()?.plan.lefttree? } else { child };
     let root = node;
-    let cols = &root.as_nest_loop()?.join.plan.targetlist;
+    let cols = &join(root)?.plan.targetlist;
     let (tlist, sorted_slots) = if let Some(r) = result {
-        // Every slot below Sort must be a reference. Skipping the losers
-        // must not suppress any projection that could throw or do work.
-        if !sorted || !vars(cols) {
+        if !sorted {
             return None;
         }
         (&r.plan.targetlist, Some(cols))
@@ -256,26 +309,32 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     let (_, count @ 1..=64) = select::fixed_limit(limit, ps)? else { return None };
     simple(limit)?;
     let mut joins = 0;
-    while let Some(j) = node.as_nest_loop() {
+    while let Some(j) = join(node) {
         // Sorting the driver first requires exactly one output per row.
         // inner() also proves uniqueness and excludes post-join filters.
-        if sorted && j.join.jointype != JoinType::JOIN_LEFT {
+        if sorted && j.jointype != JoinType::JOIN_LEFT {
             return None;
         }
-        if joins == MAX_LOOKUPS || joins != 0 && !vars(&j.join.plan.targetlist) {
+        if joins == MAX_LOOKUPS || joins != 0 && !vars(&j.plan.targetlist) {
             return None;
         }
         simple(node)?;
-        let rhs = inner(p, j)?;
+        let rhs = inner(p, node)?;
+        if node.as_hash_join().is_some() && (ssi || joins != 0 || !vars(cols)) {
+            return None;
+        }
         // No memo hits or heap readers. ExecNestLoop's inner_unique takes
         // just the first visible match, in this exact scan direction.
-        if ssi && (joins >= 4 || j.join.jointype != JoinType::JOIN_LEFT ||
+        if ssi && (joins >= 4 || j.jointype != JoinType::JOIN_LEFT ||
             !matches!(rhs, Inner::Index { scan, memo: false, .. } if scan.indexorderdir == 1))
         {
             return None;
         }
         joins += 1;
-        node = j.join.plan.lefttree?;
+        node = j.plan.lefttree?;
+    }
+    if root.as_hash_join().is_some() && (joins != 1 || !sorted || result.is_some()) {
+        return None;
     }
     simple(node)?;
     let driver = if let Some(i) = node.as_index_scan() {
@@ -305,8 +364,14 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     } else {
         None
     };
-    let mut s = Shape { ssi, tlist, root, count: count as u16, driver, order, sorted_slots, joins, steps: 0 };
+    let mut s = Shape { ssi, tlist, root, count: count as u16, driver, order, sorted_slots, input_steps: 0, joins, steps: 0 };
     let mut tape = project::Tape::count();
+    if sorted_slots.is_some() && !vars(cols) {
+        // Keep the original evaluation boundary: the input must be valid
+        // for every row, even for rows not selected by the bounded sort.
+        tape.input(&s, cols)?;
+        s.input_steps = tape.len();
+    }
     for (i, t) in tlist.iter().enumerate() {
         let te = t.as_target_entry()?;
         if te.resjunk || te.resno as usize != i + 1 || te.resname.is_some_and(|n| n.len() >= gravity_program::program::NAME_LEN)
@@ -325,7 +390,8 @@ pub(super) struct Scan<'m> {
     steps: PgVec<'m, project::Op<'static>>,
     calls: builtin::Calls<'m>,
     required: u32,
-    check_input: bool,
+    check_input: usize,
+    hidden: usize,
     pub remaining: u16,
     pub computed: bool,
     ssi: bool,
@@ -341,7 +407,7 @@ impl<'m> Scan<'m> {
         let mut n = s.root;
         for cell in nodes[..s.joins].iter_mut().rev() {
             *cell = n;
-            n = n.as_nest_loop().expect("checked join").join.plan.lefttree.expect("checked outer");
+            n = join(n).expect("checked join").plan.lefttree.expect("checked outer");
         }
         let mut inputs = PgVec::new_in(mcx);
         inputs.try_reserve_exact(s.joins + 1)
@@ -356,7 +422,7 @@ impl<'m> Scan<'m> {
         let mut required = 0;
         for (i, &node) in nodes[..s.joins].iter().enumerate() {
             let level = i + 1;
-            if node.as_nest_loop().expect("checked join").join.jointype == JoinType::JOIN_INNER {
+            if join(node).expect("checked join").jointype == JoinType::JOIN_INNER {
                 required |= 1u32 << level;
             }
             let Some(inner) = Input::attach(mcx, p, node, level, s.ssi)? else { return Ok(None) };
@@ -384,8 +450,9 @@ impl<'m> Scan<'m> {
                 _ => {}
             }
         }
-        let check_input = s.projects_before_sort() && computed;
-        Ok(Some(Self { inputs, steps, calls, computed, required, check_input, remaining: s.count, ssi: s.ssi }))
+        let check_input = if s.projects_before_sort() && computed { steps.len() } else { s.input_steps };
+        let hidden = if s.input_steps == 0 { 0 } else { s.sorted_slots.expect("input columns").len() };
+        Ok(Some(Self { inputs, steps, calls, computed, required, check_input, hidden, remaining: s.count, ssi: s.ssi }))
     }
 
     fn lookup(&mut self) -> PgResult<bool> {
@@ -399,7 +466,7 @@ impl<'m> Scan<'m> {
     }
 
     pub(super) fn next(&mut self, row: Mcx<'_>, values: &mut PgVec<'_, u64>, nulls: &mut PgVec<'_, u8>) -> PgResult<bool> {
-        if self.check_input {
+        if self.check_input != 0 {
             // A Sort above the joins must still raise errors on non-winning
             // rows. Validate in heap order and replay only the winning keys.
             // The projection is deterministic, under the same portal snapshot.
@@ -408,12 +475,12 @@ impl<'m> Scan<'m> {
                 cancelpoll::interrupts::check()?;
                 let matched = self.lookup()?;
                 debug_assert!(matched);
-                project::execute(&mut self.inputs, &self.steps, &mut self.calls, scratch.mcx(), values, nulls)?;
+                project::execute(&mut self.inputs, &self.steps[..self.check_input], &mut self.calls, scratch.mcx(), values, nulls)?;
                 values.clear();
                 nulls.clear();
                 scratch.reset();
             }
-            self.check_input = false;
+            self.check_input = 0;
         }
         loop {
             cancelpoll::interrupts::check()?;
@@ -421,6 +488,15 @@ impl<'m> Scan<'m> {
             if self.lookup()? { break; }
         }
         project::execute(&mut self.inputs, &self.steps, &mut self.calls, row, values, nulls)?;
+        if self.hidden != 0 {
+            // The output can reference an input slot more than once.
+            // All by-reference values still belong to this same row.
+            let width = values.len() - self.hidden;
+            values.copy_within(self.hidden.., 0);
+            nulls.copy_within(self.hidden.., 0);
+            values.truncate(width);
+            nulls.truncate(width);
+        }
         self.remaining -= 1;
         Ok(true)
     }

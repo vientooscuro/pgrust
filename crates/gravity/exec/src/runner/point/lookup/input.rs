@@ -43,7 +43,54 @@ fn unique_key(heap: &Relation<'_>, index: &Relation<'_>, s: &IndexScan<'_>) -> b
         })
 }
 
+// A one-page unique hash input is cheaper to read once than to
+// rescan per driver row. Copy under the active snapshot on first use.
+// Keep the images for the portal lifetime: output values may borrow them.
+struct Lookup<'m> {
+    attno: i32,
+    rows: mcx::PgVec<'m, (i32, heaptuple::HeapTuple<'m>)>,
+    ready: bool,
+    values: mcx::PgVec<'m, datum::Datum>,
+    nulls: mcx::PgVec<'m, bool>,
+}
+
+impl<'m> Lookup<'m> {
+    fn new(mcx: Mcx<'m>, attno: i16) -> PgResult<PgBox<'m, Self>> {
+        let state = Self {
+            attno: i32::from(attno),
+            rows: mcx::PgVec::new_in(mcx),
+            ready: false,
+            values: mcx::PgVec::new_in(mcx),
+            nulls: mcx::PgVec::new_in(mcx),
+        };
+        PgBox::try_new_in(state, mcx).map_err(|_| mcx.oom_boxed(core::mem::size_of::<Self>()))
+    }
+
+    fn seek(&mut self, mcx: Mcx<'m>, heap: &Relation<'m>, key: i32) -> PgResult<bool> {
+        if !self.ready {
+            let mut input = small::Scan::begin_checked(mcx, heap, 0, 0)?;
+            while let Some(row) = input.next()? {
+                let mut null = false;
+                let id = exectuples::slot_getattr(row, self.attno, &mut null);
+                if !null {
+                    self.rows.try_reserve(1).map_err(|_| mcx.oom((self.rows.len() + 1) * core::mem::size_of::<(i32, heaptuple::HeapTuple<'m>)>()))?;
+                    self.rows.push((id.as_i32(), exectuples::exec_copy_slot_heap_tuple(row, mcx, mcx)?));
+                }
+            }
+            self.rows.sort_unstable_by_key(|r| r.0);
+            let n = heap.rd_att.attrs.len();
+            mcx::pgvec_resize(&mut self.values, n, datum::Datum::from_u64(0))?;
+            mcx::pgvec_resize(&mut self.nulls, n, true)?;
+            self.ready = true;
+        }
+        let Ok(i) = self.rows.binary_search_by_key(&key, |r| r.0) else { return Ok(false) };
+        types_tuple::heap_deform_tuple(&self.rows[i].1, &heap.rd_att, &mut self.values, &mut self.nulls);
+        Ok(true)
+    }
+}
+
 enum Reader<'m> {
+    Lookup(PgBox<'m, Lookup<'m>>),
     Index {
         scan: Option<probe::Scan<'m>>,
         _index: Relation<'m>,
@@ -90,7 +137,7 @@ impl<'m> Input<'m> {
                 let heap = table::table_open(mcx, *relid, NoLock)?;
                 if !accepts(&heap, base) { return Ok(None); }
                 let key = s.order.expect("checked ordered driver");
-                let Some(scan) = ordered::Scan::begin_key(mcx, &heap, key, s.count)? else { return Ok(None) };
+                let Some(scan) = ordered::Scan::begin_key(mcx, &heap, key, s.count, s.root.as_hash_join().is_some())? else { return Ok(None) };
                 (heap, Reader::Ordered(scan))
             }
             Driver::Heap(base, relid, filter) => {
@@ -114,8 +161,7 @@ impl<'m> Input<'m> {
     }
 
     pub(super) fn attach<'p>(mcx: Mcx<'m>, p: &'p PlannedStmt<'p>, node: Node<'p>, level: usize, ssi: bool) -> PgResult<Option<Self>> {
-        let j = node.as_nest_loop().expect("checked nest loop");
-        let inner = inner(p, j).expect("checked equality");
+        let inner = inner(p, node).expect("checked equality");
         let param = match inner {
             Inner::Index { param, .. } | Inner::Heap { param, .. } => param,
         };
@@ -125,11 +171,17 @@ impl<'m> Input<'m> {
             Inner::Heap { scan, attno, .. } => {
                 let (relid, _) = scan_relation(p, scan).expect("checked base relation");
                 let heap = table::table_open(mcx, relid, NoLock)?;
-                if !accepts(&heap, scan) || !rel::single_i32_key(&heap, attno)? || !rel::small_walk(&heap)? {
+                let hash = node.as_hash_join().is_some();
+                let pages = if hash { 1 } else { 64 };
+                if !accepts(&heap, scan) || !rel::single_i32_key(&heap, attno)? || !rel::walk_fits(&heap, pages)? {
                     return Ok(None);
                 }
+                if hash {
+                    let lookup = Lookup::new(mcx, attno)?;
+                    return Ok(Some(Self::new(mcx, heap, Reader::Lookup(lookup), Some(source), true)));
+                }
                 let pending = small::Scan::pending(mcx, &heap, attno, 0)?;
-                return Ok(Some(Self::new(mcx, heap, Reader::Heap(pending), Some(source), false)));
+                return Ok(Some(Self::new(mcx, heap, Reader::Heap(pending), Some(source), hash)));
             }
             Inner::Index { scan, memo, .. } => (scan, memo),
         };
@@ -153,6 +205,7 @@ impl<'m> Input<'m> {
 
     pub(super) fn advance(&mut self) -> PgResult<bool> {
         self.present = match &mut self.reader {
+            Reader::Lookup(_) => unreachable!("hash input cannot drive the portal"),
             Reader::Heap(scan) => scan.next()?.is_some(),
             Reader::Ordered(scan) => scan.next()?.is_some(),
             Reader::Index { scan, direction, .. } => scan.as_mut().expect("open scan").next_in(self.mcx, *direction)?,
@@ -166,12 +219,13 @@ impl<'m> Input<'m> {
         self.present = match key {
             Some(key) => match &mut self.reader {
                 Reader::Index { scan, .. } => scan.as_mut().expect("open scan").seek_join_i32(self.mcx, key)?,
+                Reader::Lookup(scan) => scan.seek(self.mcx, &self.heap, key)?,
                 Reader::Heap(scan) => scan.seek(&self.heap, key)?,
                 Reader::Ordered(_) => unreachable!("only the driver can be ordered"),
             },
             None if ssi => match &mut self.reader {
                 Reader::Index { scan, .. } => scan.as_mut().expect("open scan").seek_null_join_i32(self.mcx)?,
-                Reader::Heap(_) | Reader::Ordered(_) => unreachable!("SSI lookup requires an index"),
+                Reader::Lookup(_) | Reader::Heap(_) | Reader::Ordered(_) => unreachable!("SSI lookup requires an index"),
             },
             None => false,
         };
@@ -181,6 +235,10 @@ impl<'m> Input<'m> {
     pub(super) fn read(&mut self, att: i16) -> (u64, bool) {
         if !self.present { return (0, true); }
         let slot = match &mut self.reader {
+            Reader::Lookup(scan) => {
+                let i = att as usize - 1;
+                return (scan.values[i].as_u64(), scan.nulls[i]);
+            }
             Reader::Heap(scan) => &mut scan.slot,
             Reader::Ordered(scan) => scan.current(),
             Reader::Index { scan, .. } => &mut scan.as_mut().expect("open scan").slot,
