@@ -1267,6 +1267,9 @@ pub(crate) fn page_price(
         return None;
     }
     let walk = Walk { pstmt, mcx };
+    if let Some(price) = walk.sorted_page(graph, lowered) {
+        return Some(price);
+    }
     let visits = walk.form_entries(graph, lowered).or_else(|| walk.small_entries(graph, lowered, SmallPlan::Regular))?;
     let ceiling = lowered.descs.pipelines.iter().map(|p| p.predicted_rows.max(p.build_rows)).max()?.max(1);
     Some(gravity_backend::PagePrice::Entries { visits, ceiling })
@@ -1290,6 +1293,71 @@ struct FormNode {
     hash_build: bool,
     extra: bool,
     opens: Option<(u64, bool)>,
+}
+
+// A blocking sort must consume all its input. Above it, left lookups
+// without a post-join qual retain at least one row per driving tuple.
+// Price only bounded, cheap index trees on the inside of those loops.
+// This estimate never changes how many rows the executor can return.
+fn page_inner(n: Node<'_>, left: &mut usize) -> Option<()> {
+    stack_depth_core::check_stack_depth_or_panic();
+    *left = left.checked_sub(1)?;
+    let p = n.as_plan()?;
+    if form_rows(n)? > 64 || !p.total_cost.is_finite() || !(0.0..=64.0 * RANDOM_PAGE).contains(&p.total_cost) {
+        return None;
+    }
+    if let Some(s) = n.as_index_scan() { return (!s.indexqual.is_nil()).then_some(()); }
+    if let Some(s) = n.as_index_only_scan() { return (!s.indexqual.is_nil()).then_some(()); }
+    if n.as_nest_loop().is_some() {
+        page_inner(p.righttree?, left)?;
+    } else if !(n.as_memoize().is_some() || n.as_group().is_some() || n.as_sort().is_some()
+        || n.as_agg().is_some_and(|a| a.groupingSets.is_nil()))
+    {
+        return None;
+    }
+    page_inner(p.lefttree?, left)
+}
+
+impl Walk<'_, '_, '_> {
+    fn sorted_page(&self, graph: &gravity_decompose::PipelineGraph<'_>, lowered: &gravity_lower::Lowered)
+        -> Option<gravity_backend::PagePrice> {
+        use gravity_decompose::{Op, Source, ops::{limit_bounds, page_rows}};
+        use types_nodes::{jointype::JoinType, nodes_enums::LimitOption};
+        let pipes = &lowered.descs.pipelines;
+        if self.pstmt.parallelModeNeeded || !self.pstmt.subplans.is_nil()
+            || pipes.len() < 2 || graph.pipelines.len() != pipes.len() || graph.root as usize != pipes.len() - 1
+            || !graph.init_plans.is_empty() || !graph.refills.is_empty() || !graph.unions.is_empty()
+            || lowered.funcs.len() != pipes.len() || lowered.ir.funcs.len() != pipes.len()
+        {
+            return None;
+        }
+        let lim = self.pstmt.planTree?.as_limit()?;
+        let (count, offset) = limit_bounds(lim);
+        let page = page_rows(count, offset, lim.limitOption != LimitOption::LIMIT_OPTION_COUNT)?;
+        if page > 64 || pipes.iter().enumerate().any(|(i, p)| p.post || p.pass_of != u16::MAX || p.rows_of as usize != i
+            || i != 0 && p.predicted_rows.max(p.build_rows) > page * 2)
+        {
+            return None;
+        }
+        let first = &graph.pipelines[0];
+        let Source::Range { scanrelid, .. } = &first.source else { return None };
+        if !first.ops.iter().any(|op| matches!(op, Op::Sort(_))) { return None; }
+        let mut node = lim.plan.lefttree?;
+        let mut left = 128;
+        node.as_nest_loop()?;
+        while let Some(j) = node.as_nest_loop() {
+            let p = &j.join.plan;
+            if j.join.jointype != JoinType::JOIN_LEFT || !p.qual.is_nil() { return None; }
+            page_inner(p.righttree?, &mut left)?;
+            node = p.lefttree?;
+        }
+        let scan = node.as_sort()?.plan.lefttree?.as_seq_scan()?.scan.scanrelid;
+        if scan != u32::from(*scanrelid) { return None; }
+        let read = self.scan_rows(scan).0.max(pipes[0].predicted_rows.max(pipes[0].build_rows));
+        // Allow for a rescan of the entire page. The caller independently
+        // checks the measured IR size, calls and initial compilation cost.
+        Some(gravity_backend::PagePrice::SortedPage { read, visits: page * 2 })
+    }
 }
 
 fn form_rows(n: Node<'_>) -> Option<u64> {

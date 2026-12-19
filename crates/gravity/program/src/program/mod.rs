@@ -610,7 +610,7 @@ impl Program {
     /// Eviction weight only. A page program's entries and promotion
     /// closures share one owned IR, already charged on the memory ledger.
     pub fn cache_bytes(&self) -> usize {
-        let ir = self.codes.first().and_then(Code::tier0).map_or(0, |t| t.page_ir_bytes());
+        let ir = self.codes.iter().find_map(Code::tier0).map_or(0, |t| t.page_ir_bytes());
         self.code_bytes().saturating_add(ir)
     }
 

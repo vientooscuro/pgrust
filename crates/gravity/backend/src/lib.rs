@@ -70,6 +70,8 @@ pub fn mapped_cached_keyed(program: &Program, entries: &[Func], key: Option<cach
 pub enum PagePrice {
     Sites(Vec<(u32, u64)>),
     Entries { visits: Vec<u64>, ceiling: u64 },
+    /// Only the first entry reads the whole input. The rest read a page.
+    SortedPage { read: u64, visits: u64 },
 }
 
 fn entry_cap(program: &Program, entries: &[Func], visits: &[u64]) -> Option<u64> {
@@ -253,9 +255,6 @@ fn split_work(sizes: impl ExactSizeIterator<Item = (usize, u64)>, visits: &[u64]
         let compile = COMPILE_FIXED.ns + COMPILE_PER_LINE.ns * n as f64;
         let cost = (INTERP_ROW_PER_LINE.ns * n as f64).max(INTERP_ROW_FLOOR.ns) * rows as f64;
         if cost > compile {
-            // Width selection consults the first entry's pending work.
-            // It must remain tiered until the main module is ready.
-            if i == 0 { return None; }
             native += compile;
             slots.push(i); // alloc: Cold
         } else {
@@ -310,7 +309,17 @@ mod initial_native_tests {
     use super::split_work;
 
     #[test]
-    fn initial_native_keeps_a_serial_head_and_prices_every_leaf() {
+    fn initial_native_prices_the_full_sort_and_only_a_page_of_lookups() {
+        let shape = [(0, 7_000), (1, 45_000)];
+        let plan = split_work(shape.into_iter(), &[24_000, 100], 100).unwrap();
+        assert_eq!(plan.slots, [0]);
+        assert_eq!(plan.peak, 100);
+        assert!(split_work(shape.into_iter(), &[24_000, 1_000], 1_000).is_none());
+        assert!(split_work(shape.into_iter(), &[40, 100], 100).is_none());
+    }
+
+    #[test]
+    fn initial_native_prices_all_leaves_and_rejects_an_expensive_head() {
         let shape = [(0, 30_000), (1, 1_600), (2, 1_800), (3, 1_500)];
         let mut rows = [2, 11_000, 5_000, 4];
         let plan = split_work(shape.into_iter(), &rows, 6).unwrap();
@@ -394,6 +403,15 @@ pub fn mapped_cached_for_plan(
     let alternative = if derived && rows > cap {
         price(rows)
             .and_then(|price| match price {
+                PagePrice::SortedPage { read, visits } => {
+                    if rows == u64::MAX || entries.len() < 2 { return None; }
+                    let mut prices = vec![visits; entries.len()]; // alloc: Cold
+                    prices[0] = read;
+                    let policy = initial_native(program, entries, &prices, visits)?;
+                    if policy.slots != [0] { return None; }
+                    split = Some(policy);
+                    Some(visits)
+                }
                 PagePrice::Sites(_) if rows == u64::MAX => None,
                 PagePrice::Sites(charges) => page_cap(ir_lines(program), rows, &charges),
                 PagePrice::Entries { visits, ceiling } => entry_cap(program, entries, &visits).or_else(|| {
@@ -401,6 +419,8 @@ pub fn mapped_cached_for_plan(
                         return None;
                     }
                     let policy = initial_native(program, entries, &visits, ceiling)?;
+                    // The usual entry price requires a serial first entry.
+                    if policy.slots.first() == Some(&0) { return None; }
                     let max = policy.peak;
                     split = Some(policy);
                     Some(max)

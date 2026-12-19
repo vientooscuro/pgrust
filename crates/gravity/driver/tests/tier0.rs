@@ -1,5 +1,5 @@
 //! H16 (d) (main 09-24): a tier-0 program's tier is decided at each execution's start (`Entry::start`), never inside it.
-//! Its first execution interprets when every pipeline runs serial this execution (`Widths`: declared ineligible, or the
+//! Its first execution interprets when every tiered pipeline runs serial this execution (`Widths`: declared ineligible, or the
 //! runner's width 0) and predicts at most the cap's rows; the second, and a
 //! first that is parallel or predicts more, compiles first (synchronously); a failed compile interprets, never the statement's error.
 //! The "interpreter" and the "compiled code" here are two hand kernels that count their calls on the test's thread.
@@ -256,5 +256,28 @@ fn active_compile_never_bypasses_width_or_row_limits() {
         let mut entry = Entry::new(4);
         execute(&mut entry, &p).unwrap();
         assert_eq!(ups.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn native_scan_leaves_only_the_serial_page_tiered() {
+    for (widths, rows, promote) in [([4, 0], 10, false), ([4, 2], 10, true), ([0, 0], 101, true)] {
+        let page = Code::tiered(Code::hand(k_interp), 100, Box::new(|| Ok(Code::hand(k_compiled)))).tier0_page_bytes(8192);
+        let pipelines = [
+            (Pipeline::eligible(-1, End::Sink, 4000), Code::hand(k_compiled)),
+            (Pipeline::eligible(-1, End::Sink, rows), page),
+        ];
+        let layout = Layout { nsites: 0, out_natts: 0, out_rows: 1, scratch_bytes: 0, exec_bytes: 0 };
+        let program = Arc::new(Program::with_pipelines(layout, &[], &[], WritePlan::SELECT, pipelines));
+        let mut entry = Entry::new(4);
+        let mut derive = FakeDerive::new([no_rows; 4]);
+        let flag = AtomicU8::new(0);
+        let mut pull = gravity_driver::PullAdapter::new(0, 1);
+        for i in 0..2 {
+            pull.open_at(&mut entry, None, &program, &mut derive, parts(&[], &NULLS, &flag), lease(Grant::of(8 << 20)), Widths::Planned(&widths)).unwrap();
+            assert_eq!(program.code_of(1).tier0().unwrap().promoted(), promote || i > 0);
+            assert_eq!(program.cache_bytes(), program.code_bytes() + 8192);
+            pull.close(&mut entry, true);
+        }
     }
 }
