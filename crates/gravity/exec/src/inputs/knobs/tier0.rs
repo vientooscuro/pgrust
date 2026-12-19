@@ -1077,16 +1077,16 @@ const RANDOM_PAGE: f64 = 4.0;
 
 const READ_BUDGET: u64 = SMALL_ROWS * 2;
 
-#[derive(Clone, Copy)]
 enum SmallPlan {
     Regular,
+    Split(Vec<ScanCharge>),
     Nested { internal_set: bool },
 }
 
 impl SmallPlan {
     fn charge(&self, rows: u64, cost: f64) -> Option<u64> {
         let budget = match self {
-            Self::Regular => SMALL_ROWS,
+            Self::Regular | Self::Split(_) => SMALL_ROWS,
             Self::Nested { .. } => READ_BUDGET,
         };
         // Reserve at least one visit per random-page cost unit at the default
@@ -1132,8 +1132,74 @@ impl SmallPlan {
 }
 
 
-impl Walk<'_, '_, '_> {
-    fn small_node(&self, n: Node<'_>, left: &mut usize, mut peak: u64, mode: &mut SmallPlan) -> Option<u64> {
+// Split a narrow result from a large input only if the read can be
+// attributed to a specific entry, including scans inside nested code.
+struct ScanCharge {
+    id: i32,
+    rel: u32,
+    visits: u64,
+    seen: bool,
+}
+
+impl ScanCharge {
+    fn price(scans: &mut [Self], q: &gravity_decompose::PipelineNode<'_>) -> Option<u64> {
+        use gravity_decompose::{Op, join::JoinDesc, ops::shared::subplan::SubForm};
+        stack_depth_core::check_stack_depth_or_panic();
+        let mut visits = 0;
+        if let Some((sid, _, _)) = q.source.relation() {
+            for s in scans.iter_mut().filter(|s| s.id == q.node_id && s.rel == u32::from(sid)) {
+                visits = visits.max(s.visits);
+                s.seen = true;
+            }
+        }
+        for op in q.ops.iter() {
+            let nested = match op {
+                Op::Join(JoinDesc::Nest { inner, .. }) => Some(inner),
+                Op::SubPlan(sp) => match &sp.form {
+                    SubForm::Nested { inner } => Some(inner),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(inner) = nested {
+                // Price a nested scan once per outer row of the page.
+                visits = visits.max(Self::price(scans, inner)?.checked_mul(SMALL_ROWS)?);
+            }
+        }
+        Some(visits)
+    }
+}
+
+impl<'p> Walk<'_, 'p, '_> {
+    fn scan_charge(&self, n: Node<'p>, rows: u64, scans: &mut Vec<ScanCharge>) -> Option<()> {
+        let p = n.as_plan()?;
+        let Some(s) = scan_of(n) else { return Some(()) };
+        let restricted = n.as_index_scan().is_some_and(|s| !s.indexqual.is_nil())
+            || n.as_index_only_scan().is_some_and(|s| !s.indexqual.is_nil());
+        let read = if n.as_bitmap_heap_scan().is_some() {
+            // Count before recheck and filters. More complex trees need
+            // their own charges for intersections and rescans.
+            let arm = p.lefttree?;
+            if arm.as_bitmap_index_scan()?.indexqual.is_nil() { return None; }
+            form_rows(arm)?.checked_mul(2)?
+        } else if restricted {
+            let base = ((p.total_cost / RANDOM_PAGE).ceil() as u64).max(rows);
+            if p.qual.is_nil() {
+                base
+            } else {
+                self.equality_rows(n).unwrap_or(base).max(base)
+            }
+        } else {
+            self.scan_rows(s.scanrelid).0
+        };
+        if read == u64::MAX { return None; }
+        if read > SMALL_ROWS {
+            scans.push(ScanCharge { id: p.plan_node_id, rel: s.scanrelid, visits: read, seen: false }); // alloc: Cold
+        }
+        Some(())
+    }
+
+    fn small_node(&self, n: Node<'p>, left: &mut usize, mut peak: u64, mode: &mut SmallPlan) -> Option<u64> {
         stack_depth_core::check_stack_depth_or_panic();
         *left = left.checked_sub(1)?;
         let p = n.as_plan()?;
@@ -1145,15 +1211,25 @@ impl Walk<'_, '_, '_> {
             return None;
         }
         let input = mode.input(n)?;
-        peak = mode.charge(peak.max(input), p.total_cost)?;
-        // No index restriction: the output estimate may hide an entire
-        // filtered table. Include its grown tuple count even under LIMIT.
-        if n.as_seq_scan().is_some()
-            || n.as_index_scan().is_some_and(|s| s.indexqual.is_nil())
-            || n.as_index_only_scan().is_some_and(|s| s.indexqual.is_nil())
-        {
-            let (rows, _) = self.scan_rows(scan_of(n)?.scanrelid);
-            peak = mode.charge(peak.max(rows), p.total_cost)?;
+        if let SmallPlan::Split(scans) = mode {
+            if input > SMALL_ROWS || !p.total_cost.is_finite() || p.total_cost < 0.0 { return None; }
+            peak = peak.max(input);
+            self.scan_charge(n, input, scans)?;
+            if n.as_bitmap_heap_scan().is_some() {
+                // Its only child is the index arm charged above.
+                return Some(peak);
+            }
+        } else {
+            peak = mode.charge(peak.max(input), p.total_cost)?;
+            // No index restriction: the output estimate may hide an entire
+            // filtered table. Include its grown tuple count even under LIMIT.
+            if n.as_seq_scan().is_some()
+                || n.as_index_scan().is_some_and(|s| s.indexqual.is_nil())
+                || n.as_index_only_scan().is_some_and(|s| s.indexqual.is_nil())
+            {
+                let (rows, _) = self.scan_rows(scan_of(n)?.scanrelid);
+                peak = mode.charge(peak.max(rows), p.total_cost)?;
+            }
         }
         let sub = n.as_subquery_scan().and_then(|s| s.subplan);
         for child in [p.lefttree, p.righttree, sub].into_iter().flatten() {
@@ -1174,13 +1250,14 @@ impl Walk<'_, '_, '_> {
     ) -> Option<Vec<u64>> {
         let pipes = &lowered.descs.pipelines;
         if pipes.len() < 2 || pipes.len() != lowered.funcs.len()
-            || matches!(mode, SmallPlan::Regular) && lowered.ir.funcs.len() != pipes.len()
-            || graph.pipelines.len() != pipes.len() || !graph.refills.is_empty() || self.pstmt.parallelModeNeeded
+            || !matches!(mode, SmallPlan::Nested { .. }) && lowered.ir.funcs.len() != pipes.len()
+            || !matches!(mode, SmallPlan::Split(_)) && graph.pipelines.len() != pipes.len()
+            || !graph.refills.is_empty() || self.pstmt.parallelModeNeeded
         {
             return None;
         }
         let peak = pipes.iter().map(|p| p.predicted_rows.max(p.build_rows)).max()?;
-        let limit = if matches!(mode, SmallPlan::Regular) { SMALL_ROWS } else { 1 };
+        let limit = if matches!(mode, SmallPlan::Nested { .. }) { 1 } else { SMALL_ROWS };
         if peak > limit { return None; }
         let mut left = 128;
         if self.pstmt.subplans.len() > left { return None; }
@@ -1192,6 +1269,17 @@ impl Walk<'_, '_, '_> {
         }
         if matches!(mode, SmallPlan::Nested { internal_set: false }) {
             return None;
+        }
+        if let SmallPlan::Split(mut scans) = mode {
+            if scans.is_empty() { return None; }
+            // Lowering can generate more than one function per pipeline.
+            // Charge each one, and decline if any expensive input is missing.
+            let mut prices = Vec::with_capacity(pipes.len()); // alloc: Cold
+            for desc in pipes.iter() {
+                let pipe = graph.pipelines.get(usize::from(desc.rows_of))?;
+                prices.push(ScanCharge::price(&mut scans, pipe)?.max(SMALL_ROWS)); // alloc: Cold
+            }
+            return scans.iter().all(|s| s.seen).then_some(prices);
         }
         Some(vec![visits; pipes.len()]) // alloc: Cold
     }
@@ -1270,7 +1358,18 @@ pub(crate) fn page_price(
     if let Some(price) = walk.sorted_page(graph, lowered) {
         return Some(price);
     }
-    let visits = walk.form_entries(graph, lowered).or_else(|| walk.small_entries(graph, lowered, SmallPlan::Regular))?;
+    let visits = walk.form_entries(graph, lowered)
+        .or_else(|| walk.small_entries(graph, lowered, SmallPlan::Regular))
+        .or_else(|| {
+            let lim = pstmt.planTree?.as_limit()?;
+            use gravity_decompose::ops::{limit_bounds, page_rows};
+            use types_nodes::nodes_enums::LimitOption;
+            let (count, offset) = limit_bounds(lim);
+            if page_rows(count, offset, lim.limitOption != LimitOption::LIMIT_OPTION_COUNT)? > SMALL_ROWS {
+                return None;
+            }
+            walk.small_entries(graph, lowered, SmallPlan::Split(Vec::new()))
+        })?;
     let ceiling = lowered.descs.pipelines.iter().map(|p| p.predicted_rows.max(p.build_rows)).max()?.max(1);
     Some(gravity_backend::PagePrice::Entries { visits, ceiling })
 }
