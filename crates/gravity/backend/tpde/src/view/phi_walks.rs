@@ -71,7 +71,7 @@ impl<'m> PhiWalks<'m> {
         for (i, &(x, target)) in paths.iter().enumerate() {
             let bit = 1u64 << i;
             self.mark(target).blocked |= bit;
-            for &s in &blocks[x as usize].succs {
+            for &s in blocks[x as usize].succs.iter() {
                 self.enqueue(s, bit);
             }
         }
@@ -83,7 +83,7 @@ impl<'m> PhiWalks<'m> {
             let m = &mut self.marks[b];
             self.head = m.next;
             let delta = core::mem::take(&mut m.pending);
-            for &s in &blocks[b].succs {
+            for &s in blocks[b].succs.iter() {
                 self.enqueue(s, delta);
             }
             steps += 1;
@@ -102,7 +102,7 @@ impl<'m> PhiWalks<'m> {
 
 #[cfg(test)]
 mod phi_regions {
-    use super::super::copied_in;
+    use super::super::Successors;
     use super::*;
     use core::cell::Cell;
 
@@ -135,8 +135,12 @@ mod phi_regions {
                 phis: PgVec::new_in(m),
                 inst_begin: 0,
                 inst_end: 0,
-                succs: copied_in(out, m),
-                layout_succs: PgVec::new_in(m),
+                succs: {
+                    let mut targets = Successors::new(out.len(), m);
+                    for &t in *out { targets.push(t); }
+                    targets
+                },
+                layout_succs: Successors::new(0, m),
                 info: Cell::new(0),
                 info2: Cell::new(0),
             })

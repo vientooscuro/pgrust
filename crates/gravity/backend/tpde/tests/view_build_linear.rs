@@ -284,3 +284,37 @@ fn local_reuse_respects_stores_calls_and_block_size_boundaries() {
         }
     }
 }
+
+#[test]
+fn cross_block_copy_chains_keep_their_sources_across_rebuilds() {
+    let ctx = mcx::MemoryContext::new("cross-block copies");
+    let mut view = FnView::new_in(ctx.mcx());
+    for inverse in [true, false, true] {
+        let mut pb = ProgramBuilder::new();
+        let f = pb.declare_func("copies", &[Type::Bool, Type::Ptr], &[Type::I64, Type::Ptr]);
+        let mut fb = pb.define(f);
+        let [flag, ptr]: [Value; 2] = fb.params().try_into().unwrap();
+        // Definition order and block number intentionally disagree.
+        let last = fb.create_block(&[]);
+        let producer = fb.create_block(&[]);
+        let one = fb.const_raw(Type::Bool, 1);
+        let zero = fb.iconst(Type::I64, 0);
+        fb.br(producer, &[]);
+        fb.switch_to(producer);
+        let neg = fb.int_bin(IntBinOp::Xor, one, flag);
+        let raw = fb.conv(ConvOp::PtrToInt, Type::I64, ptr);
+        fb.br(last, &[]);
+        fb.switch_to(last);
+        let bit = fb.int_bin(IntBinOp::Xor, if inverse { neg } else { flag }, one);
+        let extended = fb.conv(ConvOp::Zext, Type::I64, bit);
+        let result = fb.int_bin(IntBinOp::Add, extended, zero);
+        let back = fb.conv(ConvOp::IntToPtr, Type::Ptr, raw);
+        let index = fb.iconst(Type::I64, 2);
+        let addr = fb.ptr_add(back, index, 4, -8);
+        fb.ret(&[result, addr]);
+        let prog = pb.finish();
+        view.rebuild(&prog.funcs[0], &NoImm);
+        assert_eq!(view.rename[addr.index()], ptr.0);
+        assert_eq!(view.rename[result.index()], if inverse { flag.0 } else { bit.0 });
+    }
+}

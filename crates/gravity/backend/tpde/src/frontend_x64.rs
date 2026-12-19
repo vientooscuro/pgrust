@@ -1484,7 +1484,7 @@ where
 {
     let adaptor = machine.adaptor();
     let func = adaptor.func();
-    let succs = mcx::to_vec_in(&adaptor.view.blocks[block as usize].succs, adaptor.view.mcx());
+    let succs = &adaptor.view.blocks[block as usize].succs;
     match &func.blocks[block as usize].term {
         Terminator::Br(_) => {
             branches::generate_uncond_branch(machine, GBlock(succs[0]))?;

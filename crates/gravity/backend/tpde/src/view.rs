@@ -44,6 +44,45 @@ pub enum VInst {
     SplitBr { split: u32 },
 }
 
+/// Most blocks have at most two outgoing edges. Only a larger switch
+/// needs separate storage in the compiler's scratch context.
+#[derive(Debug)]
+pub enum Successors<'s> {
+    Inline { targets: [u32; 2], len: u8 },
+    Switch(PgVec<'s, u32>),
+}
+
+impl<'s> Successors<'s> {
+    fn new(capacity: usize, m: Mcx<'s>) -> Self {
+        if capacity <= 2 {
+            Self::Inline { targets: [0; 2], len: 0 }
+        } else {
+            Self::Switch(reserved_in(capacity, m))
+        }
+    }
+
+    fn push(&mut self, value: u32) {
+        match self {
+            Self::Inline { targets, len } => {
+                targets[*len as usize] = value;
+                *len += 1;
+            }
+            Self::Switch(values) => values.push_hot(value),
+        }
+    }
+}
+
+impl core::ops::Deref for Successors<'_> {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        match self {
+            Self::Inline { targets, len } => &targets[..*len as usize],
+            Self::Switch(values) => values,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct VBlock<'s> {
     /// Original block, or `None` for a split block.
@@ -54,11 +93,11 @@ pub struct VBlock<'s> {
     pub inst_begin: u32,
     pub inst_end: u32,
     /// Successor view-block indices, one per edge, in terminator edge order.
-    pub succs: PgVec<'s, u32>,
+    pub succs: Successors<'s>,
     /// The same successors in layout order for TPDE's RPO: the likely / hot
     /// successor first, cold successors last (a successor listed last is
     /// visited first by the DFS, so it lands later in the layout).
-    pub layout_succs: PgVec<'s, u32>,
+    pub layout_succs: Successors<'s>,
     pub info: Cell<u32>,
     pub info2: Cell<u32>,
 }
@@ -746,8 +785,8 @@ impl<'s> FnView<'s> {
                 phis: if is_entry { PgVec::new_in(m) } else { copied_in(&b.params, m) },
                 inst_begin: 0,
                 inst_end: 0,
-                succs: PgVec::new_in(m),
-                layout_succs: PgVec::new_in(m),
+                succs: Successors::new(0, m),
+                layout_succs: Successors::new(0, m),
                 info: Cell::new(0),
                 info2: Cell::new(0),
             });
@@ -778,6 +817,8 @@ impl<'s> FnView<'s> {
         room(&mut view.ops_end, n_insts);
         room(&mut view.operands, n_insts * 2);
         // D3698: the loops by header, for the entry-edge test below (a scan of every loop per edge)
+        let mut is_stack = filled_in(m, false, func.values.len());
+        let mut not_of = filled_in(m, u32::MAX, func.values.len());
         let of_header = loops_by_header(&view.loops, nb, m);
         for bi in 0..nb {
             if bi % 256 == 0 {
@@ -798,6 +839,20 @@ impl<'s> FnView<'s> {
             for (ii, inst) in b.insts.iter().enumerate() {
                 if folded_cmp == Some(ii) {
                     continue;
+                }
+                if let Some(r) = inst.result {
+                    match inst.op {
+                        Op::StackAddr { .. } => is_stack[r.index()] = true,
+                        Op::IntBin { op: IntBinOp::Xor, a, b } => {
+                            let one = |v: Value| view.const_of[v.index()].is_some_and(|(t, bits)| const_canon(t, bits) == 1);
+                            if one(b) && view.const_of[a.index()].is_none() {
+                                not_of[r.index()] = a.0;
+                            } else if one(a) && view.const_of[b.index()].is_none() {
+                                not_of[r.index()] = b.0;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 let start = view.operands.len() as u32;
                 append_op_operands(&inst.op, &mut view.operands);
@@ -820,7 +875,7 @@ impl<'s> FnView<'s> {
             view.blocks[bi].inst_end = end;
             view.block_calls.push_hot(BlockCalls { hot: block_calls, cold: false });
 
-            let mut succs = reserved_in(b.term.edges().count(), m);
+            let mut succs = Successors::new(b.term.edges().count(), m);
             for (ei, e) in b.term.edges().enumerate() {
                 if view.term_const[bi].is_some_and(|t| t != ei) {
                     continue;
@@ -837,10 +892,10 @@ impl<'s> FnView<'s> {
                 let entry = of_header[e.target.index()].iter().any(|&li| !view.loops[li as usize].1[bi]);
                 if target_has_params && (dup || entry) {
                     let sb = view.add_split(bi as u32, ei, e);
-                    succs.push_hot(sb);
+                    succs.push(sb);
                 } else {
                     view.bind_args(bi as u32, e);
-                    succs.push_hot(e.target.0);
+                    succs.push(e.target.0);
                 }
             }
             view.blocks[bi].succs = succs;
@@ -867,10 +922,12 @@ impl<'s> FnView<'s> {
         resize_with_in(&mut view.term_fuse, nb, || None);
         refill(&mut view.const_fused, func.values.len() + view.num_slots as usize, false);
         marks[6] = pass_end();
-        view.propagate_copies(func, rules);
+        view.propagate_copies(func, rules, &not_of);
+        drop(not_of);
         marks[7] = pass_end();
         view.forward_phis(func);
-        view.reuse_values(func);
+        view.reuse_values(func, &is_stack);
+        drop(is_stack);
         marks[8] = pass_end();
         view.eliminate_dead(func);
         marks[9] = pass_end();
@@ -1245,7 +1302,7 @@ impl<'s> FnView<'s> {
     /// hashagg run test staging the group image through the frame and
     /// reading it straight back: a filtered five-key text group-by's 4 loads and 2 duplicate key-lane
     /// loads per row). Renames only; `eliminate_dead` drops the doubles.
-    fn reuse_values(&mut self, func: &Function) {
+    fn reuse_values(&mut self, func: &Function, is_stack: &[bool]) {
         // D1939: the keys are ordered (the IR's fieldless enums as their discriminants) so the available values are a map:
         // a linear search per instruction made one big function's compile quadratic in its size.
         #[derive(PartialEq, Eq, Hash)]
@@ -1261,14 +1318,6 @@ impl<'s> FnView<'s> {
         let nv = func.values.len();
         let mut rename = core::mem::replace(&mut self.rename, PgVec::new_in(m));
         let rn = |rename: &PgVec<u32>, v: Value| rename.get(v.index()).map_or(v.index(), |r| *r as usize) as u32;
-        let mut is_stack = filled_in(m, false, nv);
-        for (ii, vi) in self.insts.iter().enumerate() {
-            if let VInst::Op { block, idx } = *vi {
-                if matches!(func.blocks[block as usize].insts[idx as usize].op, Op::StackAddr { .. }) && self.results[ii] != u32::MAX {
-                    is_stack[self.results[ii] as usize] = true;
-                }
-            }
-        }
         // the first value per key; loads apart (a store forgets them all, the rest stay)
         let mut avail: PgFxHashMap<Key, u32> = map_in(m);
         let mut loads: PgFxHashMap<Key, u32> = map_in(m);
@@ -1530,7 +1579,7 @@ impl<'s> FnView<'s> {
     /// A block parameter whose incoming values (after renaming) are all one
     /// value other than itself is a copy of that value: drop the phi and
     /// map the parameter to the value. Iterates to a fixpoint for chains.
-    fn propagate_copies(&mut self, func: &Function, rules: &dyn ImmRules) {
+    fn propagate_copies(&mut self, func: &Function, rules: &dyn ImmRules, not_of: &[u32]) {
         let m = self.mcx;
         let nb = func.blocks.len();
         let total = func.values.len() + self.num_slots as usize;
@@ -1571,133 +1620,59 @@ impl<'s> FnView<'s> {
                 }
             }
         }
-        // Pointer/integer conversions are no-ops in the register convention
-        // (every int and pointer is one 64-bit GP register), and so is the
-        // sign extension of an integer (narrow integers are kept
-        // sign-extended to 64 bits in registers, `canon`): the result is
-        // its operand and the instruction is skipped. Not for a constant
-        // operand: a constant all of whose uses fold is never materialized,
-        // and the renamed result's uses would not fold. Not for a bool
-        // (0/1, not sign-extended).
-        for ii in 0..self.insts.len() {
-            let VInst::Op { block, idx } = self.insts[ii] else { continue };
-            let inst = &func.blocks[block as usize].insts[idx as usize];
-            let (Some(r), Op::Conv { op, a, .. }) = (inst.result, &inst.op) else {
-                continue;
-            };
-            let copy = match op {
-                ConvOp::PtrToInt | ConvOp::IntToPtr => true,
-                ConvOp::Sext => rules.sext_copy() && func.values[a.index()].is_int() && func.values[a.index()] != Type::Bool && func.values[r.index()].is_int(),
-                _ => false,
-            };
-            if !copy || self.const_of[a.index()].is_some() {
-                continue;
-            }
-            rename[r.index()] = rename[a.index()];
-            self.fused[ii] = true;
-            self.clear_operands(ii as u32);
-            // No result either: the analyzer would count a definition of
-            // the source.
-            self.results[ii] = u32::MAX;
-        }
-        // A `Bool` is 0/1 in its register, so `zext` of one is a copy, and so
-        // are `select c, 1, 0` and `icmp ne x, 0` of a boolean-valued `x` (a
-        // `Bool`, a `zext` of one, or an `iand`/`ior`/`ixor` of two): the
-        // register already holds the result. Not for a constant source.
-        // Lets `fuse_compares` see `condbr (iand cmp1 cmp2)` through the
-        // widening the IR spells out.
+        // Constants whose uses fold away may never get a register, so
+        // never rename another value to one. Bool facts follow instruction
+        // order. The double-negation table already spans *all* blocks.
         let mut boolish: PgVec<bool> = func.values.iter().map(|t| *t == Type::Bool).collect_hot(m);
         boolish.resize_in(total, false);
         for ii in 0..self.insts.len() {
             let VInst::Op { block, idx } = self.insts[ii] else { continue };
             let inst = &func.blocks[block as usize].insts[idx as usize];
             let Some(r) = inst.result else { continue };
-            let is_one = |v: Value| self.const_of[v.index()].is_some_and(|(t, bits)| const_canon(t, bits) == 1);
-            let is_zero = |v: Value| self.const_of[v.index()].is_some_and(|(t, bits)| const_canon(t, bits) == 0);
-            let src = match inst.op {
-                Op::Conv { op: ConvOp::Zext, a, .. } if boolish[a.index()] && self.const_of[a.index()].is_none() => Some(a),
-                Op::Select { cond, a, b } if boolish[cond.index()] && is_one(a) && is_zero(b) && self.const_of[cond.index()].is_none() => Some(cond),
-                Op::Icmp { cond: IntCond::Ne, a, b } if boolish[a.index()] && is_zero(b) && self.const_of[a.index()].is_none() => Some(a),
-                Op::IntBin { op: IntBinOp::And | IntBinOp::Or | IntBinOp::Xor, a, b } if boolish[a.index()] && boolish[b.index()] => {
+            let constant = |v: Value| self.const_of[v.index()].map(|(t, bits)| const_canon(t, bits));
+            let source = match inst.op {
+                // The register already contains the complete value.
+                Op::Conv { op: ConvOp::PtrToInt | ConvOp::IntToPtr, a, .. } => a,
+                Op::Conv { op: ConvOp::Sext, a, .. } if rules.sext_copy() && func.values[a.index()].is_int()
+                    && func.values[a.index()] != Type::Bool && func.values[r.index()].is_int() => a,
+                Op::Conv { op: ConvOp::Zext, a, .. } if boolish[a.index()] => {
+                    if self.const_of[a.index()].is_some() { continue; }
                     boolish[r.index()] = true;
-                    None
+                    a
                 }
-                _ => None,
-            };
-            let Some(src) = src else { continue };
-            boolish[r.index()] = true;
-            rename[r.index()] = rename[src.index()];
-            self.fused[ii] = true;
-            self.clear_operands(ii as u32);
-            self.results[ii] = u32::MAX;
-        }
-        // An identity operation is a copy too: `x + 0`, `0 + x`, `x | 0`,
-        // `x ^ 0`, `x - 0`, `x << 0`, `x >> 0` (the lowerer's running
-        // offsets start from a constant zero), `x * 1`, and a Bool negated
-        // twice (the lowerer's three-valued logic spells `not` as `xor _,
-        // true`). Same caveats: not for a constant source, and the types
-        // agree by construction.
-        let mut not_of = filled_in(m, u32::MAX, total);
-        for (ii, vi) in self.insts.iter().enumerate() {
-            if let VInst::Op { block, idx } = *vi {
-                if let Some(r) = func.blocks[block as usize].insts[idx as usize].result {
-                    not_of[r.index()] = ii as u32;
+                Op::Select { cond, a, b } if boolish[cond.index()] && constant(a) == Some(1) && constant(b) == Some(0) => {
+                    if self.const_of[cond.index()].is_some() { continue; }
+                    boolish[r.index()] = true;
+                    cond
                 }
-            }
-        }
-        for ii in 0..self.insts.len() {
-            let VInst::Op { block, idx } = self.insts[ii] else { continue };
-            let inst = &func.blocks[block as usize].insts[idx as usize];
-            let (Some(r), Op::IntBin { op, a, b }) = (inst.result, &inst.op) else {
-                continue;
-            };
-            let zero = |v: Value| self.const_of[v.index()].is_some_and(|(t, bits)| const_canon(t, bits) == 0);
-            let one = |v: Value| self.const_of[v.index()].is_some_and(|(t, bits)| const_canon(t, bits) == 1);
-            // `not (not y)`: a Bool `xor _, true` of a Bool `xor y, true` is `y`
-            let not = |v: Value| match not_of[v.index()] {
-                u32::MAX => None,
-                d => match self.insts[d as usize] {
-                    VInst::Op { block, idx } => Some(&func.blocks[block as usize].insts[idx as usize].op),
-                    _ => None,
+                Op::Icmp { cond: IntCond::Ne, a, b } if boolish[a.index()] && constant(b) == Some(0) => a,
+                Op::IntBin { op, a, b } => {
+                    if matches!(op, IntBinOp::And | IntBinOp::Or | IntBinOp::Xor) && boolish[a.index()] && boolish[b.index()] {
+                        boolish[r.index()] = true;
+                    }
+                    let boolean = func.values[r.index()] == Type::Bool;
+                    let src = match op {
+                        IntBinOp::Add | IntBinOp::Or | IntBinOp::Xor if constant(b) == Some(0) => a,
+                        IntBinOp::Add | IntBinOp::Or | IntBinOp::Xor if constant(a) == Some(0) => b,
+                        IntBinOp::Sub | IntBinOp::Shl | IntBinOp::Ushr | IntBinOp::Sshr if constant(b) == Some(0) => a,
+                        IntBinOp::Mul if !boolean && constant(b) == Some(1) => a,
+                        IntBinOp::Mul if !boolean && constant(a) == Some(1) => b,
+                        IntBinOp::Xor if boolean && constant(b) == Some(1) && not_of[a.index()] != u32::MAX => Value(not_of[a.index()]),
+                        IntBinOp::Xor if boolean && constant(a) == Some(1) && not_of[b.index()] != u32::MAX => Value(not_of[b.index()]),
+                        _ => continue,
+                    };
+                    if func.values[src.index()] != func.values[r.index()] { continue; }
+                    src
                 }
-                .and_then(|op| match *op {
-                    Op::IntBin { op: IntBinOp::Xor, a, b } if one(b) && self.const_of[a.index()].is_none() => Some(a),
-                    Op::IntBin { op: IntBinOp::Xor, a, b } if one(a) && self.const_of[b.index()].is_none() => Some(b),
-                    _ => None,
-                }),
-            };
-            let bool_ty = func.values[r.index()] == Type::Bool;
-            let src = match op {
-                IntBinOp::Add | IntBinOp::Or | IntBinOp::Xor if zero(*b) => *a,
-                IntBinOp::Add | IntBinOp::Or | IntBinOp::Xor if zero(*a) => *b,
-                IntBinOp::Sub | IntBinOp::Shl | IntBinOp::Ushr | IntBinOp::Sshr if zero(*b) => *a,
-                IntBinOp::Mul if !bool_ty && one(*b) => *a,
-                IntBinOp::Mul if !bool_ty && one(*a) => *b,
-                IntBinOp::Xor if bool_ty && one(*b) && not(*a).is_some() => not(*a).unwrap(),
-                IntBinOp::Xor if bool_ty && one(*a) && not(*b).is_some() => not(*b).unwrap(),
+                Op::PtrAdd { base, index, scale, offset } => {
+                    let Some(i) = constant(index) else { continue };
+                    if i.wrapping_mul(scale as i64).wrapping_add(offset as i64) != 0 { continue; }
+                    base
+                }
                 _ => continue,
             };
-            if self.const_of[src.index()].is_some() || func.values[src.index()] != func.values[r.index()] {
-                continue;
-            }
-            rename[r.index()] = rename[src.index()];
-            self.fused[ii] = true;
-            self.clear_operands(ii as u32);
-            self.results[ii] = u32::MAX;
-        }
-        // A `ptr_add` whose constant index and offset sum to zero (`base + 0 * s + 0`: the lowerer's state pointer
-        // spelled from a stack slot) is its base.
-        for ii in 0..self.insts.len() {
-            let VInst::Op { block, idx } = self.insts[ii] else { continue };
-            let inst = &func.blocks[block as usize].insts[idx as usize];
-            let (Some(r), Op::PtrAdd { base, index, scale, offset }) = (inst.result, &inst.op) else {
-                continue;
-            };
-            let Some((t, bits)) = self.const_of[index.index()] else { continue };
-            if self.const_of[base.index()].is_some() || const_canon(t, bits).wrapping_mul(*scale as i64).wrapping_add(*offset as i64) != 0 {
-                continue;
-            }
-            rename[r.index()] = rename[base.index()];
+            if self.const_of[source.index()].is_some() { continue; }
+            rename[r.index()] = rename[source.index()];
             self.fused[ii] = true;
             self.clear_operands(ii as u32);
             self.results[ii] = u32::MAX;
@@ -2740,8 +2715,8 @@ impl<'s> FnView<'s> {
             }
         };
         for bi in 0..self.blocks.len() {
-            let succs = copied_in(&self.blocks[bi].succs, m);
-            let mut ordered: PgVec<u32> = reserved_in(succs.len(), m);
+            let succs = &self.blocks[bi].succs;
+            let mut ordered = Successors::new(succs.len(), m);
             let orig = self.blocks[bi].orig;
             // Likely edge first.
             let likely_first = match orig.and_then(|o| likely.get(o as usize).copied().flatten()) {
@@ -2751,17 +2726,17 @@ impl<'s> FnView<'s> {
             };
             if let Some(i) = likely_first {
                 if i < succs.len() {
-                    ordered.push_hot(succs[i]);
+                    ordered.push(succs[i]);
                 }
             }
-            for &s in &succs {
+            for &s in succs.iter() {
                 if !ordered.contains(&s) && !is_cold(self, s) {
-                    ordered.push_hot(s);
+                    ordered.push(s);
                 }
             }
-            for &s in &succs {
+            for &s in succs.iter() {
                 if !ordered.contains(&s) {
-                    ordered.push_hot(s);
+                    ordered.push(s);
                 }
             }
             self.blocks[bi].layout_succs = ordered;
@@ -3457,8 +3432,8 @@ impl<'s> FnView<'s> {
             phis: PgVec::new_in(m),
             inst_begin: begin,
             inst_end: begin + 1,
-            succs: pg_vec![in m; e.target.0],
-            layout_succs: pg_vec![in m; e.target.0],
+            succs: Successors::Inline { targets: [e.target.0, 0], len: 1 },
+            layout_succs: Successors::new(0, m),
             info: Cell::new(0),
             info2: Cell::new(0),
         });
