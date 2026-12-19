@@ -2404,14 +2404,15 @@ struct GenericCosts {
     num_index_pages: f64,
 }
 
-// genericcostestimate (selfuncs.c); num_sa_scans arrives preset (no SAOP).
-// add_predicate_to_index_quals (selfuncs.c): AND the partial-index predicate
-// (as fresh RestrictInfos) into a qual list for selectivity purposes.
-fn add_predicate_to_index_quals<'mcx>(
+// add_predicate_to_index_quals (selfuncs.c). Only partial indexes with
+// additional predicates need a separate list. Always evaluate selectivity
+// at the original call site, even when the input slice is the same.
+fn index_qual_selectivity<'mcx>(
     run: &mut PlannerRun<'mcx>,
     path_id: types_pathnodes::PathId,
     index_quals: &[RinfoId],
-) -> PgResult<mcx::PgVec<'mcx, RinfoId>> {
+    varrelid: i32,
+) -> PgResult<f64> {
     let mcx = run.mcx;
     let indpred = {
         let PathNode::IndexPath(ip) = run.root.path(path_id) else { unreachable!() };
@@ -2432,8 +2433,13 @@ fn add_predicate_to_index_quals<'mcx>(
             }
         }
     }
-    result.extend(index_quals.iter().copied());
-    Ok(result)
+    let quals = if result.is_empty() {
+        index_quals
+    } else {
+        result.extend_from_slice(index_quals);
+        result.as_slice()
+    };
+    crate::clausesel::clauselist_selectivity(run, quals, varrelid, JOIN_INNER, None)
 }
 
 fn genericcostestimate(
@@ -2442,13 +2448,23 @@ fn genericcostestimate(
     loop_count: f64,
     costs: &mut GenericCosts,
 ) -> PgResult<()> {
-    let (index_quals, index_orderbys, index_pages, index_tuples, index_rel, reltablespace) = {
+    let quals = get_quals_from_indexclauses(run, path_id);
+    genericcostestimate_with_quals(run, path_id, loop_count, costs, &quals)
+}
+
+fn genericcostestimate_with_quals(
+    run: &mut PlannerRun<'_>,
+    path_id: types_pathnodes::PathId,
+    loop_count: f64,
+    costs: &mut GenericCosts,
+    index_quals: &[RinfoId],
+) -> PgResult<()> {
+    let (index_orderbys, index_pages, index_tuples, index_rel, reltablespace) = {
         let PathNode::IndexPath(ip) = run.root.path(path_id) else { unreachable!() };
         let index = ip.indexinfo.as_ref().expect("indexinfo set");
         let mut orderbys: mcx::PgVec<'_, types_pathnodes::NodeId> = mcx::PgVec::new_in(run.mcx);
         orderbys.extend(ip.indexorderbys.iter().copied());
         (
-            get_quals_from_indexclauses(run, path_id),
             orderbys,
             index.pages,
             index.tuples,
@@ -2462,14 +2478,8 @@ fn genericcostestimate(
     debug_assert!(costs.num_sa_scans >= 1.0);
     let num_sa_scans = costs.num_sa_scans;
 
-    let selectivity_quals = add_predicate_to_index_quals(run, path_id, &index_quals)?;
-    let index_selectivity = crate::clausesel::clauselist_selectivity(
-        run,
-        &selectivity_quals,
-        index_rel_relid,
-        JOIN_INNER,
-        None,
-    )?;
+    let index_selectivity =
+        index_qual_selectivity(run, path_id, index_quals, index_rel_relid)?;
 
     let mut num_index_tuples = costs.num_index_tuples;
     if num_index_tuples <= 0.0 {
@@ -2504,7 +2514,7 @@ fn genericcostestimate(
         num_index_pages * spc_random_page_cost
     };
 
-    let qual_arg_cost = index_other_operands_eval_cost(run, &index_quals)?
+    let qual_arg_cost = index_other_operands_eval_cost(run, index_quals)?
         + index_orderby_operands_eval_cost(run, &index_orderbys)?;
     let n_ops = (index_quals.len() + index_orderbys.len()) as f64;
 
@@ -2790,6 +2800,7 @@ fn btcostestimate(
     let mut num_sa_scans = 1.0f64;
 
     let nclauses = bt_ip!(run, path_id).indexclauses.len();
+    let mut completed = 0;
     'buildquals: for ci in 0..nclauses {
         let iclause_indexcol = bt_ip!(run, path_id).indexclauses[ci].indexcol as i32;
         if indexcol < iclause_indexcol {
@@ -2837,15 +2848,8 @@ fn btcostestimate(
                     break 'buildquals;
                 }
                 if !index_skip_quals.is_empty() {
-                    let partial_skip_quals =
-                        add_predicate_to_index_quals(run, path_id, &index_skip_quals)?;
-                    let ndistinctfrac = crate::clausesel::clauselist_selectivity(
-                        run,
-                        &partial_skip_quals,
-                        index_rel_relid,
-                        JOIN_INNER,
-                        None,
-                    )?;
+                    let ndistinctfrac =
+                        index_qual_selectivity(run, path_id, &index_skip_quals, index_rel_relid)?;
                     if ndistinctfrac < 0.005 {  // DEFAULT_RANGE_INEQ_SEL
                         num_sa_scans = num_sa_scans_prev_cols;
                         break 'buildquals;
@@ -2910,6 +2914,7 @@ fn btcostestimate(
                 index_skip_quals.push(rid);
             }
         }
+        completed += 1;
     }
 
     let num_index_tuples = if index_unique
@@ -2920,14 +2925,8 @@ fn btcostestimate(
     {
         1.0
     } else {
-        let selectivity_quals = add_predicate_to_index_quals(run, path_id, &index_bound_quals)?;
-        let btree_selectivity = crate::clausesel::clauselist_selectivity(
-            run,
-            &selectivity_quals,
-            index_rel_relid,
-            JOIN_INNER,
-            None,
-        )?;
+        let btree_selectivity =
+            index_qual_selectivity(run, path_id, &index_bound_quals, index_rel_relid)?;
         let nit = btree_selectivity * index_rel_tuples;
         num_sa_scans = num_sa_scans.min((index_pages as f64 * 0.3333333).ceil()).max(1.0);
         (nit / num_sa_scans).round_ties_even()
@@ -2942,7 +2941,15 @@ fn btcostestimate(
         index_correlation: 0.0,
         num_index_pages: 0.0,
     };
-    genericcostestimate(run, path_id, loop_count, &mut costs)?;
+    // A row comparison or an unsupported skip can stop the bound walk.
+    // In that case the generic estimate still needs every index qual.
+    if completed == nclauses {
+        debug_assert!(bt_ip!(run, path_id).indexclauses.iter()
+            .flat_map(|ic| ic.indexquals.iter()).eq(index_bound_quals.iter()));
+        genericcostestimate_with_quals(run, path_id, loop_count, &mut costs, &index_bound_quals)?;
+    } else {
+        genericcostestimate(run, path_id, loop_count, &mut costs)?;
+    }
 
     let cpu_operator_cost = gucs::cpu_operator_cost();
     if index_tuples > 1.0 {
@@ -5472,14 +5479,8 @@ fn gincostestimate(
         num_entries = 1.0;
     }
 
-    let selectivity_quals = add_predicate_to_index_quals(run, path_id, &index_quals)?;
-    let index_selectivity = crate::clausesel::clauselist_selectivity(
-        run,
-        &selectivity_quals,
-        index_rel_relid,
-        JOIN_INNER,
-        None,
-    )?;
+    let index_selectivity =
+        index_qual_selectivity(run, path_id, &index_quals, index_rel_relid)?;
 
     let (spc_random_page_cost, _) = crate::costsize::get_tablespace_page_costs(run.mcx, reltablespace)?;
 
