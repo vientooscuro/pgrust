@@ -2495,10 +2495,12 @@ fn private_sets(protos: &[gravity_program::protos::Proto], shared: bool) -> bool
     protos.iter().any(|p| p.kind == gravity_program::protos::ProtoKind::SetFn && (setfn_private(p.arg) || !shared && setfn_incumbent(p.arg)))
 }
 
-/// `PGRUST_GRAVITY_SHARED_SETFN` (read once): on unless it says `off`.
+/// `PGRUST_GRAVITY_SHARED_SETFN` (read once): off unless it says `on`. Opt-in: Decision 7's reason is not on record, and it
+/// is not shown that the content key holds every type the reader bakes in (a polymorphic or record-returning call's
+/// resolved result type, the read and dropped column masks); a wrong share would hand one session another's row shape.
 fn shared_setfn() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !gravity_driver::env::text("PGRUST_GRAVITY_SHARED_SETFN").is_some_and(|t| t.trim().eq_ignore_ascii_case("off")))
+    *ON.get_or_init(|| gravity_driver::env::text("PGRUST_GRAVITY_SHARED_SETFN").is_some_and(|t| t.trim().eq_ignore_ascii_case("on")))
 }
 
 /// `pgrust.gravity_progcache_check` (default off; on in the harnesses): a shared hit lowers again here and raises when the
