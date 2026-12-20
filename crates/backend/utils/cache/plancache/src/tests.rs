@@ -1603,6 +1603,61 @@ fn shared_store_keeps_its_budget_and_two_bindings_per_statement() {
 }
 
 #[test]
+fn source_is_published_without_a_plan_and_adopted_for_any_arguments() {
+    let _serial = shared_setup();
+    let sql = "SELECT shared source alone";
+    let store = TestStore::new(64 << 20);
+    let probe = open_probe();
+    let h = shared_source(sql);
+    assert_eq!(store.publish_source(h, &probe, &[INT4OID]), SharedEvent::Published);
+    assert_eq!(store.publish_source(h, &probe, &[INT4OID]), SharedEvent::Duplicate);
+    assert_eq!(store.len(), 1);
+    let alone = store.bytes();
+
+    let reader = open_probe();
+    let found = store.candidates(&reader, sql, &[INT4OID]);
+    assert_eq!(found.len(), 1);
+    assert!(store.candidates(&reader, sql, &[]).is_empty(), "other declared types are another statement");
+    let planned = PLANNER_CALLS.with(Cell::get);
+    let h2 = AdoptCachedPlan(&found[0], reader.moves()).unwrap().expect("adopted");
+    assert_eq!(query_text(CachedPlanQueryList(h2).unwrap()), query_text(CachedPlanQueryList(h).unwrap()));
+    assert_eq!(CachedPlanParamTypes(h2), CachedPlanParamTypes(h));
+    SaveCachedPlan(h2).unwrap();
+    // The entry holds no plan, whatever the arguments: the reader plans for itself.
+    for key in [7, 8] {
+        with_int_param(key, |params| assert!(!AdoptBoundPlan(h2, &found, params).unwrap()));
+        let (plan, hit) = bound(h2, key);
+        assert!(!hit);
+        ReleaseCachedPlan(plan);
+    }
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned + 2);
+
+    // Plans published later hold the same source part beside the entry without one.
+    for key in 1..=3 {
+        let (plan, _) = bound(h, key);
+        assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+        ReleaseCachedPlan(plan);
+    }
+    let all = store.candidates(&probe, sql, &[INT4OID]);
+    assert_eq!(all.len(), 3, "the source and two bindings");
+    assert!(store.bytes() < alone + entry_bytes(&all[1]), "{} bytes over {alone}", store.bytes());
+    assert_eq!(store.publish_source(h, &probe, &[INT4OID]), SharedEvent::Duplicate);
+    drop(all);
+
+    // It dies with a dependency like any entry, and what was analyzed before the change is not published after it.
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    assert!(store.candidates(&open_probe(), sql, &[INT4OID]).is_empty());
+    assert_eq!((store.len(), store.bytes()), (0, 0));
+    assert_eq!(store.publish_source(h, &probe, &[INT4OID]), SharedEvent::Moved);
+    assert_eq!(store.publish_source(h, &open_probe(), &[INT4OID]), SharedEvent::Published);
+    // A reader's copy finds its statement published.
+    assert_eq!(store.publish_source(h2, &open_probe(), &[INT4OID]), SharedEvent::Duplicate);
+    drop(found);
+    DropCachedPlan(h2);
+    DropCachedPlan(h);
+}
+
+#[test]
 fn shared_store_evicts_never_adopted_entries_first() {
     let _serial = shared_setup();
     let probe = open_probe();

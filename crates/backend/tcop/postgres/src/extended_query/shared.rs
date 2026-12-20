@@ -18,6 +18,8 @@ struct Tracked {
     candidates: Vec<SharedStatement>,
     // The bound plan last copied in or offered for publication.
     settled: Option<i32>,
+    // The source came from the store or was offered to it.
+    source_settled: bool,
 }
 
 const TRACKED_MAX: usize = 64;
@@ -77,7 +79,9 @@ pub(super) fn track(
     declared: &[Oid],
     candidates: Vec<SharedStatement>,
 ) {
-    let entry = Tracked { source, probe, declared: declared.to_vec(), candidates, settled: None };
+    // An adopted source is in the store already.
+    let adopted = !candidates.is_empty();
+    let entry = Tracked { source, probe, declared: declared.to_vec(), candidates, settled: None, source_settled: adopted };
     let displaced = TRACKED.with(|t| {
         let mut t = t.borrow_mut();
         let old = if t.len() >= TRACKED_MAX { Some(t.remove(0)) } else { None };
@@ -107,27 +111,41 @@ pub(super) fn before_bind(source: CachedPlanSourceHandle, params: ParamListHandl
 }
 
 /// After an Execute ran `plan` of `source` to completion: offer the pair to
-/// the other backends, once per bound plan. Both handles may be stale.
+/// the other backends, once per bound plan, or the source alone when its plan
+/// is not one to share. Both handles may be stale.
 pub(super) fn after_execute(source: CachedPlanSourceHandle, plan: CachedPlanHandle) {
-    let Some(generation) = plancache::CachedPlanBoundGeneration(source) else { return };
+    let generation = plancache::CachedPlanBoundGeneration(source);
     let pending = TRACKED.with(|t| {
-        t.borrow()
-            .iter()
-            .find(|e| e.source == source && e.settled != Some(generation))
-            .map(|e| (e.probe.clone(), e.declared.clone()))
+        let t = t.borrow();
+        let e = t.iter().find(|e| e.source == source)?;
+        let plan_due = generation.filter(|&g| e.settled != Some(g));
+        let source_due = !e.source_settled;
+        (plan_due.is_some() || source_due).then(|| (plan_due, source_due, e.probe.clone(), e.declared.clone()))
     });
-    let Some((probe, declared)) = pending else { return };
+    let Some((plan_due, source_due, probe, declared)) = pending else { return };
     if !transaction_shares() {
         return;
     }
-    if super::repeat::shareable(source) {
-        plancache::ShareCachedPlan(source, plan, &probe, &declared);
-    } else {
-        plancache::NoteSharedStatement(SharedEvent::Ineligible);
+    let shareable = super::repeat::shareable(source);
+    let mut published = false;
+    if plan_due.is_some() {
+        if shareable {
+            published = plancache::ShareCachedPlan(source, plan, &probe, &declared);
+        } else {
+            plancache::NoteSharedStatement(SharedEvent::Ineligible);
+        }
+    }
+    if source_due && shareable {
+        if !published {
+            plancache::ShareCachedSource(source, &probe, &declared);
+        }
     }
     TRACKED.with(|t| {
         if let Some(e) = t.borrow_mut().iter_mut().find(|e| e.source == source) {
-            e.settled = Some(generation);
+            if plan_due.is_some() {
+                e.settled = plan_due;
+            }
+            e.source_settled = true;
         }
     });
 }

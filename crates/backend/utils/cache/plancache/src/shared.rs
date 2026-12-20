@@ -31,6 +31,8 @@ const SHARDS: usize = 16;
 const GROUP_MAX: usize = 2;
 // The key of a plan built without arguments. No binding has this length.
 const GENERIC: [u8; 1] = [0xff];
+// The key of an entry with no plan at all: the analyzed statement alone.
+const SOURCE: [u8; 1] = [0xfe];
 
 // The syscaches the plancache callbacks listen to (InitPlanCache).
 const WATCHED: [i32; 10] = [
@@ -95,9 +97,11 @@ pub enum SharedEvent {
     /// A plan of a function body statement was copied from the store.
     FunctionPlanHit,
     FunctionPublished,
+    /// A statement was published without a plan.
+    SourcePublished,
 }
 
-const EVENTS: usize = SharedEvent::FunctionPublished as usize + 1;
+const EVENTS: usize = SharedEvent::SourcePublished as usize + 1;
 const EVENT_NAMES: [&str; EVENTS] = [
     "source_hits",
     "plan_hits",
@@ -120,6 +124,7 @@ const EVENT_NAMES: [&str; EVENTS] = [
     "function_source_hits",
     "function_plan_hits",
     "function_published",
+    "source_published",
 ];
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -673,11 +678,12 @@ impl Store {
                 drop(entry);
                 SharedEvent::Duplicate
             } else {
-                // The plan without arguments is one per statement, beside its bindings.
-                let generic = *entry.binding == GENERIC;
+                // The plan without arguments and the statement without a plan
+                // are one per statement, beside its bindings.
+                let generic = entry.binding.len() == 1;
                 let same: Vec<usize> = (0..group.len())
                     .filter(|&i| {
-                        *group[i].0.binding != GENERIC
+                        group[i].0.binding.len() != 1
                             && group[i].0.same_statement(&entry.env, &entry.sql, &entry.declared)
                     })
                     .collect();
@@ -820,7 +826,8 @@ struct Picked {
 // reader's owner installs its own.
 fn pick(
     h: CachedPlanSourceHandle,
-    cplan: CachedPlanHandle,
+    // None: the source alone, whatever is in its slot.
+    cplan: Option<CachedPlanHandle>,
     probe: &SharedProbe,
     function: bool,
 ) -> Result<Picked, SharedEvent> {
@@ -835,7 +842,7 @@ fn pick(
             || (!function && (src.reanalyze.is_some() || src.post_rewrite.is_some()))
             || src.analyzed_parse_tree.is_some()
             || src.query_ctx.is_null() || !src.pending_query_ctxs.is_empty()
-            || src.gplan != Some(cplan) || src.lazy.is_some()
+            || cplan.is_some_and(|cplan| src.gplan != Some(cplan)) || src.lazy.is_some()
         {
             return Err(Ineligible);
         }
@@ -847,6 +854,7 @@ fn pick(
         }
         let Some(raw) = src.raw_parse_tree else { return Err(Ineligible) };
         let binding = match src.binding.clone() {
+            _ if cplan.is_none() => SOURCE.to_vec(),
             Some(binding) => binding,
             None if function => GENERIC.to_vec(),
             None => return Err(Ineligible),
@@ -877,6 +885,7 @@ fn pick(
             stmts: &[],
             unnest_mode: 0,
         };
+        let Some(cplan) = cplan else { return Ok(picked) };
         let plan = plan_opt(pc, cplan).ok_or(Ineligible)?;
         // A function's plan may have been built while a statement that calls
         // it was planned for an admission, under that planning's settings:
@@ -1011,10 +1020,11 @@ fn new_source_part(p: &Picked, word: u32) -> PgResult<(SourcePart, [usize; 2])> 
 }
 
 // The source and the plan in its slot as an entry, if they may be published.
+// Without a plan: the source alone, for a statement that has no entry yet.
 fn snapshot(
     store: &Store,
     h: CachedPlanSourceHandle,
-    cplan: CachedPlanHandle,
+    cplan: Option<CachedPlanHandle>,
     probe: &SharedProbe,
     declared: &[Oid],
     // A function body statement, with its owner's word about the source.
@@ -1063,6 +1073,7 @@ fn snapshot(
 
     let mut split = [0usize; 4];
     let source = match store.source_for(hash, &probe.env, picked.sql, declared) {
+        Some(_) if cplan.is_none() => return Err(SharedEvent::Duplicate),
         // Another binding of this statement is published: hold its source part.
         Some(source) => source,
         None => {
@@ -1071,10 +1082,15 @@ fn snapshot(
             Arc::new(part)
         }
     };
-    let (root, stmts, plan_bytes) =
-        fitted_root(|m| copy_plan(m, picked.stmts)).map_err(|_| SharedEvent::CopyFailed)?;
-    let bytes = root.allocated()
-        + SendRoot::HEADER_BYTES as usize
+    let (root, stmts, plan_bytes) = match cplan {
+        Some(_) => {
+            let (root, stmts, used) =
+                fitted_root(|m| copy_plan(m, picked.stmts)).map_err(|_| SharedEvent::CopyFailed)?;
+            (Some(root), stmts, used)
+        }
+        None => (None, &[][..], 0),
+    };
+    let bytes = root.as_ref().map_or(0, |root| root.allocated() + SendRoot::HEADER_BYTES as usize)
         + picked.sql.len()
         + picked.binding.len()
         + core::mem::size_of::<Entry>()
@@ -1097,7 +1113,7 @@ fn snapshot(
         last_use: AtomicU64::new(0),
         adopted: AtomicBool::new(false),
         stmts,
-        root: Some(root),
+        root,
     })
 }
 
@@ -1115,12 +1131,31 @@ pub fn ShareCachedPlan(
         note(SharedEvent::Off);
         return false;
     };
-    let outcome = match snapshot(store, h, cplan, probe, declared, None) {
+    let outcome = match snapshot(store, h, Some(cplan), probe, declared, None) {
         Ok(entry) => store.insert(entry),
         Err(why) => why,
     };
     note(outcome);
     outcome == SharedEvent::Published
+}
+
+/// Publish a saved source without a plan, for a statement that has no entry:
+/// another backend then copies it instead of parsing and analyzing, whatever
+/// its arguments, and plans for itself. `probe` and `declared` as for
+/// `ShareCachedPlan`, and the caller has made the same checks.
+/// `SourcePublished`, or why not: `Duplicate` when the statement has an entry.
+pub fn ShareCachedSource(h: CachedPlanSourceHandle, probe: &SharedProbe, declared: &[Oid]) -> SharedEvent {
+    let Some(store) = store() else {
+        note(SharedEvent::Off);
+        return SharedEvent::Off;
+    };
+    let outcome = match snapshot(store, h, None, probe, declared, None) {
+        Ok(entry) => store.insert(entry),
+        Err(why) => why,
+    };
+    let outcome = if outcome == SharedEvent::Published { SharedEvent::SourcePublished } else { outcome };
+    note(outcome);
+    outcome
 }
 
 /// Whether `cplan` is the plan in the source's slot, and if so whether it is
@@ -1147,7 +1182,7 @@ pub fn ShareFunctionPlan(
         note(SharedEvent::Off);
         return SharedEvent::Off;
     };
-    let outcome = match snapshot(store, h, cplan, probe, &[], Some(word)) {
+    let outcome = match snapshot(store, h, Some(cplan), probe, &[], Some(word)) {
         Ok(entry) => store.insert(entry),
         Err(why) => why,
     };
@@ -1703,7 +1738,19 @@ pub(super) mod test_support {
             probe: &SharedProbe,
             declared: &[Oid],
         ) -> SharedEvent {
-            match snapshot(&self.0, h, cplan, probe, declared, None) {
+            match snapshot(&self.0, h, Some(cplan), probe, declared, None) {
+                Ok(entry) => self.0.insert(entry),
+                Err(why) => why,
+            }
+        }
+
+        pub(crate) fn publish_source(
+            &self,
+            h: CachedPlanSourceHandle,
+            probe: &SharedProbe,
+            declared: &[Oid],
+        ) -> SharedEvent {
+            match snapshot(&self.0, h, None, probe, declared, None) {
                 Ok(entry) => self.0.insert(entry),
                 Err(why) => why,
             }
@@ -1748,7 +1795,7 @@ pub(super) mod test_support {
 
     /// What the entry took when its three trees shared one root grown by doubling.
     pub(crate) fn one_root_bytes(h: CachedPlanSourceHandle, cplan: CachedPlanHandle, probe: &SharedProbe) -> usize {
-        let picked = pick(h, cplan, probe, false).ok().expect("a shareable pair");
+        let picked = pick(h, Some(cplan), probe, false).ok().expect("a shareable pair");
         let mut root = SendRoot::new_owned_unpooled("SharedStatement", OWNER);
         let m = static_mcx(&mut root);
         copy_source_trees(m, &picked).unwrap();
