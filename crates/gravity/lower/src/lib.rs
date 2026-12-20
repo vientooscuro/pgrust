@@ -146,6 +146,20 @@ pub fn code_filed(key: u128) -> bool {
     return false;
 }
 
+/// A process of this binary filed the lowerer's verdict under `key` (gravity_backend `disk::file_verdict`).
+pub fn verdict_filed(key: u128) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    return gravity_backend::disk::verdict_filed(key);
+    #[cfg(target_family = "wasm")]
+    return false;
+}
+
+/// Files the lowerer's verdict under `key` for the processes of this binary to come.
+pub fn file_verdict(key: u128) {
+    #[cfg(not(target_family = "wasm"))]
+    gravity_backend::disk::file_verdict(key);
+}
+
 /// The JIT perf map's note of a lowering (gravity_backend `perfmap::note`), filed only while the map is on: the plan
 /// node of each pipeline function (`funcs[i]` runs pipeline `i`, `nodes[i]` its plan node) and the IR's tags (mode
 /// `tags`: `jit_tags_on`), under the program's code key.

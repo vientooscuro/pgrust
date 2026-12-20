@@ -187,6 +187,11 @@ pub fn verify(ir: &gravity_ir::Program, carried: Option<u128>, funcs: &[Func], b
     if VERIFIED.lock().unwrap_or_else(|e| e.into_inner())[slot] == key && !crate::inputs::verify_always() {
         return code;
     }
+    // the verdict a process of this binary filed under the same key (gravity_backend `disk`): it is the key's alone
+    if code.is_some() && !crate::inputs::verify_always() && gravity_lower::verdict_filed(key) {
+        VERIFIED.lock().unwrap_or_else(|e| e.into_inner())[slot] = key;
+        return code;
+    }
     #[cfg(test)]
     tests::VERIFY_RUNS.with(|c| c.set(c.get() + 1));
     let scratch = m.context().new_child("GravityVerify");
@@ -207,6 +212,9 @@ pub fn verify(ir: &gravity_ir::Program, carried: Option<u128>, funcs: &[Func], b
         }
     }
     VERIFIED.lock().unwrap_or_else(|e| e.into_inner())[slot] = key;
+    if code.is_some() {
+        gravity_lower::file_verdict(key);
+    }
     code
 }
 

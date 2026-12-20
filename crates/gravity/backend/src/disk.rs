@@ -7,6 +7,9 @@
 //! and blob versions, the target), so another build never reads them; an image is checked on the way in (its own
 //! checksum and bounds, the program's function count) and any doubt is a miss, never an error. Nothing here is the
 //! statement's failure: an unreadable or unwritable directory only leaves the cache off.
+//!
+//! Beside the images, the lowerer's verify verdicts (`file_verdict`): an empty file per verified IR, so a restarted
+//! server verifies an IR once per binary too, whether or not it was ever compiled.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,6 +96,31 @@ pub fn has(key: CodeKey) -> bool {
     on() && home().is_some_and(|h| path(h, key).is_file())
 }
 
+/// `PGRUST_GRAVITY_VERDICT_DISK` (read once): `off` = no verdict is filed or read (every process verifies its IR again).
+fn verdicts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !gravity_driver::env::text("PGRUST_GRAVITY_VERDICT_DISK").is_some_and(|t| t.trim().eq_ignore_ascii_case("off")))
+}
+
+/// A verdict's file: empty, its name is all it says (so there is nothing to damage), apart from an image's by its `v`.
+fn verdict_path(dir: &std::path::Path, key: u128) -> PathBuf {
+    dir.join(format!("v{key:032x}")) // alloc: Cold
+}
+
+/// A process of this binary filed its verifier's verdict under `key` (`file_verdict`).
+pub fn verdict_filed(key: u128) -> bool {
+    on() && verdicts() && home().is_some_and(|h| verdict_path(&h.dir, key).is_file())
+}
+
+/// Files the lowerer's verdict on an IR it verified, under the key it holds verdicts by (the IR's code key with the
+/// functions and bounded loops the verify read): a program the first execution interprets has no image here, and was
+/// verified again by every process.
+pub fn file_verdict(key: u128) {
+    if let Some(h) = home().filter(|_| on() && verdicts()) {
+        let _ = std::fs::File::create(verdict_path(&h.dir, key));
+    }
+}
+
 /// The image filed for `key`, if any.
 pub(crate) fn load(key: CodeKey) -> Option<Vec<u8>> {
     if !on() {
@@ -123,5 +151,23 @@ pub(crate) fn store(key: CodeKey, blob: &[u8]) {
         STORED.fetch_add(1, Ordering::Relaxed);
     } else {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A verdict's file is told from an image's by its name, and from another key's.
+    #[test]
+    fn a_verdict_is_filed_apart_from_an_image() {
+        let dir = std::env::temp_dir().join(format!("gravity-verdict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (verdict_path(&dir, 7), verdict_path(&dir, 8));
+        assert!(a != b && a != dir.join(format!("{:032x}", 7u128)));
+        assert!(!a.is_file());
+        std::fs::File::create(&a).unwrap();
+        assert!(a.is_file() && !b.is_file() && std::fs::metadata(&a).unwrap().len() == 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
