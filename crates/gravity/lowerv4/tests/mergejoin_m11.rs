@@ -83,3 +83,26 @@ fn only_a_sort_a_merge_join_reads_changes_its_end() {
     assert!(merge > 0 && kept > 0, "{merge} merge-inner Sorts, {kept} others");
     eprintln!("m11: {merge} merge-inner Sorts, {kept} other Sorts kept");
 }
+
+/// A markable merge join's compare calls are built in a context of the lowering's own (`hir::COMPARES_CX`), which kept
+/// every such program its backend's (`private:host.owned.mergejoin`). The compiled programs read nothing of those
+/// nodes, so a template stands for the owner wherever nothing else keeps it private, and no owner names the context
+/// as its reason any more; every other reason is as it was.
+#[test]
+fn a_merge_joins_compare_calls_keep_no_program_private() {
+    let (mut owners, mut templates) = (0, 0);
+    let mut whys = std::collections::BTreeMap::<&'static str, usize>::new();
+    let fixtures = common::files(&common::plans_dir().join("regress-full"), "plan");
+    for (name, text) in fixtures.iter().filter(|(_, t)| t.contains("{MERGEJOIN")) {
+        let Some(Ok(l)) = common::lower_fixture(text) else { continue };
+        let Some((owner, _)) = l.descs.owner.take() else { continue };
+        owners += 1;
+        let why = gravity_lowerv4::hir::private_why(&*owner);
+        assert_ne!(why, "owned.mergejoin", "{name}: the compares context keeps the program private");
+        assert_eq!(why.is_empty(), gravity_lowerv4::hir::template(&*owner).is_some(), "{name}: a template stands exactly where nothing is private");
+        templates += why.is_empty() as usize;
+        *whys.entry(why).or_default() += 1;
+    }
+    eprintln!("m11: {owners} merge-join owners, {templates} with a template, by reason {whys:?}");
+    assert!(templates > 0, "no merge-join fixture's owner has a template ({owners} owners: {whys:?})");
+}

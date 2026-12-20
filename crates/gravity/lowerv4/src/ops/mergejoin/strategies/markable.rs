@@ -45,7 +45,7 @@ pub(crate) fn compares<'g, 'p>(px: &mut Px<'g, 'p>, node: i32, clauses: &'p Node
         shape(node, "merge families shorter than the clauses");
     }
     let mcx = px.mcx();
-    let m = px.program_cx("merge.join compares");
+    let m = px.program_cx(crate::hir::COMPARES_CX);
     let mut out: PgVec<'g, (Node<'p>, Node<'p>, Node<'p>)> = mcx::reserved_in(clauses.len(), mcx);
     for (i, c) in clauses.iter().enumerate() {
         let Some(op) = c.as_op_expr().filter(|o| o.args.len() == 2) else { shape(node, "a merge clause that is not a binary operator") };

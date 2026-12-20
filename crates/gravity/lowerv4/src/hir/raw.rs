@@ -28,7 +28,9 @@ pub(super) struct HostTpl {
     /// D3620: no site writes into the result region (`byval_only`): a rebuilt owner gets no base (`owner_of`'s `lazy`).
     pub(super) lazy: bool,
     pub(super) catalog: gravity_fn::pool_catalog::Reach<'static>,
-    pub(super) descs: Vec<std::sync::Arc<crate::step::raw::saop_host::Desc>>,
+    /// The owner's kept slots in `Px::owned`'s order: an IN-list descriptor, or none where the lowering's owner keeps a
+    /// context of its own (`shared_descs`).
+    pub(super) descs: Vec<Option<std::sync::Arc<crate::step::raw::saop_host::Desc>>>,
     pub(super) bytes: usize,
     /// The program caches took the root's bytes (`publish`): no owner moves them after.
     published: AtomicBool,
@@ -46,7 +48,7 @@ unsafe impl Sync for HostTpl {}
 impl HostTpl {
     /// The template over `programs` (`make_template`): their lists compacted into a new root owned by the running
     /// statement (memsig E-prog: from the lowering's lists root, which drops after, `hir::finish_keeping`).
-    pub(super) fn new(programs: Vec<gravity_expr::Program<'static>>, calls: Vec<Vec<super::TplCall>>, stamps: Vec<(Oid, [u32; 3])>, any: bool, lazy: bool, catalog: &gravity_fn::pool_catalog::Reach<'_>, descs: Vec<std::sync::Arc<crate::step::raw::saop_host::Desc>>, bytes: usize) -> HostTpl {
+    pub(super) fn new(programs: Vec<gravity_expr::Program<'static>>, calls: Vec<Vec<super::TplCall>>, stamps: Vec<(Oid, [u32; 3])>, any: bool, lazy: bool, catalog: &gravity_fn::pool_catalog::Reach<'_>, descs: Vec<Option<std::sync::Arc<crate::step::raw::saop_host::Desc>>>, bytes: usize) -> HostTpl {
         let (root, m) = owned_root("GravityHostedTpl", memledger::charge::statement_owner());
         let mut progs = mcx::reserved_in(programs.len(), m);
         // SAFETY: the plan arena outlives the programs (`nodes::func::set_fn_expr`'s contract), and their lists are held in
@@ -74,7 +76,7 @@ impl HostTpl {
     pub(super) fn own_bytes(&self) -> u64 {
         use core::mem::size_of;
         let calls: usize = self.calls.iter().map(|c| c.capacity() * size_of::<super::TplCall>() + c.iter().map(|t| t.facts.argtypes.capacity() * size_of::<Oid>()).sum::<usize>()).sum();
-        let lists = self.calls.capacity() * size_of::<Vec<super::TplCall>>() + calls + self.stamps.capacity() * size_of::<(Oid, [u32; 3])>() + self.descs.capacity() * size_of::<std::sync::Arc<crate::step::raw::saop_host::Desc>>();
+        let lists = self.calls.capacity() * size_of::<Vec<super::TplCall>>() + calls + self.stamps.capacity() * size_of::<(Oid, [u32; 3])>() + self.descs.capacity() * size_of::<Option<std::sync::Arc<crate::step::raw::saop_host::Desc>>>();
         memledger::arc_bytes::<HostTpl>() + mcx::SendRoot::HEADER_BYTES + lists as u64
     }
 

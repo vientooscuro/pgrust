@@ -390,7 +390,16 @@ impl<'m> Hosted<'m> {
         }
         let mut states = self.states;
         let (programs, root) = match shared_descs(&programs, keep.as_deref(), self.any) {
-            Ok(descs) => (make_template(raw::for_template(programs), &mut states, descs, self.stamps, self.any, self.lazy, &self.catalog), root),
+            Ok(descs) => {
+                // What a template stands on: its programs read nothing of the nodes they were compiled from. No island, no
+                // SQL/JSON slot and no row descriptor is in them (`shared_descs`), and every function-manager call reads
+                // its carrier, the types `Hosted::build` copied for it (`carrier`), never its calling node (`shared_descs`
+                // checks it where a context of the owner's own held the node). So the nodes
+                // may be the plan's (any hosted call's) or a context of this owner's alone (a merge join's compare calls,
+                // `COMPARES_CX`), which an owner rebuilt elsewhere (`rebuild`) does not have.
+                debug_assert!(programs.iter().all(|c| c.prog.islands.is_empty() && c.prog.json_vars.is_empty() && c.state.json.is_empty() && c.state.descs.is_empty()), "a template program that reads a node");
+                (make_template(raw::for_template(programs), &mut states, descs, self.stamps, self.any, self.lazy, &self.catalog), root)
+            }
             // Each program's lists move into the owner's product root, the cells re-pointed at them
             Err(why) => {
                 let root = root.unwrap_or_else(hosted_root);
@@ -444,7 +453,7 @@ fn stamp_words(xmin: types_core::TransactionId, (bi_hi, bi_lo, posid): (u16, u16
 /// descriptor (`descs`) (their state is the backend's or points into the plan), byte images (`data`, `Px::data`), or an
 /// owned object other than an IN-list descriptor (`owned*`: `owned_why`, `keep`) keeps the program its backend's; so does a call
 /// `Hosted::build` gave no carrier (`calls`: no hosted site of the owner reaches it, `any` false).
-fn shared_descs(programs: &[Compiled<'_>], keep: Option<&dyn Any>, any: bool) -> Result<Vec<std::sync::Arc<crate::step::raw::saop_host::Desc>>, &'static str> {
+fn shared_descs(programs: &[Compiled<'_>], keep: Option<&dyn Any>, any: bool) -> Result<Vec<Option<std::sync::Arc<crate::step::raw::saop_host::Desc>>>, &'static str> {
     let why = |c: &Compiled<'_>| {
         if !c.prog.islands.is_empty() || c.prog.sites.iter().any(|s| matches!(s.how, How::Island { .. })) {
             Some("island")
@@ -466,16 +475,34 @@ fn shared_descs(programs: &[Compiled<'_>], keep: Option<&dyn Any>, any: bool) ->
     if !data.is_empty() {
         return Err("data");
     }
-    owned.iter().map(|o| o.downcast_ref::<std::sync::Arc<crate::step::raw::saop_host::Desc>>().cloned()).collect::<Option<_>>().ok_or_else(|| owned_why(owned))
+    // a compares context's nodes are gone for an owner rebuilt elsewhere: a call still reading its calling node (none
+    // does once `Hosted::build` gave each its carrier) keeps the program here, by the old name
+    let carried = programs.iter().all(|c| c.state.calls.iter().all(gravity_fn::FmgrCall::carries::<AggFnArgTypes>));
+    if !carried && owned.iter().any(|o| compares_cx(&**o)) {
+        debug_assert!(false, "a merge compare's call reads its calling node after `Hosted::build`");
+        return Err("owned.mergejoin");
+    }
+    // one slot per owned object, in `Px::owned`'s order: an IN-list descriptor's site finds it by that index
+    // (`saop_host::owned_at`), so a rebuilt owner keeps every slot's place. A merge join's compares context is an empty
+    // slot there: only the lowering read its nodes (`finish_keeping`'s invariant)
+    owned.iter().map(|o| if compares_cx(&**o) { Some(None) } else { o.downcast_ref::<std::sync::Arc<crate::step::raw::saop_host::Desc>>().cloned().map(Some) }).collect::<Option<_>>().ok_or_else(|| owned_why(owned))
+}
+
+/// The name of the program context a markable merge join builds its compare calls in (ops/mergejoin `compares`:
+/// `cmp_proc(outer, inner)` per merge clause, over the clauses' plan arguments). The calls exist to be compiled: the
+/// compiled programs keep nothing of them, so the context does not keep its program private (`shared_descs`).
+pub(crate) const COMPARES_CX: &str = "merge.join compares";
+
+fn compares_cx(o: &dyn Any) -> bool {
+    o.downcast_ref::<mcx::MemoryContext>().is_some_and(|c| c.name() == COMPARES_CX)
 }
 
 /// Which owned object keeps an owner its backend's (`shared_descs`): a program context (`Px::program_cx`) by its name,
-/// whose nodes point into the statement's plan (`owned.mergejoin`: the markable merge join's compare calls over the
-/// clauses' plan arguments; `owned.wholerow`: a whole-row record's), else `owned`.
+/// whose nodes point into the statement's plan (`owned.wholerow`: a whole-row record's), else `owned`. A merge join's
+/// compares context keeps nothing private (`compares_cx`) and is never the reason.
 fn owned_why(owned: &[Box<dyn Any>]) -> &'static str {
-    let cx = owned.iter().filter(|o| !o.is::<std::sync::Arc<crate::step::raw::saop_host::Desc>>()).find_map(|o| o.downcast_ref::<mcx::MemoryContext>());
+    let cx = owned.iter().filter(|o| !o.is::<std::sync::Arc<crate::step::raw::saop_host::Desc>>() && !compares_cx(&***o)).find_map(|o| o.downcast_ref::<mcx::MemoryContext>());
     match cx.map(mcx::MemoryContext::name) {
-        Some("merge.join compares") => "owned.mergejoin",
         Some("expr.wholerow record") => "owned.wholerow",
         _ => "owned",
     }
@@ -494,7 +521,7 @@ pub fn private_why(owner: &dyn Any) -> &'static str {
 /// D3438: the owner's programs as a template's (`HostTpl`), with each one's state this backend's. planprod P6: the
 /// programs' lists move into the template's root, and the owner's `cells` (built over them where they were) are re-pointed
 /// there; no template program has an island (`shared_descs`).
-fn make_template(programs: Vec<Compiled<'static>>, cells: &mut [EmitState<'_>], descs: Vec<std::sync::Arc<crate::step::raw::saop_host::Desc>>, stamps: Vec<(Oid, [u32; 3])>, any: bool, lazy: bool, catalog: &gravity_fn::pool_catalog::Reach<'_>) -> Progs {
+fn make_template(programs: Vec<Compiled<'static>>, cells: &mut [EmitState<'_>], descs: Vec<Option<std::sync::Arc<crate::step::raw::saop_host::Desc>>>, stamps: Vec<(Oid, [u32; 3])>, any: bool, lazy: bool, catalog: &gravity_fn::pool_catalog::Reach<'_>) -> Progs {
     let (mut progs, mut states, mut calls) = (Vec::with_capacity(programs.len()), Vec::with_capacity(programs.len()), Vec::with_capacity(programs.len())); // alloc: Program
     let mut bytes = core::mem::size_of::<HostTpl>();
     for c in programs {
@@ -602,7 +629,12 @@ pub fn rebuild(tpl: &std::sync::Arc<dyn Any + Send + Sync>) -> Option<Rc<dyn Any
         states.push(EmitState::of_hosted(prog, &mut state, scratch.mcx())); // alloc: Program
         cstates.push(state); // alloc: Program
     }
-    let keep = (!t.descs.is_empty()).then(|| Box::new((Vec::<Box<[u8]>>::new(), t.descs.iter().map(|d| Box::new(d.clone()) as Box<dyn Any>).collect::<Vec<_>>())) as Box<dyn Any>); // alloc: Program
+    // each owned slot at its place (`shared_descs`): a descriptor, or nothing where the lowering kept a context of its own
+    let slot = |d: &Option<std::sync::Arc<crate::step::raw::saop_host::Desc>>| match d {
+        Some(d) => Box::new(d.clone()) as Box<dyn Any>, // alloc: Program
+        None => Box::new(()) as Box<dyn Any>,
+    };
+    let keep = (!t.descs.is_empty()).then(|| Box::new((Vec::<Box<[u8]>>::new(), t.descs.iter().map(slot).collect::<Vec<_>>())) as Box<dyn Any>); // alloc: Program
     Some(owner_of(states, Progs::Tpl(tpl.clone(), cstates, false), t.any && !t.lazy, argtypes, keep, &t.catalog, t.any && t.lazy, None))
 }
 

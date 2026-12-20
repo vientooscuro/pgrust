@@ -157,6 +157,12 @@ impl FmgrCall {
         self.cx.subtree_allocated()
     }
 
+    /// The call's calling node (`set_fn_expr`) is a `T`: a holder that outlives the plan checks its calls read the
+    /// carrier it gave them.
+    pub fn carries<T: core::any::Any>(&self) -> bool {
+        self.fn_expr.as_deref().is_some_and(|n| n.is::<T>())
+    }
+
     /// The call is bracketed by the function-usage counters (`track_functions` covered the site at bind or at the last
     /// `retrack`).
     pub fn tracked(&self) -> bool {
