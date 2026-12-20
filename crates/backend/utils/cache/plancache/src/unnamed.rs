@@ -162,7 +162,7 @@ fn can_probe(s: &CachedPlanSource) -> bool {
     s.is_saved && s.is_valid && s.requires_reval && !s.is_oneshot && !s.depends_on_rls
         && s.num_custom_plans == 1 && s.cursor_options & (CURSOR_OPT_CUSTOM_PLAN | CURSOR_OPT_GENERIC_PLAN) == 0
         && guc_tables::vars::plan_cache_mode.read() == guc_tables::consts::PLAN_CACHE_MODE_AUTO
-        && matches!(s.query_list, [q] if q.commandType == CmdType::CMD_SELECT && q.canSetTag
+        && matches!(shared::peek(s), [q] if q.commandType == CmdType::CMD_SELECT && q.canSetTag
             && q.hasSubLinks && q.utilityStmt.is_none() && !q.hasModifyingCTE && !q.hasForUpdate
             && q.rowMarks.is_nil() && !q.hasRowSecurity && q.limitCount.is_none() && q.limitOffset.is_none())
 }
@@ -237,7 +237,7 @@ pub fn GetFunctionPlan(
         && guc_tables::vars::plan_cache_mode.read() == guc_tables::consts::PLAN_CACHE_MODE_AUTO
         && with_source(h, |s| {
             s.is_saved && s.is_valid && (s.num_custom_plans < 5 || s.binding.is_some())
-                && matches!(s.query_list, [q] if q.commandType == CmdType::CMD_SELECT && q.canSetTag
+                && matches!(shared::peek(s), [q] if q.commandType == CmdType::CMD_SELECT && q.canSetTag
                     && q.utilityStmt.is_none() && !q.hasModifyingCTE && !q.hasForUpdate
                     && q.rowMarks.is_nil() && !q.hasRowSecurity)
         })

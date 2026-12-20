@@ -122,6 +122,16 @@ thread_local! {
     static OWN_BYTES: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
 }
 
+// Sources this backend adopted without copying their trees, and those of
+// them it copied later.
+thread_local! {
+    static OWN_LAZY: [core::cell::Cell<u64>; 2] = const { [const { core::cell::Cell::new(0) }; 2] };
+}
+
+fn note_lazy(i: usize) {
+    OWN_LAZY.with(|c| c[i].set(c[i].get() + 1));
+}
+
 fn note_bytes(split: [usize; 4]) {
     OWN_BYTES.with(|c| {
         for (cell, n) in c.iter().zip(split) {
@@ -156,6 +166,8 @@ pub(super) fn log_at_exit() {
     for (name, n) in EVENT_NAMES.iter().zip(own) {
         line.push_str(&format!(" {name}={n}"));
     }
+    let lazy: [u64; 2] = OWN_LAZY.with(|c| core::array::from_fn(|i| c[i].replace(0)));
+    line.push_str(&format!(" lazy_sources={} materialized={}", lazy[0], lazy[1]));
     line.push_str(" published_bytes");
     for (name, n) in SPLIT_NAMES.iter().zip(split) {
         line.push_str(&format!(" {name}={n}"));
@@ -281,6 +293,8 @@ struct SourcePart {
     is_xact_exit_stmt: bool,
     relation_oids: Box<[Oid]>,
     inval_items: Box<[(i32, u32)]>,
+    // The lock requests a walk of the query list makes, in its order.
+    locks: Box<[(Oid, i32)]>,
     // Size of the copy a reader makes of the query list.
     query_bytes: usize,
     bytes: usize,
@@ -387,6 +401,69 @@ impl SharedStatement {
     fn new(entry: Entry) -> SharedStatement {
         SharedStatement(core::mem::ManuallyDrop::new(Arc::new(entry)))
     }
+
+    pub(super) fn source_bytes(&self) -> usize {
+        self.0.source.bytes
+    }
+}
+
+/// The source's query list for a read that keeps nothing of it: the
+/// published one while the source has not copied its own.
+pub(super) fn peek(src: &CachedPlanSource) -> &'static [Query<'static>] {
+    src.lazy.as_ref().map_or(src.query_list, |shared| shared.0.source.queries)
+}
+
+/// The source still reads its trees from a published entry. Its publisher
+/// checked that exact query list: one read-only SELECT without row security,
+/// modifying CTEs, row marks or literals whose input depends on the session.
+pub fn CachedPlanSharedSelect(h: CachedPlanSourceHandle) -> bool {
+    with_source(h, |src| src.lazy.is_some())
+}
+
+/// Give the source its own raw parse tree and query list, the copies an
+/// adoption used to make at once. The single place a lazy source's trees
+/// come from; a no-op for every other source and on every later call. A
+/// source that is invalid by now, or whose entry is no longer current for
+/// this backend, gets the raw tree only and is left invalid: its next use
+/// analyzes the statement again through the usual revalidation.
+pub(super) fn materialize(h: CachedPlanSourceHandle) -> PgResult<()> {
+    let lazy = with_source(h, |src| {
+        src.lazy.clone().map(|shared| (shared, src.source_ctx, src.query_ctx, src.is_valid, src.raw_parse_tree.is_some()))
+    });
+    let Some((shared, source_ctx, query_ctx, valid, has_raw)) = lazy else { return Ok(()) };
+    let e: &Entry = &shared.0;
+    if !has_raw {
+        // Kept across a failure below: the next call copies only what is missing.
+        let raw = copy_raw_stmt_in(ctx_mcx(source_ctx), e.source.raw)?;
+        with_source(h, |src| src.raw_parse_tree = Some(raw));
+    }
+    let released = if valid && !query_ctx.is_null() && matches!(e.standing(), Standing::Current) {
+        let m = ctx_mcx(query_ctx);
+        let mut queries: PgVec<'static, Query<'static>> = PgVec::new_in(m);
+        queries.try_reserve_exact(e.source.queries.len()).map_err(|_| m.oom(e.source.queries.len()))?;
+        for q in e.source.queries {
+            queries.push(copyfuncs::copy_query(m, q)?);
+        }
+        let query_list: &'static [Query<'static>] = mcx::vec_borrow_in(m, queries)?;
+        with_source(h, |src| {
+            src.query_list = query_list;
+            src.lazy.take()
+        })
+    } else {
+        with_cache(|pc| {
+            let src = source_mut(pc, h);
+            src.planner_locks = None;
+            let released = src.lazy.take();
+            if let Some(gplan) = invalidate_source_entry(src) {
+                plan_mut(pc, gplan).is_valid = false;
+            }
+            released
+        })
+    };
+    // Outside the cache borrow: the last reference frees the entry.
+    drop(released);
+    note_lazy(1);
+    Ok(())
 }
 
 impl Clone for SharedStatement {
@@ -662,7 +739,7 @@ fn pick(
             || !src.requires_reval || src.depends_on_rls || src.reanalyze.is_some()
             || src.post_rewrite.is_some() || src.analyzed_parse_tree.is_some()
             || src.query_ctx.is_null() || !src.pending_query_ctxs.is_empty()
-            || src.gplan != Some(cplan)
+            || src.gplan != Some(cplan) || src.lazy.is_some()
         {
             return Err(Ineligible);
         }
@@ -793,13 +870,21 @@ fn copy_plan(m: Mcx<'static>, stmts: &[PlannedStmt<'static>]) -> PgResult<&'stat
 }
 
 fn new_source_part(p: &Picked) -> PgResult<(SourcePart, [usize; 2])> {
+    let mut locks = Vec::new();
+    for q in p.queries {
+        visit_query_locks(q, &mut |rte| {
+            locks.push((rte.relid, rte.rellockmode));
+            Ok(())
+        })?;
+    }
     let (root, (raw, queries, raw_bytes), used) = fitted_root(|m| copy_source_trees(m, p))?;
     let bytes = root.allocated()
         + SendRoot::HEADER_BYTES as usize
         + core::mem::size_of::<SourcePart>()
         + core::mem::size_of_val(p.param_types)
         + core::mem::size_of_val(p.relation_oids)
-        + core::mem::size_of_val(p.inval_items);
+        + core::mem::size_of_val(p.inval_items)
+        + core::mem::size_of_val(&locks[..]);
     let part = SourcePart {
         command_tag: p.command_tag,
         param_types: p.param_types.into(),
@@ -809,6 +894,7 @@ fn new_source_part(p: &Picked) -> PgResult<(SourcePart, [usize; 2])> {
         is_xact_exit_stmt: p.is_xact_exit_stmt,
         relation_oids: p.relation_oids.into(),
         inval_items: p.inval_items.into(),
+        locks: locks.into_boxed_slice(),
         query_bytes: used.saturating_sub(raw_bytes),
         bytes,
         raw,
@@ -936,10 +1022,11 @@ pub fn SharedStatementCandidates(
     found
 }
 
+// What an adopted source owns from its first moment. Its raw tree and its
+// query list stay the entry's until something reads them (`materialize`).
 struct SourceTrees {
     query_string: &'static str,
-    raw: &'static RawStmt<'static>,
-    query_list: &'static [Query<'static>],
+    planner_locks: &'static [(Oid, i32)],
     relation_oids: &'static [Oid],
     inval_items: &'static [(i32, u32)],
     search_path: SearchPathMatcher<'static>,
@@ -954,13 +1041,7 @@ fn copy_source(
 ) -> PgResult<Option<SourceTrees>> {
     let sql = mcx::slice_borrow_in(source_mcx, e.sql.as_bytes())?;
     let query_string: &'static str = core::str::from_utf8(sql).expect("query_string is UTF-8");
-    let raw = copy_raw_stmt_in(source_mcx, e.source.raw)?;
-    let mut queries: PgVec<'static, Query<'static>> = PgVec::new_in(query_mcx);
-    queries.try_reserve_exact(e.source.queries.len()).map_err(|_| query_mcx.oom(e.source.queries.len()))?;
-    for q in e.source.queries {
-        queries.push(copyfuncs::copy_query(query_mcx, q)?);
-    }
-    let query_list: &'static [Query<'static>] = mcx::vec_borrow_in(query_mcx, queries)?;
+    let planner_locks = mcx::slice_borrow_in(query_mcx, &e.source.locks)?;
     let relation_oids = mcx::slice_borrow_in(query_mcx, &e.source.relation_oids)?;
     let inval_items = mcx::slice_borrow_in(query_mcx, &e.source.inval_items)?;
     // This backend's own matcher: its generation is thread-local. The path
@@ -971,12 +1052,12 @@ fn copy_source(
     {
         return Ok(None);
     }
-    let result_desc = plan_cache_compute_result_desc(source_mcx, query_list)?;
+    // Built from the entry's list: the descriptor keeps nothing of it.
+    let result_desc = plan_cache_compute_result_desc(source_mcx, e.source.queries)?;
     let param_types = mcx::slice_borrow_in(source_mcx, &e.source.param_types)?;
     Ok(Some(SourceTrees {
         query_string,
-        raw,
-        query_list,
+        planner_locks,
         relation_oids,
         inval_items,
         search_path,
@@ -1046,7 +1127,8 @@ pub fn AdoptCachedPlan(
     }
     rearm_after_exit_teardown();
     let source_ctx = leak_ctx("CachedPlanSource");
-    let query_ctx = sized_ctx("CachedPlanQuery", e.source.query_bytes);
+    // Small until the query list is copied in, if it ever is.
+    let query_ctx = copy_context("CachedPlanQuery", e.source.query_bytes);
     let trees = match copy_source(e, ctx_mcx(source_ctx), ctx_mcx(query_ctx)) {
         Ok(Some(trees)) => trees,
         // Whatever the copy held of the two arenas is dropped by now.
@@ -1070,12 +1152,12 @@ pub fn AdoptCachedPlan(
         requires_reval: true,
         requires_snapshot: e.source.requires_snapshot,
         is_xact_exit_stmt: e.source.is_xact_exit_stmt,
-        raw_parse_tree: Some(trees.raw),
+        raw_parse_tree: None,
         analyzed_parse_tree: None,
         reanalyze: None,
         post_rewrite: None,
-        query_list: trees.query_list,
-        planner_locks: None,
+        query_list: &[],
+        planner_locks: Some(trees.planner_locks),
         relation_oids: trees.relation_oids,
         inval_items: trees.inval_items,
         search_path: Some(trees.search_path),
@@ -1091,6 +1173,7 @@ pub fn AdoptCachedPlan(
         is_oneshot: false,
         dead: false,
         sized_query_ctx: true,
+        lazy: Some(shared.clone()),
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
@@ -1106,6 +1189,7 @@ pub fn AdoptCachedPlan(
         Ok(true) => {
             e.adopted.store(true, Ordering::Relaxed);
             note(SharedEvent::SourceHit);
+            note_lazy(0);
             Ok(Some(h))
         }
         Ok(false) => {
@@ -1273,6 +1357,11 @@ pub(super) mod test_support {
 
     pub(crate) fn entry_bytes(shared: &SharedStatement) -> usize {
         shared.0.bytes + shared.0.source.bytes
+    }
+
+    /// This thread's sources adopted without a copy, and those copied later.
+    pub(crate) fn lazy_counts() -> (u64, u64) {
+        OWN_LAZY.with(|c| (c[0].get(), c[1].get()))
     }
 
     /// This thread's published bytes so far: raw, query, plan, other.

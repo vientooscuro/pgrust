@@ -65,7 +65,11 @@ pub fn GetCommandLogLevel(parsetree: Node<'_>) -> PgResult<i32> {
             // LOGSTMT_ALL (no such statement, or no raw tree retained).
             let stmt = parsetree.as_execute_stmt().unwrap();
             let ps = prepare::FetchPreparedStatement(stmt.name.unwrap_or(""), false)?;
-            match ps.and_then(|ps| plancache::CachedPlanRawParseTree(ps.plansource)) {
+            let raw = match ps {
+                Some(ps) => plancache::CachedPlanRawParseTree(ps.plansource)?,
+                None => None,
+            };
+            match raw {
                 Some(raw) => GetCommandLogLevel(raw.stmt.expect("RawStmt.stmt is NULL"))?,
                 None => LOGSTMT_ALL,
             }

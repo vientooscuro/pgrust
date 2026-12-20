@@ -221,7 +221,7 @@ pub(super) fn prefer(src: &mut CachedPlanSource, p: ParamListHandle, spi_cursor:
     {
         return false;
     }
-    let [q] = src.query_list else { return false };
+    let [q] = super::shared::peek(src) else { return false };
     if spi_cursor {
         cursor(q, p).is_some()
     } else {

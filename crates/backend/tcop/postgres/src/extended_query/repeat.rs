@@ -190,16 +190,19 @@ pub(super) fn remember(source: CachedPlanSourceHandle, declared: &[Oid]) -> PgRe
     if !enabled() || declared.len() > 64 || plancache::CachedPlanNumParams(source) > 64 {
         return Ok(());
     }
-    let [q] = plancache::CachedPlanQueryList(source) else { return Ok(()) };
-    if q.commandType != CmdType::CMD_SELECT
-        || !q.canSetTag
-        || q.utilityStmt.is_some()
-        || q.hasModifyingCTE
-        || q.hasForUpdate
-        || !q.rowMarks.is_nil()
-        || nodes_core::query_tree_walker(q, &mut UnsafeLiteral, 0)?
-    {
-        return Ok(());
+    // A source that still reads another backend's trees passed these checks there (`CachedPlanSharedSelect`).
+    if !plancache::CachedPlanSharedSelect(source) {
+        let [q] = plancache::CachedPlanQueryList(source)? else { return Ok(()) };
+        if q.commandType != CmdType::CMD_SELECT
+            || !q.canSetTag
+            || q.utilityStmt.is_some()
+            || q.hasModifyingCTE
+            || q.hasForUpdate
+            || !q.rowMarks.is_nil()
+            || nodes_core::query_tree_walker(q, &mut UnsafeLiteral, 0)?
+        {
+            return Ok(());
+        }
     }
     let entry = Previous {
         source,
@@ -221,7 +224,10 @@ pub(super) fn bindable(source: CachedPlanSourceHandle) -> bool {
     if !enabled() || !plancache::CachedPlanIsValid(source) || plancache::CachedPlanNumParams(source) > 64 {
         return false;
     }
-    let [q] = plancache::CachedPlanQueryList(source) else { return false };
+    if plancache::CachedPlanSharedSelect(source) {
+        return true;
+    }
+    let Ok([q]) = plancache::CachedPlanQueryList(source) else { return false };
     q.commandType == CmdType::CMD_SELECT && q.canSetTag && q.utilityStmt.is_none() && !q.hasModifyingCTE && !q.hasForUpdate
         && q.rowMarks.is_nil() && !q.hasRowSecurity
 }
@@ -232,7 +238,10 @@ pub(super) fn shareable(source: CachedPlanSourceHandle) -> bool {
     if !bindable(source) {
         return false;
     }
-    let [q] = plancache::CachedPlanQueryList(source) else { return false };
+    if plancache::CachedPlanSharedSelect(source) {
+        return true;
+    }
+    let Ok([q]) = plancache::CachedPlanQueryList(source) else { return false };
     matches!(nodes_core::query_tree_walker(q, &mut UnsafeLiteral, 0), Ok(false))
 }
 

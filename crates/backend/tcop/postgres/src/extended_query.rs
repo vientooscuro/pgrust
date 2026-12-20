@@ -730,11 +730,9 @@ pub fn exec_bind_message<'mcx>(
         backend_status_seams::BackendState::STATE_RUNNING,
         Some(query_string),
     );
-    for query in plancache::CachedPlanQueryList(psrc) {
-        if query.queryId != 0 {
-            backend_status_seams::pgstat_report_query_id::call(query.queryId, false);
-            break;
-        }
+    let query_id = plancache::CachedPlanQueryId(psrc);
+    if query_id != 0 {
+        backend_status_seams::pgstat_report_query_id::call(query_id, false);
     }
     ps_status_seams::set_ps_display::call("BIND");
 

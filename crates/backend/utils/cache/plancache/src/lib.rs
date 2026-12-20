@@ -33,7 +33,7 @@ mod pl_fixed;
 mod shared;
 mod unnamed;
 pub use shared::{
-    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, NoteSharedStatement, ShareCachedPlan,
+    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, NoteSharedStatement, ShareCachedPlan,
     SharedEvent, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
     SharedStatementStats,
 };
@@ -108,6 +108,10 @@ struct CachedPlanSource {
     dead: bool,
     // The query arena is a copy sized to its tree: saving must not copy it again.
     sized_query_ctx: bool,
+    // Adopted from another backend and not read since: the raw tree and the
+    // query list are still the published entry's. Every reader of either goes
+    // through shared::materialize or shared::peek.
+    lazy: Option<shared::SharedStatement>,
     generation: i32,
     generic_cost: f64,
     total_custom_cost: f64,
@@ -587,6 +591,7 @@ fn create_cached_plan_flags(
         is_oneshot: false,
         dead: false,
         sized_query_ctx: false,
+        lazy: None,
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
@@ -724,7 +729,9 @@ pub fn CachedPlanIdleBytes(h: CachedPlanSourceHandle) -> Option<usize> {
         let gplan = src.gplan?;
         let bytes = ctx_ref(src.source_ctx).subtree_used()
             .checked_add(ctx_ref(src.query_ctx).subtree_used())?
-            .checked_add(src.binding.as_ref().map_or(0, Vec::capacity))?;
+            .checked_add(src.binding.as_ref().map_or(0, Vec::capacity))?
+            // The trees it would otherwise have copied: held alive by this source.
+            .checked_add(src.lazy.as_ref().map_or(0, shared::SharedStatement::source_bytes))?;
         let plan = plan_mut(pc, gplan);
         if !plan.is_valid || plan.plan_ctx.is_null() {
             return None;
@@ -958,8 +965,8 @@ fn bump_inval_counter() {
 }
 
 /// Valid while the source stays saved and valid (callers must have just revalidated via GetCachedPlan).
-pub fn SourceQueryList(h: CachedPlanSourceHandle) -> &'static [Query<'static>] {
-    with_source(h, |src| src.query_list)
+pub fn SourceQueryList(h: CachedPlanSourceHandle) -> PgResult<&'static [Query<'static>]> {
+    CachedPlanQueryList(h)
 }
 
 /// Valid while the caller holds a refcount on `cplan`.
@@ -1221,6 +1228,8 @@ fn RevalidateCachedQuery(
         AcquirePlannerLocks(h, query_list, false)?;
     }
 
+    // Reanalysis starts from the source's own raw tree.
+    shared::materialize(h)?;
     let (reanalyze, post_rewrite, raw_parse_tree, analyzed_parse_tree) = with_source(h, |src| {
         (src.reanalyze, src.post_rewrite, src.raw_parse_tree, src.analyzed_parse_tree)
     });
@@ -1364,7 +1373,7 @@ pub fn CachedPlanRawParseTreeCopy<'mcx>(
     mcx: Mcx<'mcx>,
     h: CachedPlanSourceHandle,
 ) -> PgResult<Option<&'mcx RawStmt<'mcx>>> {
-    match with_source(h, |src| src.raw_parse_tree) {
+    match CachedPlanRawParseTree(h)? {
         Some(raw) => Ok(Some(copy_raw_stmt_in(mcx, raw)?)),
         None => Ok(None),
     }
@@ -1501,6 +1510,8 @@ fn BuildCachedPlan(
     boundParams: ParamListHandle,
     queryEnv: QueryEnvHandle,
 ) -> PgResult<CachedPlanHandle> {
+    // The planner's input is a copy of the source's own query list.
+    shared::materialize(h)?;
     // Invalidated since GetCachedPlan's revalidation: re-analyze without releasing the generic plan the caller may hold.
     if !with_source(h, |src| src.is_valid) {
         RevalidateCachedQuery(h, queryEnv, false)?;
@@ -1762,6 +1773,11 @@ fn AcquirePlannerLocks(
     query_list: &[Query<'static>],
     acquire: bool,
 ) -> PgResult<()> {
+    // An adopted source that has not copied its query list carries the
+    // requests its publisher's walk of that list recorded.
+    if let Some(locks) = with_source(h, |src| src.lazy.as_ref().and(src.planner_locks)) {
+        return apply_lock_targets(locks, acquire);
+    }
     if let [query] = query_list {
         if query.commandType == CmdType::CMD_SELECT
             && (query.hasSubLinks || !query.cteList.is_nil())
@@ -2180,7 +2196,7 @@ pub fn CachedPlanGetTargetList<'mcx>(
 
     RevalidateCachedQuery(h, queryEnv, true)?;
 
-    let query_list = with_source(h, |src| src.query_list);
+    let query_list = with_source(h, |src| shared::peek(src));
     let primary = query_list
         .iter()
         .find(|q| q.canSetTag)
@@ -2212,8 +2228,14 @@ pub fn CachedPlanParamTypes(h: CachedPlanSourceHandle) -> &'static [Oid] {
 }
 
 /// Valid while the caller holds the source handle.
-pub fn CachedPlanQueryList(h: CachedPlanSourceHandle) -> &'static [Query<'static>] {
-    with_source(h, |src| src.query_list)
+pub fn CachedPlanQueryList(h: CachedPlanSourceHandle) -> PgResult<&'static [Query<'static>]> {
+    shared::materialize(h)?;
+    Ok(with_source(h, |src| src.query_list))
+}
+
+/// The first query id of the source's query list, 0 when it has none.
+pub fn CachedPlanQueryId(h: CachedPlanSourceHandle) -> i64 {
+    with_source(h, |src| shared::peek(src).iter().map(|q| q.queryId).find(|&id| id != 0).unwrap_or(0))
 }
 
 pub fn CachedPlanRequiresSnapshot(h: CachedPlanSourceHandle) -> bool {
@@ -2270,8 +2292,9 @@ pub fn CachedPlanQueryString(h: CachedPlanSourceHandle) -> &'static str {
     with_source(h, |src| src.query_string)
 }
 
-pub fn CachedPlanRawParseTree(h: CachedPlanSourceHandle) -> Option<&'static RawStmt<'static>> {
-    with_source(h, |src| src.raw_parse_tree)
+pub fn CachedPlanRawParseTree(h: CachedPlanSourceHandle) -> PgResult<Option<&'static RawStmt<'static>>> {
+    shared::materialize(h)?;
+    Ok(with_source(h, |src| src.raw_parse_tree))
 }
 
 pub fn CachedPlanNumParams(h: CachedPlanSourceHandle) -> usize {

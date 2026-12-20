@@ -232,7 +232,7 @@ fn copied_query_tree_lands_in_a_small_context() {
     CompleteCachedPlan(h, qlist, &[], types_portal::CURSOR_OPT_PARALLEL_OK, true).unwrap();
     let t = SourceQueryMcx(h).context().stats_tree();
     assert!(t.arena_footprint <= 2048, "query context holds {} bytes", t.arena_footprint);
-    let list = SourceQueryList(h);
+    let list = SourceQueryList(h).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].commandType, CmdType::CMD_SELECT);
     assert_eq!(list[0].targetList.len(), 1);
@@ -487,7 +487,7 @@ fn invalidated_source_without_raw_tree_rewrites_analyzed_tree() {
     assert_eq!(DEFAULT_ANALYZE_CALLS.with(Cell::get), 0);
     assert_eq!(REWRITE_LOCK_CALLS.with(Cell::get), locks_before + 1);
     assert_eq!(CachedPlanStmtList(p2).len(), 1);
-    assert_eq!(SourceQueryList(h).len(), 1);
+    assert_eq!(SourceQueryList(h).unwrap().len(), 1);
     ReleaseCachedPlan(p2);
     DropCachedPlan(h);
 }
@@ -667,7 +667,7 @@ fn invalidated_source_reanalyzes_via_installed_hook() {
     assert!(CachedPlanIsValid(h));
     assert_eq!(PLANNER_CALLS.with(Cell::get), planner_before + 1);
     assert_eq!(CachedPlanStmtList(p2).len(), 1);
-    assert_eq!(SourceQueryList(h).len(), 1);
+    assert_eq!(SourceQueryList(h).unwrap().len(), 1);
     ReleaseCachedPlan(p2);
     DropCachedPlan(h);
 }
@@ -1363,7 +1363,7 @@ fn function_lookup_key_width_boundary() {
 
 // Process-wide statements (shared.rs). The generations are the process's, so
 // these tests take turns.
-use super::shared::test_support::{entry_bytes, one_root_bytes, published_split, TestStore, SERIAL};
+use super::shared::test_support::{entry_bytes, lazy_counts, one_root_bytes, published_split, TestStore, SERIAL};
 
 fn shared_source(sql: &str) -> CachedPlanSourceHandle {
     let raw = select_raw(test_mcx());
@@ -1438,13 +1438,13 @@ fn shared_statement_is_adopted_without_analysis_or_planning() {
     let h2 = AdoptCachedPlan(&found[0], reader.moves()).unwrap().expect("adopted");
     assert_ne!(h2, h);
     assert_eq!(CachedPlanQueryString(h2), sql);
-    assert_eq!(query_text(CachedPlanQueryList(h2)), query_text(CachedPlanQueryList(h)));
+    assert_eq!(query_text(CachedPlanQueryList(h2).unwrap()), query_text(CachedPlanQueryList(h).unwrap()));
     assert_eq!(CachedPlanParamTypes(h2), CachedPlanParamTypes(h));
     assert_eq!(CachedPlanCommandTag(h2), CachedPlanCommandTag(h));
     assert_eq!(CachedPlanFixedResult(h2), CachedPlanFixedResult(h));
     assert_eq!(CachedPlanRequiresSnapshot(h2), CachedPlanRequiresSnapshot(h));
     assert_eq!(CachedPlanIsTransactionExitStmt(h2), CachedPlanIsTransactionExitStmt(h));
-    assert!(CachedPlanRawParseTree(h2).is_some());
+    assert!(CachedPlanRawParseTree(h2).unwrap().is_some());
     let deps = |h| with_source(h, |s| (s.relation_oids.to_vec(), s.inval_items.to_vec(), s.cursor_options, s.requires_reval));
     assert_eq!(deps(h2), deps(h));
     assert_eq!(deps(h2).0, vec![TEST_RELID]);
@@ -1686,9 +1686,149 @@ fn shared_entry_fits_its_trees() {
     // The fitted copies still adopt whole.
     let found = store.candidates(&probe, sql, &[INT4OID]);
     let h2 = AdoptCachedPlan(&found[0], probe.moves()).unwrap().expect("adopted");
-    assert_eq!(query_text(CachedPlanQueryList(h2)), query_text(CachedPlanQueryList(h)));
+    assert_eq!(query_text(CachedPlanQueryList(h2).unwrap()), query_text(CachedPlanQueryList(h).unwrap()));
     DropCachedPlan(h2);
     drop(found);
     ReleaseCachedPlan(plan);
     DropCachedPlan(h);
+}
+
+// A published statement with the plan for argument 7, and a source adopted from it.
+fn published(store: &TestStore, sql: &str) -> (CachedPlanSourceHandle, CachedPlanHandle, Vec<SharedStatement>) {
+    let probe = open_probe();
+    let h = shared_source(sql);
+    let (plan, _) = bound(h, 7);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+    let found = store.candidates(&open_probe(), sql, &[INT4OID]);
+    assert_eq!(found.len(), 1);
+    (h, plan, found)
+}
+
+fn adopt_saved(found: &[SharedStatement]) -> CachedPlanSourceHandle {
+    let h = AdoptCachedPlan(&found[0], open_probe().moves()).unwrap().expect("adopted");
+    SaveCachedPlan(h).unwrap();
+    h
+}
+
+fn holds_no_trees(h: CachedPlanSourceHandle) -> bool {
+    with_source(h, |s| s.lazy.is_some() && s.raw_parse_tree.is_none() && s.query_list.is_empty())
+}
+
+#[test]
+fn lazy_source_bound_to_its_shared_plan_copies_no_tree() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let (h, plan, found) = published(&store, "SELECT shared lazy hit");
+    let (lazy, copied) = lazy_counts();
+    let planned = PLANNER_CALLS.with(Cell::get);
+    let h2 = adopt_saved(&found);
+    assert!(CachedPlanSharedSelect(h2) && !CachedPlanSharedSelect(h));
+    assert!(holds_no_trees(h2));
+
+    let locks = LOCKS_TAKEN.with(Cell::get);
+    for round in 0..2 {
+        let (bound_plan, hit) = with_int_param(7, |params| {
+            assert_eq!(AdoptBoundPlan(h2, &found, params).unwrap(), round == 0);
+            GetBoundPlan(h2, params).unwrap()
+        });
+        assert!(hit);
+        assert_eq!(plan_text(bound_plan), plan_text(plan));
+        ReleaseCachedPlan(bound_plan);
+    }
+    assert!(LOCKS_TAKEN.with(Cell::get) > locks, "the recorded lock requests are taken");
+    // What Bind and Describe read of the source comes from the entry.
+    assert_eq!(CachedPlanQueryId(h2), CachedPlanQueryId(h));
+    assert_eq!(CachedPlanGetTargetList(test_mcx(), h2, QueryEnvHandle::NULL).unwrap().len(), 1);
+    assert!(CachedPlanResultDesc(h2).is_some());
+    assert!(CachedPlanIdleBytes(h2).is_some());
+    assert!(holds_no_trees(h2));
+    assert_eq!(lazy_counts(), (lazy + 1, copied));
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned);
+
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h2);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn lazy_source_copies_its_trees_for_a_new_binding_and_only_once() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let (h, plan, found) = published(&store, "SELECT shared lazy miss");
+    let (_, copied) = lazy_counts();
+    // One source reads its trees at once, as every adoption used to.
+    let eager = adopt_saved(&found);
+    let eager_list = CachedPlanQueryList(eager).unwrap();
+    assert_eq!(lazy_counts().1, copied + 1);
+    let lazy = adopt_saved(&found);
+    assert!(holds_no_trees(lazy));
+
+    let planned = PLANNER_CALLS.with(Cell::get);
+    let (eager_plan, _) = bound(eager, 9);
+    let (lazy_plan, hit) = bound(lazy, 9);
+    assert!(!hit);
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned + 2, "no entry holds a plan for 9");
+    assert_eq!(lazy_counts().1, copied + 2, "planning read the query list");
+    assert_eq!(plan_text(lazy_plan), plan_text(eager_plan));
+    assert!(!CachedPlanSharedSelect(lazy));
+
+    // The accessors hand out the one copy from now on.
+    let first = CachedPlanQueryList(lazy).unwrap();
+    let again = CachedPlanQueryList(lazy).unwrap();
+    assert!(core::ptr::eq(first, again));
+    assert_eq!(query_text(first), query_text(eager_list));
+    assert_eq!(query_text(first), query_text(CachedPlanQueryList(h).unwrap()));
+    let raw = CachedPlanRawParseTree(lazy).unwrap().expect("its own raw tree");
+    assert!(core::ptr::eq(raw, CachedPlanRawParseTree(lazy).unwrap().unwrap()));
+    assert_eq!(lazy_counts().1, copied + 2);
+
+    for p in [eager_plan, lazy_plan, plan] {
+        ReleaseCachedPlan(p);
+    }
+    for s in [eager, lazy, h] {
+        DropCachedPlan(s);
+    }
+}
+
+#[test]
+fn lazy_source_invalidated_before_its_first_read_is_analyzed_again() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let (h, plan, found) = published(&store, "SELECT shared lazy inval");
+
+    // This backend's own callback reaches the source before anything read it.
+    let h2 = adopt_saved(&found);
+    PlanCacheRelCallback(datum::Datum::from_oid(types_core::InvalidOid), TEST_RELID);
+    assert!(!CachedPlanIsValid(h2) && with_source(h2, |s| s.lazy.is_some()));
+    let analyzed = DEFAULT_ANALYZE_CALLS.with(Cell::get);
+    let (p2, hit) = with_int_param(7, |params| {
+        assert!(!AdoptBoundPlan(h2, &found, params).unwrap(), "no plan for an invalid source");
+        GetBoundPlan(h2, params).unwrap()
+    });
+    assert!(!hit);
+    assert_eq!(DEFAULT_ANALYZE_CALLS.with(Cell::get), analyzed + 1);
+    // The stub analysis yields a query over no relation: not the entry's tree.
+    assert!(with_source(h2, |s| {
+        s.is_valid && s.lazy.is_none() && s.raw_parse_tree.is_some() && s.query_list.len() == 1 && s.relation_oids.is_empty()
+    }));
+    ReleaseCachedPlan(p2);
+
+    // The entry stops being current for this backend with no callback run:
+    // its tree is not handed out, the source analyzes again.
+    let found = store.candidates(&open_probe(), "SELECT shared lazy inval", &[INT4OID]);
+    let h3 = adopt_saved(&found);
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    assert!(CachedPlanIsValid(h3));
+    assert!(CachedPlanQueryList(h3).unwrap().is_empty());
+    assert!(!CachedPlanIsValid(h3) && with_source(h3, |s| s.lazy.is_none() && s.raw_parse_tree.is_some()));
+    let (p3, _) = bound(h3, 7);
+    assert_eq!(DEFAULT_ANALYZE_CALLS.with(Cell::get), analyzed + 2);
+    assert!(CachedPlanIsValid(h3));
+    assert_eq!(CachedPlanQueryList(h3).unwrap().len(), 1);
+    ReleaseCachedPlan(p3);
+
+    ReleaseCachedPlan(plan);
+    for s in [h3, h2, h] {
+        DropCachedPlan(s);
+    }
 }

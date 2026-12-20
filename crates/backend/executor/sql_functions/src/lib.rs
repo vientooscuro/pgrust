@@ -1058,7 +1058,7 @@ fn build_junk_state<'mcx>(
     psrc: plancache::CachedPlanSourceHandle,
     returns_tuple: bool,
 ) -> PgResult<()> {
-    let query_list = plancache::SourceQueryList(psrc);
+    let query_list = plancache::SourceQueryList(psrc)?;
     let tlist =
         get_sql_fn_result_tlist(query_list).expect("retval check guaranteed a result tlist");
 

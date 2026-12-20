@@ -2176,7 +2176,7 @@ impl<'a> Estate<'a> {
         let mut paramnos = used.into_inner();
         if is_assign_mode(expr.parse_mode) {
             if let Some((psrc, _)) = spi::SPI_plan_single_source(plan) {
-                drop_unread_assign_target(&mut paramnos, plancache::SourceQueryList(psrc))?;
+                drop_unread_assign_target(&mut paramnos, plancache::SourceQueryList(psrc)?)?;
             }
         }
         paramnos.sort_unstable();
@@ -3190,7 +3190,7 @@ impl<'a> Estate<'a> {
         // SubPlan (hasSubLinks) survives the bare-Result test below, and C
         // routes every such query through SPI, planned with its parameters.
         {
-            let queries = plancache::SourceQueryList(psrc);
+            let queries = plancache::SourceQueryList(psrc)?;
             if queries.len() != 1 || !exec_is_simple_query(&queries[0]) {
                 return Ok(SimpleBuild::NotSimple);
             }
