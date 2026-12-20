@@ -9,7 +9,7 @@ use plancache::{CachedPlanSourceHandle, SharedEvent, SharedProbe, SharedStatemen
 use types_core::xact::InvalidTransactionId;
 use types_core::Oid;
 use types_error::PgResult;
-use types_portal::{CachedPlanHandle, ParamListHandle};
+use types_portal::{CachedPlanHandle, ParamListHandle, QueryEnvHandle};
 
 struct Tracked {
     source: CachedPlanSourceHandle,
@@ -197,4 +197,56 @@ fn journal(probe: &SharedProbe, source: CachedPlanSourceHandle, declared: &[Oid]
         uses: 1,
     };
     warm_statements::used(data_dir, init_small::globals::MyDatabaseId(), user, statement);
+}
+
+/// What `warm` did with a statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Warmed {
+    /// Its source is published now.
+    Published,
+    /// Another backend published it first.
+    Present,
+    /// Not a statement to share in this session, or not now.
+    Ineligible,
+}
+
+/// Prepare a statement some session ran before the server restarted: parse,
+/// analyze and rewrite it as a Parse message would and publish the source for
+/// the backends to come, then with `plan` build its plan without arguments
+/// and drop it, which leaves what planning read in the process's caches.
+/// Nothing is executed. The caller is inside a transaction without an XID; an
+/// error is the statement's (a dropped table) and the caller aborts. The
+/// second value: a plan was built.
+pub fn warm(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], plan: bool) -> PgResult<(Warmed, bool)> {
+    // Once more when the first analysis in this backend moved its view.
+    for _ in 0..2 {
+        let Some(taken) = probe(mcx)? else { break };
+        if !plancache::SharedStatementCandidates(&taken, sql, declared).is_empty() {
+            return Ok((Warmed::Present, false));
+        }
+        let Some(taken) = refresh(taken, mcx)? else { break };
+        let source = super::parse_plansource(sql, declared)?;
+        let outcome = (|| -> PgResult<Option<(Warmed, bool)>> {
+            plancache::SaveCachedPlan(source)?;
+            if !super::repeat::shareable(source) || !transaction_shares() {
+                return Ok(Some((Warmed::Ineligible, false)));
+            }
+            let warmed = match plancache::ShareCachedSource(source, &taken, declared) {
+                SharedEvent::SourcePublished => Warmed::Published,
+                SharedEvent::Duplicate => Warmed::Present,
+                SharedEvent::Moved | SharedEvent::Stale => return Ok(None),
+                _ => return Ok(Some((Warmed::Ineligible, false))),
+            };
+            if plan {
+                let built = plancache::GetCachedPlan(source, ParamListHandle::NULL, None, QueryEnvHandle::NULL)?;
+                plancache::ReleaseCachedPlan(built);
+            }
+            Ok(Some((warmed, plan)))
+        })();
+        plancache::DropCachedPlan(source);
+        if let Some(done) = outcome? {
+            return Ok(done);
+        }
+    }
+    Ok((Warmed::Ineligible, false))
 }

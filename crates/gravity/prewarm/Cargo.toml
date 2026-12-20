@@ -37,3 +37,12 @@ waiter = { path = "../../backend/storage/ipc/waiter" }
 types_core = { path = "../../_support/types/types_core" }
 types_error = { path = "../../_support/types/types_error" }
 types_storage = { path = "../../_support/types/types_storage" }
+# the statement replay (src/statements.rs): a journal's statements prepared as a Parse message prepares them
+warm_statements = { path = "../../backend/utils/cache/warm_statements" }
+postgres = { path = "../../backend/tcop/postgres" }
+gravity_driver = { path = "../driver" }
+guc = { path = "../../backend/utils/misc/guc" }
+types_guc = { path = "../../_support/types/types_guc" }
+superuser = { path = "../../backend/utils/misc/superuser" }
+snapmgr = { path = "../../backend/utils/time/snapmgr" }
+timeout_seams = { path = "../../backend/utils/misc/timeout_seams" }

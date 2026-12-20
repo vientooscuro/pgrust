@@ -1,0 +1,275 @@
+//! The statement replay: after the catalog pre-warm, one worker per journal of `warm_statements` (a database and a login
+//! role) becomes that role's session, takes the settings the journal recorded, and prepares each recorded statement the
+//! way a Parse message would, most used first. A prepared statement's analyzed source is published to the process-wide
+//! statements, so the first connection that sends its text copies it instead of parsing; on request (`plans`) its plan
+//! without arguments is built and dropped, which leaves what planning read in the process's caches. Nothing is
+//! executed, every statement runs in its own read-only transaction under a time limit, and a text that no longer
+//! prepares leaves the journal.
+//!
+//! The postmaster waits `WAIT_MS` for the chain; what is left goes on behind the first connections at half duty.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use pg_clock::MonoStamp;
+use pgsync::Mutex;
+
+use types_core::Oid;
+use types_error::{PgResult, FATAL, LOG, WARNING};
+use warm_statements::Warm;
+
+const NAME: &str = "warm statement replay";
+/// The postmaster's wait for the replay, in ms (`PGRUST_WARM_STATEMENTS_WAIT_MS`).
+const WAIT_MS: u64 = 3_000;
+/// One statement's parse, analysis and plan, lock waits included.
+const STATEMENT_MS: i32 = 2_000;
+/// The pause after a statement once connections are open is the statement's own time, up to this.
+const PAUSE_MAX: Duration = Duration::from_millis(50);
+
+pgsync::process_global! {
+    static JOURNALS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    static DATA_DIR: Mutex<String> = Mutex::new(String::new());
+}
+static DONE: AtomicBool = AtomicBool::new(true);
+/// When the chain started, as ns on the process clock plus one (0 = not started).
+static STARTED: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static OWED: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+fn wait_budget() -> Duration {
+    Duration::from_millis(gravity_driver::env::num::<u64>("PGRUST_WARM_STATEMENTS_WAIT_MS").unwrap_or(WAIT_MS))
+}
+
+/// `PGRUST_WARM_STATEMENTS_PLAN=on`: the replay also plans each statement without arguments and drops the plan. Off by
+/// default: on the OzmaDB views it tripled the replay's time and took nothing off the first client's own planning.
+fn plans() -> bool {
+    static ON: pgsync::OnceLock<bool> = pgsync::OnceLock::new();
+    *ON.get_or_init(|| gravity_driver::env::text("PGRUST_WARM_STATEMENTS_PLAN").is_some_and(|v| v.trim().eq_ignore_ascii_case("on")))
+}
+
+fn worker(arg: u64) -> bgworker::BackgroundWorker {
+    bgworker::BackgroundWorker {
+        bgw_name: NAME.to_string(), // alloc: Cold
+        bgw_type: NAME.to_string(), // alloc: Cold
+        bgw_flags: bgworker::BGWORKER_SHMEM_ACCESS | bgworker::BGWORKER_BACKEND_DATABASE_CONNECTION,
+        bgw_start_time: bgworker::BgWorkerStartTime::RecoveryFinished,
+        bgw_restart_time: bgworker::BGW_NEVER_RESTART,
+        bgw_main,
+        bgw_main_arg: arg,
+        bgw_extra: [0; bgworker::BGW_EXTRALEN],
+        bgw_notify_pid: 0,
+    }
+}
+
+/// The catalog pre-warm's last worker, before it reports the chain done: start the replay's chain, if there is anything
+/// to replay.
+pub(crate) fn start() {
+    if !warm_statements::enabled() {
+        return;
+    }
+    let data_dir = init_small::globals::DataDir().map(str::to_string).or_else(|| gravity_driver::env::guc_text("data_directory")); // alloc: Cold
+    let Some(data_dir) = data_dir else { return };
+    let journals = warm_statements::journals(&data_dir);
+    if journals.is_empty() {
+        return;
+    }
+    *pgsync::lock(&DATA_DIR) = data_dir;
+    *pgsync::lock(&JOURNALS) = journals;
+    STARTED.store(MonoStamp::now().as_ns().saturating_add(1), Ordering::Release);
+    DONE.store(false, Ordering::Release);
+    if !matches!(bgworker::RegisterDynamicBackgroundWorker(worker(0)), Ok(Some(_))) {
+        DONE.store(true, Ordering::Release);
+    }
+}
+
+fn since_start() -> Duration {
+    match STARTED.load(Ordering::Acquire) {
+        0 => Duration::ZERO,
+        at => Duration::from_nanos(MonoStamp::now().as_ns().saturating_sub(at - 1)),
+    }
+}
+
+/// The postmaster, after the catalog pre-warm's wait: the replay's first statements, the most used ones, before the
+/// first connection. Returns when the chain is done or its budget is spent; the chain goes on by itself.
+pub(crate) fn wait(tick: &dyn Fn()) {
+    let budget = wait_budget();
+    while !DONE.load(Ordering::Acquire) && since_start() < budget {
+        if pmsignal::CheckPostmasterSignal(pmsignal::PMSignalReason::PMSIGNAL_BACKGROUND_WORKER_CHANGE) {
+            bgworker::BackgroundWorkerStateChange(true);
+        }
+        tick();
+        waiter::sleep(Duration::from_millis(2));
+    }
+}
+
+fn bgw_main(arg: u64) -> PgResult<()> {
+    bgworker::BackgroundWorkerUnblockSignals();
+    let Some((db, role)) = pgsync::lock(&JOURNALS).get(arg as usize).copied() else {
+        DONE.store(true, Ordering::Release);
+        return Ok(());
+    };
+    OWED.with(|o| o.set(Some((arg, false))));
+    ipc::before_shmem_exit(owed_at_exit, datum::Datum::null())?;
+    let data_dir = pgsync::lock(&DATA_DIR).clone(); // alloc: Cold
+    let t0 = MonoStamp::now();
+    let r = replay(&data_dir, db, role, arg);
+    match &r {
+        Ok(c) => {
+            let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: {} recorded, {} published, {} present, {} ineligible, {} failed, {} of other settings, {} planned, {} us", c.recorded, c.published, c.present, c.ineligible, c.failed, c.mismatch, c.planned, t0.elapsed_ns() / 1_000)); // alloc: Cold
+        }
+        Err(e) => {
+            let _ = elog::elog(WARNING, format!("warm statements: database {db} role {role}: {}", e.message())); // alloc: Cold
+        }
+    }
+    pass_on();
+    Ok(())
+}
+
+/// A worker that exits before passing the chain on still does. One that never became its session (the database or the
+/// role is gone, or may not connect) has a journal nobody can replay: it goes.
+fn owed_at_exit(_code: i32, _arg: datum::Datum) -> PgResult<()> {
+    if let Some((arg, connected)) = OWED.with(|o| o.get()) {
+        if !connected {
+            if let Some((db, role)) = pgsync::lock(&JOURNALS).get(arg as usize).copied() {
+                let dir = std::path::Path::new(&*pgsync::lock(&DATA_DIR)).join(warm_statements::DIR);
+                let _ = std::fs::remove_file(dir.join(warm_statements::file_name(db, role)));
+                warm_statements::note(Warm::Corrupt);
+            }
+        }
+        pass_on();
+    }
+    Ok(())
+}
+
+fn pass_on() {
+    let Some((arg, _)) = OWED.with(|o| o.take()) else { return };
+    if arg as usize + 1 >= pgsync::lock(&JOURNALS).len()
+        || !matches!(bgworker::RegisterDynamicBackgroundWorker(worker(arg + 1)), Ok(Some(_)))
+    {
+        DONE.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    recorded: usize,
+    published: u64,
+    present: u64,
+    ineligible: u64,
+    failed: u64,
+    mismatch: u64,
+    planned: u64,
+}
+
+/// Give this session the recorded settings it does not have. Only what the role may set itself; who the session is
+/// stays what the connection made it. Whether it worked is the fingerprint's to say.
+fn apply_settings(settings: &[(String, String)]) -> PgResult<()> {
+    let context = if superuser::superuser()? { types_guc::PGC_SUSET } else { types_guc::PGC_USERSET };
+    for (name, value) in settings {
+        if matches!(name.as_str(), "session_authorization" | "role" | "is_superuser") {
+            continue;
+        }
+        if guc::GetConfigOption(name, true, false)?.as_deref() == Some(value.as_str()) {
+            continue;
+        }
+        guc::SetConfigOption(name, Some(value), context, types_guc::PGC_S_SESSION)?;
+    }
+    Ok(())
+}
+
+fn in_transaction<T>(f: impl FnOnce() -> PgResult<T>) -> PgResult<PgResult<T>> {
+    xact::StartTransactionCommand()?;
+    match f() {
+        Ok(v) => {
+            xact::CommitTransactionCommand()?;
+            Ok(Ok(v))
+        }
+        Err(e) => {
+            xact::AbortCurrentTransaction()?;
+            Ok(Err(e))
+        }
+    }
+}
+
+fn prepare(sql: &str, declared: &[Oid]) -> PgResult<(postgres::extended_query::Warmed, bool)> {
+    let scratch = gravity_exec::Root::new("WarmStatement");
+    xact::SetXactReadOnly(true);
+    timeout_seams::enable_timeout_after::call(timeout_seams::STATEMENT_TIMEOUT, STATEMENT_MS)?;
+    let r = (|| -> PgResult<(postgres::extended_query::Warmed, bool)> {
+        let snap = snapmgr::GetTransactionSnapshot()?;
+        snapmgr::PushActiveSnapshot(&snap)?;
+        let done = postgres::extended_query::warm_statement(scratch.mcx(), sql, declared, plans())?;
+        snapmgr::PopActiveSnapshot()?;
+        Ok(done)
+    })();
+    timeout_seams::disable_timeout::call(timeout_seams::STATEMENT_TIMEOUT, false)?;
+    r
+}
+
+fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
+    bgworker::BackgroundWorkerInitializeConnectionByOid(db, role, 0)?;
+    OWED.with(|o| o.set(Some((arg, true))));
+    let records = warm_statements::load(data_dir, db, role);
+    let mut c = Counts { recorded: records.len(), ..Counts::default() };
+    // One session has one set of settings: the most used statement's.
+    let Some(first) = records.first() else { return Ok(c) };
+    let (fingerprint, settings) = (first.fingerprint, first.settings.clone());
+    let applied = in_transaction(|| apply_settings(&settings))?;
+    if applied.is_err() || guc::store::plan_settings_fingerprint() != fingerprint {
+        c.mismatch = records.len() as u64;
+        for _ in &records {
+            warm_statements::note(Warm::Mismatch);
+        }
+        if gravity_driver::env::text("PGRUST_WARM_STATEMENTS_LOG").is_some() {
+            let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: recorded {fingerprint:x} {:?} replay {:x} settings {:?}", settings, guc::store::plan_settings_fingerprint(), guc::store::plan_settings_values())); // alloc: Cold
+        }
+        // Settings no session has any more would lead the journal for ever: their statements go, and the ones clients
+        // run under today's settings are recorded anew.
+        let stale = records.iter().filter(|st| st.fingerprint == fingerprint && st.settings == settings).map(|st| st.key()).collect(); // alloc: Cold
+        warm_statements::forget(data_dir, db, role, stale);
+        return Ok(c);
+    }
+    let budget = wait_budget();
+    let mut gone: Vec<u64> = Vec::new(); // alloc: Cold
+    for st in &records {
+        if st.fingerprint != fingerprint || st.settings != settings {
+            c.mismatch += 1;
+            warm_statements::note(Warm::Mismatch);
+            continue;
+        }
+        postgres::check_for_interrupts()?;
+        let t = MonoStamp::now();
+        match in_transaction(|| prepare(&st.sql, &st.declared))? {
+            Ok((warmed, planned)) => {
+                let (count, event) = match warmed {
+                    postgres::extended_query::Warmed::Published => (&mut c.published, Warm::Replayed),
+                    postgres::extended_query::Warmed::Present => (&mut c.present, Warm::Present),
+                    postgres::extended_query::Warmed::Ineligible => (&mut c.ineligible, Warm::Ineligible),
+                };
+                *count += 1;
+                warm_statements::note(event);
+                if planned {
+                    c.planned += 1;
+                    warm_statements::note(Warm::Planned);
+                }
+            }
+            Err(e) => {
+                if e.level() >= FATAL {
+                    return Err(e);
+                }
+                c.failed += 1;
+                warm_statements::note(Warm::Failed);
+                // A cancel or the time limit says nothing about the statement.
+                if e.sqlstate() != types_error::ERRCODE_QUERY_CANCELED {
+                    gone.push(st.key()); // alloc: Cold
+                }
+            }
+        }
+        if since_start() >= budget {
+            waiter::sleep(Duration::from_nanos(t.elapsed_ns()).min(PAUSE_MAX));
+        }
+    }
+    warm_statements::forget(data_dir, db, role, gone);
+    Ok(c)
+}

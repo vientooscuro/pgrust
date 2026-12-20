@@ -36,6 +36,7 @@ use crate::{check_for_interrupts, loc, ResetUsage, ShowUsage};
 
 pub(crate) mod repeat;
 mod shared;
+pub use shared::{warm as warm_statement, Warmed};
 
 mod pqmsg {
     pub const PARSE_COMPLETE: u8 = b'1';

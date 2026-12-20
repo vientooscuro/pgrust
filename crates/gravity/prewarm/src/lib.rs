@@ -27,6 +27,7 @@ use types_storage::lock::AccessShareLock;
 use types_storage::storage::ReadBufferMode;
 
 mod raw;
+mod statements;
 
 const NAME: &str = "gravity columnar catalog pre-warm";
 const WAIT_MAX: Duration = Duration::from_secs(30);
@@ -125,7 +126,14 @@ pub fn wait(tick: &dyn Fn()) -> bool {
         tick();
         waiter::sleep(Duration::from_millis(2));
     }
+    statements::wait(tick);
     true
+}
+
+/// The chain's last worker: the statement replay starts behind it (`statements`), then the chain is done.
+fn chain_done() {
+    statements::start();
+    DONE.store(true, Ordering::Release);
 }
 
 /// Time since `t0` on the process monotonic clock (`pg_clock`: virtual time under DST, so the `WAIT_MAX` give-ups and the
@@ -214,11 +222,11 @@ fn owed_at_exit(_code: i32, _arg: datum::Datum) -> PgResult<()> {
 fn pass_on() {
     let Some(arg) = OWED.with(|o| o.take()) else { return };
     if (arg & !LISTED) as usize + 1 >= DATABASES.load(Ordering::Relaxed) {
-        DONE.store(true, Ordering::Release);
+        chain_done();
     } else if !matches!(bgworker::RegisterDynamicBackgroundWorker(worker(arg + 1)), Ok(Some(_))) {
         ERRORS.fetch_add(1, Ordering::Relaxed);
         let _ = elog::elog(WARNING, "gravity: catalog pre-warm: no background worker slot for the next database".to_string()); // alloc: Cold
-        DONE.store(true, Ordering::Release);
+        chain_done();
     }
 }
 
@@ -252,7 +260,7 @@ fn list_and_chain(t0: MonoStamp) -> PgResult<()> {
     MICROS.fetch_add(t0.elapsed_ns() / 1_000, Ordering::Relaxed);
     let _ = elog::elog(LOG, format!("gravity: process image warmed ({} MB), {n} databases to warm (no columnar relation), {} us", image >> 20, t0.elapsed_ns() / 1_000)); // alloc: Cold
     if n == 0 {
-        DONE.store(true, Ordering::Release);
+        chain_done();
     } else if bgworker::RegisterDynamicBackgroundWorker(worker(LISTED))?.is_none() {
         ERRORS.fetch_add(1, Ordering::Relaxed);
         let _ = elog::elog(WARNING, "gravity: catalog pre-warm: no background worker slot for the first database".to_string()); // alloc: Cold
