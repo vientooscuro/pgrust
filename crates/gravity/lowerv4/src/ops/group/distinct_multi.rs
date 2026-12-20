@@ -271,7 +271,7 @@ impl SourceMech for CountsEmit<'_, '_> {
     /// The fresh call's gather of every accumulator the owner left (the kernel's fresh test is the resume word, so it
     /// reads NONE around the call); a null state refuses.
     fn open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) -> Value {
-        let desc = crate::table::emit_group::desc(b, &self.acc, &[], 0);
+        let desc = crate::table::emit_group::desc(b, env, &self.acc, &[], 0);
         let mem = HostFlags { touches_memory: true, ..HostFlags::default() };
         if let Some(at) = self.at {
             let f = b.declare_host_once("agg_gather_at", &[Type::Ptr, Type::Ptr, Type::I64, Type::Ptr], Some(Type::Ptr), agg_gather_at as *const () as usize, mem);

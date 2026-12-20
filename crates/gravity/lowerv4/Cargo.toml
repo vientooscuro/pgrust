@@ -48,6 +48,7 @@ types_portal = { path = "../../_support/types/portal" }
 [dev-dependencies]
 # only what src/ unit tests use; the integration tests' dependencies are gravity_lowerv4_it's
 gravity_interp = { path = "../backend/interp" }
+gravity_backend = { path = "../backend" }
 init_small = { path = "../../backend/utils/init/init_small" }
 pgtz = { path = "../../backend/timezone/pgtz" }
 xact_seams = { path = "../../backend/access/transam/xact_seams" }

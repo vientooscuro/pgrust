@@ -8860,6 +8860,7 @@ dependencies = [
  "fires",
  "fmgr_core",
  "gravity_abi",
+ "gravity_backend",
  "gravity_decompose",
  "gravity_deps",
  "gravity_dict",

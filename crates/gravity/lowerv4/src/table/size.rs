@@ -106,28 +106,37 @@ fn wide_by_id() -> bool {
 
 /// Word `i` of `layout` (`RecordLayout::words`) as a value. A wide layout's fifth word is its interned tier's address,
 /// which is another in every process: emitted as a constant it made the IR, its code key and its persistent image the
-/// process's own, compiled again after every restart. It is read by content id instead (gravity_program `wide_layout`).
-pub(crate) fn layout_word(b: &mut FunctionBuilder<'_>, layout: &RecordLayout, i: usize) -> Value {
+/// process's own, compiled again after every restart. It is read by content hash instead (gravity_program
+/// `wide_layout`): both halves are constants here, so the code key holds 128 bits of the layout, and a layout that
+/// holds no id of its own keeps the address constant.
+pub(crate) fn layout_word(b: &mut FunctionBuilder<'_>, env: &Env, layout: &RecordLayout, i: usize) -> Value {
+    layout_word_at(b, env.zero, env.x.l_exit, layout, i)
+}
+
+fn layout_word_at(b: &mut FunctionBuilder<'_>, zero: Value, l_exit: gravity_ir::Block, layout: &RecordLayout, i: usize) -> Value {
     let w = layout.words()[i];
-    let id = match gravity_abi::layout::unword(layout.wide) {
+    let hash = match gravity_abi::layout::unword(layout.wide) {
         Some(wide) if i == gravity_abi::breaker::LAYOUT_WORDS - 1 && wide_by_id() => gravity_program::wide_id(wide),
-        _ => 0,
+        _ => None,
     };
-    if id == 0 {
-        return b.const_raw(Type::I64, w);
-    }
+    let Some((id, check)) = hash else { return b.const_raw(Type::I64, w) };
     let flags = HostFlags { pure: true, worker: true, touches_memory: false, may_error: false, state: gravity_ir::StateMask::NONE };
-    let h = b.declare_host_once("wide_layout", &[Type::I64], Some(Type::I64), gravity_abi::host_words!(gravity_program::wide_layout(id)), flags);
-    let id = b.const_raw(Type::I64, id);
-    b.call_host(h, &[id], Some(Type::I64)).expect("wide_layout returns the address")
+    let h = b.declare_host_once("wide_layout", &[Type::I64, Type::I64], Some(Type::I64), gravity_abi::host_words!(gravity_program::wide_layout(id, check)), flags);
+    let (id, check) = (b.const_raw(Type::I64, id), b.const_raw(Type::I64, check));
+    let p = b.call_host(h, &[id, check], Some(Type::I64)).expect("wide_layout returns the address");
+    // No layout of this hash here: the program leaves with an error before any reader takes the word.
+    let (none, l_ok, err) = (b.icmp(IntCond::Eq, p, zero), b.create_block(&[]), b.iconst(Type::I64, gravity_abi::status::ERROR));
+    b.cond_br(none, (l_exit, &[err]), (l_ok, &[]));
+    b.switch_to(l_ok);
+    p
 }
 
 /// `layout`'s words in a stack slot (`agg_open` copies them into T1; the state then points at T1's copy).
-fn layout_slot(b: &mut FunctionBuilder<'_>, layout: &RecordLayout) -> Value {
+fn layout_slot(b: &mut FunctionBuilder<'_>, env: &Env, layout: &RecordLayout) -> Value {
     let slot = b.declare_stack_slot(40, 8);
     let p = b.stack_addr(slot);
     for i in 0..gravity_abi::breaker::LAYOUT_WORDS {
-        let v = layout_word(b, layout, i);
+        let v = layout_word(b, env, layout, i);
         b.store(p, 8 * i as i32, v);
     }
     p
@@ -146,7 +155,7 @@ impl Hashed {
         let groups = b.int_bin(IntBinOp::Umin, groups, bound);
         let groups = b.int_bin(IntBinOp::Umin, groups, max);
         let st = state(b, env, t);
-        let lp = layout_slot(b, &t.layout);
+        let lp = layout_slot(b, env, &t.layout);
         let bits = crate::table::radix::bits(b, env, t);
         let (name, f) = match TablePolicy::Sized.on() {
             true => ("agg_open_grown", gravity_abi::host_words!(gravity_kernels::table::entries::agg_open_grown(ctx, st, layout, bits, groups))),
@@ -177,5 +186,74 @@ impl Hashed {
         b.store(st, ST_LAYOUT, tl);
         b.store(st, ST_APP, zero);
         sync_bypass(b, st);
+    }
+}
+
+#[cfg(test)]
+mod wide_hash_tests {
+    use super::*;
+    use gravity_abi::breaker::{KeyKind, SlotKind, LAYOUT_WORDS};
+    use gravity_ir::builder::ProgramBuilder;
+    use gravity_interp::Interp;
+
+    fn wide(keys: &[KeyKind]) -> RecordLayout {
+        let arena = gravity_program::Arena::new(1 << 16);
+        let l = gravity_program::record_layout(arena.handle(), keys, &[SlotKind::Count; 12], false);
+        assert!(gravity_abi::layout::unword(l.wide).is_some(), "a wide layout");
+        l
+    }
+
+    /// A function answering `layout`'s fifth word: whether it reads the word by hash, what it answers, and its code key.
+    fn lowered(layout: &RecordLayout) -> (bool, u64, u128) {
+        let mut pb = ProgramBuilder::new();
+        let func = pb.declare_func("t", &[], &[Type::I64]);
+        let mut b = pb.define(func);
+        let zero = b.iconst(Type::I64, 0);
+        let l_exit = b.create_block(&[Type::I64]);
+        let mut word = zero;
+        for i in 0..LAYOUT_WORDS {
+            word = layout_word_at(&mut b, zero, l_exit, layout, i);
+        }
+        b.ret(&[word]);
+        b.switch_to(l_exit);
+        let status = b.block_params(l_exit)[0];
+        b.ret(&[status]);
+        let prog = pb.finish();
+        let by_hash = prog.host_fns.iter().any(|f| &*f.name == "wide_layout");
+        (by_hash, Interp::new(&prog).run(func, &[]).expect("runs")[0], gravity_backend::cache::key_of(&prog).0)
+    }
+
+    /// Two layouts a test's word puts on one id: the first holds the id and is read by its hash, the second keeps its
+    /// address constant, each program answers its own layout and their code keys differ.
+    #[test]
+    fn a_layout_whose_id_is_taken_keeps_its_address() {
+        let addr = |l: &RecordLayout| gravity_abi::layout::unword(l.wide).unwrap() as *const _ as u64;
+        // Another test's layout may take a forced id first: then the next id.
+        let (a, b) = (0u64..8)
+            .find_map(|k| {
+                gravity_program::force_wide_id(0x5eed_0000_0000_0001 + 2 * k);
+                let a = wide(&[vec![KeyKind::I64; 11], vec![KeyKind::F64; k as usize + 1]].concat());
+                let b = wide(&[vec![KeyKind::I64; 11], vec![KeyKind::Timestamp; k as usize + 1]].concat());
+                let held = gravity_program::wide_id(gravity_abi::layout::unword(a.wide).unwrap()).is_some();
+                held.then_some((a, b))
+            })
+            .expect("a forced id nobody else holds");
+        let (wa, wb) = (gravity_abi::layout::unword(a.wide).unwrap(), gravity_abi::layout::unword(b.wide).unwrap());
+        assert!(gravity_program::wide_id(wb).is_none(), "the second layout of an id has none");
+        let (ia, ib) = (lowered(&a), lowered(&b));
+        let (id, check) = gravity_program::wide_id(wa).expect("the first layout holds the id");
+        gravity_program::force_wide_id(0);
+        assert_eq!((ia.0, ia.1), (true, addr(&a)));
+        assert_eq!((ib.0, ib.1), (false, addr(&b)));
+        assert_ne!(ia.2, ib.2);
+        // Without the word every layout has its own id, and two layouts never one code key.
+        let (c, d) = (wide(&[KeyKind::I32; 14]), wide(&[KeyKind::Date; 14]));
+        let (ic, id2) = (lowered(&c), lowered(&d));
+        assert_eq!((ic.0, ic.1, id2.0, id2.1), (true, addr(&c), true, addr(&d)));
+        assert_ne!(ic.2, id2.2);
+        // The id alone never answers a layout: the other half must be the registered layout's (last: the miss parks
+        // a panic on this thread).
+        assert_eq!(gravity_program::wide_layout(id, check), addr(&a));
+        assert_eq!(gravity_program::wide_layout(id, !check), 0);
     }
 }

@@ -415,8 +415,10 @@ impl OwnerDesc {
 pub(crate) struct WideNode {
     w: WideLayout,
     next: *const WideNode,
-    /// The layout's content id (`wide_id`), 0 when another interned layout holds it; `chain` the next of its bucket.
+    /// The layout's content hash (`content_hash`); `chain` the next of its bucket. Only a node that holds its `id` is
+    /// linked into a bucket.
     id: u64,
+    check: u64,
     chain: *const WideNode,
 }
 
@@ -433,27 +435,25 @@ const NO_NODE: core::sync::atomic::AtomicPtr<WideNode> = core::sync::atomic::Ato
 /// The interned layouts by content id: read without the lock by `wide_layout`, linked under `WIDE`'s.
 static WIDE_BY_ID: [core::sync::atomic::AtomicPtr<WideNode>; WIDE_BUCKETS] = [NO_NODE; WIDE_BUCKETS];
 
-/// FNV-1a over the derived `Hash`: the same id for the same layout in every process of this binary.
-struct IdHasher(u64);
+/// A test's word for every layout's `id` half (0: none), so two layouts meet on one id.
+static FORCED_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-impl core::hash::Hasher for IdHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
+#[doc(hidden)]
+pub fn force_wide_id(id: u64) {
+    FORCED_ID.store(id, core::sync::atomic::Ordering::Release);
 }
 
-/// A wide layout's content id, never 0.
-fn content_id(w: &WideLayout) -> u64 {
-    use core::hash::{Hash, Hasher};
-    let mut h = IdHasher(0xcbf2_9ce4_8422_2325);
+/// A wide layout's content hash as (`id`, `check`): the halves of the code key's 128-bit hash over the derived `Hash`,
+/// the same for the same layout in every process of this binary.
+fn content_hash(w: &WideLayout) -> (u64, u64) {
+    use core::hash::Hash;
+    let mut h = gravity_abi::hash::Mix128::new();
     w.hash(&mut h);
-    h.finish() | 1
+    let key = h.key128();
+    match FORCED_ID.load(core::sync::atomic::Ordering::Acquire) {
+        0 => (key as u64, (key >> 64) as u64),
+        forced => (forced, (key >> 64) as u64),
+    }
 }
 
 fn by_id(id: u64) -> *const WideNode {
@@ -469,22 +469,30 @@ fn by_id(id: u64) -> *const WideNode {
     core::ptr::null()
 }
 
-/// The content id of the interned layout `w` (`intern_wide`'s answer); 0: it has none (a layout not interned, or one
-/// whose id another layout took first), and its user carries the address.
-pub fn wide_id(w: &'static WideLayout) -> u64 {
-    let id = content_id(w);
-    let n = by_id(id);
+/// The content hash of the interned layout `w` (`intern_wide`'s answer) when `wide_layout` answers `w` for it; `None`:
+/// a layout not interned, or one whose id another layout took first, and its user carries the address.
+pub fn wide_id(w: &'static WideLayout) -> Option<(u64, u64)> {
+    let n = by_id(content_hash(w).0);
     // SAFETY: `by_id` answers a linked node or null.
-    if !n.is_null() && core::ptr::eq(unsafe { &(*n).w }, w) { id } else { 0 }
+    let n = unsafe { n.as_ref() }?;
+    core::ptr::eq(&n.w, w).then_some((n.id, n.check))
 }
 
 gravity_abi::host! {
-    /// The address of the layout interned under content id `id` (`wide_id`), as a layout's fifth word. Emitted code names
-    /// a wide layout by this id, not by its address, which differs in every process: the code key and the persistent
-    /// image (gravity_backend `disk`) of a program over a wide layout are then the same after a restart. 0 for an id
-    /// nothing was interned under, which no lowering of this process emits.
-    pub fn wide_layout(id: u64) -> u64 {
-        by_id(id) as u64
+    /// The address of the layout interned under the content hash (`id`, `check`) (`wide_id`), as a layout's fifth word.
+    /// Emitted code names a wide layout by this hash, not by its address, which differs in every process: the code key
+    /// and the persistent image (gravity_backend `disk`) of a program over a wide layout are then the same after a
+    /// restart. Both halves are constants of the IR, so the code key holds 128 bits of the layout. When no layout of
+    /// exactly this hash holds `id` here the entry answers 0 with a panic parked, and its caller leaves with an error
+    /// before any reader takes the word: the lowering of this process emits a hash only for the layout that holds its
+    /// id, and no node is ever unlinked.
+    #[guard(0)]
+    pub fn wide_layout(id: u64, check: u64) -> u64 {
+        // SAFETY: `by_id` answers a linked node or null.
+        match unsafe { by_id(id).as_ref() } {
+            Some(n) if n.check == check => n as *const WideNode as u64,
+            _ => panic!("gravity: no wide record layout of content hash {check:016x}{id:016x} is interned"),
+        }
     }
 }
 
@@ -506,11 +514,12 @@ pub(crate) fn intern_wide(w: WideLayout) -> &'static WideLayout {
     let slots: &'static [SlotKind] = Box::leak(w.slots.to_vec().into_boxed_slice()); // alloc: Cold
     let slot_off: &'static [u32] = Box::leak(w.slot_off.to_vec().into_boxed_slice()); // alloc: Cold
     let w = WideLayout { keys, slots, slot_off, ..w };
-    let id = content_id(&w);
+    let (id, check) = content_hash(&w);
     let bucket = &WIDE_BY_ID[id as usize % WIDE_BUCKETS];
     let chain = bucket.load(core::sync::atomic::Ordering::Acquire) as *const WideNode;
+    // An id is its first layout's for the process's life: a second layout of the same id has none.
     let taken = !by_id(id).is_null();
-    let n: &'static WideNode = Box::leak(Box::new(WideNode { w, next: head.0, id: if taken { 0 } else { id }, chain })); // alloc: Cold
+    let n: &'static WideNode = Box::leak(Box::new(WideNode { w, next: head.0, id, check, chain })); // alloc: Cold
     head.0 = n;
     if !taken {
         bucket.store(n as *const WideNode as *mut WideNode, core::sync::atomic::Ordering::Release);
@@ -655,19 +664,22 @@ mod wide_id_tests {
         l
     }
 
-    /// An interned wide layout is found again by its content id, and another shape has another id.
+    /// An interned wide layout is found again by its content hash, and another shape has another hash.
     #[test]
-    fn an_interned_layout_is_read_by_its_content_id() {
+    fn an_interned_layout_is_read_by_its_content_hash() {
         let (a, b) = (wide(11), wide(13));
         let (wa, wb) = (gravity_abi::layout::unword(a.wide).unwrap(), gravity_abi::layout::unword(b.wide).unwrap());
-        let (ia, ib) = (wide_id(wa), wide_id(wb));
-        assert!(ia != 0 && ib != 0 && ia != ib);
-        assert_eq!(wide_layout(ia), wa as *const WideLayout as u64);
-        assert_eq!(wide_layout(ib), wb as *const WideLayout as u64);
-        // the same shape again is the same node, so the same id and address
+        let (ia, ib) = (wide_id(wa).unwrap(), wide_id(wb).unwrap());
+        assert!(ia.0 != ib.0 && ia.1 != ib.1);
+        assert_eq!(wide_layout(ia.0, ia.1), wa as *const WideLayout as u64);
+        assert_eq!(wide_layout(ib.0, ib.1), wb as *const WideLayout as u64);
+        // the same shape again is the same node, so the same hash and address
         let again = gravity_abi::layout::unword(wide(11).wide).unwrap();
-        assert!(core::ptr::eq(again, wa) && wide_id(again) == ia);
-        assert_eq!(content_id(wa), content_id(&WideLayout { keys: wa.keys, slots: wa.slots, slot_off: wa.slot_off, size: wa.size, sentinel_off: wa.sentinel_off, valid_off: wa.valid_off }), "the id is the content's, not the address's");
-        assert_eq!(wide_layout(0x1234_5678_9abc_def1), 0, "an id nothing was interned under");
+        assert!(core::ptr::eq(again, wa) && wide_id(again) == Some(ia));
+        assert_eq!(content_hash(wa), content_hash(&WideLayout { keys: wa.keys, slots: wa.slots, slot_off: wa.slot_off, size: wa.size, sentinel_off: wa.sentinel_off, valid_off: wa.valid_off }), "the hash is the content's, not the address's");
+        assert_eq!(wide_layout(0x1234_5678_9abc_def1, 0), 0, "an id nothing was interned under");
+        // an id whose layout is not the one the caller's hash names is never answered
+        assert_eq!(wide_layout(ia.0, ib.1), 0);
+        assert_eq!(wide_layout(ia.0, !ia.1), 0);
     }
 }

@@ -702,7 +702,7 @@ impl<'g, 'p> SourceMech for Emit<'g, 'p> {
     /// The fresh call's gather (the kernel's fresh test is the resume word, so it reads NONE around the call): the pairs'
     /// one accumulator record (count form) or every record of the table (pair form); a null state refuses.
     fn open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) -> Value {
-        let desc = crate::table::emit_group::desc(b, &self.layout, &[], 0);
+        let desc = crate::table::emit_group::desc(b, env, &self.layout, &[], 0);
         let mem = HostFlags { touches_memory: true, ..HostFlags::default() };
         if let Some(at) = self.at {
             let st = match self.form {

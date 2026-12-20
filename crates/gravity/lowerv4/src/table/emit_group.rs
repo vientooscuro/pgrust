@@ -81,21 +81,21 @@ pub(crate) fn record_of(b: &mut FunctionBuilder<'_>, env: &Env, naggs: usize) ->
 /// An emit descriptor (host_abi.rs `DESC_*`) on the stack: the records' layout, the runs form and a top's sort words, and
 /// (M6-HOSTED SK_CMP) their comparator words, stored only when some word is an `SK_CMP` word (only such a word reads its
 /// own: a sort with none stores nothing more).
-pub(crate) fn desc(b: &mut FunctionBuilder<'_>, layout: &gravity_abi::breaker::RecordLayout, sort: &[u64], form: u64) -> Value {
-    desc_cmp(b, layout, sort, &[], form)
+pub(crate) fn desc(b: &mut FunctionBuilder<'_>, env: &Env, layout: &gravity_abi::breaker::RecordLayout, sort: &[u64], form: u64) -> Value {
+    desc_cmp(b, env, layout, sort, &[], form)
 }
 
 /// `desc` with the sort words' comparator words (`DESC_PROCS`). Past `DESC_MAX_SORT` sort words (W8-SETOP-WIDEKEYS; D2024:
 /// counted in sort words, not keys, since one key may take several) the sort words run on past `DESC_PROCS` and the
 /// comparator words follow them, their offset in the count word's high half (`DESC_PROCS_AT_SHIFT`); every other
 /// descriptor keeps its `DESC_BYTES`.
-fn desc_cmp(b: &mut FunctionBuilder<'_>, layout: &gravity_abi::breaker::RecordLayout, sort: &[u64], procs: &[u64], form: u64) -> Value {
+fn desc_cmp(b: &mut FunctionBuilder<'_>, env: &Env, layout: &gravity_abi::breaker::RecordLayout, sort: &[u64], procs: &[u64], form: u64) -> Value {
     let wide = sort.len() > DESC_MAX_SORT;
     let procs_at = if wide { DESC_SORT + 8 * sort.len() } else { DESC_PROCS };
     let slot = b.declare_stack_slot(if wide { (procs_at + 8 * sort.len()) as u32 } else { DESC_BYTES }, 8);
     let d = b.stack_addr(slot);
     for i in 0..gravity_abi::breaker::LAYOUT_WORDS {
-        let v = crate::table::size::layout_word(b, layout, i);
+        let v = crate::table::size::layout_word(b, env, layout, i);
         b.store(d, (DESC_LAYOUT + 8 * i) as i32, v);
     }
     let form = b.iconst(Type::I64, form as i64);
@@ -983,13 +983,13 @@ impl<'g, 'p> Emit<'g, 'p> {
     }
 
     /// The emit descriptor (host_abi.rs `DESC_*`) on the stack: the record's layout, the runs form, the top's sort words.
-    fn desc(&self, b: &mut FunctionBuilder<'_>) -> Value {
+    fn desc(&self, b: &mut FunctionBuilder<'_>, env: &Env) -> Value {
         let (sort, form) = self.sort.as_ref().map_or((&[][..], 0), |(w, f, _)| (&w[..], *f));
         // EXPLAIN ANALYZE: a cut emit hands on fewer records than the group has (PostgreSQL's Sort reads every one)
         if (form & 0xffff_ffff) >> FORM_BOUND_SHIFT != 0 {
             crate::frame::instr::partial();
         }
-        desc_cmp(b, &self.rec.layout, sort, &self.procs, form)
+        desc_cmp(b, env, &self.rec.layout, sort, &self.procs, form)
     }
 
     fn gather(&self, b: &mut FunctionBuilder<'_>) -> HostFn {
@@ -1058,7 +1058,7 @@ impl<'g, 'p> Emit<'g, 'p> {
         let left = b.int_bin(IntBinOp::Sub, all, cursor);
         b.store(st, ES_PTRS, rest);
         b.store(st, ES_KEPT, left);
-        let desc = self.desc(b);
+        let desc = self.desc(b, env);
         // the bound field holds `count + 1`; past its width every remaining record is ordered (0: no bound). A top WITH TIES
         // orders the next `count` here like a HAVING top (`FORM_TIES` off: the call answers 0)
         let form = self.sort.as_ref().map_or(0, |(_, f, _)| *f) & !((FORM_BOUND_MAX + 1) << FORM_BOUND_SHIFT | FORM_TIES);
@@ -1220,8 +1220,8 @@ impl<'g, 'p> SourceMech for Emit<'g, 'p> {
     fn open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) -> Value {
         // D3024 (b), sorted: a merging drain's descriptor is its top's (the drain sorts nothing itself)
         let desc = match &self.merge {
-            Some(r) => desc(b, &self.rec.layout, r.words, r.form),
-            None => self.desc(b),
+            Some(r) => desc(b, env, &self.rec.layout, r.words, r.form),
+            None => self.desc(b, env),
         };
         // D3336 (A1a): a K-cut drain's claim: the records it reads and the object it fills (none: no merge, no record); its
         // exit block made first (any other emit's blocks as before)
@@ -1362,7 +1362,7 @@ impl<'g, 'p> Emit<'g, 'p> {
         let at_end = b.icmp(IntCond::Sge, cursor, kept);
         b.cond_br(at_end, (l_more, &[]), (l_win, &[]));
         b.switch_to(l_more);
-        let desc = self.desc(b);
+        let desc = self.desc(b, env);
         let next = b.declare_host_once("agg_gather_next", &[Type::Ptr, Type::Ptr], Some(Type::I64), agg_gather_next as *const () as usize, HostFlags { touches_memory: true, ..HostFlags::default() });
         let r = b.call_host(next, &[env.ctx, desc], Some(Type::I64)).expect("agg_gather_next returns its state");
         let (none, failed) = (b.icmp(IntCond::Sle, r, env.zero), b.icmp(IntCond::Slt, r, env.zero));

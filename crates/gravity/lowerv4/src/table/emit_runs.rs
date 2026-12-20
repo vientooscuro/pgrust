@@ -72,7 +72,7 @@ pub(crate) fn part(b: &mut FunctionBuilder<'_>, env: &Env, r: &SortedRuns<'_>) {
     let at_end = b.icmp(IntCond::Eq, lo, end);
     b.cond_br(at_end, (l_part, &[]), (l_go, &[]));
     b.switch_to(l_part);
-    let desc = crate::table::emit_group::desc(b, &r.layout, r.words, r.form);
+    let desc = crate::table::emit_group::desc(b, env, &r.layout, r.words, r.form);
     let table = b.load(Type::Ptr, env.params, r.word as i32 * 8);
     let rc = match r.kcut {
         0 => {
