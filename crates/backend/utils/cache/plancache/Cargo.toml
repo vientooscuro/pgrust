@@ -50,6 +50,8 @@ ipc_seams = { path = "../../../storage/ipc/ipc_seams" }
 l2cache = { path = "../l2cache" }
 init_small = { path = "../../init/init_small" }
 memledger = { path = "../../../../_support/memledger" }
+# The journal's and the replay's counts, printed with the store's.
+warm_statements = { path = "../warm_statements" }
 # A transaction with an XID shares no function body.
 xact_seams = { path = "../../../access/transam/xact_seams" }
 

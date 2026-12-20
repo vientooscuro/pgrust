@@ -1,0 +1,668 @@
+//! The statements this server's clients ran, kept across a restart: after a
+//! start every process-wide statement cache is empty, and the first use of a
+//! statement pays its whole parse, analysis and plan. A journal per
+//! (database, role) in the data directory names the statements worth
+//! preparing before the first connection asks for them.
+//!
+//! A record holds a statement's text, its declared parameter types, the
+//! settings its session had that the server's configuration did not give, the
+//! session's settings fingerprint and a use count. Never an argument value.
+//! Nothing read back is trusted: the replay parses and analyzes every text
+//! again under the current catalog, and whatever it publishes passes the
+//! checks of any published statement. A damaged file loses its tail or is
+//! dropped, never reported.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+pub const DIR: &str = "pg_warm_statements";
+const MAGIC: &[u8; 8] = b"PGWSTMT1";
+pub const MAX_STATEMENTS: usize = 8192;
+pub const MAX_BYTES: usize = 64 << 20;
+const MAX_RECORD: usize = 4 << 20;
+const MAX_SETTINGS: usize = 256;
+pub const MAX_DECLARED: usize = 64;
+const QUEUE: usize = 1024;
+const FLUSH_EVERY: Duration = Duration::from_secs(5);
+
+pub type Settings = Arc<[(String, String)]>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Statement {
+    pub fingerprint: u64,
+    pub settings: Settings,
+    pub declared: Vec<u32>,
+    pub sql: String,
+    pub uses: u32,
+}
+
+impl Statement {
+    /// Everything but the use count.
+    pub fn key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.fingerprint.hash(&mut h);
+        self.settings.hash(&mut h);
+        self.declared.hash(&mut h);
+        self.sql.hash(&mut h);
+        h.finish()
+    }
+
+    fn same(&self, other: &Statement) -> bool {
+        self.fingerprint == other.fingerprint
+            && self.declared == other.declared
+            && self.sql == other.sql
+            && self.settings == other.settings
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub enum Warm {
+    /// A statement new to its journal was appended.
+    Recorded,
+    /// A journaled statement was used again.
+    Used,
+    /// The writer's queue was full.
+    Dropped,
+    Compacted,
+    /// A file or its tail failed its checks.
+    Corrupt,
+    /// A statement the replay could not prepare left its journal.
+    Forgotten,
+    /// The replay published a statement's source.
+    Replayed,
+    /// The replay found the statement published.
+    Present,
+    /// The replay's statement is not of the shared kind now.
+    Ineligible,
+    Failed,
+    /// The replay's session did not reach the recorded settings.
+    Mismatch,
+    /// The replay built a plan without arguments.
+    Planned,
+}
+
+const EVENTS: usize = Warm::Planned as usize + 1;
+const NAMES: [&str; EVENTS] = [
+    "recorded", "used", "dropped", "compacted", "corrupt", "forgotten", "replayed", "present", "ineligible",
+    "failed", "mismatch", "planned",
+];
+
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO: AtomicU64 = AtomicU64::new(0);
+static COUNTS: [AtomicU64; EVENTS] = [ZERO; EVENTS];
+
+pub fn note(event: Warm) {
+    COUNTS[event as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Process-wide counts since the server started.
+pub fn stats() -> [(&'static str, u64); EVENTS] {
+    core::array::from_fn(|i| (NAMES[i], COUNTS[i].load(Ordering::Relaxed)))
+}
+
+fn env_off(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("off") || v == "0"
+    })
+}
+
+/// PGRUST_WARM_STATEMENTS=off, or no shared statements at all (PGRUST_SHARED_STATEMENTS=off).
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !env_off("PGRUST_WARM_STATEMENTS") && !env_off("PGRUST_SHARED_STATEMENTS"))
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
+    }
+
+    fn text(&mut self) -> Option<String> {
+        let n = self.u32()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).ok()
+    }
+}
+
+fn put_text(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn crc(payload: &[u8]) -> u32 {
+    crc32c::fin_crc32c(crc32c::pg_comp_crc32c(0xFFFF_FFFF, payload))
+}
+
+/// One framed record: length, CRC32C, payload.
+fn encode(db: u32, role: u32, st: &Statement) -> Vec<u8> {
+    let mut out = vec![0u8; 8];
+    out.extend_from_slice(&db.to_le_bytes());
+    out.extend_from_slice(&role.to_le_bytes());
+    out.extend_from_slice(&st.uses.to_le_bytes());
+    out.extend_from_slice(&st.fingerprint.to_le_bytes());
+    out.extend_from_slice(&(st.settings.len() as u32).to_le_bytes());
+    for (name, value) in st.settings.iter() {
+        put_text(&mut out, name);
+        put_text(&mut out, value);
+    }
+    out.extend_from_slice(&(st.declared.len() as u32).to_le_bytes());
+    for oid in &st.declared {
+        out.extend_from_slice(&oid.to_le_bytes());
+    }
+    put_text(&mut out, &st.sql);
+    let len = (out.len() - 8) as u32;
+    let sum = crc(&out[8..]);
+    out[..4].copy_from_slice(&len.to_le_bytes());
+    out[4..8].copy_from_slice(&sum.to_le_bytes());
+    out
+}
+
+fn decode(payload: &[u8], db: u32, role: u32, last: Option<&Settings>) -> Option<Statement> {
+    let mut r = Reader(payload);
+    if r.u32()? != db || r.u32()? != role {
+        return None;
+    }
+    let uses = r.u32()?;
+    let fingerprint = r.u64()?;
+    let n = r.u32()? as usize;
+    if n > MAX_SETTINGS {
+        return None;
+    }
+    let mut settings = Vec::with_capacity(n);
+    for _ in 0..n {
+        settings.push((r.text()?, r.text()?));
+    }
+    let n = r.u32()? as usize;
+    if n > MAX_DECLARED {
+        return None;
+    }
+    let mut declared = Vec::with_capacity(n);
+    for _ in 0..n {
+        declared.push(r.u32()?);
+    }
+    let sql = r.text()?;
+    if !r.0.is_empty() || sql.is_empty() {
+        return None;
+    }
+    // Nearly every record of a file has its neighbour's settings.
+    let settings = match last {
+        Some(last) if last[..] == settings[..] => last.clone(),
+        _ => settings.into(),
+    };
+    Some(Statement { fingerprint, settings, declared, sql, uses })
+}
+
+/// The records of a file's image up to the first one that fails a check, and
+/// whether the whole image passed.
+pub fn parse(bytes: &[u8], db: u32, role: u32) -> (Vec<Statement>, bool) {
+    let mut found: Vec<Statement> = Vec::new();
+    let Some(mut rest) = bytes.strip_prefix(&MAGIC[..]) else { return (found, bytes.is_empty()) };
+    while !rest.is_empty() {
+        let mut head = Reader(rest);
+        let (Some(len), Some(sum)) = (head.u32(), head.u32()) else { return (found, false) };
+        let len = len as usize;
+        if len > MAX_RECORD || head.0.len() < len || crc(&head.0[..len]) != sum {
+            return (found, false);
+        }
+        let Some(st) = decode(&head.0[..len], db, role, found.last().map(|s| &s.settings)) else {
+            return (found, false);
+        };
+        found.push(st);
+        rest = &head.0[len..];
+    }
+    (found, true)
+}
+
+/// One record per statement with its uses added up, the most used first,
+/// within `max` statements and the size cap.
+pub fn compact(records: Vec<Statement>, max: usize) -> Vec<Statement> {
+    let mut by_key: HashMap<u64, usize> = HashMap::with_capacity(records.len());
+    let mut out: Vec<Statement> = Vec::with_capacity(records.len());
+    for st in records {
+        match by_key.get(&st.key()) {
+            Some(&i) if out[i].same(&st) => out[i].uses = out[i].uses.saturating_add(st.uses),
+            Some(_) => {}
+            None => {
+                by_key.insert(st.key(), out.len());
+                out.push(st);
+            }
+        }
+    }
+    // Stable: equally used statements keep the order they were first seen in.
+    out.sort_by(|a, b| b.uses.cmp(&a.uses));
+    out.truncate(max);
+    let mut bytes = MAGIC.len();
+    let fit = out.iter().take_while(|st| {
+        bytes += 64 + st.sql.len() + st.settings.iter().map(|(n, v)| n.len() + v.len() + 8).sum::<usize>();
+        bytes <= MAX_BYTES
+    });
+    let n = fit.count();
+    out.truncate(n);
+    out
+}
+
+pub fn file_name(db: u32, role: u32) -> String {
+    format!("{db}.{role}")
+}
+
+fn private(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+    options
+}
+
+/// Written beside its name and renamed over it: a reader sees a whole file or the old one.
+fn write_file(dir: &Path, db: u32, role: u32, records: &[Statement]) -> std::io::Result<u64> {
+    let to = dir.join(file_name(db, role));
+    let tmp = dir.join(format!("{}.tmp", file_name(db, role)));
+    let mut image = MAGIC.to_vec();
+    for st in records {
+        image.extend_from_slice(&encode(db, role, st));
+    }
+    let written = (|| {
+        let mut f = private(std::fs::OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp)?;
+        f.write_all(&image)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &to)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| image.len() as u64)
+}
+
+fn read_file(dir: &Path, db: u32, role: u32) -> (Vec<Statement>, bool) {
+    match std::fs::read(dir.join(file_name(db, role))) {
+        Ok(bytes) => {
+            let (records, clean) = parse(&bytes, db, role);
+            if !clean {
+                note(Warm::Corrupt);
+            }
+            (records, clean)
+        }
+        Err(_) => (Vec::new(), true),
+    }
+}
+
+/// A journal's statements, the most used first. Empty for a missing or unreadable file.
+pub fn load(data_dir: &str, db: u32, role: u32) -> Vec<Statement> {
+    compact(read_file(&Path::new(data_dir).join(DIR), db, role).0, MAX_STATEMENTS)
+}
+
+/// The (database, role) of every journal in the data directory, the largest file first.
+pub fn journals(data_dir: &str) -> Vec<(u32, u32)> {
+    let Ok(entries) = std::fs::read_dir(Path::new(data_dir).join(DIR)) else { return Vec::new() };
+    let mut found: Vec<(u64, u32, u32)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let (db, role) = name.to_str()?.split_once('.')?;
+            Some((e.metadata().ok()?.len(), db.parse().ok()?, role.parse().ok()?))
+        })
+        .collect();
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    found.into_iter().map(|(_, db, role)| (db, role)).collect()
+}
+
+#[derive(Default)]
+struct FileState {
+    // Uses since the file was last written, by statement key.
+    known: HashMap<u64, u32>,
+    bytes: u64,
+    dirty: bool,
+}
+
+/// The files of one data directory as their single writer sees them.
+pub struct Journal {
+    dir: PathBuf,
+    files: HashMap<(u32, u32), FileState>,
+}
+
+impl Journal {
+    pub fn new(data_dir: &str) -> Journal {
+        Journal { dir: Path::new(data_dir).join(DIR), files: HashMap::new() }
+    }
+
+    // What the file holds plus the uses seen since, written back whole.
+    fn rewrite(&mut self, db: u32, role: u32, drop_keys: &[u64], max: usize) {
+        let (mut records, _) = read_file(&self.dir, db, role);
+        let state = self.files.entry((db, role)).or_default();
+        records.retain(|st| !drop_keys.contains(&st.key()));
+        for st in &mut records {
+            st.uses = st.uses.saturating_add(state.known.get(&st.key()).copied().unwrap_or(0));
+        }
+        let records = compact(records, max);
+        state.known = records.iter().map(|st| (st.key(), 0)).collect();
+        state.dirty = false;
+        match write_file(&self.dir, db, role, &records) {
+            Ok(bytes) => {
+                state.bytes = bytes;
+                note(Warm::Compacted);
+            }
+            // An unwritable directory: say nothing, try again with the next statement.
+            Err(_) => {
+                self.files.remove(&(db, role));
+            }
+        }
+    }
+
+    fn open(&mut self, db: u32, role: u32) {
+        if self.files.contains_key(&(db, role)) {
+            return;
+        }
+        #[cfg(unix)]
+        let made = std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+            .create(&self.dir);
+        #[cfg(not(unix))]
+        let made = std::fs::create_dir_all(&self.dir);
+        if made.is_err() {
+            return;
+        }
+        let (records, clean) = read_file(&self.dir, db, role);
+        if !clean || records.len() > MAX_STATEMENTS {
+            self.rewrite(db, role, &[], MAX_STATEMENTS);
+            return;
+        }
+        let bytes = std::fs::metadata(self.dir.join(file_name(db, role))).map_or(0, |m| m.len());
+        let known = records.iter().map(|st| (st.key(), 0)).collect();
+        self.files.insert((db, role), FileState { known, bytes, dirty: false });
+    }
+
+    /// A client used `st` once.
+    pub fn used(&mut self, db: u32, role: u32, st: &Statement) {
+        self.open(db, role);
+        let key = st.key();
+        let Some(state) = self.files.get_mut(&(db, role)) else { return };
+        if let Some(pending) = state.known.get_mut(&key) {
+            *pending = pending.saturating_add(1);
+            state.dirty = true;
+            note(Warm::Used);
+            return;
+        }
+        let frame = encode(db, role, &Statement { uses: 1, ..st.clone() });
+        if frame.len() > MAX_RECORD {
+            return;
+        }
+        if state.known.len() >= MAX_STATEMENTS || state.bytes as usize + frame.len() > MAX_BYTES {
+            // Room for the statements that come next: the least used go.
+            self.rewrite(db, role, &[], MAX_STATEMENTS - MAX_STATEMENTS / 8);
+        }
+        let Some(state) = self.files.get_mut(&(db, role)) else { return };
+        if state.bytes as usize + frame.len() > MAX_BYTES {
+            return;
+        }
+        let path = self.dir.join(file_name(db, role));
+        let appended = (|| {
+            let mut f = private(std::fs::OpenOptions::new().append(true).create(true)).open(&path)?;
+            if state.bytes == 0 {
+                f.write_all(MAGIC)?;
+                state.bytes = MAGIC.len() as u64;
+            }
+            f.write_all(&frame)
+        })();
+        if appended.is_ok() {
+            state.bytes += frame.len() as u64;
+            state.known.insert(key, 0);
+            note(Warm::Recorded);
+        } else {
+            self.files.remove(&(db, role));
+        }
+    }
+
+    /// The statements of these keys leave the journal.
+    pub fn forget(&mut self, db: u32, role: u32, keys: &[u64]) {
+        self.open(db, role);
+        if self.files.contains_key(&(db, role)) {
+            self.rewrite(db, role, keys, MAX_STATEMENTS);
+            for _ in keys {
+                note(Warm::Forgotten);
+            }
+        }
+    }
+
+    /// Write the use counts gathered since the last write.
+    pub fn flush(&mut self) {
+        let dirty: Vec<(u32, u32)> = self.files.iter().filter(|(_, s)| s.dirty).map(|(&k, _)| k).collect();
+        for (db, role) in dirty {
+            self.rewrite(db, role, &[], MAX_STATEMENTS);
+        }
+    }
+}
+
+enum Msg {
+    Used(u32, u32, Statement),
+    Forget(u32, u32, Vec<u64>),
+}
+
+// One writer per process, started by the first statement: backends hand over
+// what they ran and never wait for the disk.
+fn writer(data_dir: &str) -> Option<&'static SyncSender<Msg>> {
+    static WRITER: OnceLock<Option<SyncSender<Msg>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (tx, rx) = sync_channel::<Msg>(QUEUE);
+            let mut journal = Journal::new(data_dir);
+            std::thread::Builder::new()
+                .name("warm-statements".into())
+                .spawn(move || loop {
+                    match rx.recv_timeout(FLUSH_EVERY) {
+                        Ok(Msg::Used(db, role, st)) => journal.used(db, role, &st),
+                        Ok(Msg::Forget(db, role, keys)) => journal.forget(db, role, &keys),
+                        Err(RecvTimeoutError::Timeout) => journal.flush(),
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn send(data_dir: &str, msg: Msg) {
+    if !enabled() {
+        return;
+    }
+    let Some(tx) = writer(data_dir) else { return };
+    if let Err(TrySendError::Full(_)) = tx.try_send(msg) {
+        note(Warm::Dropped);
+    }
+}
+
+/// A client of (`db`, `role`) ran `st`. Returns at once.
+pub fn used(data_dir: &str, db: u32, role: u32, st: Statement) {
+    send(data_dir, Msg::Used(db, role, st));
+}
+
+/// The replay could not prepare the statements of `keys`.
+pub fn forget(data_dir: &str, db: u32, role: u32, keys: Vec<u64>) {
+    if !keys.is_empty() {
+        send(data_dir, Msg::Forget(db, role, keys));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("warm-statements-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.to_str().unwrap().to_owned()
+    }
+
+    fn statement(sql: &str, uses: u32) -> Statement {
+        Statement {
+            fingerprint: 0x1234_5678_9abc_def0,
+            settings: vec![("application_name".to_owned(), "app".to_owned())].into(),
+            declared: vec![23, 25],
+            sql: sql.to_owned(),
+            uses,
+        }
+    }
+
+    fn image(records: &[Statement]) -> Vec<u8> {
+        let mut image = MAGIC.to_vec();
+        for st in records {
+            image.extend_from_slice(&encode(5, 10, st));
+        }
+        image
+    }
+
+    #[test]
+    fn a_record_round_trips_and_belongs_to_its_file() {
+        let records = [statement("select $1", 3), statement("select $1, $2", 1)];
+        let bytes = image(&records);
+        assert_eq!(parse(&bytes, 5, 10), (records.to_vec(), true));
+        // Another database's or role's file under this name is not read.
+        assert_eq!(parse(&bytes, 6, 10), (Vec::new(), false));
+        assert_eq!(parse(&bytes, 5, 11), (Vec::new(), false));
+        assert_eq!(parse(&[], 5, 10), (Vec::new(), true));
+        assert_eq!(parse(b"not a journal", 5, 10), (Vec::new(), false));
+    }
+
+    #[test]
+    fn a_truncated_file_keeps_its_whole_records() {
+        let records = [statement("select 1", 1), statement("select 2", 1), statement("select 3", 1)];
+        let bytes = image(&records);
+        let two = image(&records[..2]).len();
+        for cut in [two + 1, two + 7, two + 8, bytes.len() - 1] {
+            assert_eq!(parse(&bytes[..cut], 5, 10), (records[..2].to_vec(), false), "cut at {cut}");
+        }
+        assert_eq!(parse(&bytes[..two], 5, 10), (records[..2].to_vec(), true));
+        assert_eq!(parse(&bytes[..4], 5, 10), (Vec::new(), false));
+    }
+
+    #[test]
+    fn a_failed_checksum_drops_the_record_and_what_follows() {
+        let records = [statement("select 1", 1), statement("select 2", 1), statement("select 3", 1)];
+        let mut bytes = image(&records);
+        let one = image(&records[..1]).len();
+        // Inside the second record's text.
+        let at = one + encode(5, 10, &records[1]).len() - 2;
+        bytes[at] ^= 0x40;
+        assert_eq!(parse(&bytes, 5, 10), (records[..1].to_vec(), false));
+        // A length that reaches past the file.
+        let mut bytes = image(&records);
+        bytes[one..one + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse(&bytes, 5, 10), (records[..1].to_vec(), false));
+    }
+
+    #[test]
+    fn compaction_adds_uses_orders_and_caps() {
+        let mut other = statement("select 1", 4);
+        other.declared = vec![23];
+        let records = vec![statement("select 1", 1), statement("select 2", 5), statement("select 1", 2), other.clone()];
+        let out = compact(records.clone(), MAX_STATEMENTS);
+        assert_eq!(out, vec![statement("select 2", 5), other.clone(), statement("select 1", 3)]);
+        assert_eq!(compact(records, 2), vec![statement("select 2", 5), other]);
+        let wide = "x".repeat(1 << 20);
+        let many: Vec<Statement> = (0..80).map(|i| statement(&format!("select {i} -- {wide}"), 80 - i)).collect();
+        let kept = compact(many, MAX_STATEMENTS);
+        assert!(kept.len() < 64 && kept.len() > 56, "{} statements of 1 MiB under the size cap", kept.len());
+        assert_eq!(kept[0].uses, 80);
+    }
+
+    #[test]
+    fn the_writer_appends_counts_and_forgets() {
+        let data = scratch("writer");
+        let mut journal = Journal::new(&data);
+        let (a, b) = (statement("select a", 0), statement("select b", 0));
+        journal.used(5, 10, &a);
+        journal.used(5, 10, &b);
+        journal.used(5, 10, &b);
+        journal.used(7, 10, &a);
+        // New statements are on disk at once, repeated uses after a flush.
+        assert_eq!(load(&data, 5, 10), vec![statement("select a", 1), statement("select b", 1)]);
+        journal.flush();
+        assert_eq!(load(&data, 5, 10), vec![statement("select b", 2), statement("select a", 1)]);
+        assert_eq!(load(&data, 7, 10), vec![statement("select a", 1)]);
+        let mut found = journals(&data);
+        found.sort_unstable();
+        assert_eq!(found, vec![(5, 10), (7, 10)]);
+
+        // Another process start: the file's statements are known again.
+        let mut journal = Journal::new(&data);
+        journal.used(5, 10, &a);
+        journal.forget(5, 10, &[b.key()]);
+        assert_eq!(load(&data, 5, 10), vec![statement("select a", 2)]);
+        journal.used(5, 10, &b);
+        assert_eq!(load(&data, 5, 10), vec![statement("select a", 2), statement("select b", 1)]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(Path::new(&data).join(DIR).join("5.10")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_writer_repairs_a_damaged_file_and_survives_garbage() {
+        let data = scratch("damage");
+        let mut journal = Journal::new(&data);
+        let (a, b, c) = (statement("select a", 0), statement("select b", 0), statement("select c", 0));
+        journal.used(5, 10, &a);
+        journal.used(5, 10, &b);
+        let path = Path::new(&data).join(DIR).join("5.10");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let n = bytes.len();
+        bytes[n - 1] ^= 1;
+        bytes.extend_from_slice(b"tail");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(load(&data, 5, 10), vec![statement("select a", 1)]);
+
+        let mut journal = Journal::new(&data);
+        journal.used(5, 10, &c);
+        // The damaged tail went before the append, so the new record is readable.
+        assert_eq!(load(&data, 5, 10), vec![statement("select a", 1), statement("select c", 1)]);
+        journal.used(5, 10, &b);
+        assert_eq!(load(&data, 5, 10).len(), 3);
+
+        std::fs::write(&path, b"garbage of no known kind").unwrap();
+        assert!(load(&data, 5, 10).is_empty());
+        let mut journal = Journal::new(&data);
+        journal.used(5, 10, &a);
+        assert_eq!(load(&data, 5, 10), vec![statement("select a", 1)]);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_full_journal_makes_room_for_new_statements() {
+        let data = scratch("full");
+        let mut journal = Journal::new(&data);
+        for i in 0..MAX_STATEMENTS {
+            journal.used(5, 10, &statement(&format!("select {i}"), 0));
+        }
+        journal.used(5, 10, &statement("select 0", 0));
+        journal.used(5, 10, &statement("select new", 0));
+        let kept = load(&data, 5, 10);
+        assert_eq!(kept.len(), MAX_STATEMENTS - MAX_STATEMENTS / 8 + 1);
+        assert_eq!(kept[0], statement("select 0", 2), "the used statement stayed");
+        assert!(kept.iter().any(|st| st.sql == "select new"));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}

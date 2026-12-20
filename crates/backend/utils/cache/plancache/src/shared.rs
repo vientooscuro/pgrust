@@ -196,6 +196,14 @@ pub(super) fn log_at_exit() {
     if let Some(store) = store() {
         line.push_str(&format!(" store_bytes={}", store.bytes.load(Ordering::Relaxed)));
     }
+    // The journal and its replay count for the process, not for this backend.
+    let warm = warm_statements::stats();
+    if warm.iter().any(|&(_, n)| n != 0) {
+        line.push_str(" warm");
+        for (name, n) in warm {
+            line.push_str(&format!(" {name}={n}"));
+        }
+    }
     // The error machinery may already be gone at backend exit.
     eprintln!("{line}");
 }
@@ -282,6 +290,11 @@ pub struct SharedProbe {
 impl SharedProbe {
     pub fn moves(&self) -> u64 {
         self.moves
+    }
+
+    /// The settings fingerprint of the probe's session.
+    pub fn settings(&self) -> u64 {
+        self.env.settings
     }
 
     /// This backend's view has not moved since the probe was taken.

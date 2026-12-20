@@ -15901,6 +15901,7 @@ dependencies = [
  "types_storage",
  "types_tuple",
  "utility_seams",
+ "warm_statements",
  "xact_seams",
 ]
 
@@ -16516,6 +16517,7 @@ dependencies = [
  "waitevent",
  "waitevent_seams",
  "walsender_seams",
+ "warm_statements",
  "xact",
  "xloginsert_seams",
 ]
@@ -24078,6 +24080,13 @@ dependencies = [
  "types_startup",
  "types_storage",
  "waitevent_seams",
+]
+
+[[package]]
+name = "warm_statements"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
 ]
 
 [[package]]

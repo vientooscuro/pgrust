@@ -72,6 +72,7 @@ guc_file = { path = "../../utils/misc/guc_file" }
 guc_tables = { path = "../../utils/misc/guc_tables" }
 pgstat = { path = "../../utils/activity/pgstat" }
 plancache = { path = "../../utils/cache/plancache" }
+warm_statements = { path = "../../utils/cache/warm_statements" }
 parse_oper = { path = "../../parser/parse_oper" }
 memruntime = { path = "../../postmaster/memruntime" }
 catcache = { path = "../../utils/cache/catcache" }

@@ -489,6 +489,7 @@ members = [
     "crates/backend/storage/ipc/ipc_portal_seams",
     "crates/backend/utils/cache/plancache_portal_seams",
     "crates/backend/utils/cache/plancache",
+    "crates/backend/utils/cache/warm_statements",
     "crates/backend/nodes/nodes_core",
     "crates/backend/nodes/params",
     "crates/backend/nodes/copyfuncs",
