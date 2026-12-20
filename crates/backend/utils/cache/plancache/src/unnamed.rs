@@ -197,7 +197,7 @@ fn previous_lookup(h: CachedPlanSourceHandle) -> Option<Lookup> {
 /// agree. A skewed first key can bias the estimate in either direction.
 fn try_lookup(h: CachedPlanSourceHandle, previous: Lookup) -> PgResult<Option<CachedPlanHandle>> {
     ReleaseGenericPlan(h);
-    let trial = BuildCachedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL)?;
+    let trial = build_generic_plan(h, QueryEnvHandle::NULL)?;
     let accepted = with_cache(|pc| {
         let p = plan_mut(pc, trial);
         p.refcount += 1; // The caller's pin, released below on rejection.
@@ -306,7 +306,11 @@ fn bound_plan(
         }
     }
     ReleaseGenericPlan(h);
-    let plan = BuildCachedPlan(h, params, QueryEnvHandle::NULL)?;
+    // A statement of a function body: another backend's plan for these very arguments.
+    let plan = match shared::published_plan(h, Some(&key))? {
+        Some(plan) => plan,
+        None => BuildCachedPlan(h, params, QueryEnvHandle::NULL)?,
+    };
     with_cache(|pc| {
         let p = plan_mut(pc, plan);
         p.refcount += 2; // One for the source and one for the new portal.

@@ -1363,7 +1363,10 @@ fn function_lookup_key_width_boundary() {
 
 // Process-wide statements (shared.rs). The generations are the process's, so
 // these tests take turns.
-use super::shared::test_support::{entry_bytes, lazy_counts, one_root_bytes, published_split, TestStore, SERIAL};
+use super::shared::test_support::{
+    body_literal_is_sessions, entry_bytes, lazy_counts, one_root_bytes, published_split, raw_names_the_clock, TestStore,
+    SERIAL,
+};
 
 fn shared_source(sql: &str) -> CachedPlanSourceHandle {
     let raw = select_raw(test_mcx());
@@ -1831,4 +1834,261 @@ fn lazy_source_invalidated_before_its_first_read_is_analyzed_again() {
     for s in [h3, h2, h] {
         DropCachedPlan(s);
     }
+}
+
+// Statements of SQL function bodies (shared.rs). Their entries live in the
+// process's own store: every test names its own function.
+const BODY_OPTIONS: i32 = types_portal::CURSOR_OPT_PARALLEL_OK | types_portal::CURSOR_OPT_NO_SCROLL;
+
+fn function_probe(scope: &[u8]) -> SharedProbe {
+    SharedFunctionProbe(test_mcx(), scope).unwrap().expect("the store is open to this thread")
+}
+
+fn own_hooks(h: CachedPlanSourceHandle, probe: &SharedProbe) {
+    SetCachedPlanReanalyze(h, stub_reanalyze, 7);
+    SetCachedPlanPostRewrite(h, stub_post_rewrite, 3);
+    LinkSharedFunction(h, probe);
+    SaveCachedPlan(h).unwrap();
+}
+
+fn function_source(sql: &str, argtypes: &[Oid], probe: &SharedProbe) -> CachedPlanSourceHandle {
+    let raw = select_raw(test_mcx());
+    let h = CreateCachedPlan(Some(&raw), sql, CommandTag::SELECT).unwrap();
+    let m = SourceQueryMcx(h);
+    let mut list = PgVec::new_in(m);
+    let mut q = select_query(m, true);
+    q.hasSubLinks = sql == LOOKUP_SQL;
+    list.push(q);
+    CompleteCachedPlan(h, list, argtypes, BODY_OPTIONS, false).unwrap();
+    own_hooks(h, probe);
+    h
+}
+
+fn adopt_function(probe: &SharedProbe, sql: &str, argtypes: &[Oid]) -> (CachedPlanSourceHandle, Vec<SharedStatement>) {
+    let found = SharedStatementCandidates(probe, sql, argtypes);
+    let h = AdoptCachedPlan(&found[0], probe.moves()).unwrap().expect("adopted");
+    own_hooks(h, probe);
+    (h, found)
+}
+
+// On another thread, as another backend: build the statement, take its plan
+// without arguments and publish both.
+fn publish_generic(sql: &'static str, scope: &'static [u8], word: u32) {
+    std::thread::spawn(move || {
+        install();
+        InitPlanCache().unwrap();
+        push_snapshot();
+        let probe = function_probe(scope);
+        let h = function_source(sql, &[], &probe);
+        let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(false));
+        assert_eq!(ShareFunctionPlan(h, plan, &probe, word), SharedEvent::FunctionPublished);
+        assert_eq!(ShareFunctionPlan(h, plan, &probe, word), SharedEvent::Duplicate, "published once");
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn function_body_statement_is_adopted_with_its_generic_plan() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body generic", b"fn generic 0");
+    publish_generic(sql, scope, 1);
+
+    assert!(SharedStatementCandidates(&open_probe(), sql, &[]).is_empty(), "not a top-level statement");
+    assert!(SharedStatementCandidates(&function_probe(b"fn generic 1"), sql, &[]).is_empty(), "another statement of the body");
+    assert!(SharedStatementCandidates(&function_probe(scope), sql, &[INT4OID]).is_empty(), "other argument types");
+
+    let probe = function_probe(scope);
+    let planned = PLANNER_CALLS.with(Cell::get);
+    let reanalyzed = REANALYZE_CALLS.with(Cell::get);
+    let lazy = lazy_counts();
+    let (h, found) = adopt_function(&probe, sql, &[]);
+    assert_eq!(found[0].word(), 1);
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert!(CachedPlanIsSourceGeneric(plan));
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned, "the plan is the other backend's");
+    assert_eq!(CachedPlanCounts(h), (1, 0));
+    assert_eq!(WithCachedPlanQueryList(h, |list| list.len()), 1);
+    assert_eq!((lazy_counts().0 - lazy.0, lazy_counts().1 - lazy.1), (1, 0), "no tree was copied");
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 1), SharedEvent::Ineligible, "a source that copied no tree publishes none");
+    ReleaseCachedPlan(plan);
+    // The slot's plan serves the next call as any generic plan does.
+    let again = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(again, plan);
+    ReleaseCachedPlan(again);
+
+    // A committed change to the relation the body reads, then its message.
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    PlanCacheRelCallback(datum::Datum::from_oid(types_core::InvalidOid), TEST_RELID);
+    assert!(!CachedPlanIsValid(h));
+    let rebuilt = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(REANALYZE_CALLS.with(Cell::get), reanalyzed + 1, "through this backend's own hook");
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned + 1, "the dead entry's plan is not copied");
+    assert!(SharedStatementCandidates(&function_probe(scope), sql, &[]).is_empty());
+    ReleaseCachedPlan(rebuilt);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn function_body_dies_with_its_pg_proc_generation() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body replaced", b"fn replaced 0");
+    publish_generic(sql, scope, 0);
+    let probe = function_probe(scope);
+    let (h, _) = adopt_function(&probe, sql, &[]);
+    // CREATE OR REPLACE FUNCTION committed elsewhere; its message is not processed here yet.
+    let planned = PLANNER_CALLS.with(Cell::get);
+    l2cache::bump(l2cache::Domain::Cat(PROCOID));
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned + 1);
+    assert!(SharedStatementCandidates(&function_probe(scope), sql, &[]).is_empty());
+    // Analyzed before the view moved: this backend's copy is never published.
+    assert!(!probe.current());
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::Moved);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn function_body_bound_plan_and_lookup_trial_are_copied() {
+    let _serial = shared_setup();
+    let scope: &'static [u8] = b"fn lookup 0";
+    std::thread::spawn(move || {
+        install();
+        InitPlanCache().unwrap();
+        push_snapshot();
+        let probe = function_probe(scope);
+        let h = function_source(LOOKUP_SQL, &[INT4OID], &probe);
+        for key in [1, 2] {
+            with_int_param(key, |params| {
+                let plan = GetFunctionPlan(h, params).unwrap();
+                assert_eq!(CachedPlanSlotBound(h, plan), Some(key == 1));
+                assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+                ReleaseCachedPlan(plan);
+            });
+        }
+        // A top-level statement is not published through a function's probe, nor a body as a statement.
+        assert!(!ShareCachedPlan(h, with_source(h, |s| s.gplan.unwrap()), &open_probe(), &[INT4OID]));
+        DropCachedPlan(h);
+    })
+    .join()
+    .unwrap();
+
+    let probe = function_probe(scope);
+    let planned = PLANNER_CALLS.with(Cell::get);
+    let (h, found) = adopt_function(&probe, LOOKUP_SQL, &[INT4OID]);
+    assert_eq!(found.len(), 2, "the first call's plan and the plan without arguments");
+    with_int_param(1, |params| {
+        let plan = GetFunctionPlan(h, params).unwrap();
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(true));
+        assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::Ineligible, "nothing here is this backend's");
+        ReleaseCachedPlan(plan);
+    });
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned, "the first call's plan is the one bound to 1");
+    assert_eq!(CachedPlanCounts(h), (0, 1));
+    // A changed argument: the trial plan without arguments is the published one.
+    let next = lookup_call(h, 2, 1);
+    assert_eq!(next, (next.0, true, true));
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned, "nothing was planned here");
+    assert_eq!(lookup_call(h, 3, 1), next);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn function_body_keeps_its_generic_plan_beside_two_bindings() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body bindings", b"fn bindings 0");
+    let probe = function_probe(scope);
+    let h = function_source(sql, &[INT4OID], &probe);
+    let generic = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(ShareFunctionPlan(h, generic, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(generic);
+    for key in [1, 2, 3] {
+        let (plan, _) = bound(h, key);
+        assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+        ReleaseCachedPlan(plan);
+    }
+    // A binding that is published is copied, one that was displaced is planned.
+    let planned = PLANNER_CALLS.with(Cell::get);
+    for (key, built) in [(2, 0), (1, 1)] {
+        let (plan, hit) = bound(h, key);
+        assert!(!hit);
+        assert_eq!(PLANNER_CALLS.with(Cell::get) - planned, built, "{key}");
+        ReleaseCachedPlan(plan);
+    }
+    assert_eq!(SharedStatementCandidates(&function_probe(scope), sql, &[INT4OID]).len(), 3);
+    // A plan built under other settings than the statement's is not this environment's plan.
+    let generic = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(CachedPlanSlotBound(h, generic), Some(false));
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    let fresh = function_probe(scope);
+    assert!(SharedStatementCandidates(&fresh, sql, &[INT4OID]).is_empty(), "the dead entries are gone");
+    let count = |name| SharedStatementStats().iter().find(|(n, _)| *n == name).unwrap().1;
+    let refused = count("ineligible");
+    with_plan(generic, |p| p.settings ^= 1);
+    assert_eq!(ShareFunctionPlan(h, generic, &fresh, 0), SharedEvent::Ineligible);
+    assert_eq!(count("ineligible"), refused + 1);
+    with_plan(generic, |p| p.settings ^= 1);
+    assert_eq!(ShareFunctionPlan(h, generic, &fresh, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(generic);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn function_body_literals_that_read_the_session_stay_private() {
+    use types_nodes::rawnodes::{A_Const, ResTarget, ValUnion};
+    let m = test_mcx();
+    let raw_with = |literal: &'static str| {
+        let val = Node::mk(m, A_Const { val: Some(ValUnion::String(types_nodes::node_tree::String { sval: literal })), location: -1 }).unwrap();
+        let target = Node::mk(m, ResTarget { val: Some(val), ..ResTarget::default() }).unwrap();
+        let mut stmt = SelectStmt::default();
+        stmt.targetList.lappend(m, target).unwrap();
+        RawStmt { stmt: Some(Node::mk(m, stmt).unwrap()), stmt_location: 0, stmt_len: 0 }
+    };
+    assert!(!raw_names_the_clock(&raw_with("2024-01-01 00:00:00+00")));
+    assert!(!raw_names_the_clock(&raw_with("infinity")));
+    for literal in ["now", "Today", " TOMORROW ", "yesterday allballs", "known"] {
+        assert!(raw_names_the_clock(&raw_with(literal)), "{literal}");
+    }
+
+    let with_const = |consttype: Oid| {
+        let mut q = select_query(m, false);
+        let tle = q.targetList.nth(0).as_target_entry().unwrap();
+        let konst = Node::mk(m, Const { consttype, ..*tle.expr.as_const().unwrap() }).unwrap();
+        let entry = TargetEntry {
+            expr: konst,
+            resno: 1,
+            resname: None,
+            ressortgroupref: 0,
+            resorigtbl: types_core::InvalidOid,
+            resorigcol: 0,
+            resjunk: false,
+        };
+        let mut list = types_nodes::list::NodeList::nil();
+        list.lappend(m, Node::mk(m, entry).unwrap()).unwrap();
+        q.targetList = list;
+        q
+    };
+    use types_core::{DATEOID, TIMEOID, TIMESTAMPTZOID};
+    for (consttype, clock_free, sessions) in [
+        (INT4OID, false, false),
+        (types_core::catalog::UNKNOWNOID, false, false),
+        (types_core::catalog::TEXTARRAYOID, false, false),
+        (TIMESTAMPTZOID, true, false),
+        (DATEOID, true, false),
+        (TIMESTAMPTZOID, false, true),
+        (DATEOID, false, true),
+        (TIMEOID, true, true),
+        (REGCLASSOID, true, true),
+    ] {
+        assert_eq!(body_literal_is_sessions(&with_const(consttype), clock_free), sessions, "{consttype} {clock_free}");
+    }
+    // A top-level statement keeps the stricter rule.
+    let top_level = |consttype| QueryHasSessionLiteral(Box::leak(Box::new(with_const(consttype)))).unwrap();
+    assert!(top_level(TIMESTAMPTZOID));
+    assert!(top_level(types_core::catalog::UNKNOWNOID));
+    assert!(!top_level(INT4OID));
 }

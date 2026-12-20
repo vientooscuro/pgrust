@@ -6,12 +6,9 @@ use core::cell::RefCell;
 use std::collections::VecDeque;
 
 use plancache::CachedPlanSourceHandle;
-use types_core::{
-    BOOLOID, BPCHAROID, BYTEAOID, CHAROID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID, INT8OID,
-    INTERVALOID, JSONBOID, JSONOID, NUMERICOID, OIDOID, Oid, TEXTOID, UUIDOID, VARCHAROID,
-};
+use types_core::Oid;
 use types_error::PgResult;
-use types_nodes::{Node, nodes_enums::CmdType, parsenodes::Query};
+use types_nodes::nodes_enums::CmdType;
 
 #[derive(PartialEq)]
 struct Environment {
@@ -146,46 +143,6 @@ pub(super) fn enabled() -> bool {
         && !guc_tables::backing::Debug_print_plan()
 }
 
-// A new Parse must re-evaluate input functions such as 'now'::timestamp
-// or 'name'::regclass. Only admit constants with context-free input.
-struct UnsafeLiteral;
-
-impl<'a> nodes_core::NodeWalker<'a> for UnsafeLiteral {
-    fn visit(&mut self, node: Node<'a>) -> PgResult<bool> {
-        if let Some(q) = node.as_query() {
-            return self.visit_query_ref(q);
-        }
-        if let Some(c) = node.as_const() {
-            return Ok(!c.constisnull
-                && !matches!(
-                    c.consttype,
-                    BOOLOID
-                        | BYTEAOID
-                        | CHAROID
-                        | INT2OID
-                        | INT4OID
-                        | INT8OID
-                        | OIDOID
-                        | FLOAT4OID
-                        | FLOAT8OID
-                        | NUMERICOID
-                        | TEXTOID
-                        | BPCHAROID
-                        | VARCHAROID
-                        | JSONOID
-                        | JSONBOID
-                        | UUIDOID
-                        | INTERVALOID
-                ));
-        }
-        nodes_core::expression_tree_walker(node, self)
-    }
-
-    fn visit_query_ref(&mut self, q: &'a Query<'a>) -> PgResult<bool> {
-        nodes_core::query_tree_walker(q, self, 0)
-    }
-}
-
 pub(super) fn remember(source: CachedPlanSourceHandle, declared: &[Oid]) -> PgResult<()> {
     if !enabled() || declared.len() > 64 || plancache::CachedPlanNumParams(source) > 64 {
         return Ok(());
@@ -199,7 +156,7 @@ pub(super) fn remember(source: CachedPlanSourceHandle, declared: &[Oid]) -> PgRe
             || q.hasModifyingCTE
             || q.hasForUpdate
             || !q.rowMarks.is_nil()
-            || nodes_core::query_tree_walker(q, &mut UnsafeLiteral, 0)?
+            || plancache::QueryHasSessionLiteral(q)?
         {
             return Ok(());
         }
@@ -242,7 +199,7 @@ pub(super) fn shareable(source: CachedPlanSourceHandle) -> bool {
         return true;
     }
     let Ok([q]) = plancache::CachedPlanQueryList(source) else { return false };
-    matches!(nodes_core::query_tree_walker(q, &mut UnsafeLiteral, 0), Ok(false))
+    matches!(plancache::QueryHasSessionLiteral(q), Ok(false))
 }
 
 pub(super) fn current(source: CachedPlanSourceHandle) -> bool {

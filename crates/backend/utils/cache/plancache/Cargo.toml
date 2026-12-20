@@ -50,6 +50,8 @@ ipc_seams = { path = "../../../storage/ipc/ipc_seams" }
 l2cache = { path = "../l2cache" }
 init_small = { path = "../../init/init_small" }
 memledger = { path = "../../../../_support/memledger" }
+# A transaction with an XID shares no function body.
+xact_seams = { path = "../../../access/transam/xact_seams" }
 
 [dev-dependencies]
 types_snapshot = { path = "../../../../_support/types/snapshot" }
@@ -59,5 +61,4 @@ miscinit_seams = { path = "../../init/miscinit_seams" }
 aclchk_seams = { path = "../../../catalog/aclchk_seams" }
 inval_seams = { path = "../inval_seams" }
 lock_seams = { path = "../../../storage/lmgr/lock_seams" }
-xact_seams = { path = "../../../access/transam/xact_seams" }
 catalog_seams = { path = "../../../catalog/catalog_seams" }

@@ -881,9 +881,17 @@ fn execute_function<'mcx>(
     Ok(FnOutcome::Value(result.0, result.1))
 }
 
+// The statement whose plan the state holds ran to completion: its source and that plan are another backend's to copy.
+fn offer_plan(state: &SqlFcacheState<'_>) {
+    if let (Some(entry), Some(qindex)) = (state.entry.as_ref(), state.next_query_index.checked_sub(1)) {
+        cache::offer_plan(entry, qindex, state.cplan);
+    }
+}
+
 fn finish_execution(state: &mut SqlFcacheState<'_>) {
     state.eslist.clear();
     if !state.cplan.is_null() {
+        offer_plan(state);
         plancache::ReleaseCachedPlan(state.cplan);
         state.cplan = CachedPlanHandle::default();
     }
@@ -928,6 +936,8 @@ fn init_execution_state<'mcx>(
     facts: EntryFacts,
 ) -> PgResult<bool> {
     if !state.cplan.is_null() {
+        // Reached with a plan only after its statement completed: an error releases the state's plan.
+        offer_plan(state);
         plancache::ReleaseCachedPlan(state.cplan);
         state.cplan = CachedPlanHandle::default();
     }
@@ -1058,7 +1068,19 @@ fn build_junk_state<'mcx>(
     psrc: plancache::CachedPlanSourceHandle,
     returns_tuple: bool,
 ) -> PgResult<()> {
-    let query_list = plancache::SourceQueryList(psrc)?;
+    // Nothing of the list is kept: a source copied from another backend need not copy its trees for this.
+    plancache::WithCachedPlanQueryList(psrc, |query_list| {
+        build_junk_state_from(mcx, state, entry, query_list, returns_tuple)
+    })
+}
+
+fn build_junk_state_from<'mcx>(
+    mcx: Mcx<'mcx>,
+    state: &mut SqlFcacheState<'mcx>,
+    entry: &Rc<cache::SqlFnEntry>,
+    query_list: &'static [Query<'static>],
+    returns_tuple: bool,
+) -> PgResult<()> {
     let tlist =
         get_sql_fn_result_tlist(query_list).expect("retval check guaranteed a result tlist");
 

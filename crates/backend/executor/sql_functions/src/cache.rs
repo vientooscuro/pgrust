@@ -127,6 +127,64 @@ pub(crate) struct SqlFnEntryState<'mcx> {
     pub num_queries: usize,
     pub raw_source: Option<PgVec<'mcx, types_nodes::rawnodes::RawStmt<'mcx>>>,
     pub plansources: RefCell<PgVec<'mcx, plancache::CachedPlanSourceHandle>>,
+    // What every statement of the body is analyzed under beside its text and argument types (`share_scope`).
+    share_scope: Vec<u8>,
+    // One per plansource. std Vec justified: a slot holds references to process-wide entries.
+    shares: RefCell<Vec<ShareSlot>>,
+}
+
+// A statement's standing with the statements every backend of the process shares (plancache `shared`).
+struct ShareSlot {
+    // Taken before the statement's analysis. None: the statement stays this backend's own.
+    probe: Option<plancache::SharedProbe>,
+    // The plan last offered to the other backends.
+    settled: u64,
+    bound_offers: u8,
+}
+
+// A function called with ever new arguments plans anew each time: the first calls' plans are the ones another
+// backend's first call can have the arguments of.
+const BOUND_OFFERS: u8 = 2;
+
+impl ShareSlot {
+    fn new(probe: Option<plancache::SharedProbe>) -> Self {
+        ShareSlot { probe, settled: 0, bound_offers: 0 }
+    }
+}
+
+// The key of a body's statements among the process-wide statements, beside the body's text, the resolved argument
+// types and the session's environment: the pg_proc row version (argument names, kind, the body itself), the collation
+// the parameters carry, and the result type with the row type the last statement's target list is coerced to.
+fn share_scope(
+    fn_oid: Oid,
+    stamp: (u32, (u32, u16)),
+    input_collation: Oid,
+    rettype: Oid,
+    rettupdesc: Option<&TupleDescData<'_>>,
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(64);
+    for word in [fn_oid, stamp.0, stamp.1 .0, u32::from(stamp.1 .1), input_collation, rettype] {
+        k.extend_from_slice(&word.to_ne_bytes());
+    }
+    match rettupdesc {
+        None => k.push(0),
+        Some(d) => {
+            k.push(1);
+            k.extend_from_slice(&d.tdtypeid.to_ne_bytes());
+            k.extend_from_slice(&d.natts.to_ne_bytes());
+            for i in 0..d.natts.max(0) as usize {
+                let a = d.attr(i);
+                let name = a.attname.name_str();
+                k.extend_from_slice(&(name.len() as u32).to_ne_bytes());
+                k.extend_from_slice(name);
+                k.extend_from_slice(&a.atttypid.to_ne_bytes());
+                k.extend_from_slice(&a.atttypmod.to_ne_bytes());
+                k.extend_from_slice(&a.attcollation.to_ne_bytes());
+                k.push(a.attisdropped as u8);
+            }
+        }
+    }
+    k
 }
 
 bind!(pub(crate) SqlFnEntryTy => SqlFnEntryState<'mcx>);
@@ -564,6 +622,7 @@ fn compile_entry(
             let mut at: PgVec<'_, Oid> = PgVec::new_in(mcx);
             at.try_reserve_exact(argtypes.len().max(1)).map_err(|_| mcx.oom(1))?;
             at.extend_from_slice(argtypes);
+            let share_scope = share_scope(fn_oid, stamp, input_collation, rettype, rettupdesc.as_deref());
             let mut atl: PgVec<'_, i16> = PgVec::new_in(mcx);
             atl.try_reserve_exact(argtypes.len().max(1)).map_err(|_| mcx.oom(1))?;
             for &t in argtypes {
@@ -589,6 +648,8 @@ fn compile_entry(
                 num_queries,
                 raw_source,
                 plansources: RefCell::new(PgVec::new_in(mcx)),
+                share_scope,
+                shares: RefCell::new(Vec::new()),
             })
         })();
         r.map_err(|mut e| {
@@ -629,9 +690,40 @@ pub(crate) fn prepare_next_query(entry: &Rc<SqlFnEntry>) -> PgResult<()> {
     entry.owned.with(|s| {
         let qindex = s.plansources.borrow().len();
         assert!(qindex < s.num_queries, "prepare_next_query past end");
-        let psrc = build_query_plansource(&owner, s, qindex)?;
+        let (psrc, share) = build_query_plansource(&owner, s, qindex)?;
         s.plansources.borrow_mut().push(psrc);
+        s.shares.borrow_mut().push(share);
         Ok(())
+    })
+}
+
+/// After the statement ran `cplan` to completion: offer its source and that plan to the other backends, once per plan.
+pub(crate) fn offer_plan(entry: &SqlFnEntry, qindex: usize, cplan: types_portal::CachedPlanHandle) {
+    entry.owned.with(|s| {
+        let mut shares = s.shares.borrow_mut();
+        let Some(slot) = shares.get_mut(qindex) else { return };
+        if slot.settled == cplan.0 {
+            return;
+        }
+        slot.settled = cplan.0;
+        let Some(probe) = slot.probe.as_ref() else { return };
+        if !probe.current() {
+            // What was analyzed before the view moved is never published.
+            slot.probe = None;
+            return;
+        }
+        let psrc = s.plansources.borrow()[qindex];
+        let Some(bound) = plancache::CachedPlanSlotBound(psrc, cplan) else { return };
+        // A source that still reads the other backends' trees has only their plans.
+        if (bound && slot.bound_offers >= BOUND_OFFERS) || plancache::CachedPlanSharedSelect(psrc) {
+            return;
+        }
+        let returns_tuple = qindex + 1 >= s.num_queries && s.returns_tuple.get();
+        let outcome = plancache::ShareFunctionPlan(psrc, cplan, probe, u32::from(returns_tuple));
+        // A plan copied from the other backends is theirs already: it takes none of this backend's offers.
+        if bound && outcome != plancache::SharedEvent::Duplicate {
+            slot.bound_offers += 1;
+        }
     })
 }
 
@@ -651,11 +743,12 @@ fn build_query_plansource(
     owner: &Weak<SqlFnEntry>,
     s: &SqlFnEntryState<'_>,
     qindex: usize,
-) -> PgResult<plancache::CachedPlanSourceHandle> {
+) -> PgResult<(plancache::CachedPlanSourceHandle, ShareSlot)> {
     {
         let islast = qindex + 1 >= s.num_queries;
 
         let psrc;
+        let mut probe = None;
         if s.sqlbody.is_some() {
             let tagq = &s.sqlbody_queries[qindex];
             psrc = {
@@ -710,6 +803,39 @@ fn build_query_plansource(
             let raw = raw_list.get(qindex).expect("counted at compile");
             let stmt = raw.stmt.expect("RawStmt has a stmt");
             let tag = utility_seams::create_command_tag::call(stmt);
+            // Another backend of this process may have analyzed and planned this statement of this body already.
+            {
+                let mut scope = s.share_scope.clone();
+                scope.extend_from_slice(&(qindex as u32).to_ne_bytes());
+                let scratch = MemoryContext::new("sqlfn share");
+                probe = plancache::SharedFunctionProbe(scratch.mcx(), &scope)?;
+                if let Some(p) = probe.as_ref() {
+                    let candidates = plancache::SharedStatementCandidates(p, s.src.as_str(), &s.argtypes);
+                    let adopted = match candidates.first() {
+                        Some(first) => plancache::AdoptCachedPlan(first, p.moves())?.map(|h| (h, first.word())),
+                        None => None,
+                    };
+                    if let Some((adopted, word)) = adopted {
+                        // The hooks are this entry's own: the copied source carries none.
+                        install_sqlfn_hooks(owner, adopted, qindex, true);
+                        plancache::LinkSharedFunction(adopted, p);
+                        if let Err(e) = plancache::SaveCachedPlan(adopted) {
+                            unregister_sqlfn_source(adopted);
+                            plancache::DropCachedPlan(adopted);
+                            return Err(e);
+                        }
+                        if islast {
+                            // What check_sql_stmt_retval told the publisher about this very query list.
+                            s.returns_tuple.set(word & 1 != 0);
+                        }
+                        return Ok((adopted, ShareSlot::new(probe)));
+                    }
+                    if !p.current() {
+                        // A refused copy moved the view: this probe cannot vouch for what is analyzed next.
+                        probe = plancache::SharedFunctionProbe(scratch.mcx(), &scope)?;
+                    }
+                }
+            }
             psrc = plancache::CreateCachedPlan(Some(raw), s.src.as_str(), tag)?;
             let build = (|| -> PgResult<()> {
                 let qmcx = plancache::SourceQueryMcx(psrc);
@@ -766,6 +892,9 @@ fn build_query_plansource(
                     false,
                 )?;
                 install_sqlfn_hooks(owner, psrc, qindex, true);
+                if let Some(p) = probe.as_ref() {
+                    plancache::LinkSharedFunction(psrc, p);
+                }
                 plancache::SaveCachedPlan(psrc)?;
                 Ok(())
             })();
@@ -775,7 +904,7 @@ fn build_query_plansource(
                 return Err(e);
             }
         }
-        Ok(psrc)
+        Ok((psrc, ShareSlot::new(probe)))
     }
 }
 

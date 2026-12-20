@@ -33,9 +33,10 @@ mod pl_fixed;
 mod shared;
 mod unnamed;
 pub use shared::{
-    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, NoteSharedStatement, ShareCachedPlan,
-    SharedEvent, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
-    SharedStatementStats,
+    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, CachedPlanSlotBound,
+    LinkSharedFunction, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareFunctionPlan, SharedEvent,
+    SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
+    SharedStatementStats, WithCachedPlanQueryList,
 };
 pub use unnamed::{GetBoundPlan, GetFunctionPlan};
 
@@ -112,6 +113,9 @@ struct CachedPlanSource {
     // query list are still the published entry's. Every reader of either goes
     // through shared::materialize or shared::peek.
     lazy: Option<shared::SharedStatement>,
+    // A statement of an SQL function's body, with what its analysis was made
+    // under: a plan it needs may be a copy of a published one.
+    share: Option<Box<shared::Env>>,
     generation: i32,
     generic_cost: f64,
     total_custom_cost: f64,
@@ -132,6 +136,9 @@ struct CachedPlan {
     admitting_for: Option<CachedPlanHandle>,
     // Only a generic plan checked against its first custom index lookup.
     function_lookup: bool,
+    // The settings the planner ran under (`guc::store::plan_settings_fingerprint`):
+    // an admission's plan, or a plan built inside one, is built under others.
+    settings: u64,
     stmt_list: &'static [PlannedStmt<'static>],
     executor_locks: Option<&'static [(Oid, i32)]>,
     plan_role_id: Oid,
@@ -592,6 +599,7 @@ fn create_cached_plan_flags(
         dead: false,
         sized_query_ctx: false,
         lazy: None,
+        share: None,
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
@@ -1044,7 +1052,7 @@ fn get_cached_plan(
             plan = with_source(h, |src| src.gplan);
             debug_assert!(plan.is_some());
         } else {
-            let built = BuildCachedPlan(h, ParamListHandle::NULL, queryEnv)?;
+            let built = build_generic_plan(h, queryEnv)?;
             ReleaseGenericPlan(h);
             with_cache(|pc| {
                 let cost = cached_plan_cost(plan_mut(pc, built).stmt_list, false);
@@ -1505,6 +1513,15 @@ fn ident_prefix(query_string: &str) -> &str {
     &query_string[..n]
 }
 
+// The source's plan without arguments: the planner's, or for a statement of
+// a function body the copy of the one another backend's planner returned.
+fn build_generic_plan(h: CachedPlanSourceHandle, queryEnv: QueryEnvHandle) -> PgResult<CachedPlanHandle> {
+    match shared::published_plan(h, None)? {
+        Some(plan) => Ok(plan),
+        None => BuildCachedPlan(h, ParamListHandle::NULL, queryEnv),
+    }
+}
+
 fn BuildCachedPlan(
     h: CachedPlanSourceHandle,
     boundParams: ParamListHandle,
@@ -1523,6 +1540,7 @@ fn BuildCachedPlan(
 
     let plan_ctx = copy_context("CachedPlan", hint);
     ctx_ref(plan_ctx).set_ident(Some(ident_prefix(query_string)));
+    let settings = guc::store::plan_settings_fingerprint();
     let result = build_stmt_list(
         ctx_mcx(plan_ctx),
         query_list,
@@ -1587,6 +1605,7 @@ fn BuildCachedPlan(
             source: h,
             admitting_for: None,
             function_lookup: false,
+            settings,
             stmt_list,
             executor_locks: None,
             plan_role_id,
