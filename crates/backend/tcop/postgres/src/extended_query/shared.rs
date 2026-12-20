@@ -26,10 +26,13 @@ const TRACKED_MAX: usize = 64;
 
 thread_local! {
     static TRACKED: RefCell<Vec<Tracked>> = const { RefCell::new(Vec::new()) };
+    // The parameter section of the last Bind whose arguments the journal has not seen.
+    static ARGS: RefCell<Option<(CachedPlanSourceHandle, Vec<u8>)>> = const { RefCell::new(None) };
 }
 
 pub(super) fn forget() {
     drop(TRACKED.with(RefCell::take));
+    drop(ARGS.with(RefCell::take));
 }
 
 // A transaction with an XID may have changed what its own statements see.
@@ -82,7 +85,7 @@ pub(super) fn track(
     // An adopted source is in the store already: only its use is left to note, by the first backend that copies it.
     let adopted = !candidates.is_empty();
     if candidates.first().is_some_and(SharedStatement::first_use) {
-        journal(&probe, source, declared);
+        journal(&probe, source, declared, None, true);
     }
     let entry = Tracked { source, probe, declared: declared.to_vec(), candidates, settled: None, source_settled: adopted };
     let displaced = TRACKED.with(|t| {
@@ -111,6 +114,50 @@ pub(super) fn before_bind(source: CachedPlanSourceHandle, params: ParamListHandl
         }
     });
     Ok(())
+}
+
+/// After a Bind took its plan: keep `args`, the Bind message's parameter
+/// section, when the journal records arguments and this execution has
+/// something to tell it (a statement it has not seen, or a plan built for
+/// arguments this backend had not bound). Text values are kept only as the
+/// server reads them: under a client encoding that is the database's.
+pub(super) fn keep_args(source: CachedPlanSourceHandle, args: &[u8]) {
+    if !warm_statements::args_enabled() {
+        return;
+    }
+    let due = args.len() <= warm_statements::MAX_ARGS
+        && mbutils::pg_get_client_encoding() == mbutils::GetDatabaseEncoding()
+        && TRACKED.with(|t| {
+            t.borrow().iter().find(|e| e.source == source).is_some_and(|e| {
+                !e.source_settled || plancache::CachedPlanBoundGeneration(source).is_some_and(|g| e.settled != Some(g))
+            })
+        });
+    ARGS.with(|a| {
+        let mut a = a.borrow_mut();
+        match (&mut *a, due) {
+            (Some((of, kept)), true) => {
+                *of = source;
+                kept.clear();
+                kept.extend_from_slice(args);
+            }
+            (None, true) => *a = Some((source, args.to_vec())),
+            (Some((of, _)), false) if *of == source => *a = None,
+            _ => {}
+        }
+    });
+}
+
+fn kept_args(source: CachedPlanSourceHandle) -> Option<std::sync::Arc<[u8]>> {
+    ARGS.with(|a| {
+        let mut a = a.borrow_mut();
+        let (of, args) = a.as_ref()?;
+        if *of != source {
+            return None;
+        }
+        let args = std::sync::Arc::from(&args[..]);
+        *a = None;
+        Some(args)
+    })
 }
 
 /// After an Execute ran `plan` of `source` to completion: offer the pair to
@@ -142,7 +189,12 @@ pub(super) fn after_execute(source: CachedPlanSourceHandle, plan: CachedPlanHand
         if !published {
             plancache::ShareCachedSource(source, &probe, &declared);
         }
-        journal(&probe, source, &declared);
+        journal(&probe, source, &declared, kept_args(source), true);
+    } else if plan_due.is_some() && shareable {
+        // A plan for other arguments: the journal's are the latest execution's.
+        if let Some(args) = kept_args(source) {
+            journal(&probe, source, &declared, Some(args), false);
+        }
     }
     TRACKED.with(|t| {
         if let Some(e) = t.borrow_mut().iter_mut().find(|e| e.source == source) {
@@ -161,8 +213,15 @@ thread_local! {
 
 // Tell the journal that this session ran the statement, so the next server
 // start can prepare it (`warm_statements`). Only the session a worker can
-// become again: its login role, nothing switched.
-fn journal(probe: &SharedProbe, source: CachedPlanSourceHandle, declared: &[Oid]) {
+// become again: its login role, nothing switched. `first` false: the
+// statement is journaled, only its arguments are news.
+fn journal(
+    probe: &SharedProbe,
+    source: CachedPlanSourceHandle,
+    declared: &[Oid],
+    args: Option<std::sync::Arc<[u8]>>,
+    first: bool,
+) {
     if !warm_statements::enabled() || declared.len() > warm_statements::MAX_DECLARED {
         return;
     }
@@ -195,8 +254,13 @@ fn journal(probe: &SharedProbe, source: CachedPlanSourceHandle, declared: &[Oid]
         declared: declared.to_vec(),
         sql: plancache::CachedPlanQueryString(source).to_owned(),
         uses: 1,
+        args,
     };
-    warm_statements::used(data_dir, init_small::globals::MyDatabaseId(), user, statement);
+    let db = init_small::globals::MyDatabaseId();
+    match first {
+        true => warm_statements::used(data_dir, db, user, statement),
+        false => warm_statements::rebound(data_dir, db, user, statement),
+    }
 }
 
 /// What `warm` did with a statement.
@@ -249,4 +313,66 @@ pub fn warm(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], plan: bool) -> PgRes
         }
     }
     Ok((Warmed::Ineligible, false))
+}
+
+/// What `warm_bound` did past the statement's source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bound {
+    /// The plan built for the recorded arguments is published.
+    pub plan_published: bool,
+    /// Gravity took the statement at its Bind.
+    pub served: bool,
+}
+
+/// `warm` for a statement recorded with the arguments of its latest
+/// execution (`args`: that Bind message's parameter section): after the
+/// source is built, bind it to them as a client's Bind would, in a portal
+/// that is dropped before any Execute, and publish the bound plan with the
+/// source as a completed Execute would. The first connection that binds
+/// these arguments then copies the plan and finds Gravity's admission filed.
+/// The recorded bytes are only ever an input: the values are read by the
+/// parameter types' own input functions, the plan is built against the
+/// current catalog under the locks and checks of any Bind, and what is
+/// published passes `ShareCachedPlan`'s checks. Nothing of the statement
+/// runs. `None` for the second value: no bind was made.
+pub fn warm_bound(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], args: &[u8]) -> PgResult<(Warmed, Option<Bound>)> {
+    // Recorded text values are in the database's encoding (`keep_args`).
+    if mbutils::pg_get_client_encoding() != mbutils::GetDatabaseEncoding() {
+        return warm(mcx, sql, declared, false).map(|(warmed, _)| (warmed, None));
+    }
+    for _ in 0..2 {
+        let Some(taken) = probe(mcx)? else { break };
+        if !plancache::SharedStatementCandidates(&taken, sql, declared).is_empty() {
+            return Ok((Warmed::Present, None));
+        }
+        let Some(taken) = refresh(taken, mcx)? else { break };
+        let source = super::parse_plansource(sql, declared)?;
+        let outcome = (|| -> PgResult<Option<(Warmed, Option<Bound>)>> {
+            plancache::SaveCachedPlan(source)?;
+            if !super::repeat::shareable(source) || !transaction_shares() {
+                return Ok(Some((Warmed::Ineligible, None)));
+            }
+            let (plan, served) = super::bind_recorded(mcx, source, args)?;
+            // A plan that is not the one in the source's slot (an inlined
+            // session literal, a replanned alternative) is refused there.
+            let plan_published = plancache::CachedPlanBoundGeneration(source).is_some()
+                && transaction_shares()
+                && plancache::ShareCachedPlan(source, plan, &taken, declared);
+            let bound = Some(Bound { plan_published, served });
+            if plan_published {
+                return Ok(Some((Warmed::Published, bound)));
+            }
+            Ok(match plancache::ShareCachedSource(source, &taken, declared) {
+                SharedEvent::SourcePublished => Some((Warmed::Published, bound)),
+                SharedEvent::Duplicate => Some((Warmed::Present, bound)),
+                SharedEvent::Moved | SharedEvent::Stale => None,
+                _ => Some((Warmed::Ineligible, bound)),
+            })
+        })();
+        plancache::DropCachedPlan(source);
+        if let Some(done) = outcome? {
+            return Ok(done);
+        }
+    }
+    Ok((Warmed::Ineligible, None))
 }

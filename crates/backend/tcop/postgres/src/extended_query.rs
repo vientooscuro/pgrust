@@ -36,7 +36,7 @@ use crate::{check_for_interrupts, loc, ResetUsage, ShowUsage};
 
 pub(crate) mod repeat;
 mod shared;
-pub use shared::{warm as warm_statement, Warmed};
+pub use shared::{warm as warm_statement, warm_bound as warm_statement_bound, Bound, Warmed};
 
 mod pqmsg {
     pub const PARSE_COMPLETE: u8 = b'1';
@@ -702,48 +702,11 @@ fn bind_alternative(
     Err(original)
 }
 
-pub fn exec_bind_message<'mcx>(
+/// A Bind message's parameter format codes and parameter count.
+fn read_param_formats<'mcx>(
     mcx: Mcx<'mcx>,
-    input_message: &mut StringInfo<'mcx>,
-) -> PgResult<()> {
-    let portal_name = owned_msg_string(mcx, input_message)?;
-    let stmt_name = owned_msg_string(mcx, input_message)?;
-
-    // postgres.c:1652 (built only when DEBUG2 is output, as C's ereport evaluates its message past errstart; H16 (a))
-    if ::elog::message_level_is_interesting(DEBUG2) {
-        ereport(DEBUG2)
-            .errmsg_internal(format!(
-                "bind {} to {}",
-                if portal_name.is_empty() { "<unnamed>" } else { portal_name.as_str() },
-                if stmt_name.is_empty() { "<unnamed>" } else { stmt_name.as_str() }
-            ))
-            .finish(loc(1652, "exec_bind_message"))?;
-    }
-
-    let psrc = lookup_plansource(stmt_name.as_str())?;
-    let query_string = plancache::CachedPlanQueryString(psrc);
-    let save_log_statement_stats = log_statement_stats();
-
-    // C: `debug_query_string = psrc->query_string;` (exec_bind_message).
-    let debug_query = elog::debug_query_string_scope(query_string);
-
-    backend_status_seams::pgstat_report_activity::call(
-        backend_status_seams::BackendState::STATE_RUNNING,
-        Some(query_string),
-    );
-    let query_id = plancache::CachedPlanQueryId(psrc);
-    if query_id != 0 {
-        backend_status_seams::pgstat_report_query_id::call(query_id, false);
-    }
-    ps_status_seams::set_ps_display::call("BIND");
-
-    if save_log_statement_stats {
-        ResetUsage();
-    }
-
-    start_xact_command()?;
-    crate::stmt_trace::probe("b.xact");
-
+    input_message: &mut StringInfo<'_>,
+) -> PgResult<(PgVec<'mcx, i16>, usize)> {
     let num_pformats = pqformat::pq_getmsgint(input_message, 2)? as usize;
     let mut pformats: PgVec<'mcx, i16> = PgVec::new_in(mcx);
     pformats.try_reserve_exact(num_pformats).map_err(|_| mcx.oom(num_pformats))?;
@@ -762,58 +725,23 @@ pub fn exec_bind_message<'mcx>(
             .into_error()
             .into());
     }
+    Ok((pformats, num_params))
+}
 
-    if num_params != plancache::CachedPlanNumParams(psrc) {
-        return Err(ereport(ERROR)
-            .errcode(ERRCODE_PROTOCOL_VIOLATION)
-            .errmsg(format!(
-                "bind message supplies {} parameters, but prepared statement \"{}\" requires {}",
-                num_params,
-                stmt_name.as_str(),
-                plancache::CachedPlanNumParams(psrc)
-            ))
-            .into_error()
-            .with_funcname("exec_bind_message")
-            .into());
-    }
-
-    if xact::IsAbortedTransactionBlockState()
-        && (!plancache::CachedPlanIsTransactionExitStmt(psrc) || num_params != 0)
-    {
-        return Err(aborted_xact_error("exec_bind_message"));
-    }
-
-    let mut reused = false;
-    let portal = if portal_name.is_empty() {
-        // Portal retention: drop the previous unnamed portal first (it may
-        // itself park), then take this statement's parked shell if one
-        // exists. The retained execution is only reused after GetCachedPlan
-        // below returns the shell's own still-valid plan.
-        if let Some(existing) = portalmem::GetPortalByName(Some("")) {
-            portalmem::PortalDrop(&existing, false)?;
-        }
-        match portalmem::TakeParkedPortal(types_portal::PlanSourceHandle(psrc.0))? {
-            Some(shell) => {
-                reused = true;
-                shell
-            }
-            None => portalmem::CreatePortal("", true, true)?,
-        }
-    } else {
-        portalmem::CreatePortal(portal_name.as_str(), false, false)?
-    };
-
-    let pmcx = portal_mcx(&portal);
-    let mut name_spill = String::new();
-    let ctx_name: &str = stored_portal_name(&portal, portal_name.as_str(), &mut name_spill);
-
-    let mut snapshot_set = false;
-    if num_params > 0 || plancache::CachedPlanRequiresSnapshot(psrc) {
-        let snap = snapmgr::GetTransactionSnapshot()?;
-        snapmgr::PushActiveSnapshot(&snap)?;
-        snapshot_set = true;
-    }
-
+/// The parameter values of a Bind message as the portal's parameter list:
+/// each read in its format by its type's input or receive function, in the
+/// portal's context. A client's Bind and the replay of recorded arguments
+/// (`bind_recorded`) both build their list here.
+fn bind_params(
+    input_message: &mut StringInfo<'_>,
+    psrc: CachedPlanSourceHandle,
+    pformats: &[i16],
+    num_params: usize,
+    portal: &Portal<'static>,
+    ctx_name: &str,
+) -> PgResult<ParamListHandle> {
+    let pmcx = portal_mcx(portal);
+    let num_pformats = pformats.len();
     let params = if num_params > 0 {
         let param_types = plancache::CachedPlanParamTypes(psrc);
         let mut params: PgVec<'static, ParamExternData> = PgVec::new_in(pmcx);
@@ -1013,6 +941,175 @@ pub fn exec_bind_message<'mcx>(
     } else {
         ParamListHandle::NULL
     };
+    Ok(params)
+}
+
+/// A Bind of the saved source `psrc` to recorded arguments (`args`: a Bind
+/// message from its parameter format count to its last value), as
+/// `exec_bind_message` binds a client's, in an unnamed portal dropped before
+/// any Execute: the plan for the arguments is in the source's slot and
+/// Gravity's admission of it is filed where a client's Bind files it. Nothing
+/// of the statement runs. The portal's plan, and whether Gravity took it. The
+/// caller is inside a transaction; an error leaves the portal to its abort.
+fn bind_recorded(
+    mcx: Mcx<'_>,
+    psrc: CachedPlanSourceHandle,
+    args: &[u8],
+) -> PgResult<(types_portal::CachedPlanHandle, bool)> {
+    let mut msg = StringInfo::with_capacity_in(mcx, args.len() + 1)?;
+    msg.append_bytes(args)?;
+    let (pformats, num_params) = read_param_formats(mcx, &mut msg)?;
+    if num_params != plancache::CachedPlanNumParams(psrc) {
+        return Err(ereport(ERROR)
+            .errcode(ERRCODE_PROTOCOL_VIOLATION)
+            .errmsg(format!(
+                "recorded arguments supply {} parameters, but the statement requires {}",
+                num_params,
+                plancache::CachedPlanNumParams(psrc)
+            ))
+            .into_error()
+            .into());
+    }
+    // Never given its source: a portal without one is not parked at its drop.
+    let portal = portalmem::CreatePortal("", true, true)?;
+    let snap = snapmgr::GetTransactionSnapshot()?;
+    snapmgr::PushActiveSnapshot(&snap)?;
+    let params = bind_params(&mut msg, psrc, &pformats, num_params, &portal, "")?;
+    pqformat::pq_getmsgend(&mut msg)?;
+    let cplan = if params.is_null() {
+        plancache::GetCachedPlan(psrc, params, None, QueryEnvHandle::NULL)?
+    } else {
+        plancache::GetBoundPlan(psrc, params)?.0
+    };
+    let stmt_slice = plancache::CachedPlanStmtList(cplan);
+    // SAFETY: as in exec_bind_message: the plan's pin is the portal's until its drop.
+    let stmts = if stmt_slice.is_empty() {
+        types_portal::StmtListHandle::NULL
+    } else {
+        unsafe { pquery::stmt_list::register(stmt_slice) }
+    };
+    portalmem::PortalDefineQuery(
+        &portal,
+        None,
+        plancache::CachedPlanQueryString(psrc),
+        plancache::CachedPlanCommandTag(psrc),
+        stmts,
+        cplan,
+    )?;
+    snapmgr::PopActiveSnapshot()?;
+    let served = if matches!(stmt_slice, [s] if plancache::plain_read(s)) {
+        match bind_plan(&portal, cplan, params)? {
+            gravity_entry_seams::BindOutcome::Bound(served) => served,
+            gravity_entry_seams::BindOutcome::Alternative { strategy, error } => {
+                bind_alternative(&portal, psrc, params, strategy, error)?
+            }
+        }
+    } else {
+        false
+    };
+    let plan = portal.borrow().cplan;
+    portalmem::PortalDrop(&portal, false)?;
+    Ok((plan, served))
+}
+
+pub fn exec_bind_message<'mcx>(
+    mcx: Mcx<'mcx>,
+    input_message: &mut StringInfo<'mcx>,
+) -> PgResult<()> {
+    let portal_name = owned_msg_string(mcx, input_message)?;
+    let stmt_name = owned_msg_string(mcx, input_message)?;
+
+    // postgres.c:1652 (built only when DEBUG2 is output, as C's ereport evaluates its message past errstart; H16 (a))
+    if ::elog::message_level_is_interesting(DEBUG2) {
+        ereport(DEBUG2)
+            .errmsg_internal(format!(
+                "bind {} to {}",
+                if portal_name.is_empty() { "<unnamed>" } else { portal_name.as_str() },
+                if stmt_name.is_empty() { "<unnamed>" } else { stmt_name.as_str() }
+            ))
+            .finish(loc(1652, "exec_bind_message"))?;
+    }
+
+    let psrc = lookup_plansource(stmt_name.as_str())?;
+    let query_string = plancache::CachedPlanQueryString(psrc);
+    let save_log_statement_stats = log_statement_stats();
+
+    // C: `debug_query_string = psrc->query_string;` (exec_bind_message).
+    let debug_query = elog::debug_query_string_scope(query_string);
+
+    backend_status_seams::pgstat_report_activity::call(
+        backend_status_seams::BackendState::STATE_RUNNING,
+        Some(query_string),
+    );
+    let query_id = plancache::CachedPlanQueryId(psrc);
+    if query_id != 0 {
+        backend_status_seams::pgstat_report_query_id::call(query_id, false);
+    }
+    ps_status_seams::set_ps_display::call("BIND");
+
+    if save_log_statement_stats {
+        ResetUsage();
+    }
+
+    start_xact_command()?;
+    crate::stmt_trace::probe("b.xact");
+
+    // Where the parameter section starts, for the statement journal.
+    let args_from = input_message.cursor;
+    let (pformats, num_params) = read_param_formats(mcx, input_message)?;
+
+    if num_params != plancache::CachedPlanNumParams(psrc) {
+        return Err(ereport(ERROR)
+            .errcode(ERRCODE_PROTOCOL_VIOLATION)
+            .errmsg(format!(
+                "bind message supplies {} parameters, but prepared statement \"{}\" requires {}",
+                num_params,
+                stmt_name.as_str(),
+                plancache::CachedPlanNumParams(psrc)
+            ))
+            .into_error()
+            .with_funcname("exec_bind_message")
+            .into());
+    }
+
+    if xact::IsAbortedTransactionBlockState()
+        && (!plancache::CachedPlanIsTransactionExitStmt(psrc) || num_params != 0)
+    {
+        return Err(aborted_xact_error("exec_bind_message"));
+    }
+
+    let mut reused = false;
+    let portal = if portal_name.is_empty() {
+        // Portal retention: drop the previous unnamed portal first (it may
+        // itself park), then take this statement's parked shell if one
+        // exists. The retained execution is only reused after GetCachedPlan
+        // below returns the shell's own still-valid plan.
+        if let Some(existing) = portalmem::GetPortalByName(Some("")) {
+            portalmem::PortalDrop(&existing, false)?;
+        }
+        match portalmem::TakeParkedPortal(types_portal::PlanSourceHandle(psrc.0))? {
+            Some(shell) => {
+                reused = true;
+                shell
+            }
+            None => portalmem::CreatePortal("", true, true)?,
+        }
+    } else {
+        portalmem::CreatePortal(portal_name.as_str(), false, false)?
+    };
+
+    let mut name_spill = String::new();
+    let ctx_name: &str = stored_portal_name(&portal, portal_name.as_str(), &mut name_spill);
+
+    let mut snapshot_set = false;
+    if num_params > 0 || plancache::CachedPlanRequiresSnapshot(psrc) {
+        let snap = snapmgr::GetTransactionSnapshot()?;
+        snapmgr::PushActiveSnapshot(&snap)?;
+        snapshot_set = true;
+    }
+
+    let params = bind_params(input_message, psrc, &pformats, num_params, &portal, ctx_name)?;
+    let args = args_from..input_message.cursor;
 
     // Set up another error callback so that all the parameters are logged if
     // we get an error during the rest of the BIND processing (C pushes
@@ -1029,7 +1126,8 @@ pub fn exec_bind_message<'mcx>(
         pqformat::pq_getmsgend(input_message)?;
         crate::stmt_trace::probe("b.params");
 
-        let bound = !params.is_null() && if stmt_name.is_empty() { repeat::current(psrc) } else { repeat::bindable(psrc) };
+        let kept = if stmt_name.is_empty() { repeat::current(psrc) } else { repeat::bindable(psrc) };
+        let bound = !params.is_null() && kept;
         if bound {
             shared::before_bind(psrc, params)?;
         }
@@ -1042,6 +1140,9 @@ pub fn exec_bind_message<'mcx>(
         } else {
             plancache::GetCachedPlan(psrc, params, None, QueryEnvHandle::NULL)?
         };
+        if kept {
+            shared::keep_args(psrc, &input_message.as_bytes()[args.clone()]);
+        }
         crate::stmt_trace::probe("b.plan");
 
         // Retained execution engages only against the shell's own plan:
@@ -1566,6 +1667,12 @@ pub fn exec_describe_portal_message<'mcx>(mcx: Mcx<'mcx>, portal_name: &str) -> 
         }
         None => pqformat::pq_putemptymessage(pqmsg::NO_DATA),
     }
+}
+
+/// `bind_recorded` for the statement of a name, for tests.
+#[cfg(test)]
+pub(crate) fn bind_recorded_named(mcx: Mcx<'_>, stmt_name: &str, args: &[u8]) -> PgResult<bool> {
+    bind_recorded(mcx, lookup_plansource(stmt_name)?, args).map(|(_, served)| served)
 }
 
 /// The plan-cache probe used by tests: (num_generic_plans, num_custom_plans)

@@ -226,7 +226,20 @@ pub(super) fn publish(f: &Front<'_>, key: ContentKey, program: &Arc<Program>, tp
         return false;
     }
     let Some(recipes) = portable(set) else { return false };
-    tier().file(f.main, Wide::new(shape, deps, program.clone(), SharedTpl(tpl.clone()), recipes), Wide::dead)
+    let filed = tier().file(f.main, Wide::new(shape, deps, program.clone(), SharedTpl(tpl.clone()), recipes), Wide::dead);
+    FILED.with(|n| n.set(n.get() + filed as u64));
+    filed
+}
+
+leader_tls::leader_tls! {
+    thread_local! {
+        static FILED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+}
+
+/// The variants this thread published to the tier since it started.
+pub fn filed() -> u64 {
+    FILED.with(core::cell::Cell::get)
 }
 
 /// A miss of this backend's front memo for `f`: the variant another backend published for the shape, filed here as this

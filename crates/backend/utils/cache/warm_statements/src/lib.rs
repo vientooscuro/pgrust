@@ -6,11 +6,13 @@
 //!
 //! A record holds a statement's text, its declared parameter types, the
 //! settings its session had that the server's configuration did not give, the
-//! session's settings fingerprint and a use count. Never an argument value.
+//! session's settings fingerprint and a use count. An argument value only
+//! on request (`args_enabled`): then also the parameter section of the Bind
+//! message of the statement's latest execution.
 //! Nothing read back is trusted: the replay parses and analyzes every text
-//! again under the current catalog, and whatever it publishes passes the
-//! checks of any published statement. A damaged file loses its tail or is
-//! dropped, never reported.
+//! again under the current catalog, reads recorded arguments as a Bind reads
+//! a client's, and whatever it publishes passes the checks of any published
+//! statement. A damaged file loses its tail or is dropped, never reported.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -27,6 +29,8 @@ pub const MAX_BYTES: usize = 64 << 20;
 const MAX_RECORD: usize = 4 << 20;
 const MAX_SETTINGS: usize = 256;
 pub const MAX_DECLARED: usize = 64;
+/// One statement's recorded arguments; a longer set is not recorded.
+pub const MAX_ARGS: usize = 16 << 10;
 const QUEUE: usize = 1024;
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
 
@@ -39,6 +43,9 @@ pub struct Statement {
     pub declared: Vec<u32>,
     pub sql: String,
     pub uses: u32,
+    /// The latest execution's arguments: its Bind message from the parameter
+    /// format count to the last value. Not part of the statement's identity.
+    pub args: Option<Arc<[u8]>>,
 }
 
 impl Statement {
@@ -86,12 +93,20 @@ pub enum Warm {
     Mismatch,
     /// The replay built a plan without arguments.
     Planned,
+    /// The replay bound a statement to its recorded arguments.
+    ArgsReplayed,
+    /// The replay published a plan built for recorded arguments.
+    PlanPublished,
+    /// An admission of the replay filed an entry in the process-wide front tier.
+    FrontFiled,
+    /// The replay's bind to recorded arguments raised.
+    ArgsFailed,
 }
 
-const EVENTS: usize = Warm::Planned as usize + 1;
+const EVENTS: usize = Warm::ArgsFailed as usize + 1;
 const NAMES: [&str; EVENTS] = [
     "recorded", "used", "dropped", "compacted", "corrupt", "forgotten", "replayed", "present", "ineligible",
-    "failed", "mismatch", "planned",
+    "failed", "mismatch", "planned", "args_replayed", "plans_published", "front_filed", "args_failed",
 ];
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -99,7 +114,11 @@ const ZERO: AtomicU64 = AtomicU64::new(0);
 static COUNTS: [AtomicU64; EVENTS] = [ZERO; EVENTS];
 
 pub fn note(event: Warm) {
-    COUNTS[event as usize].fetch_add(1, Ordering::Relaxed);
+    note_n(event, 1);
+}
+
+pub fn note_n(event: Warm, n: u64) {
+    COUNTS[event as usize].fetch_add(n, Ordering::Relaxed);
 }
 
 /// Process-wide counts since the server started.
@@ -114,15 +133,29 @@ fn env_off(name: &str) -> bool {
     })
 }
 
+fn env_on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("on") || v == "1"
+    })
+}
+
 /// Opt-in with PGRUST_WARM_STATEMENTS=on; never without shared statements (PGRUST_SHARED_STATEMENTS=off).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("PGRUST_WARM_STATEMENTS").is_ok_and(|v| {
-            let v = v.trim();
-            v.eq_ignore_ascii_case("on") || v == "1"
-        }) && !env_off("PGRUST_SHARED_STATEMENTS")
-    })
+    *ON.get_or_init(|| env_on("PGRUST_WARM_STATEMENTS") && !env_off("PGRUST_SHARED_STATEMENTS"))
+}
+
+/// Opt-in with PGRUST_WARM_STATEMENTS_ARGS=on, only with `enabled`: a record
+/// also keeps the argument values of its statement's latest execution, and
+/// the replay plans and admits the statement for them. The values are stored
+/// in the data directory as the client sent them, in files of mode 0600:
+/// whoever can read the heap files can read them. Without the switch no
+/// record holds a value, and a file that held some loses them when it is
+/// next opened for writing.
+pub fn args_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled() && env_on("PGRUST_WARM_STATEMENTS_ARGS"))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -177,6 +210,11 @@ fn encode(db: u32, role: u32, st: &Statement) -> Vec<u8> {
         out.extend_from_slice(&oid.to_le_bytes());
     }
     put_text(&mut out, &st.sql);
+    // Last and optional: a record without arguments is what it always was.
+    if let Some(args) = &st.args {
+        out.extend_from_slice(&(args.len() as u32).to_le_bytes());
+        out.extend_from_slice(args);
+    }
     let len = (out.len() - 8) as u32;
     let sum = crc(&out[8..]);
     out[..4].copy_from_slice(&len.to_le_bytes());
@@ -208,6 +246,16 @@ fn decode(payload: &[u8], db: u32, role: u32, last: Option<&Settings>) -> Option
         declared.push(r.u32()?);
     }
     let sql = r.text()?;
+    let args = match r.0.is_empty() {
+        true => None,
+        false => {
+            let n = r.u32()? as usize;
+            if n > MAX_ARGS {
+                return None;
+            }
+            Some(Arc::from(r.take(n)?))
+        }
+    };
     if !r.0.is_empty() || sql.is_empty() {
         return None;
     }
@@ -216,7 +264,7 @@ fn decode(payload: &[u8], db: u32, role: u32, last: Option<&Settings>) -> Option
         Some(last) if last[..] == settings[..] => last.clone(),
         _ => settings.into(),
     };
-    Some(Statement { fingerprint, settings, declared, sql, uses })
+    Some(Statement { fingerprint, settings, declared, sql, uses, args })
 }
 
 /// The records of a file's image up to the first one that fails a check, and
@@ -240,14 +288,20 @@ pub fn parse(bytes: &[u8], db: u32, role: u32) -> (Vec<Statement>, bool) {
     (found, true)
 }
 
-/// One record per statement with its uses added up, the most used first,
-/// within `max` statements and the size cap.
+/// One record per statement with its uses added up and the arguments of its
+/// last record that has some, the most used first, within `max` statements
+/// and the size cap.
 pub fn compact(records: Vec<Statement>, max: usize) -> Vec<Statement> {
     let mut by_key: HashMap<u64, usize> = HashMap::with_capacity(records.len());
     let mut out: Vec<Statement> = Vec::with_capacity(records.len());
     for st in records {
         match by_key.get(&st.key()) {
-            Some(&i) if out[i].same(&st) => out[i].uses = out[i].uses.saturating_add(st.uses),
+            Some(&i) if out[i].same(&st) => {
+                out[i].uses = out[i].uses.saturating_add(st.uses);
+                if st.args.is_some() {
+                    out[i].args = st.args;
+                }
+            }
             Some(_) => {}
             None => {
                 by_key.insert(st.key(), out.len());
@@ -261,6 +315,7 @@ pub fn compact(records: Vec<Statement>, max: usize) -> Vec<Statement> {
     let mut bytes = MAGIC.len();
     let fit = out.iter().take_while(|st| {
         bytes += 64 + st.sql.len() + st.settings.iter().map(|(n, v)| n.len() + v.len() + 8).sum::<usize>();
+        bytes += st.args.as_ref().map_or(0, |a| a.len() + 4);
         bytes <= MAX_BYTES
     });
     let n = fit.count();
@@ -335,6 +390,8 @@ pub fn journals(data_dir: &str) -> Vec<(u32, u32)> {
 struct FileState {
     // Uses since the file was last written, by statement key.
     known: HashMap<u64, u32>,
+    // The arguments seen since the file was last written, by statement key.
+    args: HashMap<u64, Arc<[u8]>>,
     bytes: u64,
     dirty: bool,
 }
@@ -343,11 +400,17 @@ struct FileState {
 pub struct Journal {
     dir: PathBuf,
     files: HashMap<(u32, u32), FileState>,
+    keep_args: bool,
 }
 
 impl Journal {
     pub fn new(data_dir: &str) -> Journal {
-        Journal { dir: Path::new(data_dir).join(DIR), files: HashMap::new() }
+        Journal::keeping(data_dir, args_enabled())
+    }
+
+    /// With `keep_args` false no record this writer writes holds an argument.
+    pub fn keeping(data_dir: &str, keep_args: bool) -> Journal {
+        Journal { dir: Path::new(data_dir).join(DIR), files: HashMap::new(), keep_args }
     }
 
     // What the file holds plus the uses seen since, written back whole.
@@ -355,8 +418,16 @@ impl Journal {
         let (mut records, _) = read_file(&self.dir, db, role);
         let state = self.files.entry((db, role)).or_default();
         records.retain(|st| !drop_keys.contains(&st.key()));
+        let mut args = core::mem::take(&mut state.args);
         for st in &mut records {
-            st.uses = st.uses.saturating_add(state.known.get(&st.key()).copied().unwrap_or(0));
+            let key = st.key();
+            st.uses = st.uses.saturating_add(state.known.get(&key).copied().unwrap_or(0));
+            if let Some(latest) = args.remove(&key) {
+                st.args = Some(latest);
+            }
+            if !self.keep_args {
+                st.args = None;
+            }
         }
         let records = compact(records, max);
         state.known = records.iter().map(|st| (st.key(), 0)).collect();
@@ -386,27 +457,45 @@ impl Journal {
             return;
         }
         let (records, clean) = read_file(&self.dir, db, role);
-        if !clean || records.len() > MAX_STATEMENTS {
+        let unwanted = !self.keep_args && records.iter().any(|st| st.args.is_some());
+        if !clean || records.len() > MAX_STATEMENTS || unwanted {
             self.rewrite(db, role, &[], MAX_STATEMENTS);
             return;
         }
         let bytes = std::fs::metadata(self.dir.join(file_name(db, role))).map_or(0, |m| m.len());
         let known = records.iter().map(|st| (st.key(), 0)).collect();
-        self.files.insert((db, role), FileState { known, bytes, dirty: false });
+        self.files.insert((db, role), FileState { known, args: HashMap::new(), bytes, dirty: false });
     }
 
     /// A client used `st` once.
     pub fn used(&mut self, db: u32, role: u32, st: &Statement) {
+        self.seen(db, role, st, true);
+    }
+
+    /// A client ran `st` with other arguments than this writer last saw.
+    pub fn rebound(&mut self, db: u32, role: u32, st: &Statement) {
+        self.seen(db, role, st, false);
+    }
+
+    fn seen(&mut self, db: u32, role: u32, st: &Statement, count: bool) {
         self.open(db, role);
         let key = st.key();
+        let args = st.args.clone().filter(|a| self.keep_args && a.len() <= MAX_ARGS);
         let Some(state) = self.files.get_mut(&(db, role)) else { return };
         if let Some(pending) = state.known.get_mut(&key) {
-            *pending = pending.saturating_add(1);
+            if count {
+                *pending = pending.saturating_add(1);
+                note(Warm::Used);
+            }
+            if let Some(args) = args {
+                state.args.insert(key, args);
+            } else if !count {
+                return;
+            }
             state.dirty = true;
-            note(Warm::Used);
             return;
         }
-        let frame = encode(db, role, &Statement { uses: 1, ..st.clone() });
+        let frame = encode(db, role, &Statement { uses: 1, args, ..st.clone() });
         if frame.len() > MAX_RECORD {
             return;
         }
@@ -458,6 +547,7 @@ impl Journal {
 
 enum Msg {
     Used(u32, u32, Statement),
+    Rebound(u32, u32, Statement),
     Forget(u32, u32, Vec<u64>),
 }
 
@@ -474,6 +564,7 @@ fn writer(data_dir: &str) -> Option<&'static SyncSender<Msg>> {
                 .spawn(move || loop {
                     match rx.recv_timeout(FLUSH_EVERY) {
                         Ok(Msg::Used(db, role, st)) => journal.used(db, role, &st),
+                        Ok(Msg::Rebound(db, role, st)) => journal.rebound(db, role, &st),
                         Ok(Msg::Forget(db, role, keys)) => journal.forget(db, role, &keys),
                         Err(RecvTimeoutError::Timeout) => journal.flush(),
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -498,6 +589,14 @@ fn send(data_dir: &str, msg: Msg) {
 /// A client of (`db`, `role`) ran `st`. Returns at once.
 pub fn used(data_dir: &str, db: u32, role: u32, st: Statement) {
     send(data_dir, Msg::Used(db, role, st));
+}
+
+/// A client of (`db`, `role`) ran `st` with the arguments it holds, a
+/// statement `used` was told of. Returns at once.
+pub fn rebound(data_dir: &str, db: u32, role: u32, st: Statement) {
+    if args_enabled() && st.args.as_ref().is_some_and(|a| a.len() <= MAX_ARGS) {
+        send(data_dir, Msg::Rebound(db, role, st));
+    }
 }
 
 /// The replay could not prepare the statements of `keys`.
@@ -525,7 +624,12 @@ mod tests {
             declared: vec![23, 25],
             sql: sql.to_owned(),
             uses,
+            args: None,
         }
+    }
+
+    fn bound(sql: &str, uses: u32, args: &[u8]) -> Statement {
+        Statement { args: Some(args.into()), ..statement(sql, uses) }
     }
 
     fn image(records: &[Statement]) -> Vec<u8> {
@@ -668,6 +772,49 @@ mod tests {
         assert_eq!(kept.len(), MAX_STATEMENTS - MAX_STATEMENTS / 8 + 1);
         assert_eq!(kept[0], statement("select 0", 2), "the used statement stayed");
         assert!(kept.iter().any(|st| st.sql == "select new"));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn arguments_round_trip_and_the_latest_stay() {
+        let records = [bound("select $1", 3, b"\0\0\0\x01\0\0\0\x011"), statement("select 2", 1)];
+        assert_eq!(parse(&image(&records), 5, 10), (records.to_vec(), true));
+        // A record of a file written without the switch reads as before.
+        assert_eq!(encode(5, 10, &statement("select 2", 1)).len() + 4 + 9, encode(5, 10, &bound("select 2", 1, b"123456789")).len());
+        let merged = compact(vec![bound("select $1", 1, b"old"), statement("select $1", 1), bound("select $1", 1, b"new"), statement("select $1", 1)], 8);
+        assert_eq!(merged, vec![bound("select $1", 4, b"new")]);
+        // Arguments past the cap fail the record's check.
+        let mut long = encode(5, 10, &bound("select $1", 1, &vec![7u8; MAX_ARGS + 1]));
+        long.splice(0..0, MAGIC.iter().copied());
+        assert_eq!(parse(&long, 5, 10), (Vec::new(), false));
+    }
+
+    #[test]
+    fn the_writer_keeps_the_latest_arguments_only_on_request() {
+        let data = scratch("args");
+        let mut journal = Journal::keeping(&data, true);
+        journal.used(5, 10, &bound("select a", 0, b"first"));
+        journal.used(5, 10, &statement("select b", 0));
+        assert_eq!(load(&data, 5, 10), vec![bound("select a", 1, b"first"), statement("select b", 1)]);
+        // Other arguments are not another use; a use without arguments keeps the recorded ones.
+        journal.rebound(5, 10, &bound("select a", 0, b"second"));
+        journal.rebound(5, 10, &bound("select b", 0, b"b's"));
+        journal.used(5, 10, &statement("select a", 0));
+        journal.rebound(5, 10, &bound("select a", 0, &vec![1u8; MAX_ARGS + 1]));
+        journal.flush();
+        assert_eq!(load(&data, 5, 10), vec![bound("select a", 2, b"second"), bound("select b", 1, b"b's")]);
+        // A statement first seen with too long arguments is recorded without them.
+        journal.rebound(5, 10, &bound("select c", 0, &vec![1u8; MAX_ARGS + 1]));
+        assert_eq!(load(&data, 5, 10)[2], statement("select c", 1));
+
+        // A writer without the switch drops what the file held and records none.
+        let mut journal = Journal::keeping(&data, false);
+        journal.used(5, 10, &bound("select d", 0, b"never"));
+        journal.rebound(5, 10, &bound("select a", 0, b"never"));
+        journal.flush();
+        let kept = load(&data, 5, 10);
+        assert_eq!(kept.len(), 4);
+        assert!(kept.iter().all(|st| st.args.is_none()), "{kept:?}");
         let _ = std::fs::remove_dir_all(&data);
     }
 }

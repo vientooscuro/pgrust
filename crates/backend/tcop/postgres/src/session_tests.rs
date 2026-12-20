@@ -1084,6 +1084,58 @@ fn unnamed_select_recharges_only_inactive_plans_on_reuse() {
     assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 2));
 }
 
+// The replay's bind of recorded arguments (`bind_recorded`) reads the bytes a client's Bind sent: the plan it leaves in
+// the source's slot is the one a client's Bind of the same value takes, in either format, and no portal is left.
+#[test]
+fn recorded_arguments_bind_as_a_clients_bind_does() {
+    install_fixtures();
+    run_session([parse_msg("", "select $1", &[INT4OID]), sync_msg(), msg(b'X', &[])].concat());
+    let ctx = MemoryContext::new_bump("recorded-bind-test");
+    let bind = |args: &[u8]| {
+        crate::simple_query::start_xact_command().expect("transaction");
+        let served = crate::extended_query::bind_recorded_named(ctx.mcx(), "", args);
+        crate::simple_query::finish_xact_command().expect("commit");
+        served
+    };
+    let text = |v: &[u8]| [&0u16.to_be_bytes()[..], &1u16.to_be_bytes(), &(v.len() as i32).to_be_bytes(), v].concat();
+    bind(&text(b"42")).expect("binds");
+    assert!(portalmem::GetPortalByName(Some("")).is_none(), "the portal is dropped");
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 1));
+
+    let wire = frames(&run_session([bind_msg("", "", &[b"42"]), execute_msg("", 0), sync_msg(), msg(b'X', &[])].concat()));
+    let rows: Vec<_> = wire.iter().filter(|(t, _)| *t == b'D').map(|(_, body)| &body[6..]).collect();
+    assert_eq!(rows, [b"42"]);
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 1), "the client took the replay's plan");
+
+    let binary = [&1u16.to_be_bytes()[..], &1i16.to_be_bytes(), &1u16.to_be_bytes(), &4i32.to_be_bytes(), &42i32.to_be_bytes()].concat();
+    bind(&binary).expect("binds");
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 1), "the same value in the other format");
+    bind(&text(b"43")).expect("binds");
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 2));
+
+    // A set for another parameter count, or one with bytes past its last value, is refused.
+    assert!(bind(&[0, 0, 0, 0]).is_err());
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 2));
+}
+
+// The replay's statement boundary: an error unwound as a panic comes back as the statement's error, the rest as is.
+#[test]
+fn an_unwound_error_is_the_statements_at_the_replay_boundary() {
+    let raised = crate::main_loop::statement_boundary(|| -> types_error::PgResult<()> {
+        let e = elog::ereport(types_error::ERROR)
+            .errcode(types_error::ERRCODE_QUERY_CANCELED)
+            .errmsg("canceled deep inside")
+            .into_error();
+        std::panic::resume_unwind(Box::new(e))
+    });
+    assert_eq!(raised.expect_err("the unwound error").sqlstate(), types_error::ERRCODE_QUERY_CANCELED);
+    assert_eq!(crate::main_loop::statement_boundary(|| Ok(7)).unwrap(), 7);
+    let returned = crate::main_loop::statement_boundary(|| -> types_error::PgResult<()> {
+        Err(elog::ereport(types_error::ERROR).errcode(types_error::ERRCODE_UNDEFINED_TABLE).errmsg("gone").into_error().into())
+    });
+    assert_eq!(returned.expect_err("the returned error").sqlstate(), types_error::ERRCODE_UNDEFINED_TABLE);
+}
+
 #[test]
 fn unnamed_select_costs_a_generic_plan_after_five_different_binds() {
     install_fixtures();

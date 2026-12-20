@@ -1083,6 +1083,17 @@ pub(crate) fn run_one_iteration(mcx: Mcx<'_>, state: &mut LoopState) -> PgResult
     }
 }
 
+/// `f` as one statement of a worker without a main loop (the statement replay): an error unwound as a panic (an
+/// ereport through an infallible path) comes back as the statement's error, as `run_one_iteration` makes it; past the
+/// worker's top it would crash the whole server. Any other panic takes the crash path as in a backend.
+pub fn statement_boundary<T>(f: impl FnOnce() -> PgResult<T>) -> PgResult<T> {
+    // unwind-ok: stmt-boundary
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(payload) => Err(Box::new(pg_error_from_panic(payload))),
+    }
+}
+
 pub(crate) fn pg_error_from_panic(payload: Box<dyn std::any::Any + Send>) -> PgError {
     // proc_exit unwinds ProcExitThread; converting it to an ERROR turns
     // backend exit into an infinite recovery loop (client EOF -> proc_exit(0)

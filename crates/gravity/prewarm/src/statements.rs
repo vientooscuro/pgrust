@@ -2,9 +2,18 @@
 //! role) becomes that role's session, takes the settings the journal recorded, and prepares each recorded statement the
 //! way a Parse message would, most used first. A prepared statement's analyzed source is published to the process-wide
 //! statements, so the first connection that sends its text copies it instead of parsing; on request (`plans`) its plan
-//! without arguments is built and dropped, which leaves what planning read in the process's caches. Nothing is
-//! executed, every statement runs in its own read-only transaction under a time limit, and a text that no longer
-//! prepares leaves the journal.
+//! without arguments is built and dropped, which leaves what planning read in the process's caches. A statement
+//! recorded with the arguments of its latest execution (`warm_statements::args_enabled`) is bound to them instead, as a
+//! client's Bind binds them, in a portal dropped before any Execute: its plan for those arguments is published with the
+//! source, and Gravity's admission of that plan files the process-wide front and program tiers and the code cache.
+//! Nothing is executed, every statement runs in its own read-only transaction under a time limit, and a text or a set
+//! of arguments that no longer prepares leaves the journal.
+//!
+//! What a record holds is never more than an input: the text is parsed and analyzed, the argument bytes are read by
+//! their types' input functions and the plan is built under the current catalog with the locks, invalidation checks
+//! and publishing rules of any client's statement. A table dropped or reshaped, a function replaced or a column
+//! retyped between two starts, or a crash, changes what the replay builds or makes it fail, never what a client is
+//! served.
 //!
 //! The postmaster waits `WAIT_MS` for the chain; what is left goes on behind the first connections at half duty.
 
@@ -116,7 +125,7 @@ fn bgw_main(arg: u64) -> PgResult<()> {
     let r = replay(&data_dir, db, role, arg);
     match &r {
         Ok(c) => {
-            let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: {} recorded, {} published, {} present, {} ineligible, {} failed, {} of other settings, {} planned, {} us", c.recorded, c.published, c.present, c.ineligible, c.failed, c.mismatch, c.planned, t0.elapsed_ns() / 1_000)); // alloc: Cold
+            let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: {} recorded, {} published, {} present, {} ineligible, {} failed, {} of other settings, {} planned, {} bound to arguments, {} plans published, {} served, {} front entries filed, {} us", c.recorded, c.published, c.present, c.ineligible, c.failed, c.mismatch, c.planned, c.bound, c.plans, c.served, c.front, t0.elapsed_ns() / 1_000)); // alloc: Cold
         }
         Err(e) => {
             let _ = elog::elog(WARNING, format!("warm statements: database {db} role {role}: {}", e.message())); // alloc: Cold
@@ -160,6 +169,12 @@ struct Counts {
     failed: u64,
     mismatch: u64,
     planned: u64,
+    /// Statements bound to their recorded arguments, the plans of those published, the ones Gravity took, and the
+    /// front tier variants their admissions filed.
+    bound: u64,
+    plans: u64,
+    served: u64,
+    front: u64,
 }
 
 /// Give this session the recorded settings it does not have. Only what the role may set itself; who the session is
@@ -192,17 +207,26 @@ fn in_transaction<T>(f: impl FnOnce() -> PgResult<T>) -> PgResult<PgResult<T>> {
     }
 }
 
-fn prepare(sql: &str, declared: &[Oid]) -> PgResult<(postgres::extended_query::Warmed, bool)> {
+/// What one statement's replay did: its source, whether a plan without arguments was built, and its bind to recorded
+/// arguments if one was made.
+type Prepared = (postgres::extended_query::Warmed, bool, Option<postgres::extended_query::Bound>);
+
+fn prepare(sql: &str, declared: &[Oid], args: Option<&[u8]>) -> PgResult<Prepared> {
     let scratch = gravity_exec::Root::new("WarmStatement");
     xact::SetXactReadOnly(true);
     timeout_seams::enable_timeout_after::call(timeout_seams::STATEMENT_TIMEOUT, STATEMENT_MS)?;
-    let r = (|| -> PgResult<(postgres::extended_query::Warmed, bool)> {
+    let r = postgres::main_loop::statement_boundary(|| -> PgResult<Prepared> {
+        // A Bind takes and leaves its own snapshots, as a client's does.
+        if let Some(args) = args {
+            let (warmed, bound) = postgres::extended_query::warm_statement_bound(scratch.mcx(), sql, declared, args)?;
+            return Ok((warmed, false, bound));
+        }
         let snap = snapmgr::GetTransactionSnapshot()?;
         snapmgr::PushActiveSnapshot(&snap)?;
-        let done = postgres::extended_query::warm_statement(scratch.mcx(), sql, declared, plans())?;
+        let (warmed, planned) = postgres::extended_query::warm_statement(scratch.mcx(), sql, declared, plans())?;
         snapmgr::PopActiveSnapshot()?;
-        Ok(done)
-    })();
+        Ok((warmed, planned, None))
+    });
     timeout_seams::disable_timeout::call(timeout_seams::STATEMENT_TIMEOUT, false)?;
     r
 }
@@ -231,6 +255,7 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
         return Ok(c);
     }
     let budget = wait_budget();
+    let with_args = warm_statements::args_enabled();
     let mut gone: Vec<u64> = Vec::new(); // alloc: Cold
     for st in &records {
         if st.fingerprint != fingerprint || st.settings != settings {
@@ -240,8 +265,14 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
         }
         postgres::check_for_interrupts()?;
         let t = MonoStamp::now();
-        match in_transaction(|| prepare(&st.sql, &st.declared))? {
-            Ok((warmed, planned)) => {
+        let args = st.args.as_deref().filter(|_| with_args);
+        let filed = gravity_exec::admit::front_tier::filed();
+        let prepared = in_transaction(|| prepare(&st.sql, &st.declared, args))?;
+        let filed = gravity_exec::admit::front_tier::filed() - filed;
+        c.front += filed;
+        warm_statements::note_n(Warm::FrontFiled, filed);
+        match prepared {
+            Ok((warmed, planned, bound)) => {
                 let (count, event) = match warmed {
                     postgres::extended_query::Warmed::Published => (&mut c.published, Warm::Replayed),
                     postgres::extended_query::Warmed::Present => (&mut c.present, Warm::Present),
@@ -253,6 +284,15 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
                     c.planned += 1;
                     warm_statements::note(Warm::Planned);
                 }
+                if let Some(bound) = bound {
+                    c.bound += 1;
+                    warm_statements::note(Warm::ArgsReplayed);
+                    c.served += bound.served as u64;
+                    if bound.plan_published {
+                        c.plans += 1;
+                        warm_statements::note(Warm::PlanPublished);
+                    }
+                }
             }
             Err(e) => {
                 if e.level() >= FATAL {
@@ -260,6 +300,13 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
                 }
                 c.failed += 1;
                 warm_statements::note(Warm::Failed);
+                if args.is_some() {
+                    warm_statements::note(Warm::ArgsFailed);
+                }
+                if gravity_driver::env::text("PGRUST_WARM_STATEMENTS_LOG").is_some() {
+                    // Not the message: it may quote a recorded argument.
+                    let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: failed {:?}", e.sqlstate())); // alloc: Cold
+                }
                 // A cancel or the time limit says nothing about the statement.
                 if e.sqlstate() != types_error::ERRCODE_QUERY_CANCELED {
                     gone.push(st.key()); // alloc: Cold
