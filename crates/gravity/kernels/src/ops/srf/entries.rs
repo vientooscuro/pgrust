@@ -49,13 +49,20 @@ pub const fn setfn_parts(arg: u64) -> (usize, usize, Option<u32>) {
 /// The largest plan node id `setfn_arg` holds (its node field is 23 bits, id + 1).
 pub const SETFN_NODE_MAX: u32 = 0x7f_fffe;
 
-/// M5 Decision 7 (V4R-258): OR'd into a `setfn_arg` whose program must stay its session's (a FmgrSet cell's).
+/// M5 Decision 7 (V4R-258): OR'd into a `setfn_arg` whose program must stay its session's: a table function's or a
+/// named store's scan (lowerv4 store_read.rs `scan`), whose rows' shape no catalog read stands for.
 pub const SETFN_PRIVATE: u64 = 1 << 63;
 
-/// Whether a program declaring this SetFn `arg` stays its session's (exec admit.rs `shareable`, Decision 7): it names the
-/// incumbent node (form (c), srf.pl, srf.tablefunc, the Named reader) or carries `SETFN_PRIVATE`.
+/// Whether a program declaring this SetFn `arg` stays its session's whatever the tiers' switches (exec admit
+/// `private_set`): it carries `SETFN_PRIVATE`.
 pub const fn setfn_private(arg: u64) -> bool {
-    arg & SETFN_PRIVATE != 0 || setfn_parts(arg).2.is_some()
+    arg & SETFN_PRIVATE != 0
+}
+
+/// Whether this SetFn `arg` names the incumbent node (a ProjectSet's function-manager sets, a FunctionScan's store): its
+/// execution builds the node's state from its own plan (exec srf/proto.rs `prepare`), so the program holds none of it.
+pub const fn setfn_incumbent(arg: u64) -> bool {
+    setfn_parts(arg).2.is_some()
 }
 
 pub const fn cell_nulls(nargs: usize) -> usize {
@@ -277,8 +284,9 @@ mod tests {
         assert_eq!(setfn_parts(setfn_arg(2, 64, None) | SETFN_PRIVATE), (2, 64, None));
         assert_eq!(setfn_parts(setfn_arg(0, 0, Some(SETFN_NODE_MAX))), (0, 0, Some(SETFN_NODE_MAX)));
         assert_eq!(setfn_parts(setfn_arg(0, 0, Some(SETFN_NODE_MAX)) | SETFN_PRIVATE), (0, 0, Some(SETFN_NODE_MAX)));
-        assert!(setfn_private(setfn_arg(0, 0, Some(0))) && setfn_private(setfn_arg(1, 576, None) | SETFN_PRIVATE));
-        assert!(!setfn_private(setfn_arg(1, 576, None)) && !setfn_private(setfn_arg(0, 0, None)));
+        assert!(setfn_private(setfn_arg(0, 0, Some(0)) | SETFN_PRIVATE) && setfn_private(setfn_arg(1, 576, None) | SETFN_PRIVATE));
+        assert!(!setfn_private(setfn_arg(1, 576, None)) && !setfn_private(setfn_arg(0, 0, None)) && !setfn_private(setfn_arg(0, 0, Some(0))));
+        assert!(setfn_incumbent(setfn_arg(0, 0, Some(0))) && setfn_incumbent(setfn_arg(0, 0, Some(3)) | SETFN_PRIVATE) && !setfn_incumbent(setfn_arg(1, 576, None)));
     }
 
     #[test]

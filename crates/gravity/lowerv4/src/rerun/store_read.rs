@@ -446,7 +446,9 @@ pub(crate) fn scan<'g>(px: &mut Px<'g, '_>, k: usize, varno: i32, types: PgVec<'
     let rt = RowType { k, j: usize::MAX, member: 0, node, reads: reads_of(&p.ops, varno, types.len()), types };
     let rd = make(px, rt);
     let proto = px.proto_words(host::SETFN_WORDS);
-    px.declare_proto(Proto::new(ProtoKind::SetFn, k as u16).words(proto, host::SETFN_WORDS).arg(host::setfn_arg(0, 0, Some(node as u32))));
+    // M5 Decision 7: a named store's rows are shaped by the session's query environment, which no recorded catalog read
+    // follows, and a table function's program is not audited for another backend: both stay their session's
+    px.declare_proto(Proto::new(ProtoKind::SetFn, k as u16).words(proto, host::SETFN_WORDS).arg(host::setfn_arg(0, 0, Some(node as u32)) | host::SETFN_PRIVATE));
     let mut word = |i: u8| px.frame_word(WordKey::Open { face: Face::Srf, k, j: u64::MAX, i: WORDS + i }) as i32 * 8;
     mcx::pg_box_dyn!(px.mcx(), StoreScan { rd, proto, from: word(0), base: word(1) } => dyn SourceMech + 'g)
 }

@@ -13,7 +13,8 @@
 //! - R5: owner and snapshot are the caller's; no Gravity snapshot code. The body's statements nest on trunk's re-entry
 //!   levels (R7) and count by E4's metric (§7).
 //! - R6: a PARALLEL SAFE function under PG's Gather never reaches here: decompose refuses Gather / Gather Merge by kind.
-//! - Decision 7: the program is its session's (its SetFn names the incumbent node: exec admit.rs `shareable`, V4R-258).
+//! - Decision 7 (V4R-258): the SetFn names the incumbent node, whose state each execution builds from its own plan; the
+//!   program is shared unless `PGRUST_GRAVITY_SHARED_SETFN=off` (exec admit `private_set`).
 //! Owner M5-PL.
 use gravity_decompose::ops::shared::srf::SrfPlace;
 use gravity_decompose::Op;

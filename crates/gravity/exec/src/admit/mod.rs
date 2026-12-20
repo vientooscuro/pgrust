@@ -2421,13 +2421,13 @@ fn plan_names(pstmt: &PlannedStmt<'_>, graph: &PipelineGraph<'_>) -> gravity_dep
 /// A program with host state (`Program::owner`: the hosted call cells, function-manager frames and island states the
 /// code writes through `hosted_enter`, behind an `Rc`) is this backend's, unless a template stands for it (D3438: filed
 /// without it, `Program::hosted`); so is a composed statement (its InitPlans' and arms' recipes), and one whose set is a
-/// PL, function-manager or table-function call (M5 Decision 7, V4R-258: `setfn_private`).
+/// table function's or a named store's scan (M5 Decision 7, V4R-258: `private_set`).
 fn shareable(h: &Filed) -> bool {
     private_tier(h).is_none()
 }
 
 /// Why a filed program is this backend's (`shareable` false), the report's `tier=private:<why>`: a composed statement
-/// (`initplan`, `arms`), a PL / function-manager / table-function set (`setfn`), or host state no template stands for
+/// (`initplan`, `arms`), a set that stays its session's (`setfn`: `private_set`), or host state no template stands for
 /// (`host.<why>`: lowerv4 `hir::private_why`); `None`: shareable.
 fn private_tier(h: &Filed) -> Option<&'static str> {
     if !h.1.inits.is_empty() {
@@ -2478,10 +2478,27 @@ fn list_salted(key: ContentKey, graph: &PipelineGraph<'_>) -> Option<ContentKey>
     Some(ContentKey(h.key128()))
 }
 
-/// M5 Decision 7, V4R-258: the program's set is a PL, function-manager or table-function call (`setfn_private`).
+/// M5 Decision 7, V4R-258: the program's set stays its session's (`private:setfn`): a table function's or a named store's
+/// scan (`setfn_private`), and with `PGRUST_GRAVITY_SHARED_SETFN=off` every set that runs through PostgreSQL's own node.
+/// Else a set over the incumbent node (a ProjectSet's function-manager sets, a FunctionScan's store: a SQL, PL, C or
+/// internal function) is shared as any program: its SetFn names the node by its plan id (in the content key with the
+/// call's functions and column types, lower key.rs `Op::Srf`), each execution builds the node's state from its own plan
+/// (ops/srf/proto.rs `prepare`), and what the lowering read of the functions and their row types is in its recorded
+/// dependencies as any catalog read (the caches note them).
 fn private_set(p: &Program) -> bool {
-    let set = |p: &gravity_program::protos::Proto| p.kind == gravity_program::protos::ProtoKind::SetFn && gravity_kernels::ops::srf::entries::setfn_private(p.arg);
-    p.v4.as_deref().is_some_and(|d| d.protos.iter().any(set))
+    p.v4.as_deref().is_some_and(|d| private_sets(&d.protos, shared_setfn()))
+}
+
+/// `private_set` over a program's protocols, `shared` the switch.
+fn private_sets(protos: &[gravity_program::protos::Proto], shared: bool) -> bool {
+    use gravity_kernels::ops::srf::entries::{setfn_incumbent, setfn_private};
+    protos.iter().any(|p| p.kind == gravity_program::protos::ProtoKind::SetFn && (setfn_private(p.arg) || !shared && setfn_incumbent(p.arg)))
+}
+
+/// `PGRUST_GRAVITY_SHARED_SETFN` (read once): on unless it says `off`.
+fn shared_setfn() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !gravity_driver::env::text("PGRUST_GRAVITY_SHARED_SETFN").is_some_and(|t| t.trim().eq_ignore_ascii_case("off")))
 }
 
 /// `pgrust.gravity_progcache_check` (default off; on in the harnesses): a shared hit lowers again here and raises when the
@@ -3100,6 +3117,20 @@ mod tests {
         assert!(v4_prune_handle(Some(&prune), false, Some(own), params).is_some_and(|p| p.index == 3 && p.nsubplans == 4));
         // D3663: a relation set pruned at the executor start carries the handle alone, with no protocol
         assert!(v4_prune_handle(None::<&V4Descs>, true, None, params).is_some_and(|p| p.nsubplans == 0), "a pruned set reads the parameters");
+    }
+
+    /// M5 Decision 7: a set over PostgreSQL's own node (a function-manager set, a FunctionScan's store) is shared unless the
+    /// switch is off; a table function's or a named store's scan (`SETFN_PRIVATE`) never; a library set always.
+    #[test]
+    fn a_set_over_the_incumbent_node_is_private_only_with_the_switch_off() {
+        use gravity_kernels::ops::srf::entries::{setfn_arg, SETFN_PRIVATE};
+        use gravity_program::protos::{Proto, ProtoKind};
+        let set = |arg| [Proto::new(ProtoKind::Arms, 0), Proto::new(ProtoKind::SetFn, 0).arg(arg)];
+        let (library, fmgr, store, scan) = (setfn_arg(1, 576, None), setfn_arg(1, 576, Some(2)), setfn_arg(0, 0, Some(1)), setfn_arg(0, 0, Some(1)) | SETFN_PRIVATE);
+        for (arg, on, off) in [(library, false, false), (fmgr, false, true), (store, false, true), (scan, true, true)] {
+            assert_eq!((private_sets(&set(arg), true), private_sets(&set(arg), false)), (on, off), "SetFn arg {arg:#x}");
+        }
+        assert!(!private_sets(&[Proto::new(ProtoKind::Arms, 0)], false), "no set");
     }
 
     /// planprod P6-b: a template (`GraphTpl`) over `words` words, its root owned by the running statement as `install` makes it.

@@ -13,17 +13,39 @@ fn text(rel: &str) -> String {
 }
 
 /// PL2 (bench-104: `SELECT count(*), sum(a1) FROM p2()`, a plpgsql function): srf.pl lowers to one SetFn protocol that
-/// names the FunctionScan (node 1: the store the incumbent fills at the first pull), so the program is its session's
-/// (Decision 7, V4R-258); its walk names srf.pl.
+/// names the FunctionScan (node 1: the store the incumbent fills at the first pull, built per execution from its own
+/// plan), with no `SETFN_PRIVATE` (Decision 7, V4R-258: exec admit `private_set`); its walk names srf.pl.
 #[test]
-fn a_pl_function_in_from_reads_the_incumbent_store_and_stays_private() {
+fn a_pl_function_in_from_reads_the_incumbent_store_by_its_node() {
     let (kinds, _) = common::props_fixture(&text("bench-104.plan")).expect("decomposes");
     assert!(kinds.contains("srf.pl"), "bench-104 needs srf.pl: {kinds:?}");
     let l = common::lower_fixture(&text("bench-104.plan")).expect("decomposes").unwrap_or_else(|r| panic!("bench-104: {r}"));
     let sets: Vec<u64> = l.descs.v4.protos.iter().filter(|p| p.kind == ProtoKind::SetFn).map(|p| p.arg).collect();
     assert_eq!(sets.len(), 1, "one SetFn protocol");
     assert_eq!(setfn_parts(sets[0]).2, Some(1), "it names the FunctionScan (plan node 1)");
-    assert!(setfn_private(sets[0]), "a PL set's program stays the session's (Decision 7)");
+    assert!(!setfn_private(sets[0]), "the store is its execution's: the program is not marked its session's");
+}
+
+/// What lets another backend take the program (exec admit `private_set`): two lowerings of bench-104, each from a plan
+/// of its own on a thread of its own and both alive at once, give the same IR and the same protocols, so the program
+/// holds nothing of the plan or the thread it was lowered on (the store is built per execution, by the node's id).
+#[test]
+fn a_pl_function_program_holds_nothing_of_its_plan_or_thread() {
+    // each thread keeps its plan and lowering until the other has lowered too
+    let both = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let lower = || {
+        let both = both.clone();
+        std::thread::spawn(move || {
+            let l = common::lower_fixture(&text("bench-104.plan"));
+            both.wait();
+            let l = l.expect("decomposes").unwrap_or_else(|r| panic!("bench-104: {r}"));
+            (common::pin_ir(&l), l.descs.v4.protos.iter().map(|p| (p.kind, p.pipeline, p.arg)).collect::<Vec<_>>())
+        })
+    };
+    let (a, b) = (lower(), lower());
+    let (a, b) = (a.join().unwrap(), b.join().unwrap());
+    assert!(a.0 == b.0, "the IR differs between two plans of the statement");
+    assert_eq!(a.1, b.1, "the protocols differ");
 }
 
 /// G4: a builtin set function in FROM (`unnest`, `jsonb_each`) is not srf.pl.

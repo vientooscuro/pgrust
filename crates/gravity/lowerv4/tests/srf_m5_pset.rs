@@ -70,15 +70,14 @@ fn host_sets_declare_their_setfn_protocol() {
     }
 }
 
-/// M5 Decision 7 (V4R-258): a function-manager set's SetFn protocol carries `SETFN_PRIVATE` (its program stays the
-/// session's, exec admit.rs `shareable`) whether or not it names a node; a library entry's does not. srf-011 lowered twice:
-/// as it is (`jsonb_array_elements`, a library entry) and with its function made one no entry serves (9999, a scalar jsonb
-/// set by the pg_proc seam: an internal function, so `FmgrSet`). E2e m5_pset_private runs the sessions. D787 (V4R-295):
-/// srf-009's `three()` (16404, a VOLATILE SQL-language set in the target list) lowers through the same fmgr set, private,
-/// where it refused by name as the srf.pl target-list form (e2e m5_pset_pl runs it).
+/// M5 Decision 7 (V4R-258): a function-manager set's SetFn protocol names its ProjectSet (the handle is built per
+/// execution from the reader's plan) and carries no `SETFN_PRIVATE`; a library entry's names no node. srf-011 lowered
+/// twice: as it is (`jsonb_array_elements`, a library entry) and with its function made one no entry serves (9999, a
+/// scalar jsonb set by the pg_proc seam: an internal function, so `FmgrSet`). D787 (V4R-295): srf-009's `three()` (16404,
+/// a VOLATILE SQL-language set in the target list) lowers through the same fmgr set.
 #[test]
-fn a_function_manager_set_is_marked_private_and_a_library_entry_is_not() {
-    use gravity_kernels::ops::srf::entries::SETFN_PRIVATE;
+fn a_function_manager_set_names_its_node_and_a_library_entry_does_not() {
+    use gravity_kernels::ops::srf::entries::{setfn_incumbent, setfn_private};
     syscache_seams::pg_proc_proname::set(|_| Ok(None));
     syscache_seams::lookup_pg_proc_shape::set(|f| {
         // 9999: an internal immutable jsonb set; 16404: srf-009's three(), LANGUAGE sql VOLATILE, int4
@@ -97,12 +96,12 @@ fn a_function_manager_set_is_marked_private_and_a_library_entry_is_not() {
     // rig's install_seams, pg_type.dat, D1191)
     syscache_seams::pg_type_typtype::set(|t| Ok(matches!(t, 3802 | 23).then_some(b'b' as i8)));
     let lib = text("srf-011.plan");
-    for (t, private) in [(lib.replace(":funcid 3219 ", ":funcid 9999 "), true), (lib, false)] {
-        let l = common::lower_fixture(&t).expect("decomposes").unwrap_or_else(|r| panic!("private {private}: {r}"));
+    for (t, fmgr) in [(lib.replace(":funcid 3219 ", ":funcid 9999 "), true), (lib, false)] {
+        let l = common::lower_fixture(&t).expect("decomposes").unwrap_or_else(|r| panic!("fmgr {fmgr}: {r}"));
         let arg = l.descs.v4.protos.iter().find(|p| p.kind == gravity_program::protos::ProtoKind::SetFn).expect("a SetFn protocol").arg;
-        assert_eq!(arg & SETFN_PRIVATE != 0, private, "srf-011, fmgr {private}: SETFN_PRIVATE");
+        assert_eq!((setfn_incumbent(arg), setfn_private(arg)), (fmgr, false), "srf-011, fmgr {fmgr}");
     }
     let l = common::lower_fixture(&text("srf-009.plan")).expect("decomposes").unwrap_or_else(|r| panic!("srf-009: {r}"));
     let arg = l.descs.v4.protos.iter().find(|p| p.kind == gravity_program::protos::ProtoKind::SetFn).expect("srf-009: a SetFn protocol").arg;
-    assert!(arg & SETFN_PRIVATE != 0, "srf-009: a SQL-language set is SETFN_PRIVATE");
+    assert!(setfn_incumbent(arg) && !setfn_private(arg), "srf-009: a SQL-language set names its node");
 }

@@ -40,7 +40,6 @@ pub(crate) struct Cells {
     slots: u16,
     base: Option<u16>,
     node: Option<u32>,
-    private: u64,
 }
 
 /// This execution's cells, first slot and PG-call handle.
@@ -72,7 +71,8 @@ impl Cells {
             _ => {
                 // the handle's set, built per execution from the step's target entry, hands a composite back whole
                 FmgrSet::check(f.funcid, f.node, nargs, true, true).unwrap_or_else(|r| shape(node, r.what()));
-                (self.node, self.private) = (Some(node as u32), h::SETFN_PRIVATE); // M5 Decision 7: the session's own
+                // the handle is this execution's, from its own plan node: the program holds nothing of it
+                self.node = Some(node as u32);
                 Host::Fmgr { resno: f.resno as u64 }
             }
         };
@@ -90,7 +90,7 @@ impl Cells {
             // word 0 stays "none" (keyed/table_size.rs)
             base = px.proto_words(h::SETFN_WORDS);
         }
-        px.declare_proto(Proto::new(ProtoKind::SetFn, k as u16).words(base, h::SETFN_WORDS).arg(h::setfn_arg(self.slots, self.bytes, self.node) | self.private));
+        px.declare_proto(Proto::new(ProtoKind::SetFn, k as u16).words(base, h::SETFN_WORDS).arg(h::setfn_arg(self.slots, self.bytes, self.node)));
         self.base = Some(base);
     }
 
