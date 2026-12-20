@@ -289,7 +289,8 @@ pub fn warm(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], plan: bool) -> PgRes
             return Ok((Warmed::Present, false));
         }
         let Some(taken) = refresh(taken, mcx)? else { break };
-        let source = super::parse_plansource(sql, declared)?;
+        let dropping = Dropping(super::parse_plansource(sql, declared)?);
+        let source = dropping.0;
         let outcome = (|| -> PgResult<Option<(Warmed, bool)>> {
             plancache::SaveCachedPlan(source)?;
             if !super::repeat::shareable(source) || !transaction_shares() {
@@ -307,7 +308,6 @@ pub fn warm(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], plan: bool) -> PgRes
             }
             Ok(Some((warmed, plan)))
         })();
-        plancache::DropCachedPlan(source);
         if let Some(done) = outcome? {
             return Ok(done);
         }
@@ -320,8 +320,31 @@ pub fn warm(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], plan: bool) -> PgRes
 pub struct Bound {
     /// The plan built for the recorded arguments is published.
     pub plan_published: bool,
-    /// Gravity took the statement at its Bind.
-    pub served: bool,
+    /// Gravity admitted the plan (lowered and filed it; nothing of it ran).
+    pub admitted: bool,
+}
+
+/// A source built for the replay, dropped however its scope ends: an error unwound past it leaves none behind.
+struct Dropping(CachedPlanSourceHandle);
+
+impl Drop for Dropping {
+    fn drop(&mut self) {
+        plancache::DropCachedPlan(self.0);
+    }
+}
+
+/// Binding `source`'s parameters or planning the statement for bound values could call user code: a parameter of a
+/// user-made type (its input function, a domain's checks) or a query `references_user_code`.
+pub(super) fn runs_user_code(source: CachedPlanSourceHandle) -> PgResult<bool> {
+    if plancache::CachedPlanParamTypes(source).iter().any(|&t| t >= types_core::catalog::FirstNormalObjectId) {
+        return Ok(true);
+    }
+    for q in plancache::CachedPlanQueryList(source)? {
+        if crate::simple_query::references_user_code(q)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `warm` for a statement recorded with the arguments of its latest
@@ -333,8 +356,12 @@ pub struct Bound {
 /// The recorded bytes are only ever an input: the values are read by the
 /// parameter types' own input functions, the plan is built against the
 /// current catalog under the locks and checks of any Bind, and what is
-/// published passes `ShareCachedPlan`'s checks. Nothing of the statement
-/// runs. `None` for the second value: no bind was made.
+/// published passes `ShareCachedPlan`'s checks. What runs on the values:
+/// built-in type input functions and the planner (folding immutable
+/// built-in functions, built-in selectivity estimates). Gravity only admits
+/// the plan: no key expression is evaluated, no executor started. A statement
+/// whose binding or planning could call user code (`runs_user_code`) gets
+/// its source alone. `None` for the second value: no bind was made.
 pub fn warm_bound(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], args: &[u8]) -> PgResult<(Warmed, Option<Bound>)> {
     // Recorded text values are in the database's encoding (`keep_args`).
     if mbutils::pg_get_client_encoding() != mbutils::GetDatabaseEncoding() {
@@ -346,22 +373,32 @@ pub fn warm_bound(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], args: &[u8]) -
             return Ok((Warmed::Present, None));
         }
         let Some(taken) = refresh(taken, mcx)? else { break };
-        let source = super::parse_plansource(sql, declared)?;
+        let dropping = Dropping(super::parse_plansource(sql, declared)?);
+        let source = dropping.0;
         let outcome = (|| -> PgResult<Option<(Warmed, Option<Bound>)>> {
             plancache::SaveCachedPlan(source)?;
             if !super::repeat::shareable(source) || !transaction_shares() {
                 return Ok(Some((Warmed::Ineligible, None)));
             }
-            let (plan, served) = super::bind_recorded(mcx, source, args)?;
-            // A plan that is not the one in the source's slot (an inlined
-            // session literal, a replanned alternative) is refused there.
-            let plan_published = plancache::CachedPlanBoundGeneration(source).is_some()
-                && transaction_shares()
-                && plancache::ShareCachedPlan(source, plan, &taken, declared);
-            let bound = Some(Bound { plan_published, served });
-            if plan_published {
-                return Ok(Some((Warmed::Published, bound)));
-            }
+            // The source alone when binding or planning the values could call user code.
+            let bound = match runs_user_code(source)? {
+                true => {
+                    warm_statements::note(warm_statements::Warm::UserCode);
+                    None
+                }
+                false => {
+                    let (plan, admitted) = super::bind_recorded(mcx, source, args)?;
+                    // A plan that is not the one in the source's slot (an inlined
+                    // session literal, a replanned alternative) is refused there.
+                    let plan_published = plancache::CachedPlanBoundGeneration(source).is_some()
+                        && transaction_shares()
+                        && plancache::ShareCachedPlan(source, plan, &taken, declared);
+                    if plan_published {
+                        return Ok(Some((Warmed::Published, Some(Bound { plan_published, admitted }))));
+                    }
+                    Some(Bound { plan_published, admitted })
+                }
+            };
             Ok(match plancache::ShareCachedSource(source, &taken, declared) {
                 SharedEvent::SourcePublished => Some((Warmed::Published, bound)),
                 SharedEvent::Duplicate => Some((Warmed::Present, bound)),
@@ -369,7 +406,6 @@ pub fn warm_bound(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], args: &[u8]) -
                 _ => Some((Warmed::Ineligible, bound)),
             })
         })();
-        plancache::DropCachedPlan(source);
         if let Some(done) = outcome? {
             return Ok(done);
         }

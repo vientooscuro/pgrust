@@ -565,10 +565,25 @@ const F_COUNT_ANY: u32 = 2147;
 /// - an aggregate other than count (array_agg, string_agg, float sums and the like read their rows' order), a window
 ///   function, an ARRAY(subquery) or a DISTINCT ON whose subquery has no ORDER BY, or a LIMIT / OFFSET with no ORDER BY
 ///   (which rows it keeps, and in which order, is the plan's).
-struct PlanDependent;
+struct PlanDependent {
+    /// The user code alone, and also what the planner may call on a bound value (`references_user_code`).
+    user_only: bool,
+}
+
+/// The statement replay binds recorded arguments only to a statement whose binding and planning call no user code:
+/// `q` references none (as `PlanDependent` sees it: functions, domains, operators and their families), nor a
+/// partitioned table (a plan-time prune calls its key's support functions on the values). An index of a user-made
+/// operator class is not a reason: the planner calls its support functions (a cost estimate's GIN extractQuery) only
+/// for a clause whose operator is in its family, which the operator check already finds.
+pub(crate) fn references_user_code<'mcx>(q: &'mcx Query<'mcx>) -> PgResult<bool> {
+    nodes_core::NodeWalker::visit_query_ref(&mut PlanDependent { user_only: true }, q)
+}
 
 /// Operator `opno` is user-made, or a member of a user-made operator family.
 fn user_operator(opno: u32) -> PgResult<bool> {
+    if opno == 0 {
+        return Ok(false);
+    }
     let mut user = opno >= FIRST_NORMAL_OBJECT_ID;
     lsyscache::with_amop_members(opno, |m| user |= m.amopfamily >= FIRST_NORMAL_OBJECT_ID)?;
     Ok(user)
@@ -594,8 +609,11 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for PlanDependent {
             return Ok(true);
         }
         let dependent = match node.node_tag() {
-            NodeTag::T_Aggref => !matches!(node.as_aggref().map(|a| a.aggfnoid), Some(F_COUNT_STAR | F_COUNT_ANY)),
-            NodeTag::T_WindowFunc => true,
+            NodeTag::T_Aggref if !self.user_only => !matches!(node.as_aggref().map(|a| a.aggfnoid), Some(F_COUNT_STAR | F_COUNT_ANY)),
+            NodeTag::T_WindowFunc if !self.user_only => true,
+            NodeTag::T_SortGroupClause => node.as_sort_group_clause().map_or(Ok(false), |c| Ok::<_, Box<types_error::PgError>>(user_operator(c.sortop)? || user_operator(c.eqop)?))?,
+            NodeTag::T_MinMaxExpr => node.as_min_max_expr().is_some_and(|m| m.minmaxtype >= FIRST_NORMAL_OBJECT_ID),
+            NodeTag::T_SubscriptingRef => node.as_subscripting_ref().is_some_and(|r| r.refcontainertype >= FIRST_NORMAL_OBJECT_ID),
             NodeTag::T_CoerceToDomain => node.as_coerce_to_domain().is_some_and(|c| c.resulttype >= FIRST_NORMAL_OBJECT_ID),
             NodeTag::T_OpExpr => user_operator(node.as_op_expr().expect("T_OpExpr").opno)?,
             NodeTag::T_DistinctExpr => user_operator(node.as_distinct_expr().expect("T_DistinctExpr").opno)?,
@@ -605,7 +623,7 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for PlanDependent {
                 let r = node.as_row_compare_expr().expect("T_RowCompareExpr");
                 r.opfamilies.iter().any(|f| f >= FIRST_NORMAL_OBJECT_ID) || r.opnos.iter().try_fold(false, |u, o| Ok::<_, Box<types_error::PgError>>(u || user_operator(o)?))?
             }
-            NodeTag::T_SubLink => node.as_sub_link().is_some_and(|s| {
+            NodeTag::T_SubLink if !self.user_only => node.as_sub_link().is_some_and(|s| {
                 s.subLinkType == types_nodes::primnodes::SubLinkType::ARRAY_SUBLINK
                     && s.subselect.as_query().is_some_and(|q| q.sortClause.is_nil())
             }),
@@ -622,7 +640,7 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for PlanDependent {
 
     fn visit_query_ref(&mut self, q: &'mcx Query<'mcx>) -> PgResult<bool> {
         let cut = q.limitCount.is_some() || q.limitOffset.is_some();
-        if q.hasWindowFuncs || ((cut || q.hasDistinctOn) && q.sortClause.is_nil()) {
+        if !self.user_only && (q.hasWindowFuncs || ((cut || q.hasDistinctOn) && q.sortClause.is_nil())) {
             return Ok(true);
         }
         for l in [&q.sortClause, &q.groupClause, &q.distinctClause] {
@@ -633,11 +651,14 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for PlanDependent {
             }
         }
         for rte in q.rtable.iter().filter_map(|n| n.as_range_tbl_entry()) {
-            if rte.rtekind == types_nodes::parsenodes::RTEKind::RTE_RELATION && user_index(rte.relid)? {
+            if rte.rtekind == types_nodes::parsenodes::RTEKind::RTE_RELATION
+                && (if self.user_only { rte.relkind == b'p' } else { user_index(rte.relid)? })
+            {
                 return Ok(true);
             }
         }
-        nodes_core::query_tree_walker(q, self, 0)
+        // The window and aggregate orderings' operators are SortGroupClauses too.
+        nodes_core::query_tree_walker(q, self, if self.user_only { nodes_core::QTW_EXAMINE_SORTGROUP } else { 0 })
     }
 }
 
@@ -766,7 +787,7 @@ fn replan_under<'mcx>(
             return Ok(None);
         }
         let node = Node::mk(mcx, query)?;
-        if clauses::contain_volatile_functions(node)? || nodes_core::NodeWalker::visit(&mut PlanDependent, node)? {
+        if clauses::contain_volatile_functions(node)? || nodes_core::NodeWalker::visit(&mut PlanDependent { user_only: false }, node)? {
             return Ok(None);
         }
         // SAFETY: a fresh node; this call holds its only access.

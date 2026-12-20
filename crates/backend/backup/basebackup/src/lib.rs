@@ -104,6 +104,8 @@ const EXCLUDE_DIR_CONTENTS: &[&str] = &[
     "pg_snapshots",
     "pg_subtrans",
     pgrc_format::spool::SPOOL_DIR,
+    // warm_statements::DIR: the statement journals may hold recorded argument values in plaintext.
+    "pg_warm_statements",
 ];
 
 struct ExcludeListItem {

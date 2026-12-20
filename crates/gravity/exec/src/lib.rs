@@ -838,6 +838,7 @@ pub fn init_seams() {
     l2cache::set_forget_database_hook(admit::forget_database);
     // the tcop entries (gravity_entry_seams): tcop no longer links gravity_exec directly
     gravity_entry_seams::bind::set(runner::bind);
+    gravity_entry_seams::admit::set(runner::admit_only);
     gravity_entry_seams::describe::set(runner::describe);
     gravity_entry_seams::execute::set(runner::execute);
     gravity_entry_seams::fetch::set(runner::fetch);

@@ -90,6 +90,12 @@ fn register_if(on: bool) -> PgResult<()> {
     bgworker::RegisterBackgroundWorker(&worker(0))
 }
 
+/// The postmaster before `arm`, at every start: whether this one follows a crash of the server (the statement replay
+/// then binds no recorded argument), and the statement journals' argument values scrubbed if they are not to be kept.
+pub fn note_start(after_crash: bool) {
+    statements::note_start(after_crash);
+}
+
 pub fn arm() {
     let mut dbs: Vec<(Oid, Vec<RelSlot>)> = Vec::new(); // alloc: Cold
     for slot in pgrc_am::catalog::slots() {

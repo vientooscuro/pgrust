@@ -27,6 +27,12 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
+    /// `bind`'s admission alone (the statement replay): nothing of the statement is evaluated and the portal is left
+    /// unstarted. `Bound(true)`: the plan is admitted.
+    pub fn admit<'p>(portal: &'p Portal<'static>, cplan: CachedPlanHandle, params: ParamListHandle) -> PgResult<BindOutcome>
+);
+
+seam_core::seam!(
     pub fn start_bound(h: types_portal::QueryDescHandle, eflags: i32) -> PgResult<BindOutcome>
 );
 

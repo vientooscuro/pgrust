@@ -249,11 +249,8 @@ pub(crate) struct LoopState {
     pub(crate) log_defer_before: Option<Option<elog::ServerLogDefer>>,
 }
 
-pub(crate) fn error_recovery(
-    err: &PgError,
-    state: &mut LoopState,
-    first_attempt: bool,
-) -> PgResult<()> {
+// The first steps of `error_recovery`, before the report.
+fn error_entry(err: &PgError) {
     use init_small::globals as g;
 
     /* error_context_stack = NULL (postgres.c:4408): the Err-carried chain is
@@ -272,6 +269,28 @@ pub(crate) fn error_recovery(
     g::SetInterruptHoldoffCount(0);
     g::SetQueryCancelHoldoffCount(0);
     g::SetCritSectionCount(0);
+}
+
+/// `error_recovery` for a worker without a main loop (the statement replay), after one statement's error: what of it
+/// applies to a session without a client. The report, and the statement's own timeouts, are the caller's.
+pub fn statement_error_recovery(err: &PgError) -> PgResult<()> {
+    error_entry(err);
+    elog::clear_retired_debug_query_string();
+    init_small::globals::ClearQueryCancelPending();
+    xact::AbortCurrentTransaction()?;
+    portalmem::PortalErrorCleanup()?;
+    elog::FlushErrorState();
+    Ok(())
+}
+
+pub(crate) fn error_recovery(
+    err: &PgError,
+    state: &mut LoopState,
+    first_attempt: bool,
+) -> PgResult<()> {
+    use init_small::globals as g;
+
+    error_entry(err);
 
     // D4812: a statement the memory watchdog canceled frees its memory in the steps below, after the report; its report
     // and every line until the free go to the memory log's queue, so the free never waits on the server log's sink
@@ -1085,7 +1104,8 @@ pub(crate) fn run_one_iteration(mcx: Mcx<'_>, state: &mut LoopState) -> PgResult
 
 /// `f` as one statement of a worker without a main loop (the statement replay): an error unwound as a panic (an
 /// ereport through an infallible path) comes back as the statement's error, as `run_one_iteration` makes it; past the
-/// worker's top it would crash the whole server. Any other panic takes the crash path as in a backend.
+/// worker's top it would crash the whole server. Any other panic takes the crash path as in a backend. An error, either
+/// way, leaves the session for `statement_error_recovery`.
 pub fn statement_boundary<T>(f: impl FnOnce() -> PgResult<T>) -> PgResult<T> {
     // unwind-ok: stmt-boundary
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {

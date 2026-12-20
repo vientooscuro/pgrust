@@ -615,12 +615,20 @@ fn portal_mcx(portal: &Portal<'static>) -> Mcx<'static> {
     ctx.mcx()
 }
 
+/// With `admit_only` (the statement replay) Gravity's admission alone, and the executor is never started.
 fn bind_plan(
     portal: &Portal<'static>,
     plan: types_portal::CachedPlanHandle,
     params: ParamListHandle,
+    admit_only: bool,
 ) -> PgResult<gravity_entry_seams::BindOutcome> {
     use gravity_entry_seams::BindOutcome;
+    if admit_only {
+        return match gravity_entry_seams::admit::is_installed() {
+            true => gravity_entry_seams::admit::call(portal, plan, params),
+            false => Ok(BindOutcome::Bound(false)),
+        };
+    }
     match gravity_entry_seams::bind::call(portal, plan, params)? {
         BindOutcome::Bound(false) if matches!(plancache::CachedPlanStmtList(plan), [s] if plancache::plain_read(s)) => {
             pquery::PortalStartBound(portal, params)
@@ -640,6 +648,7 @@ fn bind_alternative(
     params: ParamListHandle,
     mut strategy: gravity_entry_seams::Replan,
     original: Box<types_error::PgError>,
+    admit_only: bool,
 ) -> PgResult<bool> {
     use gravity_entry_seams::{BindOutcome, Replan};
     let initial = portal.borrow().cplan;
@@ -686,7 +695,7 @@ fn bind_alternative(
         };
         pquery::stmt_list::free(old_stmts);
         plancache::ReleaseCachedPlan(old_plan);
-        match bind_plan(portal, plan, params)? {
+        match bind_plan(portal, plan, params, admit_only)? {
             BindOutcome::Bound(served) => {
                 candidate.admitted();
                 backend_status_seams::pgstat_report_plan_id::call(list[0].planId, false);
@@ -948,8 +957,11 @@ fn bind_params(
 /// message from its parameter format count to its last value), as
 /// `exec_bind_message` binds a client's, in an unnamed portal dropped before
 /// any Execute: the plan for the arguments is in the source's slot and
-/// Gravity's admission of it is filed where a client's Bind files it. Nothing
-/// of the statement runs. The portal's plan, and whether Gravity took it. The
+/// Gravity's admission of it is filed where a client's Bind files it. What
+/// runs: the parameter types' input or receive functions and the planner (its
+/// folding and selectivity estimates over the values). Not the statement's
+/// key expressions nor ExecutorStart: Gravity only admits (`bind_plan`'s
+/// `admit_only`). The portal's plan, and whether Gravity admitted it. The
 /// caller is inside a transaction; an error leaves the portal to its abort.
 fn bind_recorded(
     mcx: Mcx<'_>,
@@ -998,10 +1010,10 @@ fn bind_recorded(
     )?;
     snapmgr::PopActiveSnapshot()?;
     let served = if matches!(stmt_slice, [s] if plancache::plain_read(s)) {
-        match bind_plan(&portal, cplan, params)? {
+        match bind_plan(&portal, cplan, params, true)? {
             gravity_entry_seams::BindOutcome::Bound(served) => served,
             gravity_entry_seams::BindOutcome::Alternative { strategy, error } => {
-                bind_alternative(&portal, psrc, params, strategy, error)?
+                bind_alternative(&portal, psrc, params, strategy, error, true)?
             }
         }
     } else {
@@ -1198,13 +1210,13 @@ pub fn exec_bind_message<'mcx>(
             // Binding again would rebuild it before the guarded rearm.
             pquery::PortalStartParked(&portal, params)?;
         } else {
-            let served = match bind_plan(&portal, cplan, params)? {
+            let served = match bind_plan(&portal, cplan, params, false)? {
                 gravity_entry_seams::BindOutcome::Bound(served) => served,
                 gravity_entry_seams::BindOutcome::Alternative { strategy, error } => {
                     if !matches!(plancache::CachedPlanStmtList(cplan), [s] if plancache::plain_read(s)) {
                         return Err(error);
                     }
-                    bind_alternative(&portal, psrc, params, strategy, error)?
+                    bind_alternative(&portal, psrc, params, strategy, error, false)?
                 }
             };
             if !served {

@@ -101,12 +101,14 @@ pub enum Warm {
     FrontFiled,
     /// The replay's bind to recorded arguments raised.
     ArgsFailed,
+    /// The replay left recorded arguments unbound: binding or planning them could call user code.
+    UserCode,
 }
 
-const EVENTS: usize = Warm::ArgsFailed as usize + 1;
+const EVENTS: usize = Warm::UserCode as usize + 1;
 const NAMES: [&str; EVENTS] = [
     "recorded", "used", "dropped", "compacted", "corrupt", "forgotten", "replayed", "present", "ineligible",
-    "failed", "mismatch", "planned", "args_replayed", "plans_published", "front_filed", "args_failed",
+    "failed", "mismatch", "planned", "args_replayed", "plans_published", "front_filed", "args_failed", "args_user_code",
 ];
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -149,10 +151,10 @@ pub fn enabled() -> bool {
 /// Opt-in with PGRUST_WARM_STATEMENTS_ARGS=on, only with `enabled`: a record
 /// also keeps the argument values of its statement's latest execution, and
 /// the replay plans and admits the statement for them. The values are stored
-/// in the data directory as the client sent them, in files of mode 0600:
-/// whoever can read the heap files can read them. Without the switch no
-/// record holds a value, and a file that held some loses them when it is
-/// next opened for writing.
+/// in plaintext in the data directory as the client sent them, in files of
+/// mode 0600, and may include values that never reach a heap file (a password
+/// passed to `crypt($1, ...)`); base backups leave the directory out. A server
+/// started without the switch rewrites every journal without values (`scrub`).
 pub fn args_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| enabled() && env_on("PGRUST_WARM_STATEMENTS_ARGS"))
@@ -342,7 +344,12 @@ fn write_file(dir: &Path, db: u32, role: u32, records: &[Statement]) -> std::io:
         image.extend_from_slice(&encode(db, role, st));
     }
     let written = (|| {
-        let mut f = private(std::fs::OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp)?;
+        // A stale file, or a link planted in its place, is removed, never written through.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut f = private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
         f.write_all(&image)?;
         f.sync_all()?;
         std::fs::rename(&tmp, &to)
@@ -369,6 +376,107 @@ fn read_file(dir: &Path, db: u32, role: u32) -> (Vec<Statement>, bool) {
 /// A journal's statements, the most used first. Empty for a missing or unreadable file.
 pub fn load(data_dir: &str, db: u32, role: u32) -> Vec<Statement> {
     compact(read_file(&Path::new(data_dir).join(DIR), db, role).0, MAX_STATEMENTS)
+}
+
+/// The file of (`db`, `role`)'s replay mark (`Replaying`); not a journal's name.
+pub fn marker_name(db: u32, role: u32) -> String {
+    format!("{db}.{role}.replaying")
+}
+
+/// At server start, before any client or replay: without `args_enabled`
+/// (the journal itself on or off) every journal that holds an argument value
+/// is written again without any, whether or not its (database, role) ever
+/// connects again; a left temporary file and the replay's marks go.
+pub fn scrub(data_dir: &str) {
+    if !args_enabled() {
+        scrub_values(data_dir);
+    }
+}
+
+fn scrub_values(data_dir: &str) {
+    let dir = Path::new(data_dir).join(DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.ends_with(".tmp") || name.ends_with(".replaying") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    for (db, role) in journals(data_dir) {
+        let (mut records, clean) = read_file(&dir, db, role);
+        // A damaged tail may hold values the clean head does not show.
+        if clean && records.iter().all(|st| st.args.is_none()) {
+            continue;
+        }
+        for st in &mut records {
+            st.args = None;
+        }
+        if write_file(&dir, db, role, &compact(records, MAX_STATEMENTS)).is_err() {
+            let _ = std::fs::remove_file(dir.join(file_name(db, role)));
+        }
+    }
+}
+
+/// The replay's mark of the record whose recorded arguments it is binding
+/// (`marker_name`): a server crash in that bind leaves it set, and the next
+/// replay binds that record without them (`Replaying::open`, `strip_args`)
+/// instead of crashing again. Written to the page cache only: what it guards
+/// against is the server's own crash, not the machine's.
+pub struct Replaying {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Replaying {
+    /// (`db`, `role`)'s mark, and the key of the record a previous replay
+    /// left in progress. `None` for the mark: it cannot be kept.
+    pub fn open(data_dir: &str, db: u32, role: u32) -> (Option<Replaying>, Option<u64>) {
+        let path = Path::new(data_dir).join(DIR).join(marker_name(db, role));
+        // Read only as a plain file, then made anew: a link in its place is never followed.
+        let left = std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_type().is_file())
+            .then(|| std::fs::read(&path).ok())
+            .flatten()
+            .and_then(|b| match b[..] {
+                [k0, k1, k2, k3, k4, k5, k6, k7, 1] => Some(u64::from_le_bytes([k0, k1, k2, k3, k4, k5, k6, k7])),
+                _ => None,
+            });
+        let file = match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => None,
+            _ => private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&path).ok(),
+        };
+        (file.map(|file| Replaying { file, path }), left)
+    }
+
+    /// `key`'s bind begins. False: not marked, so not to be bound.
+    pub fn mark(&mut self, key: u64) -> bool {
+        let mut frame = [1u8; 9];
+        frame[..8].copy_from_slice(&key.to_le_bytes());
+        self.put(&frame, 0)
+    }
+
+    /// The marked bind ended, either way.
+    pub fn clear(&mut self) -> bool {
+        self.put(&[0], 8)
+    }
+
+    /// The replay ended: no mark is left.
+    pub fn finish(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+
+    fn put(&mut self, bytes: &[u8], at: u64) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::write_all_at(&self.file, bytes, at).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Seek;
+            self.file.seek(std::io::SeekFrom::Start(at)).is_ok() && self.file.write_all(bytes).is_ok()
+        }
+    }
 }
 
 /// The (database, role) of every journal in the data directory, the largest file first.
@@ -413,8 +521,9 @@ impl Journal {
         Journal { dir: Path::new(data_dir).join(DIR), files: HashMap::new(), keep_args }
     }
 
-    // What the file holds plus the uses seen since, written back whole.
-    fn rewrite(&mut self, db: u32, role: u32, drop_keys: &[u64], max: usize) {
+    // What the file holds plus the uses seen since, written back whole; the
+    // statements of `bare_keys` without arguments.
+    fn rewrite(&mut self, db: u32, role: u32, drop_keys: &[u64], bare_keys: &[u64], max: usize) {
         let (mut records, _) = read_file(&self.dir, db, role);
         let state = self.files.entry((db, role)).or_default();
         records.retain(|st| !drop_keys.contains(&st.key()));
@@ -425,7 +534,7 @@ impl Journal {
             if let Some(latest) = args.remove(&key) {
                 st.args = Some(latest);
             }
-            if !self.keep_args {
+            if !self.keep_args || bare_keys.contains(&key) {
                 st.args = None;
             }
         }
@@ -459,7 +568,7 @@ impl Journal {
         let (records, clean) = read_file(&self.dir, db, role);
         let unwanted = !self.keep_args && records.iter().any(|st| st.args.is_some());
         if !clean || records.len() > MAX_STATEMENTS || unwanted {
-            self.rewrite(db, role, &[], MAX_STATEMENTS);
+            self.rewrite(db, role, &[], &[], MAX_STATEMENTS);
             return;
         }
         let bytes = std::fs::metadata(self.dir.join(file_name(db, role))).map_or(0, |m| m.len());
@@ -501,7 +610,7 @@ impl Journal {
         }
         if state.known.len() >= MAX_STATEMENTS || state.bytes as usize + frame.len() > MAX_BYTES {
             // Room for the statements that come next: the least used go.
-            self.rewrite(db, role, &[], MAX_STATEMENTS - MAX_STATEMENTS / 8);
+            self.rewrite(db, role, &[], &[], MAX_STATEMENTS - MAX_STATEMENTS / 8);
         }
         let Some(state) = self.files.get_mut(&(db, role)) else { return };
         if state.bytes as usize + frame.len() > MAX_BYTES {
@@ -529,18 +638,28 @@ impl Journal {
     pub fn forget(&mut self, db: u32, role: u32, keys: &[u64]) {
         self.open(db, role);
         if self.files.contains_key(&(db, role)) {
-            self.rewrite(db, role, keys, MAX_STATEMENTS);
+            self.rewrite(db, role, keys, &[], MAX_STATEMENTS);
             for _ in keys {
                 note(Warm::Forgotten);
             }
         }
     }
 
+    /// The statements of these keys keep no arguments. False: not written.
+    pub fn strip(&mut self, db: u32, role: u32, keys: &[u64]) -> bool {
+        self.open(db, role);
+        if !self.files.contains_key(&(db, role)) {
+            return false;
+        }
+        self.rewrite(db, role, &[], keys, MAX_STATEMENTS);
+        self.files.contains_key(&(db, role))
+    }
+
     /// Write the use counts gathered since the last write.
     pub fn flush(&mut self) {
         let dirty: Vec<(u32, u32)> = self.files.iter().filter(|(_, s)| s.dirty).map(|(&k, _)| k).collect();
         for (db, role) in dirty {
-            self.rewrite(db, role, &[], MAX_STATEMENTS);
+            self.rewrite(db, role, &[], &[], MAX_STATEMENTS);
         }
     }
 }
@@ -549,6 +668,7 @@ enum Msg {
     Used(u32, u32, Statement),
     Rebound(u32, u32, Statement),
     Forget(u32, u32, Vec<u64>),
+    Strip(u32, u32, Vec<u64>, SyncSender<bool>),
 }
 
 // One writer per process, started by the first statement: backends hand over
@@ -566,6 +686,9 @@ fn writer(data_dir: &str) -> Option<&'static SyncSender<Msg>> {
                         Ok(Msg::Used(db, role, st)) => journal.used(db, role, &st),
                         Ok(Msg::Rebound(db, role, st)) => journal.rebound(db, role, &st),
                         Ok(Msg::Forget(db, role, keys)) => journal.forget(db, role, &keys),
+                        Ok(Msg::Strip(db, role, keys, done)) => {
+                            let _ = done.send(journal.strip(db, role, &keys));
+                        }
                         Err(RecvTimeoutError::Timeout) => journal.flush(),
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
@@ -597,6 +720,17 @@ pub fn rebound(data_dir: &str, db: u32, role: u32, st: Statement) {
     if args_enabled() && st.args.as_ref().is_some_and(|a| a.len() <= MAX_ARGS) {
         send(data_dir, Msg::Rebound(db, role, st));
     }
+}
+
+/// The statements of `keys` keep no arguments, written before this returns
+/// (true) or not known to be (false).
+pub fn strip_args(data_dir: &str, db: u32, role: u32, keys: Vec<u64>) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some(tx) = writer(data_dir) else { return false };
+    let (done, written) = sync_channel(1);
+    tx.send(Msg::Strip(db, role, keys, done)).is_ok() && written.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
 }
 
 /// The replay could not prepare the statements of `keys`.
@@ -815,6 +949,111 @@ mod tests {
         let kept = load(&data, 5, 10);
         assert_eq!(kept.len(), 4);
         assert!(kept.iter().all(|st| st.args.is_none()), "{kept:?}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    fn holds(bytes: &[u8], value: &[u8]) -> bool {
+        bytes.windows(value.len()).any(|w| w == value)
+    }
+
+    #[test]
+    fn a_start_without_the_switch_leaves_no_value_on_disk() {
+        let data = scratch("scrub");
+        let dir = Path::new(&data).join(DIR);
+        let mut journal = Journal::keeping(&data, true);
+        journal.used(5, 10, &bound("select a", 0, b"secret-a"));
+        journal.used(6, 10, &statement("select b", 0));
+        // A journal whose (database, role) never connects again is scrubbed too.
+        journal.used(7, 11, &bound("select c", 0, b"secret-c"));
+        std::fs::write(dir.join("5.10.tmp"), b"secret-t").unwrap();
+        std::fs::write(dir.join(marker_name(5, 10)), [0u8; 9]).unwrap();
+        let untouched = std::fs::read(dir.join(file_name(6, 10))).unwrap();
+        scrub_values(&data);
+        assert_eq!(load(&data, 5, 10), vec![statement("select a", 1)]);
+        assert_eq!(load(&data, 7, 11), vec![statement("select c", 1)]);
+        assert_eq!(std::fs::read(dir.join(file_name(6, 10))).unwrap(), untouched, "a journal without values stays");
+        assert!(!dir.join("5.10.tmp").exists());
+        assert!(!dir.join(marker_name(5, 10)).exists());
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            assert!(!holds(&std::fs::read(e.path()).unwrap(), b"secret-"), "{:?}", e.path());
+        }
+        // A damaged journal is written again whole up to its damage, without values.
+        let mut image = std::fs::read(dir.join(file_name(5, 10))).unwrap();
+        image.extend_from_slice(&encode(5, 10, &bound("select d", 1, b"secret-d"))[..20]);
+        std::fs::write(dir.join(file_name(5, 10)), &image).unwrap();
+        scrub_values(&data);
+        assert_eq!(parse(&std::fs::read(dir.join(file_name(5, 10))).unwrap(), 5, 10), (vec![statement("select a", 1)], true));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_bind_left_marked_by_a_crash_loses_its_arguments() {
+        let data = scratch("mark");
+        let path = Path::new(&data).join(DIR).join(marker_name(5, 10));
+        let mut journal = Journal::keeping(&data, true);
+        journal.used(5, 10, &bound("select a", 0, b"crashes"));
+        journal.used(5, 10, &bound("select b", 0, b"fine"));
+        let key = statement("select a", 0).key();
+
+        let (mark, left) = Replaying::open(&data, 5, 10);
+        assert_eq!(left, None);
+        let mut mark = mark.expect("a mark");
+        assert!(mark.mark(key));
+        // The server crashed binding it: the mark stays.
+        drop(mark);
+        let (mark, left) = Replaying::open(&data, 5, 10);
+        assert_eq!(left, Some(key));
+        assert!(journal.strip(5, 10, &[key]));
+        assert_eq!(load(&data, 5, 10), vec![statement("select a", 1), bound("select b", 1, b"fine")]);
+        // A bind that ended, either way, leaves nothing to drop; a finished replay no mark.
+        let mut mark = mark.expect("a mark");
+        assert!(mark.mark(key) && mark.clear());
+        drop(mark);
+        let (mark, left) = Replaying::open(&data, 5, 10);
+        assert_eq!(left, None);
+        mark.expect("a mark").finish();
+        assert!(!path.exists());
+
+        // A link in the mark's place is neither read nor written through.
+        #[cfg(unix)]
+        {
+            let target = Path::new(&data).join("elsewhere");
+            let mut frame = key.to_le_bytes().to_vec();
+            frame.push(1);
+            std::fs::write(&target, &frame).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let (mark, left) = Replaying::open(&data, 5, 10);
+            assert_eq!(left, None);
+            assert!(mark.expect("a mark").mark(7));
+            assert_eq!(std::fs::read(&target).unwrap(), frame);
+            assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_file());
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_rewrite_never_writes_through_a_left_temporary_file() {
+        let data = scratch("tmp");
+        let dir = Path::new(&data).join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(format!("{}.tmp", file_name(5, 10)));
+        std::fs::write(&tmp, b"stale").unwrap();
+        write_file(&dir, 5, 10, &[statement("select a", 1)]).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(load(&data, 5, 10), vec![statement("select a", 1)]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let target = Path::new(&data).join("target");
+            std::fs::write(&target, b"untouched").unwrap();
+            std::os::unix::fs::symlink(&target, &tmp).unwrap();
+            write_file(&dir, 5, 10, &[statement("select b", 1)]).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+            assert!(std::fs::symlink_metadata(&tmp).is_err());
+            assert_eq!(load(&data, 5, 10), vec![statement("select b", 1)]);
+            let mode = std::fs::metadata(dir.join(file_name(5, 10))).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let _ = std::fs::remove_dir_all(&data);
     }
 }

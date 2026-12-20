@@ -751,6 +751,8 @@ pub fn process_pm_child_exit() -> PgResult<()> {
                 continue;
             }
 
+            // FatalError is still set by the crash this start recovered from (C keeps it until the startup process ends).
+            let after_crash = with_pm(|pm| pm.fatal_error) || crate::supervisor::is_crash_restart();
             with_pm(|pm| {
                 pm.startup_status = StartupStatusEnum::NotRunning;
                 pm.fatal_error = false;
@@ -760,7 +762,7 @@ pub fn process_pm_child_exit() -> PgResult<()> {
             });
             statemachine::UpdatePMState(PMState::PM_RUN);
             with_pm(|pm| pm.conns_allowed = true);
-            launch_backend::rtpool::gravity_server_ready();
+            launch_backend::rtpool::gravity_server_ready(after_crash);
             // the catalog pre-warm worker runs to completion before connections are accepted
             with_pm(|pm| pm.start_worker_needed = true);
             launch_backend::rtpool::gravity_prewarm_wait(&prewarm_tick);
@@ -1066,7 +1068,7 @@ fn pm_promote_run() {
         pm.conns_allowed = true;
         pm.start_worker_needed = true;
     });
-    launch_backend::rtpool::gravity_server_ready();
+    launch_backend::rtpool::gravity_server_ready(crate::supervisor::is_crash_restart());
     launch_backend::rtpool::gravity_prewarm_wait(&prewarm_tick);
 }
 

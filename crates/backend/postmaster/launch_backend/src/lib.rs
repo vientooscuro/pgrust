@@ -2048,7 +2048,9 @@ pub mod rtpool {
     /// fold into the process fact cache, then the parts into residency — starts on the pool
     /// (`gravity_hosts::prime`), so the first plan of the process walks nothing. Without a pool
     /// nothing primes; the first serve's kick stays the fallback.
-    pub fn gravity_server_ready() {
+    /// `after_crash`: this start follows a crash of the server (`gravity_prewarm::note_start`).
+    pub fn gravity_server_ready(after_crash: bool) {
+        gravity_prewarm::note_start(after_crash);
         if let Some(pool) = gravity_parallel::installed_pool() {
             if gravity_hosts::ops::scan::pgrc::prime::kick_off(&|job| pool.spawn(job)) {
                 // everything a plan needs is in memory before the first connection

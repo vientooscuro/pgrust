@@ -281,6 +281,8 @@ fn int4_type_shape() -> types_tuple::PgTypeShape {
 
 const INT8OID: u32 = 20;
 
+const USER_FN: u32 = 16_400;
+
 fn install_catalog_fixture() {
     syscache_seams::lookup_pg_type_shape::set(|typid| {
         Ok(match typid {
@@ -432,6 +434,19 @@ fn install_catalog_fixture() {
                     proargtypes: one,
                 });
             }
+            // A user-made function (an OID past FirstNormalObjectId), never called: for the replay's user-code gate.
+            "user_fn" => {
+                let mut one = mcx::vec_with_capacity_in(mcx, 1)?;
+                one.extend([INT4OID]);
+                v.push(syscache_seams::PgProcCandidate {
+                    oid: USER_FN,
+                    pronamespace: 11,
+                    pronargs: 1,
+                    pronargdefaults: 0,
+                    provariadic: 0,
+                    proargtypes: one,
+                });
+            }
             _ => {}
         }
         Ok(v)
@@ -441,6 +456,7 @@ fn install_catalog_fixture() {
             1066 | 1067 => "generate_series",
             2803 => "count",
             2108 => "sum",
+            USER_FN => "user_fn",
             _ => return Ok(None),
         };
         let mut n = types_tuple::NameData::default();
@@ -479,6 +495,22 @@ fn install_catalog_fixture() {
                 proparallel: b's' as i8,
                 proretset: false,
                 proisstrict: false,
+                proleakproof: false,
+            }),
+            USER_FN => Some(syscache_seams::PgProcShape {
+                prolang: 14,
+                prosecdef: false,
+                proconfig_isnull: true,
+                pronamespace: 11,
+                prorettype: INT4OID,
+                provariadic: 0,
+                prosupport: 0,
+                pronargs: 1,
+                prokind: b'f' as i8,
+                provolatile: b'i' as i8,
+                proparallel: b's' as i8,
+                proretset: false,
+                proisstrict: true,
                 proleakproof: false,
             }),
             _ => None,
@@ -1116,6 +1148,38 @@ fn recorded_arguments_bind_as_a_clients_bind_does() {
     // A set for another parameter count, or one with bytes past its last value, is refused.
     assert!(bind(&[0, 0, 0, 0]).is_err());
     assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 2));
+}
+
+// The replay binds recorded arguments only to a statement whose binding and planning call no user code
+// (`shared::runs_user_code`): a call of a user-made function anywhere in its analyzed queries leaves it its source alone.
+// (A source over a user-made function cannot be saved here: its plan dependency needs the catalog cache.)
+#[test]
+fn a_statement_calling_user_code_is_replayed_without_its_arguments() {
+    install_fixtures();
+    let ctx = MemoryContext::new_bump("user-code-test");
+    let user_code = |sql: &str| {
+        crate::simple_query::start_xact_command().expect("transaction");
+        let found = (|| {
+            let mcx = ctx.mcx();
+            let raw = crate::simple_query::pg_parse_query(mcx, sql)?;
+            let (queries, _) =
+                crate::extended_query::pg_analyze_and_rewrite_varparams(mcx, &raw[0], sql, &[INT4OID], types_portal::QueryEnvHandle::NULL)?;
+            // The walker borrows the queries as long as their context lives.
+            let queries = Box::leak(Box::new(queries));
+            let mut found = false;
+            for q in queries.iter() {
+                found |= crate::simple_query::references_user_code(q)?;
+            }
+            Ok::<_, Box<types_error::PgError>>(found)
+        })();
+        crate::simple_query::finish_xact_command().expect("commit");
+        found.expect("analyzed")
+    };
+    assert!(user_code("select user_fn($1)"));
+    assert!(user_code("select * from (select user_fn($1)) s"));
+    assert!(user_code("select (select user_fn($1))"));
+    assert!(!user_code("select $1"));
+    assert!(!user_code("select count(*) from generate_series(1, $1)"));
 }
 
 // The replay's statement boundary: an error unwound as a panic comes back as the statement's error, the rest as is.

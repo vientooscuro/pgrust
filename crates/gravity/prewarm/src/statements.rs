@@ -5,15 +5,22 @@
 //! without arguments is built and dropped, which leaves what planning read in the process's caches. A statement
 //! recorded with the arguments of its latest execution (`warm_statements::args_enabled`) is bound to them instead, as a
 //! client's Bind binds them, in a portal dropped before any Execute: its plan for those arguments is published with the
-//! source, and Gravity's admission of that plan files the process-wide front and program tiers and the code cache.
-//! Nothing is executed, every statement runs in its own read-only transaction under a time limit, and a text or a set
-//! of arguments that no longer prepares leaves the journal.
+//! source, and Gravity admits that plan (the process-wide front and program tiers and the code cache are filed).
+//! Every statement runs in its own read-only transaction under a time limit, and a text or a set of arguments that no
+//! longer prepares leaves the journal.
+//!
+//! What runs: parse analysis (as before any bind: a literal's type input function, a user-made one too), and for a
+//! bind, the parameter types' input functions and the planner over the values (folding immutable functions,
+//! selectivity estimates). A statement whose binding or planning could call user code (a user-made function, operator or
+//! operator family, type, or a partitioned table) is never bound: its source alone is published. Gravity only
+//! admits: no key expression is evaluated, no executor started, nothing of the statement executed.
 //!
 //! What a record holds is never more than an input: the text is parsed and analyzed, the argument bytes are read by
 //! their types' input functions and the plan is built under the current catalog with the locks, invalidation checks
 //! and publishing rules of any client's statement. A table dropped or reshaped, a function replaced or a column
-//! retyped between two starts, or a crash, changes what the replay builds or makes it fail, never what a client is
-//! served.
+//! retyped between two starts changes what the replay builds or makes it fail, never what a client is served. A
+//! server crash inside a bind leaves the record's mark (`warm_statements::Replaying`): the next replay drops that
+//! record's arguments, and a server started again after a crash binds no recorded arguments at all.
 //!
 //! The postmaster waits `WAIT_MS` for the chain; what is left goes on behind the first connections at half duty.
 
@@ -40,6 +47,8 @@ pgsync::process_global! {
     static DATA_DIR: Mutex<String> = Mutex::new(String::new());
 }
 static DONE: AtomicBool = AtomicBool::new(true);
+/// This start follows a crash of the server (`note_start`).
+static AFTER_CRASH: AtomicBool = AtomicBool::new(false);
 /// When the chain started, as ns on the process clock plus one (0 = not started).
 static STARTED: AtomicU64 = AtomicU64::new(0);
 thread_local! {
@@ -71,14 +80,22 @@ fn worker(arg: u64) -> bgworker::BackgroundWorker {
     }
 }
 
+/// The postmaster at every start, before any connection or replay: whether it follows a crash, and the journals'
+/// argument values scrubbed when they are not to be kept (`warm_statements::scrub`).
+pub(crate) fn note_start(after_crash: bool) {
+    AFTER_CRASH.store(after_crash, Ordering::Release);
+    if let Some(data_dir) = data_dir() {
+        warm_statements::scrub(&data_dir);
+    }
+}
+
 /// The catalog pre-warm's last worker, before it reports the chain done: start the replay's chain, if there is anything
 /// to replay.
 pub(crate) fn start() {
     if !warm_statements::enabled() {
         return;
     }
-    let data_dir = init_small::globals::DataDir().map(str::to_string).or_else(|| gravity_driver::env::guc_text("data_directory")); // alloc: Cold
-    let Some(data_dir) = data_dir else { return };
+    let Some(data_dir) = data_dir() else { return };
     let journals = warm_statements::journals(&data_dir);
     if journals.is_empty() {
         return;
@@ -90,6 +107,10 @@ pub(crate) fn start() {
     if !matches!(bgworker::RegisterDynamicBackgroundWorker(worker(0)), Ok(Some(_))) {
         DONE.store(true, Ordering::Release);
     }
+}
+
+fn data_dir() -> Option<String> {
+    init_small::globals::DataDir().map(str::to_string).or_else(|| gravity_driver::env::guc_text("data_directory")) // alloc: Cold
 }
 
 fn since_start() -> Duration {
@@ -125,10 +146,11 @@ fn bgw_main(arg: u64) -> PgResult<()> {
     let r = replay(&data_dir, db, role, arg);
     match &r {
         Ok(c) => {
-            let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: {} recorded, {} published, {} present, {} ineligible, {} failed, {} of other settings, {} planned, {} bound to arguments, {} plans published, {} served, {} front entries filed, {} us", c.recorded, c.published, c.present, c.ineligible, c.failed, c.mismatch, c.planned, c.bound, c.plans, c.served, c.front, t0.elapsed_ns() / 1_000)); // alloc: Cold
+            let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: {} recorded, {} published, {} present, {} ineligible, {} failed, {} of other settings, {} planned, {} bound to arguments, {} plans published, {} admitted, {} front entries filed, {} us", c.recorded, c.published, c.present, c.ineligible, c.failed, c.mismatch, c.planned, c.bound, c.plans, c.admitted, c.front, t0.elapsed_ns() / 1_000)); // alloc: Cold
         }
         Err(e) => {
-            let _ = elog::elog(WARNING, format!("warm statements: database {db} role {role}: {}", e.message())); // alloc: Cold
+            // Not the message: it may quote a recorded argument.
+            let _ = elog::elog(WARNING, format!("warm statements: database {db} role {role}: stopped {:?}", e.sqlstate())); // alloc: Cold
         }
     }
     pass_on();
@@ -169,11 +191,11 @@ struct Counts {
     failed: u64,
     mismatch: u64,
     planned: u64,
-    /// Statements bound to their recorded arguments, the plans of those published, the ones Gravity took, and the
+    /// Statements bound to their recorded arguments, the plans of those published, the ones Gravity admitted, and the
     /// front tier variants their admissions filed.
     bound: u64,
     plans: u64,
-    served: u64,
+    admitted: u64,
     front: u64,
 }
 
@@ -201,7 +223,7 @@ fn in_transaction<T>(f: impl FnOnce() -> PgResult<T>) -> PgResult<PgResult<T>> {
             Ok(Ok(v))
         }
         Err(e) => {
-            xact::AbortCurrentTransaction()?;
+            postgres::main_loop::statement_error_recovery(&e)?;
             Ok(Err(e))
         }
     }
@@ -255,7 +277,7 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
         return Ok(c);
     }
     let budget = wait_budget();
-    let with_args = warm_statements::args_enabled();
+    let (mut mark, with_args) = marked(data_dir, db, role);
     let mut gone: Vec<u64> = Vec::new(); // alloc: Cold
     for st in &records {
         if st.fingerprint != fingerprint || st.settings != settings {
@@ -265,9 +287,15 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
         }
         postgres::check_for_interrupts()?;
         let t = MonoStamp::now();
-        let args = st.args.as_deref().filter(|_| with_args);
+        let args = match (st.args.as_deref(), mark.as_mut()) {
+            (Some(args), Some(m)) if with_args => m.mark(st.key()).then_some(args),
+            _ => None,
+        };
         let filed = gravity_exec::admit::front_tier::filed();
         let prepared = in_transaction(|| prepare(&st.sql, &st.declared, args))?;
+        if let (Some(_), Some(m)) = (args, mark.as_mut()) {
+            m.clear();
+        }
         let filed = gravity_exec::admit::front_tier::filed() - filed;
         c.front += filed;
         warm_statements::note_n(Warm::FrontFiled, filed);
@@ -287,7 +315,7 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
                 if let Some(bound) = bound {
                     c.bound += 1;
                     warm_statements::note(Warm::ArgsReplayed);
-                    c.served += bound.served as u64;
+                    c.admitted += bound.admitted as u64;
                     if bound.plan_published {
                         c.plans += 1;
                         warm_statements::note(Warm::PlanPublished);
@@ -318,5 +346,29 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
         }
     }
     warm_statements::forget(data_dir, db, role, gone);
+    if let Some(m) = mark {
+        m.finish();
+    }
     Ok(c)
+}
+
+/// (`db`, `role`)'s replay mark, and whether recorded arguments are bound this time. A record a previous replay left
+/// marked (the server crashed binding it) loses its arguments first; if that cannot be written, the mark stays as it
+/// was and nothing is bound.
+fn marked(data_dir: &str, db: u32, role: u32) -> (Option<warm_statements::Replaying>, bool) {
+    if !warm_statements::args_enabled() {
+        return (None, false);
+    }
+    let (mut mark, left) = warm_statements::Replaying::open(data_dir, db, role);
+    if let Some(key) = left {
+        let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: a statement's recorded arguments are dropped after a crash binding them")); // alloc: Cold
+        if !warm_statements::strip_args(data_dir, db, role, vec![key]) {
+            if let Some(m) = mark.as_mut() {
+                m.mark(key);
+            }
+            return (None, false);
+        }
+    }
+    let with_args = mark.is_some() && !AFTER_CRASH.load(Ordering::Acquire);
+    (mark, with_args)
 }

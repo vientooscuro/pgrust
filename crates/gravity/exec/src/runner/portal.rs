@@ -372,6 +372,60 @@ pub fn bind(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamList
     }
 }
 
+/// The Bind's admission alone, for the statement replay: `bind`'s routing and admission of the plan (the memo, the front
+/// and program tiers, the code cache), then nothing more: no key expression is evaluated, no snapshot or relation is
+/// taken and the portal is left unstarted. `Bound(true)`: the plan is admitted.
+pub fn admit_only(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamListHandle) -> PgResult<gravity_entry_seams::BindOutcome> {
+    use gravity_entry_seams::BindOutcome;
+    if super::execute::executor_hooks_active() {
+        return Ok(BindOutcome::Bound(false));
+    }
+    prime_once();
+    let Some(key) = glue::plan_key(cplan, 0) else { return Ok(BindOutcome::Bound(false)) };
+    let mut alternative = None;
+    let r = pquery::with_portal_owner(portal, || {
+        crate::with_backend(|b| -> PgResult<bool> {
+            if !bind_offered(b, portal, cplan, key)? {
+                return Ok(false);
+            }
+            Ok(lookup_or_admit(b, key, cplan, params).inspect_err(|e| alternative = alternative_for(e))?.is_some())
+        })
+        .unwrap_or(Ok(false))
+    });
+    match r {
+        Ok(admitted) => Ok(BindOutcome::Bound(admitted)),
+        Err(error) => match alternative {
+            Some(strategy) => Ok(BindOutcome::Alternative { strategy, error }),
+            None => Err(error),
+        },
+    }
+}
+
+/// Whether the served Bind takes `cplan`'s statement at all (`Ok(false)`: the portal's own strategy runs it).
+fn bind_offered(b: &mut Backend, portal: &Portal<'static>, cplan: CachedPlanHandle, key: PlanKey) -> PgResult<bool> {
+    // The runner binds one plannable query; a utility or a multi-statement list (PORTAL_MULTI_QUERY) is the
+    // portal's own strategy, and is never memoized as refused (the portal's ProcessQuery offers each query of a
+    // rule-rewritten list at the entry seam).
+    let stmts = plancache::CachedPlanStmtList(cplan);
+    if stmts.len() != 1 || !stmts.first().is_some_and(admit::offered) {
+        b.note_fallthrough(admit::NOT_OFFERED);
+        return Ok(false);
+    }
+    let named = !portal.borrow().name.is_empty();
+    if stmts.first().is_some_and(|p| super::execute::entry_routed(p, named) || super::execute::rewriter_added(p)) {
+        return Ok(false);
+    }
+    // D3580: WHERE CURRENT OF a named portal with row marks over a plan that prunes at start reads PG's
+    // es_unpruned_relids, which the portal's own strategy keeps (the entry's `unpruned`): routing, never a refusal
+    if named && stmts.first().is_some_and(|p| !p.rowMarks.is_nil() && !p.partPruneInfos.is_nil()) {
+        return Ok(false);
+    }
+    if b.lookup(key) == Some(Verdict::Refused) {
+        return Err(fall("memo: refused plan"));
+    }
+    Ok(true)
+}
+
 fn bind_owned(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamListHandle, alternative: &mut Option<gravity_entry_seams::Replan>) -> PgResult<bool> {
     // D3198: an executor-hook module acts on this backend's statements: the portal runs its own strategy, whose executor
     // seams the entry serves with the hooks fired (`execute::executor_hooks_active`)
@@ -388,26 +442,10 @@ fn bind_owned(portal: &Portal<'static>, cplan: CachedPlanHandle, params: ParamLi
         return Ok(false);
     };
     let r = crate::with_backend(|b| -> PgResult<bool> {
-        // The runner binds one plannable query; a utility or a multi-statement list (PORTAL_MULTI_QUERY) is the
-        // portal's own strategy, and is never memoized as refused (the portal's ProcessQuery offers each query of a
-        // rule-rewritten list at the entry seam).
-        let stmts = plancache::CachedPlanStmtList(cplan);
-        if stmts.len() != 1 || !stmts.first().is_some_and(admit::offered) {
-            b.note_fallthrough(admit::NOT_OFFERED);
+        if !bind_offered(b, portal, cplan, key)? {
             return Ok(false);
         }
         let named = !portal.borrow().name.is_empty();
-        if stmts.first().is_some_and(|p| super::execute::entry_routed(p, named) || super::execute::rewriter_added(p)) {
-            return Ok(false);
-        }
-        // D3580: WHERE CURRENT OF a named portal with row marks over a plan that prunes at start reads PG's
-        // es_unpruned_relids, which the portal's own strategy keeps (the entry's `unpruned`): routing, never a refusal
-        if named && stmts.first().is_some_and(|p| !p.rowMarks.is_nil() && !p.partPruneInfos.is_nil()) {
-            return Ok(false);
-        }
-        if b.lookup(key) == Some(Verdict::Refused) {
-            return Err(fall("memo: refused plan"));
-        }
         let Some(slot_idx) = b.execs.iter().position(|s| s.as_ref().is_none_or(|s| !s.live)) else {
             b.note_fallthrough("no free exec slot");
             return Ok(false);
