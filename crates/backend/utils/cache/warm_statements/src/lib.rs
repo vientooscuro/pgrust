@@ -114,10 +114,15 @@ fn env_off(name: &str) -> bool {
     })
 }
 
-/// PGRUST_WARM_STATEMENTS=off, or no shared statements at all (PGRUST_SHARED_STATEMENTS=off).
+/// Opt-in with PGRUST_WARM_STATEMENTS=on; never without shared statements (PGRUST_SHARED_STATEMENTS=off).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !env_off("PGRUST_WARM_STATEMENTS") && !env_off("PGRUST_SHARED_STATEMENTS"))
+    *ON.get_or_init(|| {
+        std::env::var("PGRUST_WARM_STATEMENTS").is_ok_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("on") || v == "1"
+        }) && !env_off("PGRUST_SHARED_STATEMENTS")
+    })
 }
 
 struct Reader<'a>(&'a [u8]);
