@@ -43,9 +43,8 @@ pub(crate) fn record_at(b: &mut FunctionBuilder<'_>, env: &Env, l: &RecordLayout
     let h = b.declare_host_once(name, &[Type::Ptr, Type::Ptr, Type::I64, Type::I64][..3 + at.is_some() as usize], Some(Type::Ptr), addr, flags);
     let s = b.declare_stack_slot((8 * LAYOUT_WORDS) as u32, 8);
     let p = b.stack_addr(s);
-    let words: [u64; LAYOUT_WORDS] = l.words();
-    for (i, w) in words.iter().enumerate() {
-        let c = b.const_raw(Type::I64, *w);
+    for i in 0..LAYOUT_WORDS {
+        let c = crate::table::size::layout_word(b, l, i);
         b.store(p, 8 * i as i32, c);
     }
     let n = b.iconst(Type::I64, HashAgg::bytes(l, 1) as i64);

@@ -98,13 +98,36 @@ pub(crate) fn domain(b: &mut FunctionBuilder<'_>, env: &Env, t: &TableDecl) -> (
 /// sizing or estimate-bypass decision moves under it.
 const GROUPS_MAX: i64 = u32::MAX as i64;
 
+/// `PGRUST_GRAVITY_WIDE_BY_ID` (read once): `off` = a wide layout's interned address is emitted as a constant again.
+fn wide_by_id() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !gravity_driver::env::text("PGRUST_GRAVITY_WIDE_BY_ID").is_some_and(|t| t.trim().eq_ignore_ascii_case("off")))
+}
+
+/// Word `i` of `layout` (`RecordLayout::words`) as a value. A wide layout's fifth word is its interned tier's address,
+/// which is another in every process: emitted as a constant it made the IR, its code key and its persistent image the
+/// process's own, compiled again after every restart. It is read by content id instead (gravity_program `wide_layout`).
+pub(crate) fn layout_word(b: &mut FunctionBuilder<'_>, layout: &RecordLayout, i: usize) -> Value {
+    let w = layout.words()[i];
+    let id = match gravity_abi::layout::unword(layout.wide) {
+        Some(wide) if i == gravity_abi::breaker::LAYOUT_WORDS - 1 && wide_by_id() => gravity_program::wide_id(wide),
+        _ => 0,
+    };
+    if id == 0 {
+        return b.const_raw(Type::I64, w);
+    }
+    let flags = HostFlags { pure: true, worker: true, touches_memory: false, may_error: false, state: gravity_ir::StateMask::NONE };
+    let h = b.declare_host_once("wide_layout", &[Type::I64], Some(Type::I64), gravity_abi::host_words!(gravity_program::wide_layout(id)), flags);
+    let id = b.const_raw(Type::I64, id);
+    b.call_host(h, &[id], Some(Type::I64)).expect("wide_layout returns the address")
+}
+
 /// `layout`'s words in a stack slot (`agg_open` copies them into T1; the state then points at T1's copy).
 fn layout_slot(b: &mut FunctionBuilder<'_>, layout: &RecordLayout) -> Value {
-    let w: [u64; 5] = layout.words();
     let slot = b.declare_stack_slot(40, 8);
     let p = b.stack_addr(slot);
-    for (i, w) in w.iter().enumerate() {
-        let v = b.const_raw(Type::I64, *w);
+    for i in 0..gravity_abi::breaker::LAYOUT_WORDS {
+        let v = layout_word(b, layout, i);
         b.store(p, 8 * i as i32, v);
     }
     p

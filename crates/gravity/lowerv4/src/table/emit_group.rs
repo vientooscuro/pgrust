@@ -94,9 +94,8 @@ fn desc_cmp(b: &mut FunctionBuilder<'_>, layout: &gravity_abi::breaker::RecordLa
     let procs_at = if wide { DESC_SORT + 8 * sort.len() } else { DESC_PROCS };
     let slot = b.declare_stack_slot(if wide { (procs_at + 8 * sort.len()) as u32 } else { DESC_BYTES }, 8);
     let d = b.stack_addr(slot);
-    let words: [u64; gravity_abi::breaker::LAYOUT_WORDS] = layout.words();
-    for (i, w) in words.iter().enumerate() {
-        let v = b.iconst(Type::I64, *w as i64);
+    for i in 0..gravity_abi::breaker::LAYOUT_WORDS {
+        let v = crate::table::size::layout_word(b, layout, i);
         b.store(d, (DESC_LAYOUT + 8 * i) as i32, v);
     }
     let form = b.iconst(Type::I64, form as i64);

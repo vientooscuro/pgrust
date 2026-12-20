@@ -411,9 +411,13 @@ impl OwnerDesc {
     }
 }
 
+#[repr(C)]
 pub(crate) struct WideNode {
     w: WideLayout,
     next: *const WideNode,
+    /// The layout's content id (`wide_id`), 0 when another interned layout holds it; `chain` the next of its bucket.
+    id: u64,
+    chain: *const WideNode,
 }
 
 pub(crate) struct WideHead(*const WideNode);
@@ -422,6 +426,69 @@ pub(crate) struct WideHead(*const WideNode);
 unsafe impl Send for WideHead {}
 
 pub(crate) static WIDE: pgsync::Mutex<WideHead> = pgsync::Mutex::new(WideHead(core::ptr::null()));
+
+const WIDE_BUCKETS: usize = 64;
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_NODE: core::sync::atomic::AtomicPtr<WideNode> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// The interned layouts by content id: read without the lock by `wide_layout`, linked under `WIDE`'s.
+static WIDE_BY_ID: [core::sync::atomic::AtomicPtr<WideNode>; WIDE_BUCKETS] = [NO_NODE; WIDE_BUCKETS];
+
+/// FNV-1a over the derived `Hash`: the same id for the same layout in every process of this binary.
+struct IdHasher(u64);
+
+impl core::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
+/// A wide layout's content id, never 0.
+fn content_id(w: &WideLayout) -> u64 {
+    use core::hash::{Hash, Hasher};
+    let mut h = IdHasher(0xcbf2_9ce4_8422_2325);
+    w.hash(&mut h);
+    h.finish() | 1
+}
+
+fn by_id(id: u64) -> *const WideNode {
+    let mut p = WIDE_BY_ID[id as usize % WIDE_BUCKETS].load(core::sync::atomic::Ordering::Acquire) as *const WideNode;
+    while !p.is_null() {
+        // SAFETY: every node is a leaked `Box`, written once before it is linked.
+        let n = unsafe { &*p };
+        if n.id == id {
+            return p;
+        }
+        p = n.chain;
+    }
+    core::ptr::null()
+}
+
+/// The content id of the interned layout `w` (`intern_wide`'s answer); 0: it has none (a layout not interned, or one
+/// whose id another layout took first), and its user carries the address.
+pub fn wide_id(w: &'static WideLayout) -> u64 {
+    let id = content_id(w);
+    let n = by_id(id);
+    // SAFETY: `by_id` answers a linked node or null.
+    if !n.is_null() && core::ptr::eq(unsafe { &(*n).w }, w) { id } else { 0 }
+}
+
+gravity_abi::host! {
+    /// The address of the layout interned under content id `id` (`wide_id`), as a layout's fifth word. Emitted code names
+    /// a wide layout by this id, not by its address, which differs in every process: the code key and the persistent
+    /// image (gravity_backend `disk`) of a program over a wide layout are then the same after a restart. 0 for an id
+    /// nothing was interned under, which no lowering of this process emits.
+    pub fn wide_layout(id: u64) -> u64 {
+        by_id(id) as u64
+    }
+}
+
+const _: () = assert!(core::mem::offset_of!(WideNode, w) == 0, "`wide_layout` answers the node's address as its layout's");
 
 /// The wide tier's `WideLayout` interned per process, leaked once per shape: the code carries the pointer, so it hits the code cache in every session (D069).
 pub(crate) fn intern_wide(w: WideLayout) -> &'static WideLayout {
@@ -439,8 +506,15 @@ pub(crate) fn intern_wide(w: WideLayout) -> &'static WideLayout {
     let slots: &'static [SlotKind] = Box::leak(w.slots.to_vec().into_boxed_slice()); // alloc: Cold
     let slot_off: &'static [u32] = Box::leak(w.slot_off.to_vec().into_boxed_slice()); // alloc: Cold
     let w = WideLayout { keys, slots, slot_off, ..w };
-    let n: &'static WideNode = Box::leak(Box::new(WideNode { w, next: head.0 })); // alloc: Cold
+    let id = content_id(&w);
+    let bucket = &WIDE_BY_ID[id as usize % WIDE_BUCKETS];
+    let chain = bucket.load(core::sync::atomic::Ordering::Acquire) as *const WideNode;
+    let taken = !by_id(id).is_null();
+    let n: &'static WideNode = Box::leak(Box::new(WideNode { w, next: head.0, id: if taken { 0 } else { id }, chain })); // alloc: Cold
     head.0 = n;
+    if !taken {
+        bucket.store(n as *const WideNode as *mut WideNode, core::sync::atomic::Ordering::Release);
+    }
     &n.w
 }
 
@@ -565,5 +639,35 @@ impl WordsDesc {
     /// The slots in the runner's fact order: top-k, dense lo, dense hi, bits, order.
     pub const fn slots(&self) -> [u16; 5] {
         [self.topk, self.dense_lo, self.dense_hi, self.bits, self.order]
+    }
+}
+
+#[cfg(test)]
+mod wide_id_tests {
+    use super::*;
+
+    fn wide(nkeys: usize) -> RecordLayout {
+        let arena = crate::arena::Arena::new(1 << 16);
+        let keys = vec![KeyKind::I64; nkeys];
+        let slots = vec![SlotKind::Count; 12];
+        let l = record_layout(arena.handle(), &keys, &slots, false);
+        assert!(gravity_abi::layout::unword(l.wide).is_some(), "a wide layout");
+        l
+    }
+
+    /// An interned wide layout is found again by its content id, and another shape has another id.
+    #[test]
+    fn an_interned_layout_is_read_by_its_content_id() {
+        let (a, b) = (wide(11), wide(13));
+        let (wa, wb) = (gravity_abi::layout::unword(a.wide).unwrap(), gravity_abi::layout::unword(b.wide).unwrap());
+        let (ia, ib) = (wide_id(wa), wide_id(wb));
+        assert!(ia != 0 && ib != 0 && ia != ib);
+        assert_eq!(wide_layout(ia), wa as *const WideLayout as u64);
+        assert_eq!(wide_layout(ib), wb as *const WideLayout as u64);
+        // the same shape again is the same node, so the same id and address
+        let again = gravity_abi::layout::unword(wide(11).wide).unwrap();
+        assert!(core::ptr::eq(again, wa) && wide_id(again) == ia);
+        assert_eq!(content_id(wa), content_id(&WideLayout { keys: wa.keys, slots: wa.slots, slot_off: wa.slot_off, size: wa.size, sentinel_off: wa.sentinel_off, valid_off: wa.valid_off }), "the id is the content's, not the address's");
+        assert_eq!(wide_layout(0x1234_5678_9abc_def1), 0, "an id nothing was interned under");
     }
 }
