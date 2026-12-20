@@ -395,6 +395,8 @@ struct SourcePart {
     // Size of the copy a reader makes of the query list.
     query_bytes: usize,
     bytes: usize,
+    // A reader has told the journal of the statement's use (`SharedStatement::first_use`).
+    used: AtomicBool,
     raw: &'static RawStmt<'static>,
     queries: &'static [Query<'static>],
     // Holds the two trees above. Taken only by the drop.
@@ -501,6 +503,11 @@ impl SharedStatement {
 
     pub(super) fn source_bytes(&self) -> usize {
         self.0.source.bytes
+    }
+
+    /// True once per published statement: for the first backend that copies it and asks.
+    pub fn first_use(&self) -> bool {
+        !self.0.source.used.swap(true, Ordering::Relaxed)
     }
 
     /// The word its publisher gave `ShareFunctionPlan`.
@@ -1025,6 +1032,7 @@ fn new_source_part(p: &Picked, word: u32) -> PgResult<(SourcePart, [usize; 2])> 
         locks: locks.into_boxed_slice(),
         query_bytes: used.saturating_sub(raw_bytes),
         bytes,
+        used: AtomicBool::new(false),
         raw,
         queries,
         root: Some(root),

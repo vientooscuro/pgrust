@@ -1622,6 +1622,9 @@ fn source_is_published_without_a_plan_and_adopted_for_any_arguments() {
     let h2 = AdoptCachedPlan(&found[0], reader.moves()).unwrap().expect("adopted");
     assert_eq!(query_text(CachedPlanQueryList(h2).unwrap()), query_text(CachedPlanQueryList(h).unwrap()));
     assert_eq!(CachedPlanParamTypes(h2), CachedPlanParamTypes(h));
+    // One reader of a published statement is its first.
+    assert!(found[0].first_use());
+    assert!(!store.candidates(&reader, sql, &[INT4OID])[0].first_use());
     SaveCachedPlan(h2).unwrap();
     // The entry holds no plan, whatever the arguments: the reader plans for itself.
     for key in [7, 8] {

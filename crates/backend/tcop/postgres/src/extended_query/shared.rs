@@ -79,9 +79,9 @@ pub(super) fn track(
     declared: &[Oid],
     candidates: Vec<SharedStatement>,
 ) {
-    // An adopted source is in the store already: only its use is left to note.
+    // An adopted source is in the store already: only its use is left to note, by the first backend that copies it.
     let adopted = !candidates.is_empty();
-    if adopted {
+    if candidates.first().is_some_and(SharedStatement::first_use) {
         journal(&probe, source, declared);
     }
     let entry = Tracked { source, probe, declared: declared.to_vec(), candidates, settled: None, source_settled: adopted };
