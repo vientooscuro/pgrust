@@ -48,8 +48,19 @@ pub fn store_mutation_count() -> u64 {
     STORE_MUTATIONS.get()
 }
 
+// The settings `plan_settings_fingerprint` leaves out: the transaction's own options, and what a session shows of its
+// socket (a session with no client behind it shows zeroes, and would never meet a client's fingerprint).
+fn outside_plans(name: &str) -> bool {
+    matches!(
+        name,
+        "transaction_isolation" | "transaction_read_only" | "transaction_deferrable" | "tcp_keepalives_idle"
+            | "tcp_keepalives_interval" | "tcp_keepalives_count" | "tcp_user_timeout"
+    )
+}
+
 /// A fingerprint of every setting's current value but the transaction's own options (`transaction_isolation`,
-/// `transaction_read_only`, `transaction_deferrable`), which no parse analysis or plan reads. `store_mutation_count`
+/// `transaction_read_only`, `transaction_deferrable`) and its socket's (`tcp_keepalives_*`, `tcp_user_timeout`), which no parse
+/// analysis or plan reads. `store_mutation_count`
 /// moves at every BEGIN that names an isolation level and at that transaction's end, so a cache keyed by it alone never
 /// survives a driver that opens its transactions that way (Npgsql's `BeginTransaction`): a statement repeated once per
 /// transaction was parsed and planned anew each time. Computed once per store mutation (a walk of the registry), then
@@ -66,7 +77,7 @@ pub fn plan_settings_fingerprint() -> u64 {
     let fp = with_store(|reg| {
         let mut h = 0u64;
         for var in reg.iter() {
-            if matches!(var.name(), "transaction_isolation" | "transaction_read_only" | "transaction_deferrable") {
+            if outside_plans(var.name()) {
                 continue;
             }
             crate::registry::mix_current_value(var, &mut h);
@@ -76,6 +87,33 @@ pub fn plan_settings_fingerprint() -> u64 {
     .unwrap_or(at.0);
     MEMO.set((at.0, at.1, fp));
     fp
+}
+
+/// Name and settable value of every setting `plan_settings_fingerprint` reads whose value did not come from the server's
+/// own configuration: a database's or a role's, the client's startup packet, a SET. What another session of the same
+/// role must be given to reach the same fingerprint.
+pub fn plan_settings_overrides() -> Vec<(String, String)> {
+    with_store(|reg| {
+        reg.iter()
+            .filter(|var| {
+                var.gen().source >= types_guc::PGC_S_GLOBAL
+                    && !outside_plans(var.name())
+            })
+            .map(|var| (var.name().to_string(), crate::registry::raw_config_value(var)))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Name and shown value of every setting `plan_settings_fingerprint` reads, for telling two sessions' fingerprints apart.
+pub fn plan_settings_values() -> Vec<(String, String)> {
+    with_store(|reg| {
+        reg.iter()
+            .filter(|var| !outside_plans(var.name()))
+            .map(|var| (var.name().to_string(), crate::registry::show_guc_option(var, false)))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// This thread's registry generation (see STORE_GEN).

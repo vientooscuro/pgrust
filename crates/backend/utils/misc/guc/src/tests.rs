@@ -2387,3 +2387,26 @@ fn point_write_and_keep_on_at_boot_set_per_session() {
     assert_eq!((write, keep), (false, false));
     assert_eq!(b.join().unwrap(), (true, true), "another session's SETs leave this one's values alone");
 }
+
+// The fingerprint names a session's settings, not the modules it has loaded: a module's setting at its default adds
+// nothing when it appears, a changed one does, and going back to the default goes back to the fingerprint.
+#[test]
+fn settings_fingerprint_ignores_defaults_and_names_changes() {
+    setup();
+    let base = store::plan_settings_fingerprint();
+    DefineCustomStringVariable("wfp.name", Some("desc"), None, Some("boot"), PGC_USERSET, 0).unwrap();
+    assert_eq!(store::plan_settings_fingerprint(), base);
+    assert!(!store::plan_settings_overrides().iter().any(|(name, _)| name == "wfp.name"));
+
+    assert_eq!(set_session("wfp.name", Some("other")).unwrap(), 1);
+    let changed = store::plan_settings_fingerprint();
+    assert_ne!(changed, base);
+    assert!(store::plan_settings_overrides().contains(&("wfp.name".to_string(), "other".to_string())));
+    assert_eq!(set_session("wfp.name", Some("another")).unwrap(), 1);
+    assert_ne!(store::plan_settings_fingerprint(), changed);
+
+    assert_eq!(set_session("wfp.name", Some("boot")).unwrap(), 1);
+    assert_eq!(store::plan_settings_fingerprint(), base);
+    // What the session was given is listed even when it is the default: another session takes it the same way.
+    assert!(store::plan_settings_overrides().contains(&("wfp.name".to_string(), "boot".to_string())));
+}

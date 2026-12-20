@@ -1101,10 +1101,23 @@ pub(crate) fn mix_current_value(record: &GucVariable, h: &mut u64) {
         GucVariable::String(c) => c.show_hook,
         GucVariable::Enum(c) => c.show_hook,
     };
-    mix_str(h, record.name());
     if let Some(slot) = hook.filter(|s| s.installed()) {
+        mix_str(h, record.name());
         return mix_str(h, &(slot.get())());
     }
+    // A setting at its built-in default adds nothing: a module's own settings appear in a session when the module
+    // loads (plpgsql's at the session's first PL/pgSQL call), and the session's statements mean what they meant before.
+    let at_boot = match record {
+        GucVariable::Bool(c) => current_bool(c) == c.boot_val,
+        GucVariable::Int(c) => current_int(c) == c.boot_val,
+        GucVariable::Real(c) => current_real(c).to_bits() == c.boot_val.to_bits(),
+        GucVariable::Enum(c) => current_enum(c) == c.boot_val,
+        GucVariable::String(c) => current_string(c) == c.boot_val,
+    };
+    if at_boot {
+        return;
+    }
+    mix_str(h, record.name());
     match record {
         GucVariable::Bool(c) => mix(h, u64::from(current_bool(c))),
         GucVariable::Int(c) => mix(h, current_int(c) as u64),
