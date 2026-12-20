@@ -380,8 +380,8 @@ pub fn warm_bound(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], args: &[u8]) -
             if !super::repeat::shareable(source) || !transaction_shares() {
                 return Ok(Some((Warmed::Ineligible, None)));
             }
-            // The source alone when binding or planning the values could call user code.
-            let bound = match runs_user_code(source)? {
+            // The source alone when binding or planning the values could call user code, unless asked for (`args_all`).
+            let bound = match !warm_statements::args_all() && runs_user_code(source)? {
                 true => {
                     warm_statements::note(warm_statements::Warm::UserCode);
                     None

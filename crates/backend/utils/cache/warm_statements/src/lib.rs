@@ -157,7 +157,15 @@ pub fn enabled() -> bool {
 /// started without the switch rewrites every journal without values (`scrub`).
 pub fn args_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled() && env_on("PGRUST_WARM_STATEMENTS_ARGS"))
+    *ON.get_or_init(|| enabled() && (env_on("PGRUST_WARM_STATEMENTS_ARGS") || args_all()))
+}
+
+/// PGRUST_WARM_STATEMENTS_ARGS=all: `args_enabled`, and the replay also binds and plans statements that reference
+/// user-made functions, operators and types. Their input functions, and whatever the planner folds or estimates with,
+/// then run at server start under the recording role in a read-only transaction; nothing is executed past planning.
+pub fn args_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled() && std::env::var("PGRUST_WARM_STATEMENTS_ARGS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all")))
 }
 
 struct Reader<'a>(&'a [u8]);
