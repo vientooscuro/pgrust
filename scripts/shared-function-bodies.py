@@ -52,6 +52,10 @@ def transcript(connect):
             'select v from p where k = 1';
         set search_path = fnshare_a;
         create function fnshare.floating() returns text stable language sql as 'select v from p where k = 1';
+        create function fnshare.p_oid() returns oid stable language sql as 'select ''p''::regclass::oid';
+        create function fnshare.which_p(int) returns text stable language sql as
+            'select n.nspname || v from fnshare.t, pg_class c join pg_namespace n on n.oid = c.relnamespace
+              where k = $1 and c.oid = fnshare.p_oid()';
         reset search_path;
         create function fnshare.steps(int) returns text stable language sql as
             'select n from fnshare.t where k = $1; select v from fnshare.t where k = $1 + 1';
@@ -68,7 +72,14 @@ def transcript(connect):
                                         ''tags'', ''{a,b}''::text[])::text
                from fnshare.t where k = $1';
         create function fnshare.clocked(int) returns text stable language sql as
-            'select (''tomorrow''::date - ''today''::date)::text || v from fnshare.t where k = $1'
+            'select (''tomorrow''::date - ''today''::date)::text || v from fnshare.t where k = $1';
+        create function fnshare.now_lit() returns timestamptz stable language sql as 'select ''now''::timestamptz';
+        create function fnshare.fixed_lit() returns timestamptz stable language sql as
+            'select ''2024-01-01 00:00:00+00''::timestamptz';
+        create function fnshare.fresh(int) returns text stable language sql as
+            'select (fnshare.now_lit() = now())::text || (fnshare.fixed_lit() < now())::text || v from fnshare.t where k = $1';
+        create function fnshare.steady(int) returns text stable language sql as
+            'select (fnshare.fixed_lit() < now())::text || v from fnshare.t where k = $1'
     """.split(";\n"):
         r = Q(s, stmt)
         if r != []:
@@ -90,6 +101,10 @@ def transcript(connect):
         ("counted", "select sum(fnshare.counted(n)) from fnshare.t where k <= $1::int", [10]),
         ("packed", "select fnshare.packed($1::int)", [4]),
         ("clocked", "select fnshare.clocked($1::int)", [4]),
+        ("fresh", "select fnshare.fresh($1::int)", [4]),
+        ("steady", "select fnshare.steady($1::int)", [4]),
+        ("fresh-top", "select (fnshare.now_lit() = now())::text || v from fnshare.t where k = $1::int", [4]),
+        ("steady-top", "select (fnshare.fixed_lit() < now())::text || v from fnshare.t where k = $1::int", [4]),
     ]
 
     def sweep(tag, c, only=None):
@@ -114,10 +129,31 @@ def transcript(connect):
         Q(d, f"set search_path = {path}")
         log(f"{tag} floating", P(d, "select fnshare.floating() || $1::text", ["?"]))
         log(f"{tag} pinned", P(d, "select fnshare.pinned() || $1::text", ["?"]))
+        log(f"{tag} which_p", P(d, "select fnshare.which_p($1::int)", [4]))
+        log(f"{tag} which_p-top", P(d, "select n.nspname || $1::text from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+                                       "where c.oid = fnshare.p_oid()", ["?"]))
         Q(b, f"set search_path = {path}")
         log(f"{tag} b floating", P(b, "select fnshare.floating() || $1::text", ["?"]))
     Q(b, "reset search_path")
     log("pn floating", P(b, "select fnshare.floating() || $1::text", ["?"]))
+
+    # A relation of the same name appears earlier in the path of a body's regclass literal.
+    paths = []
+    for i in range(2):
+        d = conn()
+        Q(d, "set search_path = fnshare, fnshare_a")
+        paths.append(d)
+        log(f"rc{i} which_p", P(d, "select fnshare.which_p($1::int)", [4]))
+        log(f"rc{i} which_p-top", P(d, "select n.nspname || $1::text from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+                                       "where c.oid = fnshare.p_oid()", ["?"]))
+    Q(s, "create table fnshare.p(k int)")
+    d = conn()
+    Q(d, "set search_path = fnshare, fnshare_a")
+    for i, x in enumerate(paths + [d]):
+        log(f"rc-after{i} which_p", P(x, "select fnshare.which_p($1::int)", [4]))
+        log(f"rc-after{i} which_p-top", P(x, "select n.nspname || $1::text from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+                                             "where c.oid = fnshare.p_oid()", ["?"]))
+    Q(s, "drop table fnshare.p")
 
     # A session setting the body's literals read.
     d = conn()

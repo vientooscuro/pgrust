@@ -38,6 +38,9 @@ fn stub_planner<'a, 'mcx>(
     _bound_params: ParamListHandle,
 ) -> PgResult<PlannedStmt<'mcx>> {
     PLANNER_CALLS.with(|c| c.set(c.get() + 1));
+    if let Some((literal, consttype)) = PLANNER_INLINES.get() {
+        stub_inlines(literal, consttype);
+    }
     let tree = Node::mk(
         mcx,
         ResultPlan {
@@ -2073,6 +2076,7 @@ fn function_body_literals_that_read_the_session_stay_private() {
         q
     };
     use types_core::{DATEOID, TIMEOID, TIMESTAMPTZOID};
+    let (fixed, clock) = (raw_with("2024-01-01"), raw_with("today"));
     for (consttype, clock_free, sessions) in [
         (INT4OID, false, false),
         (types_core::catalog::UNKNOWNOID, false, false),
@@ -2084,11 +2088,101 @@ fn function_body_literals_that_read_the_session_stay_private() {
         (TIMEOID, true, true),
         (REGCLASSOID, true, true),
     ] {
-        assert_eq!(body_literal_is_sessions(&with_const(consttype), clock_free), sessions, "{consttype} {clock_free}");
+        let raw = if clock_free { &fixed } else { &clock };
+        assert_eq!(body_literal_is_sessions(raw, &with_const(consttype)), sessions, "{consttype} {clock_free}");
     }
     // A top-level statement keeps the stricter rule.
     let top_level = |consttype| QueryHasSessionLiteral(Box::leak(Box::new(with_const(consttype)))).unwrap();
     assert!(top_level(TIMESTAMPTZOID));
     assert!(top_level(types_core::catalog::UNKNOWNOID));
     assert!(!top_level(INT4OID));
+}
+
+// What the planner's inliner reports of a body it parsed for the plan being
+// built: (a string literal of the body, the type of the constant it became).
+thread_local! {
+    static PLANNER_INLINES: Cell<Option<(&'static str, Oid)>> = const { Cell::new(None) };
+}
+
+fn stub_inlines(literal: &'static str, consttype: Oid) {
+    use types_nodes::rawnodes::{A_Const, ResTarget, ValUnion};
+    let m = test_mcx();
+    let val = Node::mk(m, A_Const { val: Some(ValUnion::String(types_nodes::node_tree::String { sval: literal })), location: -1 }).unwrap();
+    let target = Node::mk(m, ResTarget { val: Some(val), ..ResTarget::default() }).unwrap();
+    let mut stmt = SelectStmt::default();
+    stmt.targetList.lappend(m, target).unwrap();
+    let raw = RawStmt { stmt: Some(Node::mk(m, stmt).unwrap()), stmt_location: 0, stmt_len: 0 };
+    let mut q = select_query(m, false);
+    let tle = q.targetList.nth(0).as_target_entry().unwrap();
+    let konst = Node::mk(m, Const { consttype, ..*tle.expr.as_const().unwrap() }).unwrap();
+    let entry = TargetEntry {
+        expr: konst,
+        resno: 1,
+        resname: None,
+        ressortgroupref: 0,
+        resorigtbl: types_core::InvalidOid,
+        resorigcol: 0,
+        resjunk: false,
+    };
+    let mut list = types_nodes::list::NodeList::nil();
+    list.lappend(m, Node::mk(m, entry).unwrap()).unwrap();
+    q.targetList = list;
+    NoteInlinedFunctionBody(&raw, &q);
+}
+
+// A STABLE wrapper of a literal, inlined by the planner into the plan of a
+// function body or of a top-level statement: `'today'::date` and
+// `'name'::regclass` keep the plan in this backend, a fixed date does not.
+#[test]
+fn plan_with_an_inlined_session_literal_is_not_published() {
+    use types_core::DATEOID;
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    for (n, (literal, consttype, shared)) in
+        [("today", DATEOID, false), ("some_table", REGCLASSOID, false), ("2024-01-01", DATEOID, true)].into_iter().enumerate()
+    {
+        PLANNER_INLINES.set(Some((literal, consttype)));
+        // The body of another function calls the wrapper.
+        let scope: &'static [u8] = Box::leak(format!("fn inlined {n}").into_bytes().into_boxed_slice());
+        let sql: &'static str = Box::leak(format!("select body inlined {n}").into_boxed_str());
+        let probe = function_probe(scope);
+        let h = function_source(sql, &[INT4OID], &probe);
+        let (plan, _) = with_int_param(1, |params| (GetFunctionPlan(h, params).unwrap(), ()));
+        let outcome = ShareFunctionPlan(h, plan, &probe, 0);
+        assert_eq!(outcome == SharedEvent::FunctionPublished, shared, "{literal} in a body: {outcome:?}");
+        ReleaseCachedPlan(plan);
+        // The plan without arguments holds the constant too.
+        let generic = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+        let outcome = ShareFunctionPlan(h, generic, &probe, 0);
+        assert_eq!(outcome == SharedEvent::FunctionPublished, shared, "{literal} in a generic plan: {outcome:?}");
+        ReleaseCachedPlan(generic);
+        assert_eq!(!SharedStatementCandidates(&function_probe(scope), sql, &[INT4OID]).is_empty(), shared);
+        DropCachedPlan(h);
+
+        // A top-level statement calls the wrapper.
+        let sql: &'static str = Box::leak(format!("SELECT top inlined {n}").into_boxed_str());
+        let probe = open_probe();
+        let h = shared_source(sql);
+        let (plan, _) = bound(h, 1);
+        let outcome = store.publish(h, plan, &probe, &[INT4OID]);
+        assert_eq!(outcome == SharedEvent::Published, shared, "{literal} at top level: {outcome:?}");
+        assert_eq!(!store.candidates(&open_probe(), sql, &[INT4OID]).is_empty(), shared);
+        // Nor is it this backend's plan for the next Bind of the same arguments.
+        let (again, hit) = bound(h, 1);
+        assert_eq!(hit, shared, "{literal}");
+        ReleaseCachedPlan(again);
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    }
+    PLANNER_INLINES.set(None);
+
+    // The mark is the plan's whose planning inlined the body: a plan built
+    // while another is planned keeps its own.
+    stub_inlines("today", DATEOID);
+    let probe = function_probe(b"fn inlined outer");
+    let h = function_source("select body not inlining", &[INT4OID], &probe);
+    let (plan, _) = with_int_param(1, |params| (GetFunctionPlan(h, params).unwrap(), ()));
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
 }

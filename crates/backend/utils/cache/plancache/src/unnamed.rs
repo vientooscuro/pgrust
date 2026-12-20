@@ -202,7 +202,8 @@ fn try_lookup(h: CachedPlanSourceHandle, previous: Lookup) -> PgResult<Option<Ca
         let p = plan_mut(pc, trial);
         p.refcount += 1; // The caller's pin, released below on rejection.
         let shape = lookup(p, false);
-        let same = shape.is_some_and(|q| q.path == previous.path && q.rows == previous.rows);
+        // An inlined body's literal is read again by each plan PostgreSQL builds for these calls.
+        let same = !p.inlined_literal && shape.is_some_and(|q| q.path == previous.path && q.rows == previous.rows);
         let cost = cached_plan_cost(p.stmt_list, false);
         let s = source_mut(pc, h);
         let cheap = cost >= 0.0 && cost < s.total_custom_cost;
@@ -313,13 +314,19 @@ fn bound_plan(
     };
     with_cache(|pc| {
         let p = plan_mut(pc, plan);
-        p.refcount += 2; // One for the source and one for the new portal.
+        // A plan holding what an inlined body's literal read from the session
+        // now is not the plan of a later call with the same arguments: it is
+        // this call's custom plan and stays out of the slot.
+        let kept = !p.inlined_literal;
+        p.refcount += 1 + i32::from(kept); // One for the new portal and one for the source.
         p.is_saved = true;
         let cost = cached_plan_cost(p.stmt_list, true);
         let src = source_mut(pc, h);
         debug_assert!(src.is_saved);
-        src.binding = Some(key);
-        src.gplan = Some(plan);
+        if kept {
+            src.binding = Some(key);
+            src.gplan = Some(plan);
+        }
         src.total_custom_cost += cost;
         src.num_custom_plans += 1;
     });

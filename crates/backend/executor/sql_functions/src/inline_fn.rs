@@ -228,6 +228,8 @@ fn inline_body<'a, 'mcx>(
             QueryEnvHandle::NULL,
             false,
         )?;
+        // These literals are parsed now and end up in the caller's plan.
+        plancache::NoteInlinedFunctionBody(&raw_list[0], &parsed_query);
         &parsed_query
     };
 

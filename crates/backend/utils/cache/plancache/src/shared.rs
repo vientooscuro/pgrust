@@ -883,7 +883,7 @@ fn pick(
         // a plan of this statement, but not the one this environment's planner returns.
         if !plan.is_valid || !plan.is_saved || plan.depends_on_role
             || (!generic && plan.function_lookup)
-            || (function && plan.settings != probe.env.settings)
+            || (function && plan.settings != probe.env.settings) || plan.inlined_literal
             || plan.admitting_for.is_some() || TransactionIdIsValid(plan.saved_xmin)
             || plan.plan_role_id != probe.env.user || plan.plan_ctx.is_null()
             || plan.unnest_mode != guc_tables::backing::pgrust_gravity_unnest()
@@ -1043,13 +1043,8 @@ fn snapshot(
     if store.holds(hash, &probe.env, picked.sql, declared, &picked.binding) {
         return Err(SharedEvent::Duplicate);
     }
-    if function.is_some() {
-        let mut literals = SessionLiteral { body: true, clock_free: !names_the_clock(picked.raw) };
-        for q in picked.queries {
-            if !matches!(nodes_core::query_tree_walker(q, &mut literals, 0), Ok(false)) {
-                return Err(SharedEvent::Ineligible);
-            }
-        }
+    if function.is_some() && picked.queries.iter().any(|q| body_reads_session(picked.raw, q)) {
+        return Err(SharedEvent::Ineligible);
     }
     // No catalog access and no lock from here on: the views checked below
     // are the ones the copies are made under.
@@ -1238,6 +1233,42 @@ impl<'a> nodes_core::NodeWalker<'a> for ClockLiteral {
 // True also for a statement the walk does not know all of.
 fn names_the_clock(raw: &RawStmt<'_>) -> bool {
     raw.stmt.is_some_and(|stmt| !matches!(nodes_core::NodeWalker::visit(&mut ClockLiteral, stmt), Ok(false)))
+}
+
+// The body rule for one analyzed query of a statement with this raw tree. The
+// raw tree is walked only for a query that holds a date or a timestamp.
+fn body_reads_session(raw: &RawStmt<'_>, q: &Query<'_>) -> bool {
+    // SAFETY: the walk only reads the query, during this call.
+    let q: &Query<'_> = unsafe { core::mem::transmute(q) };
+    let walk = |clock_free| {
+        !matches!(nodes_core::query_tree_walker(q, &mut SessionLiteral { body: true, clock_free }, 0), Ok(false))
+    };
+    walk(false) && (names_the_clock(raw) || walk(true))
+}
+
+thread_local! {
+    // The plan being built holds a constant of an inlined body that reads the session.
+    static INLINED_LITERAL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// The planner parsed and analyzed the body of an SQL function to put it into
+/// the plan it is building: its literals become constants of that plan, which
+/// no check of the statement's own query sees. A plan with a constant whose
+/// input may read the session is this backend's alone.
+pub fn NoteInlinedFunctionBody(raw: &RawStmt<'_>, q: &Query<'_>) {
+    if !INLINED_LITERAL.get() && body_reads_session(raw, q) {
+        INLINED_LITERAL.set(true);
+    }
+}
+
+// Around one plan's planning: a function run by the planner plans its own
+// statements in between.
+pub(super) fn begin_plan() -> bool {
+    INLINED_LITERAL.replace(false)
+}
+
+pub(super) fn end_plan(outer: bool) -> bool {
+    INLINED_LITERAL.replace(outer)
 }
 
 /// Read the source's query list without keeping any of it: a source that
@@ -1558,6 +1589,7 @@ fn register_plan(
             admitting_for: None,
             function_lookup: false,
             settings: guc::store::plan_settings_fingerprint(),
+            inlined_literal: false,
             stmt_list,
             executor_locks: None,
             plan_role_id,
@@ -1696,10 +1728,8 @@ pub(super) mod test_support {
 
     /// Whether a constant of this type keeps a statement of a function body
     /// from the store, given what its raw statement says of the clock.
-    pub(crate) fn body_literal_is_sessions(q: &Query<'_>, clock_free: bool) -> bool {
-        // SAFETY: the walk only reads the query during this call.
-        let q: &Query<'_> = unsafe { core::mem::transmute(q) };
-        !matches!(nodes_core::query_tree_walker(q, &mut SessionLiteral { body: true, clock_free }, 0), Ok(false))
+    pub(crate) fn body_literal_is_sessions(raw: &RawStmt<'_>, q: &Query<'_>) -> bool {
+        body_reads_session(raw, q)
     }
 
     pub(crate) fn entry_bytes(shared: &SharedStatement) -> usize {

@@ -34,7 +34,7 @@ mod shared;
 mod unnamed;
 pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, CachedPlanSlotBound,
-    LinkSharedFunction, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareFunctionPlan, SharedEvent,
+    LinkSharedFunction, NoteInlinedFunctionBody, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareFunctionPlan, SharedEvent,
     SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
     SharedStatementStats, WithCachedPlanQueryList,
 };
@@ -139,6 +139,9 @@ struct CachedPlan {
     // The settings the planner ran under (`guc::store::plan_settings_fingerprint`):
     // an admission's plan, or a plan built inside one, is built under others.
     settings: u64,
+    // The planner inlined a function body with a constant whose input may
+    // read the session (`shared::NoteInlinedFunctionBody`).
+    inlined_literal: bool,
     stmt_list: &'static [PlannedStmt<'static>],
     executor_locks: Option<&'static [(Oid, i32)]>,
     plan_role_id: Oid,
@@ -1541,6 +1544,7 @@ fn BuildCachedPlan(
     let plan_ctx = copy_context("CachedPlan", hint);
     ctx_ref(plan_ctx).set_ident(Some(ident_prefix(query_string)));
     let settings = guc::store::plan_settings_fingerprint();
+    let outer = shared::begin_plan();
     let result = build_stmt_list(
         ctx_mcx(plan_ctx),
         query_list,
@@ -1549,6 +1553,7 @@ fn BuildCachedPlan(
         requires_snapshot,
         boundParams,
     );
+    let inlined_literal = shared::end_plan(outer);
     let stmt_list = match result {
         Ok(list) => list,
         Err(e) => {
@@ -1606,6 +1611,7 @@ fn BuildCachedPlan(
             admitting_for: None,
             function_lookup: false,
             settings,
+            inlined_literal,
             stmt_list,
             executor_locks: None,
             plan_role_id,

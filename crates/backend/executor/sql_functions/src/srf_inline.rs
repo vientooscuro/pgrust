@@ -82,6 +82,8 @@ fn inline_srf_body<'a, 'mcx>(
             true,
         )?;
         crate::cache::usage_show("PARSE ANALYSIS STATISTICS")?;
+        // These literals are parsed now and end up in the caller's plan.
+        plancache::NoteInlinedFunctionBody(&raw_list[0], &query);
         query_list = crate::cache::pg_rewrite_query(mcx, query)?;
         if query_list.len() != 1 {
             return Ok(None);
