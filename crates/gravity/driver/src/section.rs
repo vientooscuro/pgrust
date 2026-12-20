@@ -785,8 +785,9 @@ fn own_all_lent(step: &mut cancelpoll::Step, merge: &dyn Merge, ctx: *mut gravit
             region = pin(bytes)?;
         } else {
             // a count / top-k form's kept rows past the records' size: laid at that form's floor
+            // never `place`'s refused road: its cut (the spare, the grant's one pin) may sit under the floor the open needs
             let floor = floored()?;
-            region = if bounded { pin(floor)? } else { place(floor)?.0 };
+            region = if !bounded && spare_len >= floor { cut(floor) } else { pin(floor)? };
         }
         merge.open_owner(region, 0)?;
     }

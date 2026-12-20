@@ -1287,3 +1287,78 @@ fn a_serial_owner_pins_at_least_its_records_bound() {
         assert_eq!(footprint(want, &many_owned, width) - footprint(want, &many, width), bound, "W{width}: the records' bound");
     }
 }
+
+/// D3084: a serial owner whose form's floor passes both its records' bound and the grant's room is laid at the floor past
+/// the grant. The refused room's cut (the empty spare, or the one pin the grant still holds) sat under the floor and its
+/// open refused it again: kind 2 where PostgreSQL answers (an empty group's 32 MiB floor beside a 16 MiB grant).
+#[test]
+fn an_owner_floor_past_the_grants_room_is_pinned_past_it_not_refused_as_kind_2() {
+    use gravity_abi::breaker::{Breaker, BreakerKind, Budget, Spill};
+    use gravity_abi::status::UNSUPPORTED_SCRATCH;
+    use gravity_driver::{Merge, Partial, Region, Result, SpillFile, State};
+    use gravity_program::{Arena, Code, End, Layout, OutCol, Pipeline, Program, Reason, SiteDesc, WritePlan};
+    use std::sync::atomic::Ordering;
+
+    /// A one-round owner form that opens only at its floor (kernels `owner_open` below `owner_min`).
+    struct Floored {
+        floor: u64,
+        opened: AtomicU64,
+    }
+
+    impl Merge for Floored {
+        fn merge_into(&self, _leader: &mut State<'_>, _partial: Partial<'_>) -> Result<()> {
+            Ok(())
+        }
+
+        fn owned_partitions(&self, _partials: &[Partial<'_>], owner_bytes: u32) -> Option<u8> {
+            (owner_bytes as u64 >= self.floor).then_some(3)
+        }
+
+        fn owner_floor(&self) -> Option<u64> {
+            Some(self.floor)
+        }
+
+        fn open_owner(&self, owner: Region, _ordinal: u16) -> Result<()> {
+            if (owner.len as u64) < self.floor {
+                return Err(Error::Unsupported(UNSUPPORTED_SCRATCH));
+            }
+            self.opened.store(owner.len as u64, Ordering::Relaxed);
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn own_partition(&self, _owner: Region, _part: u32, _pbits: u8, _partials: &[Partial<'_>], _files: &[&dyn SpillFile], _site: *mut gravity_abi::Site, _cancel: *const u8, _round: u8, _flush: gravity_driver::Flush<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let _g = armed(64 * MIB);
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2])];
+    let b = End::Breaker(Breaker { kind: BreakerKind::HashAgg, slot: 0, bytes: 0, budget: Budget::Share, spill: Spill::Partitioned { bits: 3 } });
+    let pipes = [
+        (Pipeline::eligible(0, b, 1000), Code::hand(k_range_group_spill)),
+        (Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming_one(0), Code::hand(k_emit_groups_spill)),
+    ];
+    let program = Arc::new(Program::with_pipelines(Layout { nsites: 1, out_natts: 3, out_rows: 64, scratch_bytes: 0, exec_bytes: 0 }, &sites, &core::array::from_fn::<_, 3, _>(|i| OutCol::new(["c0", "c1", "c2"][i], 20, -1, 8, true)), WritePlan::SELECT, pipes));
+    let mut derive = FakeDerive::ranges(RangeTable::new(4, 4));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let params = [7u64, 3];
+    let mut bind = binding(&params, &[0, 0], &mut sink, &flag);
+    let a = std::rc::Rc::new(POOL.admit(Grant::of(MIB), 1, 1, Duration::from_millis(10)).unwrap());
+    let mut exec = entry.start(None, &program, &mut derive, &mut bind, a.clone()).unwrap();
+    let merge = Floored { floor: 8 * MIB, opened: AtomicU64::new(0) };
+    let r = entry.own_single_of(&mut exec, 0, &merge, 3);
+    let opened = merge.opened.load(Ordering::Relaxed);
+    entry.end(exec, false);
+    drop(a);
+    drop(entry);
+    REGIONS.trim();
+    gravity_driver::DEPOT.trim();
+    assert_eq!(r, Ok(()), "the owner over no record opens at its floor past the 1 MiB grant");
+    assert!(opened >= 8 * MIB, "opened at the floor: {opened} B");
+    assert_eq!(POOL.held(), 0);
+    POOL.arm(0);
+}
