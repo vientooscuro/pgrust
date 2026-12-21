@@ -333,11 +333,12 @@ leader_tls::leader_tls! {
     }
 }
 
-/// Read again only when this backend's GUC store has mutated since the last read (SET, RESET, a SET LOCAL's rollback,
-/// a reload, a new placeholder all bump `store_mutation_count`): a clean statement looks nothing up, and a read after a
-/// mutation reads each option by the registry index its first lookup found (`SLOTS`), not by name.
+/// Read again only when a setting may have moved since the last read (`plan_settings_generation`: SET, RESET, a SET
+/// LOCAL's rollback, a reload, a new placeholder; not a BEGIN's transaction options, which none of these is): a clean
+/// statement looks nothing up, and a read after a move reads each option by the registry index its first lookup found
+/// (`SLOTS`), not by name.
 pub fn grant_knobs() -> GrantKnobs {
-    KNOB_SNAPSHOT.with(|s| snapshot(s, guc::store::store_mutation_count(), GrantKnobs::read))
+    KNOB_SNAPSHOT.with(|s| snapshot(s, guc::store::plan_settings_generation(), GrantKnobs::read))
 }
 
 pub(crate) fn feedback_enabled() -> bool {
@@ -348,7 +349,7 @@ pub(crate) fn feedback_enabled() -> bool {
 pub(crate) fn set_feedback_for_test(feedback: Feedback) {
     let mut knobs = grant_knobs();
     knobs.feedback = feedback;
-    KNOB_SNAPSHOT.with(|s| s.set(Some((guc::store::store_mutation_count(), knobs))));
+    KNOB_SNAPSHOT.with(|s| s.set(Some((guc::store::plan_settings_generation(), knobs))));
 }
 
 fn snapshot(s: &core::cell::Cell<Option<(u64, GrantKnobs)>>, at: u64, read: impl FnOnce() -> GrantKnobs) -> GrantKnobs {

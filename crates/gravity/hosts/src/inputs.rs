@@ -170,10 +170,11 @@ pub fn release_poison() -> bool {
     *ON.get_or_init(|| cfg!(debug_assertions) || gravity_driver::env::num::<u32>("PGRUST_GRAVITY_RELEASE_POISON") == Some(1))
 }
 
-/// The GUC store's mutation count (pgrc residency's `road_watch`): every SET / RESET / SET LOCAL / set_config and the
-/// transaction-end restore move it, so an unchanged count means no option changed since the last look.
+/// The settings mark (pgrc residency's `road_watch`, `guc::store::plan_settings_generation`): every SET / RESET / SET LOCAL
+/// / set_config and the restore at a transaction's end move it but a transaction option's, so an unchanged mark means
+/// no `pgrust.*` option changed since the last look.
 pub fn guc_store_mutations() -> u64 {
-    guc::store::store_mutation_count()
+    guc::store::plan_settings_generation()
 }
 
 /// An integer GUC's value on this thread (the leader's bind reads the session's), `floor` when not installed (the hosts rig).

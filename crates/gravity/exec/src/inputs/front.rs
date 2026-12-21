@@ -2054,9 +2054,9 @@ pub fn memo_len() -> usize {
 }
 
 /// `pgrust.gravity_front_check` (default off; on in every harness): a hit decomposes again and raises on any difference.
-/// Read once per GUC change (`store_mutation_count`, grant.rs's snapshot).
+/// Read once per settings move (`plan_settings_generation`, grant.rs's snapshot).
 pub fn check_on() -> bool {
-    let at = guc::store::store_mutation_count();
+    let at = guc::store::plan_settings_generation();
     CHECK.with(|c| match c.get() {
         Some((seen, on)) if seen == at => on,
         _ => {

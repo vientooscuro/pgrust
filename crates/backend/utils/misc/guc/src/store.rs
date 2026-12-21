@@ -99,7 +99,10 @@ pub fn plan_settings_fingerprint_uncached() -> Option<u64> {
     with_store(|reg| fingerprint_walk(reg, false))
 }
 
-#[doc(hidden)]
+/// A mark that moves whenever any setting but a transaction option or the socket's may have moved on this thread (every
+/// store mutation but those `plan_settings_fingerprint` leaves out, a claim's carried backings, a new registry). The key
+/// for a memo of settings that reads none of `outside_plans`: unlike `store_mutation_count` it holds across a BEGIN that
+/// names an isolation level and that transaction's end.
 pub fn plan_settings_generation() -> u64 {
     PLAN_SETTINGS_GEN.get()
 }
@@ -384,6 +387,7 @@ fn initialize_guc_options_impl(publish: impl Fn(&str) -> bool) -> PgResult<()> {
         }
     }
     STORE_MUTATIONS.set(STORE_MUTATIONS.get().wrapping_add(1));
+    PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
     STORE_GEN.set(STORE_GEN.get().wrapping_add(1));
     GUC_STORE.with(|c| *c.borrow_mut() = Some(reg));
 

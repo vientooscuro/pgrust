@@ -12,15 +12,16 @@ use crate::store;
 const NONE_YET: (u64, KnobRead) = (u64::MAX, KnobRead::Unset);
 
 thread_local! {
-    // Each knob's reading and the store mutation count it was read at: good while the count stands still (every write
-    // to this thread's registry, a SET, RESET, transaction-end restore or a new registry, moves it first).
+    // Each knob's reading and the plan settings generation it was read at: good while it stands still (every write to
+    // this thread's registry but a transaction option's, a SET, RESET, transaction-end restore or a new registry, moves
+    // it first).
     static KNOB_READS: [Cell<(u64, KnobRead)>; Knob::COUNT] = const { [const { Cell::new(NONE_YET) }; Knob::COUNT] };
 }
 
 /// `knob.read(GetConfigOption(knob.name(), true, false))` on this thread, from the kept reading while the store has not
 /// changed since it was read.
 pub fn knob_read(knob: Knob) -> KnobRead {
-    let at = store::store_mutation_count();
+    let at = store::plan_settings_generation();
     KNOB_READS.with(|reads| {
         let slot = &reads[knob as usize];
         let (read_at, read) = slot.get();

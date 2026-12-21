@@ -6,7 +6,7 @@
 //! of the table in OID order at the RTE's lock mode, invalid ones too), and then:
 //! - hit: the memo holds the shape's plan for this role, the catalog reads the planner made for it stand (gravity_deps
 //!   `Held`, asked after the locks as plancache asks after AcquirePlannerLocks: a new lock reads the invalidations), no
-//!   setting moved since (`store_mutation_count`), and the folded statement equals the filed one but for its constants:
+//!   setting moved since (`plan_settings_generation`), and the folded statement equals the filed one but for its constants:
 //!   the plan is the filed plan with this statement's own folded target entries and WHERE clauses in its expressions'
 //!   places (`build`), as setrefs places them (its scan-level fix is the operator function ids);
 //! - miss: the planner plans the folded statement (its own folding then evaluates nothing again) under a recording of its
@@ -105,7 +105,7 @@ struct Choice {
 struct Slot {
     k1: u64,
     user: Oid,
-    /// `store_mutation_count` when filed: any SET, RESET, SET LOCAL, function SET clause, rollback of one or reload since
+    /// `plan_settings_generation` when filed: any SET, RESET, SET LOCAL, function SET clause, rollback of one or reload since
     /// makes the slot stale.
     guc_at: u64,
     tick: u64,

@@ -110,4 +110,23 @@ fn plan_settings_memo_equals_a_fresh_walk() {
     assert_ne!(fingerprint(), base);
     AtEOXact_GUC(false, 1);
     assert_eq!(fingerprint(), base);
+
+    // the knob memos key on the generation: a transaction's options keep a reading, its placeholder's SET and a new
+    // registry do not
+    use guc_seams::{Knob, KnobRead};
+    set("pgrust.gravity_unnest_reach", Some("wide"), GUC_ACTION_SET);
+    assert_eq!(guc::knob::knob_read(Knob::GravityUnnestReach), KnobRead::Word(2));
+    let gen = plan_settings_generation();
+    AtStart_GUC();
+    set("transaction_isolation", Some("serializable"), GUC_ACTION_SET);
+    assert_eq!(guc::knob::knob_read(Knob::GravityUnnestReach), KnobRead::Word(2));
+    AtEOXact_GUC(true, 1);
+    assert_eq!(plan_settings_generation(), gen);
+    set("pgrust.gravity_unnest_reach", Some("base"), GUC_ACTION_SET);
+    assert_ne!(plan_settings_generation(), gen, "placeholder SET");
+    assert_eq!(guc::knob::knob_read(Knob::GravityUnnestReach), KnobRead::Word(0));
+    let gen = plan_settings_generation();
+    guc::store::initialize_guc_options().unwrap();
+    assert_ne!(plan_settings_generation(), gen, "new registry");
+    assert_eq!(guc::knob::knob_read(Knob::GravityUnnestReach), KnobRead::Unset);
 }

@@ -38,11 +38,11 @@ pub fn point_noplan() -> i32 {
     guc_tables::backing::pgrust_point_noplan()
 }
 
-/// The session's settings mark (`guc::store::store_mutation_count`: any SET, RESET, SET LOCAL, function SET clause,
-/// rollback of one or reload moves it; a statement that sets nothing leaves it): runner::point::skip's memo slot holds
-/// while it stays where it was at filing.
+/// The session's settings mark (`guc::store::plan_settings_generation`: any SET, RESET, SET LOCAL, function SET clause,
+/// rollback of one or reload moves it; a statement that sets nothing and a BEGIN's transaction options leave it):
+/// runner::point::skip's memo slot holds while it stays where it was at filing.
 pub fn settings_at() -> u64 {
-    guc::store::store_mutation_count()
+    guc::store::plan_settings_generation()
 }
 
 /// A planner setting under which a point statement's plan depends on its constants in a way the memo of
