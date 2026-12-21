@@ -113,7 +113,37 @@ pub fn process_preload_contrib() -> PgResult<()> {
     // Same boot window as shared_preload_libraries: a pg_init loaded here may
     // install hooks/shmem exactly as if preloaded.
     let _window = PreloadWindow::open();
-    load_libraries(Some(&list), "preload_contrib", false)
+    load_libraries(Some(&list), "preload_contrib", false)?;
+    if warm_buffers() && !dfmgr::is_loaded("pg_prewarm") {
+        load_libraries(Some("pg_prewarm"), "preload_contrib", false)?;
+    }
+    Ok(())
+}
+
+/// `PGRUST_AUTOPREWARM` (on / off; unset: as `PGRUST_WARM_STATEMENTS`): a warm restart also restores the buffer pool,
+/// pg_prewarm's autoprewarm preloaded (its block list dumped at shutdown and every `pg_prewarm.autoprewarm_interval`).
+/// The statement replay warms what planning and admission read, never the tables' pages: after a restart the first
+/// execution of each statement read them from the page cache one buffer miss at a time.
+fn warm_buffers() -> bool {
+    warm_buffers_by(std::env::var("PGRUST_AUTOPREWARM").ok().as_deref(), std::env::var("PGRUST_WARM_STATEMENTS").ok().as_deref())
+}
+
+fn warm_buffers_by(autoprewarm: Option<&str>, warm_statements: Option<&str>) -> bool {
+    let on = |v: &str| v.trim().eq_ignore_ascii_case("on") || v.trim() == "1";
+    autoprewarm.or(warm_statements).is_some_and(on)
+}
+
+#[cfg(test)]
+mod warm_buffers_tests {
+    #[test]
+    fn autoprewarm_follows_the_warm_restart_unless_named() {
+        use super::warm_buffers_by as w;
+        assert!(!w(None, None));
+        assert!(w(None, Some("on")) && w(None, Some(" 1 ")));
+        assert!(!w(None, Some("off")));
+        assert!(!w(Some("off"), Some("on")) && !w(Some("0"), Some("on")));
+        assert!(w(Some("ON"), None));
+    }
 }
 
 pub fn process_shared_preload_libraries_done() -> bool {
