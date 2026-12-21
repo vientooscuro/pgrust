@@ -70,12 +70,24 @@ fn plan_input(reg: &GucRegistry, name: &str) -> Option<crate::registry::PlanInpu
     reg.find_option(name).map(crate::registry::plan_input)
 }
 
-/// Each stacked setting `fingerprint_walk` reads, with its reading now.
-fn stacked_plan_inputs(reg: &GucRegistry) -> Vec<(usize, Option<crate::registry::PlanInput>)> {
-    reg.stacked_indices()
-        .iter()
-        .filter_map(|&i| reg.var_at(i).filter(|v| !outside_plans(v.name())).map(|v| (i, Some(crate::registry::plan_input(v)))))
-        .collect()
+// A setting whose reading an equal value before and after does not settle: its show hook reads state its assign hook
+// sets past the store's borrow (TimeZone's at a pop is still to run), or its assign hook moves another setting's
+// reading without a SET of it (session_authorization resets what role shows).
+fn always_moves(v: &GucVariable) -> bool {
+    crate::registry::has_show_hook(v) || matches!(v.name(), "session_authorization" | "role")
+}
+
+/// Each stacked setting `fingerprint_walk` reads, with its reading now (`None`: one of them `always_moves`).
+fn stacked_plan_inputs(reg: &GucRegistry) -> Option<Vec<(usize, Option<crate::registry::PlanInput>)>> {
+    let mut out = Vec::new();
+    for &i in reg.stacked_indices() {
+        let Some(v) = reg.var_at(i).filter(|v| !outside_plans(v.name())) else { continue };
+        if always_moves(v) {
+            return None;
+        }
+        out.push((i, Some(crate::registry::plan_input(v))));
+    }
+    Some(out)
 }
 
 /// A fingerprint of every setting's current value but the transaction's own options (`transaction_isolation`,
@@ -162,7 +174,7 @@ pub(crate) fn with_store_mut_popping<R>(f: impl FnOnce(&mut GucRegistry) -> R) -
         // the pop runs at a transaction's end with a SET LOCAL or a function SET clause behind it, never per statement
         let before = stacked_plan_inputs(reg);
         let r = f(reg);
-        if before.iter().any(|(i, v)| *v != reg.var_at(*i).map(crate::registry::plan_input)) {
+        if before.is_none_or(|b| b.iter().any(|(i, v)| *v != reg.var_at(*i).map(crate::registry::plan_input))) {
             PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
         }
         r
@@ -966,9 +978,11 @@ pub fn set_config_option_global(
     // A transaction option's SET (BEGIN ISOLATION LEVEL) touches that record alone; its assign hooks, run past the
     // borrow, bump on their own if they set anything. A SET that leaves the value as it was (a driver's SET LOCAL
     // DateStyle = 'ISO' at every transaction) moves no plan setting either.
-    let before = (!outside_plans(name)).then(|| with_store(|reg| plan_input(reg, name)));
-    let moved = |before: Option<Option<Option<crate::registry::PlanInput>>>| {
-        if before.is_some_and(|b| b.is_none() || b != with_store(|reg| plan_input(reg, name))) {
+    // (`None` inside: no such setting yet, or one that `always_moves`: the SET moves the plan settings whatever it left)
+    let before = (!outside_plans(name))
+        .then(|| with_store(|reg| reg.find_option(name).filter(|v| !always_moves(v)).map(crate::registry::plan_input)).flatten());
+    let moved = |before: Option<Option<crate::registry::PlanInput>>| {
+        if before.is_some_and(|b| b.is_none() || b != with_store(|reg| plan_input(reg, name)).flatten()) {
             PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
         }
     };

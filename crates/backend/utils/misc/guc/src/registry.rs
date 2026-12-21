@@ -1082,7 +1082,6 @@ pub fn show_guc_option(record: &GucVariable, use_units: bool) -> String {
     }
 }
 
-#[cfg(debug_assertions)]
 pub(crate) fn has_show_hook(record: &GucVariable) -> bool {
     let hook = match record {
         GucVariable::Bool(c) => c.show_hook,
