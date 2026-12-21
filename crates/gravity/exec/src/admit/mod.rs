@@ -2772,7 +2772,8 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
 #[inline(never)]
 fn admission_phases(t: &Timing, total: u64) {
     eprintln!(
-        "PHASES admit us: decompose={} lookup={} lower={} backend={} total={} hit={} front={} shared={} ir_bytes={}",
+        "{} us: decompose={} lookup={} lower={} backend={} total={} hit={} front={} shared={} ir_bytes={}",
+        crate::phases::admit_head(),
         t.decompose, t.key, t.lower, t.backend, total, u8::from(t.hit), u8::from(t.front) + u8::from(t.wide), u8::from(t.shared), t.ir_bytes
     );
 }

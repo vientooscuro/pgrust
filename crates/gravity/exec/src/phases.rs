@@ -15,6 +15,35 @@ leader_tls::leader_tls! {
     }
 }
 
+leader_tls::leader_tls! {
+    thread_local! {
+        static REPLAY: Cell<bool> = const { Cell::new(false) };
+    }
+}
+
+/// While held, this thread's admission lines read `PHASES warm admit`: the statement replay's own lowerings print to the
+/// log its first clients print to, and a sum of their `PHASES admit` lines took the replay's for theirs.
+pub struct ReplayLines(bool);
+
+pub fn replay_lines() -> ReplayLines {
+    ReplayLines(REPLAY.with(|r| r.replace(true)))
+}
+
+impl Drop for ReplayLines {
+    fn drop(&mut self) {
+        REPLAY.with(|r| r.set(self.0));
+    }
+}
+
+/// The head of an admission's `PHASES` line (admit `admission_phases`).
+pub(crate) fn admit_head() -> &'static str {
+    if REPLAY.with(Cell::get) {
+        "PHASES warm admit"
+    } else {
+        "PHASES admit"
+    }
+}
+
 /// Starts a statement's marks. Unless someone reads them (`PGRUST_GRAVITY_PHASES`'s per-statement line, or
 /// `PGRUST_GRAVITY_REPORT`'s first-serve line) the marks stay off: no clock read per mark (H16 (a), 0.3 µs a served statement).
 pub fn reset() {
@@ -70,4 +99,21 @@ fn switches() -> (bool, bool) {
         gravity_driver::TIMED.store(phases, core::sync::atomic::Ordering::Relaxed);
         (phases, crate::inputs::knobs::seam::report_on())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sum over the log's `PHASES admit` lines counts no line of the replay's, and the guard gives the thread back.
+    #[test]
+    fn the_replays_admission_lines_are_no_clients() {
+        assert_eq!(admit_head(), "PHASES admit");
+        {
+            let _lines = replay_lines();
+            assert!(!admit_head().contains("PHASES admit"), "{}", admit_head());
+            let _nested = replay_lines();
+        }
+        assert_eq!(admit_head(), "PHASES admit");
+    }
 }

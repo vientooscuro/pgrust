@@ -143,7 +143,9 @@ fn bgw_main(arg: u64) -> PgResult<()> {
     ipc::before_shmem_exit(owed_at_exit, datum::Datum::null())?;
     let data_dir = pgsync::lock(&DATA_DIR).clone(); // alloc: Cold
     let t0 = MonoStamp::now();
+    let lines = gravity_exec::phases::replay_lines();
     let r = replay(&data_dir, db, role, arg);
+    drop(lines);
     match &r {
         Ok(c) => {
             let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: {} recorded, {} published, {} present, {} ineligible, {} failed, {} of other settings, {} planned, {} bound to arguments, {} plans published, {} admitted, {} front entries filed, {} us", c.recorded, c.published, c.present, c.ineligible, c.failed, c.mismatch, c.planned, c.bound, c.plans, c.admitted, c.front, t0.elapsed_ns() / 1_000)); // alloc: Cold
