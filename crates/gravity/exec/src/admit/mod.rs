@@ -1180,6 +1180,18 @@ fn instrumented_key(key: ContentKey) -> ContentKey {
 
 const INSTR_SALT: u128 = 0x5bd1_e995_c2b2_ae35_27d4_eb2f_1656_67c5;
 
+/// v5 errorhold: the plan-order program (every licence denied, whole or bounded) is filed apart from the licensed one
+/// under `key` (the list-salted key when the graph keys a list by its class), here and process-wide: a backend's first
+/// plan-order run of a shape another backend ran takes its program instead of lowering it.
+fn plan_order_key(key: ContentKey) -> ContentKey {
+    let bounded = gravity_decompose::effects::denying_bounded();
+    let mut h = gravity_abi::hash::Mix128::new();
+    for w in [key.0 as u64, (key.0 >> 64) as u64, u64::from(bounded), 0x504c_414e_4f52_4452] {
+        h.word(w);
+    }
+    ContentKey(h.key128())
+}
+
 /// C3 S4b: the program tiers' one key (this backend's cache and memos, the level tier, the process-wide tier): the graph
 /// content key (literal-free: words bind per execution), what the plan names (`plan_names`: its objects without their
 /// generations, so a dropped and recreated function or relation is another key: D3900 / D3901), the database and the
@@ -1495,8 +1507,15 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     // KEY-PREDICTED-ROWS road (b): the filed program whose estimate decisions this graph's estimates make alike (`find`)
     let mut hit = if plan_order { None } else { find(b, key, &graph, &facts) };
     // D4786 (`PGRUST_GRAVITY_LIST_SALT`): a program that read a class-keyed list's image is filed under the key salted with
-    // the graph's class-keyed lists' bytes (`list_salted`), here and process-wide; a miss under the key looks there
-    let salt = if hit.is_none() && !plan_order && crate::inputs::knobs::lowerer::list_salt_on() { list_salted(key, &graph) } else { None };
+    // the graph's class-keyed lists' bytes (`list_salted`), here and process-wide; a miss under the key looks there. The
+    // plan-order program is found under its own key only (`plan_order_key`), never the licensed one's
+    let salt = if plan_order {
+        Some(plan_order_key(list_salted(key, &graph).unwrap_or(key)))
+    } else if hit.is_none() && crate::inputs::knobs::lowerer::list_salt_on() {
+        list_salted(key, &graph)
+    } else {
+        None
+    };
     let mut salted_hit = false;
     if let Some(sk) = salt {
         hit = find(b, sk, &graph, &facts);
@@ -1504,13 +1523,18 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     }
     // C3: a miss lowers with the plan's own dependency lists as its seed (`plan_deps`); V4R-35: it asks the process-wide
     // tier first, under the same key (None: this admission may not share)
-    let plan_deps = if hit.is_none() && !plan_order { Some(plan_deps(pstmt, &graph)) } else { None };
+    let plan_deps = if hit.is_none() { Some(plan_deps(pstmt, &graph)) } else { None };
     let shared = if plan_deps.is_some() && !is_publishing() { shared_key(key, false) } else { None };
     // the recipes are this backend's (function-manager frames, scan keys): built here from the graph, as `install` does
     // D3438: a program filed without its host state takes this backend's, rebuilt from its template (`None`: a miss)
     // D4786: a miss under the key looks under the list-salted key there too (`install` publishes a list program under it)
     let mut shared_salted = false;
     let found = shared.and_then(|sk| {
+        if plan_order {
+            let f = shared_find(salt?.0, &graph, &facts)?;
+            shared_salted = true;
+            return Some(f);
+        }
         shared_find(sk, &graph, &facts).or_else(|| {
             let f = shared_find(salt?.0, &graph, &facts)?;
             shared_salted = true;
@@ -1568,7 +1592,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     // BindCx.graph: D411, a tree's rung recipe was missed and its front hit refused); D644: every shape not filed says why
     t.unfiled = match front.as_ref() {
         None if is_instrumented() || crate::inputs::knobs::seam::facts_on() => None,
-        None if plan_order => Some("the plan-order run's program (v5 errorhold) is never filed"),
+        None if plan_order => Some("the plan-order run's program (v5 errorhold) is never filed under the front key"),
         None => Some("no front walk (a node or field the walk does not key)"),
         // `key` is the program's variant key (road (b) above): a guarded program (a key::decide user) is filed under the
         // front too, as `front_check` keys it, and its front hit binds the plan's exact rows (the front key holds them), on
@@ -2016,7 +2040,9 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
     let tpl = Arc::new(tpl); // alloc: Program
     let no_cache = lowered.descs.no_cache || composed.inits.iter().map(|i| &i.lowered).chain(composed.arms.iter()).any(|l| l.descs.no_cache);
     let no_cache_why = if lowered.descs.no_cache { lowered.descs.no_cache_why } else { composed.inits.iter().map(|i| &i.lowered).chain(composed.arms.iter()).find(|l| l.descs.no_cache).map_or("", |l| l.descs.no_cache_why) };
-    let list_only = core::iter::once(&lowered.descs).chain(composed.inits.iter().map(|i| &i.lowered.descs)).chain(composed.arms.iter().map(|a| &a.descs)).all(|d| !d.no_cache || d.no_cache_why == "list");
+    // the plan-order program's errorhold mark is its key's (`plan_order_key`, the lists' bytes in it)
+    let order = gravity_decompose::effects::denying();
+    let list_only = core::iter::once(&lowered.descs).chain(composed.inits.iter().map(|i| &i.lowered.descs)).chain(composed.arms.iter().map(|a| &a.descs)).all(|d| !d.no_cache || d.no_cache_why == "list" || order && d.no_cache_why == "errorhold");
     // D4786: filed under its lists' bytes (below), as a program that is not `no_cache` is under its key
     let filed = !no_cache || (salt.is_some() && list_only);
     // D3438: a program whose host state a template stands for (lowerv4 `hir::template`) is filed without it where the
@@ -2942,6 +2968,17 @@ mod tests {
     use super::*;
     use mcx::MemoryContext;
     use gravity_lower::WordPlan;
+
+    /// The plan-order program never meets the licensed one's key, and the whole and bounded runs are two keys.
+    #[test]
+    fn a_plan_order_program_has_its_own_key() {
+        use gravity_decompose::effects::{deny_all, deny_all_bounded};
+        let k = ContentKey(0x0123_4567_89ab_cdef_0011_2233_4455_6677);
+        let (whole, bounded) = (deny_all(|| plan_order_key(k)), deny_all_bounded(|| plan_order_key(k)));
+        assert!(whole != k && bounded != k && whole != bounded);
+        assert_eq!(whole, deny_all(|| plan_order_key(k)), "a key, not a draw");
+        assert!(plan_order_key(ContentKey(k.0 ^ 1)) != plan_order_key(k));
+    }
 
     /// privileges#562: an Aggref's gate is OBJECT_AGGREGATE, a window function's OBJECT_FUNCTION even for an aggregate;
     /// sorted by oid, once each per object; of an aggregate gated both ways, the gate `first` names leads.
