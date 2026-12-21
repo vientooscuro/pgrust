@@ -152,7 +152,11 @@ struct CachedPlan {
     generation: i32,
     is_saved: bool,
     is_valid: bool,
+    // Null for a plan read from a published entry until something of its own
+    // (the executor lock targets) is stored.
     plan_ctx: *mut MemoryContext,
+    // The published entry `stmt_list` reads in place, pinned while this plan lives.
+    shared: Option<shared::SharedStatement>,
 }
 
 struct PlanCache {
@@ -407,11 +411,13 @@ pub fn init_seams() {
 // C frees these by process death (plancache.c allocates under CacheMemoryContext); a thread-per-connection backend must free them itself or every prepared statement's CachedPlanSource/CachedPlanQuery/CachedPlan contexts leak into the postmaster's heap for the server's lifetime.
 fn ReleaseAllCachedPlansAtExit(_code: i32, _arg: usize) {
     shared::log_at_exit();
+    let mut pinned = Vec::new();
     let ctxs = with_cache(|pc| {
         let mut ctxs = Vec::new();
         for slot in pc.plans.iter_mut() {
             if let Some(plan) = slot.take() {
                 ctxs.push(plan.plan_ctx);
+                pinned.extend(plan.shared);
             }
         }
         for slot in pc.sources.iter_mut() {
@@ -432,6 +438,8 @@ fn ReleaseAllCachedPlansAtExit(_code: i32, _arg: usize) {
     for ctx in ctxs {
         reclaim_ctx(ctx);
     }
+    // Outside the cache borrow: the last reference frees the entry.
+    drop(pinned);
 }
 
 // A warm-claimed worker thread skips InitPlanCache after its exit teardown.
@@ -744,10 +752,12 @@ pub fn CachedPlanIdleBytes(h: CachedPlanSourceHandle) -> Option<usize> {
             // The trees it would otherwise have copied: held alive by this source.
             .checked_add(src.lazy.as_ref().map_or(0, shared::SharedStatement::source_bytes))?;
         let plan = plan_mut(pc, gplan);
-        if !plan.is_valid || plan.plan_ctx.is_null() {
+        let own = (!plan.plan_ctx.is_null()).then(|| ctx_ref(plan.plan_ctx).subtree_used());
+        if !plan.is_valid || (own.is_none() && plan.shared.is_none()) {
             return None;
         }
-        bytes.checked_add(ctx_ref(plan.plan_ctx).subtree_used())
+        // A plan read in place keeps its entry alive as the source's lazy trees do.
+        bytes.checked_add(own.unwrap_or(0))?.checked_add(plan.shared.as_ref().map_or(0, shared::SharedStatement::plan_bytes))
     })
 }
 
@@ -822,6 +832,7 @@ fn ReleaseGenericPlan(h: CachedPlanSourceHandle) {
 }
 
 pub fn ReleaseCachedPlan(cplan: CachedPlanHandle) {
+    let mut pinned = None;
     let freed = with_cache(|pc| {
         // A release arriving after ReleaseAllCachedPlansAtExit reclaimed the registry is an abandoned refcount in C's process model: drop it silently.
         if pc.torn_down {
@@ -832,8 +843,9 @@ pub fn ReleaseCachedPlan(cplan: CachedPlanHandle) {
         plan.refcount -= 1;
         if plan.refcount == 0 {
             let (idx, _) = decode(cplan.0);
-            let plan = pc.plans[idx].take().expect("checked by plan_mut");
+            let mut plan = pc.plans[idx].take().expect("checked by plan_mut");
             pc.plan_free.push(idx as u32);
+            pinned = plan.shared.take();
             let mut ctxs = vec![plan.plan_ctx];
             let (sidx, sgen) = decode(plan.source.0);
             let mut src_dead = false;
@@ -862,6 +874,7 @@ pub fn ReleaseCachedPlan(cplan: CachedPlanHandle) {
     for ctx in freed {
         reclaim_ctx(ctx);
     }
+    drop(pinned);
 }
 
 // Extra refcount on a live plan; pairs with ReleaseCachedPlan.
@@ -1623,6 +1636,7 @@ fn BuildCachedPlan(
             is_saved: false,
             is_valid: true,
             plan_ctx,
+            shared: None,
         };
         let idx = match pc.plan_free.pop() {
             Some(i) => {
@@ -1855,7 +1869,13 @@ fn executor_lock_targets(
     plan: CachedPlanHandle,
     stmt: &PlannedStmt<'static>,
 ) -> PgResult<&'static [(Oid, i32)]> {
-    let mcx = ctx_mcx(with_plan(plan, |p| p.plan_ctx));
+    let ctx = with_plan(plan, |p| {
+        if p.plan_ctx.is_null() {
+            p.plan_ctx = leak_ctx("CachedPlan");
+        }
+        p.plan_ctx
+    });
+    let mcx = ctx_mcx(ctx);
     let mut targets = PgVec::new_in(mcx);
     for rte in executor_relations(stmt) {
         targets.try_reserve(1).map_err(|_| mcx.oom(core::mem::size_of::<(Oid, i32)>()))?;

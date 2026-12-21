@@ -505,6 +505,11 @@ impl SharedStatement {
         self.0.source.bytes
     }
 
+    /// What its plan takes, which a plan reading it in place keeps alive.
+    pub(super) fn plan_bytes(&self) -> usize {
+        self.0.plan_bytes
+    }
+
     /// True once per published statement: for the first backend that copies it and asks.
     pub fn first_use(&self) -> bool {
         !self.0.source.used.swap(true, Ordering::Relaxed)
@@ -820,10 +825,6 @@ fn dependencies(relation_oids: &[Oid], stmts: &[PlannedStmt<'_>]) -> Vec<Domain>
     domains
 }
 
-fn sized_ctx(name: &'static str, used: usize) -> *mut MemoryContext {
-    Box::into_raw(Box::new(MemoryContext::new_sized(name, used + used / 8 + 2048)))
-}
-
 struct Picked {
     sql: &'static str,
     command_tag: CommandTag,
@@ -914,7 +915,7 @@ fn pick(
             || (!generic && plan.function_lookup)
             || (function && plan.settings != probe.env.settings) || plan.inlined_literal
             || plan.admitting_for.is_some() || TransactionIdIsValid(plan.saved_xmin)
-            || plan.plan_role_id != probe.env.user || plan.plan_ctx.is_null()
+            || plan.plan_role_id != probe.env.user || (plan.plan_ctx.is_null() && plan.shared.is_none())
             || plan.unnest_mode != guc_tables::backing::pgrust_gravity_unnest()
             || !matches!(plan.stmt_list, [s] if plain_read(s) && !s.transientPlan && !s.dependsOnRole)
         {
@@ -1565,10 +1566,11 @@ pub fn AdoptBoundPlan(
         return Ok(false);
     }
     let Some(key) = unnamed::binding(params) else { return Ok(false) };
-    let Some(e) = candidates.iter().map(|c| &*c.0).find(|e| *e.binding == key[..]) else {
+    let Some(found) = candidates.iter().find(|c| *c.0.binding == key[..]) else {
         note(SharedEvent::Binding);
         return Ok(false);
     };
+    let e: &Entry = &found.0;
     // A named statement can be bound long after its Parse: the plan holds
     // only under the environment its entry was built in.
     let (user, sec_context) = miscinit::GetUserIdAndSecContext();
@@ -1601,14 +1603,8 @@ pub fn AdoptBoundPlan(
     }
     // Nothing below reads a catalog or takes a lock, so the views checked
     // above still stand when the plan enters the source's slot.
-    let moves = l2cache::view_moves();
-    let (plan_ctx, stmt_list) = copy_entry_plan(e)?;
-    if l2cache::view_moves() != moves {
-        reclaim_ctx(plan_ctx);
-        note(SharedEvent::Moved);
-        return Ok(false);
-    }
-    let plan = register_plan(h, e, plan_ctx, stmt_list);
+    let stmt_list = e.stmts;
+    let plan = register_plan(h, found.clone(), stmt_list);
     with_cache(|pc| {
         let cost = cached_plan_cost(stmt_list, true);
         let p = plan_mut(pc, plan);
@@ -1626,27 +1622,18 @@ pub fn AdoptBoundPlan(
     Ok(true)
 }
 
-fn copy_entry_plan(e: &Entry) -> PgResult<(*mut MemoryContext, &'static [PlannedStmt<'static>])> {
-    let plan_ctx = sized_ctx("CachedPlan", e.plan_bytes);
-    ctx_ref(plan_ctx).set_ident(Some(ident_prefix(&e.sql)));
-    match copy_plan(ctx_mcx(plan_ctx), e.stmts) {
-        Ok(list) => Ok((plan_ctx, list)),
-        Err(err) => {
-            reclaim_ctx(plan_ctx);
-            Err(err)
-        }
-    }
-}
-
-// The copied plan as BuildCachedPlan leaves a plan it built: a new generation
-// of the source, unreferenced and not in its slot.
+// The entry's plan as BuildCachedPlan leaves a plan it built: a new generation
+// of the source, unreferenced and not in its slot. Its tree is the entry's,
+// read in place: nothing writes a plan tree after planning (the executor keeps
+// its state apart, the lock targets go to a context of the plan's own), and the
+// plan pins the entry, so an eviction frees nothing this backend still reads.
 fn register_plan(
     h: CachedPlanSourceHandle,
-    e: &Entry,
-    plan_ctx: *mut MemoryContext,
+    pin: SharedStatement,
     stmt_list: &'static [PlannedStmt<'static>],
 ) -> CachedPlanHandle {
     let plan_role_id = miscinit::GetUserId();
+    let unnest_mode = pin.0.unnest_mode;
     with_cache(|pc| {
         pc.handle_gen = pc.handle_gen.wrapping_add(1);
         let handle_gen = pc.handle_gen;
@@ -1664,13 +1651,14 @@ fn register_plan(
             executor_locks: None,
             plan_role_id,
             depends_on_role: false,
-            unnest_mode: e.unnest_mode,
+            unnest_mode,
             saved_xmin: InvalidTransactionId,
             refcount: 0,
             generation: src.generation,
             is_saved: false,
             is_valid: true,
-            plan_ctx,
+            plan_ctx: core::ptr::null_mut(),
+            shared: Some(pin),
         };
         let idx = match pc.plan_free.pop() {
             Some(i) => {
@@ -1725,28 +1713,24 @@ pub(super) fn published_plan(
     });
     let Some((env, sql, declared, cursor_options)) = statement else { return Ok(None) };
     let found = store.candidates(&env, sql, declared);
-    let Some(e) = found.iter().map(|c| &*c.0).find(|e| *e.binding == *key) else { return Ok(None) };
+    let Some(pin) = found.iter().find(|c| *c.0.binding == *key) else { return Ok(None) };
+    let e: &Entry = &pin.0;
     if e.unnest_mode != guc_tables::backing::pgrust_gravity_unnest()
         || e.source.cursor_options != cursor_options
     {
         return Ok(None);
     }
     let moves = l2cache::view_moves();
-    let (plan_ctx, stmt_list) = copy_entry_plan(e)?;
+    let stmt_list = e.stmts;
     // The planner locks what it expands a relation into; here the plan says what that was.
-    if let Err(err) = AcquireExecutorLocks(stmt_list, None, true) {
-        reclaim_ctx(plan_ctx);
-        return Err(err);
-    }
+    AcquireExecutorLocks(stmt_list, None, true)?;
     // A lock can deliver an invalidation: the entry was current for the view before it.
     if l2cache::view_moves() != moves || !with_source(h, |src| src.is_valid) {
-        let released = AcquireExecutorLocks(stmt_list, None, false);
-        reclaim_ctx(plan_ctx);
-        released?;
+        AcquireExecutorLocks(stmt_list, None, false)?;
         note(SharedEvent::Moved);
         return Ok(None);
     }
-    let plan = register_plan(h, e, plan_ctx, stmt_list);
+    let plan = register_plan(h, pin.clone(), stmt_list);
     e.adopted.store(true, Ordering::Relaxed);
     note(SharedEvent::FunctionPlanHit);
     Ok(Some(plan))
@@ -1816,6 +1800,11 @@ pub(super) mod test_support {
 
     pub(crate) fn entry_bytes(shared: &SharedStatement) -> usize {
         shared.0.bytes + shared.0.source.bytes
+    }
+
+    /// The entry's plan tree, and how many references hold the entry.
+    pub(crate) fn entry_plan(shared: &SharedStatement) -> (&'static [PlannedStmt<'static>], usize) {
+        (shared.0.stmts, Arc::strong_count(&shared.0))
     }
 
     /// This thread's sources adopted without a copy, and those copied later.

@@ -1367,7 +1367,7 @@ fn function_lookup_key_width_boundary() {
 // Process-wide statements (shared.rs). The generations are the process's, so
 // these tests take turns.
 use super::shared::test_support::{
-    body_literal_is_sessions, entry_bytes, lazy_counts, one_root_bytes, published_split, raw_names_the_clock, TestStore,
+    body_literal_is_sessions, entry_bytes, entry_plan, lazy_counts, one_root_bytes, published_split, raw_names_the_clock, TestStore,
     SERIAL,
 };
 
@@ -1811,6 +1811,41 @@ fn lazy_source_bound_to_its_shared_plan_copies_no_tree() {
 
     ReleaseCachedPlan(plan);
     DropCachedPlan(h2);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn adopted_bound_plan_reads_the_entry_in_place_and_pins_it() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let (h, plan, found) = published(&store, "SELECT shared in place");
+    let keep = found[0].clone();
+    let h2 = adopt_saved(&found);
+    let (tree, refs) = entry_plan(&keep);
+    assert_eq!(refs, 4, "this test, the candidates, the store and the lazy source");
+    let (bound_plan, hit) = with_int_param(7, |params| {
+        assert!(AdoptBoundPlan(h2, &found, params).unwrap());
+        GetBoundPlan(h2, params).unwrap()
+    });
+    assert!(hit);
+    assert!(core::ptr::eq(CachedPlanStmtList(bound_plan), tree), "the plan is the entry's tree, not a copy");
+    assert_eq!(entry_plan(&keep).1, refs + 1, "the plan pins its entry");
+    assert!(with_plan(bound_plan, |p| p.plan_ctx.is_null()));
+    assert!(CachedPlanIdleBytes(h2).is_some_and(|n| n >= entry_bytes(&keep) / 2), "charged for the trees it keeps alive");
+    // What the plan stores of its own goes to a context of its own, never the entry's arena.
+    let targets = executor_lock_targets(bound_plan, &tree[0]).unwrap();
+    assert!(!targets.is_empty());
+    assert!(with_plan(bound_plan, |p| !p.plan_ctx.is_null() && ctx_ref(p.plan_ctx).subtree_used() >= core::mem::size_of_val(targets)));
+    ReleaseCachedPlan(bound_plan);
+
+    // Evicted from the store and forgotten by the lookup, the entry stays for the plan that reads it.
+    drop(found);
+    drop(store);
+    assert_eq!(entry_plan(&keep).1, 3);
+    assert_eq!(plan_text(with_source(h2, |s| s.gplan).unwrap()), plan_text(plan));
+    DropCachedPlan(h2);
+    assert_eq!(entry_plan(&keep).1, 1, "the dropped source let go of its plan and its trees");
+    ReleaseCachedPlan(plan);
     DropCachedPlan(h);
 }
 
