@@ -33,6 +33,8 @@ thread_local! {
 pub(super) fn forget() {
     drop(TRACKED.with(RefCell::take));
     drop(ARGS.with(RefCell::take));
+    // Keyed by a fingerprint alone: the next session on this thread reads its own overrides.
+    drop(OVERRIDES.with(RefCell::take));
 }
 
 // A transaction with an XID may have changed what its own statements see.
