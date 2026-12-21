@@ -14,7 +14,7 @@
 //! a client's, and whatever it publishes passes the checks of any published
 //! statement. A damaged file loses its tail or is dropped, never reported.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -508,6 +508,8 @@ struct FileState {
     known: HashMap<u64, u32>,
     // The arguments seen since the file was last written, by statement key.
     args: HashMap<u64, Arc<[u8]>>,
+    // The statements some record of the file holds arguments for.
+    with_args: HashSet<u64>,
     bytes: u64,
     dirty: bool,
 }
@@ -535,12 +537,13 @@ impl Journal {
         let (mut records, _) = read_file(&self.dir, db, role);
         let state = self.files.entry((db, role)).or_default();
         records.retain(|st| !drop_keys.contains(&st.key()));
-        let mut args = core::mem::take(&mut state.args);
+        let args = core::mem::take(&mut state.args);
         for st in &mut records {
             let key = st.key();
             st.uses = st.uses.saturating_add(state.known.get(&key).copied().unwrap_or(0));
-            if let Some(latest) = args.remove(&key) {
-                st.args = Some(latest);
+            // Every record of the key: `compact` keeps the last one's, which may be an older append.
+            if let Some(latest) = args.get(&key) {
+                st.args = Some(latest.clone());
             }
             if !self.keep_args || bare_keys.contains(&key) {
                 st.args = None;
@@ -548,6 +551,7 @@ impl Journal {
         }
         let records = compact(records, max);
         state.known = records.iter().map(|st| (st.key(), 0)).collect();
+        state.with_args = records.iter().filter(|st| st.args.is_some()).map(Statement::key).collect();
         state.dirty = false;
         match write_file(&self.dir, db, role, &records) {
             Ok(bytes) => {
@@ -581,7 +585,8 @@ impl Journal {
         }
         let bytes = std::fs::metadata(self.dir.join(file_name(db, role))).map_or(0, |m| m.len());
         let known = records.iter().map(|st| (st.key(), 0)).collect();
-        self.files.insert((db, role), FileState { known, args: HashMap::new(), bytes, dirty: false });
+        let with_args = records.iter().filter(|st| st.args.is_some()).map(Statement::key).collect();
+        self.files.insert((db, role), FileState { known, args: HashMap::new(), with_args, bytes, dirty: false });
     }
 
     /// A client used `st` once.
@@ -603,15 +608,28 @@ impl Journal {
             if count {
                 *pending = pending.saturating_add(1);
                 note(Warm::Used);
+                state.dirty = true;
             }
-            if let Some(args) = args {
+            let Some(args) = args else { return };
+            // A record's first arguments reach the disk at once, as a new statement's do: a flush waits for a quiet
+            // spell, and a server stopped before one loses what it held (a refill after a scrub knows every statement).
+            if !state.with_args.contains(&key) {
+                let frame = encode(db, role, &Statement { uses: 0, args: Some(args.clone()), ..st.clone() });
+                if frame.len() <= MAX_RECORD && self.append(db, role, &frame) {
+                    if let Some(state) = self.files.get_mut(&(db, role)) {
+                        state.with_args.insert(key);
+                        state.args.remove(&key);
+                    }
+                    return;
+                }
+            }
+            if let Some(state) = self.files.get_mut(&(db, role)) {
                 state.args.insert(key, args);
-            } else if !count {
-                return;
+                state.dirty = true;
             }
-            state.dirty = true;
             return;
         }
+        let with_args = args.is_some();
         let frame = encode(db, role, &Statement { uses: 1, args, ..st.clone() });
         if frame.len() > MAX_RECORD {
             return;
@@ -620,9 +638,22 @@ impl Journal {
             // Room for the statements that come next: the least used go.
             self.rewrite(db, role, &[], &[], MAX_STATEMENTS - MAX_STATEMENTS / 8);
         }
-        let Some(state) = self.files.get_mut(&(db, role)) else { return };
+        if self.append(db, role, &frame) {
+            if let Some(state) = self.files.get_mut(&(db, role)) {
+                state.known.insert(key, 0);
+                if with_args {
+                    state.with_args.insert(key);
+                }
+            }
+            note(Warm::Recorded);
+        }
+    }
+
+    // False: not written. A failed write drops the file's state.
+    fn append(&mut self, db: u32, role: u32, frame: &[u8]) -> bool {
+        let Some(state) = self.files.get_mut(&(db, role)) else { return false };
         if state.bytes as usize + frame.len() > MAX_BYTES {
-            return;
+            return false;
         }
         let path = self.dir.join(file_name(db, role));
         let appended = (|| {
@@ -631,14 +662,14 @@ impl Journal {
                 f.write_all(MAGIC)?;
                 state.bytes = MAGIC.len() as u64;
             }
-            f.write_all(&frame)
+            f.write_all(frame)
         })();
         if appended.is_ok() {
             state.bytes += frame.len() as u64;
-            state.known.insert(key, 0);
-            note(Warm::Recorded);
+            true
         } else {
             self.files.remove(&(db, role));
+            false
         }
     }
 
@@ -957,6 +988,49 @@ mod tests {
         let kept = load(&data, 5, 10);
         assert_eq!(kept.len(), 4);
         assert!(kept.iter().all(|st| st.args.is_none()), "{kept:?}");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    // After a scrub every statement is known: the refill's arguments must reach the disk without a flush, which a
+    // server stopped right after the refill never got.
+    #[test]
+    fn a_refill_after_a_scrub_records_arguments_without_a_flush() {
+        let data = scratch("refill");
+        let mut journal = Journal::keeping(&data, true);
+        journal.used(5, 10, &bound("select a", 0, b"old-a"));
+        journal.used(5, 10, &statement("select b", 0));
+        journal.used(5, 10, &bound("select c", 0, b"old-c"));
+        scrub_values(&data);
+        assert!(load(&data, 5, 10).iter().all(|st| st.args.is_none()));
+
+        // The next start, with arguments: the first use at Parse, the arguments at Execute.
+        let mut journal = Journal::keeping(&data, true);
+        journal.used(5, 10, &statement("select a", 0));
+        journal.rebound(5, 10, &bound("select a", 0, b"new-a"));
+        journal.used(5, 10, &bound("select b", 0, b"new-b"));
+        // No flush: the process ends here.
+        assert_eq!(
+            load(&data, 5, 10),
+            vec![bound("select a", 1, b"new-a"), bound("select b", 1, b"new-b"), statement("select c", 1)]
+        );
+        drop(journal);
+
+        // Later arguments wait for a flush and win over the appended ones.
+        let mut journal = Journal::keeping(&data, true);
+        journal.rebound(5, 10, &bound("select a", 0, b"newer-a"));
+        assert_eq!(load(&data, 5, 10)[0], bound("select a", 1, b"new-a"));
+        journal.flush();
+        assert_eq!(load(&data, 5, 10)[0], bound("select a", 1, b"newer-a"));
+        journal.rebound(5, 10, &bound("select a", 0, b"newest-a"));
+        journal.flush();
+        assert_eq!(load(&data, 5, 10)[0], bound("select a", 1, b"newest-a"));
+
+        // Without the switch nothing is appended.
+        let mut journal = Journal::keeping(&data, false);
+        journal.rebound(5, 10, &bound("select c", 0, b"never"));
+        journal.used(5, 10, &bound("select c", 0, b"never"));
+        let bytes = std::fs::read(Path::new(&data).join(DIR).join(file_name(5, 10))).unwrap();
+        assert!(!holds(&bytes, b"never") && !holds(&bytes, b"new"));
         let _ = std::fs::remove_dir_all(&data);
     }
 
