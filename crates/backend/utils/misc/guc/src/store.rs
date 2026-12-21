@@ -41,6 +41,9 @@ thread_local! {
     // placeholder in place), so an index remembered under one generation is
     // good until the next install (`get_config_option_at`).
     static STORE_GEN: Cell<u64> = const { Cell::new(0) };
+    // Count of store mutations that may move a setting `plan_settings_fingerprint` reads: every with_store_mut but a
+    // transaction option's SET, the end-of-transaction pop of only such options, and report bookkeeping.
+    static PLAN_SETTINGS_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// This thread's store mutation counter (see STORE_MUTATIONS).
@@ -63,30 +66,88 @@ fn outside_plans(name: &str) -> bool {
 /// analysis or plan reads. `store_mutation_count`
 /// moves at every BEGIN that names an isolation level and at that transaction's end, so a cache keyed by it alone never
 /// survives a driver that opens its transactions that way (Npgsql's `BeginTransaction`): a statement repeated once per
-/// transaction was parsed and planned anew each time. Computed once per store mutation (a walk of the registry), then
-/// answered from the thread's memo.
+/// transaction was parsed and planned anew each time. Computed once per move of PLAN_SETTINGS_GEN (a walk of the
+/// registry), then answered from the thread's memo: such a BEGIN and its end leave it be.
 pub fn plan_settings_fingerprint() -> u64 {
     thread_local! {
         static MEMO: Cell<(u64, u64, u64)> = const { Cell::new((u64::MAX, u64::MAX, 0)) };
+        #[cfg(debug_assertions)]
+        static SESSION_PART: Cell<u64> = const { Cell::new(0) };
     }
-    let at = (STORE_MUTATIONS.get(), STORE_GEN.get());
+    let at = (PLAN_SETTINGS_GEN.get(), STORE_GEN.get());
     let (m, g, fp) = MEMO.get();
     if (m, g) == at {
+        #[cfg(debug_assertions)]
+        if let Some(now) = with_store(|reg| fingerprint_walk(reg, true)) {
+            assert_eq!(now, SESSION_PART.get(), "plan_settings_fingerprint: a setting moved past PLAN_SETTINGS_GEN");
+        }
         return fp;
     }
     let fp = with_store(|reg| {
-        let mut h = 0u64;
-        for var in reg.iter() {
-            if outside_plans(var.name()) {
-                continue;
-            }
-            crate::registry::mix_current_value(var, &mut h);
-        }
-        h
+        #[cfg(debug_assertions)]
+        SESSION_PART.set(fingerprint_walk(reg, true));
+        fingerprint_walk(reg, false)
     })
     .unwrap_or(at.0);
     MEMO.set((at.0, at.1, fp));
     fp
+}
+
+/// `plan_settings_fingerprint` walked afresh, past the memo (tests).
+#[doc(hidden)]
+pub fn plan_settings_fingerprint_uncached() -> Option<u64> {
+    with_store(|reg| fingerprint_walk(reg, false))
+}
+
+#[doc(hidden)]
+pub fn plan_settings_generation() -> u64 {
+    PLAN_SETTINGS_GEN.get()
+}
+
+// `session_only` (the debug check): just the settings whose value lives in this thread's store and session backings, so
+// only a store mutation moves it. Process-wide backings (a SIGHUP setting another thread reloaded) and show hooks over
+// live state (in_hot_standby, pgrust.resource_counters) change under the memo by design, as they did before.
+fn fingerprint_walk(reg: &GucRegistry, session_only: bool) -> u64 {
+    let mut h = 0u64;
+    for var in reg.iter() {
+        if outside_plans(var.name()) {
+            continue;
+        }
+        #[cfg(debug_assertions)]
+        if session_only
+            && (crate::registry::has_show_hook(var)
+                || !matches!(
+                    var.gen().context,
+                    types_guc::PGC_USERSET | types_guc::PGC_SUSET | types_guc::PGC_BACKEND | types_guc::PGC_SU_BACKEND
+                ))
+        {
+            continue;
+        }
+        crate::registry::mix_current_value(var, &mut h);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = session_only;
+    h
+}
+
+/// with_store_mut for report bookkeeping (the report list, last_reported): no value moves.
+pub(crate) fn with_store_mut_reporting<R>(f: impl FnOnce(&mut GucRegistry) -> R) -> Option<R> {
+    with_store_mut_if(false, f)
+}
+
+/// with_store_mut for AtEOXact_GUC's pop: the plan settings move only when one of them is stacked.
+pub(crate) fn with_store_mut_popping<R>(f: impl FnOnce(&mut GucRegistry) -> R) -> Option<R> {
+    with_store_mut_if(false, |reg| {
+        if reg.stacked_vars().any(|v| !outside_plans(v.name())) {
+            PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
+        }
+        f(reg)
+    })
+}
+
+/// A claim's carried backings (carry.rs) moved past the store: `plan_settings_fingerprint` reads backings.
+pub(crate) fn note_backings_moved() {
+    PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
 }
 
 /// Name and settable value of every setting `plan_settings_fingerprint` reads whose value did not come from the server's
@@ -799,6 +860,13 @@ pub fn with_store<R>(f: impl FnOnce(&GucRegistry) -> R) -> Option<R> {
 }
 
 pub fn with_store_mut<R>(f: impl FnOnce(&mut GucRegistry) -> R) -> Option<R> {
+    with_store_mut_if(true, f)
+}
+
+fn with_store_mut_if<R>(moves_plans: bool, f: impl FnOnce(&mut GucRegistry) -> R) -> Option<R> {
+    if moves_plans {
+        PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
+    }
     STORE_MUTATIONS.set(STORE_MUTATIONS.get().wrapping_add(1));
     GUC_STORE.with(|c| {
         let mut guard = c.borrow_mut();
@@ -870,7 +938,10 @@ pub fn set_config_option_global(
         SetConfigPrepared,
     };
 
-    let prep = match with_store_mut(|reg| {
+    // A transaction option's SET (BEGIN ISOLATION LEVEL) touches that record alone; its assign hooks, run past the
+    // borrow, bump on their own if they set anything.
+    let moves_plans = !outside_plans(name);
+    let prep = match with_store_mut_if(moves_plans, |reg| {
         set_config_option_prepare(
             reg, name, value, context, source, srole, action, change_val, elevel, is_reload,
         )
@@ -891,7 +962,7 @@ pub fn set_config_option_global(
     };
 
     let mut deferred_hooks: Vec<DeferredAssignHook> = Vec::new();
-    let result = with_store_mut(|reg| {
+    let result = with_store_mut_if(moves_plans, |reg| {
         set_config_option_apply(
             reg,
             prep,

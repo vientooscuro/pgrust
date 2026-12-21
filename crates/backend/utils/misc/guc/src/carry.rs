@@ -203,6 +203,9 @@ pub struct ClaimGucs {
 
 impl Drop for ClaimGucs {
     fn drop(&mut self) {
+        if !self.undo.is_empty() {
+            crate::store::note_backings_moved();
+        }
         while let Some(u) = self.undo.pop() {
             u.slot.set(u.val, u.extra.as_ref());
         }
@@ -220,6 +223,7 @@ fn apply(i: usize, e: &Entry, guard: &mut ClaimGucs, differed: Option<&mut Vec<u
         return;
     }
     let had = extra_now(e.idx);
+    crate::store::note_backings_moved();
     e.slot.set(e.want.clone(), e.extra.as_ref());
     // within the capacity arm_claim reserved for every entry
     guard.undo.push(Undo { slot: e.slot, val: have, extra: had });

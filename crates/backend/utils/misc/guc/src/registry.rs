@@ -400,6 +400,10 @@ impl GucRegistry {
         !self.stacked.is_empty()
     }
 
+    pub(crate) fn stacked_vars(&self) -> impl Iterator<Item = &GucVariable> {
+        self.stacked.iter().map(|&idx| &self.vars[idx])
+    }
+
     pub fn set_source_pub(&mut self, idx: usize, newsource: GucSource) {
         self.set_source(idx, newsource);
     }
@@ -1072,6 +1076,18 @@ pub fn show_guc_option(record: &GucVariable, use_units: bool) -> String {
                 .to_string()
         }
     }
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn has_show_hook(record: &GucVariable) -> bool {
+    let hook = match record {
+        GucVariable::Bool(c) => c.show_hook,
+        GucVariable::Int(c) => c.show_hook,
+        GucVariable::Real(c) => c.show_hook,
+        GucVariable::String(c) => c.show_hook,
+        GucVariable::Enum(c) => c.show_hook,
+    };
+    hook.is_some_and(|s| s.installed())
 }
 
 /// A setting's current value mixed into `h` (`store::plan_settings_fingerprint`): what `show_guc_option` would print
@@ -2229,7 +2245,7 @@ fn note_reportable_after_hooks(
         reg.note_reportable(idx);
     } else {
         deferred_hooks.push(Box::new(move || {
-            crate::store::with_store_mut(|r| r.note_reportable(idx));
+            crate::store::with_store_mut_reporting(|r| r.note_reportable(idx));
         }));
     }
 }

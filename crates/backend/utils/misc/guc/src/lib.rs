@@ -252,7 +252,7 @@ fn at_eoxact_guc_haswork(is_commit: bool, nest_level: i32) {
     let has_work = store::with_store(|reg| reg.has_stacked()).unwrap_or(false);
     if has_work {
         let mut deferred_hooks: Vec<registry::DeferredAssignHook> = Vec::new();
-        store::with_store_mut(|reg| {
+        store::with_store_mut_popping(|reg| {
             registry::at_eoxact_guc(reg, is_commit, nest_level, &mut deferred_hooks);
         });
         for hook in deferred_hooks {

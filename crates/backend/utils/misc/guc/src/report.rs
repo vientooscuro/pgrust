@@ -4,7 +4,7 @@ use types_dest::CommandDest;
 use types_guc::{GUC_REPORT, PGC_INTERNAL, PGC_S_OVERRIDE};
 
 use crate::registry::show_guc_option;
-use crate::store::{with_store, with_store_mut};
+use crate::store::with_store;
 
 // PqMsg_ParameterStatus (libpq/protocol.h).
 const PQMSG_PARAMETER_STATUS: u8 = b'S';
@@ -83,7 +83,7 @@ pub fn report_changed_guc_options() {
 #[inline(never)]
 fn report_changed_haswork() {
     crate::store::set_report_pending_hint(false);
-    let drained: Vec<usize> = with_store_mut(|reg| reg.drain_report_list()).unwrap_or_default();
+    let drained: Vec<usize> = crate::store::with_store_mut_reporting(|reg| reg.drain_report_list()).unwrap_or_default();
     if drained.is_empty() {
         return;
     }
@@ -128,7 +128,7 @@ fn transmit_and_remember(pending: &[(String, String)]) {
         cx.reset();
         let _ = pqcomm_seams::pq_putmessage::call(PQMSG_PARAMETER_STATUS, &body);
     }
-    with_store_mut(|reg| {
+    crate::store::with_store_mut_reporting(|reg| {
         for (name, val) in pending {
             if let Some(var) = reg.find_option_mut(name) {
                 var.gen_mut().last_reported = Some(val.clone());
