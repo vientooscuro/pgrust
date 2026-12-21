@@ -444,14 +444,15 @@ pub fn pack(ctid: u64, tableoid: u64) -> (u32, u64) {
 /// text): any of them that is a FETCH / MOVE counts (CAND-02 / CAND-M42: the first word alone was DECLARE, so the cursor's
 /// FETCH logged no verdict line and the rig read the statement as never offered).
 fn portal_fetch() -> bool {
-    let Some(portal) = ActivePortal() else { return false };
-    {
+    named_portal() && elog::with_debug_query_string(|q| q.is_some_and(has_fetch))
+}
+
+/// The active portal is a visible named one (`portal_fetch`'s cheap half).
+fn named_portal() -> bool {
+    ActivePortal().is_some_and(|portal| {
         let p = portal.borrow();
-        if !p.visible || p.name.is_empty() {
-            return false;
-        }
-    }
-    elog::with_debug_query_string(|q| q.is_some_and(has_fetch))
+        p.visible && !p.name.is_empty()
+    })
 }
 
 /// Whether a statement of the query string `q` starts with FETCH or MOVE: each `;`-separated statement's first word, the
@@ -517,10 +518,11 @@ fn first_word(mut q: &str) -> Option<&str> {
 /// The line itself, under the report knob as every verdict line: `served=` / `fallthrough=` are the session's counts
 /// (a FETCH line counts nothing: the DECLARE's verdict is the statement's), then the FETCH text. `last` is the desc's
 /// mark of the statement it last logged (its start timestamp): one line per FETCH / MOVE statement, as a store fill may
-/// run the program twice under one FETCH (the target row, then the step past it). The portal test comes first (cheap:
-/// no FETCH, no env read); the knob is the backend's own env read.
+/// run the program twice under one FETCH (the target row, then the step past it). The named-portal test comes first
+/// (cheap), then the knob (an env read), and only then the query text's scan for a FETCH: a PL/pgSQL FOR loop's cursor
+/// fetches many times under one long query string.
 fn fetch_line(last: Option<&mut i64>, msg: core::fmt::Arguments<'_>) {
-    if !portal_fetch() || !crate::inputs::knobs::seam::report_on() {
+    if !named_portal() || !crate::inputs::knobs::seam::report_on() || !portal_fetch() {
         return;
     }
     if let Some(last) = last {
