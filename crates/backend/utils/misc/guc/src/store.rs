@@ -51,14 +51,31 @@ pub fn store_mutation_count() -> u64 {
     STORE_MUTATIONS.get()
 }
 
-// The settings `plan_settings_fingerprint` leaves out: the transaction's own options, and what a session shows of its
-// socket (a session with no client behind it shows zeroes, and would never meet a client's fingerprint).
+// The settings `plan_settings_fingerprint` leaves out: the transaction's own options, what a session shows of its
+// socket (a session with no client behind it shows zeroes, and would never meet a client's fingerprint), and the
+// timeouts, which no parse analysis, plan or program reads (a driver's SET LOCAL statement_timeout per transaction).
+// A change here changes every fingerprint: a statement journal recorded before is rejected by the replay's fingerprint
+// check (prewarm statements.rs) and recorded anew.
 fn outside_plans(name: &str) -> bool {
     matches!(
         name,
         "transaction_isolation" | "transaction_read_only" | "transaction_deferrable" | "tcp_keepalives_idle"
-            | "tcp_keepalives_interval" | "tcp_keepalives_count" | "tcp_user_timeout"
+            | "tcp_keepalives_interval" | "tcp_keepalives_count" | "tcp_user_timeout" | "statement_timeout"
+            | "lock_timeout" | "idle_in_transaction_session_timeout" | "idle_session_timeout" | "transaction_timeout"
     )
+}
+
+/// What `fingerprint_walk` reads of the setting `name`, owned (`None`: no such setting).
+fn plan_input(reg: &GucRegistry, name: &str) -> Option<crate::registry::PlanInput> {
+    reg.find_option(name).map(crate::registry::plan_input)
+}
+
+/// Each stacked setting `fingerprint_walk` reads, with its reading now.
+fn stacked_plan_inputs(reg: &GucRegistry) -> Vec<(usize, Option<crate::registry::PlanInput>)> {
+    reg.stacked_indices()
+        .iter()
+        .filter_map(|&i| reg.var_at(i).filter(|v| !outside_plans(v.name())).map(|v| (i, Some(crate::registry::plan_input(v)))))
+        .collect()
 }
 
 /// A fingerprint of every setting's current value but the transaction's own options (`transaction_isolation`,
@@ -138,13 +155,17 @@ pub(crate) fn with_store_mut_reporting<R>(f: impl FnOnce(&mut GucRegistry) -> R)
     with_store_mut_if(false, f)
 }
 
-/// with_store_mut for AtEOXact_GUC's pop: the plan settings move only when one of them is stacked.
+/// with_store_mut for AtEOXact_GUC's pop: the plan settings move only when the pop changes a stacked one's value (a SET
+/// LOCAL to the value it had restores it as it is).
 pub(crate) fn with_store_mut_popping<R>(f: impl FnOnce(&mut GucRegistry) -> R) -> Option<R> {
     with_store_mut_if(false, |reg| {
-        if reg.stacked_vars().any(|v| !outside_plans(v.name())) {
+        // the pop runs at a transaction's end with a SET LOCAL or a function SET clause behind it, never per statement
+        let before = stacked_plan_inputs(reg);
+        let r = f(reg);
+        if before.iter().any(|(i, v)| *v != reg.var_at(*i).map(crate::registry::plan_input)) {
             PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
         }
-        f(reg)
+        r
     })
 }
 
@@ -943,16 +964,25 @@ pub fn set_config_option_global(
     };
 
     // A transaction option's SET (BEGIN ISOLATION LEVEL) touches that record alone; its assign hooks, run past the
-    // borrow, bump on their own if they set anything.
-    let moves_plans = !outside_plans(name);
-    let prep = match with_store_mut_if(moves_plans, |reg| {
+    // borrow, bump on their own if they set anything. A SET that leaves the value as it was (a driver's SET LOCAL
+    // DateStyle = 'ISO' at every transaction) moves no plan setting either.
+    let before = (!outside_plans(name)).then(|| with_store(|reg| plan_input(reg, name)));
+    let moved = |before: Option<Option<Option<crate::registry::PlanInput>>>| {
+        if before.is_some_and(|b| b.is_none() || b != with_store(|reg| plan_input(reg, name))) {
+            PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
+        }
+    };
+    let prep = match with_store_mut_if(false, |reg| {
         set_config_option_prepare(
             reg, name, value, context, source, srole, action, change_val, elevel, is_reload,
         )
     })
     .unwrap_or_else(|| store_uninitialized(name))
     {
-        SetConfigPrepared::Done(result) => return result,
+        SetConfigPrepared::Done(result) => {
+            moved(before);
+            return result;
+        }
         SetConfigPrepared::Pending(prep) => prep,
     };
 
@@ -966,7 +996,7 @@ pub fn set_config_option_global(
     };
 
     let mut deferred_hooks: Vec<DeferredAssignHook> = Vec::new();
-    let result = with_store_mut_if(moves_plans, |reg| {
+    let result = with_store_mut_if(false, |reg| {
         set_config_option_apply(
             reg,
             prep,
@@ -987,7 +1017,7 @@ pub fn set_config_option_global(
     for hook in deferred_hooks {
         hook();
     }
-
+    moved(before);
     result
 }
 

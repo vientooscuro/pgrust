@@ -400,8 +400,12 @@ impl GucRegistry {
         !self.stacked.is_empty()
     }
 
-    pub(crate) fn stacked_vars(&self) -> impl Iterator<Item = &GucVariable> {
-        self.stacked.iter().map(|&idx| &self.vars[idx])
+    pub(crate) fn stacked_indices(&self) -> &[usize] {
+        &self.stacked
+    }
+
+    pub(crate) fn var_at(&self, idx: usize) -> Option<&GucVariable> {
+        self.vars.get(idx)
     }
 
     pub fn set_source_pub(&mut self, idx: usize, newsource: GucSource) {
@@ -1088,6 +1092,49 @@ pub(crate) fn has_show_hook(record: &GucVariable) -> bool {
         GucVariable::Enum(c) => c.show_hook,
     };
     hook.is_some_and(|s| s.installed())
+}
+
+/// Exactly what `mix_current_value` reads of a setting, owned: equal inputs mix alike, so two equal readings mean the
+/// fingerprint walk sees no change (compared by value, never by a hash).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PlanInput {
+    Shown(String),
+    AtBoot,
+    Bool(bool),
+    Int(i32),
+    Real(u64),
+    Enum(i32),
+    Str(Option<String>),
+}
+
+/// `mix_current_value`'s reading of `record` (keep the two in step).
+pub(crate) fn plan_input(record: &GucVariable) -> PlanInput {
+    let hook = match record {
+        GucVariable::Bool(c) => c.show_hook,
+        GucVariable::Int(c) => c.show_hook,
+        GucVariable::Real(c) => c.show_hook,
+        GucVariable::String(c) => c.show_hook,
+        GucVariable::Enum(c) => c.show_hook,
+    };
+    if let Some(slot) = hook.filter(|s| s.installed()) {
+        return PlanInput::Shown((slot.get())());
+    }
+    let v = match record {
+        GucVariable::Bool(c) => PlanInput::Bool(current_bool(c)),
+        GucVariable::Int(c) => PlanInput::Int(current_int(c)),
+        GucVariable::Real(c) => PlanInput::Real(current_real(c).to_bits()),
+        GucVariable::Enum(c) => PlanInput::Enum(current_enum(c)),
+        GucVariable::String(c) => PlanInput::Str(current_string(c)),
+    };
+    let at_boot = match (record, &v) {
+        (GucVariable::Bool(c), PlanInput::Bool(x)) => *x == c.boot_val,
+        (GucVariable::Int(c), PlanInput::Int(x)) => *x == c.boot_val,
+        (GucVariable::Real(c), PlanInput::Real(x)) => *x == c.boot_val.to_bits(),
+        (GucVariable::Enum(c), PlanInput::Enum(x)) => *x == c.boot_val,
+        (GucVariable::String(c), PlanInput::Str(x)) => *x == c.boot_val,
+        _ => false,
+    };
+    if at_boot { PlanInput::AtBoot } else { v }
 }
 
 /// A setting's current value mixed into `h` (`store::plan_settings_fingerprint`): what `show_guc_option` would print

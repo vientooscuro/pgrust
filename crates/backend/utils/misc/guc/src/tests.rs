@@ -2393,6 +2393,8 @@ fn point_write_and_keep_on_at_boot_set_per_session() {
 #[test]
 fn settings_fingerprint_ignores_defaults_and_names_changes() {
     setup();
+    // the walk reads the process-global backings the tests under this lock move
+    let _guard = APPLICATION_NAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let base = store::plan_settings_fingerprint();
     DefineCustomStringVariable("wfp.name", Some("desc"), None, Some("boot"), PGC_USERSET, 0).unwrap();
     assert_eq!(store::plan_settings_fingerprint(), base);

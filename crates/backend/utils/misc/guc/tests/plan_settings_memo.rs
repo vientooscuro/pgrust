@@ -103,6 +103,39 @@ fn plan_settings_memo_equals_a_fresh_walk() {
     assert_eq!(fingerprint(), base);
     assert_eq!(plan_settings_generation(), gen, "no plan setting moved");
 
+    // an Ozma transaction's SET LOCALs: a setting set to the value it has and the timeouts move no plan setting, at the
+    // SET or at the pop; a value that changes moves it both times
+    let gen = plan_settings_generation();
+    AtStart_GUC();
+    set("bytea_output", Some("hex"), GUC_ACTION_LOCAL);
+    set("enable_seqscan", Some("on"), GUC_ACTION_LOCAL);
+    set("statement_timeout", Some("30000"), GUC_ACTION_LOCAL);
+    set("lock_timeout", Some("1000"), GUC_ACTION_LOCAL);
+    assert_eq!(fingerprint(), base);
+    assert_eq!(plan_settings_generation(), gen, "SET LOCALs that change no plan setting");
+    AtEOXact_GUC(true, 1);
+    assert_eq!((fingerprint(), plan_settings_generation()), (base, gen), "their pop");
+    for commit in [true, false] {
+        let gen = plan_settings_generation();
+        AtStart_GUC();
+        set("bytea_output", Some("escape"), GUC_ACTION_LOCAL);
+        let moved = plan_settings_generation();
+        assert!(moved != gen && fingerprint() != base, "SET LOCAL to another value, commit {commit}");
+        AtEOXact_GUC(commit, 1);
+        assert!(plan_settings_generation() != moved && fingerprint() == base, "the pop restores it, commit {commit}");
+    }
+    // every change of a string moves it, decided by the strings themselves, never a hash of them
+    for (from, to) in [("a", "b"), ("ab", "ba"), ("x", "x ")] {
+        set("wfp.memo", Some(from), GUC_ACTION_SET);
+        let gen = plan_settings_generation();
+        set("wfp.memo", Some(from), GUC_ACTION_SET);
+        assert_eq!(plan_settings_generation(), gen, "{from:?} again");
+        set("wfp.memo", Some(to), GUC_ACTION_SET);
+        assert_ne!(plan_settings_generation(), gen, "{from:?} -> {to:?}");
+    }
+    guc::store::reset_all_options();
+    assert_eq!(fingerprint(), base);
+
     // stacked beside a plan setting, the pop moves it
     AtStart_GUC();
     set("transaction_read_only", Some("on"), GUC_ACTION_SET);
