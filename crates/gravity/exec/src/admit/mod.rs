@@ -2495,12 +2495,15 @@ fn private_sets(protos: &[gravity_program::protos::Proto], shared: bool) -> bool
     protos.iter().any(|p| p.kind == gravity_program::protos::ProtoKind::SetFn && (setfn_private(p.arg) || !shared && setfn_incumbent(p.arg)))
 }
 
-/// `PGRUST_GRAVITY_SHARED_SETFN` (read once): off unless it says `on`. Opt-in: Decision 7's reason is not on record, and it
-/// is not shown that the content key holds every type the reader bakes in (a polymorphic or record-returning call's
-/// resolved result type, the read and dropped column masks); a wrong share would hand one session another's row shape.
+/// `PGRUST_GRAVITY_SHARED_SETFN` (read once): on unless it says `off`. What the store reader bakes is in the key or is
+/// catalog state (lowerv4 function_store.rs `store_step`): a column's type is the column definition list's, the call's
+/// result type (polymorphic ones resolved from the call node's argument types) or a Var's, all in the key, else the row
+/// type's attribute or the call's OUT column; the read mask comes from the keyed ops, the dropped mask from the row type.
+/// The incumbent node checks EXECUTE and builds its state from its own plan at each execution, under the caller's role.
+/// The backend's own memo already serves one program to every execution under the key, so sharing it adds no staleness.
 fn shared_setfn() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| gravity_driver::env::text("PGRUST_GRAVITY_SHARED_SETFN").is_some_and(|t| t.trim().eq_ignore_ascii_case("on")))
+    *ON.get_or_init(|| !gravity_driver::env::text("PGRUST_GRAVITY_SHARED_SETFN").is_some_and(|t| t.trim().eq_ignore_ascii_case("off")))
 }
 
 /// `pgrust.gravity_progcache_check` (default off; on in the harnesses): a shared hit lowers again here and raises when the
