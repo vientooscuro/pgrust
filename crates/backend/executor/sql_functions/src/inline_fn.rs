@@ -172,6 +172,7 @@ fn inline_body<'a, 'mcx>(
     args: &'a NodeList<'mcx>,
 ) -> PgResult<Option<Node<'mcx>>> {
     let parsed_query: Query<'mcx>;
+    let mut raw_stmt = None;
     let query: &Query<'mcx> = if let Some(body) = row.prosqlbody.as_ref() {
         // prosqlbody: a List whose first element is the Query list, or a Query.
         let n = readfuncs::stringToNode(mcx, body.as_str())?;
@@ -228,8 +229,7 @@ fn inline_body<'a, 'mcx>(
             QueryEnvHandle::NULL,
             false,
         )?;
-        // These literals are parsed now and end up in the caller's plan.
-        plancache::NoteInlinedFunctionBody(&raw_list[0], &parsed_query);
+        raw_stmt = Some(raw_list);
         &parsed_query
     };
 
@@ -258,6 +258,9 @@ fn inline_body<'a, 'mcx>(
     {
         return Ok(None);
     }
+    // These literals were parsed now and end up in the caller's plan only if the body is inlined: a declined body
+    // (one with a FROM clause, the usual case) must not keep the caller's plan from being reused.
+    let reads_session = raw_stmt.as_ref().is_some_and(|raw| plancache::InlinedBodyReadsSession(&raw[0], query));
 
     // check_sql_fn_retval: coerces the lone tlist expression to the call's
     // resolved result type in place, or errors (as C: the function would
@@ -334,6 +337,7 @@ fn inline_body<'a, 'mcx>(
             )?;
         }
     }
+    plancache::NoteInlinedSessionLiteral(reads_session);
     Ok(Some(newexpr))
 }
 

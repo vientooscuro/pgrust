@@ -42,6 +42,7 @@ fn inline_srf_body<'a, 'mcx>(
     rtfunc: &'a RangeTblFunction<'mcx>,
 ) -> PgResult<Option<&'mcx Query<'mcx>>> {
     let mut query_list: PgVec<'mcx, Query<'mcx>>;
+    let mut reads_session = false;
     if let Some(body) = row.prosqlbody.as_ref() {
         let qs = crate::cache::sqlbody_queries(mcx, body.as_str())?;
         if qs.len() != 1 {
@@ -82,8 +83,8 @@ fn inline_srf_body<'a, 'mcx>(
             true,
         )?;
         crate::cache::usage_show("PARSE ANALYSIS STATISTICS")?;
-        // These literals are parsed now and end up in the caller's plan.
-        plancache::NoteInlinedFunctionBody(&raw_list[0], &query);
+        // These literals are parsed now and end up in the caller's plan if the body is inlined (noted below).
+        reads_session = plancache::InlinedBodyReadsSession(&raw_list[0], &query);
         query_list = crate::cache::pg_rewrite_query(mcx, query)?;
         if query_list.len() != 1 {
             return Ok(None);
@@ -151,6 +152,7 @@ fn inline_srf_body<'a, 'mcx>(
     let mut querytree = query_list.pop().expect("one query in, one out");
     substitute_actual_srf_parameters(mcx, &mut querytree, fexpr.args.len(), &fexpr.args)?;
 
+    plancache::NoteInlinedSessionLiteral(reads_session);
     Ok(Some(mcx::leak_in(mcx::alloc_in(mcx, querytree)?)))
 }
 

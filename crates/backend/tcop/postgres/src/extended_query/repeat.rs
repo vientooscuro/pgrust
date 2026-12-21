@@ -90,9 +90,10 @@ pub(super) fn trim() {
 
 pub(super) fn keep(source: CachedPlanSourceHandle) -> bool {
     let Some(mut prev) = PREVIOUS.with(RefCell::take) else { return false };
-    if prev.source != source || xact::IsAbortedTransactionBlockState()
-        || !enabled() || prev.env != Environment::current()
-    {
+    // An aborted block is no reason to drop it: a statement that fails while it runs (a row its expressions reject)
+    // was parsed and planned like any other. The rollback's invalidations and settings still reach `try_parse`'s
+    // environment and revalidation checks before the source is used again.
+    if prev.source != source || !enabled() || prev.env != Environment::current() {
         return false;
     }
     let Some(size) = plancache::CachedPlanIdleBytes(source).filter(|&n| n <= PLAN_BYTES) else {

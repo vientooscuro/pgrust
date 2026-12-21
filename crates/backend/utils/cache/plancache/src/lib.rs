@@ -34,7 +34,7 @@ mod shared;
 mod unnamed;
 pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, CachedPlanSlotBound,
-    LinkSharedFunction, NoteInlinedFunctionBody, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan, SharedEvent,
+    InlinedBodyReadsSession, LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedSessionLiteral, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan, SharedEvent,
     SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
     SharedStatementStats, WithCachedPlanQueryList,
 };

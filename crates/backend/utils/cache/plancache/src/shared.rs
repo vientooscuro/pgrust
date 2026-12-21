@@ -1317,6 +1317,20 @@ pub fn NoteInlinedFunctionBody(raw: &RawStmt<'_>, q: &Query<'_>) {
     }
 }
 
+/// `NoteInlinedFunctionBody` in two steps, for an inliner that analyzes a body
+/// before it knows whether the body goes into the plan at all: whether the
+/// analyzed body holds such a literal (false when one is already noted) ...
+pub fn InlinedBodyReadsSession(raw: &RawStmt<'_>, q: &Query<'_>) -> bool {
+    !INLINED_LITERAL.get() && body_reads_session(raw, q)
+}
+
+/// ... and, once the body went into the plan, that verdict.
+pub fn NoteInlinedSessionLiteral(reads: bool) {
+    if reads {
+        INLINED_LITERAL.set(true);
+    }
+}
+
 // Around one plan's planning: a function run by the planner plans its own
 // statements in between.
 pub(super) fn begin_plan() -> bool {

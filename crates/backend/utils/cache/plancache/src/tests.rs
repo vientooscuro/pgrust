@@ -2160,6 +2160,8 @@ fn function_body_literals_that_read_the_session_stay_private() {
 // built: (a string literal of the body, the type of the constant it became).
 thread_local! {
     static PLANNER_INLINES: Cell<Option<(&'static str, Oid)>> = const { Cell::new(None) };
+    // The inliner analyzed the body, then declined it (a body with a FROM clause): nothing of it is in the plan.
+    static PLANNER_DECLINES: Cell<bool> = const { Cell::new(false) };
 }
 
 fn stub_inlines(literal: &'static str, consttype: Oid) {
@@ -2185,7 +2187,10 @@ fn stub_inlines(literal: &'static str, consttype: Oid) {
     let mut list = types_nodes::list::NodeList::nil();
     list.lappend(m, Node::mk(m, entry).unwrap()).unwrap();
     q.targetList = list;
-    NoteInlinedFunctionBody(&raw, &q);
+    let reads = InlinedBodyReadsSession(&raw, &q);
+    if !PLANNER_DECLINES.get() {
+        NoteInlinedSessionLiteral(reads);
+    }
 }
 
 // A STABLE wrapper of a literal, inlined by the planner into the plan of a
@@ -2241,6 +2246,24 @@ fn plan_with_an_inlined_session_literal_is_not_published() {
     let h = function_source("select body not inlining", &[INT4OID], &probe);
     let (plan, _) = with_int_param(1, |params| (GetFunctionPlan(h, params).unwrap(), ()));
     assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+// A body the planner analyzed but did not inline leaves the plan this backend's next Bind of the same arguments.
+#[test]
+fn plan_with_a_declined_body_is_kept_for_the_same_arguments() {
+    use types_core::DATEOID;
+    let _serial = shared_setup();
+    PLANNER_INLINES.set(Some(("today", DATEOID)));
+    PLANNER_DECLINES.set(true);
+    let h = shared_source("SELECT top declined");
+    let (plan, _) = bound(h, 1);
+    let (again, hit) = bound(h, 1);
+    PLANNER_DECLINES.set(false);
+    PLANNER_INLINES.set(None);
+    assert!(hit);
+    ReleaseCachedPlan(again);
     ReleaseCachedPlan(plan);
     DropCachedPlan(h);
 }

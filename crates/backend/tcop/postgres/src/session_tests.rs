@@ -1026,6 +1026,30 @@ fn unnamed_select_is_parked_over_a_simple_query() {
     assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 1));
 }
 
+// A statement that fails while it runs inside a block (a driver's BEGIN / ROLLBACK around every request) is parked by
+// the ROLLBACK like a successful one: the same text parsed again takes its plan back and fails the same way.
+#[test]
+fn unnamed_select_failing_in_a_block_is_parked_over_the_rollback() {
+    install_generate_series_fixture();
+    let mut input = Vec::new();
+    for i in 0..3 {
+        if i > 0 {
+            input.extend(simple_query_msg("ROLLBACK"));
+        }
+        input.extend(simple_query_msg("BEGIN"));
+        input.extend(parse_msg("", "SELECT * FROM generate_series(1, $1, 0)", &[INT4OID]));
+        // a new value last: a source taken back holds two custom plans, a fresh one only its own
+        input.extend(bind_msg("", "", &[if i < 2 { b"1" } else { b"2" }]));
+        input.extend(execute_msg("", 0));
+        input.extend(sync_msg());
+    }
+    let all = frames(&run_session(input));
+    let errs: Vec<_> = all.iter().filter(|(t, _)| *t == b'E').collect();
+    assert_eq!(errs.len(), 3, "frame types: {:?}", all.iter().map(|f| f.0 as char).collect::<Vec<_>>());
+    assert!(errs.iter().all(|(_, body)| error_field(body, b'C').as_deref() == Some("22023")));
+    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 2));
+}
+
 #[test]
 fn a_bind_of_the_unnamed_statement_after_a_simple_query_is_an_error() {
     install_fixtures();
