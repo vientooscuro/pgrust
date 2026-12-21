@@ -1676,6 +1676,9 @@ leader_tls::leader_tls! {
         /// D4600: hashed by `admit::lean::KeyFold` (a front key is a 128-bit hash already; `forget`'s retain and the
         /// clear when full are the only passes over it, so no order is observable).
         static MEMO: RefCell<HashMap<u128, Vec<Entry>, crate::admit::lean::KeyFold>> = RefCell::new(HashMap::with_hasher(crate::admit::lean::KeyFold::new()));
+        /// The content keys of the variants filed in MEMO since it was last emptied (a superset after a variant goes):
+        /// `forget` passes over MEMO only for a key in it, not at every program a session files.
+        static FILED: RefCell<std::collections::HashSet<u128, crate::admit::lean::KeyFold>> = RefCell::new(std::collections::HashSet::with_hasher(crate::admit::lean::KeyFold::new()));
         static CHECK: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
         /// `pgrust.gravity_front_check`'s registry slot (D2896: looked up once, then read by its index).
         static CHECK_SLOT: Cell<gravity_hosts::inputs::OptionSlot> = const { Cell::new(gravity_hosts::inputs::OptionSlot::Unknown) };
@@ -1826,6 +1829,9 @@ pub fn variant_ir_ok(filed: u128, hash: impl FnOnce() -> u128) -> bool {
 /// inputs/key.rs `guards_hold`), which a hit here cannot re-run, and a variant's estimates are bound over its program's
 /// pipelines: when a program is filed under `key` (admit.rs `file_local`), the variants filed for the one before it go.
 pub fn forget(key: ContentKey) {
+    if !FILED.with(|f| f.borrow_mut().remove(&key.0)) {
+        return;
+    }
     MEMO.with(|m| m.borrow_mut().retain(|_, v| {
         v.retain(|e| e.s.key != key);
         !v.is_empty()
@@ -2051,7 +2057,9 @@ fn insert(main: u128, shape: Shape, deps: &gravity_deps::Deps) {
         let mut m = m.borrow_mut();
         if m.len() >= FRONT_ENTRIES && !m.contains_key(&main) {
             m.clear();
+            FILED.with(|f| f.borrow_mut().clear());
         }
+        FILED.with(|f| f.borrow_mut().insert(e.s.key.0)); // alloc: Cold
         let v = m.entry(main).or_default(); // alloc: Cold
         v.truncate(FRONT_VARIANTS - 1);
         v.insert(0, e); // alloc: Cold
@@ -2061,6 +2069,7 @@ fn insert(main: u128, shape: Shape, deps: &gravity_deps::Deps) {
 /// Empties the memo: at session end (`invalidate::session_end`) and in tests.
 pub fn clear() {
     MEMO.with(|m| m.borrow_mut().clear());
+    FILED.with(|f| f.borrow_mut().clear());
 }
 
 /// The memo's size (tests: the bound).
@@ -2110,5 +2119,35 @@ mod src07_spread {
         assert_eq!(zone_spread(SPRING + 70 * HOUR), Some((-5 * HOUR, -4 * HOUR)), "inside the window");
         pgtz::set_session_timezone(pgtz::pg_tzset(b"UTC").unwrap().or(pgtz::pg_tzset(b"GMT").unwrap()));
         assert_eq!(zone_spread(SPRING), Some((0, 0)), "SET TimeZone between two reads");
+    }
+}
+
+#[cfg(test)]
+mod forget_tests {
+    use super::*;
+
+    /// `forget` drops the variants of the key it names wherever they are filed, a key filed again after it too; a key
+    /// never filed (the common case: a program filed for a shape with no variant yet) leaves the memo as it is.
+    #[test]
+    fn forget_drops_a_filed_key_and_skips_an_unfiled_one() {
+        let deps = gravity_deps::Deps::default();
+        clear();
+        insert(1, shape_for_test(ContentKey(7), 0), &deps);
+        insert(2, shape_for_test(ContentKey(8), 0), &deps);
+        insert(2, shape_for_test(ContentKey(7), 1), &deps);
+        forget(ContentKey(9));
+        assert_eq!(memo_len(), 2);
+        forget(ContentKey(7));
+        assert_eq!(memo_len(), 1, "shape 1 held key 7 alone");
+        assert_eq!(MEMO.with(|m| m.borrow().get(&2).map(|v| v.iter().map(|e| e.s.key.0).collect::<Vec<_>>())), Some(vec![8]));
+        forget(ContentKey(7));
+        assert_eq!(memo_len(), 1);
+        insert(3, shape_for_test(ContentKey(7), 0), &deps);
+        forget(ContentKey(7));
+        assert_eq!(memo_len(), 1, "a key filed again after its forget goes again");
+        clear();
+        insert(4, shape_for_test(ContentKey(8), 0), &deps);
+        forget(ContentKey(8));
+        assert_eq!(memo_len(), 0, "clear keeps the keys filed after it");
     }
 }

@@ -1370,6 +1370,7 @@ gravity/exec/src/admit/reentry.rs	RETIRED	non-session
 gravity/exec/src/admit/regen.rs	TABLE	non-session
 gravity/exec/src/inputs/front.rs	CHECK	non-session
 gravity/exec/src/inputs/front.rs	CHECK_SLOT	non-session
+gravity/exec/src/inputs/front.rs	FILED	non-session
 gravity/exec/src/inputs/front.rs	MEMO	non-session
 gravity/exec/src/inputs/knobs/grant.rs	HANDED	non-session
 gravity/exec/src/inputs/knobs/grant.rs	KNOB_SNAPSHOT	non-session
