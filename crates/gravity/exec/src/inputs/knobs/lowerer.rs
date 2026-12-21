@@ -8,18 +8,19 @@ pub static KNOBS: &[Knob] = &[
     Knob { name: "pgrust.gravity_admit", kind: Kind::Builtin, default: "graph", doc: "graph = decompose the plan and admit from its graph; shape = graph admission off: no shape table is left, so every statement is refused by name (no fallback executor)" },
     Knob { name: "pgrust.gravity_lowerer", kind: Kind::Builtin, default: "auto", doc: "auto = the registered lowerer (none until lowerv4 M0: every graph refused by name, lowerer v4 not built yet) | v1, v2, v3 removed (tags ladder-final, lowerv2-final, lowerv3-final)" },
     Knob { name: crate::admit::lean::SWITCH, kind: Kind::Env, default: "unset (on)", doc: "D4600: 0 = every admission steady-state cut (admit/lean.rs) back on its former road (the cuts' internal A/B switch; any other value or unset = on, read once)" },
-    Knob { name: LIST_SALT_ENV, kind: Kind::Env, default: "unset (off)", doc: "D4786: 1 = a program that read a class-keyed list's image (tier=miss:no_cache.list, never filed under its content key) is filed under the key salted with the graph's class-keyed lists' bytes (admit list_salted), in its backend (tier=local:list-filed, then local:list) and, as any other program, process-wide (published:list, then hit:list), so a warm session stops lowering it at every execution and a new session at its first" },
+    Knob { name: LIST_SALT_ENV, kind: Kind::Env, default: "unset (on)", doc: "D4786: on (0 turns it off) = a program that read a class-keyed list's image (tier=miss:no_cache.list, never filed under its content key) is filed under the key salted with the graph's class-keyed lists' bytes (admit list_salted), in its backend (tier=local:list-filed, then local:list) and, as any other program, process-wide (published:list, then hit:list), so a warm session stops lowering it at every execution and a new session at its first" },
     Knob { name: RELSET_GUC, kind: Kind::Custom, default: "on", doc: "D3585: on = an Append's runs of twin heap scans (one layout, the same clauses) read as one relation-set pipeline each; off = one pipeline per arm" },
 ];
 
 /// D4786: the list-salted filing's switch (`list_salt_on`).
 pub const LIST_SALT_ENV: &str = "PGRUST_GRAVITY_LIST_SALT";
 
-/// D4786: `PGRUST_GRAVITY_LIST_SALT=1` files a never-filed program that read a class-keyed list's image under the lists'
-/// bytes, in its backend and process-wide (admit `list_salted`); default off (read once).
+/// D4786: `PGRUST_GRAVITY_LIST_SALT` files a never-filed program that read a class-keyed list's image under the lists'
+/// bytes, in its backend and process-wide (admit `list_salted`); on unless it says 0 (read once). A program filed so
+/// serves only a graph whose content key and every class-keyed list's bytes are the same.
 pub fn list_salt_on() -> bool {
     static ON: pgsync::OnceLock<bool> = pgsync::OnceLock::new();
-    *ON.get_or_init(|| gravity_driver::env::num::<u32>(LIST_SALT_ENV).is_some_and(|v| v != 0))
+    *ON.get_or_init(|| gravity_driver::env::num::<u32>(LIST_SALT_ENV).is_none_or(|v| v != 0))
 }
 
 /// D3585: the relation-set grouping's switch (`relset_on`).
