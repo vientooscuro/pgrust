@@ -195,10 +195,6 @@ name = "inputs_front_shared"
 path = "tests/inputs_front_shared.rs"
 
 [[test]]
-name = "inputs_front_lists"
-path = "tests/inputs_front_lists.rs"
-
-[[test]]
 name = "invalidate_seams"
 path = "tests/invalidate_seams.rs"
 

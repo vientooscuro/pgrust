@@ -41,6 +41,8 @@ mod t_inputs_front_d644;
 mod t_inputs_front_div_by_const;
 #[path = "inputs_front_e2_textpos.rs"]
 mod t_inputs_front_e2_textpos;
+#[path = "inputs_front_lists.rs"]
+mod t_inputs_front_lists;
 #[path = "inputs_front_lit_guard.rs"]
 mod t_inputs_front_lit_guard;
 #[path = "inputs_front_nest_params.rs"]
