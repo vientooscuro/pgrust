@@ -1773,17 +1773,32 @@ pub fn fill_reading_est(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], need
 
 /// D644: `fill_lowered` with `reads` (`fill_reading`).
 pub fn fill_lowered_reading(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), ir: u128, reads: Option<&[u32]>) -> Result<(), &'static str> {
-    fill_lowered_reading_est(f, key, nodes, needs, ir, reads, None, None, &gravity_deps::Deps::default(), &[])
+    fill_lowered_reading_est(f, key, nodes, needs, ir, reads, None, None, &gravity_deps::Deps::default(), &[], &[])
 }
 
 /// `fill_lowered_reading` with the statement's estimates (KEY-PREDICTED-ROWS road (b), `Entry::est`), `Sites` (D3104) and
-/// the admission's catalog reads (C3 S4d, `fill_reading_est`).
+/// the admission's catalog reads (C3 S4d, `fill_reading_est`). D4786: `listed` (`list_positions`) are baked whatever the
+/// scopes logged: a program filed under its class-keyed lists' bytes is a hit only where those bytes are equal.
 #[allow(clippy::too_many_arguments)]
-pub fn fill_lowered_reading_est(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), ir: u128, reads: Option<&[u32]>, est: Option<&[PipeEst]>, sites: Option<Sites>, deps: &gravity_deps::Deps, words: &[usize]) -> Result<(), &'static str> {
+pub fn fill_lowered_reading_est(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_>], needs: (bool, bool), ir: u128, reads: Option<&[u32]>, est: Option<&[PipeEst]>, sites: Option<Sites>, deps: &gravity_deps::Deps, words: &[usize], listed: &[u32]) -> Result<(), &'static str> {
     let (by_ir, by_plan) = (f.ir_reads(), f.plan_reads());
-    let read = |p: &u32| f.nodes[*p as usize].as_const().is_some_and(|k| by_ir.binary_search(&k.constvalue.as_usize()).is_ok() || by_plan.binary_search(&k.constvalue.as_usize()).is_ok());
+    let read = |p: &u32| listed.contains(p) || f.nodes[*p as usize].as_const().is_some_and(|k| by_ir.binary_search(&k.constvalue.as_usize()).is_ok() || by_plan.binary_search(&k.constvalue.as_usize()).is_ok());
     let baked: Vec<u32> = f.byref.iter().copied().filter(read).collect(); // alloc: Cold
     file(f, key, nodes, needs, &baked, words, Some(ir), reads, est, sites, deps)
+}
+
+/// D4786: the walk's by-reference word positions holding the class-keyed lists `lists` (their image addresses, lower
+/// key.rs `class_keyed_lists`); `None` when a list is at none of them (its bytes no hit could compare).
+pub fn list_positions(f: &Front<'_>, lists: &[usize]) -> Option<Vec<u32>> {
+    let mut out = Vec::with_capacity(lists.len()); // alloc: Cold
+    for &a in lists {
+        let at = out.len();
+        out.extend(f.byref.iter().copied().filter(|&p| f.nodes[p as usize].as_const().is_some_and(|k| k.constvalue.as_usize() == a)));
+        if out.len() == at {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// The IR hash of a lowered program (`fill_lowered`, the shadow check): the IR and its functions, which bind every

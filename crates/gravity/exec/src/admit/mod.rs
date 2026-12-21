@@ -1350,7 +1350,7 @@ fn front_check(pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mcx<'static>, ps
             let mut fresh: ArenaVec<Node<'static>> = ArenaVec::new_in(arena);
             // C3 S4b: the key holds no catalog epoch, so an invalidation this check's own relation opens read (D646) keys alike
             let base = salted(gravity_lower::inputs::key::key_and_nodes(&graph, &mut |n| fresh.push(n)));
-            let k = ContentKey(gravity_lower::inputs::key::variant(tier_key(base, plan_names(pstmt, &graph).identity()).0, guards, None));
+            let k = as_filed(tier_key(base, plan_names(pstmt, &graph).identity()), &graph, guards, key);
             let read = reads.finish();
             let missed: Vec<gravity_deps::Dep> = deps.map(|d| read.iter().filter(|&r| !d.covers(r)).take(6).collect()).unwrap_or_default(); // alloc: Cold
             let same = k == key;
@@ -1388,12 +1388,22 @@ fn front_check(pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mcx<'static>, ps
     }
 }
 
+/// `key`'s variant key, or (D4786) its list-salted key's when that is `filed`: a front variant of a program filed under
+/// its class-keyed lists' bytes names the salted key.
+fn as_filed(key: ContentKey, graph: &PipelineGraph<'_>, guards: &[gravity_lower::inputs::key::EstGuard], filed: ContentKey) -> ContentKey {
+    let k = ContentKey(gravity_lower::inputs::key::variant(key.0, guards, None));
+    if k == filed {
+        return k;
+    }
+    list_salted(key, graph).map(|sk| ContentKey(gravity_lower::inputs::key::variant(sk.0, guards, None))).filter(|&sk| sk == filed).unwrap_or(k)
+}
+
 /// While the content key is not the filed one, the named native shape refusal's relation moves.
 fn shape_as_filed<'p>(pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mcx<'p>, pstmt: &'p PlannedStmt<'p>, facts: &RelcacheFacts, key: ContentKey, guards: &[gravity_lower::inputs::key::EstGuard]) -> PgResult<()> {
     loop {
         let Ok(graph) = gravity_decompose::decompose_planned(arena, pstmt, facts, mcx, pcx.mcx()) else { return Ok(()) };
         let base = salted(gravity_lower::inputs::key::key_and_nodes(&graph, &mut |_| {}));
-        if ContentKey(gravity_lower::inputs::key::variant(tier_key(base, plan_names(pstmt, &graph).identity()).0, guards, None)) == key {
+        if as_filed(tier_key(base, plan_names(pstmt, &graph).identity()), &graph, guards, key) == key {
             return Ok(());
         }
         let mut plan = Located::new(arena);
@@ -1599,31 +1609,35 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
         // which every guard decides as it did
         // a front hit decides a literal guard on the node it rebuilds at its literal's position: a front-walk node, or a
         // constant decompose built, which `file` keeps only as a `Built` rebuilt from the hit's own plan constant
-        // D4786: the front key keys a constant list by its class too: a front hit would bind this program for other bytes
-        Some(_) if t.salted => Some("a program filed under its class-keyed lists' bytes is never filed under the front key"),
         Some(f) if !gravity_lower::inputs::key::lits_walked(&tpl.guards, &nodes, &f.nodes) => Some("a literal guard's literal is no node a front hit rebuilds"),
-        Some(f) => match b.graph_words.get(&key).map(|e| &e.0) {
-            None => Some("no words template under the key"),
-            Some(_) if recipes.iter().any(graph_bound) => Some("a recipe binds from the graph (D411)"),
-            Some(g) => {
-                // V4R-18: a lowering here logged what it baked; a content-key hit did not lower, so every image is taken as baked
-                let locators = template_reads(g);
-                let needs = crate::inputs::front::needs(f, pstmt, &facts);
-                let deps = reads.finish();
-                // a root island's constants are its program's own, never words (gravity_lower project_island.rs)
-                let mut words: Vec<usize> = Vec::new(); // alloc: Cold
-                gravity_lower::inputs::project_island::island_consts(&graph, &mut |n| words.push(n.as_raw().as_ptr() as usize));
-                let filed = match t.ir {
-                    Some(ir) => crate::inputs::front::fill_lowered_reading_est(f, key, &nodes, needs, ir, Some(&locators), est.as_deref(), sites, &deps, &words),
-                    None => crate::inputs::front::fill_reading_est(f, key, &nodes, needs, &locators, est.as_deref(), sites, &deps, &words),
-                };
-                // filed here, with a program the process-wide tier holds: the other backends' front hit too
-                if filed.is_ok() {
-                    front_tier::publish(f, key, &program, &tpl, &recipes);
+        // D4786: the front key keys a constant list by its class too, so a program filed under its class-keyed lists'
+        // bytes is filed there with those lists baked (a hit compares their images), when each is a word the walk met
+        Some(f) => {
+            let listed = if t.salted { crate::inputs::front::list_positions(f, &gravity_lower::inputs::key::class_keyed_lists(&graph)) } else { Some(Vec::new()) };
+            match (listed, b.graph_words.get(&key).map(|e| &e.0)) {
+                (None, _) => Some("a class-keyed list of a program filed under its lists' bytes is no by-reference word of the front walk"),
+                (_, None) => Some("no words template under the key"),
+                (_, Some(_)) if recipes.iter().any(graph_bound) => Some("a recipe binds from the graph (D411)"),
+                (Some(listed), Some(g)) => {
+                    // V4R-18: a lowering here logged what it baked; a content-key hit did not lower, so every image is taken as baked
+                    let locators = template_reads(g);
+                    let needs = crate::inputs::front::needs(f, pstmt, &facts);
+                    let deps = reads.finish();
+                    // a root island's constants are its program's own, never words (gravity_lower project_island.rs)
+                    let mut words: Vec<usize> = Vec::new(); // alloc: Cold
+                    gravity_lower::inputs::project_island::island_consts(&graph, &mut |n| words.push(n.as_raw().as_ptr() as usize));
+                    let filed = match t.ir {
+                        Some(ir) => crate::inputs::front::fill_lowered_reading_est(f, key, &nodes, needs, ir, Some(&locators), est.as_deref(), sites, &deps, &words, &listed),
+                        None => crate::inputs::front::fill_reading_est(f, key, &nodes, needs, &locators, est.as_deref(), sites, &deps, &words),
+                    };
+                    // filed here, with a program the process-wide tier holds: the other backends' front hit too
+                    if filed.is_ok() {
+                        front_tier::publish(f, key, &program, &tpl, &recipes);
+                    }
+                    filed.err()
                 }
-                filed.err()
             }
-        },
+        }
     };
     bind(mcx, pstmt, params, key, &nodes, (program, tpl, recipes, owner), Some(&graph), est, t, out)
 }
