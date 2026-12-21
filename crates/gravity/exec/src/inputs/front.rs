@@ -2059,11 +2059,30 @@ fn insert(main: u128, shape: Shape, deps: &gravity_deps::Deps) {
             m.clear();
             FILED.with(|f| f.borrow_mut().clear());
         }
-        FILED.with(|f| f.borrow_mut().insert(e.s.key.0)); // alloc: Cold
+        let key = e.s.key.0;
         let v = m.entry(main).or_default(); // alloc: Cold
         v.truncate(FRONT_VARIANTS - 1);
         v.insert(0, e); // alloc: Cold
+        FILED.with(|f| {
+            let mut f = f.borrow_mut();
+            f.insert(key); // alloc: Cold
+            // keys whose variants left MEMO since accumulate: past what MEMO can hold, the set is taken again from MEMO
+            // (never just emptied: it must hold every key MEMO holds)
+            if f.len() > FILED_CAP {
+                f.clear();
+                f.extend(m.values().flatten().map(|e| e.s.key.0));
+            }
+        });
     });
+}
+
+/// `FILED`'s bound: the most variants MEMO holds.
+const FILED_CAP: usize = FRONT_ENTRIES * FRONT_VARIANTS;
+
+/// The filed-key set's size (tests: the bound).
+#[cfg(test)]
+fn filed_len() -> usize {
+    FILED.with(|f| f.borrow().len())
 }
 
 /// Empties the memo: at session end (`invalidate::session_end`) and in tests.
@@ -2149,5 +2168,25 @@ mod forget_tests {
         insert(4, shape_for_test(ContentKey(8), 0), &deps);
         forget(ContentKey(8));
         assert_eq!(memo_len(), 0, "clear keeps the keys filed after it");
+    }
+
+    /// Keys whose variants left MEMO (a shape's oldest variant past `FRONT_VARIANTS`) do not pile up in the filed-key set
+    /// past MEMO's own bound, and every key MEMO still holds stays in it (a forget of one still drops it).
+    #[test]
+    fn the_filed_keys_stay_bounded_and_cover_the_memo() {
+        let deps = gravity_deps::Deps::default();
+        clear();
+        // one shape cycling through many content keys: MEMO keeps its newest FRONT_VARIANTS - 1 .. FRONT_VARIANTS
+        let n = (FILED_CAP * 3) as u128;
+        for k in 0..n {
+            insert(1, shape_for_test(ContentKey(1000 + k), 0), &deps);
+        }
+        assert!(filed_len() <= FILED_CAP, "filed keys {} past the cap {}", filed_len(), FILED_CAP);
+        assert_eq!(memo_len(), 1);
+        let newest = ContentKey(1000 + n - 1);
+        forget(newest);
+        assert_eq!(MEMO.with(|m| m.borrow().get(&1).map(|v| v.iter().any(|e| e.s.key == newest))), Some(false));
+        clear();
+        assert_eq!(filed_len(), 0);
     }
 }
