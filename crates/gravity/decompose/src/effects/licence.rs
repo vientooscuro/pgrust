@@ -299,6 +299,22 @@ pub fn take_acted() -> bool {
     ACTED.with(|a| a.replace(false))
 }
 
+/// Whether a statement that acts was lowered on this thread since `take_acted` last took it (not taken).
+pub fn acted() -> bool {
+    ACTED.with(Cell::get)
+}
+
+/// What a skipped lowering would have left for `or_plan_order` to read (exec's shared refusal memo): a licence granted
+/// (`grants` moves) and, with `acted`, a statement that acts lowered.
+pub fn replay_lowering(granted: bool, acted: bool) {
+    if granted {
+        GRANTS.with(|g| g.set(g.get().wrapping_add(1)));
+    }
+    if acted {
+        ACTED.with(|a| a.set(true));
+    }
+}
+
 /// `DECISIONS.md` 4 (D) b (amending (a) for code that does not act): `Ahead` where no plan-order run re-checks the code
 /// (rows may have left the statement before it runs, or it runs again per outer row). Code that may raise is granted
 /// without a recheck: an error it raises from rows PostgreSQL's plan never reads is the statement's error where
@@ -549,6 +565,23 @@ mod tests {
     use super::*;
 
     const ALL: [Departure; 4] = [Departure::Ahead, Departure::Fewer, Departure::More, Departure::Skip];
+
+    /// A skipped lowering's replay leaves what the lowering would: the grants moved and the acting mark set, as
+    /// `or_plan_order` reads them; a replay of neither leaves both as they were.
+    #[test]
+    fn a_replayed_lowering_moves_grants_and_marks_acting() {
+        let _ = take_acted();
+        let g0 = grants();
+        replay_lowering(false, false);
+        assert!(grants() == g0 && !acted());
+        replay_lowering(true, false);
+        assert!(grants() != g0 && !acted());
+        replay_lowering(false, true);
+        assert!(acted() && take_acted() && !acted());
+        let (g1, inside) = (grants(), lowering(true, false, acted));
+        assert!(inside && grants() == g1, "a lowering of a statement that acts marks it");
+        let _ = take_acted();
+    }
 
     #[test]
     fn unobservable_code_holds_a_licence_everywhere() {

@@ -20,7 +20,7 @@ pub mod setop;
 mod sort;
 mod user;
 
-pub use licence::{accepted, deny_all, deny_all_bounded, denying, denying_bounded, exact, exact_first, grants, held_error, licence, licence_unchecked, lowering, quiet_ahead, statement_acts, statement_rechecks, take_acted, unobservable, volatile_free, whole_read, whole_read_local, Denied, Departure, Licence, Proof, ProofKind};
+pub use licence::{accepted, acted, deny_all, deny_all_bounded, denying, denying_bounded, exact, exact_first, grants, held_error, licence, licence_unchecked, lowering, quiet_ahead, replay_lowering, statement_acts, statement_rechecks, take_acted, unobservable, volatile_free, whole_read, whole_read_local, Denied, Departure, Licence, Proof, ProofKind};
 pub use read::{bit_index_class, body, call_local, CallLocal, divisor_class, each_list_text, unit_class, json_is_quiet, leakproof, numeric_typmod_class, of_call, of_expr, of_list, of_ops, of_plan, of_statement, of_statement_acts, pattern_good, pattern_list, pattern_list_good, pattern_operand, pattern_quiet, plan_word, pool_safe, pure, quiet_args, quiet_call, quiet_pairs, quiet_node, quiet_pattern, quiet_pattern_list, row_compare_quiet, sample_class, text_arg_class, xml_quiet, Cx, Scope, PLAIN};
 pub use fold::{raises_by_order, scan_raises};
 pub use sort::{reads_raising_sort, sort_raises};

@@ -1583,6 +1583,13 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
         }
         hit = Some(h);
     }
+    // another backend's lowering of this graph refused it by Shape: its refusal, as that lowering left it, without one here
+    if hit.is_none() && shared.is_some() && !plan_order {
+        if let Some(r) = refused_find(refusal_key(key, &graph), &graph, &facts) {
+            gravity_decompose::effects::replay_lowering(r.granted, r.acted);
+            return Ok(refuse("lower", r.why.to_string())); // alloc: Cold
+        }
+    }
     let (program, tpl, recipes, owner) = match hit {
         Some(h) => h,
         None => match install(b, pcx, arena, &graph, &facts, pstmt, mcx, key, &nodes, &mut t, plan_deps.as_ref(), shared, salt, params)? {
@@ -1903,6 +1910,7 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
     // C3: what this lowering reads from the catalog (gravity_deps: the caches note each read while it is armed)
     let recording = gravity_deps::Recording::start();
     let lean = crate::inputs::knobs::tier0::take_lean();
+    let grants0 = gravity_decompose::effects::grants();
     let (plan, composed) = loop {
         let mut plan = Located::new(arena);
         // the compiler's EXECUTE gates are deferred: the check is every execution's (`eval_keys`)
@@ -1937,7 +1945,12 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
             if r.native_rel != 0 {
                 gravity_hosts::ops::scan::am_rows::shape_rows(r.native_rel);
             }
-            return Ok(refuse("lower", r.to_string())); // alloc: Cold
+            let why = r.to_string(); // alloc: Cold
+            if r.native_rel == 0 && shared.is_some() {
+                let granted = gravity_decompose::effects::grants() != grants0;
+                share_refusal(refusal_key(key, graph), &why, &guards, recording, plan_deps, granted);
+            }
+            return Ok(refuse("lower", why));
         }
     };
     let lowered = &composed.main;
@@ -2409,6 +2422,60 @@ fn drop_shared_where(doomed: impl Fn(&SharedProgram) -> bool) -> usize {
         gravity_backend::cache::doom_modules(program.code_modules());
         drop((program, tpl));
     })
+}
+
+/// The process-wide memo of lowerings refused by Shape (lowerv4 `Reason::Shape`): a licensed form a backend's lowering
+/// refused, which `or_plan_order` then admits in plan order, is refused in another backend without a second lowering. Keyed
+/// as the program tier (`tier_key`, and the class-keyed lists' bytes: `refusal_key`), taken while the refused lowering's
+/// recorded reads are current and its estimate guards hold on the graph; what the lowering left for `or_plan_order`
+/// (a licence granted, a statement that acts) is replayed with it.
+struct SharedRefusal {
+    why: Box<str>,
+    guards: Box<[gravity_lower::inputs::key::EstGuard]>,
+    deps: gravity_deps::Deps,
+    granted: bool,
+    acted: bool,
+}
+
+/// The memo's bounds (entries, bytes); past either the least recently used goes and its statement lowers again.
+const REFUSAL_ENTRIES: usize = 1024;
+const REFUSAL_BYTES: usize = 4 << 20;
+static REFUSALS: pgsync::OnceLock<gravity_program::cache::SharedCache<Arc<SharedRefusal>>> = pgsync::OnceLock::new();
+
+fn refusals() -> &'static gravity_program::cache::SharedCache<Arc<SharedRefusal>> {
+    REFUSALS.get_or_init(|| gravity_program::cache::SharedCache::new(REFUSAL_ENTRIES, REFUSAL_BYTES))
+}
+
+/// A lowering may refuse on a class-keyed list's image: its refusal is that list's (`list_salted`).
+fn refusal_key(key: ContentKey, graph: &PipelineGraph<'_>) -> u128 {
+    list_salted(key, graph).unwrap_or(key).0
+}
+
+fn refused_find(rk: u128, graph: &PipelineGraph<'_>, facts: &RelcacheFacts) -> Option<Arc<SharedRefusal>> {
+    let r = refusals().get(rk)?;
+    if !r.deps.current() {
+        refusals().remove(rk);
+        return None;
+    }
+    gravity_lower::inputs::key::guards_hold(&r.guards, graph, facts).then_some(r)
+}
+
+/// Files a licensed lowering's Shape refusal (`why`) for the other backends, under the program tier's rule: outside the
+/// plan-order run, every recorded read committed and current.
+fn share_refusal(rk: u128, why: &str, guards: &[gravity_lower::inputs::key::EstGuard], recording: gravity_deps::Recording, plan_deps: Option<&gravity_deps::Deps>, granted: bool) {
+    if gravity_decompose::effects::denying() || !why.split_once(": ").is_some_and(|(_, w)| w.starts_with("Shape: ")) {
+        return;
+    }
+    let mut deps = recording.finish();
+    if let Some(p) = plan_deps {
+        deps.absorb(p);
+    }
+    if !gravity_hosts::ops::scan::pgrc::residency::shared_tier(true) || deps.committed_stamp().is_none() || !deps.current() {
+        return;
+    }
+    let bytes = core::mem::size_of::<SharedRefusal>() + why.len() + core::mem::size_of_val(guards) + deps.len() * 16;
+    let r = SharedRefusal { why: why.into(), guards: guards.into(), deps, granted, acted: gravity_decompose::effects::acted() };
+    refusals().insert_over(rk, Arc::new(r), bytes, |v| v.deps.current());
 }
 
 /// The process-wide tier's key (C3 S4b): the admission's own key `key` (`tier_key`: one key for both tiers), with
