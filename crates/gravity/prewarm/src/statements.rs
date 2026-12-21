@@ -260,9 +260,8 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
     OWED.with(|o| o.set(Some((arg, true))));
     let records = warm_statements::load(data_dir, db, role);
     let mut c = Counts { recorded: records.len(), ..Counts::default() };
-    // One session has one set of settings: the most used statement's.
-    let Some(first) = records.first() else { return Ok(c) };
-    let (fingerprint, settings) = (first.fingerprint, first.settings.clone());
+    // One session has one set of settings: the one most statements were recorded under.
+    let Some((fingerprint, settings)) = warm_statements::leading_settings(&records) else { return Ok(c) };
     let applied = in_transaction(|| apply_settings(&settings))?;
     if applied.is_err() || guc::store::plan_settings_fingerprint() != fingerprint {
         c.mismatch = records.len() as u64;

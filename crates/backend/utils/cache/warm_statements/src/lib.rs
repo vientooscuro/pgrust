@@ -333,6 +333,25 @@ pub fn compact(records: Vec<Statement>, max: usize) -> Vec<Statement> {
     out
 }
 
+/// The settings (fingerprint and values) the replay's one session takes: those most of the journal's statements were
+/// recorded under, ties to the most uses, then to the earlier group in `records`. Not the single most used
+/// statement's: two statements of a stray session (another driver's SETs) used once more than the top statement of the
+/// clients' thousand led the replay to warm two.
+pub fn leading_settings(records: &[Statement]) -> Option<(u64, Settings)> {
+    let mut groups: Vec<(u64, &Settings, usize, u64)> = Vec::new();
+    for st in records {
+        match groups.iter_mut().find(|g| g.0 == st.fingerprint && *g.1 == st.settings) {
+            Some(g) => {
+                g.2 += 1;
+                g.3 += u64::from(st.uses);
+            }
+            None => groups.push((st.fingerprint, &st.settings, 1, u64::from(st.uses))),
+        }
+    }
+    // max_by keeps the last of equals: reversed, the earlier group wins a tie
+    groups.iter().rev().max_by_key(|g| (g.2, g.3)).map(|g| (g.0, g.1.clone()))
+}
+
 pub fn file_name(db: u32, role: u32) -> String {
     format!("{db}.{role}")
 }
@@ -850,6 +869,26 @@ mod tests {
         let mut bytes = image(&records);
         bytes[one..one + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(parse(&bytes, 5, 10), (records[..1].to_vec(), false));
+    }
+
+    #[test]
+    fn the_replay_takes_the_settings_most_statements_have() {
+        assert_eq!(leading_settings(&[]), None);
+        let stray = |sql: &str, uses| Statement {
+            fingerprint: 7,
+            settings: vec![("TimeZone".to_owned(), "UTC".to_owned())].into(),
+            ..statement(sql, uses)
+        };
+        // the stray session's statement is the most used one, the clients' settings cover more statements
+        let records = compact(vec![stray("select 1", 36), stray("select 2", 2), statement("a", 35), statement("b", 30), statement("c", 1)], MAX_STATEMENTS);
+        assert_eq!(records[0].fingerprint, 7);
+        let (fp, settings) = leading_settings(&records).unwrap();
+        assert_eq!((fp, settings), (records[1].fingerprint, records[1].settings.clone()));
+        // as many statements: the more used group, then the earlier one
+        let records = compact(vec![stray("select 1", 36), stray("select 2", 2), statement("a", 35), statement("b", 30)], MAX_STATEMENTS);
+        assert_eq!(leading_settings(&records).unwrap().0, records[1].fingerprint);
+        let records = vec![stray("select 1", 3), statement("a", 3)];
+        assert_eq!(leading_settings(&records).unwrap().0, 7);
     }
 
     #[test]
