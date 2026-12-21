@@ -46,6 +46,42 @@ pub fn init_seams() {
     fmgr_seams::fmgr_send_into::set(fmgr_send_into);
 }
 
+std::thread_local! {
+    static USER_CALLS_BARRED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// While one is held, this thread runs no user-made function: the planner folds none (`user_call_barred`) and the SQL
+/// and PL/pgSQL handlers raise `user_call_barred_err` for one. The statement replay plans SQL-language bodies under it.
+pub struct UserCallsBarred(());
+
+impl UserCallsBarred {
+    pub fn enter() -> UserCallsBarred {
+        USER_CALLS_BARRED.with(|c| c.set(c.get() + 1));
+        UserCallsBarred(())
+    }
+}
+
+impl Drop for UserCallsBarred {
+    fn drop(&mut self) {
+        USER_CALLS_BARRED.with(|c| c.set(c.get() - 1));
+    }
+}
+
+/// A `UserCallsBarred` is held on this thread, and `oid` is a user-made function's.
+#[inline]
+pub fn user_call_barred(oid: Oid) -> bool {
+    oid >= ::types_core::catalog::FirstNormalObjectId && USER_CALLS_BARRED.with(|c| c.get() > 0)
+}
+
+#[cold]
+#[inline(never)]
+pub fn user_call_barred_err(oid: Oid) -> Box<::types_error::PgError> {
+    Box::new(
+        ::types_error::PgError::error(format!("function {oid} is not run while the statement replay plans"))
+            .with_sqlstate(::types_error::ERRCODE_FEATURE_NOT_SUPPORTED),
+    )
+}
+
 /// pgrust-only (no C analogue): `Some(builtin name)` iff `flinfo`'s resolved
 /// entry point is the not-ported stub — i.e. invoking it can only raise the
 /// clean feature-not-supported error. The stub's call-time late-table

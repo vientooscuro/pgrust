@@ -1173,6 +1173,9 @@ fn plpgsql_call_handler(
 ) -> PgResult<Datum> {
     ensure_library_loaded()?;
     let fn_oid = flinfo.as_ref().map(|f| f.fn_oid).expect("plpgsql_call_handler needs flinfo");
+    if fmgr_core::user_call_barred(fn_oid) {
+        return Err(fmgr_core::user_call_barred_err(fn_oid));
+    }
 
     // CALLED_AS_TRIGGER / CALLED_AS_EVENT_TRIGGER demux on the context tag.
     let ctx_tag = fcinfo.context.map(|p| {

@@ -5,7 +5,9 @@
 //! without arguments is built and dropped, which leaves what planning read in the process's caches. A statement
 //! recorded with the arguments of its latest execution (`warm_statements::args_enabled`) is bound to them instead, as a
 //! client's Bind binds them, in a portal dropped before any Execute: its plan for those arguments is published with the
-//! source, and Gravity admits that plan (the process-wide front and program tiers and the code cache are filed).
+//! source, and Gravity admits that plan (the process-wide front and program tiers and the code cache are filed), and the
+//! statements of the SQL-language bodies it calls with arguments the plan holds (sql_functions `warm`: planned with no
+//! user function run, admitted as a nested start, never offered as plans).
 //! Every statement runs in its own read-only transaction under a time limit, and a text or a set of arguments that no
 //! longer prepares leaves the journal.
 //!
@@ -148,7 +150,7 @@ fn bgw_main(arg: u64) -> PgResult<()> {
     drop(lines);
     match &r {
         Ok(c) => {
-            let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: {} recorded, {} published, {} present, {} ineligible, {} failed, {} of other settings, {} planned, {} bound to arguments, {} plans published, {} admitted, {} front entries filed, {} us", c.recorded, c.published, c.present, c.ineligible, c.failed, c.mismatch, c.planned, c.bound, c.plans, c.admitted, c.front, t0.elapsed_ns() / 1_000)); // alloc: Cold
+            let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: {} recorded, {} published, {} present, {} ineligible, {} failed, {} of other settings, {} planned, {} bound to arguments, {} plans published, {} admitted, {} nested admitted, {} front entries filed, {} us", c.recorded, c.published, c.present, c.ineligible, c.failed, c.mismatch, c.planned, c.bound, c.plans, c.admitted, c.nested, c.front, t0.elapsed_ns() / 1_000)); // alloc: Cold
         }
         Err(e) => {
             // Not the message: it may quote a recorded argument.
@@ -193,11 +195,12 @@ struct Counts {
     failed: u64,
     mismatch: u64,
     planned: u64,
-    /// Statements bound to their recorded arguments, the plans of those published, the ones Gravity admitted, and the
-    /// front tier variants their admissions filed.
+    /// Statements bound to their recorded arguments, the plans of those published, the ones Gravity admitted, the
+    /// statements of the SQL-language bodies they call it admitted, and the front tier variants all these filed.
     bound: u64,
     plans: u64,
     admitted: u64,
+    nested: u64,
     front: u64,
 }
 
@@ -317,6 +320,7 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
                     c.bound += 1;
                     warm_statements::note(Warm::ArgsReplayed);
                     c.admitted += bound.admitted as u64;
+                    c.nested += u64::from(bound.nested);
                     if bound.plan_published {
                         c.plans += 1;
                         warm_statements::note(Warm::PlanPublished);

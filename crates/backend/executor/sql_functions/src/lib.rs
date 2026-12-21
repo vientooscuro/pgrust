@@ -12,6 +12,7 @@ mod cache;
 mod inline_fn;
 mod retval;
 mod srf_inline;
+mod warm;
 
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -64,6 +65,7 @@ pub fn init_seams() {
     fmgr_core::register_sql_language_handler(fmgr_sql);
     fmgr_core::register_late_builtins(FUNCTIONS_BUILTINS);
     sql_functions_seams::sqlfunction_receive::set(sqlfunction_receive);
+    sql_functions_seams::warm_calls::set(warm::warm_calls);
     inline_fn::init_seams();
     srf_inline::init_seams();
 }
@@ -314,7 +316,7 @@ fn datum_copy_out<'mcx>(mcx: Mcx<'mcx>, value: Datum, typlen: i16) -> PgResult<D
     Ok(Datum::from_usize(slice.as_ptr() as usize))
 }
 
-fn sql_fn_param_value(value: Datum, isnull: bool, typlen: i16) -> Datum {
+pub(crate) fn sql_fn_param_value(value: Datum, isnull: bool, typlen: i16) -> Datum {
     // SAFETY: fcinfo arg lives for this call. C postquel_sub_params
     // MakeExpandedObjectReadOnly so a multi-ref Param cannot mutate later refs.
     unsafe { datum::expandeddatum::make_expanded_object_read_only(value, isnull, typlen) }
@@ -510,6 +512,9 @@ pub fn fmgr_sql(
     fcinfo: &mut FunctionCallInfoBaseData,
 ) -> PgResult<Datum> {
     let flinfo = flinfo.expect("fmgr_sql: called without flinfo");
+    if fmgr_core::user_call_barred(flinfo.fn_oid) {
+        return Err(fmgr_core::user_call_barred_err(flinfo.fn_oid));
+    }
     // C's guard for runaway SQL-function recursion sits in the per-level
     // parse/plan/exec entries; checked here once per call instead.
     stack_depth::check_stack_depth()?;

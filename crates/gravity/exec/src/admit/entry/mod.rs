@@ -60,6 +60,7 @@ pub fn init_seams() {
     es::executor_start::set(executor_start);
     es::try_spi_array::set(try_spi_array);
     gravity_entry_seams::start_bound::set(start_bound);
+    gravity_entry_seams::admit_nested::set(admit_nested);
     es::executor_run::set(executor_run);
     es::executor_finish::set(executor_finish);
     es::executor_finish_and_park::set(executor_finish_and_park);
@@ -943,6 +944,33 @@ fn start_bound(h: QueryDescHandle, eflags: i32) -> PgResult<gravity_entry_seams:
             Some(strategy) if !crate::runner::executor_hooks_active() => Ok(BindOutcome::Alternative { strategy, error }),
             _ => Err(error),
         },
+    }
+}
+
+/// The statement replay's admission of a SQL-language body's statement (`gravity_entry_seams::admit_nested`): what
+/// `start_ours` admits for a plain nested start (the nested mark, a level, the plan key's recording rule), dropped
+/// once admitted. No snapshot, serve or grant is taken and nothing is evaluated; the process-wide tiers keep the program.
+fn admit_nested(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamListHandle) -> PgResult<bool> {
+    if crate::runner::executor_hooks_active() || crate::runner::in_plan_order() {
+        return Ok(false);
+    }
+    let pstmt = raw::retained(pstmt);
+    if refusal(pstmt.commandType, 0, true, false).is_some() || !matches!(current_of::cursor(pstmt), current_of::Cursor::Plain) {
+        return Ok(false);
+    }
+    let _nested = Nesting::enter(true);
+    let got = crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
+        let stack0 = stack_depth_core::exceeded_count();
+        let admitted = match keyed::key_of(cplan, pstmt).is_some() {
+            true => crate::runner::admit_unkeyed(b, pstmt, params, false, false),
+            false => crate::admit::unfiled(|| crate::runner::admit_unkeyed(b, pstmt, params, false, false)),
+        };
+        stack_met(stack0, admitted.as_ref().is_ok_and(|a| a.is_some()))?;
+        admitted.map(|a| a.is_some())
+    });
+    match got {
+        Ok(Some(r)) => r,
+        _ => Ok(false),
     }
 }
 

@@ -967,7 +967,7 @@ fn bind_recorded(
     mcx: Mcx<'_>,
     psrc: CachedPlanSourceHandle,
     args: &[u8],
-) -> PgResult<(types_portal::CachedPlanHandle, bool)> {
+) -> PgResult<(types_portal::CachedPlanHandle, bool, u32)> {
     let mut msg = StringInfo::with_capacity_in(mcx, args.len() + 1)?;
     msg.append_bytes(args)?;
     let (pformats, num_params) = read_param_formats(mcx, &mut msg)?;
@@ -1019,9 +1019,46 @@ fn bind_recorded(
     } else {
         false
     };
+    let nested = match stmt_slice {
+        [s] if plancache::plain_read(s) => warm_bodies(s, params)?,
+        _ => 0,
+    };
     let plan = portal.borrow().cplan;
     portalmem::PortalDrop(&portal, false)?;
-    Ok((plan, served))
+    Ok((plan, served, nested))
+}
+
+/// The SQL-language bodies `stmt` calls with arguments its plan holds, planned and admitted ahead of their first call
+/// (`sql_functions_seams::warm_calls`), in a subtransaction: a body that does not prepare or plan costs only its own
+/// warm, never the statement's replay. A cancel or worse is the statement's. The statements admitted.
+fn warm_bodies<'s>(stmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<u32> {
+    use init_small::globals as g;
+    if !sql_functions_seams::warm_calls::is_installed() {
+        return Ok(0);
+    }
+    let held = (g::InterruptHoldoffCount(), g::QueryCancelHoldoffCount(), g::CritSectionCount());
+    xact::BeginInternalSubTransaction(None)?;
+    let r = (|| -> PgResult<u32> {
+        let snap = snapmgr::GetTransactionSnapshot()?;
+        snapmgr::PushActiveSnapshot(&snap)?;
+        let n = sql_functions_seams::warm_calls::call(stmt, params)?;
+        snapmgr::PopActiveSnapshot()?;
+        Ok(n)
+    })();
+    let out = match r {
+        Ok(n) => xact::ReleaseCurrentSubTransaction().map(|()| n),
+        Err(e) => {
+            if e.level <= ERROR {
+                ::elog::panic_on_crit_section_escape(&e);
+                g::SetInterruptHoldoffCount(held.0);
+                g::SetQueryCancelHoldoffCount(held.1);
+                g::SetCritSectionCount(held.2);
+            }
+            xact::RollbackAndReleaseCurrentSubTransaction()?;
+            return if e.level > ERROR || e.sqlstate == ::types_error::ERRCODE_QUERY_CANCELED { Err(e) } else { Ok(0) };
+        }
+    };
+    out
 }
 
 pub fn exec_bind_message<'mcx>(
@@ -1684,7 +1721,7 @@ pub fn exec_describe_portal_message<'mcx>(mcx: Mcx<'mcx>, portal_name: &str) -> 
 /// `bind_recorded` for the statement of a name, for tests.
 #[cfg(test)]
 pub(crate) fn bind_recorded_named(mcx: Mcx<'_>, stmt_name: &str, args: &[u8]) -> PgResult<bool> {
-    bind_recorded(mcx, lookup_plansource(stmt_name)?, args).map(|(_, served)| served)
+    bind_recorded(mcx, lookup_plansource(stmt_name)?, args).map(|(_, served, _)| served)
 }
 
 /// The plan-cache probe used by tests: (num_generic_plans, num_custom_plans)

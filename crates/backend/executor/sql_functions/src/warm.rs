@@ -1,0 +1,247 @@
+//! The statement replay's SQL-language bodies (`sql_functions_seams::warm_calls`): a replayed plan's calls of
+//! SQL-language functions whose arguments the plan already holds are prepared and planned as their first call in a
+//! session would (`fmgr_sql`), and each statement's plan is admitted by Gravity as a nested start admits it, so the
+//! first client call after a restart finds the body's programs in the process-wide tiers. Nothing is executed: no user
+//! function runs (`fmgr_core::UserCallsBarred`: the planner folds none, a handler entered for one raises), and no plan
+//! built here is offered to the other backends (its estimates may lack what a folded user function would give).
+
+use datum::Datum;
+use nodes_core::NodeWalker;
+use types_core::Oid;
+use types_error::PgResult;
+use types_nodes::plannodes::PlannedStmt;
+use types_nodes::primnodes::ParamKind;
+use types_nodes::Node;
+use types_portal::params::{ParamExternData, PARAM_FLAG_CONST};
+use types_portal::{ParamListHandle, QueryEnvHandle};
+
+use cache_syscache::{ReleaseSysCache, SearchSysCache1, SysCacheGetAttr, SysCacheKey, PROCOID};
+
+/// Bodies reached from one replayed statement, at most, and how deep calls nest.
+const CALLS_MAX: u32 = 8;
+const DEPTH_MAX: u32 = 3;
+
+/// One call to prepare: the function, its input collation and its arguments as the plan holds them.
+struct Call {
+    fn_oid: Oid,
+    collation: Oid,
+    args: Vec<(Datum, bool)>,
+}
+
+pub(crate) fn warm_calls(pstmt: &PlannedStmt<'_>, params: ParamListHandle) -> PgResult<u32> {
+    let _barred = fmgr_core::UserCallsBarred::enter();
+    let (mut left, mut admitted) = (CALLS_MAX, 0u32);
+    warm_plan(pstmt, params, 0, &mut left, &mut admitted)?;
+    Ok(admitted)
+}
+
+fn warm_plan(pstmt: &PlannedStmt<'_>, params: ParamListHandle, depth: u32, left: &mut u32, admitted: &mut u32) -> PgResult<()> {
+    for call in calls(pstmt, params, &mut plain_sql_function)? {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        warm_call(&call, depth, left, admitted)?;
+    }
+    Ok(())
+}
+
+/// A SQL-language function a plain call reaches through `fmgr_sql` with nothing resolved from the call site: no set
+/// result, no polymorphic argument or result, and not volatile (its statements read only and are planned together).
+fn plain_sql_function(fn_oid: Oid) -> PgResult<bool> {
+    let Some(tup) = SearchSysCache1(PROCOID, SysCacheKey::Value(Datum::from_oid(fn_oid)))? else { return Ok(false) };
+    let attr = |n| SysCacheGetAttr(PROCOID, &tup, n).map(|(d, _)| d);
+    let r = (|| -> PgResult<bool> {
+        if attr(crate::ANUM_PG_PROC_PROLANG)?.as_oid() != fmgr_core::SQL_LANGUAGE_ID
+            || attr(crate::ANUM_PG_PROC_PROKIND)?.as_i8() != b'f' as i8
+            || attr(crate::ANUM_PG_PROC_PRORETSET)?.as_bool()
+            || attr(crate::ANUM_PG_PROC_PROVOLATILE)?.as_i8() == b'v' as i8
+            || crate::is_polymorphic(attr(crate::ANUM_PG_PROC_PRORETTYPE)?.as_oid())
+        {
+            return Ok(false);
+        }
+        let scratch = mcx::MemoryContext::new("sqlfn warm");
+        let argtypes = crate::read_oidvector_attr(scratch.mcx(), attr(crate::ANUM_PG_PROC_PROARGTYPES)?)?;
+        Ok(argtypes.len() <= crate::cache::MAX_SQL_FN_ARGS && !argtypes.iter().any(|&t| crate::is_polymorphic(t)))
+    })();
+    ReleaseSysCache(tup);
+    r
+}
+
+/// The plan's calls (`FuncExpr`, one per function) whose every argument is a constant or a value of `params`, of the
+/// functions `sql` accepts, in plan order: the targets, quals, function scans and VALUES lists of every plan node and
+/// subplan.
+fn calls(pstmt: &PlannedStmt<'_>, params: ParamListHandle, sql: &mut dyn FnMut(Oid) -> PgResult<bool>) -> PgResult<Vec<Call>> {
+    let mut w = Calls { params, sql, out: Vec::new() };
+    if let Some(n) = pstmt.planTree {
+        plan_node(n, &mut w)?;
+    }
+    for n in pstmt.subplans.iter().flatten() {
+        plan_node(n, &mut w)?;
+    }
+    Ok(w.out)
+}
+
+fn plan_node<'mcx>(n: Node<'mcx>, w: &mut Calls<'_>) -> PgResult<()> {
+    stack_depth::check_stack_depth()?;
+    let Some(p) = n.as_plan() else { return Ok(()) };
+    let mut exprs: Vec<Node<'mcx>> = p.targetlist.iter().chain(p.qual.iter()).collect();
+    let join = n.as_nest_loop().map(|j| &j.join).or(n.as_hash_join().map(|j| &j.join)).or(n.as_merge_join().map(|j| &j.join));
+    exprs.extend(join.into_iter().flat_map(|j| j.joinqual.iter()));
+    exprs.extend(n.as_result().and_then(|r| r.resconstantqual));
+    exprs.extend(n.as_values_scan().into_iter().flat_map(|v| v.values_lists.iter()));
+    exprs.extend(n.as_function_scan().into_iter().flat_map(|f| f.functions.iter()).filter_map(|f| f.as_range_tbl_function().and_then(|f| f.funcexpr)));
+    for e in exprs {
+        w.visit(e)?;
+    }
+    let arms = n.as_append().map(|a| &a.appendplans).or(n.as_merge_append().map(|a| &a.mergeplans));
+    for c in [p.lefttree, p.righttree].into_iter().flatten().chain(arms.into_iter().flat_map(|l| l.iter())).chain(n.as_subquery_scan().and_then(|s| s.subplan)) {
+        plan_node(c, w)?;
+    }
+    Ok(())
+}
+
+struct Calls<'a> {
+    params: ParamListHandle,
+    sql: &'a mut dyn FnMut(Oid) -> PgResult<bool>,
+    out: Vec<Call>,
+}
+
+impl<'mcx> NodeWalker<'mcx> for Calls<'_> {
+    fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
+        if let Some(f) = node.as_func_expr() {
+            if !f.funcretset && !f.funcvariadic && !self.out.iter().any(|c| c.fn_oid == f.funcid) {
+                if let Some(args) = known_args(f.args.iter(), self.params) {
+                    if (self.sql)(f.funcid)? {
+                        self.out.push(Call { fn_oid: f.funcid, collation: f.inputcollid, args });
+                    }
+                }
+            }
+        }
+        nodes_core::expression_tree_walker(node, self)
+    }
+}
+
+/// Every argument's value when each is a constant or a value of `params` (a custom plan's are constants).
+fn known_args<'mcx>(args: impl Iterator<Item = Node<'mcx>>, params: ParamListHandle) -> Option<Vec<(Datum, bool)>> {
+    args.map(|a| match (a.as_const(), a.as_param()) {
+        (Some(c), _) => Some((c.constvalue, c.constisnull)),
+        (_, Some(p)) if p.paramkind == ParamKind::PARAM_EXTERN => {
+            types_portal::params::slot(params, p.paramid).filter(|x| x.ptype == p.paramtype).map(|x| (x.value, x.isnull))
+        }
+        _ => None,
+    })
+    .collect()
+}
+
+/// `fmgr_sql`'s first call of `call` up to each statement's start: the cached function, its parameters, each statement's
+/// plan (the call's own choice of a custom or generic plan), the admission in place of the start, then the calls that
+/// plan holds.
+fn warm_call(call: &Call, depth: u32, left: &mut u32, admitted: &mut u32) -> PgResult<()> {
+    let flinfo = fmgr_core::fmgr_info(call.fn_oid)?;
+    let entry = crate::cache::cached_sql_function(&flinfo, call.collation, None)?;
+    let (readonly, returns_set, num_queries, buf) = entry.owned.with(|s| {
+        let buf: Vec<ParamExternData> = call.args.iter().enumerate().map(|(i, &(value, isnull))| {
+            let (ptype, typlen) = s.argtypes.get(i).map_or((types_core::InvalidOid, 0), |&t| (t, s.argtyplen[i]));
+            ParamExternData { value: crate::sql_fn_param_value(value, isnull, typlen), isnull, pflags: PARAM_FLAG_CONST, ptype }
+        }).collect();
+        (s.readonly_func, s.returns_set, s.num_queries, buf)
+    });
+    if !readonly {
+        return Ok(());
+    }
+    let params = Registered(if buf.is_empty() { ParamListHandle::NULL } else {
+        // SAFETY: `buf` outlives the handle, freed by `Registered`'s drop first.
+        unsafe { types_portal::params::register_pl_owned(&buf) }
+    });
+    for qindex in 0..num_queries {
+        if qindex >= entry.owned.with(|s| s.plansources.borrow().len()) {
+            crate::cache::prepare_next_query(&entry)?;
+        }
+        let psrc = crate::cache::query_plansource(&entry, qindex);
+        let cplan = Released(match !returns_set && num_queries == 1 {
+            true => plancache::GetFunctionPlan(psrc, params.0)?,
+            false => plancache::GetCachedPlan(psrc, params.0, None, QueryEnvHandle::NULL)?,
+        });
+        for stmt in plancache::CachedPlanStmtList(cplan.0) {
+            if stmt.utilityStmt.is_some() || !utility::CommandIsReadOnly(stmt) {
+                continue;
+            }
+            if gravity_entry_seams::admit_nested::is_installed() && gravity_entry_seams::admit_nested::call(cplan.0, stmt, params.0)? {
+                *admitted += 1;
+            }
+            if depth + 1 < DEPTH_MAX {
+                warm_plan(stmt, params.0, depth + 1, left, admitted)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Registered(ParamListHandle);
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            types_portal::params::free(self.0);
+        }
+    }
+}
+
+struct Released(types_portal::CachedPlanHandle);
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        plancache::ReleaseCachedPlan(self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use types_nodes::plannodes::{Plan, Result as ResultNode};
+    use types_nodes::primnodes::{Const, FuncExpr, Param};
+
+    fn konst(m: mcx::Mcx<'_>, v: usize) -> Node<'_> {
+        Node::mk(m, Const { consttype: 23, consttypmod: -1, constcollid: 0, constlen: 4, constvalue: Datum::from_usize(v), constisnull: false, constbyval: true, location: -1 }).unwrap()
+    }
+
+    fn call<'m>(m: mcx::Mcx<'m>, f: Oid, args: &[Node<'m>]) -> Node<'m> {
+        let mut e = FuncExpr { funcid: f, ..Default::default() };
+        for &a in args {
+            e.args.lappend(m, a).unwrap();
+        }
+        Node::mk(m, e).unwrap()
+    }
+
+    /// Only the calls of accepted functions whose every argument is known are taken, once per function, a call nested
+    /// in another's arguments too.
+    #[test]
+    fn calls_take_known_arguments_of_accepted_functions_once() {
+        let ctx = mcx::MemoryContext::new("warm calls");
+        let m = ctx.mcx();
+        let exec = Node::mk(m, Param { paramkind: ParamKind::PARAM_EXEC, paramid: 1, paramtype: 23, ..Default::default() }).unwrap();
+        let inner = call(m, 20_001, &[konst(m, 7)]);
+        let mut plan = Plan::default();
+        for e in [
+            call(m, 20_000, &[konst(m, 1), inner]),
+            call(m, 20_000, &[konst(m, 2)]),
+            call(m, 20_002, &[exec]),
+            call(m, 20_003, &[konst(m, 3)]),
+        ] {
+            plan.targetlist.lappend(m, e).unwrap();
+        }
+        let root = Node::mk(m, ResultNode { plan, resconstantqual: None }).unwrap();
+        let pstmt = PlannedStmt { planTree: Some(root), ..Default::default() };
+        let mut asked = Vec::new();
+        let got = calls(&pstmt, ParamListHandle::NULL, &mut |f| {
+            asked.push(f);
+            Ok(f != 20_003)
+        })
+        .unwrap();
+        let taken: Vec<(Oid, Vec<usize>)> = got.iter().map(|c| (c.fn_oid, c.args.iter().map(|a| a.0.as_usize()).collect())).collect();
+        assert_eq!(taken, vec![(20_001, vec![7]), (20_000, vec![2])], "a call over another call's result or a PARAM_EXEC, and a refused function, are skipped");
+        assert!(!asked.contains(&20_002), "a call with an unknown argument is not looked up");
+        assert_eq!(asked.iter().filter(|&&f| f == 20_000).count(), 1, "a function taken once is not looked up again");
+    }
+}

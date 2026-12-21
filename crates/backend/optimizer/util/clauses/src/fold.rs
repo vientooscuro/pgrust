@@ -1790,6 +1790,9 @@ fn recheck_cast_function_args<'mcx>(
 
 // ece_function_is_safe (clauses.c).
 fn ece_function_is_safe(cx: &EceContext<'_>, funcid: Oid) -> PgResult<bool> {
+    if fmgr_core::user_call_barred(funcid) {
+        return Ok(false);
+    }
     let shape = syscache_seams::lookup_pg_proc_shape::call(funcid)?
         .ok_or_else(|| func_lookup_failed(funcid))?;
     Ok(shape.provolatile == PROVOLATILE_IMMUTABLE
@@ -1827,7 +1830,7 @@ fn evaluate_function<'mcx>(
     }
     let volatility_ok = shape.provolatile == PROVOLATILE_IMMUTABLE
         || (cx.estimate && shape.provolatile == PROVOLATILE_STABLE);
-    if !volatility_ok {
+    if !volatility_ok || fmgr_core::user_call_barred(funcid) {
         return Ok(None);
     }
     // C hands evaluate_expr a fresh FuncExpr sharing the args List pointer;

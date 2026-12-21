@@ -322,6 +322,8 @@ pub struct Bound {
     pub plan_published: bool,
     /// Gravity admitted the plan (lowered and filed it; nothing of it ran).
     pub admitted: bool,
+    /// The statements of SQL-language bodies the plan calls that Gravity admitted (`warm_bodies`).
+    pub nested: u32,
 }
 
 /// A source built for the replay, dropped however its scope ends: an error unwound past it leaves none behind.
@@ -387,16 +389,16 @@ pub fn warm_bound(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], args: &[u8]) -
                     None
                 }
                 false => {
-                    let (plan, admitted) = super::bind_recorded(mcx, source, args)?;
+                    let (plan, admitted, nested) = super::bind_recorded(mcx, source, args)?;
                     // A plan that is not the one in the source's slot (an inlined
                     // session literal, a replanned alternative) is refused there.
                     let plan_published = plancache::CachedPlanBoundGeneration(source).is_some()
                         && transaction_shares()
                         && plancache::ShareCachedPlan(source, plan, &taken, declared);
                     if plan_published {
-                        return Ok(Some((Warmed::Published, Some(Bound { plan_published, admitted }))));
+                        return Ok(Some((Warmed::Published, Some(Bound { plan_published, admitted, nested }))));
                     }
-                    Some(Bound { plan_published, admitted })
+                    Some(Bound { plan_published, admitted, nested })
                 }
             };
             Ok(match plancache::ShareCachedSource(source, &taken, declared) {

@@ -24,3 +24,10 @@ seam_core::seam!(
         slot: &mut SlotData<'mcx>,
     ) -> PgResult<bool>
 );
+
+seam_core::seam!(
+    /// The statement replay: the SQL-language bodies `pstmt` calls with arguments the plan already holds (constants, or
+    /// `params`' values), planned as their call would plan them and admitted by Gravity, nested calls of those too.
+    /// Nothing is executed. The statements admitted.
+    pub fn warm_calls<'s>(pstmt: &'s types_nodes::plannodes::PlannedStmt<'s>, params: types_portal::ParamListHandle) -> PgResult<u32>
+);

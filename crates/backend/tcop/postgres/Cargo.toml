@@ -35,6 +35,7 @@ cmdtag = { path = "../cmdtag" }
 tcop_dest = { path = "../dest" }
 pquery = { path = "../pquery" }
 gravity_entry_seams = { path = "../gravity_entry_seams" }
+sql_functions_seams = { path = "../../executor/sql_functions_seams" }
 # v0.4 re-plan and retry (simple_query.rs `replan_under`, `PlanDependent`): no VOLATILE call, no user operator class
 clauses = { path = "../../optimizer/util/clauses" }
 syscache_seams = { path = "../../utils/cache/syscache_seams" }

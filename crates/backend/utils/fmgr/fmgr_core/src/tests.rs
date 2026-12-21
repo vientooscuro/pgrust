@@ -711,3 +711,17 @@ fn send_into_renders_the_text_sends_payload() {
     assert!(fmgr_send_into(&fmgr_info(47).unwrap()).is_none());
     assert!(fmgr_send_into(&fmgr_info(177).unwrap()).is_none());
 }
+
+/// A held bar covers user-made functions only, nests, and lifts with its last guard.
+#[test]
+fn user_calls_bar_covers_user_functions_while_held() {
+    let user = ::types_core::catalog::FirstNormalObjectId;
+    assert!(!user_call_barred(user));
+    let outer = UserCallsBarred::enter();
+    assert!(user_call_barred(user) && !user_call_barred(user - 1));
+    let inner = UserCallsBarred::enter();
+    drop(inner);
+    assert!(user_call_barred(user), "the outer guard still holds");
+    drop(outer);
+    assert!(!user_call_barred(user));
+}
