@@ -185,7 +185,7 @@ pub unsafe fn commit(at: usize, len: usize, huge: bool, mode: Mode, tag: Tag) ->
             continue;
         }
         // SAFETY: the caller's contract: frames' own PROT_NONE range.
-        if !unsafe { os::open(a, b - a, huge, c"pgrust:pool") && os::populate(a, b - a) } {
+        if !unsafe { os::open(a, b - a, if huge { os::Advice::Query } else { os::Advice::NoHuge }, c"pgrust:pool") && os::populate(a, b - a) } {
             unsafe { os::guard(at, len) };
             forget(at, len);
             stats::claim(-(done.moved as isize));

@@ -111,12 +111,12 @@ pub(crate) fn reserve(cfg: &Config) -> Option<&'static Zones> {
     let lo = unsafe { os::reserve(total, ALIGN) }?;
     let meta = Zone { lo: lo + frame_off + frame_len, len: meta_len };
     // SAFETY: inside our fresh reservation, nothing live there.
-    if !unsafe { os::open(meta.lo, meta.len, false, c"pgrust:pool-meta") } {
+    if !unsafe { os::open(meta.lo, meta.len, os::Advice::NoHuge, c"pgrust:pool-meta") } {
         return None;
     }
     for c in 0..chunks {
         // SAFETY: as above; the guard after each chunk stays PROT_NONE.
-        if !unsafe { os::open(lo + c * stride, cfg.chunk, true, c"pgrust:pool") } {
+        if !unsafe { os::open(lo + c * stride, cfg.chunk, crate::qthp::chunk_advice(), c"pgrust:pool") } {
             return None;
         }
     }

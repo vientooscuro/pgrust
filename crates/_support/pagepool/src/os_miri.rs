@@ -2,6 +2,14 @@
 
 use core::ffi::{c_int, CStr};
 
+pub(crate) use crate::qthp::Advice;
+
+pub(crate) fn advise(_at: usize, _len: usize, _advice: Advice) {}
+
+pub(crate) fn host_stalls() -> Option<u64> {
+    None
+}
+
 pub(crate) fn phys_bytes() -> usize {
     1 << 30
 }
@@ -49,7 +57,7 @@ pub(crate) unsafe fn reserve(len: usize, _align: usize) -> Option<usize> {
     (!p.is_null()).then_some(p as usize)
 }
 
-pub(crate) unsafe fn open(_at: usize, _len: usize, _huge: bool, _name: &CStr) -> bool {
+pub(crate) unsafe fn open(_at: usize, _len: usize, _advice: Advice, _name: &CStr) -> bool {
     true
 }
 

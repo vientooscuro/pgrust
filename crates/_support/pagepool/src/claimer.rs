@@ -199,6 +199,8 @@ pub(crate) fn fill_one() -> bool {
     };
     stats::claim(SUPER as isize);
     let t0 = pg_clock::mono_ns();
+    // the compaction a huge fault may take is this thread's, never a query thread's
+    crate::qthp::advise_superpage(superpage::addr_of(i));
     // SAFETY: a Cold superpage we hold: open read-write, its pages zero.
     if !unsafe { prefault(superpage::addr_of(i)) } {
         stats::claim(-(SUPER as isize));
@@ -218,6 +220,7 @@ fn run() {
         // before a prefault: it places the pages on this thread's node
         crate::affinity::follow(&mut pinned);
         PENDING.store(false, Relaxed);
+        crate::qthp::sample();
         crate::warmres::tick(crate::purger::tick());
         while !STOP.load(Relaxed) && !HOLD.load(Relaxed) && crate::state::warm_gap() > 0 && fill_one() {}
         if !HOLD.load(Relaxed) && crate::state::warm_gap() <= 0 {

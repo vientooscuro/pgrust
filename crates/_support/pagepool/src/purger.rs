@@ -1196,6 +1196,7 @@ fn run() {
     let mut pinned = false;
     while !STOP.load(Acquire) {
         crate::affinity::follow(&mut pinned);
+        crate::qthp::sample();
         split_asked();
         RETURNING.store(true, SeqCst);
         let returned = RETURN_ASK.swap(false, SeqCst);

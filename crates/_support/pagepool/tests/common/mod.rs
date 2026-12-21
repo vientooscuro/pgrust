@@ -36,6 +36,8 @@ pub fn init_with(f: impl FnOnce(&mut Config)) {
     ONCE.call_once(|| {
         let mut c = cfg();
         f(&mut c);
+        // the advice these tests were written against (tests/query_thp.rs covers the others)
+        pagepool::set_query_thp(1);
         assert!(pagepool::init(&c), "pagepool::init refused {c:?}");
     });
 }

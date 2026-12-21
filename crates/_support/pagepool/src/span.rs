@@ -869,7 +869,7 @@ fn lazy_span_locked(n: u32, bytes: usize, hint: Hint, trim: bool) -> Option<(Spa
     let h = find_va(n + f).or_else(|| find_va_dropping_warm(n + f))?;
     let base = slot_addr(h);
     // SAFETY: free lazy-zone address space, PROT_NONE until now (the fence slot past it stays so).
-    if !unsafe { os::open(base, n as usize * SUPER, true, c"pgrust:pool") } {
+    if !unsafe { os::open(base, n as usize * SUPER, os::Advice::Query, c"pgrust:pool") } {
         drop_va(h, n);
         return None;
     }
@@ -935,7 +935,7 @@ fn lazy_grow_locked(s: &mut Span, h: u32, n: u32, want: u32) -> bool {
     let w = slot(h).word.load(Relaxed);
     if free_after {
         // SAFETY: free lazy-zone address space after our own span.
-        if !unsafe { os::open(slot_addr(end), (want - n) as usize * SUPER, true, c"pgrust:pool") } {
+        if !unsafe { os::open(slot_addr(end), (want - n) as usize * SUPER, os::Advice::Query, c"pgrust:pool") } {
             return false;
         }
         if end + (want - n) > b {
@@ -952,7 +952,7 @@ fn lazy_grow_locked(s: &mut Span, h: u32, n: u32, want: u32) -> bool {
     let Some(to) = find_va(want + f) else { return false };
     let dst = slot_addr(to);
     // SAFETY: free lazy-zone address space past where the span lands. The tail first: a refusal never moves the span.
-    if w & GUARDED != 0 || !unsafe { os::open(dst + n as usize * SUPER, (want - n) as usize * SUPER, true, c"pgrust:pool") } {
+    if w & GUARDED != 0 || !unsafe { os::open(dst + n as usize * SUPER, (want - n) as usize * SUPER, os::Advice::Query, c"pgrust:pool") } {
         drop_va(to, want);
         return false;
     }
@@ -1235,7 +1235,7 @@ pub(crate) fn base_span(bytes: usize, hint: Hint) -> Option<Span> {
         unspin(&LAZY_LOCK);
         let (at, lo) = r?;
         // SAFETY: lazy-zone address space past the bump, PROT_NONE and no span's (reserved above).
-        let ok = unsafe { os::open(slot_addr(at), (lo - at) as usize * SUPER, false, c"pgrust:pool") };
+        let ok = unsafe { os::open(slot_addr(at), (lo - at) as usize * SUPER, os::Advice::NoHuge, c"pgrust:pool") };
         spin(&LAZY_LOCK);
         if ok {
             for i in at + n..lo {

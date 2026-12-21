@@ -3,6 +3,8 @@
 use core::ffi::{c_int, c_void, CStr};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
+pub(crate) use crate::qthp::Advice;
+
 #[cfg(target_os = "linux")]
 const MADV_POPULATE_WRITE: c_int = 23;
 #[cfg(target_os = "linux")]
@@ -204,10 +206,10 @@ pub(crate) unsafe fn reserve(len: usize, align: usize) -> Option<usize> {
     Some(at)
 }
 
-/// Open reserved address space read-write (NORESERVE), advised huge or not, and named.
+/// Open reserved address space read-write (NORESERVE), advised as `advice` says, and named.
 /// # Safety
 /// `[at, at + len)` is the pool's own reserved range, page-aligned, holding nothing live.
-pub(crate) unsafe fn open(at: usize, len: usize, huge: bool, name: &CStr) -> bool {
+pub(crate) unsafe fn open(at: usize, len: usize, advice: Advice, name: &CStr) -> bool {
     // SAFETY: the caller's contract: MAP_FIXED replaces only our own range.
     let p = unsafe {
         libc::mmap(at as *mut c_void, len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED | NORESERVE, -1, 0)
@@ -216,9 +218,36 @@ pub(crate) unsafe fn open(at: usize, len: usize, huge: bool, name: &CStr) -> boo
     if p as usize != at {
         return false;
     }
-    advise_huge(at, len, huge && thp() != Thp::Never);
+    advise(at, len, advice);
     set_name(at, len, name);
     true
+}
+
+/// `advice` over our own open mapping (`Plain`: none given).
+pub(crate) fn advise(at: usize, len: usize, advice: Advice) {
+    match advice {
+        Advice::NoHuge => advise_huge(at, len, false),
+        Advice::Plain => {}
+        Advice::Query if !crate::qthp::query_huge() => {}
+        Advice::Query | Advice::Huge => {
+            if thp() != Thp::Never {
+                advise_huge(at, len, true);
+            }
+        }
+    }
+}
+
+/// The host's direct compaction and reclaim count so far (/proc/vmstat; None: unreadable).
+pub(crate) fn host_stalls() -> Option<u64> {
+    let mut buf = [0u8; 16 << 10];
+    let mut n = 0;
+    let mut tmp = [0u8; 4096];
+    read_each(c"/proc/vmstat", &mut tmp, |c| {
+        let k = c.len().min(buf.len() - n);
+        buf[n..n + k].copy_from_slice(&c[..k]);
+        n += k;
+    });
+    (n > 0).then(|| crate::qthp::stalls_in(&buf[..n]))
 }
 
 #[cfg(target_os = "linux")]
@@ -308,7 +337,8 @@ pub(crate) unsafe fn release_with(at: usize, len: usize, split: bool) -> c_int {
             split_partial(at, len);
         }
         // SAFETY: the caller's contract is give_back's.
-        unsafe { pagegive::give_back(at, len, pagegive::Mapping::Pool { huge: true }) }
+        // a remap leaves the range unadvised unless query memory is advised huge now (qthp)
+        unsafe { pagegive::give_back(at, len, pagegive::Mapping::Pool { huge: crate::qthp::query_huge() && thp() != Thp::Never }) }
     }
     #[cfg(not(target_os = "linux"))]
     {
