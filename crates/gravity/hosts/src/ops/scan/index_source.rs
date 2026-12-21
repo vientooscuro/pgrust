@@ -523,6 +523,7 @@ impl SiteRecipe {
         let plain = |k: &ScanKeyData| k.sk_func.fn_expr.is_none();
         let keys = self.keys.iter().all(plain) && self.rows.iter().all(|r| r.members.iter().all(plain)) && self.worker.as_ref().is_none_or(|w| w.keys.iter().all(plain));
         if !keys || self.filter.is_some() || self.misses.is_some() || self.am.is_some() {
+            fires::fire(if !keys { "site.attached.key_expr" } else if self.filter.is_some() { "site.attached.filter" } else if self.misses.is_some() { "site.attached.misses" } else { "site.attached.am" });
             return None;
         }
         let mut r = self.clone(); // alloc: Program

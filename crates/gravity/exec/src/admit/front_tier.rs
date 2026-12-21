@@ -158,9 +158,9 @@ impl Tier {
 }
 
 /// `set`'s recipes as another backend may copy them, or `None` when one is this backend's alone: a kind whose template
-/// holds what only its admission's backend may read (a pgrc granule walk or fetch, a rung's own recipe: their shared
-/// lists and cells are not audited for a second backend), a graph-bound bitmap (never filed under the front key
-/// anyway), or an index walk `SiteRecipe::detached` refuses.
+/// holds what only its admission's backend may read (a pgrc granule walk or fetch, a rung's own recipe but a bitmap
+/// tree's or a bitmap morsel's: their shared lists and cells are not audited for a second backend), a graph-bound bitmap
+/// (never filed under the front key anyway), or an index walk `SiteRecipe::detached` refuses.
 fn portable(set: &[RecipeTpl]) -> Option<Portable> {
     let mut out: Vec<AdmitTpl> = Vec::with_capacity(set.len()); // alloc: Cold
     for t in set {
@@ -169,10 +169,50 @@ fn portable(set: &[RecipeTpl]) -> Option<Portable> {
             RecipeTpl::Bitmap(s, relid, indexid, node, heap @ Some(_), words) => RecipeTpl::Bitmap(s.portable()?, *relid, *indexid, *node, *heap, words.clone()),
             RecipeTpl::Range(r) => RecipeTpl::Range(r.clone()),
             RecipeTpl::HeapFetch(r) => RecipeTpl::HeapFetch(r.clone()),
-            RecipeTpl::Bitmap(..) | RecipeTpl::Granule(_) | RecipeTpl::Fetch(_) | RecipeTpl::Rung(_) => return None,
+            RecipeTpl::Rung(r) => match rung_portable(r) {
+                Some(r) => RecipeTpl::Rung(r),
+                None => {
+                    fires::fire("front_tier.unportable.rung");
+                    return None;
+                }
+            },
+            RecipeTpl::Bitmap(..) | RecipeTpl::Granule(_) | RecipeTpl::Fetch(_) => {
+                fires::fire(match t {
+                    RecipeTpl::Bitmap(..) => "front_tier.unportable.bitmap_graph",
+                    RecipeTpl::Granule(_) => "front_tier.unportable.granule",
+                    _ => "front_tier.unportable.fetch",
+                });
+                return None;
+            }
         });
     }
     Some(Portable(out.into_boxed_slice()))
+}
+
+/// A bitmap tree's template whose recheck a front hit reads from its own plan (D2754 `TreeTpl::heap`), or a bitmap
+/// morsel's, with each index walk detached (`SiteRecipe::detached`, cells of its own); the rest of either is plain data
+/// (the tree's shape, the plan node ids, the morsel's range recipe as a `Range` recipe is). `None` for any other rung.
+fn rung_portable(r: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn core::any::Any + Send + Sync>> {
+    use crate::ops::scan::sites_heap::{Local, MorselTpl, TreeTpl};
+    use gravity_hosts::ops::scan::bitmap_morsel::MorselBitmap;
+    use gravity_hosts::ops::scan::bitmap_window::TreeRecipe;
+    let tree = |t: &TreeRecipe| -> Option<TreeRecipe> {
+        let leaves = t.leaves.iter().map(|l| l.detached()).collect::<Option<Vec<_>>>()?; // alloc: Cold
+        Some(TreeRecipe { leaves, shape: t.shape.clone() })
+    };
+    if let Some(Local(t)) = r.downcast_ref::<Local<TreeTpl>>() {
+        // a tree whose recheck binds from the graph is never filed under the front key (D411)
+        t.heap?;
+        return Some(Arc::new(Local(TreeTpl { tree: tree(&t.tree)?, relid: t.relid, root: t.root, heap: t.heap }))); // alloc: Cold
+    }
+    if let Some(Local(t)) = r.downcast_ref::<Local<MorselTpl>>() {
+        let bitmap = match &t.bitmap {
+            MorselBitmap::Leaf(s) => MorselBitmap::Leaf(s.detached()?),
+            MorselBitmap::Tree(t) => MorselBitmap::Tree(tree(t)?),
+        };
+        return Some(Arc::new(Local(MorselTpl { range: t.range.clone(), bitmap }))); // alloc: Cold
+    }
+    None
 }
 
 /// This backend's recipe set from a published one, as `registry` makes one: in a root of the adopting statement, each
@@ -189,7 +229,8 @@ fn recipes(p: &Portable) -> Option<Arc<RecipeSet>> {
             RecipeTpl::Bitmap(s, relid, indexid, node, heap, words) => RecipeTpl::Bitmap(s.detached()?, *relid, *indexid, *node, *heap, words.clone()),
             RecipeTpl::Range(r) => RecipeTpl::Range(r.clone()),
             RecipeTpl::HeapFetch(r) => RecipeTpl::HeapFetch(r.clone()),
-            RecipeTpl::Granule(_) | RecipeTpl::Fetch(_) | RecipeTpl::Rung(_) => return None,
+            RecipeTpl::Rung(r) => RecipeTpl::Rung(rung_portable(r)?),
+            RecipeTpl::Granule(_) | RecipeTpl::Fetch(_) => return None,
         };
         let t = t.file(&mut root);
         tpl_push(&mut reg, t, RECIPE_ROOT);
@@ -210,22 +251,34 @@ fn open(publish: bool) -> bool {
 /// are `portable`. Nothing is published for a shape the front memo refused (the caller files first).
 pub(super) fn publish(f: &Front<'_>, key: ContentKey, program: &Arc<Program>, tpl: &Arc<GraphTpl>, set: &[RecipeTpl]) -> bool {
     if !open(true) {
+        fires::fire("front_tier.unpublished.closed");
         return false;
     }
     let held = super::shared_cache().peek(key.0).is_some_and(|(p, t)| Arc::ptr_eq(&p, program) && Arc::ptr_eq(&t.0, tpl));
-    if !held || program.owner.is_some() || !tpl.inits.is_empty() || !tpl.arms.is_empty() {
-        return false;
+    // the report's fires name why a variant stays this backend's
+    let not = |why: &'static str| {
+        fires::fire(why);
+        false
+    };
+    if !held {
+        return not("front_tier.unpublished.not_held");
     }
-    let Some((shape, deps)) = front::filed_shape(f).filter(|(s, _)| s.key() == key) else { return false };
+    if program.owner.is_some() {
+        return not("front_tier.unpublished.owner");
+    }
+    if !tpl.inits.is_empty() || !tpl.arms.is_empty() {
+        return not("front_tier.unpublished.inits_arms");
+    }
+    let Some((shape, deps)) = front::filed_shape(f).filter(|(s, _)| s.key() == key) else { return not("front_tier.unpublished.shape") };
     // what may not be the committed catalog state (a lagged view, this backend's own DDL) is never shared
     if deps.committed_stamp().is_none() || tpl.deps.committed_stamp().is_none() || !deps.current() || !tpl.deps.current() {
-        return false;
+        return not("front_tier.unpublished.deps");
     }
     // published already (this backend's earlier filing, another's): nothing is copied
     if tier().holds(f.main, &shape, Wide::dead) {
         return false;
     }
-    let Some(recipes) = portable(set) else { return false };
+    let Some(recipes) = portable(set) else { return not("front_tier.unpublished.recipes") };
     let filed = tier().file(f.main, Wide::new(shape, deps, program.clone(), SharedTpl(tpl.clone()), recipes), Wide::dead);
     FILED.with(|n| n.set(n.get() + filed as u64));
     filed
@@ -355,6 +408,31 @@ mod tests {
         assert!(!t.file(7, wide(100, FRONT_VARIANTS as u8 + 1, none.clone()), Wide::dead), "the same variant again: the first stays");
         assert!(Arc::ptr_eq(&t.variants(7).unwrap()[0], &first));
         assert!(t.variants(8).is_none(), "another front key");
+    }
+
+    /// A bitmap tree whose recheck a front hit reads from its own plan is copied for the tier, and again for each
+    /// adopter, never shared; one whose recheck binds from the graph, and an unknown rung, keep the set private.
+    #[test]
+    fn a_plan_rechecked_bitmap_tree_is_portable_and_copied_per_reader() {
+        use crate::ops::scan::sites_heap::{Local, TreeTpl};
+        use gravity_hosts::ops::scan::bitmap_window::{Shape, TreeRecipe};
+        let tree = |heap| RecipeTpl::Rung(Arc::new(Local(TreeTpl { tree: TreeRecipe { leaves: Vec::new(), shape: Shape::And(vec![Shape::Leaf(0), Shape::Leaf(1)]) }, relid: 1, root: 2, heap })));
+        let planned = tree(Some(3));
+        let p = portable(core::slice::from_ref(&planned)).expect("a plan-rechecked tree is portable");
+        let copied = |t: &AdmitTpl| match t {
+            RecipeTpl::Rung(r) => r.downcast_ref::<Local<TreeTpl>>().map(|Local(t)| (t.tree.shape.clone(), t.relid, t.root, t.heap, Arc::as_ptr(r) as *const () as usize)),
+            _ => None,
+        };
+        let (shape, relid, root, heap, at) = copied(&p.0[0]).expect("a tree template");
+        assert_eq!((shape, relid, root, heap), (Shape::And(vec![Shape::Leaf(0), Shape::Leaf(1)]), 1, 2, Some(3)));
+        let RecipeTpl::Rung(orig) = &planned else { unreachable!() };
+        assert_ne!(at, Arc::as_ptr(orig) as *const () as usize, "the tier holds a copy");
+        let RecipeTpl::Rung(tier) = &p.0[0] else { unreachable!() };
+        let mine = rung_portable(tier).expect("an adopter copies it");
+        assert!(!Arc::ptr_eq(&mine, tier), "each adopter has its own");
+        assert!(portable(&[tree(None)]).is_none(), "a graph-bound recheck stays private");
+        let (_, other) = crate::ops::scan::front_kind::fixture_tpls();
+        assert!(portable(&[other]).is_none(), "an unknown rung stays private");
     }
 
     /// The tier is bounded by keys and by bytes: past either the least recently used key goes.

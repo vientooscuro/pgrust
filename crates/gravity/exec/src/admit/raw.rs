@@ -28,7 +28,9 @@ unsafe impl Sync for SharedTpl {}
 // scalars, std lists of plain data, images behind `Arc<[u8]>` (a search array's, which its key's argument points
 // into: alive with the copy) and `Arc` cells and pool forms (atomics, and the forms worker threads read today), which
 // `detached` makes anew per copy where an execution writes them (the counters, the run cell). Nothing of it is in a
-// memory context, so its drop is any thread's.
+// memory context, so its drop is any thread's. A bitmap tree's or bitmap morsel's rung template (`front_tier::
+// rung_portable`, a `sites_heap::Local` that here does cross threads) holds only such detached index walks, its shape and
+// plan node ids (plain data) and a morsel's range recipe (as above); a reader downcasts it and copies it again.
 unsafe impl Send for super::front_tier::Portable {}
 unsafe impl Sync for super::front_tier::Portable {}
 
