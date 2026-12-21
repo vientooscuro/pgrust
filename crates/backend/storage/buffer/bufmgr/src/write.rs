@@ -176,14 +176,29 @@ pub(crate) mod checksum {
         *sum = tmp.wrapping_mul(FNV_PRIME) ^ (tmp >> 17);
     }
 
-    // Caller must have zeroed pd_checksum (bytes 8..10) in `page`.
-    pub(super) fn page_checksum(page: &[u8; BLCKSZ], blkno: u32) -> u16 {
+    const ROWS: usize = BLCKSZ / (4 * N_SUMS);
+    /// Word 2 of the page (bytes 8..12) with pd_checksum's bytes 8..10 cleared.
+    const NO_CHECKSUM: u32 = u32::from_ne_bytes([0, 0, 0xff, 0xff]);
+
+    // Branch-free over whole 128-byte rows, so the 32 lanes vectorize (C builds checksum.c with
+    // CFLAGS_VECTORIZE); `word2` is ANDed into the header word holding pd_checksum.
+    //
+    // # Safety
+    // `page` must be readable for BLCKSZ bytes.
+    #[inline(always)]
+    unsafe fn sums_of(page: *const u8, word2: u32) -> [u32; N_SUMS] {
         let mut sums = CHECKSUM_BASE_OFFSETS;
-        let rows = BLCKSZ / (4 * N_SUMS);
-        for row in 0..rows {
-            for (lane, sum) in sums.iter_mut().enumerate() {
-                let off = (row * N_SUMS + lane) * 4;
-                let v = u32::from_ne_bytes(page[off..off + 4].try_into().unwrap());
+        let rows = page.cast::<[u32; N_SUMS]>();
+        // SAFETY: rows lie inside the BLCKSZ image (caller contract); unaligned reads: fixtures may not be aligned.
+        let mut first = unsafe { rows.read_unaligned() };
+        first[2] &= word2;
+        for (sum, v) in sums.iter_mut().zip(first) {
+            comp(sum, v);
+        }
+        for r in 1..ROWS {
+            // SAFETY: as above, r < ROWS.
+            let words = unsafe { rows.add(r).read_unaligned() };
+            for (sum, v) in sums.iter_mut().zip(words) {
                 comp(sum, v);
             }
         }
@@ -192,9 +207,47 @@ pub(crate) mod checksum {
                 comp(sum, 0);
             }
         }
-        let mut checksum: u32 = sums.into_iter().fold(0, |a, s| a ^ s);
-        checksum ^= blkno;
+        sums
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn sums_avx2(page: *const u8, word2: u32) -> [u32; N_SUMS] {
+        // SAFETY: caller contract.
+        unsafe { sums_of(page, word2) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn sums_sse41(page: *const u8, word2: u32) -> [u32; N_SUMS] {
+        // SAFETY: caller contract.
+        unsafe { sums_of(page, word2) }
+    }
+
+    // The baseline x86-64 target has no packed 32-bit multiply (pmulld is SSE4.1): pick the widest one the CPU has.
+    unsafe fn checksum_of(page: *const u8, word2: u32, blkno: u32) -> u16 {
+        #[cfg(target_arch = "x86_64")]
+        let sums = if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: caller contract; the feature is present.
+            unsafe { sums_avx2(page, word2) }
+        } else if std::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: as above.
+            unsafe { sums_sse41(page, word2) }
+        } else {
+            // SAFETY: caller contract.
+            unsafe { sums_of(page, word2) }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        // SAFETY: caller contract.
+        let sums = unsafe { sums_of(page, word2) };
+        let checksum = sums.into_iter().fold(0, |a, s| a ^ s) ^ blkno;
         (checksum % 65535 + 1) as u16
+    }
+
+    // Caller must have zeroed pd_checksum (bytes 8..10) in `page`.
+    pub(super) fn page_checksum(page: &[u8; BLCKSZ], blkno: u32) -> u16 {
+        // SAFETY: a whole BLCKSZ image.
+        unsafe { checksum_of(page.as_ptr(), u32::MAX, blkno) }
     }
 
     // pg_checksum_page (checksum_impl.h) over a raw, possibly shared page
@@ -206,28 +259,60 @@ pub(crate) mod checksum {
     // # Safety
     // `page` must be readable for BLCKSZ bytes.
     pub(crate) unsafe fn page_checksum_raw(page: *const u8, blkno: u32) -> u16 {
-        let mut sums = CHECKSUM_BASE_OFFSETS;
-        let rows = BLCKSZ / (4 * N_SUMS);
-        for row in 0..rows {
-            for (lane, sum) in sums.iter_mut().enumerate() {
-                let off = (row * N_SUMS + lane) * 4;
-                // SAFETY: off < BLCKSZ, caller contract (unaligned read:
-                // page images are aligned in practice, fixtures may not be).
-                let mut v = unsafe { page.add(off).cast::<u32>().read_unaligned() };
-                if off == 8 {
-                    v &= u32::from_ne_bytes([0, 0, 0xff, 0xff]);
+        // SAFETY: caller contract.
+        unsafe { checksum_of(page, NO_CHECKSUM, blkno) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // The scalar form this module had (checksum_impl.h word by word), the reference.
+        fn reference(page: &[u8; BLCKSZ], blkno: u32) -> u16 {
+            let mut sums = CHECKSUM_BASE_OFFSETS;
+            for row in 0..ROWS {
+                for (lane, sum) in sums.iter_mut().enumerate() {
+                    let off = (row * N_SUMS + lane) * 4;
+                    let mut v = u32::from_ne_bytes(page[off..off + 4].try_into().unwrap());
+                    if off == 8 {
+                        v &= NO_CHECKSUM;
+                    }
+                    comp(sum, v);
                 }
-                comp(sum, v);
+            }
+            for _ in 0..2 {
+                for sum in sums.iter_mut() {
+                    comp(sum, 0);
+                }
+            }
+            ((sums.into_iter().fold(0, |a, s| a ^ s) ^ blkno) % 65535 + 1) as u16
+        }
+
+        #[test]
+        fn vectorized_checksum_matches_the_scalar_form() {
+            let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+            let mut page = Box::new([0u8; BLCKSZ]);
+            for (i, blkno) in [0u32, 1, 7, 4096, u32::MAX - 1].into_iter().enumerate() {
+                for b in page.iter_mut() {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    *b = (x >> 56) as u8;
+                }
+                if i == 0 {
+                    page.fill(0xff);
+                }
+                let want = reference(&page, blkno);
+                // SAFETY: a whole BLCKSZ image.
+                assert_eq!(unsafe { page_checksum_raw(page.as_ptr(), blkno) }, want);
+                // unaligned image: the raw reader takes any address
+                let mut shifted = vec![0u8; BLCKSZ + 1];
+                shifted[1..].copy_from_slice(&page[..]);
+                // SAFETY: BLCKSZ bytes from offset 1.
+                assert_eq!(unsafe { page_checksum_raw(shifted.as_ptr().add(1), blkno) }, want);
+                // the write side reads the field as stored: zeroed, it is the verify side's value
+                page[8..10].fill(0);
+                assert_eq!(page_checksum(&page, blkno), want);
             }
         }
-        for _ in 0..2 {
-            for sum in sums.iter_mut() {
-                comp(sum, 0);
-            }
-        }
-        let mut checksum: u32 = sums.into_iter().fold(0, |a, s| a ^ s);
-        checksum ^= blkno;
-        (checksum % 65535 + 1) as u16
     }
 }
 
