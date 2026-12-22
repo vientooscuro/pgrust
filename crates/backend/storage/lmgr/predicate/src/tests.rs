@@ -365,20 +365,122 @@ fn a_pool_claims_conflict_out_is_its_leaders() {
     t2.join().unwrap();
 }
 
-// Nothing a pool thread reads outside its leader's transaction passes for checked.
+fn table_relation(mcx: mcx::Mcx<'_>, oid: u32) -> types_rel::RelationData<'_> {
+    use mcx::PgVec;
+    use std::{cell::Cell, rc::Rc};
+    use types_core::{INVALID_PROC_NUMBER, RELPERSISTENCE_PERMANENT};
+    use types_rel::{
+        FormData_pg_class, LockInfoData, LockRelId, RelationData, RELKIND_RELATION,
+        REPLICA_IDENTITY_DEFAULT,
+    };
+    use types_tuple::{NameData, TupleDescData};
+    RelationData { rd_locator: Default::default(),
+        rd_smgr: Default::default(),
+        rd_id: oid,
+        rd_backend: INVALID_PROC_NUMBER,
+        rd_islocaltemp: false,
+        rd_isvalid: Cell::new(true),
+        rd_createSubid: Cell::new(0),
+        rd_newRelfilelocatorSubid: Cell::new(0),
+        rd_firstRelfilelocatorSubid: Cell::new(0),
+        rd_droppedSubid: Cell::new(0),
+        rd_lockInfo: LockInfoData {
+            lockRelId: LockRelId { relId: oid, dbId: TESTDB },
+        },
+        rd_rel: FormData_pg_class {
+            relname: NameData::default(),
+            relnamespace: 2200,
+            reltype: 0,
+            relowner: 10,
+            relam: 2,
+            relfilenode: oid,
+            reltablespace: 0,
+            relpages: 0,
+            reltuples: -1.0,
+            relallvisible: 0,
+            reltoastrelid: 0,
+            relhasindex: false,
+            relisshared: false,
+            relpersistence: RELPERSISTENCE_PERMANENT,
+            relkind: RELKIND_RELATION,
+            relhassubclass: false,
+            relrowsecurity: false,
+            relispopulated: true,
+            relreplident: REPLICA_IDENTITY_DEFAULT,
+            relispartition: false,
+            relfrozenxid: 3,
+            relminmxid: 1,
+        },
+        rd_att: Rc::new(TupleDescData {
+            natts: 0,
+            tdtypeid: 0,
+            tdtypmod: -1,
+            tdrefcount: 1,
+            constr: None,
+            compact_attrs: PgVec::new_in(mcx),
+            attrs: PgVec::new_in(mcx),
+        }),
+        rd_index: None,
+        rd_opcintype: PgVec::new_in(mcx),
+        rd_opfamily: PgVec::new_in(mcx),
+        rd_indoption: PgVec::new_in(mcx),
+        rd_indcollation: PgVec::new_in(mcx),
+        rd_options: None,
+        pgstat_enabled: Cell::new(false),
+        pgstat_link: Cell::new((0, core::ptr::null_mut())),
+        rd_amcache: Default::default(),
+        rd_amcache_hash: Default::default(), rd_amcache_gin: Default::default(), rd_amcache_spgist: Default::default(), rd_amcache_bloom: Default::default(),
+        rd_support: PgVec::new_in(mcx),
+        rd_supportinfo: Default::default(),
+        rd_opcoptions: Default::default(),
+        rd_indexlist: Default::default(),
+        rd_trigdesc: Default::default(),
+        rd_hastriggers: false,
+        rd_hasrules: false,
+    }
+}
+
+// Every read entry point as its callers reach it, the seams: a pool thread's
+// read is refused when its leader is serializable, shared with it or not, and
+// costs nothing when the leader is not.
 #[test]
 fn an_unshared_pool_read_raises() {
+    use predicate_seams::SharedRead;
     become_backend();
     let snap = mvcc_snapshot();
-    assert!(crate::engine::SharedConflictOutNeeded().is_err(), "no claim");
-    let none = predicate_seams::SharedRead { sxact: 0, snapshot: 0 };
-    crate::engine::EnterSharedRead(Some(none));
-    assert!(!crate::engine::SharedConflictOutNeeded().unwrap(), "a leader without an sxact");
-    crate::engine::PredicateLockRelation(TESTDB, REL_A, false, &snap).unwrap();
-    // The backend entry points never look into a claim's leader: they refuse.
-    crate::engine::EnterSharedRead(Some(predicate_seams::SharedRead { sxact: 8, snapshot: 8 }));
-    assert!(crate::engine::PredicateLockRelation(TESTDB, REL_A, false, &snap).is_err());
-    crate::engine::EnterSharedRead(None);
+    let ctx = mcx::MemoryContext::new("predicate test relation");
+    let rel = table_relation(ctx.mcx(), REL_A);
+    let tid = types_tuple::ItemPointerData::new(1, 1);
+    let reads = || {
+        [
+            predicate_seams::predicate_lock_relation::call(&rel, &snap).is_ok(),
+            predicate_seams::predicate_lock_page::call(&rel, 1, &snap).is_ok(),
+            predicate_seams::predicate_lock_tid::call(&rel, tid, &snap, 5).is_ok(),
+            predicate_seams::check_for_serializable_conflict_out_needed::call(&rel, &snap)
+                .is_ok_and(|needed| !needed),
+            predicate_seams::check_for_serializable_conflict_out::call(&rel, 5, &snap).is_ok(),
+        ]
+    };
+    assert_eq!(reads(), [true; 5], "a backend outside SERIALIZABLE");
+    assert!(predicate_seams::shared_conflict_out_needed::call().is_err(), "no claim");
+
+    let none = SharedRead { sxact: 0, snapshot: 0 };
+    for leader in [none, none.withheld()] {
+        predicate_seams::enter_shared_read::call(Some(leader));
+        assert_eq!(reads(), [true; 5], "a leader outside SERIALIZABLE");
+        assert!(!predicate_seams::shared_conflict_out_needed::call().unwrap());
+    }
+
+    // Never dereferenced: the backend entry points refuse on its presence, and
+    // a withheld one is no pointer to follow.
+    let leader = SharedRead { sxact: 8, snapshot: 8 };
+    for shared in [leader, leader.withheld()] {
+        predicate_seams::enter_shared_read::call(Some(shared));
+        assert_eq!(reads(), [false; 5], "a serializable leader");
+    }
+    assert!(predicate_seams::shared_conflict_out_needed::call().is_err(), "withheld");
+    assert!(predicate_seams::shared_conflict_out::call(5).is_err(), "withheld");
+    predicate_seams::enter_shared_read::call(None);
 }
 
 // Tuple-lock promotion: more than max_predicate_locks_per_page tuple locks on

@@ -37,7 +37,7 @@ fn rel_fields(rel: &RelationData<'_>) -> RelFields {
 }
 
 pub fn PredicateLockRelation(rel: &RelationData<'_>, snapshot: &SnapshotData<'_>) -> PgResult<()> {
-    if !engine::SerializableXactActive() {
+    if !engine::SerializableReadActive() {
         return Ok(());
     }
     let f = rel_fields(rel);
@@ -49,7 +49,7 @@ pub fn PredicateLockPage(
     blkno: BlockNumber,
     snapshot: &SnapshotData<'_>,
 ) -> PgResult<()> {
-    if !engine::SerializableXactActive() {
+    if !engine::SerializableReadActive() {
         return Ok(());
     }
     let f = rel_fields(rel);
@@ -62,7 +62,7 @@ pub fn PredicateLockTID(
     snapshot: &SnapshotData<'_>,
     tuple_xid: TransactionId,
 ) -> PgResult<()> {
-    if !engine::SerializableXactActive() {
+    if !engine::SerializableReadActive() {
         return Ok(());
     }
     let f = rel_fields(rel);
@@ -82,7 +82,7 @@ pub fn CheckForSerializableConflictOutNeeded(
     rel: &RelationData<'_>,
     snapshot: &SnapshotData<'_>,
 ) -> PgResult<bool> {
-    if !engine::SerializableXactActive() {
+    if !engine::SerializableReadActive() {
         return Ok(false);
     }
     let f = rel_fields(rel);
@@ -94,7 +94,7 @@ pub fn CheckForSerializableConflictOut(
     xid: TransactionId,
     snapshot: &SnapshotData<'_>,
 ) -> PgResult<()> {
-    if !engine::SerializableXactActive() {
+    if !engine::SerializableReadActive() {
         return Ok(());
     }
     let f = rel_fields(rel);

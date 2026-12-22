@@ -120,11 +120,19 @@ seam_core::seam!(
 
 /// What a pool claim's conflict-out checks read of its leader's serializable
 /// transaction: the SERIALIZABLEXACT (0 = none) and its transaction snapshot,
-/// both in place until the leader's transaction ends.
+/// both in place until the leader's transaction ends. An sxact without a
+/// snapshot is withheld: a read SSI should know of raises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedRead {
     pub sxact: usize,
     pub snapshot: usize,
+}
+
+impl SharedRead {
+    /// For work that may outlive the leader's transaction.
+    pub fn withheld(self) -> SharedRead {
+        SharedRead { snapshot: 0, ..self }
+    }
 }
 
 seam_core::seam!(

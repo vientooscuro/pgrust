@@ -282,6 +282,15 @@ pub fn SerializableXactActive() -> bool {
     MySerializableXact() != InvalidSerializableXact
 }
 
+// Whether a read on this thread concerns SSI: its own transaction is
+// serializable, or it runs a pool claim whose leader's is (which the backend
+// entry points then refuse).
+#[inline]
+pub fn SerializableReadActive() -> bool {
+    let shared = SHARED_READ.with(|c| c.get()).map_or(0, |s| s.sxact);
+    (MySerializableXact() as usize | shared) != 0
+}
+
 unsafe fn SerializationNeededForWrite(rd_id: Oid, uses_local_buffers: bool) -> bool {
     if MySerializableXact() == InvalidSerializableXact {
         return false;
@@ -774,10 +783,17 @@ pub fn EnterSharedRead(shared: Option<SharedRead>) -> Option<SharedRead> {
 pub fn SharedConflictOutNeeded() -> PgResult<bool> {
     let shared = SHARED_READ.with(|c| c.get()).ok_or_else(unshared_read)?;
     let sxact = shared.sxact as *mut SERIALIZABLEXACT;
+    if sxact == InvalidSerializableXact {
+        return Ok(false);
+    }
+    // Withheld: the leader's transaction may be gone, so sxact is no pointer.
+    if shared.snapshot == 0 {
+        return Err(unshared_read());
+    }
     // SAFETY: the leader's sxact stays allocated until its transaction ends,
     // which waits for its claims; flags are read unlocked, as in C.
     unsafe {
-        if sxact == InvalidSerializableXact || SxactIsROSafe(sxact) {
+        if SxactIsROSafe(sxact) {
             return Ok(false);
         }
         if SxactIsDoomed(sxact) {
@@ -792,9 +808,6 @@ pub fn SharedConflictOut(xid: TransactionId) -> PgResult<()> {
         return Ok(());
     }
     let shared = SHARED_READ.with(|c| c.get()).ok_or_else(unshared_read)?;
-    if shared.snapshot == 0 {
-        return Err(unshared_read());
-    }
     let sxact = shared.sxact as *mut SERIALIZABLEXACT;
     // SAFETY: as SharedConflictOutNeeded; the transaction snapshot is immutable
     // and registered for as long.

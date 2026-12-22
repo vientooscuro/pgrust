@@ -149,7 +149,7 @@ impl SessionCarry {
     /// The carry of work that may outlive the leader's transaction: a serializable read in it raises instead of reading
     /// a transaction that may be gone.
     pub fn past_transaction(mut self) -> SessionCarry {
-        self.serializable = None;
+        self.serializable = self.serializable.map(predicate_seams::SharedRead::withheld);
         self
     }
 }
