@@ -71,23 +71,50 @@ fn plan_input(reg: &GucRegistry, name: &str) -> Option<crate::registry::PlanInpu
 }
 
 // A setting whose reading an equal value before and after does not settle: its show hook reads state its assign hook
-// sets past the store's borrow (TimeZone's at a pop is still to run), or its assign hook moves another setting's
-// reading without a SET of it (session_authorization resets what role shows).
+// sets past the store's borrow (TimeZone's at a pop is still to run).
 fn always_moves(v: &GucVariable) -> bool {
-    crate::registry::has_show_hook(v) || matches!(v.name(), "session_authorization" | "role")
+    crate::registry::has_show_hook(v) && !is_identity(v.name())
 }
 
-/// Each stacked setting `fingerprint_walk` reads, with its reading now (`None`: one of them `always_moves`).
-fn stacked_plan_inputs(reg: &GucRegistry) -> Option<Vec<(usize, Option<crate::registry::PlanInput>)>> {
+// The two settings that name the session's roles: a SET of the first sets the second too, past the store's borrow.
+fn is_identity(name: &str) -> bool {
+    matches!(name, "session_authorization" | "role")
+}
+
+/// What a SET of `v` may move of the fingerprint's readings: its own, and for an identity setting both of theirs.
+fn set_inputs(reg: &GucRegistry, v: &GucVariable) -> [Option<crate::registry::PlanInput>; 2] {
+    if is_identity(v.name()) {
+        ["session_authorization", "role"].map(|n| plan_input(reg, n))
+    } else {
+        [Some(crate::registry::plan_input(v)), None]
+    }
+}
+
+/// `v`'s reading under the store's mutable borrow. An identity setting's is its stored name: role's show hook answers
+/// for state its assign hook, still to run, sets from that name (a role's OID is every cache's own key).
+fn borrowed_input(v: &GucVariable) -> crate::registry::PlanInput {
+    if is_identity(v.name()) {
+        crate::registry::PlanInput::Shown(crate::registry::raw_config_value(v))
+    } else {
+        crate::registry::plan_input(v)
+    }
+}
+
+/// Each setting of `at` that `fingerprint_walk` reads, with its reading now (`None`: one of them `always_moves`).
+fn plan_inputs_at(reg: &GucRegistry, at: impl Iterator<Item = usize>) -> Option<Vec<(usize, crate::registry::PlanInput)>> {
     let mut out = Vec::new();
-    for &i in reg.stacked_indices() {
+    for i in at {
         let Some(v) = reg.var_at(i).filter(|v| !outside_plans(v.name())) else { continue };
         if always_moves(v) {
             return None;
         }
-        out.push((i, Some(crate::registry::plan_input(v))));
+        out.push((i, borrowed_input(v)));
     }
     Some(out)
+}
+
+fn moved_since(reg: &GucRegistry, before: Option<Vec<(usize, crate::registry::PlanInput)>>) -> bool {
+    before.is_none_or(|b| b.iter().any(|(i, v)| reg.var_at(*i).map(borrowed_input).as_ref() != Some(v)))
 }
 
 /// A fingerprint of every setting's current value but the transaction's own options (`transaction_isolation`,
@@ -172,9 +199,9 @@ pub(crate) fn with_store_mut_reporting<R>(f: impl FnOnce(&mut GucRegistry) -> R)
 pub(crate) fn with_store_mut_popping<R>(f: impl FnOnce(&mut GucRegistry) -> R) -> Option<R> {
     with_store_mut_if(false, |reg| {
         // the pop runs at a transaction's end with a SET LOCAL or a function SET clause behind it, never per statement
-        let before = stacked_plan_inputs(reg);
+        let before = plan_inputs_at(reg, reg.stacked_indices().iter().copied());
         let r = f(reg);
-        if before.is_none_or(|b| b.iter().any(|(i, v)| *v != reg.var_at(*i).map(crate::registry::plan_input))) {
+        if moved_since(reg, before) {
             PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
         }
         r
@@ -980,9 +1007,9 @@ pub fn set_config_option_global(
     // DateStyle = 'ISO' at every transaction) moves no plan setting either.
     // (`None` inside: no such setting yet, or one that `always_moves`: the SET moves the plan settings whatever it left)
     let before = (!outside_plans(name))
-        .then(|| with_store(|reg| reg.find_option(name).filter(|v| !always_moves(v)).map(crate::registry::plan_input)).flatten());
-    let moved = |before: Option<Option<crate::registry::PlanInput>>| {
-        if before.is_some_and(|b| b.is_none() || b != with_store(|reg| plan_input(reg, name)).flatten()) {
+        .then(|| with_store(|reg| reg.find_option(name).filter(|v| !always_moves(v)).map(|v| set_inputs(reg, v))).flatten());
+    let moved = |before: Option<Option<[Option<crate::registry::PlanInput>; 2]>>| {
+        if before.is_some_and(|b| b.is_none() || b != with_store(|reg| reg.find_option(name).map(|v| set_inputs(reg, v))).flatten()) {
             PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
         }
     };
@@ -1035,9 +1062,17 @@ pub fn set_config_option_global(
     result
 }
 
+/// RESET ALL. A pooler's between two requests mostly finds every setting at its reset value: the plan settings move only
+/// when a value does.
 pub fn reset_all_options() {
-    with_store_mut(crate::registry::reset_all_options)
-        .unwrap_or_else(|| store_uninitialized("ResetAllOptions"));
+    with_store_mut_if(false, |reg| {
+        let before = plan_inputs_at(reg, crate::registry::reset_all_targets(reg));
+        crate::registry::reset_all_options(reg);
+        if moved_since(reg, before) {
+            PLAN_SETTINGS_GEN.set(PLAN_SETTINGS_GEN.get().wrapping_add(1));
+        }
+    })
+    .unwrap_or_else(|| store_uninitialized("ResetAllOptions"));
 }
 
 /// Scrub a REUSED pooled/retained worker thread's GUC store back to the

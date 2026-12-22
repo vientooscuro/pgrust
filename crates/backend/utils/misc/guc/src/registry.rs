@@ -2410,22 +2410,25 @@ fn pop_var_stack(
     (any_changed, last_source)
 }
 
+// What RESET ALL resets (guc.c:2017-2028).
+fn reset_by_reset_all(gen: &config_generic) -> bool {
+    (gen.context == PGC_SUSET || gen.context == PGC_USERSET)
+        && gen.flags & types_guc::GUC_NO_RESET_ALL == 0
+        && gen.source > PGC_S_OVERRIDE
+}
+
+/// The settings `reset_all_options` would reset now.
+pub(crate) fn reset_all_targets(reg: &GucRegistry) -> impl Iterator<Item = usize> + '_ {
+    core::iter::successors(reg.nondef.first(), |&i| reg.nondef.next_of(i)).filter(|&i| reset_by_reset_all(reg.vars[i].gen()))
+}
+
 // ResetAllOptions (guc.c:2003): walks only guc_nondef_list.
 pub fn reset_all_options(reg: &mut GucRegistry) {
-    use types_guc::GUC_NO_RESET_ALL;
-
     // dlist_foreach_modify: only the visited variable can be unlinked.
     let mut cur = reg.nondef.first();
     while let Some(idx) = cur {
         cur = reg.nondef.next_of(idx);
-        let gen = reg.vars[idx].gen();
-        if gen.context != PGC_SUSET && gen.context != PGC_USERSET {
-            continue;
-        }
-        if gen.flags & GUC_NO_RESET_ALL != 0 {
-            continue;
-        }
-        if gen.source <= PGC_S_OVERRIDE {
+        if !reset_by_reset_all(reg.vars[idx].gen()) {
             continue;
         }
 

@@ -136,6 +136,58 @@ fn plan_settings_memo_equals_a_fresh_walk() {
     guc::store::reset_all_options();
     assert_eq!(fingerprint(), base);
 
+    // a pooler's reset between two requests (SET SESSION AUTHORIZATION DEFAULT; RESET ALL) moves nothing that stands
+    let reset = || {
+        AtStart_GUC();
+        set("session_authorization", None, GUC_ACTION_SET);
+        guc::store::reset_all_options();
+        AtEOXact_GUC(true, 1);
+    };
+    reset();
+    let gen = plan_settings_generation();
+    reset();
+    assert_eq!((fingerprint(), plan_settings_generation()), (base, gen), "nothing to reset");
+    // (the boot value set by the session is reset, and is the same)
+    set("enable_seqscan", Some("on"), GUC_ACTION_SET);
+    set("statement_timeout", Some("30000"), GUC_ACTION_SET);
+    reset();
+    assert_eq!(plan_settings_generation(), gen, "no plan setting had another value");
+    set("work_mem", Some("8192"), GUC_ACTION_SET);
+    let gen = plan_settings_generation();
+    reset();
+    assert_ne!(plan_settings_generation(), gen, "RESET ALL of a changed setting");
+    assert_eq!(fingerprint(), base);
+    // a rolled back RESET ALL brings the session's value back, and moves again
+    set("work_mem", Some("8192"), GUC_ACTION_SET);
+    let changed = fingerprint();
+    AtStart_GUC();
+    guc::store::reset_all_options();
+    assert_eq!(fingerprint(), base);
+    AtEOXact_GUC(false, 1);
+    assert_eq!(fingerprint(), changed);
+    reset();
+    // another identity moves it, at the SET, at its rollback and at the way back
+    for name in ["session_authorization", "role"] {
+        let gen = plan_settings_generation();
+        AtStart_GUC();
+        set(name, Some("alice"), GUC_ACTION_SET);
+        let inside = plan_settings_generation();
+        assert!(inside != gen && fingerprint() != base, "{name}");
+        set(name, Some("alice"), GUC_ACTION_SET);
+        assert_eq!(plan_settings_generation(), inside, "{name} again");
+        AtEOXact_GUC(false, 1);
+        assert!(plan_settings_generation() != inside && fingerprint() == base, "{name} rolled back");
+        set(name, Some("alice"), GUC_ACTION_SET);
+        let inside = plan_settings_generation();
+        set(name, None, GUC_ACTION_SET);
+        assert!(plan_settings_generation() != inside && fingerprint() == base, "{name} DEFAULT");
+    }
+    // the first takes the second along
+    set("role", Some("bob"), GUC_ACTION_SET);
+    let gen = plan_settings_generation();
+    set("session_authorization", None, GUC_ACTION_SET);
+    assert!(plan_settings_generation() != gen && fingerprint() == base, "SET SESSION AUTHORIZATION DEFAULT resets role");
+
     // stacked beside a plan setting, the pop moves it
     AtStart_GUC();
     set("transaction_read_only", Some("on"), GUC_ACTION_SET);
