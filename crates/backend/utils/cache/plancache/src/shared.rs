@@ -673,6 +673,11 @@ impl SharedStatement {
         self.0.plan_bytes
     }
 
+    #[cfg(test)]
+    pub(super) fn own_bytes(&self) -> usize {
+        self.0.bytes
+    }
+
     /// True once per published statement: for the first backend that copies it and asks.
     pub fn first_use(&self) -> bool {
         !self.0.source.used.swap(true, Ordering::Relaxed)
@@ -847,14 +852,20 @@ impl Store {
     }
 
     fn insert(&self, entry: Entry) -> SharedEvent {
+        self.insert_held(entry).map_or_else(|why| why, |_| SharedEvent::Published)
+    }
+
+    fn insert_held(&self, mut entry: Entry) -> Result<SharedStatement, SharedEvent> {
         if entry.bytes + entry.source.bytes > self.budget / 4 {
             let _home = home().enter();
             drop(entry);
-            return SharedEvent::TooLarge;
+            return Err(SharedEvent::TooLarge);
         }
         let hash = entry.hash;
         entry.last_use.store(self.tick(), Ordering::Relaxed);
         let mut displaced = Vec::new();
+        // Freed outside the lock, as the displaced entries.
+        let mut unkept = None;
         let outcome = {
             let _home = home().enter();
             let mut shard = self.shard(hash);
@@ -864,8 +875,15 @@ impl Store {
             });
             if twin {
                 drop(entry);
-                SharedEvent::Duplicate
+                Err(SharedEvent::Duplicate)
             } else {
+                // Another session's first publication of the statement got in since `snapshot` looked for its part.
+                let same_part = |e: &&SharedStatement| {
+                    e.0.same_statement(&entry.env, &entry.sql, &entry.declared) && matches!(e.0.standing(), Standing::Current)
+                };
+                if let Some(part) = group.iter().find(same_part).map(|e| e.0.source.clone()) {
+                    unkept = Some(core::mem::replace(&mut entry.source, part));
+                }
                 // The plan without arguments and the statement without a plan
                 // are one per statement, beside its bindings.
                 let generic = entry.binding.len() == 1;
@@ -878,6 +896,7 @@ impl Store {
                 // The new entry may hold a displaced one's source part: charge it first.
                 self.bytes.fetch_add(entry.charge(group), Ordering::Relaxed);
                 let entry = SharedStatement::new(entry);
+                let held = entry.clone();
                 if !generic && same.len() >= GROUP_MAX {
                     let oldest = same
                         .into_iter()
@@ -890,14 +909,29 @@ impl Store {
                 } else {
                     group.push(entry);
                 }
-                SharedEvent::Published
+                Ok(held)
             }
         };
         drop(displaced);
+        if unkept.is_some() {
+            let _home = home().enter();
+            drop(unkept);
+        }
         if self.bytes.load(Ordering::Relaxed) > self.budget {
             self.evict();
         }
         outcome
+    }
+
+    // `insert` for a function body's statement, whose source then counts with the process.
+    fn insert_function(&self, h: CachedPlanSourceHandle, entry: Entry) -> SharedEvent {
+        match self.insert_held(entry) {
+            Ok(held) => {
+                join(h, &held.0);
+                SharedEvent::Published
+            }
+            Err(why) => why,
+        }
     }
 
     // Until the store fits its budget again: the entries no backend ever
@@ -1375,10 +1409,7 @@ pub fn ShareFunctionPlan(
         return SharedEvent::Off;
     };
     let outcome = match snapshot(store, h, Some(cplan), probe, &[], Some(word)) {
-        Ok(entry) => {
-            join(h, &entry);
-            store.insert(entry)
-        }
+        Ok(entry) => store.insert_function(h, entry),
         Err(why) => why,
     };
     let outcome = if outcome == SharedEvent::Published { SharedEvent::FunctionPublished } else { outcome };
@@ -2039,6 +2070,20 @@ pub(super) mod test_support {
                 Ok(entry) => self.0.insert(entry),
                 Err(why) => why,
             }
+        }
+
+        /// Two sessions that each found no entry for their statement publish their plans, one after the other. Whether the
+        /// two entries hold one source part, whose costs both sessions then count in.
+        pub(crate) fn publish_race(&self, both: [(CachedPlanSourceHandle, CachedPlanHandle); 2], probe: &SharedProbe) -> bool {
+            let entries = both.map(|(h, plan)| snapshot(&self.0, h, Some(plan), probe, &[], Some(0)).unwrap_or_else(|why| panic!("{why:?}")));
+            let (sql, declared) = (entries[0].sql.clone(), entries[0].declared.clone());
+            for (entry, (h, _)) in entries.into_iter().zip(both) {
+                assert_eq!(self.0.insert_function(h, entry), SharedEvent::Published);
+            }
+            let found = self.0.candidates(&probe.env, &sql, &declared);
+            let choice = |h| with_source(h, |src| Arc::as_ptr(&src.choice.as_ref().expect("joined").0));
+            found.len() == 2 && Arc::ptr_eq(&found[0].0.source, &found[1].0.source)
+                && both.iter().all(|&(h, _)| choice(h) == Arc::as_ptr(&found[0].0.source.choice.0))
         }
 
         pub(crate) fn candidates(&self, probe: &SharedProbe, sql: &str, declared: &[Oid]) -> Vec<SharedStatement> {

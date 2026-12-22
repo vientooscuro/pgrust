@@ -2739,3 +2739,24 @@ fn refused_generic_plan_is_given_up_by_who_keeps_being_refused() {
         DropCachedPlan(s);
     }
 }
+
+#[test]
+fn racing_first_publications_share_one_source_part() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let (sql, scope): (_, &[u8]) = ("select body raced", b"fn raced 0");
+    let probe = function_probe(scope);
+    let both = [1, 2].map(|key| {
+        let h = function_source(sql, &[INT4OID], &probe);
+        (h, function_call(h, key))
+    });
+    assert!(store.publish_race(both, &probe));
+    // The part that was not kept is not charged.
+    let entries = store.candidates(&probe, sql, &[INT4OID]);
+    let part = entry_bytes(&entries[0]) - entries[0].own_bytes();
+    assert_eq!(store.bytes(), part + entries.iter().map(SharedStatement::own_bytes).sum::<usize>());
+    drop(entries);
+    for (h, _) in both {
+        DropCachedPlan(h);
+    }
+}
