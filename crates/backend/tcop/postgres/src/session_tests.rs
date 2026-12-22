@@ -1077,6 +1077,31 @@ fn an_execute_is_published_after_its_reply() {
     assert_eq!(made, [of("select $1", "Z12DCZ"), of("select $1", "Z12DCZ"), of("select $1 ", "Z12DCZ12DC12DCZ")]);
 }
 
+// An execution that met a value it rejects is published like a completed one, after its error is out.
+#[test]
+fn an_execute_that_rejects_a_value_is_published_too() {
+    install_generate_series_fixture();
+    let sql = "SELECT * FROM generate_series(1, $1, 0)";
+    let all = frames(&run_session([unnamed_execute(sql, b"1"), sync_msg()].concat()));
+    let err = all.iter().find(|(t, _)| *t == b'E').expect("a zero step is an error");
+    assert_eq!(error_field(&err.1, b'C').as_deref(), Some("22023"));
+    assert_eq!(PUBLICATIONS.with(RefCell::take), [(sql.to_owned(), "Z12EZ".to_owned())]);
+}
+
+#[test]
+fn only_a_values_own_error_leaves_a_plan_worth_sharing() {
+    use types_error::*;
+    let rejects = |level, code| {
+        crate::extended_query::rejects_data(&PgError::new(level, "").with_sqlstate(code))
+    };
+    assert!(rejects(ERROR, ERRCODE_INVALID_DATETIME_FORMAT) && rejects(ERROR, ERRCODE_DIVISION_BY_ZERO));
+    assert!(rejects(ERROR, ERRCODE_CARDINALITY_VIOLATION));
+    assert!(!rejects(FATAL, ERRCODE_DIVISION_BY_ZERO));
+    for code in [ERRCODE_QUERY_CANCELED, ERRCODE_OUT_OF_MEMORY, ERRCODE_T_R_SERIALIZATION_FAILURE, ERRCODE_LOCK_NOT_AVAILABLE, ERRCODE_INTERNAL_ERROR] {
+        assert!(!rejects(ERROR, code), "{code:?}");
+    }
+}
+
 #[test]
 fn a_bind_of_the_unnamed_statement_after_a_simple_query_is_an_error() {
     install_fixtures();

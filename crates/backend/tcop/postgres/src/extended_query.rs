@@ -1523,6 +1523,9 @@ pub fn exec_execute_message<'mcx>(
         ),
     };
     drop(params_cb);
+    if completed.as_ref().is_err_and(|e| rejects_data(e)) {
+        shared::after_execute(shared_source, shared_plan);
+    }
     let completed = completed
         .map_err(|e| nodes_params::params_error_context(e, ctx_name, portal_params))?;
     crate::stmt_trace::probe("e.run");
@@ -1586,6 +1589,14 @@ pub fn exec_execute_message<'mcx>(
 
     debug_query.finish();
     Ok(())
+}
+
+// An error of the values the statement met while it ran: its source and plan
+// are as good as a completed execution's, and the next one meets it again.
+pub(crate) fn rejects_data(e: &types_error::PgError) -> bool {
+    use types_error::{errcode_to_category, ERRCODE_CARDINALITY_VIOLATION, ERRCODE_DATA_EXCEPTION};
+    e.level() == ERROR
+        && [ERRCODE_DATA_EXCEPTION, ERRCODE_CARDINALITY_VIOLATION].contains(&errcode_to_category(e.sqlstate()))
 }
 
 // check_log_statement (postgres.c), PlannedStmt-list flavor; the per-stmt
