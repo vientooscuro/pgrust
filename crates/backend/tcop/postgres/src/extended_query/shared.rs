@@ -211,13 +211,22 @@ pub(super) fn publish() {
     if !plancache::CachedPlanStands(source) {
         return;
     }
-    #[cfg(test)]
-    crate::session_tests::note_publication(plancache::CachedPlanQueryString(source));
     // An XID since the Execute: the transaction may see its own catalog changes.
     if xact::GetTopTransactionIdIfAny() != InvalidTransactionId {
         plancache::NoteSharedStatement(SharedEvent::Transaction);
         return;
     }
+    // Offered once, whatever comes of it.
+    TRACKED.with(|t| {
+        if let Some(e) = t.borrow_mut().iter_mut().find(|e| e.source == source) {
+            if plan_due.is_some() {
+                e.settled = plan_due;
+            }
+            e.source_settled = true;
+        }
+    });
+    #[cfg(test)]
+    crate::session_tests::note_publication(plancache::CachedPlanQueryString(source));
     let shareable = super::repeat::shareable(source);
     let mut published = false;
     if plan_due.is_some() {
@@ -236,14 +245,6 @@ pub(super) fn publish() {
         // A plan for other arguments: the journal's are the latest execution's.
         journal(&probe, source, &declared, args, false);
     }
-    TRACKED.with(|t| {
-        if let Some(e) = t.borrow_mut().iter_mut().find(|e| e.source == source) {
-            if plan_due.is_some() {
-                e.settled = plan_due;
-            }
-            e.source_settled = true;
-        }
-    });
 }
 
 thread_local! {

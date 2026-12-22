@@ -1058,6 +1058,9 @@ thread_local! {
 pub(crate) fn note_publication(sql: &str) {
     let sent = WIRE.with(|w| frames(&w.borrow()).iter().map(|f| f.0 as char).collect());
     PUBLICATIONS.with(|p| p.borrow_mut().push((sql.to_owned(), sent)));
+    if sql.ends_with("-- unpublishable") {
+        std::panic::panic_any(types_error::PgError::error("raised past the reply"));
+    }
 }
 
 fn unnamed_execute(sql: &str, value: &[u8]) -> Vec<u8> {
@@ -1075,6 +1078,18 @@ fn an_execute_is_published_after_its_reply() {
     let of = |sql: &str, sent: &str| (sql.to_owned(), sent.to_owned());
     // the pipeline's first reply waits in the send buffer for the Sync
     assert_eq!(made, [of("select $1", "Z12DCZ"), of("select $1", "Z12DCZ"), of("select $1 ", "Z12DCZ12DC12DCZ")]);
+}
+
+// An error raised while the copies are made, after the ReadyForQuery, is no reply of the server's: the next statement's
+// frames follow as if nothing happened, and the session does not try the statement again.
+#[test]
+fn an_error_of_the_publication_never_reaches_the_client() {
+    install_fixtures();
+    let sql = "select $1 -- unpublishable";
+    let twice = [unnamed_execute(sql, b"42"), sync_msg(), bind_msg("", "", &[b"42"]), execute_msg("", 0), sync_msg()].concat();
+    let sent: String = frames(&run_session(twice)).iter().map(|f| f.0 as char).collect();
+    assert_eq!(sent, "Z12DCZ2DCZ");
+    assert_eq!(PUBLICATIONS.with(RefCell::take).len(), 1);
 }
 
 // An execution that met a value it rejects is published like a completed one, after its error is out.

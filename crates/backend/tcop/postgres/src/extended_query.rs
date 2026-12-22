@@ -59,9 +59,15 @@ pub(crate) fn forget_unnamed_stmt() {
     UNNAMED_STMT_PSRC.with(|c| c.set(None));
 }
 
-/// Publish what the last Execute offered to the other backends (`shared::after_execute`).
+/// Publish what the last Execute offered to the other backends (`shared::after_execute`). The reply is out: an error
+/// here is no statement's, so it ends the publication and is only logged, never sent.
 pub(crate) fn publish_offer() {
-    shared::publish();
+    if let Err(e) = crate::main_loop::statement_boundary(|| {
+        shared::publish();
+        Ok(())
+    }) {
+        eprintln!("LOG:  shared statements: publication abandoned: {}", e.message());
+    }
 }
 
 pub(crate) fn trim_unnamed_plans() {
