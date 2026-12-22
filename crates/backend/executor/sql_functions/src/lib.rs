@@ -570,10 +570,9 @@ pub fn fmgr_sql(
     let result_mcx = fcinfo.result_mcx();
     let guard = flinfo.fn_extra_mut::<SqlFcacheGuard>().expect("set above");
     let frame = guard.0.with(|s| s.frame.clone());
-    let _errctx = {
-        let frame = frame.clone();
-        ContextFrame::push(move |e| exec_error_callback(e, &frame))
-    };
+    let mut on_report = |e: &mut PgError| exec_error_callback(e, &frame);
+    // SAFETY: the guard is declared after the closure it names and dropped before it, on every path.
+    let _errctx = ContextFrame(unsafe { elog::push_context_frame_borrowed(&mut on_report, true) });
     let run = guard.0.with_mut_mcx(|mcx, state| {
         state.active = true;
         state.random_access = random_access;
