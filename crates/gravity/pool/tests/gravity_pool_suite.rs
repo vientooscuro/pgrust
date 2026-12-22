@@ -23,5 +23,7 @@ mod t_d4246_transaction_xmin;
 mod t_maps_temp_road;
 #[path = "registered.rs"]
 mod t_registered;
+#[path = "sxact_hold.rs"]
+mod t_sxact_hold;
 #[path = "whole_part_claims.rs"]
 mod t_whole_part_claims;

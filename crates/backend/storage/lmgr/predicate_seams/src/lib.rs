@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::marker::PhantomData;
+
 use types_core::TransactionId;
 use types_error::PgResult;
 use types_rel::RelationData;
@@ -135,7 +138,34 @@ impl SharedRead {
     }
 }
 
+thread_local! {
+    static SXACT_HOLDS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Held by the leader of a section from before it shares its sxact until its
+/// last claim ended: noticing RO_SAFE meanwhile must not free the sxact.
+pub struct SxactHold(PhantomData<*const ()>);
+
+impl SxactHold {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> SxactHold {
+        SXACT_HOLDS.with(|c| c.set(c.get() + 1));
+        SxactHold(PhantomData)
+    }
+}
+
+impl Drop for SxactHold {
+    fn drop(&mut self) {
+        SXACT_HOLDS.with(|c| c.set(c.get() - 1));
+    }
+}
+
+pub fn sxact_held() -> bool {
+    SXACT_HOLDS.with(|c| c.get()) != 0
+}
+
 seam_core::seam!(
+    // Withheld unless the caller has an SxactHold.
     pub fn share_serializable_read() -> SharedRead
 );
 

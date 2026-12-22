@@ -789,7 +789,7 @@ backend/storage/lmgr/predicate/src/engine.rs	MY_SERIALIZABLE_XACT	non-session
 backend/storage/lmgr/predicate/src/engine.rs	MY_XACT_DID_WRITE	non-session
 backend/storage/lmgr/predicate/src/engine.rs	SAVED_SERIALIZABLE_XACT	non-session
 backend/storage/lmgr/predicate/src/engine.rs	SHARED_READ	non-session
-backend/storage/lmgr/predicate/src/engine.rs	SXACT_SHARED	non-session
+backend/storage/lmgr/predicate_seams/src/lib.rs	SXACT_HOLDS	non-session
 backend/storage/lmgr/s_lock/src/lib.rs	SPINS_PER_DELAY	non-session
 backend/storage/smgr/smgr/src/lib.rs	CACHE	non-session
 backend/storage/sync/sync/src/lib.rs	CHECKPOINT_CYCLE_CTR	non-session

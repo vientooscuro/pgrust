@@ -32,7 +32,7 @@ use types_hash::hsearch::{
     HASHCTL, HASH_BLOBS, HASH_ELEM, HASH_ENTER, HASH_ENTER_NULL, HASH_FIND, HASH_FIXED_SIZE,
     HASH_FUNCTION, HASH_PARTITION, HASH_REMOVE, HASH_SEQ_STATUS, HTAB,
 };
-use predicate_seams::SharedRead;
+use predicate_seams::{sxact_held, SharedRead};
 use types_snapshot::{IsMVCCSnapshot, SnapshotData};
 use types_storage::storage::{
     LOG2_NUM_PREDICATELOCK_PARTITIONS, NUM_PREDICATELOCK_PARTITIONS,
@@ -54,9 +54,6 @@ thread_local! {
     static SAVED_SERIALIZABLE_XACT: Cell<*mut SERIALIZABLEXACT> = const { Cell::new(ptr::null_mut()) };
     static MY_XACT_DID_WRITE: Cell<bool> = const { Cell::new(false) };
     static LOCAL_PREDICATE_LOCK_HASH: Cell<*mut HTAB> = const { Cell::new(ptr::null_mut()) };
-    // Pool claims were handed MySerializableXact in this transaction: a noticed
-    // RO_SAFE must not free it before the transaction ends.
-    static SXACT_SHARED: Cell<bool> = const { Cell::new(false) };
     // On a pool thread, the running claim's leader's transaction. Never in
     // MY_SERIALIZABLE_XACT, whose holder may release it.
     static SHARED_READ: Cell<Option<SharedRead>> = const { Cell::new(None) };
@@ -267,7 +264,7 @@ unsafe fn SerializationNeededForRead(
         return Ok(false);
     }
     if SxactIsROSafe(MySerializableXact()) {
-        if !SXACT_SHARED.with(|c| c.get()) {
+        if !sxact_held() {
             ReleasePredicateLocks(false, true)?;
         }
         return Ok(false);
@@ -765,11 +762,15 @@ pub fn ShareSerializableRead() -> SharedRead {
     if let Some(s) = SHARED_READ.with(|c| c.get()) {
         return s;
     }
-    let sxact = MySerializableXact() as usize;
-    if sxact == 0 {
+    let sxact = MySerializableXact();
+    // SAFETY: our own sxact.
+    if sxact == InvalidSerializableXact || unsafe { SxactIsROSafe(sxact) } {
+        return SharedRead { sxact: 0, snapshot: 0 };
+    }
+    let sxact = sxact as usize;
+    if !sxact_held() {
         return SharedRead { sxact, snapshot: 0 };
     }
-    SXACT_SHARED.with(|c| c.set(true));
     // Registered as FirstXactSnapshot, so its address holds past this handle.
     let snapshot = snapmgr::GetTransactionSnapshot()
         .map_or(0, |s| &*s as *const SnapshotData<'static> as usize);
@@ -790,8 +791,7 @@ pub fn SharedConflictOutNeeded() -> PgResult<bool> {
     if shared.snapshot == 0 {
         return Err(unshared_read());
     }
-    // SAFETY: the leader's sxact stays allocated until its transaction ends,
-    // which waits for its claims; flags are read unlocked, as in C.
+    // SAFETY: the leader holds its sxact (SxactHold) until its claims end; flags are read unlocked, as in C.
     unsafe {
         if SxactIsROSafe(sxact) {
             return Ok(false);
@@ -1998,7 +1998,6 @@ pub fn ReleasePredicateLocks(mut isCommit: bool, isReadOnlySafe: bool) -> PgResu
 
 fn ReleasePredicateLocksLocal() {
     set_MySerializableXact(InvalidSerializableXact);
-    SXACT_SHARED.with(|c| c.set(false));
     set_MyXactDidWrite(false);
     let h = LocalPredicateLockHash();
     if !h.is_null() {

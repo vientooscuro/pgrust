@@ -668,6 +668,8 @@ impl RuntimePool {
         // skewsplit (D3320): a running claim may be cut for an idle worker where the cursor allows it (never in a led section:
         // its claims are emitted in claim order); a half must clear the runtime's photo-finish floor
         let board = (lead.is_none() && width >= 2 && claims.split_running()).then(|| gravity_driver::claimcut::Board::new(runtime::DEFAULT_T_MIN_NS));
+        // before the capture shares the leader's sxact; dropped after `quiesce`, whose drop waits for the claims
+        let _sxact = predicate_seams::SxactHold::new();
         let work = Arc::new(Work { // alloc: Exec
             job: raw::erase_job(job),
             claims: raw::erase_claims(claims),

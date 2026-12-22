@@ -483,6 +483,32 @@ fn an_unshared_pool_read_raises() {
     predicate_seams::enter_shared_read::call(None);
 }
 
+// A READ ONLY transaction found safe gives its sxact and predicate locks back
+// at its next read, but not under a section its claims read it in; a capture
+// outside one, or of a safe sxact, shares nothing.
+#[test]
+fn a_safe_sxact_goes_back_after_its_section() {
+    become_backend();
+    let (_gate, xmin) = exclusive();
+    let snap = mvcc_snapshot();
+    let ctx = mcx::MemoryContext::new("predicate test relation");
+    let rel = table_relation(ctx.mcx(), REL_A);
+    crate::engine::test_acquire_sxact(xmin).unwrap();
+    predicate_seams::predicate_lock_relation::call(&rel, &snap).unwrap();
+    let sxact = crate::engine::test_my_sxact();
+    let share = predicate_seams::share_serializable_read::call;
+    assert_eq!(share(), predicate_seams::SharedRead { sxact: sxact as usize, snapshot: 0 });
+
+    let hold = predicate_seams::SxactHold::new();
+    unsafe { (*sxact).flags |= SXACT_FLAG_RO_SAFE };
+    assert_eq!(share(), predicate_seams::SharedRead { sxact: 0, snapshot: 0 }, "safe");
+    predicate_seams::predicate_lock_relation::call(&rel, &snap).unwrap();
+    assert_eq!(crate::engine::test_my_sxact(), sxact, "a claim may still read it");
+    drop(hold);
+    predicate_seams::predicate_lock_relation::call(&rel, &snap).unwrap();
+    assert!(crate::engine::test_my_sxact().is_null(), "released at the next read");
+}
+
 // Tuple-lock promotion: more than max_predicate_locks_per_page tuple locks on
 // one page promote to a page lock; a subsequent write to another tuple on the
 // page still sees the conflict.
