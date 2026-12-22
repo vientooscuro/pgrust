@@ -121,6 +121,8 @@ struct CachedPlanSource {
     share: Option<Box<shared::Env>>,
     // The publisher's word such a statement was adopted or linked with (`SharedStatement::word`).
     share_word: u32,
+    // What the custom and generic plans of that statement cost the process so far.
+    choice: Option<shared::Choice>,
     generation: i32,
     generic_cost: f64,
     total_custom_cost: f64,
@@ -141,8 +143,8 @@ struct CachedPlan {
     admitting_for: Option<CachedPlanHandle>,
     // Only a generic plan checked against its first custom index lookup.
     function_lookup: bool,
-    // The settings the planner ran under (`guc::store::plan_settings_fingerprint`):
-    // an admission's plan, or a plan built inside one, is built under others.
+    // The settings the plan was asked for under (`guc::store::plan_settings_fingerprint`):
+    // a plan built inside an admission's planning is asked for under others than the session's.
     settings: u64,
     // The planner inlined a function body with a constant whose input may
     // read the session (`shared::NoteInlinedFunctionBody`).
@@ -618,6 +620,7 @@ fn create_cached_plan_flags(
         lazy: None,
         share: None,
         share_word: 0,
+        choice: None,
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
@@ -1093,13 +1096,17 @@ fn get_cached_plan(
             let built = build_generic_plan(h, queryEnv)?;
             ReleaseGenericPlan(h);
             with_cache(|pc| {
-                let cost = cached_plan_cost(plan_mut(pc, built).stmt_list, false);
                 let p = plan_mut(pc, built);
+                let cost = cached_plan_cost(p.stmt_list, false);
+                let generic = shared::Generic::of(p);
                 p.refcount += 1;
                 p.is_saved = is_saved;
                 let src = source_mut(pc, h);
                 src.gplan = Some(built);
                 src.generic_cost = cost;
+                if let Some(choice) = &src.choice {
+                    choice.note_generic(generic);
+                }
             });
             plan = Some(built);
             // A losing generic plan is kept but not executed.
@@ -1114,6 +1121,9 @@ fn get_cached_plan(
             let src = source_mut(pc, h);
             src.total_custom_cost += cost;
             src.num_custom_plans += 1;
+            if let Some(choice) = &src.choice {
+                choice.note_custom(cost);
+            }
         });
         plan = Some(built);
     }
@@ -1155,6 +1165,7 @@ pub fn GetAlternativePlan(
     // again on every call. Never put it into an unbound source slot.
     let replaces = replaces.or_else(|| unnamed::matching_plan(h, bound));
     // Planner settings must not leak into execution, including nested SQL calls.
+    let asked_under = guc::store::plan_settings_fingerprint();
     let nest = guc::NewGUCNestLevel();
     let planned = (|| {
         for &name in disabled {
@@ -1172,8 +1183,21 @@ pub fn GetAlternativePlan(
         let p = plan_mut(pc, handle);
         p.refcount += 1;
         p.is_saved = saved;
+        // What a session under these settings runs in the refused plan's place, so another one may copy it.
+        p.settings = asked_under;
     });
     Ok(AlternativePlan { handle, replaces })
+}
+
+/// No program takes the source's plan without arguments: the plans with them are the choice from now on, here and in
+/// the other backends.
+pub fn RefuseGenericPlan(h: CachedPlanSourceHandle) {
+    with_source(h, |src| {
+        src.generic_cost = f64::INFINITY;
+        if let Some(choice) = &src.choice {
+            choice.note_generic(shared::Generic::REFUSED);
+        }
+    });
 }
 
 impl AlternativePlan {
@@ -1205,6 +1229,7 @@ impl AlternativePlan {
                 return false;
             }
             let cost = cached_plan_cost(p.stmt_list, false);
+            let generic = shared::Generic::of(p);
             let src = source_mut(pc, h);
             if !src.is_valid || src.gplan != Some(old) {
                 return false;
@@ -1212,6 +1237,9 @@ impl AlternativePlan {
             src.gplan = Some(self.handle);
             if src.binding.is_none() {
                 src.generic_cost = cost;
+                if let Some(choice) = &src.choice {
+                    choice.note_generic(generic);
+                }
             }
             plan_mut(pc, self.handle).refcount += 1;
             true
@@ -1298,6 +1326,8 @@ fn RevalidateCachedQuery(
         src.relation_oids = &[];
         src.inval_items = &[];
         src.search_path = None;
+        // The costs were those of plans under the catalog and the statistics of before.
+        drop(src.choice.take());
         let old_qctx = core::mem::replace(&mut src.query_ctx, core::ptr::null_mut());
         let mut ctxs = Vec::new();
         if !old_qctx.is_null() {
@@ -1753,6 +1783,9 @@ fn copy_query_in(mcx: Mcx<'static>, q: &Query<'static>) -> PgResult<Query<'stati
     copyfuncs::copy_query(mcx, q)
 }
 
+// How many custom plans' costs the generic plan's is compared with (plancache.c choose_custom_plan).
+const CUSTOM_PLANS: i64 = 5;
+
 fn choose_custom_plan(h: CachedPlanSourceHandle, boundParams: ParamListHandle, spi_cursor: bool) -> bool {
     if with_source(h, |src| src.is_oneshot) {
         return true;
@@ -1777,7 +1810,11 @@ fn choose_custom_plan(h: CachedPlanSourceHandle, boundParams: ParamListHandle, s
         if src.cursor_options & CURSOR_OPT_CUSTOM_PLAN != 0 {
             return true;
         }
-        if src.num_custom_plans < 5 {
+        if src.num_custom_plans < CUSTOM_PLANS {
+            // The custom plans this session would build first, the process has built: their costs decide now.
+            if let Some(generic) = src.choice.as_ref().and_then(shared::Choice::prefers_generic) {
+                return !generic;
+            }
             // A saved PL array expression with only one possible scan
             // cannot amortize five rounds of parameter specialization.
             // This is below both the explicit GUC and cursor overrides.

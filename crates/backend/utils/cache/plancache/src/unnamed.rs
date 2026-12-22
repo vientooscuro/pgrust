@@ -274,11 +274,15 @@ fn try_lookup(h: CachedPlanSourceHandle, previous: Lookup) -> PgResult<Option<Ca
         // An inlined body's literal is read again by each plan PostgreSQL builds for these calls.
         let same = !p.inlined_literal && shape.is_some_and(|q| q.path == previous.path && q.rows == previous.rows);
         let cost = cached_plan_cost(p.stmt_list, false);
+        let generic = shared::Generic::of(p);
         let s = source_mut(pc, h);
         let cheap = cost >= 0.0 && cost < s.total_custom_cost;
         if !same || !cheap || !can_probe(s) || s.gplan.is_some() { return false; }
         s.gplan = Some(trial);
         s.generic_cost = cost;
+        if let Some(choice) = &s.choice {
+            choice.note_generic(generic);
+        }
         s.num_generic_plans += 1;
         let p = plan_mut(pc, trial);
         p.refcount += 1; // The source owns the second pin.
@@ -310,7 +314,7 @@ pub fn GetFunctionPlan(
     if !params.is_null()
         && guc_tables::vars::plan_cache_mode.read() == guc_tables::consts::PLAN_CACHE_MODE_AUTO
         && with_source(h, |s| {
-            s.is_saved && s.is_valid && (s.num_custom_plans < 5 || s.binding.is_some())
+            s.is_saved && s.is_valid && (s.num_custom_plans < CUSTOM_PLANS || s.binding.is_some())
                 && matches!(shared::peek(s), [q] if q.commandType == CmdType::CMD_SELECT && q.canSetTag
                     && q.utilityStmt.is_none() && !q.hasModifyingCTE && !q.hasForUpdate
                     && q.rowMarks.is_nil() && !q.hasRowSecurity)
@@ -358,6 +362,16 @@ fn bound_plan(
     // specialization or pay to serialize values for a generic plan.
     let custom = choose_custom_plan(h, params, false);
     if !custom && with_source(h, |s| s.binding.is_none()) {
+        // Another backend's plan for these very arguments is ready too, and at least as good as the one without them.
+        if function && with_source(h, |s| s.gplan.is_none()) {
+            if let Some(key) = binding(params) {
+                RevalidateCachedQuery(h, QueryEnvHandle::NULL, true)?;
+                if let Some(plan) = shared::published_plan(h, Some(&key))? {
+                    keep_bound(h, plan, key, false);
+                    return Ok((plan, false));
+                }
+            }
+        }
         return normal_plan();
     }
     let matched = with_source(h, |s| s.binding.as_ref().is_some_and(|key| is_binding(params, key)));
@@ -410,6 +424,9 @@ fn keep_bound(h: CachedPlanSourceHandle, plan: CachedPlanHandle, key: Vec<u8>, b
         if built || src.num_custom_plans == 0 {
             src.total_custom_cost += cost;
             src.num_custom_plans += 1;
+        }
+        if let (true, Some(choice)) = (built, &src.choice) {
+            choice.note_custom(cost);
         }
     });
 }

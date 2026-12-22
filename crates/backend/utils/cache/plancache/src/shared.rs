@@ -377,6 +377,122 @@ fn group_hash(env: &Env, sql: &str, declared: &[Oid]) -> u64 {
     h.finish()
 }
 
+// The two sides of plancache.c's choice between custom and generic plans, summed over the backends that planned one
+// statement of a function body under the same generations. A new session then chooses as one that has built its five
+// custom plans does. Costs only: whatever is chosen is checked and locked as ever.
+struct Costs {
+    customs: AtomicU64,
+    // The sum of their costs, as f64 bits.
+    total: AtomicU64,
+    // As f64 bits, NaN before a generic plan is built.
+    generic: AtomicU64,
+    // The generic plan costs less than making any custom one ready.
+    cheap: AtomicBool,
+    // It holds what an inlined body's literal read from its session: PostgreSQL's first five calls each read that anew.
+    private: AtomicBool,
+}
+
+// What a plan without arguments says for itself.
+#[derive(Clone, Copy)]
+pub(super) struct Generic {
+    cost: f64,
+    cheap: bool,
+    private: bool,
+}
+
+impl Generic {
+    pub(super) const REFUSED: Generic = Generic { cost: f64::INFINITY, cheap: false, private: false };
+
+    fn of_stmts(stmts: &[PlannedStmt<'_>], private: bool) -> Generic {
+        let cost = cached_plan_cost(stmts, false);
+        let planning = cached_plan_cost(stmts, true) - cost;
+        Generic { cost, cheap: cost < READY_FACTOR * planning, private }
+    }
+
+    pub(super) fn of(plan: &CachedPlan) -> Generic {
+        Generic::of_stmts(plan.stmt_list, plan.inlined_literal)
+    }
+}
+
+// plancache.c charges a custom plan its planning only. Here it is also lowered to a program and compiled: a plan of 75
+// relations took 11 ms to make ready (190 units by plancache.c) and ran, at 350 units, in half a millisecond.
+const READY_FACTOR: f64 = 10.0;
+
+pub(super) struct Choice(core::mem::ManuallyDrop<Arc<Costs>>);
+
+impl Choice {
+    fn new() -> Choice {
+        let _home = home().enter();
+        Choice(core::mem::ManuallyDrop::new(Arc::new(Costs {
+            customs: AtomicU64::new(0),
+            total: AtomicU64::new(0f64.to_bits()),
+            generic: AtomicU64::new(f64::NAN.to_bits()),
+            cheap: AtomicBool::new(false),
+            private: AtomicBool::new(false),
+        })))
+    }
+
+    fn note_customs(&self, n: u64, cost: f64) {
+        let add = |bits| Some((f64::from_bits(bits) + cost).to_bits());
+        let _ = self.0.total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
+        self.0.customs.fetch_add(n, Ordering::Release);
+    }
+
+    pub(super) fn note_custom(&self, cost: f64) {
+        self.note_customs(1, cost);
+    }
+
+    pub(super) fn note_generic(&self, generic: Generic) {
+        self.0.generic.store(generic.cost.to_bits(), Ordering::Relaxed);
+        self.0.cheap.store(generic.cheap, Ordering::Relaxed);
+        self.0.private.store(generic.private, Ordering::Relaxed);
+    }
+
+    /// None while the process has built too few custom plans to say, or when each session is to count its own. An unknown generic cost is for the plan's
+    /// builder to learn, as in plancache.c.
+    pub(super) fn prefers_generic(&self) -> Option<bool> {
+        if self.0.private.load(Ordering::Relaxed) {
+            return None;
+        }
+        let n = self.0.customs.load(Ordering::Acquire);
+        if n < CUSTOM_PLANS as u64 {
+            return self.0.cheap.load(Ordering::Relaxed).then_some(true);
+        }
+        let generic = f64::from_bits(self.0.generic.load(Ordering::Relaxed));
+        Some(generic.is_nan() || generic < f64::from_bits(self.0.total.load(Ordering::Relaxed)) / n as f64)
+    }
+}
+
+impl Clone for Choice {
+    fn clone(&self) -> Choice {
+        Choice(core::mem::ManuallyDrop::new(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for Choice {
+    fn drop(&mut self) {
+        let _home = home().enter();
+        // SAFETY: dropped once, here.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
+// The source of the entry's statement counts with the process from here on, what it planned so far included.
+fn join(h: CachedPlanSourceHandle, e: &Entry) {
+    with_source(h, |src| {
+        let choice = &e.source.choice;
+        if *e.binding == GENERIC {
+            choice.note_generic(Generic::of_stmts(e.stmts, false));
+        }
+        if src.choice.is_none() {
+            if src.num_custom_plans > 0 {
+                choice.note_customs(src.num_custom_plans as u64, src.total_custom_cost);
+            }
+            src.choice = Some(choice.clone());
+        }
+    });
+}
+
 // The parsed and analyzed statement. Entries of one statement that differ
 // only in their arguments hold it together.
 struct SourcePart {
@@ -397,6 +513,8 @@ struct SourcePart {
     bytes: usize,
     // A reader has told the journal of the statement's use (`SharedStatement::first_use`).
     used: AtomicBool,
+    // Used for a function body's statement only.
+    choice: Choice,
     raw: &'static RawStmt<'static>,
     queries: &'static [Query<'static>],
     // Holds the two trees above. Taken only by the drop.
@@ -915,7 +1033,7 @@ fn pick(
         let plan = plan_opt(pc, cplan).ok_or(Ineligible)?;
         // A function's plan may have been built while a statement that calls
         // it was planned for an admission, under that planning's settings:
-        // a plan of this statement, but not the one this environment's planner returns.
+        // a plan of this statement, but not the one this environment runs.
         if !plan.is_valid || !plan.is_saved || plan.depends_on_role
             || (!generic && plan.function_lookup)
             || (function && plan.settings != probe.env.settings) || plan.inlined_literal
@@ -1021,6 +1139,7 @@ fn new_source_part(p: &Picked, word: u32) -> PgResult<(SourcePart, [usize; 2])> 
     let bytes = root.allocated()
         + SendRoot::HEADER_BYTES as usize
         + core::mem::size_of::<SourcePart>()
+        + core::mem::size_of::<Costs>()
         + core::mem::size_of_val(p.param_types)
         + core::mem::size_of_val(p.relation_oids)
         + core::mem::size_of_val(p.inval_items)
@@ -1039,6 +1158,7 @@ fn new_source_part(p: &Picked, word: u32) -> PgResult<(SourcePart, [usize; 2])> 
         query_bytes: used.saturating_sub(raw_bytes),
         bytes,
         used: AtomicBool::new(false),
+        choice: Choice::new(),
         raw,
         queries,
         root: Some(root),
@@ -1210,7 +1330,10 @@ pub fn ShareFunctionPlan(
         return SharedEvent::Off;
     };
     let outcome = match snapshot(store, h, Some(cplan), probe, &[], Some(word)) {
-        Ok(entry) => store.insert(entry),
+        Ok(entry) => {
+            join(h, &entry);
+            store.insert(entry)
+        }
         Err(why) => why,
     };
     let outcome = if outcome == SharedEvent::Published { SharedEvent::FunctionPublished } else { outcome };
@@ -1527,6 +1650,7 @@ pub(super) fn readopt(h: CachedPlanSourceHandle) -> PgResult<bool> {
         src.rewrite_role_id = miscinit::GetUserId();
         src.rewrite_row_security = guc_tables::backing::row_security();
         src.share = Some(Box::new(probe.env.clone()));
+        src.choice = Some(e.source.choice.clone());
         src.is_valid = true;
         if !old_ctx.is_null() && src.live_plans > 0 {
             src.pending_query_ctxs.push((src.generation, core::mem::replace(&mut old_ctx, core::ptr::null_mut())));
@@ -1613,6 +1737,7 @@ pub fn AdoptCachedPlan(
         lazy: Some(shared.clone()),
         share: None,
         share_word: 0,
+        choice: e.env.of_function().then(|| e.source.choice.clone()),
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
@@ -1821,6 +1946,7 @@ pub(super) fn published_plan(
         return Ok(None);
     }
     let plan = register_plan(h, pin.clone(), stmt_list);
+    join(h, e);
     e.adopted.store(true, Ordering::Relaxed);
     note(SharedEvent::FunctionPlanHit);
     Ok(Some(plan))

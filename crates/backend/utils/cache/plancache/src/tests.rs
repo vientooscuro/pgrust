@@ -2114,9 +2114,9 @@ fn function_body_bound_plan_and_lookup_trial_are_copied() {
     });
     assert_eq!(PLANNER_CALLS.with(Cell::get), planned, "the first call's plan is the one bound to 1");
     assert_eq!(CachedPlanCounts(h), (0, 1));
-    // A changed argument: the trial plan without arguments is the published one.
+    // A changed argument: the published plan without arguments, known to cost less than making another one ready.
     let next = lookup_call(h, 2, 1);
-    assert_eq!(next, (next.0, true, true));
+    assert_eq!(next, (next.0, false, true));
     assert_eq!(PLANNER_CALLS.with(Cell::get), planned, "nothing was planned here");
     assert_eq!(lookup_call(h, 3, 1), next);
     DropCachedPlan(h);
@@ -2127,6 +2127,8 @@ fn function_body_keeps_its_generic_plan_beside_two_bindings() {
     let _serial = shared_setup();
     let (sql, scope): (_, &[u8]) = ("select body bindings", b"fn bindings 0");
     let probe = function_probe(scope);
+    // Too dear a generic plan to be taken untried.
+    PLANNER_COST.with(|c| c.set(1000.0));
     let h = function_source(sql, &[INT4OID], &probe);
     let generic = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
     assert_eq!(ShareFunctionPlan(h, generic, &probe, 0), SharedEvent::FunctionPublished);
@@ -2387,6 +2389,7 @@ fn function_body_is_copied_again_after_discard_all() {
     PlanCacheRelCallback(datum::Datum::from_oid(types_core::InvalidOid), TEST_RELID);
     function_call(h, 1);
     assert_eq!(calls(), (before.0 + 1, before.1 + 2));
+    assert!(with_source(h, |s| s.choice.is_none()), "nor do the costs of before count");
     DropCachedPlan(h);
 }
 
@@ -2424,5 +2427,146 @@ fn function_body_that_may_not_be_copied_is_analyzed_after_discard_all() {
     DiscardPlans();
     function_call(h, 1);
     assert_eq!(calls().0, before.0 + 2, "another result shape is for the reanalysis to judge");
+    DropCachedPlan(h);
+}
+
+#[test]
+fn custom_plan_costs_of_every_backend_choose_the_generic_plan() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body chosen", b"fn chosen 0");
+    // Three plans there and two here: the sixth call, here, takes the generic plan.
+    publish_calls(sql, scope, 1..4);
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    for key in [11, 12] {
+        let plan = function_call(h, key);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(true), "{key}");
+    }
+    let plan = function_call(h, 13);
+    assert_eq!(CachedPlanSlotBound(h, plan), Some(false));
+    assert_eq!(CachedPlanCounts(h), (1, 2));
+    // A new session starts with it.
+    let probe = function_probe(scope);
+    let plan = with_int_param(14, |params| GetFunctionPlan(h, params).unwrap());
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    let planned = calls();
+    let (fresh, _) = adopt_function(&probe, sql, &[INT4OID]);
+    let plan = function_call(fresh, 21);
+    assert_eq!(CachedPlanSlotBound(fresh, plan), Some(false));
+    assert_eq!(calls(), planned);
+    // plan_cache_mode outranks what the process knows.
+    guc_tables::vars::plan_cache_mode.write(guc_tables::consts::PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN);
+    function_call(fresh, 22);
+    guc_tables::vars::plan_cache_mode.write(guc_tables::consts::PLAN_CACHE_MODE_AUTO);
+    assert_eq!(calls(), (planned.0, planned.1 + 1));
+    DropCachedPlan(fresh);
+    DropCachedPlan(h);
+
+    // A generic plan that costs more than the custom ones is built once in the process, not once per session.
+    let (sql, scope): (_, &[u8]) = ("select body custom", b"fn custom 0");
+    publish_calls(sql, scope, 1..6);
+    PLANNER_COST.with(|c| c.set(1e9));
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let planned = calls();
+    function_call(h, 31);
+    PLANNER_COST.with(|c| c.set(1.0));
+    assert_eq!(calls().1 - planned.1, 2, "the generic plan, then the custom one");
+    let (fresh, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let planned = calls();
+    let plan = function_call(fresh, 32);
+    assert_eq!(CachedPlanSlotBound(fresh, plan), Some(true));
+    assert_eq!(calls().1 - planned.1, 1);
+    DropCachedPlan(fresh);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn cheap_published_generic_plan_is_taken_before_any_custom_one() {
+    let _serial = shared_setup();
+    let publish = |sql: &'static str, scope: &'static [u8], cost: f64| {
+        std::thread::spawn(move || {
+            install();
+            InitPlanCache().unwrap();
+            push_snapshot();
+            PLANNER_COST.with(|c| c.set(cost));
+            let probe = function_probe(scope);
+            let h = function_source(sql, &[INT4OID], &probe);
+            let bound = with_int_param(1, |params| GetFunctionPlan(h, params).unwrap());
+            assert_eq!(ShareFunctionPlan(h, bound, &probe, 0), SharedEvent::FunctionPublished);
+            ReleaseCachedPlan(bound);
+            let generic = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+            assert_eq!(ShareFunctionPlan(h, generic, &probe, 0), SharedEvent::FunctionPublished);
+            ReleaseCachedPlan(generic);
+            DropCachedPlan(h);
+        })
+        .join()
+        .unwrap();
+    };
+    for (sql, scope, cost, cheap) in [
+        ("select body cheap", &b"fn cheap 0"[..], 1.0, true),
+        ("select body dear", &b"fn dear 0"[..], 1000.0, false),
+    ] {
+        publish(sql, scope, cost);
+        let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+        let planned = calls();
+        // The plan for these very arguments goes first.
+        let plan = function_call(h, 1);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(true));
+        assert_eq!(calls(), planned);
+        let plan = function_call(h, 2);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(!cheap), "{sql}");
+        assert_eq!(calls().1 - planned.1, usize::from(!cheap));
+        // No program takes it: every session goes back to plans with arguments.
+        RefuseGenericPlan(h);
+        let plan = function_call(h, 3);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(true), "{sql}");
+        DropCachedPlan(h);
+    }
+}
+
+// The plan a session runs in place of one no program takes is another session's to copy, unless it was asked for
+// under the settings of a planning in progress.
+#[test]
+fn alternative_of_a_refused_generic_plan_is_published() {
+    let _serial = shared_setup();
+    for (n, own) in [true, false].into_iter().enumerate() {
+        let scope: &'static [u8] = Box::leak(format!("fn alternative {n}").into_bytes().into_boxed_slice());
+        let sql: &'static str = Box::leak(format!("select body alternative {n}").into_boxed_str());
+        let probe = function_probe(scope);
+        let h = function_source(sql, &[INT4OID], &probe);
+        let refused = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+        let candidate = GetAlternativePlan(h, ParamListHandle::NULL, Some(refused), &[]).unwrap();
+        let plan = candidate.handle;
+        if !own {
+            with_plan(plan, |p| p.settings ^= 1);
+        }
+        ReleaseCachedPlan(refused);
+        candidate.admitted();
+        let outcome = ShareFunctionPlan(h, plan, &probe, 0);
+        assert_eq!(outcome == SharedEvent::FunctionPublished, own, "{outcome:?}");
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    }
+}
+
+// 'now' of an inlined body: PostgreSQL reads it anew in each of a session's first five plans, whatever other sessions planned.
+#[test]
+fn inlined_session_literal_keeps_each_session_to_its_own_count() {
+    use types_core::DATEOID;
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body counts alone", b"fn counts alone 0");
+    publish_calls(sql, scope, 1..6);
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    PLANNER_INLINES.set(Some(("today", DATEOID)));
+    let before = calls();
+    for key in 11..16 {
+        let plan = with_int_param(key, |params| GetFunctionPlan(h, params).unwrap());
+        assert_ne!(CachedPlanSlotBound(h, plan), Some(false), "{key}");
+        ReleaseCachedPlan(plan);
+    }
+    assert_eq!(calls().1 - before.1, 6, "the generic plan was built once, to be told apart, and five custom ones");
+    let plan = function_call(h, 16);
+    assert_eq!(CachedPlanSlotBound(h, plan), Some(false), "the sixth call's");
+    PLANNER_INLINES.set(None);
     DropCachedPlan(h);
 }

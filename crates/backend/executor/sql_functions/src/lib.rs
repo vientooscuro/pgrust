@@ -1264,7 +1264,10 @@ fn start_alternative(
     let generic = plancache::CachedPlanIsSourceGeneric(state.cplan).then_some(state.cplan);
     let (replaces, disabled) = match strategy {
         Replan::Avoid(methods) => (generic, methods),
-        Replan::BindParameters if generic.is_some() && !state.params_h.is_null() => (None, &[][..]),
+        Replan::BindParameters if generic.is_some() && !state.params_h.is_null() => {
+            plancache::RefuseGenericPlan(source);
+            (None, &[][..])
+        }
         _ => return Err(original),
     };
     let candidate = plancache::GetAlternativePlan(source, state.params_h, replaces, disabled)?;
