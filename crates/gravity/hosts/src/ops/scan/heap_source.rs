@@ -183,7 +183,25 @@ impl RangeRecipe {
     }
 }
 
-/// The relation's main-fork block count, for the leader's block-range claims.
+/// `nblocks` for the claims of a read under `snap`: predicate-locked first (`predicate_lock`).
+pub fn nblocks_read(mcx: mcx::Mcx<'_>, heap: Oid, snap: &SnapshotData<'_>) -> PgResult<u64> {
+    let rel = table::table_open(mcx, heap, types_storage::lock::NoLock)?;
+    let n = predicate_lock(&rel, snap).and_then(|()| relation_get_number_of_blocks_in_fork::call(&rel, ForkNumber::MAIN_FORKNUM));
+    rel.close(types_storage::lock::NoLock)?;
+    Ok(n? as u64)
+}
+
+/// A serializable read's relation lock (`PredicateLockRelation`, a no-op otherwise), taken before the relation is sized, as
+/// heapam's `heap_beginscan` before `initscan`: an insert that extends it past the size read then finds the lock, and one
+/// that checked for the lock before it was taken had extended the relation already (heap_insert checks holding its page).
+fn predicate_lock(heap: &RelationData<'_>, snap: &SnapshotData<'_>) -> PgResult<()> {
+    match predicate_seams::predicate_lock_relation::is_installed() {
+        true => predicate_seams::predicate_lock_relation::call(heap, snap),
+        false => Ok(()),
+    }
+}
+
+/// The relation's main-fork block count now, for a width or an estimate; a read's claims take `nblocks_read`'s.
 pub fn nblocks(mcx: mcx::Mcx<'_>, heap: Oid) -> PgResult<u64> {
     let rel = table::table_open(mcx, heap, types_storage::lock::NoLock)?;
     let n = relation_get_number_of_blocks_in_fork::call(&rel, ForkNumber::MAIN_FORKNUM);
@@ -243,13 +261,14 @@ impl RelSet {
     /// Each relation of `recipe`'s set opened (the plan holds its lock) and held to the recipe's layout: a relation
     /// changed since the lowering (another attribute count or access method, a persistence the recipe does not read)
     /// is the parked plan's error, as a one-relation site's bind raises it.
-    pub fn resolve(mcx: mcx::Mcx<'_>, recipe: &RangeRecipe) -> PgResult<RelSet> {
-        RelSet::resolve_kept(mcx, recipe, &|_| true)
+    /// Each is predicate-locked for the read under `snap` before it is sized (`predicate_lock`).
+    pub fn resolve(mcx: mcx::Mcx<'_>, recipe: &RangeRecipe, snap: Option<&SnapshotData<'_>>) -> PgResult<RelSet> {
+        RelSet::resolve_kept(mcx, recipe, snap, &|_| true)
     }
 
     /// D3663: `resolve` over the members `keep` names by their position in the set (an Append's initial pruning keeps
     /// them, exec append/proto.rs `Initial::file_sets`): no other member is opened or sized.
-    pub fn resolve_kept(mcx: mcx::Mcx<'_>, recipe: &RangeRecipe, keep: &dyn Fn(usize) -> bool) -> PgResult<RelSet> {
+    pub fn resolve_kept(mcx: mcx::Mcx<'_>, recipe: &RangeRecipe, snap: Option<&SnapshotData<'_>>, keep: &dyn Fn(usize) -> bool) -> PgResult<RelSet> {
         let set: &[Oid] = recipe.set.as_deref().unwrap_or(core::slice::from_ref(&recipe.heap));
         let mut rels = Vec::with_capacity(set.len()); // alloc: Exec
         let mut starts = Vec::with_capacity(set.len() + 1); // alloc: Exec
@@ -258,7 +277,10 @@ impl RelSet {
         for (_, &oid) in set.iter().enumerate().filter(|&(i, _)| keep(i)) {
             let heap = table::table_open(mcx, oid, types_storage::lock::NoLock)?;
             let same = heap.rd_att.natts == recipe.heap_natts && heap.rd_rel.relam == recipe.relam && heap.rd_rel.relpersistence == RELPERSISTENCE_PERMANENT && !heap.uses_local_buffers();
-            let n = if same { relation_get_number_of_blocks_in_fork::call(&heap, ForkNumber::MAIN_FORKNUM) } else { Ok(0) };
+            let n = match same {
+                true => snap.map_or(Ok(()), |s| predicate_lock(&heap, s)).and_then(|()| relation_get_number_of_blocks_in_fork::call(&heap, ForkNumber::MAIN_FORKNUM)),
+                false => Ok(0),
+            };
             let r = SetRel { oid, locator: heap.rd_locator.get(), nblocks: 0, shared: heap.rd_rel.relisshared, stats: heap.pgstat_enabled.get() };
             heap.close(types_storage::lock::NoLock)?;
             if !same {
@@ -732,7 +754,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
                 // D3663: a pruned set's survivors are this execution's; resolving the whole set would open, size and count
                 // every member its Append removed: no path resolves the whole set
                 None if self.recipe.set_pruned => return Err(err("gravity: a pruned relation set bound without its survivors (D3663)")),
-                None => Arc::new(RelSet::resolve(self.scratch.mcx(), &self.recipe)?), // alloc: Exec
+                None => Arc::new(RelSet::resolve(self.scratch.mcx(), &self.recipe, raw::snapshot_opt(snapshot_ptr(b)))?), // alloc: Exec
             };
             // D3663: a pruned set's first survivor moves with the execution's parameters: the relation parked by an
             // earlier bind is another one then (`open_heap` repins the parked relation whatever the oid)
@@ -771,6 +793,20 @@ impl<S: SampleFilter> HeapRangeSource<S> {
                 return Err(err("gravity: range source over a relation of unknown persistence"));
             }
         };
+        let snapshot = snapshot_ptr(b);
+        // the leader's registered snapshot, alive from bind to unbind (`snapshot_ptr`); null on a claimless bind;
+        // read before the relation is sized (`predicate_lock`)
+        let ssi = match raw::snapshot_opt(snapshot) {
+            Some(s) if predicate_seams::check_for_serializable_conflict_out_needed::is_installed() => serializable_read(&heap, s),
+            _ => Ok(false),
+        };
+        self.ssi = match ssi {
+            Ok(v) => v,
+            Err(e) => {
+                heap.close(types_storage::lock::NoLock)?;
+                return Err(e);
+            }
+        };
         self.nblocks = relation_get_number_of_blocks_in_fork::call(&heap, ForkNumber::MAIN_FORKNUM)?;
         let walk = self.walk;
         // D3670: a member-driven site's scans count at its runs (`count_scan`), a probed site's at its seeks, each what the
@@ -801,19 +837,6 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             }
         }
         (self.run_counted, self.seek_count, self.reached) = (counts && self.recipe.run_counted, counts && self.recipe.seek_counted && !self.recipe.run_counted, 0);
-        let snapshot = snapshot_ptr(b);
-        // the leader's registered snapshot, alive from bind to unbind (`snapshot_ptr`); null on a claimless bind
-        let ssi = match raw::snapshot_opt(snapshot) {
-            Some(s) if predicate_seams::check_for_serializable_conflict_out_needed::is_installed() => serializable_read(&heap, s),
-            _ => Ok(false),
-        };
-        self.ssi = match ssi {
-            Ok(v) => v,
-            Err(e) => {
-                heap.close(types_storage::lock::NoLock)?;
-                return Err(e);
-            }
-        };
         self.parked_oid = heap.rd_id;
         self.parked = park(Some(heap))?;
         // D3585: a serializable read predicate-locks every relation of the set at the bind, as a one-relation site per arm
@@ -1552,9 +1575,7 @@ fn ring_kb(combine: i32, heapam: i32) -> Option<i32> {
 /// transaction records its rw-conflict with this read (D551: a served read took no lock, and write skew committed); then
 /// whether each page's tuples need the conflict-out check (`CheckForSerializableConflictOutNeeded`, asked again per page).
 fn serializable_read(heap: &RelationData<'_>, snapshot: &SnapshotData<'_>) -> PgResult<bool> {
-    if predicate_seams::predicate_lock_relation::is_installed() {
-        predicate_seams::predicate_lock_relation::call(heap, snapshot)?;
-    }
+    predicate_lock(heap, snapshot)?;
     predicate_seams::check_for_serializable_conflict_out_needed::call(heap, snapshot)
 }
 

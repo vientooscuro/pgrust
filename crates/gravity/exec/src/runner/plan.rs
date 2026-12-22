@@ -533,7 +533,7 @@ impl RunnerPlan {
         let initial = crate::ops::append::proto::Initial::decide(&program, a)?;
         initial.pruned_sites(&program).into_iter().for_each(|s| resolved.prune_site(s));
         // D3663: the relation sets the initial pruning keeps members of, resolved over those members alone
-        super::drive::file_pruned_sets(mcx, &initial, &a.registry, &mut resolved)?;
+        super::drive::file_pruned_sets(mcx, &initial, &a.registry, snap, &mut resolved)?;
         let hashagg = matches!(program.pipelines[0].ends_in, End::Breaker(Breaker { kind: BreakerKind::HashAgg, .. }));
         // a column's code lane groups by code per part; a path's (M6 R3, `shred_kind::TEXT_CODES`) is only a filter's compare
         let site0 = usize::try_from(program.pipelines[0].driving_site).ok().map(|s| &program.sites[s]);
@@ -976,14 +976,14 @@ fn claims_of(mcx: Mcx<'static>, registry: &HostRegistry, site: usize, desc: &gra
         let set = match r.set.is_some() && !pruned {
             true => Some(match resolved.rel_set(site) {
                 Some(s) => s.clone(),
-                None => Arc::new(heap_source::RelSet::resolve(mcx, r)?), // alloc: Exec
+                None => Arc::new(heap_source::RelSet::resolve(mcx, r, Some(&**snap))?), // alloc: Exec
             }),
             false => None,
         };
         let blocks = match &set {
             Some(s) => s.total(),
             None if pruned => 0,
-            None => heap_source::nblocks(mcx, r.heap)?,
+            None => heap_source::nblocks_read(mcx, r.heap, snap)?,
         };
         // a relation of no blocks hands out no claim: the serial arm's section-end call is what opens the leader's table;
         // any other runs `by_work`'s heap rule (one worker per BLOCK_C0 blocks up to the grant, the leader alone under

@@ -501,3 +501,48 @@ fn a_canceled_rows_road_window_stops_at_its_next_row() {
     src.unbind();
     quiesced();
 }
+
+/// A serializable read locks a relation before it reads its size: an insert that extends the relation just before the lock
+/// lands found no lock to conflict with, so the read's blocks must hold its row (the conflict-out check meets it there).
+/// Each place a claim's end or a bind's block count comes from.
+#[test]
+fn a_relation_is_sized_under_its_predicate_lock() {
+    use gravity_hosts::ops::scan::heap_source::{nblocks_read, RelSet};
+    let _g = serial();
+    install();
+    reset_fixture();
+    let ctx: &'static MemoryContext = Box::leak(Box::new(MemoryContext::new("heap-source-ssi")));
+    let mcx = ctx.mcx();
+    load_rows(mcx, &(0..300).collect::<Vec<i32>>());
+    let snap = static_mvcc_snapshot();
+    // the insert of the race: enough rows to extend the relation, just before the reader's lock is in place
+    let race = || {
+        let before = nblocks(HEAP_OID);
+        *ON_PREDICATE_LOCK.lock().unwrap() = Some(Box::new(|oid| {
+            assert_eq!(oid, HEAP_OID);
+            let ctx = MemoryContext::new("heap-source-ssi-insert");
+            load_rows(ctx.mcx(), &(0..300).collect::<Vec<i32>>());
+        }));
+        before
+    };
+    let raced = |before: u64, read: u64, what: &str| {
+        assert!(ON_PREDICATE_LOCK.lock().unwrap().is_none(), "{what}: no predicate lock taken");
+        assert!(nblocks(HEAP_OID) > before, "{what}: the insert extends the relation");
+        assert_eq!(read, nblocks(HEAP_OID), "{what}: sized before its predicate lock");
+    };
+
+    let before = race();
+    raced(before, nblocks_read(mcx, HEAP_OID, &snap).unwrap(), "a scan's claims");
+
+    let mut set = recipe(mcx);
+    set.set = Some(std::sync::Arc::from([HEAP_OID]));
+    let before = race();
+    raced(before, RelSet::resolve(mcx, &set, Some(&*snap)).unwrap().total(), "a relation set's claims");
+
+    let mut src = HeapRangeSource::new(recipe(mcx));
+    let before = race();
+    src.bind(&binding_ref(&snap)).unwrap();
+    raced(before, src.nblocks() as u64, "a source's bind");
+    src.unbind();
+    quiesced();
+}

@@ -124,6 +124,9 @@ pub static RELATION_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 /// then lead to no row.
 pub static HIDE_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Run once at the next relation predicate lock, just before it is taken: a concurrent transaction's step there.
+pub static ON_PREDICATE_LOCK: Mutex<Option<Box<dyn FnOnce(Oid) + Send>>> = Mutex::new(None);
+
 /// A relcache rebuild: the entries are replaced, the old `Rc`s dropped.
 pub fn rebuild_relcache() {
     RELCACHE.with(|c| *c.borrow_mut() = None);
@@ -325,7 +328,14 @@ pub fn install() {
         predicate_seams::check_table_for_serializable_conflict_in::set(|_rel| Ok(()));
         predicate_seams::transfer_predicate_locks_to_heap_relation::set(|_rel| Ok(()));
         predicate_seams::check_for_serializable_conflict_out_needed::set(|_r, _s| Ok(false));
-        predicate_seams::predicate_lock_relation::set(|_r, _s| Ok(()));
+        predicate_seams::predicate_lock_relation::set(|r, _s| {
+            // taken out while it runs: what it does may lock too
+            let hook = ON_PREDICATE_LOCK.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(f) = hook {
+                f(r.rd_id);
+            }
+            Ok(())
+        });
         predicate_seams::predicate_lock_page::set(|_r, _b, _s| Ok(()));
         predicate_seams::predicate_lock_tid::set(|_r, _t, _s, _x| Ok(()));
         predicate_seams::predicate_lock_page_split::set(|_r, _o, _n| Ok(()));

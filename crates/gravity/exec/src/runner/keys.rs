@@ -15,7 +15,7 @@ pub fn run_inits(mcx: Mcx<'static>, entry: &mut gravity_driver::Entry, a: &mut A
         let mut resolved = resolve_serial(mcx, &init.registry, snap, lease.grant(), PartRelease::Off)?;
         // D3663: a relation set its Append prunes at the executor start reads its survivors
         if init.program.sites.iter().any(|d| d.set_prune.is_some()) {
-            super::drive::file_pruned_sets(mcx, &crate::ops::append::proto::Initial::decide_in(&init.program, pstmt, params)?, &init.registry, &mut resolved)?;
+            super::drive::file_pruned_sets(mcx, &crate::ops::append::proto::Initial::decide_in(&init.program, pstmt, params)?, &init.registry, snap, &mut resolved)?;
         }
         init.registry.rewind();
         let mut sink = Receiver::Cell(CellSink { exists: init.exists, ..CellSink::default() });

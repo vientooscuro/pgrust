@@ -326,7 +326,7 @@ impl Serve {
         // D264: a pull no producers resolve (a serial program over a granule relation) resolves its own, kept as they are
         s.pulled = if s.producers.is_none() { crate::runner::resolve_pull(s.mcx(), &s.a.registry, snap)? } else { None };
         // D3663: the relation sets its Appends prune at the start, their survivors filed for the bind
-        crate::runner::file_pull_sets(s.mcx(), &s.a.program, &s.a.registry, s.a.pstmt, crate::ops::append::proto::Initial::params_of(&s.a), s.pulled.as_deref_mut())?;
+        crate::runner::file_pull_sets(s.mcx(), &s.a.program, &s.a.registry, s.a.pstmt, crate::ops::append::proto::Initial::params_of(&s.a), snap, s.pulled.as_deref_mut())?;
         // D280: its v4 protocols too (a serial pgrc program's src.verdicts), their words bound below
         s.serial = if s.producers.is_none() { crate::runner::pull_words(s.mcx(), &s.a, snap, &s.kparams[..nk], &s.knulls[..nk])? } else { None };
         let resolved: Option<&'static (dyn core::any::Any + Send + Sync)> = s.producers.as_deref().map(|p| super::raw::resolved(p.resolved())).or(s.pulled.as_deref());
@@ -673,7 +673,7 @@ impl Serve {
         crate::runner::check_after_teardown()?; // D376: a cancel or timeout landing between the Append arms ends the statement
         // `snap` is the desc's boxed snapshot set at `open`, alive while the Serve is
         s.pulled = crate::runner::resolve_pull(mcx, &arm.registry, super::raw::snapshot(s.snap))?;
-        crate::runner::file_pull_sets(mcx, &arm.program, &arm.registry, pstmt, params, s.pulled.as_deref_mut())?;
+        crate::runner::file_pull_sets(mcx, &arm.program, &arm.registry, pstmt, params, super::raw::snapshot(s.snap), s.pulled.as_deref_mut())?;
         s.serial = None;
         let parts = glue::binding_parts(super::raw::snapshot(s.snap), s.cid, &s.kparams[..nk], &s.knulls[..nk], s.pulled.as_deref());
         arm.registry.rewind();
