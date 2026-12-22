@@ -251,7 +251,7 @@ fn verified(h: CachedPlanSourceHandle) -> Option<CachedPlanHandle> {
 fn previous_lookup(h: CachedPlanSourceHandle) -> Option<Lookup> {
     with_cache(|pc| {
         let s = source_mut(pc, h);
-        if s.binding.is_none() || !can_probe(s) { return None; }
+        if s.binding.is_none() || s.lookup_refused || !can_probe(s) { return None; }
         let id = s.gplan?;
         let p = plan_mut(pc, id);
         if !p.is_saved || p.unnest_mode != guc_tables::backing::pgrust_gravity_unnest() {
@@ -296,6 +296,7 @@ fn try_lookup(h: CachedPlanSourceHandle, previous: Lookup) -> PgResult<Option<Ca
         // The discarded sample cannot affect the five-plan estimator.
         // The normal bound path below keeps the second key and its cost.
         ReleaseCachedPlan(trial);
+        with_source(h, |s| s.lookup_refused = true);
         Ok(None)
     }
 }

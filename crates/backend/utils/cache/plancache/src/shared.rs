@@ -1737,6 +1737,7 @@ pub fn AdoptCachedPlan(
         lazy: Some(shared.clone()),
         share: None,
         share_word: 0,
+        lookup_refused: false,
         choice: e.env.of_function().then(|| e.source.choice.clone()),
         generation: 0,
         live_plans: 0,

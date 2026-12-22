@@ -121,6 +121,8 @@ struct CachedPlanSource {
     share: Option<Box<shared::Env>>,
     // The publisher's word such a statement was adopted or linked with (`SharedStatement::word`).
     share_word: u32,
+    // `unnamed::try_lookup` refused its trial plan here: another would be planned in full for the same answer.
+    lookup_refused: bool,
     // What the custom and generic plans of that statement cost the process so far.
     choice: Option<shared::Choice>,
     generation: i32,
@@ -620,6 +622,7 @@ fn create_cached_plan_flags(
         lazy: None,
         share: None,
         share_word: 0,
+        lookup_refused: false,
         choice: None,
         generation: 0,
         live_plans: 0,

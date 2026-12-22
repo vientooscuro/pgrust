@@ -2570,3 +2570,35 @@ fn inlined_session_literal_keeps_each_session_to_its_own_count() {
     PLANNER_INLINES.set(None);
     DropCachedPlan(h);
 }
+
+// Two published bindings called in turn: the trial of a plan without arguments is refused once, not at every change.
+#[test]
+fn refused_lookup_trial_is_not_repeated_over_copied_plans() {
+    let _serial = shared_setup();
+    let scope: &'static [u8] = b"fn refused trial 0";
+    // Neither key's scan returns the rows the plan without arguments expects.
+    std::thread::spawn(move || {
+        install();
+        InitPlanCache().unwrap();
+        push_snapshot();
+        let probe = function_probe(scope);
+        let h = function_source(LOOKUP_SQL, &[INT4OID], &probe);
+        for key in [-1, -9] {
+            let plan = with_int_param(key, |params| GetFunctionPlan(h, params).unwrap());
+            assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+            ReleaseCachedPlan(plan);
+        }
+        DropCachedPlan(h);
+    })
+    .join()
+    .unwrap();
+
+    let (h, _) = adopt_function(&function_probe(scope), LOOKUP_SQL, &[INT4OID]);
+    let planned = calls().1;
+    for key in [-1, -9, -1, -9, -1, -9] {
+        let plan = function_call(h, key);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(true), "{key}");
+    }
+    assert_eq!(calls().1 - planned, 1, "one trial");
+    DropCachedPlan(h);
+}
