@@ -18,9 +18,25 @@ use types_portal::{ParamListHandle, QueryEnvHandle};
 
 use cache_syscache::{ReleaseSysCache, SearchSysCache1, SysCacheGetAttr, SysCacheKey, PROCOID};
 
-/// Bodies reached from one replayed statement, at most, and how deep calls nest.
+/// Bodies reached from one replayed statement by calls with known arguments, by other calls as many again, at most, and
+/// how deep calls nest.
 const CALLS_MAX: u32 = 8;
 const DEPTH_MAX: u32 = 3;
+
+/// What is left of `CALLS_MAX` for each kind, so that neither crowds the other out.
+struct Left {
+    known: u32,
+    unknown: u32,
+}
+
+impl Left {
+    fn take(&mut self, call: &Call) -> bool {
+        let left = if call.args.is_some() { &mut self.known } else { &mut self.unknown };
+        let any = *left > 0;
+        *left = left.saturating_sub(1);
+        any
+    }
+}
 
 /// One call to prepare: the function, its input collation and its arguments, if the plan holds every one.
 struct Call {
@@ -31,7 +47,7 @@ struct Call {
 
 pub(crate) fn warm_calls(pstmt: &PlannedStmt<'_>, params: ParamListHandle) -> PgResult<u32> {
     let _barred = fmgr_core::UserCallsBarred::enter();
-    let (mut left, mut admitted) = (CALLS_MAX, 0u32);
+    let (mut left, mut admitted) = (Left { known: CALLS_MAX, unknown: CALLS_MAX }, 0u32);
     isolated(|| {
         let snap = snapmgr::GetTransactionSnapshot()?;
         snapmgr::PushActiveSnapshot(&snap)?;
@@ -57,13 +73,11 @@ fn isolated(f: impl FnOnce() -> PgResult<()>) -> PgResult<()> {
     if e.level > ERROR || e.sqlstate == ERRCODE_QUERY_CANCELED { Err(e) } else { Ok(()) }
 }
 
-fn warm_plan(pstmt: &PlannedStmt<'_>, params: ParamListHandle, depth: u32, left: &mut u32, admitted: &mut u32) -> PgResult<()> {
+fn warm_plan(pstmt: &PlannedStmt<'_>, params: ParamListHandle, depth: u32, left: &mut Left, admitted: &mut u32) -> PgResult<()> {
     for call in calls(pstmt, params, &mut plain_sql_function)? {
-        if *left == 0 {
-            break;
+        if left.take(&call) {
+            isolated(|| warm_call(&call, depth, left, admitted))?;
         }
-        *left -= 1;
-        isolated(|| warm_call(&call, depth, left, admitted))?;
     }
     Ok(())
 }
@@ -165,7 +179,7 @@ fn known_args<'mcx>(args: impl Iterator<Item = Node<'mcx>>, params: ParamListHan
 /// `fmgr_sql`'s first call of `call` up to each statement's start: the cached function, its parameters, each statement's
 /// plan for them, the admission in place of the start, then the calls that plan holds. The plan without arguments is
 /// what later calls settle on (plancache `choose_custom_plan`): built once per function, admitted the same way.
-fn warm_call(call: &Call, depth: u32, left: &mut u32, admitted: &mut u32) -> PgResult<()> {
+fn warm_call(call: &Call, depth: u32, left: &mut Left, admitted: &mut u32) -> PgResult<()> {
     let flinfo = fmgr_core::fmgr_info(call.fn_oid)?;
     let entry = crate::cache::cached_sql_function(&flinfo, call.collation, None)?;
     let (readonly, returns_set, num_queries, buf) = entry.owned.with(|s| {
@@ -185,7 +199,7 @@ fn warm_call(call: &Call, depth: u32, left: &mut u32, admitted: &mut u32) -> PgR
         unsafe { types_portal::params::register_pl_owned(&buf) }
     });
     let bound = call.args.is_some() && !buf.is_empty();
-    let generic = !entry.warmed.replace(true);
+    let generic = !entry.warmed.get();
     for qindex in 0..num_queries {
         if qindex >= entry.owned.with(|s| s.plansources.borrow().len()) {
             crate::cache::prepare_next_query(&entry)?;
@@ -215,6 +229,7 @@ fn warm_call(call: &Call, depth: u32, left: &mut u32, admitted: &mut u32) -> PgR
             }
         }
     }
+    entry.warmed.set(true);
     Ok(())
 }
 
@@ -319,5 +334,14 @@ mod tests {
             "a call over another call's result or a PARAM_EXEC has no arguments, unless a later one does; a refused function is skipped"
         );
         assert_eq!(asked.iter().filter(|&&f| f == 20_000).count(), 1, "a function taken once is not looked up again");
+    }
+
+    /// Calls with unknown arguments ahead of the known ones in plan order leave those their share, and the reverse.
+    #[test]
+    fn each_kind_of_call_has_its_own_budget() {
+        let call = |known: bool| Call { fn_oid: 20_000, collation: 0, args: known.then(Vec::new) };
+        let mut left = Left { known: 2, unknown: 1 };
+        let taken: Vec<bool> = [false, false, true, false, true, true].iter().map(|&k| left.take(&call(k))).collect();
+        assert_eq!(taken, [true, false, true, false, true, false]);
     }
 }
