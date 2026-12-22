@@ -42,3 +42,4 @@ funcapi_srf = { path = "../../fmgr/funcapi_srf" }
 tupdesc = { path = "../../../access/common/tupdesc" }
 heaptuple = { path = "../../../access/common/heaptuple" }
 typcache_seams = { path = "../../cache/typcache_seams" }
+gravity_deps = { path = "../../../../gravity/deps" } # a remembered membership list notes the reads it stands for

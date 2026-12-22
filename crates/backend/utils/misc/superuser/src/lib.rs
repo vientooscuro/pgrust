@@ -3,7 +3,9 @@
 use std::cell::Cell;
 
 use cache_syscache::cacheinfo::AUTHOID;
-use cache_syscache::{ReleaseSysCache, SearchSysCache1, SysCacheGetAttrNotNull, SysCacheKey};
+use cache_syscache::{
+    GetSysCacheHashValue, ReleaseSysCache, SearchSysCache1, SysCacheGetAttrNotNull, SysCacheKey,
+};
 use datum::Datum;
 use types_core::{catalog::BOOTSTRAP_SUPERUSERID, InvalidOid, Oid};
 use types_error::PgResult;
@@ -29,6 +31,9 @@ pub fn superuser() -> PgResult<bool> {
 }
 
 pub fn superuser_arg(roleid: Oid) -> PgResult<bool> {
+    if gravity_deps::armed() {
+        note_read(roleid);
+    }
     let last = LAST_ROLEID.get();
     if last != InvalidOid && last == roleid {
         return Ok(LAST_ROLEID_IS_SUPER.get());
@@ -58,6 +63,22 @@ pub fn superuser_arg(roleid: Oid) -> PgResult<bool> {
     LAST_ROLEID_IS_SUPER.set(result);
 
     Ok(result)
+}
+
+// A recorded reader depends on this answer whether it is remembered or read
+// here, and on who the current user is when it asks about that user.
+#[cold]
+#[inline(never)]
+fn note_read(roleid: Oid) {
+    if roleid == miscinit::GetUserId() {
+        gravity_deps::note_setting(gravity_deps::SETTING_ROLE, u64::from(roleid));
+    }
+    let unused = SysCacheKey::UNUSED;
+    let key = SysCacheKey::Value(Datum::from_oid(roleid));
+    match GetSysCacheHashValue(AUTHOID, key, unused, unused, unused) {
+        Ok(hash) => gravity_deps::note_cat(AUTHOID, hash),
+        Err(_) => gravity_deps::note_cat_list(AUTHOID),
+    }
 }
 
 fn RoleidCallback(_arg: Datum, _cacheid: i32, _hashvalue: u32) {

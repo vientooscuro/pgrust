@@ -99,6 +99,15 @@ fn membership_memo_and_invalidation() {
 }
 
 #[test]
+fn a_remembered_membership_list_notes_the_walk_it_stands_for() {
+    const AUTHMEMMEMROLE: i16 = 8;
+    seed_membership_cache(1, 58, vec![58, 66]);
+    let (member, deps) =
+        gravity_deps::recording(|| roles_is_member_of_contains(58, RoleRecurseType::Privs, 66).unwrap());
+    assert!(member && deps.contains(gravity_deps::Dep::CatList(AUTHMEMMEMROLE)));
+}
+
+#[test]
 fn install_seams() {
     init_seams();
     assert!(acl_seams::initialize_acl::is_installed());

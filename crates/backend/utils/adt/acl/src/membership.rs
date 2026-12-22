@@ -155,6 +155,22 @@ pub(crate) fn roles_is_member_of_contains(
     Ok(roles_is_member_of_walk(roleid, rtype, target, InvalidOid)?.0)
 }
 
+// What the walk behind a remembered list read, for a recorded reader.
+#[cold]
+#[inline(never)]
+fn note_remembered_walk() {
+    let my_db = init_small::globals::MyDatabaseId();
+    if my_db != InvalidOid {
+        let unused = SysCacheKey::UNUSED;
+        let key = SysCacheKey::Value(Datum::from_oid(my_db));
+        match GetSysCacheHashValue(DATABASEOID, key, unused, unused, unused) {
+            Ok(hash) => gravity_deps::note_cat(DATABASEOID, hash),
+            Err(_) => gravity_deps::note_cat_list(DATABASEOID),
+        }
+    }
+    gravity_deps::note_cat_list(AUTHMEMMEMROLE);
+}
+
 // The admin_of out-param form of C's roles_is_member_of: the second result is
 // the first BFS role holding ADMIN OPTION on admin_of (InvalidOid when none or
 // not sought). The cache fastpath only applies when admin_of is not sought.
@@ -177,6 +193,9 @@ fn roles_is_member_of_walk(
             }
         });
         if let Some(found) = hit {
+            if gravity_deps::armed() {
+                note_remembered_walk();
+            }
             return Ok((found, InvalidOid));
         }
     }

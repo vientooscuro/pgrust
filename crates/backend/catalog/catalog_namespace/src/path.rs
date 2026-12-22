@@ -365,9 +365,14 @@ fn path_fingerprint() -> u64 {
     with_path(|p| p.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &o| (h ^ u64::from(o)).wrapping_mul(0x0000_0100_0000_01b3)))
 }
 
-/// D4010: gravity_deps' reader of the search path a lookup would walk now; `None` when it cannot be resolved.
-pub(crate) fn search_path_probe(key: u32) -> Option<u64> {
-    (key == gravity_deps::SETTING_SEARCH_PATH && recompute_path().is_ok()).then(path_fingerprint)
+/// D4010: gravity_deps' reader of the search path a lookup would walk now (`None` when it cannot be resolved), and of
+/// the current user.
+pub(crate) fn setting_probe(key: u32) -> Option<u64> {
+    match key {
+        gravity_deps::SETTING_SEARCH_PATH => recompute_path().is_ok().then(path_fingerprint),
+        gravity_deps::SETTING_ROLE => Some(u64::from(miscinit_seams::get_user_id::call())),
+        _ => None,
+    }
 }
 
 fn recompute_path() -> PgResult<()> {
@@ -376,7 +381,13 @@ fn recompute_path() -> PgResult<()> {
     if BASE_SEARCH_PATH_VALID.with(Cell::get) && NAMESPACE_USER.with(Cell::get) == roleid {
         return Ok(());
     }
+    // The path's fingerprint is what a recorded reader holds (`setting_probe`): the reads behind it, its USAGE checks
+    // among them, happen only when it is not remembered and are not the reader's.
+    gravity_deps::suppressed(|| resolve_path(roleid))
+}
 
+#[cold]
+fn resolve_path(roleid: Oid) -> PgResult<()> {
     let search_path = NAMESPACE_SEARCH_PATH.with(|s| s.borrow().clone()).unwrap_or_default();
     let pathChanged = cachedNamespacePath(&search_path, roleid, |entry, final_path| {
         with_path_state_mut(|ps| {

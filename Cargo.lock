@@ -105,6 +105,7 @@ dependencies = [
  "elog",
  "foreigncmds_seams",
  "funcapi_srf",
+ "gravity_deps",
  "heaptuple",
  "init_small",
  "inval",
@@ -20994,6 +20995,7 @@ version = "0.0.0"
 dependencies = [
  "cache_syscache",
  "datum",
+ "gravity_deps",
  "init_small",
  "inval",
  "miscinit",

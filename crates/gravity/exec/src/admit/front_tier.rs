@@ -115,7 +115,7 @@ impl Tier {
     /// variant that serves the same statements by the same key is already there: the first stays (whoever adopted it
     /// holds its program), and `w` is not filed. Two publishers of one key at once may lose one variant: a miss.
     fn file(&self, main: u128, w: Arc<Wide>, dead: impl Fn(&Wide) -> bool) -> bool {
-        if self.holds(main, &w.shape, &dead) {
+        if self.holds(main, &w.shape, &w.deps, &dead) {
             return false;
         }
         let old = self.0.peek(main);
@@ -127,9 +127,10 @@ impl Tier {
         self.0.insert_over(main, Arc::from(list), bytes, |_| false).1
     }
 
-    /// Whether a variant under `main` that is not `dead` serves the statements `shape` serves, by the same key.
-    fn holds(&self, main: u128, shape: &Shape, dead: impl Fn(&Wide) -> bool) -> bool {
-        self.0.peek(main).is_some_and(|v| v.iter().any(|o| !dead(o) && o.shape.same(shape)))
+    /// Whether a variant under `main` that is not `dead` serves the statements `shape` serves, by the same key and under
+    /// the settings `deps` was read under (another role's or search path's variant stands beside it).
+    fn holds(&self, main: u128, shape: &Shape, deps: &gravity_deps::Deps, dead: impl Fn(&Wide) -> bool) -> bool {
+        self.0.peek(main).is_some_and(|v| v.iter().any(|o| !dead(o) && o.shape.same(shape) && o.deps.same_settings(deps)))
     }
 
     fn variants(&self, main: u128) -> Option<Variants> {
@@ -275,7 +276,7 @@ pub(super) fn publish(f: &Front<'_>, key: ContentKey, program: &Arc<Program>, tp
         return not("front_tier.unpublished.deps");
     }
     // published already (this backend's earlier filing, another's): nothing is copied
-    if tier().holds(f.main, &shape, Wide::dead) {
+    if tier().holds(f.main, &shape, &deps, Wide::dead) {
         return false;
     }
     let Some(recipes) = portable(set) else { return not("front_tier.unpublished.recipes") };
@@ -306,7 +307,9 @@ pub(super) fn adopt(b: &mut Backend, f: &Front<'_>) -> bool {
         return false;
     }
     let Some(v) = tier().variants(f.main) else { return false };
-    let Some(w) = front::pick(v.iter().map(|w| &w.shape), f).map(|i| &v[i]) else { return false };
+    // a variant read under another role or search path is that session's
+    let mine = || v.iter().filter(|w| w.deps.settings_hold());
+    let Some(w) = front::pick(mine().map(|w| &w.shape), f).and_then(|i| mine().nth(i)) else { return false };
     // the program tier's rule (`shared_find`): every recorded read at the generation this thread's view holds
     if !w.deps.current() || !w.tpl.0.deps.current() {
         super::note_stale("front", if w.deps.current() { &w.tpl.0.deps } else { &w.deps });
@@ -408,6 +411,18 @@ mod tests {
         assert!(!t.file(7, wide(100, FRONT_VARIANTS as u8 + 1, none.clone()), Wide::dead), "the same variant again: the first stays");
         assert!(Arc::ptr_eq(&t.variants(7).unwrap()[0], &first));
         assert!(t.variants(8).is_none(), "another front key");
+    }
+
+    /// A variant read under another role's rights stands beside this role's, never in its place: both are filed once.
+    #[test]
+    fn a_variant_of_another_role_is_filed_beside_this_roles() {
+        let under = |role| gravity_deps::recording(|| gravity_deps::note_setting(gravity_deps::SETTING_ROLE, role)).1;
+        let t = Tier::new(64, 1 << 30);
+        assert!(t.file(7, wide(100, 1, under(10)), Wide::dead));
+        assert!(!t.file(7, wide(100, 1, under(10)), Wide::dead), "the same role again: the first stays");
+        assert!(t.file(7, wide(100, 1, under(20)), Wide::dead));
+        assert!(!t.file(7, wide(100, 1, under(10)), Wide::dead));
+        assert_eq!(keys(&t, 7).len(), 2);
     }
 
     /// A bitmap tree whose recheck a front hit reads from its own plan is copied for the tier, and again for each

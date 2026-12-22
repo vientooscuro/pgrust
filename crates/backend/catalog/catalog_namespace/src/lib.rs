@@ -443,7 +443,7 @@ fn opername_get_candidate_oids<'mcx>(
 }
 
 pub fn init_seams() {
-    gravity_deps::set_setting_probe(path::search_path_probe);
+    gravity_deps::set_setting_probe(path::setting_probe);
     namespace_seams::range_var_get_relid::set(seam_range_var_get_relid);
     namespace_seams::range_var_get_relid_extended::set(seam_range_var_get_relid_extended);
     namespace_seams::get_ts_parser_oid::set(get_ts_parser_oid);

@@ -36,3 +36,25 @@ fn install_seams() {
     seed_cache(77, true);
     assert!(superuser_seams::superuser_arg::call(77).unwrap());
 }
+
+// A remembered answer is as much a read of pg_authid as a looked-up one, and
+// an answer about the current user is that user's alone.
+#[test]
+fn a_remembered_answer_notes_its_read_and_the_current_user() {
+    use gravity_deps::{note_setting, recording, Dep, SETTING_ROLE};
+    miscinit::SetUserIdAndSecContext(42, 0);
+    seed_cache(42, false);
+    let (is_super, own) = recording(|| superuser_arg(42).unwrap());
+    assert!(!is_super);
+    // no booted catcache hashes the row here: the whole of pg_authid is the read
+    assert!(own.contains(Dep::CatList(AUTHOID as i16)));
+    assert!(own.contains(Dep::Setting(SETTING_ROLE)));
+    let ((), same) = recording(|| note_setting(SETTING_ROLE, 42));
+    let ((), another) = recording(|| note_setting(SETTING_ROLE, 43));
+    assert!(own.same_settings(&same) && !own.same_settings(&another));
+
+    seed_cache(77, true);
+    let (_, other) = recording(|| superuser_arg(77).unwrap());
+    assert!(!other.is_empty());
+    assert!(!other.contains(Dep::Setting(SETTING_ROLE)), "not a question about the current user");
+}

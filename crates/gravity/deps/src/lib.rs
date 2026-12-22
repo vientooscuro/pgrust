@@ -29,6 +29,10 @@ pub enum Dep {
 /// expands it, pg_temp's and the implicit pg_catalog's positions).
 pub const SETTING_SEARCH_PATH: u32 = 1;
 
+/// The current user, where a permission of that user was read (`superuser_arg`, the first step of every ACL check): its
+/// role OID. The answer is another role's to ask again, whatever stands in the catalog.
+pub const SETTING_ROLE: u32 = 2;
+
 /// A `current_since` mark no check has set.
 pub const UNCHECKED: u64 = u64::MAX;
 
@@ -209,8 +213,16 @@ impl Deps {
         ok
     }
 
+    /// `self` and `other` were read under the same values of the same settings.
+    pub fn same_settings(&self, other: &Deps) -> bool {
+        fn of(d: &Deps) -> impl Iterator<Item = &(Dep, u64)> {
+            d.items.iter().take_while(|e| matches!(e.0, Dep::Setting(_)))
+        }
+        of(self).eq(of(other))
+    }
+
     /// D4010: every setting read holds its value now (a setting moves no view, so `current_since` asks at every ask).
-    fn settings_hold(&self) -> bool {
+    pub fn settings_hold(&self) -> bool {
         self.items.iter().take_while(|e| matches!(e.0, Dep::Setting(_))).all(|&(d, g)| capture(d) == (g, false))
     }
 
