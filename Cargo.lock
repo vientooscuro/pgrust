@@ -15875,6 +15875,7 @@ dependencies = [
  "datum",
  "elog",
  "execscan",
+ "fmgr_core",
  "fp_contract",
  "guc",
  "guc_tables",

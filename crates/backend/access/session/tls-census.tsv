@@ -1029,6 +1029,7 @@ backend/utils/cache/plancache/src/tests.rs	PLANNER_COST	non-session
 backend/utils/cache/plancache/src/tests.rs	PLANNER_DECLINES	non-session	test probe
 backend/utils/cache/plancache/src/tests.rs	PLANNER_DEPENDS_ON_ROLE	non-session
 backend/utils/cache/plancache/src/tests.rs	PLANNER_INLINES	non-session	test probe
+backend/utils/cache/plancache/src/tests.rs	PLANNER_WITHHOLDS	non-session	test probe
 backend/utils/cache/plancache/src/tests.rs	PLAN_CACHE_MODE_VAR	non-session
 backend/utils/cache/plancache/src/tests.rs	POST_REWRITE_CALLS	non-session
 backend/utils/cache/plancache/src/tests.rs	REANALYZE_CALLS	non-session

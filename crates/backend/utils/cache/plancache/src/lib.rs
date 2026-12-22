@@ -153,6 +153,9 @@ struct CachedPlan {
     // The planner inlined a function body with a constant whose input may
     // read the session (`shared::NoteInlinedFunctionBody`).
     inlined_literal: bool,
+    // The statement replay kept the planner from folding a user function
+    // (`fmgr_core::UserCallsBarred`): not the plan a session would build.
+    withheld: bool,
     stmt_list: &'static [PlannedStmt<'static>],
     executor_locks: Option<&'static [(Oid, i32)]>,
     plan_role_id: Oid,
@@ -1121,11 +1124,14 @@ fn get_cached_plan(
     if customplan {
         let built = BuildCachedPlan(h, boundParams, queryEnv)?;
         with_cache(|pc| {
-            let cost = cached_plan_cost(plan_mut(pc, built).stmt_list, true);
+            let p = plan_mut(pc, built);
+            let (cost, withheld) = (cached_plan_cost(p.stmt_list, true), p.withheld);
             let src = source_mut(pc, h);
             src.total_custom_cost += cost;
             src.num_custom_plans += 1;
-            shared::tell_custom(src, cost);
+            if !withheld {
+                shared::tell_custom(src, cost);
+            }
         });
         plan = Some(built);
     }
@@ -1614,6 +1620,7 @@ fn BuildCachedPlan(
     ctx_ref(plan_ctx).set_ident(Some(ident_prefix(query_string)));
     let settings = guc::store::plan_settings_fingerprint();
     let outer = shared::begin_plan();
+    let folds = fmgr_core::withheld_folds();
     let result = build_stmt_list(
         ctx_mcx(plan_ctx),
         query_list,
@@ -1623,6 +1630,7 @@ fn BuildCachedPlan(
         boundParams,
     );
     let inlined_literal = shared::end_plan(outer);
+    let withheld = fmgr_core::withheld_folds() != folds;
     let stmt_list = match result {
         Ok(list) => list,
         Err(e) => {
@@ -1681,6 +1689,7 @@ fn BuildCachedPlan(
             function_lookup: false,
             settings,
             inlined_literal,
+            withheld,
             stmt_list,
             executor_locks: None,
             plan_role_id,

@@ -4,7 +4,7 @@
 //! a nested start admits it and offered to the other backends, so the first client call after a restart finds the
 //! body's analysis, its plans and their programs. Nothing is executed: no user function runs
 //! (`fmgr_core::UserCallsBarred`: the planner folds none, a handler entered for one raises), and a plan that lacks what
-//! a folded user function would give is not offered (`fmgr_core::withheld_folds`).
+//! a folded user function would give is not published (plancache, by `fmgr_core::withheld_folds`).
 
 use datum::Datum;
 use nodes_core::NodeWalker;
@@ -171,7 +171,6 @@ fn warm_call(call: &Call, depth: u32, left: &mut u32, admitted: &mut u32) -> PgR
             if !(if with_args { bound } else { generic }) {
                 continue;
             }
-            let withheld = fmgr_core::withheld_folds();
             let mut cplan = Released(match with_args {
                 true if !returns_set && num_queries == 1 => plancache::GetFunctionPlan(psrc, params.0)?,
                 true => plancache::GetCachedPlan(psrc, params.0, None, QueryEnvHandle::NULL)?,
@@ -179,9 +178,7 @@ fn warm_call(call: &Call, depth: u32, left: &mut u32, admitted: &mut u32) -> PgR
             });
             if admit(psrc, &mut cplan, params.0)? {
                 *admitted += 1;
-                if fmgr_core::withheld_folds() == withheld {
-                    crate::cache::offer_plan(&entry, qindex, cplan.0);
-                }
+                crate::cache::offer_plan(&entry, qindex, cplan.0);
             }
             for stmt in plancache::CachedPlanStmtList(cplan.0) {
                 if stmt.utilityStmt.is_some() || !utility::CommandIsReadOnly(stmt) {

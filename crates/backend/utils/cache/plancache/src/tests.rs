@@ -38,6 +38,9 @@ fn stub_planner<'a, 'mcx>(
     _bound_params: ParamListHandle,
 ) -> PgResult<PlannedStmt<'mcx>> {
     PLANNER_CALLS.with(|c| c.set(c.get() + 1));
+    if PLANNER_WITHHOLDS.get() {
+        fmgr_core::note_withheld_fold();
+    }
     if let Some((literal, consttype)) = PLANNER_INLINES.get() {
         stub_inlines(literal, consttype);
     }
@@ -2226,6 +2229,8 @@ fn function_body_literals_that_read_the_session_stay_private() {
 // built: (a string literal of the body, the type of the constant it became).
 thread_local! {
     static PLANNER_INLINES: Cell<Option<(&'static str, Oid)>> = const { Cell::new(None) };
+    // A fold of a user function the statement replay bars.
+    static PLANNER_WITHHOLDS: Cell<bool> = const { Cell::new(false) };
     // The inliner analyzed the body, then declined it (a body with a FROM clause): nothing of it is in the plan.
     static PLANNER_DECLINES: Cell<bool> = const { Cell::new(false) };
 }
@@ -2656,5 +2661,42 @@ fn costs_of_another_environment_are_not_the_process_s() {
     elsewhere(false);
     let plan = function_call(h, 12);
     assert_eq!(CachedPlanSlotBound(h, plan), Some(false));
+    DropCachedPlan(h);
+}
+
+// The statement replay's plan that lacks a barred fold stays the replay's, whenever it is offered, and its cost is told
+// to nobody.
+#[test]
+fn plan_with_a_withheld_fold_is_not_published_from_the_slot() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body withheld", b"fn withheld 0");
+    let probe = function_probe(scope);
+    let h = function_source(sql, &[INT4OID], &probe);
+    PLANNER_WITHHOLDS.set(true);
+    function_call(h, 8);
+    PLANNER_WITHHOLDS.set(false);
+    // The next statement's call of the same arguments: nothing is planned, the slot answers.
+    let planned = calls().1;
+    let plan = with_int_param(8, |params| GetFunctionPlan(h, params).unwrap());
+    assert_eq!(calls().1, planned);
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::Ineligible);
+    ReleaseCachedPlan(plan);
+
+    PLANNER_COST.with(|c| c.set(1000.0));
+    PLANNER_WITHHOLDS.set(true);
+    for key in 11..17 {
+        function_call(h, key);
+    }
+    PLANNER_WITHHOLDS.set(false);
+    ReleaseGenericPlan(h);
+    with_source(h, |s| s.num_custom_plans = 0);
+    let plan = with_int_param(21, |params| GetFunctionPlan(h, params).unwrap());
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    let (fresh, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let plan = function_call(fresh, 22);
+    assert_eq!(CachedPlanSlotBound(fresh, plan), Some(true), "one custom plan is told");
+    PLANNER_COST.with(|c| c.set(1.0));
+    DropCachedPlan(fresh);
     DropCachedPlan(h);
 }

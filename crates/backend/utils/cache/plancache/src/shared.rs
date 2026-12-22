@@ -398,19 +398,20 @@ pub(super) struct Generic {
     cost: f64,
     cheap: bool,
     private: bool,
+    withheld: bool,
 }
 
 impl Generic {
-    pub(super) const REFUSED: Generic = Generic { cost: f64::INFINITY, cheap: false, private: false };
+    pub(super) const REFUSED: Generic = Generic { cost: f64::INFINITY, cheap: false, private: false, withheld: false };
 
     fn of_stmts(stmts: &[PlannedStmt<'_>], private: bool) -> Generic {
         let cost = cached_plan_cost(stmts, false);
         let planning = cached_plan_cost(stmts, true) - cost;
-        Generic { cost, cheap: cost < READY_FACTOR * planning, private }
+        Generic { cost, cheap: cost < READY_FACTOR * planning, private, withheld: false }
     }
 
     pub(super) fn of(plan: &CachedPlan) -> Generic {
-        Generic::of_stmts(plan.stmt_list, plan.inlined_literal)
+        Generic { withheld: plan.withheld, ..Generic::of_stmts(plan.stmt_list, plan.inlined_literal) }
     }
 }
 
@@ -495,7 +496,7 @@ pub(super) fn tell_custom(src: &mut CachedPlanSource, cost: f64) {
 
 /// The source's plan without arguments was built or refused.
 pub(super) fn tell_generic(src: &CachedPlanSource, generic: Generic) {
-    if let Some(choice) = src.choice.as_ref().filter(|_| at_home(src)) {
+    if let Some(choice) = src.choice.as_ref().filter(|_| !generic.withheld && at_home(src)) {
         choice.note_generic(generic);
     }
 }
@@ -1064,7 +1065,7 @@ fn pick(
         // a plan of this statement, but not the one this environment runs.
         if !plan.is_valid || !plan.is_saved || plan.depends_on_role
             || (!generic && plan.function_lookup)
-            || (function && plan.settings != probe.env.settings) || plan.inlined_literal
+            || (function && plan.settings != probe.env.settings) || plan.inlined_literal || plan.withheld
             || plan.admitting_for.is_some() || TransactionIdIsValid(plan.saved_xmin)
             || plan.plan_role_id != probe.env.user || (plan.plan_ctx.is_null() && plan.shared.is_none())
             || plan.unnest_mode != guc_tables::backing::pgrust_gravity_unnest()
@@ -1893,6 +1894,7 @@ fn register_plan(
             function_lookup: false,
             settings: guc::store::plan_settings_fingerprint(),
             inlined_literal: false,
+            withheld: false,
             stmt_list,
             executor_locks: None,
             plan_role_id,

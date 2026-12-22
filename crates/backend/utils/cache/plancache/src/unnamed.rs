@@ -413,6 +413,7 @@ fn keep_bound(h: CachedPlanSourceHandle, plan: CachedPlanHandle, key: Vec<u8>, b
         p.refcount += 1 + i32::from(kept); // One for the new portal and one for the source.
         p.is_saved = true;
         let cost = cached_plan_cost(p.stmt_list, true);
+        let told = built && !p.withheld;
         let src = source_mut(pc, h);
         debug_assert!(src.is_saved);
         if kept {
@@ -424,7 +425,7 @@ fn keep_bound(h: CachedPlanSourceHandle, plan: CachedPlanHandle, key: Vec<u8>, b
             src.total_custom_cost += cost;
             src.num_custom_plans += 1;
         }
-        if built {
+        if told {
             shared::tell_custom(src, cost);
         }
     });
