@@ -50,5 +50,13 @@ fn an_ask_past_the_grant_leaves_the_parked_region() {
     assert_eq!(stmt.grown() - grown, 6 * MIB, "the rest is growth past it");
     REGIONS.put(warm);
     assert_eq!(POOL.held() - held, 6 * MIB - start as u64, "the growth, less the hold its first parking left");
+
+    // opened again and again under a cap on the statement's part of the pool: it never holds more than once its length
+    stmt.set_pool_fraction(16_000); // of 1 GiB: 16 MiB, past the 8 MiB it reserves
+    for _ in 0..16 {
+        let warm = laid_witness(start, reserve, share, &stmt).expect("the warm region");
+        assert_eq!((warm.as_ptr(), warm.len() as u64), (at, 8 * MIB), "never refused for what it gave back");
+        REGIONS.put(warm);
+    }
     REGIONS.trim();
 }
