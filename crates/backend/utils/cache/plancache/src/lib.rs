@@ -125,6 +125,8 @@ struct CachedPlanSource {
     lookup_refused: bool,
     // What the custom and generic plans of that statement cost the process so far.
     choice: Option<shared::Choice>,
+    // Custom plans to count there once the statement is published: how many, and their costs' sum.
+    untold: (u64, f64),
     generation: i32,
     generic_cost: f64,
     total_custom_cost: f64,
@@ -624,6 +626,7 @@ fn create_cached_plan_flags(
         share_word: 0,
         lookup_refused: false,
         choice: None,
+        untold: (0, 0.0),
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
@@ -1107,9 +1110,7 @@ fn get_cached_plan(
                 let src = source_mut(pc, h);
                 src.gplan = Some(built);
                 src.generic_cost = cost;
-                if let Some(choice) = &src.choice {
-                    choice.note_generic(generic);
-                }
+                shared::tell_generic(src, generic);
             });
             plan = Some(built);
             // A losing generic plan is kept but not executed.
@@ -1124,9 +1125,7 @@ fn get_cached_plan(
             let src = source_mut(pc, h);
             src.total_custom_cost += cost;
             src.num_custom_plans += 1;
-            if let Some(choice) = &src.choice {
-                choice.note_custom(cost);
-            }
+            shared::tell_custom(src, cost);
         });
         plan = Some(built);
     }
@@ -1197,9 +1196,7 @@ pub fn GetAlternativePlan(
 pub fn RefuseGenericPlan(h: CachedPlanSourceHandle) {
     with_source(h, |src| {
         src.generic_cost = f64::INFINITY;
-        if let Some(choice) = &src.choice {
-            choice.note_generic(shared::Generic::REFUSED);
-        }
+        shared::tell_generic(src, shared::Generic::REFUSED);
     });
 }
 
@@ -1240,9 +1237,7 @@ impl AlternativePlan {
             src.gplan = Some(self.handle);
             if src.binding.is_none() {
                 src.generic_cost = cost;
-                if let Some(choice) = &src.choice {
-                    choice.note_generic(generic);
-                }
+                shared::tell_generic(src, generic);
             }
             plan_mut(pc, self.handle).refcount += 1;
             true
@@ -1331,6 +1326,7 @@ fn RevalidateCachedQuery(
         src.search_path = None;
         // The costs were those of plans under the catalog and the statistics of before.
         drop(src.choice.take());
+        src.untold = (0, 0.0);
         let old_qctx = core::mem::replace(&mut src.query_ctx, core::ptr::null_mut());
         let mut ctxs = Vec::new();
         if !old_qctx.is_null() {
@@ -1815,7 +1811,7 @@ fn choose_custom_plan(h: CachedPlanSourceHandle, boundParams: ParamListHandle, s
         }
         if src.num_custom_plans < CUSTOM_PLANS {
             // The custom plans this session would build first, the process has built: their costs decide now.
-            if let Some(generic) = src.choice.as_ref().and_then(shared::Choice::prefers_generic) {
+            if let Some(generic) = shared::process_prefers_generic(src) {
                 return !generic;
             }
             // A saved PL array expression with only one possible scan

@@ -280,9 +280,7 @@ fn try_lookup(h: CachedPlanSourceHandle, previous: Lookup) -> PgResult<Option<Ca
         if !same || !cheap || !can_probe(s) || s.gplan.is_some() { return false; }
         s.gplan = Some(trial);
         s.generic_cost = cost;
-        if let Some(choice) = &s.choice {
-            choice.note_generic(generic);
-        }
+        shared::tell_generic(s, generic);
         s.num_generic_plans += 1;
         let p = plan_mut(pc, trial);
         p.refcount += 1; // The source owns the second pin.
@@ -426,8 +424,8 @@ fn keep_bound(h: CachedPlanSourceHandle, plan: CachedPlanHandle, key: Vec<u8>, b
             src.total_custom_cost += cost;
             src.num_custom_plans += 1;
         }
-        if let (true, Some(choice)) = (built, &src.choice) {
-            choice.note_custom(cost);
+        if built {
+            shared::tell_custom(src, cost);
         }
     });
 }

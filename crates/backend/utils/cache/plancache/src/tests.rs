@@ -2602,3 +2602,59 @@ fn refused_lookup_trial_is_not_repeated_over_copied_plans() {
     assert_eq!(calls().1 - planned, 1, "one trial");
     DropCachedPlan(h);
 }
+
+// SET of a planner setting or a changed security context leaves the source valid, but what is planned then is not what
+// the statement's other sessions would plan.
+#[test]
+fn costs_of_another_environment_are_not_the_process_s() {
+    let _serial = shared_setup();
+    let elsewhere = |on: bool| miscinit::SetUserIdAndSecContext(10, i32::from(on));
+    // Too dear a generic plan to be taken untried.
+    PLANNER_COST.with(|c| c.set(1000.0));
+    let (sql, scope): (_, &[u8]) = ("select body elsewhere", b"fn elsewhere 0");
+    publish_calls(sql, scope, 1..2);
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    elsewhere(true);
+    PLANNER_COST.with(|c| c.set(1e9));
+    for key in 11..17 {
+        function_call(h, key);
+    }
+    elsewhere(false);
+    PLANNER_COST.with(|c| c.set(1000.0));
+    let (fresh, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let plan = function_call(fresh, 21);
+    assert_eq!(CachedPlanSlotBound(fresh, plan), Some(true), "one custom plan is known, not seven");
+    DropCachedPlan(fresh);
+    DropCachedPlan(h);
+
+    // Built before the statement was published: only what was planned at home is told.
+    let (sql, scope): (_, &[u8]) = ("select body told later", b"fn told later 0");
+    let probe = function_probe(scope);
+    let h = function_source(sql, &[INT4OID], &probe);
+    elsewhere(true);
+    for key in 1..5 {
+        function_call(h, key);
+    }
+    elsewhere(false);
+    let plan = with_int_param(5, |params| GetFunctionPlan(h, params).unwrap());
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    let (fresh, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let plan = function_call(fresh, 21);
+    assert_eq!(CachedPlanSlotBound(fresh, plan), Some(true));
+    DropCachedPlan(fresh);
+    DropCachedPlan(h);
+
+    // The process's word is for its own environment too.
+    PLANNER_COST.with(|c| c.set(1.0));
+    let (sql, scope): (_, &[u8]) = ("select body decided", b"fn decided 0");
+    publish_calls(sql, scope, 1..6);
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    elsewhere(true);
+    let plan = function_call(h, 11);
+    assert_eq!(CachedPlanSlotBound(h, plan), Some(true), "this session has built no plan yet");
+    elsewhere(false);
+    let plan = function_call(h, 12);
+    assert_eq!(CachedPlanSlotBound(h, plan), Some(false));
+    DropCachedPlan(h);
+}

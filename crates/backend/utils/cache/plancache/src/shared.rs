@@ -438,19 +438,15 @@ impl Choice {
         self.0.customs.fetch_add(n, Ordering::Release);
     }
 
-    pub(super) fn note_custom(&self, cost: f64) {
-        self.note_customs(1, cost);
-    }
-
-    pub(super) fn note_generic(&self, generic: Generic) {
+    fn note_generic(&self, generic: Generic) {
         self.0.generic.store(generic.cost.to_bits(), Ordering::Relaxed);
         self.0.cheap.store(generic.cheap, Ordering::Relaxed);
         self.0.private.store(generic.private, Ordering::Relaxed);
     }
 
-    /// None while the process has built too few custom plans to say, or when each session is to count its own. An unknown generic cost is for the plan's
-    /// builder to learn, as in plancache.c.
-    pub(super) fn prefers_generic(&self) -> Option<bool> {
+    // None while the process has built too few custom plans to say, or when each session is to count its own. An
+    // unknown generic cost is for the plan's builder to learn, as in plancache.c.
+    fn prefers_generic(&self) -> Option<bool> {
         if self.0.private.load(Ordering::Relaxed) {
             return None;
         }
@@ -477,6 +473,37 @@ impl Drop for Choice {
     }
 }
 
+// Whether what this session plans for the source is what the statement's other sessions would: SET, SET ROLE and a
+// security context leave a source valid. Elsewhere the session's own counts decide, and nothing is told.
+fn at_home(src: &CachedPlanSource) -> bool {
+    src.share.as_deref().is_some_and(|env| {
+        (env.user, env.sec_context) == miscinit::GetUserIdAndSecContext()
+            && env.settings == guc::store::plan_settings_fingerprint()
+    })
+}
+
+/// A custom plan of the source was built, at this cost with its planning.
+pub(super) fn tell_custom(src: &mut CachedPlanSource, cost: f64) {
+    if !at_home(src) {
+        return;
+    }
+    match &src.choice {
+        Some(choice) => choice.note_customs(1, cost),
+        None => src.untold = (src.untold.0 + 1, src.untold.1 + cost),
+    }
+}
+
+/// The source's plan without arguments was built or refused.
+pub(super) fn tell_generic(src: &CachedPlanSource, generic: Generic) {
+    if let Some(choice) = src.choice.as_ref().filter(|_| at_home(src)) {
+        choice.note_generic(generic);
+    }
+}
+
+pub(super) fn process_prefers_generic(src: &CachedPlanSource) -> Option<bool> {
+    src.choice.as_ref().filter(|_| at_home(src))?.prefers_generic()
+}
+
 // The source of the entry's statement counts with the process from here on, what it planned so far included.
 fn join(h: CachedPlanSourceHandle, e: &Entry) {
     with_source(h, |src| {
@@ -485,8 +512,9 @@ fn join(h: CachedPlanSourceHandle, e: &Entry) {
             choice.note_generic(Generic::of_stmts(e.stmts, false));
         }
         if src.choice.is_none() {
-            if src.num_custom_plans > 0 {
-                choice.note_customs(src.num_custom_plans as u64, src.total_custom_cost);
+            let (n, cost) = core::mem::take(&mut src.untold);
+            if n > 0 {
+                choice.note_customs(n, cost);
             }
             src.choice = Some(choice.clone());
         }
@@ -1651,6 +1679,7 @@ pub(super) fn readopt(h: CachedPlanSourceHandle) -> PgResult<bool> {
         src.rewrite_row_security = guc_tables::backing::row_security();
         src.share = Some(Box::new(probe.env.clone()));
         src.choice = Some(e.source.choice.clone());
+        src.untold = (0, 0.0);
         src.is_valid = true;
         if !old_ctx.is_null() && src.live_plans > 0 {
             src.pending_query_ctxs.push((src.generation, core::mem::replace(&mut old_ctx, core::ptr::null_mut())));
@@ -1739,6 +1768,7 @@ pub fn AdoptCachedPlan(
         share_word: 0,
         lookup_refused: false,
         choice: e.env.of_function().then(|| e.source.choice.clone()),
+        untold: (0, 0.0),
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
