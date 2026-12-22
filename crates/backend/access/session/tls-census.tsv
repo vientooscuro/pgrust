@@ -1013,6 +1013,8 @@ backend/utils/cache/lsyscache/src/scratch.rs	LSYS_SCRATCH	non-session
 backend/utils/cache/lsyscache/src/statistics.rs	GET_ATTAVGWIDTH_HOOK	non-session
 backend/utils/cache/partcache/src/lib.rs	STATE	session
 backend/utils/cache/plancache/src/lib.rs	CACHE	session
+backend/utils/cache/plancache/src/lib.rs	DISCARDED_AT	session
+backend/utils/cache/plancache/src/lib.rs	DISCARD_BUMPS	session
 backend/utils/cache/plancache/src/lib.rs	INVAL_COUNTER	session
 backend/utils/cache/plancache/src/lib.rs	PLAN_CACHE_MODE	session
 backend/utils/cache/plancache/src/shared.rs	INLINED_LITERAL	non-session	one planning's scratch flag, reset by begin_plan

@@ -30,7 +30,7 @@ fn DiscardAll(is_top_level: bool) -> PgResult<()> {
     prepare::DropAllPreparedStatements()?;
     commands_async::Async_UnlistenAll()?;
     lock::LockReleaseAll(USER_LOCKMETHOD.into(), true)?;
-    plancache::DiscardChangedPlans();
+    plancache::DiscardPlans();
     catalog_namespace::ResetTempTableNamespace()?;
     sequence::ResetSequenceCaches();
     Ok(())

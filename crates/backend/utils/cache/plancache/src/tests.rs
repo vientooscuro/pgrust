@@ -459,37 +459,33 @@ fn reset_plan_cache_skips_non_revalidatable_sources() {
     DropCachedPlan(h_sel);
 }
 
-// DISCARD ALL's reset: a source and plan made under the settings of now stay, and nothing keyed by the invalidation
-// count notices; one source or plan made under others and all go, as after ResetPlanCache.
+// DISCARD ALL: a source that is not parsed again before its use (a function's statement, SPI's) is analyzed anew, as after
+// ResetPlanCache; an unnamed statement's stays with its plan while no plan setting moved since the last DISCARD ALL.
 #[test]
-fn discard_all_keeps_what_was_planned_under_these_settings() {
+fn discard_all_reanalyzes_all_but_the_reparsed_sources() {
     install();
     push_snapshot();
-    let h = make_saved_source(false);
-    let p = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
-    let count = PlanCacheInvalCounter();
-    DiscardChangedPlans();
-    assert!(CachedPlanIsValid(h));
-    assert_eq!(PlanCacheInvalCounter(), count);
-    let again = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
-    assert_eq!(again, p, "not planned again");
-    ReleaseCachedPlan(again);
+    DiscardPlans();
+    let (function, unnamed) = (make_saved_source(false), make_saved_source(false));
+    MarkCachedPlanReparsed(unnamed);
+    let plan = |h| GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    let (f, u) = (plan(function), plan(unnamed));
+    let (all, kept) = (PlanCacheInvalCounter(), PlanCacheKeptCounter());
+    DiscardPlans();
+    assert!(!CachedPlanIsValid(function) && !CachedPlanIsSimplyValid(function, f).unwrap());
+    assert!(CachedPlanIsValid(unnamed));
+    assert_ne!(PlanCacheInvalCounter(), all);
+    assert_eq!(PlanCacheKeptCounter(), kept);
+    let (f2, u2) = (plan(function), plan(unnamed));
+    assert!(f2 != f && u2 == u, "the function's statement planned anew, the unnamed one not");
 
-    with_cache(|pc| plan_mut(pc, p).settings ^= 1);
-    DiscardChangedPlans();
-    assert!(!CachedPlanIsValid(h), "planned under other settings");
-    assert_ne!(PlanCacheInvalCounter(), count);
-    ReleaseCachedPlan(p);
-
-    let other = make_saved_source(false);
-    with_source(other, |s| s.settings ^= 1);
-    DiscardChangedPlans();
-    assert!(!CachedPlanIsValid(other), "analyzed under other settings");
-    let count = PlanCacheInvalCounter();
-    DiscardChangedPlans();
-    assert_eq!(PlanCacheInvalCounter(), count, "what is invalid already asks for no second reset");
-    DropCachedPlan(other);
-    DropCachedPlan(h);
+    DISCARDED_AT.set(Some(guc::store::plan_settings_generation().wrapping_sub(1)));
+    DiscardPlans();
+    assert!(!CachedPlanIsValid(unnamed), "a setting moved since");
+    assert_ne!(PlanCacheKeptCounter(), kept);
+    [f, u, f2, u2].into_iter().for_each(ReleaseCachedPlan);
+    DropCachedPlan(function);
+    DropCachedPlan(unnamed);
 }
 
 // A revalidatable source with no retained raw tree (the sqlbody-style

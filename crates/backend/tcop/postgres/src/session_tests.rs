@@ -1026,29 +1026,36 @@ fn unnamed_select_is_parked_over_a_simple_query() {
     assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 1));
 }
 
-// DISCARD ALL between two requests: every named statement is gone (26000), while the unnamed text parsed again takes its
-// parked source and plan back, unless a setting it was planned under was reset.
-#[test]
-fn discard_all_drops_named_statements_and_keeps_the_parked_plan() {
+fn unnamed_over_discard_all(sql: &str) -> i64 {
     install_fixtures();
     lock::InitLockManagerAccess(); // LockReleaseAll's table
-    let unnamed = || [parse_msg("", "select $1", &[INT4OID]), bind_msg("", "", &[b"42"]), execute_msg("", 0), sync_msg()].concat();
-    let mut input = Vec::new();
-    for _ in 0..3 {
+    let mut input = simple_query_msg("DISCARD ALL");
+    // a new value last: a source taken back holds two custom plans, a fresh one only its own
+    for arg in [b"42", b"42", b"43"] {
         input.extend(parse_msg("s1", "select $1", &[INT4OID]));
         input.extend(sync_msg());
-        input.extend(unnamed());
-        input.extend(simple_query_msg("DISCARD ALL"));
+        input.extend([parse_msg("", sql, &[INT4OID]), bind_msg("", "", &[arg]), execute_msg("", 0), sync_msg()].concat());
+        if arg != b"43" {
+            input.extend(simple_query_msg("DISCARD ALL"));
+            input.extend([bind_msg("", "s1", &[b"42"]), sync_msg()].concat());
+        }
     }
-    input.extend(unnamed());
-    input.extend(bind_msg("", "s1", &[b"42"]));
-    input.extend(sync_msg());
     let all = frames(&run_session(input));
-    let errs: Vec<_> = all.iter().filter(|(t, _)| *t == b'E').collect();
-    assert_eq!(errs.len(), 1, "{:?}", errs.iter().map(|(_, b)| error_field(b, b'M')).collect::<Vec<_>>());
-    assert_eq!(error_field(&errs[0].1, b'C').as_deref(), Some("26000"));
-    assert_eq!(all.iter().filter(|(t, _)| *t == b'D').count(), 4);
-    assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 1), "planned once");
+    let codes: Vec<_> = all.iter().filter(|(t, _)| *t == b'E').map(|(_, b)| error_field(b, b'C').unwrap()).collect();
+    assert_eq!(codes, ["26000", "26000"], "the named statement is gone after each");
+    assert_eq!(all.iter().filter(|(t, _)| *t == b'D').count(), 3);
+    crate::extended_query::plan_cache_counts("").unwrap().1
+}
+
+#[test]
+fn discard_all_drops_named_statements_and_keeps_the_parked_plan() {
+    assert_eq!(unnamed_over_discard_all("select $1"), 2);
+}
+
+#[test]
+fn discard_all_keeps_no_statement_with_a_session_literal() {
+    // a bit string's input is not among those known to read nothing (`QueryHasSessionLiteral`), as a date's is not
+    assert_eq!(unnamed_over_discard_all("select $1 where B'1' is not null"), 1);
 }
 
 // A statement that fails while it runs inside a block (a driver's BEGIN / ROLLBACK around every request) is parked by

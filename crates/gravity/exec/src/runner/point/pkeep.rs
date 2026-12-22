@@ -143,12 +143,12 @@ impl PageKey {
         let (source, generation, reusable) = plancache::CachedPlanIdentity(cplan);
         reusable.then(|| Self {
             cplan, source, generation, root: root_of(stmt), user: miscinit_seams::get_user_id::call(),
-            changes: plancache::PlanCacheInvalCounter(), moves: l2cache::view_moves(), short: mcx::memory_short_epoch(),
+            changes: plancache::PlanCacheKeptCounter(), moves: l2cache::view_moves(), short: mcx::memory_short_epoch(),
         })
     }
 
     fn current(self) -> bool {
-        self.user == miscinit_seams::get_user_id::call() && self.changes == plancache::PlanCacheInvalCounter()
+        self.user == miscinit_seams::get_user_id::call() && self.changes == plancache::PlanCacheKeptCounter()
             && self.moves == l2cache::view_moves() && self.short == mcx::memory_short_epoch()
     }
 

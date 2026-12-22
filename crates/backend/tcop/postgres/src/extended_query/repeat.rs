@@ -24,7 +24,7 @@ impl Environment {
             user: miscinit::GetUserIdAndSecContext(),
             gucs: guc::store::plan_settings_fingerprint(),
             catalog: l2cache::view_moves(),
-            plans: plancache::PlanCacheInvalCounter(),
+            plans: plancache::PlanCacheKeptCounter(),
         }
     }
 }
@@ -162,6 +162,7 @@ pub(super) fn remember(source: CachedPlanSourceHandle, declared: &[Oid]) -> PgRe
             return Ok(());
         }
     }
+    plancache::MarkCachedPlanReparsed(source);
     let entry = Previous {
         source,
         declared: declared.to_vec(),

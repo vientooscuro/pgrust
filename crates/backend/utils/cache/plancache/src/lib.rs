@@ -99,8 +99,8 @@ struct CachedPlanSource {
     // Some only when the invalidation slot holds a value-specific plan.
     binding: Option<Vec<u8>>,
     depends_on_rls: bool,
-    // The settings it was analyzed under (`guc::store::plan_settings_fingerprint`).
-    settings: u64,
+    // An unnamed statement kept for a Parse of its text (`MarkCachedPlanReparsed`).
+    reparsed: bool,
     rewrite_role_id: Oid,
     rewrite_row_security: bool,
     is_complete: bool,
@@ -604,7 +604,7 @@ fn create_cached_plan_flags(
         gplan: None,
         binding: None,
         depends_on_rls: false,
-        settings: 0,
+        reparsed: false,
         rewrite_role_id: InvalidOid,
         rewrite_row_security: false,
         is_complete: false,
@@ -689,11 +689,9 @@ pub fn CompleteCachedPlan(
     let depends_on_rls = query_list.iter().any(|q| q.hasRowSecurity);
     let rewrite_role_id = miscinit::GetUserId();
     let rewrite_row_security = guc_tables::backing::row_security();
-    let settings = guc::store::plan_settings_fingerprint();
     with_source(h, |src| {
         src.query_list = query_list;
         src.planner_locks = None;
-        src.settings = settings;
         src.depends_on_rls = depends_on_rls;
         src.rewrite_role_id = rewrite_role_id;
         src.rewrite_row_security = rewrite_row_security;
@@ -984,10 +982,25 @@ fn search_path_generation_matches(h: CachedPlanSourceHandle) -> PgResult<bool> {
 
 thread_local! {
     static INVAL_COUNTER: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    // INVAL_COUNTER's moves by a DISCARD ALL that kept the reparsed sources.
+    static DISCARD_BUMPS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    // `guc::store::plan_settings_generation` at the thread's last DISCARD ALL.
+    static DISCARDED_AT: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
 }
 
 pub fn PlanCacheInvalCounter() -> u64 {
     INVAL_COUNTER.with(core::cell::Cell::get)
+}
+
+/// `PlanCacheInvalCounter` for what a DISCARD ALL may keep (`DiscardPlans`): it moves at every other invalidation.
+pub fn PlanCacheKeptCounter() -> u64 {
+    INVAL_COUNTER.get().wrapping_sub(DISCARD_BUMPS.get())
+}
+
+/// The source is an unnamed statement its client parses again before each use, with no literal whose input reads the
+/// session (`QueryHasSessionLiteral`): DISCARD ALL leaves it.
+pub fn MarkCachedPlanReparsed(h: CachedPlanSourceHandle) {
+    with_source(h, |src| src.reparsed = true);
 }
 
 fn bump_inval_counter() {
@@ -1364,7 +1377,6 @@ fn RevalidateCachedQuery(
     let depends_on_rls = query_list.iter().any(|q| q.hasRowSecurity);
     let rewrite_role_id = miscinit::GetUserId();
     let rewrite_row_security = guc_tables::backing::row_security();
-    let settings = guc::store::plan_settings_fingerprint();
     with_cache(|pc| {
         let src = source_mut(pc, h);
         src.query_ctx = new_qctx;
@@ -1377,7 +1389,6 @@ fn RevalidateCachedQuery(
             src.result_desc = result_desc;
         }
         src.depends_on_rls = depends_on_rls;
-        src.settings = settings;
         src.rewrite_role_id = rewrite_role_id;
         src.rewrite_row_security = rewrite_row_security;
         src.is_valid = true;
@@ -2529,14 +2540,13 @@ pub fn PlanCacheSysCallback(_arg: Datum, _cacheid: i32, _hashvalue: u32) {
     ResetPlanCache();
 }
 
-pub fn ResetPlanCache() {
-    bump_inval_counter();
+fn invalidate_saved(which: impl Fn(&CachedPlanSource) -> bool) {
     with_cache(|pc| {
         for i in 0..pc.saved_plan_list.len() {
             let h = pc.saved_plan_list[i];
             let src = source_mut(pc, h);
             // Never invalidate what a new parse/plan cycle can't change — particularly ROLLBACK.
-            if !src.is_valid || !src.requires_reval {
+            if !src.is_valid || !src.requires_reval || !which(src) {
                 continue;
             }
             if let Some(gplan) = invalidate_source_entry(src) {
@@ -2544,27 +2554,29 @@ pub fn ResetPlanCache() {
             }
         }
     });
+}
+
+pub fn ResetPlanCache() {
+    bump_inval_counter();
+    invalidate_saved(|_| true);
     if plancache_portal_seams::engine_plan_cache_reset::is_installed() {
         plancache_portal_seams::engine_plan_cache_reset::call();
     }
 }
 
-/// DISCARD ALL's reset, after the settings went back: what it leaves to see is that nothing analyzed or planned under
-/// other settings lives on. A pooled session ends every request with one, mostly with no setting changed; then each
-/// valid source and plan is what a new analysis would build and stays, under the invalidation checks of any other.
-pub fn DiscardChangedPlans() {
-    let now = guc::store::plan_settings_fingerprint();
-    let stands = with_cache(|pc| {
-        (0..pc.saved_plan_list.len()).all(|i| {
-            let h = pc.saved_plan_list[i];
-            let src = source_mut(pc, h);
-            let (valid, settings, gplan) = (src.is_valid && src.requires_reval, src.settings, src.gplan);
-            !valid || settings == now && gplan.is_none_or(|p| { let p = plan_mut(pc, p); !p.is_valid || p.settings == now })
-        })
-    });
-    if !stands {
+/// DISCARD ALL's reset. Every saved source is analyzed anew at its next use, as after `ResetPlanCache`: a literal its
+/// analysis read ('today', 'f()'::regprocedure) answers for now only until then. The unnamed statements parked for a later
+/// Parse of their text (`MarkCachedPlanReparsed`) stay, and Gravity's caches with them, unless a plan setting moved since
+/// the session's last DISCARD ALL: so whatever stays was analyzed, planned and compiled under the settings of now.
+pub fn DiscardPlans() {
+    let now = guc::store::plan_settings_generation();
+    if DISCARDED_AT.replace(Some(now)) != Some(now) {
         ResetPlanCache();
+        return;
     }
+    bump_inval_counter();
+    DISCARD_BUMPS.set(DISCARD_BUMPS.get().wrapping_add(1));
+    invalidate_saved(|src| !src.reparsed);
 }
 
 pub fn PlanCacheCensus() -> (usize, usize, usize) {
