@@ -1679,6 +1679,13 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
             }
         }
     };
+    if t.unfiled.is_some() && b.reporting() {
+        let line = match front.as_ref() {
+            None => format!("gravity: no front walk: {:?}", crate::inputs::front::refusal(arena, pstmt)), // alloc: Cold
+            Some(_) => format!("gravity: graph-bound recipes: {:?}", recipes.iter().filter(|r| graph_bound(r)).map(crate::ops::scan::front_kind::tpl_kind).collect::<Vec<_>>()), // alloc: Cold
+        };
+        b.report_line(&line);
+    }
     bind(mcx, pstmt, params, key, &nodes, (program, tpl, recipes, owner), Some(&graph), est, t, out)
 }
 

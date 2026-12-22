@@ -88,61 +88,162 @@ fn push_leaf(r: &crate::admit::SiteTpl, q: &types_nodes::NodeList<'static>, part
     Ok(Some(Ok(true)))
 }
 
-/// D2754 part 4: what a front-key hit, bound without the graph, needs to bind a one-index bitmap whose recheck reads
-/// executor parameters as `bind` does: the key words in the host's order (word, parameter id) and the parameters the recheck
-/// reads, as the admitting graph's `bind` found them. The front key keys every Param's kind and id (inputs/front.rs), so
-/// every statement filed under one key has these ids at these words.
+/// D2754 part 4: what a front-key hit, bound without the graph, needs to bind a bitmap (one index or a tree) whose recheck
+/// or keys read executor parameters as `bind` / `bind_tree` do: the site's words in the host's order (word, parameter id),
+/// the parameters the recheck reads, and where the hit's own plan holds each key the host computes. The front key keys
+/// every Param's kind and id and every clause's shape (inputs/front.rs), so every statement filed under one key has these
+/// ids at these words and its own keys at these positions.
 pub struct ParamWords {
     words: Box<[(u16, u16)]>,
     read: Box<[i32]>,
+    keys: Box<[KeyAt]>,
 }
 
-/// D2754 part 4: `ParamWords` for bitmap source `s` of `graph` when `bind` would bind it with a parameter-reading recheck and
-/// no key the host computes (`key_words`' bare PARAM_EXEC arguments only; a computed key stays graph-bound), a recipe of
-/// `n_words` words, no hazard line crossed, and every parameter the recheck reads a key's; `None`: graph-bound as before.
-pub(crate) fn front_words(graph: &PipelineGraph<'_>, s: &Source<'_>, n_words: usize) -> Option<ParamWords> {
-    let Source::Bitmap { plan: BitmapPlan::Index { keys, .. }, recheck, .. } = s else { return None };
+/// A computed key of word `word`: the node at pre-order position `at` of the index clauses of the bitmap's leaf `leaf`, of
+/// tag `tag` (param_key.rs `PlanKeys`' rule: another tag there refuses).
+struct KeyAt {
+    word: u16,
+    leaf: u32,
+    at: u32,
+    tag: types_nodes::NodeTag,
+}
+
+/// The index clauses of each BitmapIndexScan under bitmap subtree `n`, in the recipes' leaf order (sites_heap.rs
+/// `leaf_recipes`), to `f`; false over any other node.
+fn leaf_quals(n: Node<'static>, f: &mut dyn FnMut(&'static types_nodes::NodeList<'static>)) -> bool {
+    stack_depth_core::check_stack_depth_or_panic();
+    if let Some(s) = n.as_bitmap_index_scan() {
+        f(&s.indexqual);
+        return true;
+    }
+    let kids = n.as_bitmap_and().map(|a| &a.bitmapplans).or_else(|| n.as_bitmap_or().map(|o| &o.bitmapplans));
+    kids.is_some_and(|l| l.iter().all(|c| leaf_quals(c, f)))
+}
+
+/// Each node of bitmap subtree `n`'s index clauses with its leaf and its pre-order position there, to `f`.
+fn leaf_nodes(n: Node<'static>, f: &mut dyn FnMut(u32, u32, Node<'static>)) -> bool {
+    let mut leaf = 0;
+    leaf_quals(n, &mut |l| {
+        let mut at = 0;
+        l.iter().for_each(|c| {
+            gravity_decompose::expr::walk(c, &mut |x| {
+                f(leaf, at, x);
+                at += 1;
+                true
+            });
+        });
+        leaf += 1;
+    })
+}
+
+/// D2754 part 4: `ParamWords` for bitmap source `s` of `graph` over the plan's bitmap subtree `sub`, when `bind` /
+/// `bind_tree` would bind it over executor parameters or computed keys: leaves of `lens` words each, no hazard line
+/// crossed, every parameter the recheck reads a key's, and every computed key a node of the plan's own clauses (decompose
+/// rebuilt none); `None`: graph-bound as before.
+pub(crate) fn front_words(graph: &PipelineGraph<'_>, s: &Source<'_>, sub: Node<'static>, lens: &[usize]) -> Option<ParamWords> {
+    let Source::Bitmap { plan, recheck, .. } = s else { return None };
     // memsig E-prog: the admission's scratch on the admitting statement (the recipe set's owner at birth, admit `registry`)
     fn on<T>() -> memledger::ChargedVec<T> {
         memledger::ChargedVec::new(Some(memledger::charge::statement_owner()), memledger::Kind::Region) // alloc: Exec charged statement_owner
     }
     let mut read = on();
     exec_ids(recheck, &mut read);
-    let mut at = Words { words: on(), keys: on(), ids: on(), w: 0 };
-    if read.is_empty() || !key_words(keys, is_inner(graph, s), &mut at) || !at.keys.is_empty() || usize::from(at.w) != n_words {
+    let at = site_words(plan, is_inner(graph, s), lens, Words { words: on(), keys: on(), ids: on(), w: 0 }).ok()?;
+    if read.is_empty() && at.keys.is_empty() {
         return None;
     }
-    if hazard(graph).is_some() && at.words.iter().any(|&(_, p)| !read.contains(&i32::from(p))) {
+    let one = matches!(plan, BitmapPlan::Index { .. });
+    let unread = || at.words.iter().any(|&(_, p)| !read.contains(&i32::from(p)));
+    if hazard(graph).is_some() && (!one || !at.keys.is_empty() || unread()) {
         return None;
     }
     if read.iter().any(|id| !at.words.iter().any(|&(_, p)| i32::from(p) == *id)) {
         return None;
     }
-    at.inputs();
-    Some(ParamWords { words: at.words[..].into(), read: read[..].into() }) // alloc: Program
+    let mut keys = Vec::with_capacity(at.keys.len()); // alloc: Program
+    for &(word, v) in at.keys.iter() {
+        let mut found = None;
+        leaf_nodes(sub, &mut |leaf, at, x| {
+            if found.is_none() && x.ptr_eq(v) {
+                found = Some(KeyAt { word, leaf, at, tag: x.node_tag() });
+            }
+        });
+        keys.push(found?); // alloc: Program
+    }
+    Some(ParamWords { words: at.words[..].into(), read: read[..].into(), keys: keys.into() }) // alloc: Program
 }
 
-/// D2754 part 4: `bind` on a front-key hit (no graph): a one-index bitmap whose admission recorded `ParamWords` and the
-/// BitmapHeapScan's node id compiles this execution's own recheck, that node's `bitmapqualorig` (sites_heap.rs
-/// `front_qual`), over the recorded words, as `bind` compiles the graph's. A recheck reading other parameters refuses by
-/// name. `None` (no words recorded, or no front plan: an InitPlan's or an Append arm's registry): m2_admit.rs's bind as before.
-fn front_bind(site: (&crate::admit::SiteTpl, u32, i32), front: (Option<i32>, Option<&ParamWords>), reg: &mut HostRegistry, cx: &BindCx<'_>, exprs: &mut shapes::KeyExprs) -> PgResult<Option<Result<bool, Refused>>> {
-    let ((r, relid, node), (Some(pw), Some((pstmt, id)))) = (site, (front.1, cx.front.zip(front.0))) else { return Ok(None) };
-    let Some(q) = crate::ops::scan::sites_heap::front_qual(pstmt, id, relid, node) else {
-        return Ok(Some(refuse("hosts", "a bitmap recipe without its source in this execution's plan")));
+/// The recheck and the words of a front-key hit's own plan (`front_words`): the BitmapHeapScan `id` over `relid` above
+/// bitmap subtree `sub` (sites_heap.rs `front_qual`), its keys at their recorded positions. A recheck or a key over other
+/// parameters, or another node where a key was, refuses by name.
+#[allow(clippy::type_complexity)]
+fn front_site(pw: &ParamWords, pstmt: &'static types_nodes::plannodes::PlannedStmt<'static>, id: i32, relid: u32, sub: i32, cx: &BindCx<'_>) -> Result<(&'static types_nodes::NodeList<'static>, Words<'static>), Refused> {
+    use crate::ops::scan::sites_heap::{front_qual, plan_node};
+    let Some(q) = front_qual(pstmt, id, relid, sub) else {
+        return refuse("hosts", "a bitmap recipe without its source in this execution's plan");
     };
     if !same_exec_ids(q, &pw.read) {
-        return Ok(Some(refuse("hosts", "a bitmap recheck over executor parameters other than its filed key words' (D2754)")));
+        return refuse("hosts", "a bitmap recheck over executor parameters other than its filed key words' (D2754)");
     }
     let mut at = Words::on(cx);
     at.words.with_vec(|v| v.extend_from_slice(&pw.words)); // alloc: Exec charged cx.owner
+    if pw.keys.is_empty() {
+        return Ok((q, at));
+    }
+    let mut known = true;
+    if let Some(sub) = plan_node(pstmt, sub) {
+        leaf_nodes(sub, &mut |leaf, pos, x| {
+            for k in pw.keys.iter().filter(|k| (k.leaf, k.at, k.tag) == (leaf, pos, x.node_tag())) {
+                known &= gravity_lowerv4::rerun::params_key::key_ids_by(x, &mut |id| known_id(&pw.words, id, &mut at.w));
+                at.keys.with_vec(|v| v.push((k.word, x))); // alloc: Exec charged at.keys
+            }
+        });
+    }
+    // `at.w` counts the parameters no word carries (`known_id`)
+    if !known || at.w != 0 || at.keys.len() != pw.keys.len() {
+        return refuse("hosts", "a bitmap index key other than its filed one (D2754)");
+    }
+    // the host evaluates them in the graph's order (`key_words`), which an index's columns set, not its clauses
+    at.keys.with_vec(|v| v.sort_unstable_by_key(|k| k.0));
+    at.w = pw.words.len() as u16;
+    Ok((q, at))
+}
+
+/// Counts parameter `id` in `lost` when no word of `words` carries it.
+fn known_id(words: &[(u16, u16)], id: i32, lost: &mut u16) {
+    *lost += u16::from(!words.iter().any(|&(_, p)| i32::from(p) == id));
+}
+
+/// D2754 part 4: `bind` on a front-key hit (no graph): a one-index bitmap whose admission recorded `ParamWords` and the
+/// BitmapHeapScan's node id compiles this execution's own recheck and keys over the recorded words, as `bind` compiles the
+/// graph's. `None` (no words recorded, or no front plan: an InitPlan's or an Append arm's registry): m2_admit.rs's bind as
+/// before.
+fn front_bind(site: (&crate::admit::SiteTpl, u32, i32), front: (Option<i32>, Option<&ParamWords>), reg: &mut HostRegistry, cx: &BindCx<'_>, exprs: &mut shapes::KeyExprs) -> PgResult<Option<Result<bool, Refused>>> {
+    let ((r, relid, node), (Some(pw), Some((pstmt, id)))) = (site, (front.1, cx.front.zip(front.0))) else { return Ok(None) };
+    let (q, at) = match front_site(pw, pstmt, id, relid, node, cx) {
+        Ok(s) => s,
+        Err(why) => return Ok(Some(Err(why))),
+    };
     push_leaf(r, q, parts(q, &pw.read, at, cx, exprs)?, reg, cx, exprs)
 }
 
 /// W4a: `Some` when the tree `tree` (over `relid`, plan root `root`) has a recheck reading executor parameters: bound into
-/// `reg` or refused by name. `None`: m2_admit.rs's tree arm takes it as before.
-pub(crate) fn bind_tree(tree: &TreeRecipe, relid: u32, root: i32, reg: &mut HostRegistry, cx: &BindCx<'_>, exprs: &mut shapes::KeyExprs) -> PgResult<Option<Result<bool, Refused>>> {
-    let Some(graph) = cx.graph else { return Ok(None) };
+/// `reg` or refused by name. `None`: m2_admit.rs's tree arm takes it as before. On a front-key hit (no graph) `front`'s
+/// words and the hit's own plan stand for the graph (`front_site`).
+pub(crate) fn bind_tree(tree: &TreeRecipe, relid: u32, root: i32, front: (Option<i32>, Option<&ParamWords>), reg: &mut HostRegistry, cx: &BindCx<'_>, exprs: &mut shapes::KeyExprs) -> PgResult<Option<Result<bool, Refused>>> {
+    let mut push = |parts: Result<(FilterFn, Rc<ExecVals>, Rc<[(u16, u16)]>, Rc<[(u16, KeyFn)]>), Refused>| {
+        parts.map(|(recheck, vals, words, keys)| {
+            reg.push_rung(Box::new(ParamTreeRecipe { tree: tree.clone(), recheck, vals, words, keys })); // alloc: Program
+            true
+        })
+    };
+    let Some(graph) = cx.graph else {
+        let (Some(pw), Some((pstmt, id))) = (front.1, cx.front.zip(front.0)) else { return Ok(None) };
+        return Ok(Some(match front_site(pw, pstmt, id, relid, root, cx) {
+            Ok((q, at)) => push(parts(q, &pw.read, at, cx, exprs)?),
+            Err(why) => Err(why),
+        }));
+    };
     let mut all = cx.charged_vec();
     all.with_vec(|v| graph.pipelines.iter().for_each(|p| sources(p, v))); // alloc: Exec charged cx.owner
     let Some((plan, q, inner)) = all.iter().find_map(|(s, _)| match s {
@@ -164,10 +265,7 @@ pub(crate) fn bind_tree(tree: &TreeRecipe, relid: u32, root: i32, reg: &mut Host
         Ok(at) => at,
         Err(why) => return Ok(Some(refuse("hosts", why))),
     };
-    Ok(Some(parts(q, &read, at, cx, exprs)?.map(|(recheck, vals, words, keys)| {
-        reg.push_rung(Box::new(ParamTreeRecipe { tree: tree.clone(), recheck, vals, words, keys })); // alloc: Program
-        true
-    })))
+    Ok(Some(push(parts(q, &read, at, cx, exprs)?)))
 }
 
 /// A key's arguments, one per key word: a comparison's or `= ANY`'s one, a row comparison's members, a null test's none.
@@ -451,5 +549,20 @@ mod tests {
         assert!(!computed_in(&t, false) && computed_in(&t, true), "a bound key is a host key on an inner walk only");
         let at = site_words(&t, true, &[1, 1], Words::default()).expect("leaf words"); // alloc: Cold
         assert_eq!((at.words.to_vec(), at.keys.iter().map(|k| k.0).collect::<Vec<_>>(), at.ids.to_vec()), (vec![(1, 0)], vec![0], vec![]), "the bound key's word 0, no input cell"); // alloc: Cold
+    }
+    /// D2754 part 4: each node of a tree's index clauses by its leaf and its pre-order position there, which two plans of
+    /// one shape share.
+    #[test]
+    fn a_trees_clause_nodes_are_numbered_by_leaf() {
+        use types_nodes::plannodes::{BitmapAnd, BitmapIndexScan};
+        let mcx = Box::leak(Box::new(mcx::MemoryContext::new("bitmap leaf nodes"))).mcx(); // alloc: Cold
+        let c = |v| Node::mk_const(mcx, types_core::INT4OID, -1, 0, 4, datum::Datum::from_i32(v), false, true).unwrap();
+        let leaf = |l: &[Node<'static>]| Node::mk(mcx, BitmapIndexScan { indexqual: NodeList::from_slice(mcx, l).unwrap(), ..Default::default() }).unwrap();
+        let (a, b, d) = (c(1), c(2), c(3));
+        let tree = Node::mk(mcx, BitmapAnd { bitmapplans: NodeList::from_slice(mcx, &[leaf(&[a]), leaf(&[b, d])]).unwrap(), ..Default::default() }).unwrap();
+        let mut at = Vec::new(); // alloc: Cold
+        assert!(leaf_nodes(tree, &mut |l, i, n| at.push((l, i, n.ptr_eq(a) || n.ptr_eq(b))))); // alloc: Cold
+        assert_eq!(at, [(0, 0, true), (1, 0, true), (1, 1, false)]);
+        assert!(!leaf_nodes(a, &mut |_, _, _| ()), "no bitmap subtree");
     }
 }

@@ -27,12 +27,14 @@ pub const BIND: &[Bind] = &[bind, crate::ops::scan::param_tid::bind];
 
 /// A bitmap tree's recipe as filed under the key: the tree, and the heap relation plus the tree root's plan node, by
 /// which BIND finds this execution's `bitmapqualorig` in the graph; `heap` (D2754): the BitmapHeapScan's plan node, from
-/// which a front-key hit reads it instead (`plan_recheck`).
+/// which a front-key hit reads it instead (`plan_recheck`), over `words` where the tree reads executor parameters
+/// (`plan_param`).
 pub(crate) struct TreeTpl {
     pub(crate) tree: TreeRecipe,
     pub(crate) relid: u32,
     pub(crate) root: i32,
     pub(crate) heap: Option<i32>,
+    pub(crate) words: Option<Arc<crate::ops::scan::bitmap_param::ParamWords>>,
 }
 
 /// A recipe template holding a relation's cached descriptors or compiled quals (not `Send` / `Sync`) as a `RecipeTpl::Rung`.
@@ -106,17 +108,16 @@ fn bitmap(cx: &AdmitCx<'_>) -> AdmitResult {
         };
         return Ok(Ok(Some(RecipeTpl::Rung(Arc::new(Local(MorselTpl { range, bitmap })))))); // alloc: Program
     }
-    let heap = plan_recheck(cx);
+    let (heap, words) = match plan_recheck(cx) {
+        Some(h) => (Some(h), None),
+        None => plan_param(cx, &leaves).map_or((None, None), |(h, w)| (Some(h), Some(Arc::new(w)))), // alloc: Program
+    };
     Ok(Ok(Some(match (plan, shape) {
         (BitmapPlan::Index { indexid, node_id, .. }, Shape::Leaf(_)) => {
-            let (heap, words) = match heap {
-                Some(h) => (Some(h), None),
-                None => plan_param(cx, leaves[0].words.len()).map_or((None, None), |(h, w)| (Some(h), Some(Arc::new(w)))), // alloc: Program
-            };
             RecipeTpl::Bitmap(leaves.remove(0), cx.site.relation, *indexid, *node_id, heap, words)
         }
         (BitmapPlan::And { node_id, .. } | BitmapPlan::Or { node_id, .. }, shape) => {
-            RecipeTpl::Rung(Arc::new(Local(TreeTpl { tree: TreeRecipe { leaves, shape }, relid: cx.site.relation, root: *node_id, heap }))) // alloc: Program
+            RecipeTpl::Rung(Arc::new(Local(TreeTpl { tree: TreeRecipe { leaves, shape }, relid: cx.site.relation, root: *node_id, heap, words }))) // alloc: Program
         }
         _ => return Ok(refuse("hosts", "a bitmap plan whose shape is not its tree's")),
     })))
@@ -252,7 +253,7 @@ fn bind(t: &RecipeTpl, reg: &mut HostRegistry, cx: &BindCx<'_>, exprs: &mut shap
         },
         RecipeTpl::Rung(any) => {
             if let Some(Local(t)) = any.downcast_ref::<Local<TreeTpl>>() {
-                if let Some(r) = crate::ops::scan::bitmap_param::bind_tree(&t.tree, t.relid, t.root, reg, cx, exprs)? { return Ok(r) } // W4a (V4R-550): a recheck over the leaves' parameters
+                if let Some(r) = crate::ops::scan::bitmap_param::bind_tree(&t.tree, t.relid, t.root, (t.heap, t.words.as_deref()), reg, cx, exprs)? { return Ok(r) } // W4a (V4R-550): a recheck over the leaves' parameters
                 let root = |p: &BitmapPlan<'_>| matches!(p, BitmapPlan::And { node_id, .. } | BitmapPlan::Or { node_id, .. } if *node_id == t.root);
                 match recheck(cx, exprs, t.relid, (t.heap, t.root), true, root)? {
                     Ok((f, _)) => reg.push_rung(Box::new(BitmapTreeRecipe { tree: t.tree.clone(), recheck: f })), // alloc: Program
@@ -404,15 +405,17 @@ pub(crate) fn front_qual(pstmt: &'static types_nodes::plannodes::PlannedStmt<'st
     shape.then_some(&s.bitmapqualorig)
 }
 
-/// D2754 part 4: for a one-index bitmap whose recheck reads executor parameters, the BitmapHeapScan whose own
-/// `bitmapqualorig` is that recheck (by identity, as `plan_recheck`) and the words bitmap_param.rs `bind` would bind it over
-/// (`front_words`: no host-computed key, no hazard); a front-key hit compiles its own plan's recheck over them. `None`: the
-/// recipe binds from the graph alone, as before.
-fn plan_param(cx: &AdmitCx<'_>, n_words: usize) -> Option<(i32, crate::ops::scan::bitmap_param::ParamWords)> {
+/// D2754 part 4: for a bitmap of leaves `leaves` whose recheck or keys read executor parameters, the BitmapHeapScan whose
+/// own `bitmapqualorig` is that recheck (by identity, as `plan_recheck`) and the words bitmap_param.rs would bind it over
+/// (`front_words`: no hazard); a front-key hit compiles its own plan's recheck and keys over them. `None`: the recipe binds
+/// from the graph alone, as before.
+fn plan_param(cx: &AdmitCx<'_>, leaves: &[SiteRecipe]) -> Option<(i32, crate::ops::scan::bitmap_param::ParamWords)> {
     let Source::Bitmap { recheck, .. } = cx.source else { return None };
-    let words = crate::ops::scan::bitmap_param::front_words(cx.graph, cx.source, n_words)?;
     let n = plan_find(cx.pstmt, &|n| n.as_bitmap_heap_scan().is_some_and(|s| core::ptr::eq(&s.bitmapqualorig, *recheck)))?;
-    Some((n.as_plan()?.plan_node_id, words))
+    let p = n.as_plan()?;
+    let lens: Vec<usize> = leaves.iter().map(|l| l.words.len()).collect(); // alloc: Cold
+    let words = crate::ops::scan::bitmap_param::front_words(cx.graph, cx.source, p.lefttree?, &lens)?;
+    Some((p.plan_node_id, words))
 }
 
 /// D2754: the plan node id of the BitmapHeapScan whose own `bitmapqualorig` is this bitmap source's recheck (found by

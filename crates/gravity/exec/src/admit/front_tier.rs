@@ -214,7 +214,7 @@ fn rung_portable(r: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn co
     if let Some(Local(t)) = r.downcast_ref::<Local<TreeTpl>>() {
         // a tree whose recheck binds from the graph is never filed under the front key (D411)
         t.heap?;
-        return Some(Arc::new(Local(TreeTpl { tree: tree(&t.tree)?, relid: t.relid, root: t.root, heap: t.heap }))); // alloc: Cold
+        return Some(Arc::new(Local(TreeTpl { tree: tree(&t.tree)?, relid: t.relid, root: t.root, heap: t.heap, words: t.words.clone() }))); // alloc: Cold
     }
     if let Some(Local(t)) = r.downcast_ref::<Local<MorselTpl>>() {
         let bitmap = match &t.bitmap {
@@ -476,7 +476,7 @@ mod tests {
     fn a_plan_rechecked_bitmap_tree_is_portable_and_copied_per_reader() {
         use crate::ops::scan::sites_heap::{Local, TreeTpl};
         use gravity_hosts::ops::scan::bitmap_window::{Shape, TreeRecipe};
-        let tree = |heap| RecipeTpl::Rung(Arc::new(Local(TreeTpl { tree: TreeRecipe { leaves: Vec::new(), shape: Shape::And(vec![Shape::Leaf(0), Shape::Leaf(1)]) }, relid: 1, root: 2, heap })));
+        let tree = |heap| RecipeTpl::Rung(Arc::new(Local(TreeTpl { tree: TreeRecipe { leaves: Vec::new(), shape: Shape::And(vec![Shape::Leaf(0), Shape::Leaf(1)]) }, relid: 1, root: 2, heap, words: None })));
         let planned = tree(Some(3));
         let p = portable(core::slice::from_ref(&planned)).expect("a plan-rechecked tree is portable");
         let copied = |t: &AdmitTpl| match t {

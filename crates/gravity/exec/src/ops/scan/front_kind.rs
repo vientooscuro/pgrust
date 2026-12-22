@@ -73,7 +73,7 @@ pub(crate) fn binds_from_graph(t: &RecipeTpl) -> bool {
 pub(crate) fn fixture_tpls() -> (RecipeTpl, RecipeTpl) {
     use gravity_hosts::ops::scan::bitmap_window::{Shape, TreeRecipe};
     use std::sync::Arc;
-    let tree = RecipeTpl::Rung(Arc::new(Local(TreeTpl { tree: TreeRecipe { leaves: Vec::new(), shape: Shape::Leaf(0) }, relid: 1, root: 2, heap: None }))); // alloc: Cold
+    let tree = RecipeTpl::Rung(Arc::new(Local(TreeTpl { tree: TreeRecipe { leaves: Vec::new(), shape: Shape::Leaf(0) }, relid: 1, root: 2, heap: None, words: None }))); // alloc: Cold
     let other = RecipeTpl::Rung(Arc::new(Local(7u8))); // alloc: Cold
     (tree, other)
 }
