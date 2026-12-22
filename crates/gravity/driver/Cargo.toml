@@ -397,6 +397,10 @@ name = "lcred_landing_credit_at_start"
 path = "tests/lcred_landing_credit_at_start.rs"
 
 [[test]]
+name = "past_grant_keeps_parked"
+path = "tests/past_grant_keeps_parked.rs"
+
+[[test]]
 name = "tb1_spill_take_back"
 path = "tests/tb1_spill_take_back.rs"
 

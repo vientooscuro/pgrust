@@ -476,6 +476,12 @@ impl RegionDepot {
         // D369: the ask is the page-rounded region a fresh take maps; against the raw ask a sub-page one never fit its own
         // parked page, so every take mapped and parked another (+1 entry a take, the scan under the lock growing with them)
         let want = region_bytes(bytes);
+        // An ask its statement's grant cannot hold is served past it, where the parked region is taken warm (`region_past`).
+        // Taken here it failed its charge and was dropped, and the same bytes were mapped and faulted anew, every run
+        // (SERIALIZABLE, whose grant is one participant's: 1.5 ms on a 0.05 ms statement).
+        if life.is_none() && stmt.is_some_and(|s| s.admitted() && s.left() < want as u64) {
+            return None;
+        }
         // option c': a parked reservation serves only a reservation ask (`take_reserved`), never a plain share
         let fits = |b: &RegionBuf| !b.is_reserved() && b.whole() >= bytes && b.whole().saturating_sub(want) <= want / 8;
         let covers = |b: &RegionBuf| !b.is_reserved() && b.whole() >= bytes && b.whole() <= want.saturating_mul(4);

@@ -299,14 +299,14 @@ fn a_region_draw_takes_a_queued_whole_give_of_its_shape_back() {
     }
     assert_eq!(taken(), t0, "no take-back counted");
 
-    // a draw of its shape whose grant cannot hold it (S7): the region goes back to the lane as its owner gave it
+    // a draw of its shape whose grant cannot hold it (S7): the region stays on the lane as its owner gave it
     let jobs0 = giveback::counts().jobs;
     let refused = draw_in(REGION, Some(MIB));
     assert_eq!(refused.at, None, "the taker's grant does not hold it: {refused:?}");
     match job {
         Some(n) => {
             assert_eq!((refused.r.1 - refused.r.0, giveback::landing_bytes()), (0, n), "REAPING and the landing back up by the job's bytes: {refused:?}");
-            assert_eq!((giveback::counts().jobs - jobs0, taken()), (1, t0), "one job more (the re-give), no take-back counted");
+            assert_eq!((giveback::counts().jobs - jobs0, taken()), (0, t0), "never off the lane, no take-back counted");
         }
         None => no_take_back(&refused, jobs0, t0, "S7, after a pool give"),
     }
