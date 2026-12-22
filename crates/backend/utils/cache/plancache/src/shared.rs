@@ -418,7 +418,10 @@ impl Generic {
 }
 
 // plancache.c charges a custom plan its planning only. Here it is also lowered to a program and compiled: a plan of 75
-// relations took 11 ms to make ready (190 units by plancache.c) and ran, at 350 units, in half a millisecond.
+// relations took 11 ms to make ready (190 units by plancache.c) and ran, at 350 units, in half a millisecond. The price:
+// a generic plan under this bound is taken uncompared, so the five custom plans that could show it up may never be
+// built, where PostgreSQL would stay with clearly cheaper custom ones; and over a partitioned table it locks every
+// partition a custom plan would have pruned at planning.
 const READY_FACTOR: f64 = 10.0;
 
 pub(super) struct Choice(core::mem::ManuallyDrop<Arc<Costs>>);
