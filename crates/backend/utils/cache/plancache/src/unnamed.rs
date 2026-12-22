@@ -303,6 +303,10 @@ pub fn GetFunctionPlan(
     h: CachedPlanSourceHandle,
     params: ParamListHandle,
 ) -> PgResult<CachedPlanHandle> {
+    // Before the choice of a path: a source DISCARD ALL reset takes the other backends' plans again.
+    if !params.is_null() && with_source(h, |s| s.is_saved && !s.is_valid) {
+        RevalidateCachedQuery(h, QueryEnvHandle::NULL, true)?;
+    }
     if !params.is_null()
         && guc_tables::vars::plan_cache_mode.read() == guc_tables::consts::PLAN_CACHE_MODE_AUTO
         && with_source(h, |s| {
@@ -377,10 +381,16 @@ fn bound_plan(
     let Some(key) = key.or_else(|| binding(params)) else { return normal_plan() };
     ReleaseGenericPlan(h);
     // A statement of a function body: another backend's plan for these very arguments.
-    let plan = match shared::published_plan(h, Some(&key))? {
-        Some(plan) => plan,
-        None => BuildCachedPlan(h, params, QueryEnvHandle::NULL)?,
+    let (plan, built) = match shared::published_plan(h, Some(&key))? {
+        Some(plan) => (plan, false),
+        None => (BuildCachedPlan(h, params, QueryEnvHandle::NULL)?, true),
     };
+    keep_bound(h, plan, key, built);
+    Ok((plan, false))
+}
+
+// The caller's pin on a plan for the arguments of `key`, and the source's own when the slot may keep it.
+fn keep_bound(h: CachedPlanSourceHandle, plan: CachedPlanHandle, key: Vec<u8>, built: bool) {
     with_cache(|pc| {
         let p = plan_mut(pc, plan);
         // A plan holding what an inlined body's literal read from the session
@@ -396,8 +406,10 @@ fn bound_plan(
             src.binding = Some(key);
             src.gplan = Some(plan);
         }
-        src.total_custom_cost += cost;
-        src.num_custom_plans += 1;
+        // A copied plan cost no planning, so it says nothing for a generic one. The first counts: the lookup trial needs it.
+        if built || src.num_custom_plans == 0 {
+            src.total_custom_cost += cost;
+            src.num_custom_plans += 1;
+        }
     });
-    Ok((plan, false))
 }

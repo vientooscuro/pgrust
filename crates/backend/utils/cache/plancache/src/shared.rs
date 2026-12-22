@@ -1219,11 +1219,16 @@ pub fn ShareFunctionPlan(
 }
 
 /// The source is one statement of the function body `probe` names: when it
-/// needs a plan, it may copy the published one instead of building it.
-pub fn LinkSharedFunction(h: CachedPlanSourceHandle, probe: &SharedProbe) {
+/// needs a plan, it may copy the published one instead of building it, and
+/// when it must be analyzed anew, the published analysis (`readopt`). `word`
+/// as for `ShareFunctionPlan`.
+pub fn LinkSharedFunction(h: CachedPlanSourceHandle, probe: &SharedProbe, word: u32) {
     debug_assert!(probe.env.of_function());
     let link = Box::new(probe.env.clone());
-    drop(with_source(h, |src| src.share.replace(link)));
+    drop(with_source(h, |src| {
+        src.share_word = word;
+        src.share.replace(link)
+    }));
 }
 
 // A new Parse must re-evaluate input functions such as 'now'::timestamp
@@ -1379,21 +1384,20 @@ pub fn SharedStatementCandidates(
 // query list stay the entry's until something reads them (`materialize`).
 struct SourceTrees {
     query_string: &'static str,
-    planner_locks: &'static [(Oid, i32)],
-    relation_oids: &'static [Oid],
-    inval_items: &'static [(i32, u32)],
-    search_path: SearchPathMatcher<'static>,
+    query: QueryFacts,
     result_desc: Option<Rc<TupleDescData<'static>>>,
     param_types: &'static [Oid],
 }
 
-fn copy_source(
-    e: &Entry,
-    source_mcx: Mcx<'static>,
-    query_mcx: Mcx<'static>,
-) -> PgResult<Option<SourceTrees>> {
-    let sql = mcx::slice_borrow_in(source_mcx, e.sql.as_bytes())?;
-    let query_string: &'static str = core::str::from_utf8(sql).expect("query_string is UTF-8");
+// The part that goes with one analysis: it lives in the query arena.
+struct QueryFacts {
+    planner_locks: &'static [(Oid, i32)],
+    relation_oids: &'static [Oid],
+    inval_items: &'static [(i32, u32)],
+    search_path: SearchPathMatcher<'static>,
+}
+
+fn copy_query_facts(e: &Entry, query_mcx: Mcx<'static>) -> PgResult<Option<QueryFacts>> {
     let planner_locks = mcx::slice_borrow_in(query_mcx, &e.source.locks)?;
     let relation_oids = mcx::slice_borrow_in(query_mcx, &e.source.relation_oids)?;
     let inval_items = mcx::slice_borrow_in(query_mcx, &e.source.inval_items)?;
@@ -1405,18 +1409,21 @@ fn copy_source(
     {
         return Ok(None);
     }
+    Ok(Some(QueryFacts { planner_locks, relation_oids, inval_items, search_path }))
+}
+
+fn copy_source(
+    e: &Entry,
+    source_mcx: Mcx<'static>,
+    query_mcx: Mcx<'static>,
+) -> PgResult<Option<SourceTrees>> {
+    let sql = mcx::slice_borrow_in(source_mcx, e.sql.as_bytes())?;
+    let query_string: &'static str = core::str::from_utf8(sql).expect("query_string is UTF-8");
+    let Some(query) = copy_query_facts(e, query_mcx)? else { return Ok(None) };
     // Built from the entry's list: the descriptor keeps nothing of it.
     let result_desc = plan_cache_compute_result_desc(source_mcx, e.source.queries)?;
     let param_types = mcx::slice_borrow_in(source_mcx, &e.source.param_types)?;
-    Ok(Some(SourceTrees {
-        query_string,
-        planner_locks,
-        relation_oids,
-        inval_items,
-        search_path,
-        result_desc,
-        param_types,
-    }))
+    Ok(Some(SourceTrees { query_string, query, result_desc, param_types }))
 }
 
 // The invalidation callbacks walk the saved list only.
@@ -1446,22 +1453,98 @@ fn unwatch(h: CachedPlanSourceHandle) {
 // transaction, and every invalidation those locks delivered processed.
 fn verify(h: CachedPlanSourceHandle, moves: u64) -> PgResult<bool> {
     watch(h);
-    let locked = (|| {
-        let mut snapshot_set = false;
-        if !snapmgr::ActiveSnapshotSet() {
-            let snap: snapmgr::Snapshot = snapmgr::GetTransactionSnapshot()?;
-            snapmgr::PushActiveSnapshot(&snap)?;
-            snapshot_set = true;
-        }
-        let locked = TryLockCachedQuery(h);
-        if snapshot_set {
-            snapmgr::PopActiveSnapshot()?;
-        }
-        locked
-    })();
+    let locked = lock_adopted(h);
     let valid = with_source(h, |src| src.is_valid);
     unwatch(h);
     Ok(locked? && valid && l2cache::view_moves() == moves)
+}
+
+fn lock_adopted(h: CachedPlanSourceHandle) -> PgResult<bool> {
+    let mut snapshot_set = false;
+    if !snapmgr::ActiveSnapshotSet() {
+        let snap: snapmgr::Snapshot = snapmgr::GetTransactionSnapshot()?;
+        snapmgr::PushActiveSnapshot(&snap)?;
+        snapshot_set = true;
+    }
+    let locked = TryLockCachedQuery(h);
+    if snapshot_set {
+        snapmgr::PopActiveSnapshot()?;
+    }
+    locked
+}
+
+/// An invalid source of a function body's statement (DISCARD ALL, a changed
+/// catalog, another search path) takes the published analysis of that
+/// statement, if there is one this backend's view and environment allow, in
+/// place of analyzing it anew: what the function's first call on a new
+/// connection does. A statement with a literal that reads the session is
+/// never published (`body_reads_session`), so it is always analyzed. False
+/// leaves the source invalid.
+pub(super) fn readopt(h: CachedPlanSourceHandle) -> PgResult<bool> {
+    let linked = with_source(h, |src| {
+        let env = src.share.as_deref()?;
+        (src.is_saved && !src.dead && !src.is_oneshot && !src.fixed_result).then(|| {
+            (env.scope.clone(), src.query_string, src.param_types, src.cursor_options, src.share_word, src.result_desc.clone())
+        })
+    });
+    let Some((scope, sql, declared, cursor_options, word, old_desc)) = linked else { return Ok(false) };
+    let scratch = leak_ctx("SharedStatement probe");
+    let fits = (|| -> PgResult<Option<(SharedProbe, SharedStatement)>> {
+        let Some(probe) = SharedFunctionProbe(ctx_mcx(scratch), &scope)? else { return Ok(None) };
+        let Some(first) = SharedStatementCandidates(&probe, sql, declared).into_iter().next() else { return Ok(None) };
+        let e: &Entry = &first.0;
+        // The row the owner built its result from: a change is for the usual reanalysis to judge.
+        let desc = plan_cache_compute_result_desc(ctx_mcx(scratch), e.source.queries)?;
+        let same_row = match (&old_desc, &desc) {
+            (None, None) => true,
+            (Some(o), Some(n)) => tupdesc::equalRowTypes(o, n),
+            _ => false,
+        };
+        Ok((same_row && e.source.word == word && e.source.cursor_options == cursor_options).then_some((probe, first)))
+    })();
+    reclaim_ctx(scratch);
+    let Some((probe, first)) = fits? else { return Ok(false) };
+    let e: &Entry = &first.0;
+
+    let query_ctx = copy_context("CachedPlanQuery", e.source.query_bytes);
+    let facts = match copy_query_facts(e, ctx_mcx(query_ctx)) {
+        Ok(Some(facts)) => facts,
+        other => {
+            reclaim_ctx(query_ctx);
+            return other.map(|_| false);
+        }
+    };
+    ReleaseGenericPlan(h);
+    let (old_ctx, old_lazy) = with_source(h, |src| {
+        let mut old_ctx = core::mem::replace(&mut src.query_ctx, query_ctx);
+        // Dropped before its arena is.
+        src.search_path = Some(facts.search_path);
+        src.query_list = &[];
+        src.planner_locks = Some(facts.planner_locks);
+        src.relation_oids = facts.relation_oids;
+        src.inval_items = facts.inval_items;
+        src.depends_on_rls = false;
+        src.rewrite_role_id = miscinit::GetUserId();
+        src.rewrite_row_security = guc_tables::backing::row_security();
+        src.share = Some(Box::new(probe.env.clone()));
+        src.is_valid = true;
+        if !old_ctx.is_null() && src.live_plans > 0 {
+            src.pending_query_ctxs.push((src.generation, core::mem::replace(&mut old_ctx, core::ptr::null_mut())));
+        }
+        (old_ctx, src.lazy.replace(first.clone()))
+    });
+    drop(old_lazy);
+    reclaim_ctx(old_ctx);
+    let locked = lock_adopted(h);
+    if matches!(locked, Ok(true)) && l2cache::view_moves() == probe.moves {
+        e.adopted.store(true, Ordering::Relaxed);
+        note(SharedEvent::FunctionSourceHit);
+        note_lazy(0);
+        return Ok(true);
+    }
+    invalidate_source(h);
+    note(SharedEvent::Lost);
+    locked.map(|_| false)
 }
 
 /// Build in this backend the complete, valid, unsaved source that Parse
@@ -1510,10 +1593,10 @@ pub fn AdoptCachedPlan(
         reanalyze: None,
         post_rewrite: None,
         query_list: &[],
-        planner_locks: Some(trees.planner_locks),
-        relation_oids: trees.relation_oids,
-        inval_items: trees.inval_items,
-        search_path: Some(trees.search_path),
+        planner_locks: Some(trees.query.planner_locks),
+        relation_oids: trees.query.relation_oids,
+        inval_items: trees.query.inval_items,
+        search_path: Some(trees.query.search_path),
         result_desc: trees.result_desc,
         gplan: None,
         binding: None,
@@ -1529,6 +1612,7 @@ pub fn AdoptCachedPlan(
         sized_query_ctx: true,
         lazy: Some(shared.clone()),
         share: None,
+        share_word: 0,
         generation: 0,
         live_plans: 0,
         saved_pos: 0,

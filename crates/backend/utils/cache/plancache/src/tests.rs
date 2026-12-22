@@ -1972,7 +1972,7 @@ fn function_probe(scope: &[u8]) -> SharedProbe {
 fn own_hooks(h: CachedPlanSourceHandle, probe: &SharedProbe) {
     SetCachedPlanReanalyze(h, stub_reanalyze, 7);
     SetCachedPlanPostRewrite(h, stub_post_rewrite, 3);
-    LinkSharedFunction(h, probe);
+    LinkSharedFunction(h, probe, 0);
     SaveCachedPlan(h).unwrap();
 }
 
@@ -2329,5 +2329,100 @@ fn plan_with_a_declined_body_is_kept_for_the_same_arguments() {
     assert!(hit);
     ReleaseCachedPlan(again);
     ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+// On another thread, as another backend: plan the statement for `keys` in turn and publish what each call ran.
+fn publish_calls(sql: &'static str, scope: &'static [u8], keys: std::ops::Range<i32>) {
+    std::thread::spawn(move || {
+        install();
+        InitPlanCache().unwrap();
+        push_snapshot();
+        let probe = function_probe(scope);
+        let h = function_source(sql, &[INT4OID], &probe);
+        for key in keys {
+            let plan = with_int_param(key, |params| GetFunctionPlan(h, params).unwrap());
+            ShareFunctionPlan(h, plan, &probe, 0);
+            ReleaseCachedPlan(plan);
+        }
+        DropCachedPlan(h);
+    })
+    .join()
+    .unwrap();
+}
+
+fn calls() -> (usize, usize) {
+    (REANALYZE_CALLS.with(Cell::get) as usize, PLANNER_CALLS.with(Cell::get) as usize)
+}
+
+fn function_call(h: CachedPlanSourceHandle, key: i32) -> CachedPlanHandle {
+    let plan = with_int_param(key, |params| GetFunctionPlan(h, params).unwrap());
+    ReleaseCachedPlan(plan);
+    plan
+}
+
+#[test]
+fn function_body_is_copied_again_after_discard_all() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body discarded", b"fn discarded 0");
+    publish_calls(sql, scope, 1..2);
+    let before = calls();
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    function_call(h, 1);
+    for _ in 0..8 {
+        DiscardPlans();
+        assert!(!CachedPlanIsValid(h));
+        let plan = function_call(h, 1);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(true));
+    }
+    assert_eq!(calls(), before, "neither analyzed nor planned here");
+    assert_eq!(CachedPlanCounts(h), (0, 1), "copies do not count towards a generic plan");
+    // Other arguments: planned here, from the copied analysis.
+    DiscardPlans();
+    function_call(h, 2);
+    assert_eq!(calls(), (before.0, before.1 + 1));
+
+    // ANALYZE or ALTER TABLE: the published statement is of before.
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    PlanCacheRelCallback(datum::Datum::from_oid(types_core::InvalidOid), TEST_RELID);
+    function_call(h, 1);
+    assert_eq!(calls(), (before.0 + 1, before.1 + 2));
+    DropCachedPlan(h);
+}
+
+// A body with 'today' or 'now' is never published, so each DISCARD ALL has it read anew; so is a body whose published
+// analysis is another user's, another path's or another result row's.
+#[test]
+fn function_body_that_may_not_be_copied_is_analyzed_after_discard_all() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body private", b"fn private 0");
+    let probe = function_probe(scope);
+    let h = function_source(sql, &[INT4OID], &probe);
+    function_call(h, 1);
+    let before = calls();
+    for n in 1..4 {
+        DiscardPlans();
+        function_call(h, 1);
+        assert_eq!(calls().0, before.0 + n);
+    }
+    DropCachedPlan(h);
+
+    let (sql, scope): (_, &[u8]) = ("select body other user", b"fn other user 0");
+    publish_calls(sql, scope, 1..2);
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    function_call(h, 1);
+    let before = calls();
+    miscinit::SetUserIdAndSecContext(11, 0);
+    DiscardPlans();
+    function_call(h, 1);
+    miscinit::SetUserIdAndSecContext(10, 0);
+    assert_eq!(calls(), (before.0 + 1, before.1 + 1), "the other role's analysis and plan stay its own");
+    DiscardPlans();
+    function_call(h, 1);
+    assert_eq!(calls(), (before.0 + 1, before.1 + 1));
+    with_source(h, |s| s.share_word = 1);
+    DiscardPlans();
+    function_call(h, 1);
+    assert_eq!(calls().0, before.0 + 2, "another result shape is for the reanalysis to judge");
     DropCachedPlan(h);
 }

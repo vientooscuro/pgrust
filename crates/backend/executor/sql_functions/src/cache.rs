@@ -133,6 +133,13 @@ pub(crate) struct SqlFnEntryState<'mcx> {
     shares: RefCell<Vec<ShareSlot>>,
 }
 
+impl SqlFnEntryState<'_> {
+    // What check_sql_stmt_retval said of the statement, for the backends that copy it.
+    fn share_word(&self, qindex: usize) -> u32 {
+        u32::from(qindex + 1 >= self.num_queries && self.returns_tuple.get())
+    }
+}
+
 // A statement's standing with the statements every backend of the process shares (plancache `shared`).
 struct ShareSlot {
     // Taken before the statement's analysis. None: the statement stays this backend's own.
@@ -718,8 +725,7 @@ pub(crate) fn offer_plan(entry: &SqlFnEntry, qindex: usize, cplan: types_portal:
         if (bound && slot.bound_offers >= BOUND_OFFERS) || plancache::CachedPlanSharedSelect(psrc) {
             return;
         }
-        let returns_tuple = qindex + 1 >= s.num_queries && s.returns_tuple.get();
-        let outcome = plancache::ShareFunctionPlan(psrc, cplan, probe, u32::from(returns_tuple));
+        let outcome = plancache::ShareFunctionPlan(psrc, cplan, probe, s.share_word(qindex));
         // A plan copied from the other backends is theirs already: it takes none of this backend's offers.
         if bound && outcome != plancache::SharedEvent::Duplicate {
             slot.bound_offers += 1;
@@ -818,7 +824,7 @@ fn build_query_plansource(
                     if let Some((adopted, word)) = adopted {
                         // The hooks are this entry's own: the copied source carries none.
                         install_sqlfn_hooks(owner, adopted, qindex, true);
-                        plancache::LinkSharedFunction(adopted, p);
+                        plancache::LinkSharedFunction(adopted, p, word);
                         if let Err(e) = plancache::SaveCachedPlan(adopted) {
                             unregister_sqlfn_source(adopted);
                             plancache::DropCachedPlan(adopted);
@@ -893,7 +899,7 @@ fn build_query_plansource(
                 )?;
                 install_sqlfn_hooks(owner, psrc, qindex, true);
                 if let Some(p) = probe.as_ref() {
-                    plancache::LinkSharedFunction(psrc, p);
+                    plancache::LinkSharedFunction(psrc, p, s.share_word(qindex));
                 }
                 plancache::SaveCachedPlan(psrc)?;
                 Ok(())
