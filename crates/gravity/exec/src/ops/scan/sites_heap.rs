@@ -37,7 +37,7 @@ pub(crate) struct TreeTpl {
 
 /// A recipe template holding a relation's cached descriptors or compiled quals (not `Send` / `Sync`) as a `RecipeTpl::Rung`.
 pub(crate) struct Local<T>(pub(crate) T);
-// Send / Sync: ops/scan/raw.rs (a recipe template never crosses threads).
+// Send / Sync: ops/scan/raw.rs (only a detached copy, admit front_tier.rs `rung_portable`'s, crosses threads).
 
 /// A rows-road site's template (PGRCSERVE G4; D4735: a sample's too), its recipe's error as the hosts refusal.
 fn rows_tpl(recipe: types_error::PgResult<AmRowsRecipe>) -> AdmitResult {

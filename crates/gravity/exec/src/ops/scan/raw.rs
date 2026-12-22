@@ -9,10 +9,14 @@ use super::sites_heap::Local;
 unsafe impl Send for Tpl {}
 unsafe impl Sync for Tpl {}
 
-// SAFETY: a recipe template lives in its session thread's backend cache (`Backend::graph_registry`, as the `Index` /
-// `Range` templates beside it, which are not `Send` either) and is bound on that thread; it never crosses threads.
+// SAFETY: a recipe template as admitted lives in its session thread's backend cache (`Backend::graph_registry`, as the
+// `Index` / `Range` templates beside it, which are not `Send` either) and is bound on that thread alone. A `TreeTpl` or
+// `MorselTpl` crosses threads only as the copy admit front_tier.rs `rung_portable` makes for the process-wide front tier:
+// each index walk `SiteRecipe::detached` (no compiled qual, shared probe or function-manager state of the backend that
+// built it, cells of its own), the rest plain data and the range recipe the pool's workers read; the tier never mutates
+// it and each adopter copies it again (admit raw.rs `Portable`). Every other `T` `rung_portable` refuses.
 unsafe impl<T> Send for Local<T> {}
-// SAFETY: as `Send` above: only the owning session thread reads it.
+// SAFETY: as `Send` above: the admitted template is read by its own thread, the tier's copy is only read and copied.
 unsafe impl<T> Sync for Local<T> {}
 
 // SAFETY: as ops/scan/sites_heap.rs `Local`: a template lives in its session thread's backend cache and is bound on that thread.
