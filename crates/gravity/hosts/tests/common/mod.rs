@@ -124,6 +124,8 @@ pub static RELATION_OPENS: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 /// then lead to no row.
 pub static HIDE_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// While set, the reads are a serializable transaction's: each asks for the conflict-out checks.
+pub static SERIALIZABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Run once at the next relation predicate lock, just before it is taken: a concurrent transaction's step there.
 pub static ON_PREDICATE_LOCK: Mutex<Option<Box<dyn FnOnce(Oid) + Send>>> = Mutex::new(None);
 
@@ -327,7 +329,7 @@ pub fn install() {
         predicate_seams::check_for_serializable_conflict_in::set(|_rel, _tid, _blk| Ok(()));
         predicate_seams::check_table_for_serializable_conflict_in::set(|_rel| Ok(()));
         predicate_seams::transfer_predicate_locks_to_heap_relation::set(|_rel| Ok(()));
-        predicate_seams::check_for_serializable_conflict_out_needed::set(|_r, _s| Ok(false));
+        predicate_seams::check_for_serializable_conflict_out_needed::set(|_r, _s| Ok(SERIALIZABLE.load(std::sync::atomic::Ordering::Relaxed)));
         predicate_seams::predicate_lock_relation::set(|r, _s| {
             // taken out while it runs: what it does may lock too
             let hook = ON_PREDICATE_LOCK.lock().unwrap_or_else(|e| e.into_inner()).take();

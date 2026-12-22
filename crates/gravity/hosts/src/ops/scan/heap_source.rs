@@ -1164,6 +1164,9 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         let snapshot = raw::snapshot_at(self.snapshot);
         // The prune takes the parked relation (`seek` upgraded it on the bind thread alone). The serializable check is asked
         // per page as heapam does, but only when the bind said yes: C's `SerializationNeededForRead` never turns true.
+        if self.ssi && self.on_bind_thread && self.rel.is_none() {
+            return Err(err("gravity: a serializable scan's relation left the relcache under its claim"));
+        }
         if S::ACTIVE {
             return self.stage_sampled(snapshot);
         }

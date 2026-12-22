@@ -621,7 +621,8 @@ impl RunnerPlan {
             // An index-only site the pool reads by leaf pages: every claim joins the run's shared walk (a claim after its
             // end gets no row), so one per participant and one spare; the walk is captured when a run starts
             // (`late_words`). Under two leaf workers, without the recipe's leaf form, or in an instrumented execution
-            // (EXPLAIN ANALYZE: the serial walk's Heap Fetches are PostgreSQL's), the leader walks it alone.
+            // (EXPLAIN ANALYZE: the serial walk's Heap Fetches are PostgreSQL's), the leader walks it alone; so it does under
+            // SERIALIZABLE, where the capture refuses (the walk's page locks are the backend's), as for the ranges below.
             // An ordered index site the pool reads in key ranges: a claim is a range in index order (the emit hands the
             // claims' rows on in claim order), cut when a run starts (`late_words`); one claim until then. Under two
             // workers (the leaf walk's rule), without the recipe's ranges form, or in an instrumented execution, the

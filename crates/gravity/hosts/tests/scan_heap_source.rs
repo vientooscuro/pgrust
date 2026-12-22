@@ -546,3 +546,28 @@ fn a_relation_is_sized_under_its_predicate_lock() {
     src.unbind();
     quiesced();
 }
+
+/// A serializable scan whose relcache entry is gone on its own backend's thread says so: it is no pool claim, whose checks
+/// are its leader's.
+#[test]
+fn a_serializable_scan_without_its_relation_is_refused_on_its_own_thread() {
+    let _g = serial();
+    install();
+    reset_fixture();
+    let ctx: &'static MemoryContext = Box::leak(Box::new(MemoryContext::new("heap-source-ssi-gone")));
+    let mcx = ctx.mcx();
+    load_rows(mcx, &[1, 2, 3]);
+    let snap = static_mvcc_snapshot();
+    let mut src = HeapRangeSource::new(recipe(mcx));
+    SERIALIZABLE.store(true, Relaxed);
+    let bound = src.bind(&binding_ref(&snap));
+    SERIALIZABLE.store(false, Relaxed);
+    bound.unwrap();
+    rebuild_relcache();
+    src.seek(&[0, 1], &[0, 0]).unwrap();
+    assert!(src.next(&mut [0u64; 1], &mut [0u8; 1]).is_err());
+    let e = gravity_hosts::take_any_error().expect("the refusal is a PostgreSQL error");
+    assert!(e.message().contains("left the relcache"), "{}", e.message());
+    src.unbind();
+    quiesced();
+}
