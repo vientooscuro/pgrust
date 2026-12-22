@@ -1900,6 +1900,10 @@ fn free_ours(h: QueryDescHandle) -> bool {
         foreign(h);
     }
     let mut qd = remove(h);
+    // an EXPLAIN ANALYZE that failed never reached its ExecutorEnd: its pin would fail the session's next run of the plan
+    if qd.prune.take().is_some() {
+        crate::ops::append::prune::unpin(qd.plannedstmt());
+    }
     let closed = run::close(&mut qd, true);
     let mut serve = qd.serve.take();
     // W9 PERF D1559 S2: a nested serve that ran clean is shed and shelved for the key's next execution (shelf.rs)

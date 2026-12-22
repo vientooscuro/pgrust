@@ -1,5 +1,7 @@
 //! Partition pruning as PostgreSQL's own verdict over a throwaway executor state, once per execution (rung12-subplan.md fifth / seventh landings): initial at bind (`initial_valid`), exec after the InitPlans filled their words (`exec_skip`), never per row. A rerun set's exec pruning, decided again at each rerun, keeps one state over the execution instead (`ExecHold`).
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use executils::{create_executor_state, free_executor_state, EStateData};
 use types_error::PgResult;
@@ -43,25 +45,38 @@ pub fn initial_valid(pstmt: &'static PlannedStmt<'static>, index: usize, params:
             })
         })?,
     };
-    if PINNED.load(Ordering::Relaxed) != 0 {
-        check_pin(pstmt, index, &valid)?;
-    }
+    check_key(key_of(pstmt), index, &valid)?;
     Ok(valid)
 }
 
-/// D2578: an execution's initial pruning, decided once at its start (`runner::held::take`, the served ExecutorStart,
-/// under the statement's snapshot) as PostgreSQL's ExecDoInitialPruning decides it at InitPlan. While the run holds the
-/// decision, every `initial_valid` of the same plan and parameters (src.prune at the prepare, a rerun set, the
-/// admission's arms) reads its set and evaluates no step again: a step's STABLE function runs once per execution, as
-/// PostgreSQL's. The newest decision of a plan and parameters answers (a nested run of the same plan holds its own).
-static DECIDING: AtomicUsize = AtomicUsize::new(0);
-static DECISIONS: pgsync::Mutex<Vec<Decision>> = pgsync::Mutex::new(Vec::new()); // alloc: Cold
-static NEXT_DECISION: AtomicUsize = AtomicUsize::new(1);
+leader_tls::leader_tls! {
+    thread_local! {
+        /// `DECISIONS`' length: with none held, a reader costs this one load.
+        static DECIDING: Cell<usize> = const { Cell::new(0) };
+        /// D2578: an execution's initial pruning, decided once at its start (`runner::held::take`, the served ExecutorStart,
+        /// under the statement's snapshot) as PostgreSQL's ExecDoInitialPruning decides it at InitPlan. While the run holds the
+        /// decision, every `initial_valid` of the same plan and parameters (src.prune at the prepare, a rerun set, the
+        /// admission's arms) reads its set and evaluates no step again: a step's STABLE function runs once per execution, as
+        /// PostgreSQL's. The newest decision of a plan and parameters answers (a nested run of the same plan holds its own).
+        /// Per backend: backends share a plan's address (plancache `AdoptBoundPlan`) and count their parameter handles each from
+        /// zero, so the key names an execution on its own thread only.
+        static DECISIONS: RefCell<Vec<Decision>> = const { RefCell::new(Vec::new()) }; // alloc: Cold
+        static NEXT_DECISION: Cell<u64> = const { Cell::new(0) };
+        /// `PINS`' length, as `DECIDING`.
+        static PINNED: Cell<usize> = const { Cell::new(0) };
+        /// EXPLAIN ANALYZE's pins (`Pin`).
+        static PINS: RefCell<Vec<Arc<Pin>>> = const { RefCell::new(Vec::new()) }; // alloc: Cold
+    }
+}
 
 struct Decision {
-    id: usize,
+    id: u64,
     pstmt: usize,
     params: u64,
+    pruned: Arc<Pruned>,
+}
+
+struct Pruned {
     valid: Vec<ArmSet>,
     /// D2585: ExecDoInitialPruning's own results, which an exec pruning of the run starts from (`exec_valid`): per info
     /// the surviving subplans (`None`: no initial steps), and the range-table entries left unpruned.
@@ -71,14 +86,18 @@ struct Decision {
 
 /// A run's hold on its initial pruning decision (`runner::held::Held`): dropped with the run (an error's return and an
 /// unwind drop it too), which takes the decision out.
+/// Not `Send`: the decision is in its thread's list.
 #[derive(Debug)]
-pub struct Decided(usize);
+pub struct Decided(u64, core::marker::PhantomData<*const ()>);
 
 impl Drop for Decided {
     fn drop(&mut self) {
-        let mut ds = DECISIONS.lock().unwrap_or_else(|e| e.into_inner());
-        ds.retain(|d| d.id != self.0);
-        DECIDING.store(ds.len(), Ordering::Relaxed);
+        // a run dropped by another thread-local's destructor may find the list gone, its decisions with it
+        let _ = DECISIONS.try_with(|ds| {
+            let mut ds = ds.borrow_mut();
+            ds.retain(|d| d.id != self.0);
+            DECIDING.set(ds.len());
+        });
     }
 }
 
@@ -91,12 +110,18 @@ pub fn decide(pstmt: &'static PlannedStmt<'static>, params: ParamListHandle) -> 
         let results = es.es_part_prune_results.iter().map(|r| r.as_ref().map(members_of)).collect::<Vec<_>>(); // alloc: Bind
         Ok((results, es.es_unpruned_relids.iter().map(|i| i as u32).collect::<Vec<_>>())) // alloc: Bind
     })?;
+    Ok((hold_key(key_of(pstmt), params, results, unpruned.clone()), unpruned)) // alloc: Bind
+}
+
+fn hold_key(pstmt: usize, params: ParamListHandle, results: Vec<Option<Vec<i32>>>, unpruned: Vec<u32>) -> Decided {
     let valid = results.iter().map(|r| r.as_ref().map_or(ALL, |v| set_of(v.iter().copied()))).collect::<Vec<_>>(); // alloc: Bind
-    let id = NEXT_DECISION.fetch_add(1, Ordering::Relaxed);
-    let mut ds = DECISIONS.lock().unwrap_or_else(|e| e.into_inner());
-    ds.push(Decision { id, pstmt: key_of(pstmt), params: params.0, valid, results, unpruned: unpruned.clone() }); // alloc: Bind
-    DECIDING.store(ds.len(), Ordering::Relaxed);
-    Ok((Decided(id), unpruned))
+    let id = NEXT_DECISION.get();
+    NEXT_DECISION.set(id + 1);
+    DECISIONS.with_borrow_mut(|ds| {
+        ds.push(Decision { id, pstmt, params: params.0, pruned: Arc::new(Pruned { valid, results, unpruned }) }); // alloc: Bind
+        DECIDING.set(ds.len());
+    });
+    Decided(id, core::marker::PhantomData)
 }
 
 /// A bitmapset's members, in order.
@@ -110,45 +135,69 @@ fn members_of(b: &types_nodes::bitmapset::Bitmapset<'_>) -> Vec<i32> {
     v
 }
 
-/// D2585: the held decision's ExecDoInitialPruning results for the plan and `params` (`None`: no run holds one).
-fn decided_results(pstmt: &'static PlannedStmt<'static>, params: ParamListHandle) -> Option<(Vec<Option<Vec<i32>>>, Vec<u32>)> {
-    if DECIDING.load(Ordering::Relaxed) == 0 {
+/// The newest held decision for the plan at `key` and `params` (`None`: no run of this backend holds one).
+fn held_key(key: usize, params: ParamListHandle) -> Option<Arc<Pruned>> {
+    if DECIDING.get() == 0 {
         return None;
     }
-    let key = key_of(pstmt);
-    let ds = DECISIONS.lock().unwrap_or_else(|e| e.into_inner());
-    ds.iter().rev().find(|d| d.pstmt == key && d.params == params.0).map(|d| (d.results.clone(), d.unpruned.clone())) // alloc: Bind
+    DECISIONS.with_borrow(|ds| ds.iter().rev().find(|d| d.pstmt == key && d.params == params.0).map(|d| d.pruned.clone()))
+}
+
+/// What a run's exec pruning takes from its backend's lists: the held decision (D2585) and the pin. Read on the leader
+/// and handed over, so a parallel nest's worker (`nest_decide`) starts from its leader's decision, not its own thread's.
+pub(crate) struct RunPrune {
+    pruned: Option<Arc<Pruned>>,
+    pin: Option<Arc<Pin>>,
+}
+
+impl RunPrune {
+    pub(crate) fn of(pstmt: &'static PlannedStmt<'static>, params: ParamListHandle) -> RunPrune {
+        RunPrune::of_key(key_of(pstmt), params)
+    }
+
+    fn of_key(key: usize, params: ParamListHandle) -> RunPrune {
+        RunPrune { pruned: held_key(key, params), pin: pin_of(key) }
+    }
 }
 
 /// The held decision for the plan and `params` as the prune getters read it (`initial_results`' answer, with no
 /// second ExecDoInitialPruning): an EXPLAIN without ANALYZE prints the pruning its own start decided.
 pub fn decided_initial(pstmt: &'static PlannedStmt<'static>, params: ParamListHandle) -> Option<Initial> {
-    let (valid, unpruned) = decided_results(pstmt, params)?;
-    Some(Initial { valid, unpruned: unpruned.into_iter().map(|r| r as i32).collect() }) // alloc: Cold
+    let p = held_key(key_of(pstmt), params)?;
+    Some(Initial { valid: p.results.clone(), unpruned: p.unpruned.iter().map(|&r| r as i32).collect() }) // alloc: Cold
 }
 
 /// The held decision's set of `partPruneInfos[index]` for the plan and `params` (`None`: no run holds one).
 fn decided(pstmt: &'static PlannedStmt<'static>, index: usize, params: ParamListHandle) -> Option<ArmSet> {
-    if DECIDING.load(Ordering::Relaxed) == 0 {
-        return None;
-    }
-    let key = key_of(pstmt);
-    let ds = DECISIONS.lock().unwrap_or_else(|e| e.into_inner());
-    ds.iter().rev().find(|d| d.pstmt == key && d.params == params.0).map(|d| d.valid.get(index).cloned().unwrap_or(ALL))
+    decided_key(key_of(pstmt), index, params)
+}
+
+fn decided_key(key: usize, index: usize, params: ParamListHandle) -> Option<ArmSet> {
+    held_key(key, params).map(|p| p.valid.get(index).cloned().unwrap_or(ALL))
 }
 
 /// EXPLAIN ANALYZE's proof that the pruning it prints is the run's (entry.md §4): the entry pins its
 /// `Initial` for the plan before the admission, every `initial_valid` over that plan (the admission's composed arms, the
 /// v4 program's `src.prune`) checks its set against the pin (a difference is an internal error in the run) and counts
 /// the check, and the entry takes the counts back at ExecutorFinish (`unpin`). Unpinned (anything but EXPLAIN ANALYZE
-/// of a served plan with run-time pruning), a call costs one relaxed load.
-static PINNED: AtomicUsize = AtomicUsize::new(0);
-static PINS: pgsync::Mutex<Vec<Pin>> = pgsync::Mutex::new(Vec::new()); // alloc: Cold
-
+/// of a served plan with run-time pruning), a call costs one load. Per backend, as `DECISIONS`: another backend's run of the
+/// plan prunes under its own parameters.
 struct Pin {
     pstmt: usize,
     valid: Vec<ArmSet>,
-    checked: Vec<u32>,
+    checked: Vec<AtomicU32>,
+}
+
+impl Pin {
+    fn check(&self, index: usize, valid: &ArmSet) -> PgResult<()> {
+        match self.valid.get(index) {
+            Some(pinned) if pinned == valid => {
+                self.checked[index].fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            _ => Err(crate::glue::internal(&format!("gravity: EXPLAIN ANALYZE's initial pruning of partPruneInfos[{index}] differs from the run's"))), // alloc: Cold
+        }
+    }
 }
 
 /// Pins `initial` for `pstmt` (replacing an earlier pin of the same plan).
@@ -162,14 +211,15 @@ fn key_of(pstmt: &'static PlannedStmt<'static>) -> usize {
 }
 
 fn pin_key(key: usize, valid: Vec<ArmSet>) {
-    let mut pins = PINS.lock().unwrap_or_else(|e| e.into_inner());
-    pins.retain(|p| p.pstmt != key);
-    if pins.len() >= MAX_PINS {
-        pins.remove(0);
-    }
-    let n = valid.len();
-    pins.push(Pin { pstmt: key, valid, checked: vec![0; n] }); // alloc: Cold
-    PINNED.store(pins.len(), Ordering::Relaxed);
+    PINS.with_borrow_mut(|pins| {
+        pins.retain(|p| p.pstmt != key);
+        if pins.len() >= MAX_PINS {
+            pins.remove(0);
+        }
+        let checked = valid.iter().map(|_| AtomicU32::new(0)).collect(); // alloc: Cold
+        pins.push(Arc::new(Pin { pstmt: key, valid, checked })); // alloc: Cold
+        PINNED.set(pins.len());
+    });
 }
 
 /// The pin of `pstmt` removed: how many times the run checked each info against it (`None`: not pinned).
@@ -178,27 +228,32 @@ pub fn unpin(pstmt: &'static PlannedStmt<'static>) -> Option<Vec<u32>> {
 }
 
 fn unpin_key(key: usize) -> Option<Vec<u32>> {
-    let mut pins = PINS.lock().unwrap_or_else(|e| e.into_inner());
-    let at = pins.iter().position(|p| p.pstmt == key)?;
-    let pin = pins.remove(at);
-    PINNED.store(pins.len(), Ordering::Relaxed);
-    Some(pin.checked)
+    let pin = PINS.with_borrow_mut(|pins| {
+        let at = pins.iter().position(|p| p.pstmt == key)?;
+        let pin = pins.remove(at);
+        PINNED.set(pins.len());
+        Some(pin)
+    })?;
+    Some(pin.checked.iter().map(|c| c.load(Ordering::Relaxed)).collect()) // alloc: Cold
 }
 
-fn check_pin(pstmt: &'static PlannedStmt<'static>, index: usize, valid: &ArmSet) -> PgResult<()> {
-    check_key(key_of(pstmt), index, valid)
+fn pin_of(key: usize) -> Option<Arc<Pin>> {
+    if PINNED.get() == 0 {
+        return None;
+    }
+    PINS.with_borrow(|pins| pins.iter().find(|p| p.pstmt == key).cloned())
 }
 
 fn check_key(key: usize, index: usize, valid: &ArmSet) -> PgResult<()> {
-    let mut pins = PINS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pin) = pins.iter_mut().find(|p| p.pstmt == key) else { return Ok(()) };
-    match pin.valid.get(index) {
-        Some(pinned) if pinned == valid => {
-            pin.checked[index] += 1;
-            Ok(())
-        }
-        _ => Err(crate::glue::internal(&format!("gravity: EXPLAIN ANALYZE's initial pruning of partPruneInfos[{index}] differs from the run's"))), // alloc: Cold
-    }
+    pin_of(key).map_or(Ok(()), |p| p.check(index, valid))
+}
+
+/// The session's end: nothing of it is left for the next session on this thread (a reused backend thread).
+pub(crate) fn session_end() {
+    DECISIONS.with_borrow_mut(Vec::clear);
+    DECIDING.set(0);
+    PINS.with_borrow_mut(Vec::clear);
+    PINNED.set(0);
 }
 
 /// PostgreSQL's initial pruning results for EXPLAIN ANALYZE of a served statement (entry.md §4): per `partPruneInfos`
@@ -253,7 +308,11 @@ pub fn has_exec_steps(info: &PartitionPruneInfo<'_>) -> bool {
 /// D2585: the initial results are the run's held decision when one is held (`decide`), so no initial step runs twice
 /// in an execution (PostgreSQL's ExecInitPartitionExecPruning reads ExecDoInitialPruning's results); else evaluated here.
 pub fn exec_valid(pstmt: &'static PlannedStmt<'static>, prune: ExecPrune, words: &[ExecWord]) -> PgResult<ArmSet> {
-    over_state(pstmt, prune.params, |es| match exec_setup(es, pstmt, prune, words)? {
+    exec_valid_in(pstmt, prune, words, &RunPrune::of(pstmt, prune.params))
+}
+
+fn exec_valid_in(pstmt: &'static PlannedStmt<'static>, prune: ExecPrune, words: &[ExecWord], run: &RunPrune) -> PgResult<ArmSet> {
+    over_state(pstmt, prune.params, |es| match exec_setup(es, prune, words, run)? {
         Some((mut state, initially)) => exec_find(es, state.as_mut(), &initially),
         None => Ok(ALL),
     })
@@ -263,11 +322,11 @@ pub fn exec_valid(pstmt: &'static PlannedStmt<'static>, prune: ExecPrune, words:
 /// evaluated here), the exec parameters' array sized before the steps compile (their contexts point into it) and filled
 /// from `words`, then PostgreSQL's exec pruning state and the subplans initial pruning kept; `None` without the info.
 #[allow(clippy::type_complexity)]
-fn exec_setup<'mcx>(es: &mut EStateData<'mcx>, pstmt: &'static PlannedStmt<'static>, prune: ExecPrune, words: &[ExecWord]) -> PgResult<Option<(Option<PartitionPruneState<'mcx>>, Bitmapset<'mcx>)>> {
-    match decided_results(pstmt, prune.params) {
-        Some((results, unpruned)) => {
+fn exec_setup<'mcx>(es: &mut EStateData<'mcx>, prune: ExecPrune, words: &[ExecWord], run: &RunPrune) -> PgResult<Option<(Option<PartitionPruneState<'mcx>>, Bitmapset<'mcx>)>> {
+    match &run.pruned {
+        Some(p) => {
             let mcx = es.es_query_cxt;
-            for r in results {
+            for r in &p.results {
                 let set = match r {
                     Some(members) => {
                         let mut b = Bitmapset::empty();
@@ -278,19 +337,19 @@ fn exec_setup<'mcx>(es: &mut EStateData<'mcx>, pstmt: &'static PlannedStmt<'stat
                 };
                 es.es_part_prune_results.push(set);
             }
-            unpruned.iter().try_for_each(|&i| es.es_unpruned_relids.add_member(mcx, i as i32))?;
+            p.unpruned.iter().try_for_each(|&i| es.es_unpruned_relids.add_member(mcx, i as i32))?;
         }
         None => execpartition::pruning::exec_do_initial_pruning(es)?,
     }
     // EXPLAIN ANALYZE's pin: the initial set this exec pruning starts from is the run's initial pruning of the info
     // (`initial_valid`'s check; an exec pruning decided at the first arm's start, `prune_exec::late`, makes no other)
-    if PINNED.load(Ordering::Relaxed) != 0 {
+    if let Some(pin) = &run.pin {
         let index = prune.index as usize;
         let valid = match es.es_part_prune_results.get(index).and_then(|r| r.as_ref()) {
             Some(valid) => set_of(members_of(valid)),
             None => ALL,
         };
-        check_pin(pstmt, index, &valid)?;
+        pin.check(index, &valid)?;
     }
     let pstmt = es.es_plannedstmt.expect("set by over_state");
     let mcx = es.es_query_cxt;
@@ -363,6 +422,10 @@ const HOLD_CALLS: u32 = 4096;
 
 impl ExecHold {
     pub fn new(pstmt: &'static PlannedStmt<'static>, prune: ExecPrune, words: &[ExecWord]) -> PgResult<ExecHold> {
+        ExecHold::new_in(pstmt, prune, words, &RunPrune::of(pstmt, prune.params))
+    }
+
+    fn new_in(pstmt: &'static PlannedStmt<'static>, prune: ExecPrune, words: &[ExecWord], run: &RunPrune) -> PgResult<ExecHold> {
         let root = gravity_driver::mem::root::Root::new("GravityPruneHold");
         let owned = ::mcx::McxOwned::<HoldTy>::try_new(root.mcx().context().new_child_bump("ExecutorState"), |mcx| Ok(Hold { es: EStateData::new_in(mcx), opened: false, pruning: None, missing: false }))?;
         let mut hold = ExecHold { owned, calls: 0, _root: root };
@@ -376,7 +439,7 @@ impl ExecHold {
             h.es.exec_init_range_table(&plan.rtable, &plan.permInfos, unpruned)?;
             h.opened = true;
             h.es.es_plannedstmt = Some(plan);
-            match exec_setup(&mut h.es, pstmt, prune, words)? {
+            match exec_setup(&mut h.es, prune, words, run)? {
                 Some(p) => h.pruning = Some(p),
                 None => h.missing = true,
             }
@@ -489,6 +552,7 @@ pub(crate) struct NestPrune;
 pub(crate) struct NestPruneRt {
     pstmt: &'static PlannedStmt<'static>,
     prune: ExecPrune,
+    run: RunPrune,
     arg: crate::ops::append::proto::PruneArg,
     /// The PARAM_EXEC ids the info's exec steps read (every partitioned rel's `execparamids`).
     ids: memledger::ChargedVec<i32>,
@@ -572,7 +636,7 @@ impl crate::ops::Protocol for NestPrune {
             }
             cells.with_vec(|v| v.push((x, cell))); // alloc: Exec charged cx.owner
         }
-        let rt = Box::new(NestPruneRt { pstmt, prune: ExecPrune { index: a.index as u32, nsubplans: a.nsubplans, params }, arg: a, ids, words_site, leader, hold, known, cells }); // alloc: Exec
+        let rt = Box::new(NestPruneRt { pstmt, prune: ExecPrune { index: a.index as u32, nsubplans: a.nsubplans, params }, run: RunPrune::of(pstmt, params), arg: a, ids, words_site, leader, hold, known, cells }); // alloc: Exec
         let mut cell = vec![0u64; super::raw::WORDS].into_boxed_slice(); // alloc: Exec
         cx.words[base] = super::raw::lay(&mut cell, &rt);
         cx.nulls[base] = 0;
@@ -608,14 +672,14 @@ pub(crate) fn nest_decide(rt: &NestPruneRt, words: &[ExecWord]) -> PgResult<i64>
         Some(mut hold) => {
             if hold.as_ref().is_none_or(|h| h.0.spent()) {
                 *hold = None;
-                *hold = Some(super::raw::LeaderHold(ExecHold::new(rt.pstmt, rt.prune, words)?));
+                *hold = Some(super::raw::LeaderHold(ExecHold::new_in(rt.pstmt, rt.prune, words, &rt.run)?));
             }
             match hold.as_mut() {
                 Some(h) => h.0.valid(words)?,
                 None => return Err(crate::glue::internal("gravity: m8_prune's pruning state not built (D2013)")),
             }
         }
-        None => exec_valid(rt.pstmt, rt.prune, words)?,
+        None => exec_valid_in(rt.pstmt, rt.prune, words, &rt.run)?,
     };
     let mut skip = [0u64; 4];
     crate::ops::append::proto::skip_words(&valid, rt.arg, &mut skip[..1]);
@@ -636,7 +700,7 @@ mod tests {
         let key = 0x5eed_0001usize;
         let kept = set_of([3, 4]);
         pin_key(key, vec![kept.clone(), ALL]); // alloc: Cold
-        assert!(PINNED.load(Ordering::Relaxed) >= 1);
+        assert_eq!(PINNED.get(), 1);
         check_key(key, 0, &kept).expect("the pinned set");
         check_key(key, 0, &kept).expect("a second arm run of the same info");
         check_key(key, 1, &ALL).expect("no initial steps: every subplan");
@@ -647,5 +711,106 @@ mod tests {
         assert_eq!(unpin_key(key), Some(vec![2, 1])); // alloc: Cold
         assert_eq!(unpin_key(key), None);
         check_key(key, 0, &set_of([])).expect("unpinned");
+    }
+
+    /// Two backends run one shared generic plan at once: the plan's address and the parameter handles (each thread counts
+    /// its own) are equal, the values are not. Each reads its own decision, and none once it dropped it.
+    #[test]
+    fn backends_over_one_shared_plan_read_their_own_decisions() {
+        let (key, params) = (0x5eed_0101usize, ParamListHandle(7));
+        let step = std::sync::Barrier::new(2);
+        let backend = |arm: i32| {
+            let held = hold_key(key, params, vec![Some(vec![arm])], vec![arm as u32]);
+            step.wait();
+            let mine = decided_key(key, 0, params);
+            step.wait();
+            if arm == 1 {
+                drop(held);
+                step.wait();
+                step.wait();
+                return (mine, decided_key(key, 0, params));
+            }
+            step.wait();
+            let still = decided_key(key, 0, params);
+            step.wait();
+            (mine, still)
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let (a, b) = (s.spawn(|| backend(1)), s.spawn(|| backend(2)));
+            (a.join().expect("backend 1"), b.join().expect("backend 2"))
+        });
+        assert_eq!(a, (Some(set_of([1])), None), "the first backend's decision, then none");
+        assert_eq!(b, (Some(set_of([2])), Some(set_of([2]))), "the second backend's decision, the first's gone or not");
+    }
+
+    /// An EXPLAIN ANALYZE's pin is its own backend's: another backend's run of the shared plan under other values is
+    /// neither checked against it nor counted in it.
+    #[test]
+    fn a_pin_is_not_seen_by_another_backend() {
+        let key = 0x5eed_0201usize;
+        pin_key(key, vec![set_of([1])]); // alloc: Cold
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                check_key(key, 0, &set_of([2])).expect("another backend's run of the plan");
+                check_key(key, 0, &set_of([1])).expect("another backend's run of the plan");
+                assert_eq!(unpin_key(key), None);
+            });
+        });
+        check_key(key, 0, &set_of([1])).expect("the pinned set");
+        assert_eq!(unpin_key(key), Some(vec![1])); // alloc: Cold
+    }
+
+    /// A parallel nest's worker reads its leader's decision and pin through the run's `RunPrune`, and its checks count.
+    #[test]
+    fn a_worker_prunes_from_its_leaders_decision() {
+        let (key, params) = (0x5eed_0301usize, ParamListHandle(9));
+        let _held = hold_key(key, params, vec![Some(vec![2])], vec![5]); // alloc: Cold
+        pin_key(key, vec![set_of([2])]); // alloc: Cold
+        let run = RunPrune::of_key(key, params);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(held_key(key, params).is_none());
+                assert_eq!(run.pruned.as_ref().map(|p| (p.results.clone(), p.unpruned.clone())), Some((vec![Some(vec![2])], vec![5]))); // alloc: Cold
+                run.pin.as_ref().expect("the leader's pin").check(0, &set_of([2])).expect("the pinned set");
+            });
+        });
+        assert_eq!(unpin_key(key), Some(vec![1])); // alloc: Cold
+    }
+
+    /// The newest of two decisions answers, an unwind takes its decision out, and the session's end leaves nothing.
+    #[test]
+    fn a_decision_goes_with_its_run_and_the_session() {
+        let (key, params) = (0x5eed_0401usize, ParamListHandle(3));
+        let hold = |arm: i32| hold_key(key, params, vec![Some(vec![arm])], Vec::new()); // alloc: Cold
+        let outer = hold(1);
+        assert!(std::panic::catch_unwind(|| {
+            let _nested = hold(2);
+            assert_eq!(decided_key(key, 0, params), Some(set_of([2])));
+            panic!("canceled");
+        })
+        .is_err());
+        assert_eq!((decided_key(key, 0, params), DECIDING.get()), (Some(set_of([1])), 1));
+        assert_eq!(decided_key(key, 0, ParamListHandle(4)), None, "other parameters");
+        drop(outer);
+        assert_eq!((DECIDING.get(), DECISIONS.with_borrow(Vec::len)), (0, 0));
+        let left = hold(1);
+        pin_key(key, vec![ALL]); // alloc: Cold
+        session_end();
+        assert_eq!((DECIDING.get(), PINNED.get(), decided_key(key, 0, params)), (0, 0, None));
+        drop(left);
+        assert_eq!(DECIDING.get(), 0);
+    }
+
+    /// A run a thread-local still holds at the thread's end drops after the list may be gone.
+    #[test]
+    fn a_decision_dropped_at_the_threads_end_is_quiet() {
+        thread_local! {
+            static LEFT: RefCell<Option<Decided>> = const { RefCell::new(None) };
+        }
+        let end = std::thread::spawn(|| {
+            // registered before the list, so destroyed on either side of it by platform
+            LEFT.with_borrow_mut(|l| *l = Some(hold_key(0x5eed_0501, ParamListHandle(1), Vec::new(), Vec::new()))); // alloc: Cold
+        });
+        end.join().expect("the thread ends");
     }
 }

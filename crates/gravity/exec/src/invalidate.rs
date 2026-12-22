@@ -32,5 +32,6 @@ pub fn session_end() {
     crate::admit::reentry::for_each_idle(|b| b.drop_plans(None));
     // the front memo is the session's (a pooled backend thread serves the next session with its own)
     crate::inputs::front::clear();
+    crate::ops::append::prune::session_end();
     crate::teardown();
 }

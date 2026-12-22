@@ -1407,6 +1407,12 @@ gravity/exec/src/lib.rs	ARENA_EXIT	non-session
 gravity/exec/src/lib.rs	DEEP_KNOBS	non-session
 gravity/exec/src/lib.rs	LAST_MISSES	non-session
 gravity/exec/src/lib.rs	SESSION_END	non-session
+gravity/exec/src/ops/append/prune.rs	DECIDING	non-session
+gravity/exec/src/ops/append/prune.rs	DECISIONS	non-session
+gravity/exec/src/ops/append/prune.rs	LEFT	non-session
+gravity/exec/src/ops/append/prune.rs	NEXT_DECISION	non-session
+gravity/exec/src/ops/append/prune.rs	PINNED	non-session
+gravity/exec/src/ops/append/prune.rs	PINS	non-session
 gravity/exec/src/phases.rs	MARKS	non-session
 gravity/exec/src/phases.rs	N	non-session
 gravity/exec/src/phases.rs	REPLAY	non-session	a scoped guard (ReplayLines) for the replay's phase lines
