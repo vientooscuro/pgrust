@@ -201,6 +201,8 @@ pub(crate) struct SqlFnEntry {
     stamp: (u32, (u32, u16)),
     // Still in SQL_FN_CACHE (the proc-exit drain has no counterpart in C, whose hash dies with the process).
     live: Cell<bool>,
+    // The statement replay built this function's plans without arguments.
+    pub(crate) warmed: Cell<bool>,
 }
 
 impl SqlFnEntry {
@@ -667,7 +669,7 @@ fn compile_entry(
     // functions.c:1094 MemoryContextSetIdentifier(fcontext, func->fname).
     let fname = owned.with(|s| s.fname.as_str().to_string());
     owned.context().set_ident(Some(&fname));
-    Ok(SqlFnEntry { owned, stamp, live: Cell::new(true) })
+    Ok(SqlFnEntry { owned, stamp, live: Cell::new(true), warmed: Cell::new(false) })
 }
 
 // check_sql_fn_statement (functions.c:2051): CALL runs through the generic

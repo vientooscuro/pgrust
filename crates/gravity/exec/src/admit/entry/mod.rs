@@ -950,13 +950,14 @@ fn start_bound(h: QueryDescHandle, eflags: i32) -> PgResult<gravity_entry_seams:
 /// The statement replay's admission of a SQL-language body's statement (`gravity_entry_seams::admit_nested`): what
 /// `start_ours` admits for a plain nested start (the nested mark, a level, the plan key's recording rule), dropped
 /// once admitted. No snapshot, serve or grant is taken and nothing is evaluated; the process-wide tiers keep the program.
-fn admit_nested(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamListHandle) -> PgResult<bool> {
+fn admit_nested(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamListHandle) -> PgResult<gravity_entry_seams::BindOutcome> {
+    use gravity_entry_seams::BindOutcome;
     if crate::runner::executor_hooks_active() || crate::runner::in_plan_order() {
-        return Ok(false);
+        return Ok(BindOutcome::Bound(false));
     }
     let pstmt = raw::retained(pstmt);
     if refusal(pstmt.commandType, 0, true, false).is_some() || !matches!(current_of::cursor(pstmt), current_of::Cursor::Plain) {
-        return Ok(false);
+        return Ok(BindOutcome::Bound(false));
     }
     let _nested = Nesting::enter(true);
     let got = crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
@@ -969,8 +970,12 @@ fn admit_nested(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamL
         admitted.map(|a| a.is_some())
     });
     match got {
-        Ok(Some(r)) => r,
-        _ => Ok(false),
+        Ok(Some(Ok(admitted))) => Ok(BindOutcome::Bound(admitted)),
+        Ok(Some(Err(error))) => match crate::runner::alternative_for(&error) {
+            Some(strategy) => Ok(BindOutcome::Alternative { strategy, error }),
+            None => Err(error),
+        },
+        _ => Ok(BindOutcome::Bound(false)),
     }
 }
 
