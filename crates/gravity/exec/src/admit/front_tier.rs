@@ -392,7 +392,7 @@ pub fn stats() -> gravity_program::cache::SharedStats {
 
 #[cfg(test)]
 #[allow(unsafe_code)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     unsafe extern "C-unwind" fn nop(_: *mut gravity_abi::Ctx) -> i64 {
@@ -410,6 +410,11 @@ mod tests {
         let mut root = mcx::SendRoot::new("front tier test");
         let held = Arc::new(crate::runner::held::plan(&types_nodes::plannodes::PlannedStmt::default()));
         SharedTpl(Arc::new(GraphTpl { words: raw::tpl_list(&mut root), funcs: raw::tpl_list(&mut root), inits: raw::tpl_list(&mut root), arms: raw::tpl_list(&mut root), prune: None, exec_prune: false, merge: raw::tpl_list(&mut root), names: pgsync::Mutex::new(memledger::charge::Charge::NONE), own: pgsync::Mutex::new(memledger::charge::Charge::NONE), checks: raw::tpl_list(&mut root), held, no_proc: false, guards: raw::tpl_list(&mut root), deps, db: 0, published: core::sync::atomic::AtomicBool::new(false), root: pgsync::Mutex::new(root) }))
+    }
+
+    /// A filing of a hand-made program, with no recipe.
+    pub(in crate::admit) fn filing() -> Filed {
+        (program(), tpl(gravity_deps::Deps::default()).0, recipes(&Portable(Box::new([]))).expect("no recipe"), None) // alloc: Cold
     }
 
     /// A variant under content key `key` whose baked image is `image`, with `deps` its reads.

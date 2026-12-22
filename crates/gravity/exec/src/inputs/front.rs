@@ -2061,6 +2061,8 @@ fn insert(main: u128, shape: Shape, deps: &gravity_deps::Deps) {
         }
         let key = e.s.key.0;
         let v = m.entry(main).or_default(); // alloc: Cold
+        // the same variant filed again takes its place, not another's
+        v.retain(|o| !o.s.same(&e.s));
         v.truncate(FRONT_VARIANTS - 1);
         v.insert(0, e); // alloc: Cold
         FILED.with(|f| {

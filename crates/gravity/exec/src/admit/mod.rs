@@ -1477,13 +1477,14 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
                 return bind(mcx, pstmt, params, key, &nodes, h, None, est, Timing { decompose: 0, key: 0, lower: 0, backend: 0, hit: true, front: true, ir: None, shared: false, tier: if wide { "front" } else { "-" }, unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false, wide }, out);
             }
             // a licensed form of this very shape that a lowering refused: `or_plan_order` asks for the plan-order one
-            // now, which has a front variant of its own
+            // now, which has a front variant of its own. Its key is no program's, so a statement whose literals pass the
+            // refusal's guards takes the content-key path to its program
             if let Some(r) = (!plan_order).then(|| refused_front(key, &nodes, front.as_ref()?)).flatten() {
                 if crate::inputs::front::check_on() {
                     let synth = front.as_ref().map(crate::inputs::front::filed_synth).unwrap_or_default();
                     let derived = front.as_ref().map(crate::inputs::front::filed_derived).unwrap_or_default();
                     let deps = front.as_ref().and_then(crate::inputs::front::filed_deps);
-                    front_check(pcx, arena, mcx, pstmt, (key, &[]), &nodes, None, (&synth, &derived), deps.as_ref())?;
+                    front_check(pcx, arena, mcx, pstmt, (ContentKey(r.key), &[]), &nodes, None, (&synth, &derived), deps.as_ref())?;
                 }
                 fires::fire("front.refused");
                 gravity_decompose::effects::replay_lowering(r.granted, r.acted);
@@ -1610,7 +1611,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
         let rk = refusal_key(key, &graph);
         if let Some(r) = refused_find(rk, &graph, &facts) {
             if let Some(f) = front.as_ref() {
-                file_refused(f, ContentKey(rk), &r, &nodes, &graph, pstmt, &facts, reads);
+                file_refused(f, &r, &nodes, &graph, pstmt, &facts, reads);
             }
             gravity_decompose::effects::replay_lowering(r.granted, r.acted);
             return Ok(refuse("lower", r.why.to_string())); // alloc: Cold
@@ -1624,7 +1625,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
                 if let Some(f) = front.as_ref().filter(|_| shared.is_some() && !plan_order) {
                     let rk = refusal_key(key, &graph);
                     if let Some(r) = refused_find(rk, &graph, &facts) {
-                        file_refused(f, ContentKey(rk), &r, &nodes, &graph, pstmt, &facts, reads);
+                        file_refused(f, &r, &nodes, &graph, pstmt, &facts, reads);
                     }
                 }
                 return Ok(Err(r));
@@ -2470,6 +2471,8 @@ fn drop_shared_where(doomed: impl Fn(&SharedProgram) -> bool) -> usize {
 /// recorded reads are current and its estimate guards hold on the graph; what the lowering left for `or_plan_order`
 /// (a licence granted, a statement that acts) is replayed with it.
 struct SharedRefusal {
+    /// The key it was filed under (`refusal_key`).
+    key: u128,
     why: Box<str>,
     guards: Box<[gravity_lower::inputs::key::EstGuard]>,
     deps: gravity_deps::Deps,
@@ -2486,6 +2489,30 @@ fn refusals() -> &'static gravity_program::cache::SharedCache<Arc<SharedRefusal>
     REFUSALS.get_or_init(|| gravity_program::cache::SharedCache::new(REFUSAL_ENTRIES, REFUSAL_BYTES))
 }
 
+impl SharedRefusal {
+    fn bytes(&self) -> usize {
+        core::mem::size_of::<SharedRefusal>() + self.why.len() + core::mem::size_of_val(&*self.guards) + self.deps.len() * 16
+    }
+
+    /// The key a front variant names this very refusal by: no program's, whose lookup under a front hit's nodes would skip
+    /// what its own variant's filing proved of them; and another than any refusal's of the same graph that other estimates
+    /// or literals decided, as only the plan the variant was filed for (its rows the front key's) is known to pass these.
+    fn mark(&self) -> ContentKey {
+        let mut h = gravity_abi::hash::Mix128::new();
+        for w in [self.key as u64, (self.key >> 64) as u64, 0x5245_4655_5341_4c00] {
+            h.word(w);
+        }
+        for g in self.guards.iter() {
+            // a literal guard's `at` is the lowered plan's node, its place `lit` (lower key.rs `place_lits`)
+            let at = if gravity_lower::inputs::key::literal(g) { 0 } else { g.at as u64 };
+            for w in [u64::from(g.pipeline), g.est as u64, u64::from(g.lit), at, g.decide as usize as u64, g.want].into_iter().chain(g.args) {
+                h.word(w);
+            }
+        }
+        ContentKey(h.key128())
+    }
+}
+
 /// A lowering may refuse on a class-keyed list's image: its refusal is that list's (`list_salted`).
 fn refusal_key(key: ContentKey, graph: &PipelineGraph<'_>) -> u128 {
     list_salted(key, graph).unwrap_or(key).0
@@ -2500,8 +2527,9 @@ fn refused_find(rk: u128, graph: &PipelineGraph<'_>, facts: &RelcacheFacts) -> O
     gravity_lower::inputs::key::guards_hold(&r.guards, graph, facts).then_some(r)
 }
 
-/// `refused_find` on a front hit, which has no graph: the refusal the hit's key names, where its guards decide alike on
-/// this statement's literals, charges and relations (its estimates are the front key's), as a program's do (`admit_in`).
+/// `refused_find` on a front hit, which has no graph: the refusal `key` names (`SharedRefusal::mark`; a program's variant
+/// names none), where its guards decide alike on this statement's literals, charges and relations. Its estimates are
+/// those the refusal was found under: the front key holds the plan's rows, and the variant takes no other morsel rows.
 #[cold]
 fn refused_front(key: ContentKey, nodes: &[Node<'_>], f: &crate::inputs::front::Front<'_>) -> Option<Arc<SharedRefusal>> {
     use gravity_lower::inputs::key::{costs_hold, lits_hold};
@@ -2511,24 +2539,34 @@ fn refused_front(key: ContentKey, nodes: &[Node<'_>], f: &crate::inputs::front::
         refusals().remove(key.0);
         return None;
     }
-    (r.granted && !r.acted && lits_hold(&r.guards, nodes) && costs_hold(&r.guards, &f.scans, &f.inits) && rels_hold(&r.guards)).then_some(r)
+    (r.mark() == key && lits_hold(&r.guards, nodes) && costs_hold(&r.guards, &f.scans, &f.inits) && rels_hold(&r.guards)).then_some(r)
 }
 
 /// Files refusal `r` of a form with a plan-order one (`or_plan_order`) under front walk `f`, here and process-wide, so
 /// the next admission of the shape skips the decompose that finds it again. Every image and index morsel row counts as
-/// read (no lowering says which were): a hit's content key is `rk`.
+/// read (no lowering says which were): a hit's content key is the refusal's. The variant names the refusal by a key of
+/// its own (`SharedRefusal::mark`), under which the refusal is kept beside the one its content key finds.
 #[cold]
 #[allow(clippy::too_many_arguments)]
-fn file_refused(f: &crate::inputs::front::Front<'_>, rk: ContentKey, r: &SharedRefusal, nodes: &[Node<'static>], graph: &PipelineGraph<'static>, pstmt: &PlannedStmt<'_>, facts: &RelcacheFacts, reads: gravity_deps::Recording) {
-    if !r.granted || r.acted || !gravity_lower::inputs::key::lits_walked(&r.guards, nodes, &f.nodes) {
+fn file_refused(f: &crate::inputs::front::Front<'_>, r: &Arc<SharedRefusal>, nodes: &[Node<'static>], graph: &PipelineGraph<'static>, pstmt: &PlannedStmt<'_>, facts: &dyn gravity_decompose::catalog::Facts, reads: gravity_deps::Recording) {
+    if !r.granted || r.acted {
+        return;
+    }
+    if !gravity_lower::inputs::key::lits_walked(&r.guards, nodes, &f.nodes) {
+        fires::fire("front.refused.unfiled.literal");
         return;
     }
     let needs = crate::inputs::front::needs(f, pstmt, facts);
     let mut words: Vec<usize> = Vec::new(); // alloc: Cold
     gravity_lower::inputs::project_island::island_consts(graph, &mut |n| words.push(n.as_raw().as_ptr() as usize));
     let lits: Vec<u32> = r.guards.iter().map(|g| g.lit).collect(); // alloc: Cold
-    if crate::inputs::front::fill_reading_est(f, rk, nodes, needs, &lits, None, None, &reads.finish(), &words).is_ok() {
-        front_tier::publish_refusal(f, rk);
+    let mark = r.mark();
+    if crate::inputs::front::fill_reading_est(f, mark, nodes, needs, &lits, None, None, &reads.finish(), &words).is_ok() {
+        refusals().insert_over(mark.0, r.clone(), r.bytes(), |v| v.deps.current());
+        front_tier::publish_refusal(f, mark);
+        fires::fire("front.refused.filed");
+    } else {
+        fires::fire("front.refused.unfiled.shape");
     }
 }
 
@@ -2545,8 +2583,8 @@ fn share_refusal(rk: u128, why: &str, guards: &[gravity_lower::inputs::key::EstG
     if !gravity_hosts::ops::scan::pgrc::residency::shared_tier(true) || deps.committed_stamp().is_none() || !deps.current() {
         return;
     }
-    let bytes = core::mem::size_of::<SharedRefusal>() + why.len() + core::mem::size_of_val(guards) + deps.len() * 16;
-    let r = SharedRefusal { why: why.into(), guards: guards.into(), deps, granted, acted: gravity_decompose::effects::acted() };
+    let r = SharedRefusal { key: rk, why: why.into(), guards: guards.into(), deps, granted, acted: gravity_decompose::effects::acted() };
+    let bytes = r.bytes();
     refusals().insert_over(rk, Arc::new(r), bytes, |v| v.deps.current());
 }
 
@@ -3121,6 +3159,66 @@ mod tests {
     use super::*;
     use mcx::MemoryContext;
     use gravity_lower::WordPlan;
+
+    /// A constant of `text` (an oltp fixture's plan) with the low bit of its first byte flipped, for each.
+    fn flipped(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.match_indices("{CONST ").filter_map(move |(at, _)| {
+            let c = &text[at..at + text[at..].find('}')?];
+            let v = at + c.find(":constvalue ").filter(|_| c.contains(":constbyval true :constisnull false"))?;
+            let b = v + text[v..].find("[ ")? + 2;
+            let len = text[b..].find(' ')?;
+            let mut t = text.to_string(); // alloc: Cold
+            t.replace_range(b..b + len, &(text[b..b + len].parse::<u8>().ok()? ^ 1).to_string()); // alloc: Cold
+            Some(t)
+        })
+    }
+
+    /// A refusal one literal decided and the program another decides share their content key and their front key. The
+    /// refusal's front variant leads a hit to that refusal alone, never to the program: its filing proved nothing of the
+    /// nodes the program's template reads. Two refusals of one graph by other guards are two marks.
+    #[test]
+    fn a_refusals_front_variant_never_finds_the_program_of_its_content_key() {
+        use crate::inputs::front;
+        use gravity_lower::inputs::key::{key_and_nodes, lits_hold, Est, EstGuard};
+        fn is(word: u64, args: &[u64; 4]) -> u64 {
+            u64::from(word == args[0])
+        }
+        let dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run under cargo test"));
+        let text = std::fs::read_to_string(dir.join("../decompose/tests/plans/oltp-001.plan")).unwrap();
+        let load = |text: &str| {
+            let ctx: &'static MemoryContext = Box::leak(Box::new(MemoryContext::new("refusal mark"))); // alloc: Cold
+            let fx = Box::leak(Box::new(gravity_decompose::corpus::load(ctx.mcx(), text).unwrap())); // alloc: Cold
+            let arena = Box::leak(Box::new(gravity_program::Arena::new(1 << 22))).handle(); // alloc: Cold
+            let f = front::walk(arena, fx.stmt, None).expect("keyed");
+            (&*fx, arena, f)
+        };
+        let (large, arena, f) = load(&text);
+        let (_, small_arena, small) = flipped(&text).map(|t| load(&t)).find(|s| s.2.main == f.main).expect("a literal the front key holds as a word");
+        let graph = gravity_decompose::decompose_in(arena, large.stmt, &large.facts, large.mcx).unwrap();
+        let mut nodes = Vec::new(); // alloc: Cold
+        let key = key_and_nodes(&graph, &mut |n| nodes.push(n)); // alloc: Cold
+        let word = |n: &Node<'_>| n.as_const().filter(|c| c.constbyval && !c.constisnull).map(|c| c.constvalue.as_u64());
+        let at = f.nodes.iter().zip(small.nodes.iter()).find(|(a, b)| word(a) != word(b)).expect("the flipped literal").0;
+        let lit = nodes.iter().position(|n| n.ptr_eq(*at)).expect("a key-walk node") as u32;
+        let guard = |want| EstGuard { pipeline: 0, est: Est::Rows, lit, at: 0, decide: is, args: [word(at).unwrap(), 0, 0, 0], want };
+        let refusal = |g: Vec<EstGuard>| Arc::new(SharedRefusal { key: key.0, why: "m: Shape: s".into(), guards: g.into(), deps: gravity_deps::Deps::default(), granted: true, acted: false }); // alloc: Cold
+
+        let mut b = Backend::new_for_test();
+        file_at(&mut b, key, &front_tier::tests::filing());
+        let r = refusal(vec![guard(1)]); // alloc: Cold
+        front::clear();
+        file_refused(&f, &r, &nodes, &graph, large.stmt, &large.facts, gravity_deps::Recording::start());
+        for (f, arena, refused) in [(&f, arena, true), (&small, small_arena, false)] {
+            let (k, nodes, ..) = front::hit_est(f, arena, Some(large.mcx)).expect("the refusal's variant");
+            assert!(lookup(&mut b, k).is_none(), "no program is bound over a refusal's nodes");
+            let found = refusals().get(k.0).expect("the refusal it was filed for");
+            assert!(Arc::ptr_eq(&found, &r));
+            assert_eq!(lits_hold(&found.guards, &nodes), refused, "it answers for the literal it was decided on only");
+        }
+        assert!(lookup(&mut b, key).is_some(), "the content-key path still finds the program");
+        assert_ne!(refusal(vec![guard(1), guard(1)]).mark(), r.mark()); // alloc: Cold
+        front::clear();
+    }
 
     /// The plan-order program never meets the licensed one's key, and the whole and bounded runs are two keys.
     #[test]
