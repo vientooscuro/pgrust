@@ -118,6 +118,34 @@ seam_core::seam!(
     pub fn share_serializable_xact() -> usize
 );
 
+/// What a pool claim's conflict-out checks read of its leader's serializable
+/// transaction: the SERIALIZABLEXACT (0 = none) and its transaction snapshot,
+/// both in place until the leader's transaction ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedRead {
+    pub sxact: usize,
+    pub snapshot: usize,
+}
+
+seam_core::seam!(
+    pub fn share_serializable_read() -> SharedRead
+);
+
+seam_core::seam!(
+    // Makes `shared` this thread's (None: no claim); returns what it replaced.
+    pub fn enter_shared_read(shared: Option<SharedRead>) -> Option<SharedRead>
+);
+
+seam_core::seam!(
+    // check_for_serializable_conflict_out_needed for a claim, whose leader's
+    // bind found the relation in need of the checks.
+    pub fn shared_conflict_out_needed() -> PgResult<bool>
+);
+
+seam_core::seam!(
+    pub fn shared_conflict_out(xid: TransactionId) -> PgResult<()>
+);
+
 seam_core::seam!(
     pub fn attach_serializable_xact(handle: usize) -> PgResult<()>
 );

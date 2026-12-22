@@ -72,12 +72,12 @@ pub(super) fn normal_line(buf: Buffer, off: u16) -> PgResult<bool> {
 
 /// The page's visible line pointers and their `page_flags`, in one walk, as heapam's `page_collect_tuples`: a page marked
 /// PD_ALL_VISIBLE under a snapshot not taken during recovery is answered from its line pointers (every normal one is visible,
-/// no tuple test). A serializable read (`ssi`: the relation, on the bind thread) runs its conflict check per tuple of any
+/// no tuple test). A serializable read (`ssi`) runs its conflict check per tuple of any
 /// other page; on such a one every tuple is live and visible, for which the check finds nothing (a delete or an update
 /// clears the bit under the exclusive lock it marks the tuple under).
 /// Returns `(nvis, flags, direct)`, `direct` when no tuple went through the MVCC seam.
 #[inline(always)]
-pub(super) fn collect_visible(buf: Buffer, blk: BlockNumber, heap: Oid, want: usize, snapshot: &SnapshotData<'_>, vis: &mut [u16; MaxHeapTuplesPerPage], ssi: Option<&RelationData<'_>>) -> PgResult<(usize, u16, bool)> {
+pub(super) fn collect_visible(buf: Buffer, blk: BlockNumber, heap: Oid, want: usize, snapshot: &SnapshotData<'_>, vis: &mut [u16; MaxHeapTuplesPerPage], ssi: Ssi<'_>) -> PgResult<(usize, u16, bool)> {
     // SAFETY: `buf` is pinned and share-locked by `stage`.
     let page = unsafe { PageRef::from_raw(bufmgr_seams::buffer_page_ptr(buf)) };
     let lines = page.max_offset_number();
@@ -100,7 +100,7 @@ pub(super) fn collect_visible(buf: Buffer, blk: BlockNumber, heap: Oid, want: us
 /// # Safety — `lines <= MaxHeapTuplesPerPage` on a pinned, share-locked page.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn walk(page: &PageRef<'_>, lines: u16, buf: Buffer, blk: BlockNumber, heap: Oid, want: usize, snapshot: &SnapshotData<'_>, vis: &mut [u16; MaxHeapTuplesPerPage], ssi: Option<&RelationData<'_>>) -> PgResult<(usize, u16)> {
+unsafe fn walk(page: &PageRef<'_>, lines: u16, buf: Buffer, blk: BlockNumber, heap: Oid, want: usize, snapshot: &SnapshotData<'_>, vis: &mut [u16; MaxHeapTuplesPerPage], ssi: Ssi<'_>) -> PgResult<(usize, u16)> {
     let mut memo = XidVisMemo::new();
     let (mut nvis, mut nonulls, mut full) = (0usize, true, true);
     let mut hinted_n = 0u64;
@@ -115,8 +115,10 @@ unsafe fn walk(page: &PageRef<'_>, lines: u16, buf: Buffer, blk: BlockNumber, he
             let hinted = hinted_visible(tup.t_data().t_infomask, tup.t_data().xmin_raw(), snapshot.xmin);
             hinted_n += hinted as u64;
             let valid = hinted || heapam_visibility_seams::heap_tuple_satisfies_mvcc_page::call(&mut tup, snapshot, buf, &mut memo)?;
-            if let Some(rel) = ssi {
-                HeapCheckForSerializableConflictOut(valid, rel, &mut tup, buf, snapshot)?;
+            match ssi {
+                Ssi::Off => {}
+                Ssi::Backend(rel) => HeapCheckForSerializableConflictOut(valid, rel, &mut tup, buf, snapshot)?,
+                Ssi::Claim => HeapCheckForSharedConflictOut(valid, &mut tup, buf)?,
             }
             if valid {
                 let h = tup.t_data();

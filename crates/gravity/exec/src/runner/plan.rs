@@ -244,6 +244,12 @@ fn has_section(program: &Program, widths: &[u16]) -> bool {
     widths.iter().enumerate().any(|(p, &w)| w >= 2 && gravity_parallel::Section::plan(program, p, w, true).is_some())
 }
 
+/// Whether a SERIALIZABLE statement runs on the leader alone: a heap claim checks its reads against the leader's
+/// transaction (hosts heap_source.rs `Ssi::Claim`), a columnar one does not. The index forms refuse at their captures.
+fn serializable_serial(a: &Admitted) -> bool {
+    xact::IsolationIsSerializable() && (0..a.program.sites.len()).any(|i| a.registry.granule_recipe(i).is_some() || a.registry.fetch_recipe(i).is_some())
+}
+
 /// D3014O: every site a worker probes (`SiteDesc::worker_probe`) reads this execution's frozen image of its index, captured
 /// here on the leader (`WorkerProbe::capture`) and filed in this execution's `Resolved` by registry entry, where each
 /// worker's filter binds it (D3117: never in the cached recipe, which other statements' executions share); `false` when
@@ -709,7 +715,10 @@ impl RunnerPlan {
         // Even a wide grant may have only leader runs after nesting and claim sizing.
         // The protocols below can narrow those widths but cannot start a new section.
         let may_run_workers = width >= 2 && has_section(&program, &widths);
-        if may_run_workers && !capture_probes(mcx, a, &mut resolved, &mut filed)? {
+        if may_run_workers && serializable_serial(a) {
+            widths.iter_mut().for_each(|w| *w = 0);
+            fires::fire("exec.serializable.serial"); // shapecheck fire signal: a serializable statement kept on the leader for a columnar site
+        } else if may_run_workers && !capture_probes(mcx, a, &mut resolved, &mut filed)? {
             widths.iter_mut().for_each(|w| *w = 0);
             fires::fire("nest.probe.serial");
         } else if filed > 0 {

@@ -112,7 +112,7 @@ pub(crate) fn writes_or_locks(p: &gravity_program::Program) -> bool {
 
 /// The statement's width before any pipeline's facts (`run_parallel`, the pull adapter's producers): 0 (the leader alone)
 /// under `admit::leader_only` (combo CIDs, EXPLAIN ANALYZE's counters) and for a write or a lock (H15 b); else the grant,
-/// itself 0 without a pool or under SERIALIZABLE, narrowed to the widest width whose floor fits the pool
+/// itself 0 without a pool, narrowed to the widest width whose floor fits the pool
 /// (`grant::narrow_past_pool`, D3034 (f3)).
 pub(crate) fn statement_width(p: &gravity_program::Program) -> u16 {
     if crate::admit::leader_only() || writes_or_locks(p) {

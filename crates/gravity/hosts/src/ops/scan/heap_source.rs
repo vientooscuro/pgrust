@@ -10,7 +10,7 @@ use gravity_abi::site::site::{PAGE_FULL, PAGE_IOTA, PAGE_NONULLS};
 use gravity_abi::{Datum as Word, Lane, ScanPos};
 use gravity_driver::{BindingRef, Cursor, Error, Result, Source, Window, WindowBase};
 use gravity_program::LaneId;
-use heapam::HeapCheckForSerializableConflictOut;
+use heapam::{HeapCheckForSerializableConflictOut, HeapCheckForSharedConflictOut};
 use types_core::{BlockNumber, Buffer, ForkNumber, Oid, BLCKSZ, RELPERSISTENCE_PERMANENT, RELPERSISTENCE_TEMP, RELPERSISTENCE_UNLOGGED};
 use types_error::{PgError, PgResult, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE};
 use types_rel::{Relation, RelationData, RELKIND_MATVIEW, RELKIND_RELATION, RELKIND_SEQUENCE, RELKIND_TOASTVALUE};
@@ -28,6 +28,15 @@ use crate::ops::scan::page_hints::PageHints;
 use crate::scratch::NodeScratch;
 
 use crate::ops::scan::heap_window::{PAGE_ROWS, PAGE_VALIDITY_WORDS};
+
+/// Who runs a staged page's conflict-out checks: nobody, the backend on its own transaction, or a pool claim on its
+/// leader's.
+#[derive(Clone, Copy)]
+enum Ssi<'a> {
+    Off,
+    Backend(&'a RelationData<'static>),
+    Claim,
+}
 
 mod raw;
 use raw::{collect_visible, normal_line};
@@ -515,7 +524,7 @@ pub struct HeapRangeSource<S: SampleFilter = NoSample> {
     /// D3670: the relations of the set this re-open of a probed site has counted (its walk's first `reached`).
     reached: usize,
     /// The bind's `check_for_serializable_conflict_out_needed` (asked again per page on the bind thread, as heapam's page scan):
-    /// the conflict check needs the backend's predicate state, so a serializable claim never stages off the bind thread.
+    /// a claim off the bind thread checks against its leader's transaction (`Ssi::Claim`), under the bind's relation lock.
     ssi: bool,
     /// The staged page's `page_flags` (`PAGE_NONULLS` / `PAGE_FULL` over its visible tuples), from `collect_visible`'s walk.
     flags: u16,
@@ -1130,11 +1139,8 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         }
         // the leader's registered snapshot, alive and immutable from bind to unbind (`snapshot_ptr`)
         let snapshot = raw::snapshot_at(self.snapshot);
-        // The prune and the serializable check take the parked relation (`seek` upgraded it on the bind thread alone). The check
-        // is asked per page as heapam does, but only when the bind said yes: C's `SerializationNeededForRead` never turns true.
-        if self.rel.is_none() && self.ssi {
-            return Err(err("gravity: a serializable range claim off its backend's thread"));
-        }
+        // The prune takes the parked relation (`seek` upgraded it on the bind thread alone). The serializable check is asked
+        // per page as heapam does, but only when the bind said yes: C's `SerializationNeededForRead` never turns true.
         if S::ACTIVE {
             return self.stage_sampled(snapshot);
         }
@@ -1161,11 +1167,11 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             let ssi = match self.rel.as_deref() {
                 Some(rel) => {
                     pruneheap_seams::heap_page_prune_opt::call(rel, buf)?;
-                    (self.ssi && predicate_seams::check_for_serializable_conflict_out_needed::call(rel, snapshot)?).then_some(rel)
+                    if self.ssi && predicate_seams::check_for_serializable_conflict_out_needed::call(rel, snapshot)? { Ssi::Backend(rel) } else { Ssi::Off }
                 }
                 None => {
                     self.note_prune(blk, buf);
-                    None
+                    if self.ssi && predicate_seams::shared_conflict_out_needed::call()? { Ssi::Claim } else { Ssi::Off }
                 }
             };
             lock_buffer::call(buf, BUFFER_LOCK_SHARE)?;
@@ -1211,11 +1217,11 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             let ssi = match self.rel.as_deref() {
                 Some(rel) => {
                     pruneheap_seams::heap_page_prune_opt::call(rel, buf)?;
-                    (self.ssi && predicate_seams::check_for_serializable_conflict_out_needed::call(rel, snapshot)?).then_some(rel)
+                    if self.ssi && predicate_seams::check_for_serializable_conflict_out_needed::call(rel, snapshot)? { Ssi::Backend(rel) } else { Ssi::Off }
                 }
                 None => {
                     self.note_prune(blk, buf);
-                    None
+                    if self.ssi && predicate_seams::shared_conflict_out_needed::call()? { Ssi::Claim } else { Ssi::Off }
                 }
             };
             lock_buffer::call(buf, BUFFER_LOCK_SHARE)?;

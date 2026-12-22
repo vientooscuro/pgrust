@@ -32,6 +32,7 @@ use types_hash::hsearch::{
     HASHCTL, HASH_BLOBS, HASH_ELEM, HASH_ENTER, HASH_ENTER_NULL, HASH_FIND, HASH_FIXED_SIZE,
     HASH_FUNCTION, HASH_PARTITION, HASH_REMOVE, HASH_SEQ_STATUS, HTAB,
 };
+use predicate_seams::SharedRead;
 use types_snapshot::{IsMVCCSnapshot, SnapshotData};
 use types_storage::storage::{
     LOG2_NUM_PREDICATELOCK_PARTITIONS, NUM_PREDICATELOCK_PARTITIONS,
@@ -53,6 +54,12 @@ thread_local! {
     static SAVED_SERIALIZABLE_XACT: Cell<*mut SERIALIZABLEXACT> = const { Cell::new(ptr::null_mut()) };
     static MY_XACT_DID_WRITE: Cell<bool> = const { Cell::new(false) };
     static LOCAL_PREDICATE_LOCK_HASH: Cell<*mut HTAB> = const { Cell::new(ptr::null_mut()) };
+    // Pool claims were handed MySerializableXact in this transaction: a noticed
+    // RO_SAFE must not free it before the transaction ends.
+    static SXACT_SHARED: Cell<bool> = const { Cell::new(false) };
+    // On a pool thread, the running claim's leader's transaction. Never in
+    // MY_SERIALIZABLE_XACT, whose holder may release it.
+    static SHARED_READ: Cell<Option<SharedRead>> = const { Cell::new(None) };
 
     static MAX_PREDICATE_LOCKS_PER_XACT: Cell<i32> = const { Cell::new(64) };
     static MAX_PREDICATE_LOCKS_PER_RELATION: Cell<i32> = const { Cell::new(-2) };
@@ -227,6 +234,16 @@ fn serialization_failure(reason: &str) -> Box<PgError> {
     )
 }
 
+// A pool claim's read that is not covered by its leader's relation lock and
+// the shared conflict-out checks would go unnoticed by SSI.
+#[track_caller]
+#[cold]
+fn unshared_read() -> Box<PgError> {
+    Box::new(PgError::error(
+        "serializable read on a pool thread outside its leader's transaction",
+    ))
+}
+
 #[inline]
 fn predicate_locking_needed(rd_id: Oid, uses_local_buffers: bool) -> bool {
     !(rd_id < types_core::catalog::FirstUnpinnedObjectId || uses_local_buffers)
@@ -238,13 +255,21 @@ unsafe fn SerializationNeededForRead(
     snapshot: &SnapshotData<'_>,
 ) -> PgResult<bool> {
     if MySerializableXact() == InvalidSerializableXact {
+        if SHARED_READ.with(|c| c.get()).is_some_and(|s| s.sxact != 0)
+            && IsMVCCSnapshot(snapshot)
+            && predicate_locking_needed(rd_id, uses_local_buffers)
+        {
+            return Err(unshared_read());
+        }
         return Ok(false);
     }
     if !IsMVCCSnapshot(snapshot) {
         return Ok(false);
     }
     if SxactIsROSafe(MySerializableXact()) {
-        ReleasePredicateLocks(false, true)?;
+        if !SXACT_SHARED.with(|c| c.get()) {
+            ReleasePredicateLocks(false, true)?;
+        }
         return Ok(false);
     }
     if !predicate_locking_needed(rd_id, uses_local_buffers) {
@@ -722,6 +747,69 @@ pub fn AttachSerializableXact(handle: usize) -> PgResult<()> {
         CreateLocalPredicateLockHash()?;
     }
     Ok(())
+}
+
+// Pool claims, unlike C's parallel workers, take no predicate locks (their
+// leader holds a relation lock on what they scan), so they share only what
+// CheckForSerializableConflictOut reads and flags.
+pub fn ShareSerializableRead() -> SharedRead {
+    if let Some(s) = SHARED_READ.with(|c| c.get()) {
+        return s;
+    }
+    let sxact = MySerializableXact() as usize;
+    if sxact == 0 {
+        return SharedRead { sxact, snapshot: 0 };
+    }
+    SXACT_SHARED.with(|c| c.set(true));
+    // Registered as FirstXactSnapshot, so its address holds past this handle.
+    let snapshot = snapmgr::GetTransactionSnapshot()
+        .map_or(0, |s| &*s as *const SnapshotData<'static> as usize);
+    SharedRead { sxact, snapshot }
+}
+
+pub fn EnterSharedRead(shared: Option<SharedRead>) -> Option<SharedRead> {
+    SHARED_READ.with(|c| c.replace(shared))
+}
+
+pub fn SharedConflictOutNeeded() -> PgResult<bool> {
+    let shared = SHARED_READ.with(|c| c.get()).ok_or_else(unshared_read)?;
+    let sxact = shared.sxact as *mut SERIALIZABLEXACT;
+    // SAFETY: the leader's sxact stays allocated until its transaction ends,
+    // which waits for its claims; flags are read unlocked, as in C.
+    unsafe {
+        if sxact == InvalidSerializableXact || SxactIsROSafe(sxact) {
+            return Ok(false);
+        }
+        if SxactIsDoomed(sxact) {
+            return Err(doomed_reader());
+        }
+    }
+    Ok(true)
+}
+
+pub fn SharedConflictOut(xid: TransactionId) -> PgResult<()> {
+    if !SharedConflictOutNeeded()? {
+        return Ok(());
+    }
+    let shared = SHARED_READ.with(|c| c.get()).ok_or_else(unshared_read)?;
+    if shared.snapshot == 0 {
+        return Err(unshared_read());
+    }
+    let sxact = shared.sxact as *mut SERIALIZABLEXACT;
+    // SAFETY: as SharedConflictOutNeeded; the transaction snapshot is immutable
+    // and registered for as long.
+    unsafe {
+        if TransactionIdEquals(xid, (*sxact).topXid) {
+            return Ok(());
+        }
+        let snap = &*(shared.snapshot as *const SnapshotData<'static>);
+        let r = conflict_out(sxact, xid, || Ok(XidIsConcurrentIn(xid, snap)));
+        // A pool thread has no transaction abort to LWLockReleaseAll for it.
+        if r.is_err() && LWLockHeldByMe(SerializableXactHashLock()) {
+            LWLockRelease(SerializableXactHashLock())?;
+        }
+        r
+    }
 }
 
 // PG_WAIT_IPC | SafeSnapshot's index in wait_event_names.txt's IPC section.
@@ -1897,6 +1985,7 @@ pub fn ReleasePredicateLocks(mut isCommit: bool, isReadOnlySafe: bool) -> PgResu
 
 fn ReleasePredicateLocksLocal() {
     set_MySerializableXact(InvalidSerializableXact);
+    SXACT_SHARED.with(|c| c.set(false));
     set_MyXactDidWrite(false);
     let h = LocalPredicateLockHash();
     if !h.is_null() {
@@ -2187,14 +2276,23 @@ unsafe fn XidIsConcurrent(xid: TransactionId) -> PgResult<bool> {
     ));
 
     let snap = snapmgr::GetTransactionSnapshot()?;
+    Ok(XidIsConcurrentIn(xid, &snap))
+}
 
+fn XidIsConcurrentIn(xid: TransactionId, snap: &SnapshotData<'_>) -> bool {
     if TransactionIdPrecedes(xid, snap.xmin) {
-        return Ok(false);
+        return false;
     }
     if TransactionIdFollowsOrEquals(xid, snap.xmax) {
-        return Ok(true);
+        return true;
     }
-    Ok(snap.xip[..snap.xcnt as usize].contains(&xid))
+    snap.xip[..snap.xcnt as usize].contains(&xid)
+}
+
+#[track_caller]
+#[cold]
+fn doomed_reader() -> Box<PgError> {
+    serialization_failure("Canceled on identification as a pivot, during conflict out checking.")
 }
 
 pub fn CheckForSerializableConflictOutNeeded(
@@ -2207,9 +2305,7 @@ pub fn CheckForSerializableConflictOutNeeded(
             return Ok(false);
         }
         if SxactIsDoomed(MySerializableXact()) {
-            return Err(serialization_failure(
-                "Canceled on identification as a pivot, during conflict out checking.",
-            ));
+            return Err(doomed_reader());
         }
         Ok(true)
     }
@@ -2226,102 +2322,107 @@ pub fn CheckForSerializableConflictOut(
             return Ok(());
         }
         if SxactIsDoomed(MySerializableXact()) {
-            return Err(serialization_failure(
-                "Canceled on identification as a pivot, during conflict out checking.",
-            ));
+            return Err(doomed_reader());
         }
-        debug_assert!(TransactionIdIsValid(xid));
-
         if TransactionIdEquals(xid, xact_seams::get_top_transaction_id_if_any::call()) {
             return Ok(());
         }
-
-        let sxidtag = SERIALIZABLEXIDTAG { xid };
-        let procno = my_procno();
-        LWLockAcquire(SerializableXactHashLock(), LW_EXCLUSIVE, procno)?;
-        let sp = hash_search(
-            shared().xid_hash,
-            &raw const sxidtag as *const u8,
-            HASH_FIND,
-            None,
-        )?;
-        let sxid = sp as *mut SERIALIZABLEXID;
-        let mysx = MySerializableXact();
-
-        if sxid.is_null() {
-            let conflictCommitSeqNo = SerialGetMinConflictCommitSeqNo(xid)?;
-            if conflictCommitSeqNo != 0 {
-                if conflictCommitSeqNo != InvalidSerCommitSeqNo
-                    && (!SxactIsReadOnly(mysx)
-                        || conflictCommitSeqNo <= (*mysx).SeqNo.lastCommitBeforeSnapshot)
-                {
-                    LWLockRelease(SerializableXactHashLock())?;
-                    return Err(serialization_failure(&format!(
-                        "Canceled on conflict out to old pivot {xid}."
-                    )));
-                }
-
-                if SxactHasSummaryConflictIn(mysx)
-                    || !dlist_is_empty(&raw const (*mysx).inConflicts)
-                {
-                    LWLockRelease(SerializableXactHashLock())?;
-                    return Err(serialization_failure(&format!(
-                        "Canceled on identification as a pivot, with conflict out to old committed transaction {xid}."
-                    )));
-                }
-
-                (*mysx).flags |= SXACT_FLAG_SUMMARY_CONFLICT_OUT;
-            }
-
-            LWLockRelease(SerializableXactHashLock())?;
-            return Ok(());
-        }
-        let sxact = (*sxid).myXact;
-        debug_assert!(TransactionIdEquals((*sxact).topXid, xid));
-        if sxact == mysx || SxactIsDoomed(sxact) {
-            LWLockRelease(SerializableXactHashLock())?;
-            return Ok(());
-        }
-
-        if SxactHasSummaryConflictOut(sxact) {
-            if !SxactIsPrepared(sxact) {
-                (*sxact).flags |= SXACT_FLAG_DOOMED;
-                LWLockRelease(SerializableXactHashLock())?;
-                return Ok(());
-            } else {
-                LWLockRelease(SerializableXactHashLock())?;
-                return Err(serialization_failure("Canceled on conflict out to old pivot."));
-            }
-        }
-
-        if SxactIsReadOnly(mysx)
-            && SxactIsCommitted(sxact)
-            && !SxactHasSummaryConflictOut(sxact)
-            && (!SxactHasConflictOut(sxact)
-                || (*mysx).SeqNo.lastCommitBeforeSnapshot
-                    < (*sxact).SeqNo.earliestOutConflictCommit)
-        {
-            LWLockRelease(SerializableXactHashLock())?;
-            return Ok(());
-        }
-
-        if !XidIsConcurrent(xid)? {
-            LWLockRelease(SerializableXactHashLock())?;
-            return Ok(());
-        }
-
-        if RWConflictExists(mysx, sxact) {
-            LWLockRelease(SerializableXactHashLock())?;
-            return Ok(());
-        }
-
-        // FlagRWConflict's failure path releases SerializableXactHashLock
-        // itself (C's ereport longjmps past the release below); the release
-        // here runs only on the Ok path.
-        FlagRWConflict(mysx, sxact)?;
-        LWLockRelease(SerializableXactHashLock())?;
-        Ok(())
+        conflict_out(MySerializableXact(), xid, || XidIsConcurrent(xid))
     }
+}
+
+// CheckForSerializableConflictOut past its exits on the reader alone. An error
+// other than a serialization failure may leave SerializableXactHashLock held.
+unsafe fn conflict_out(
+    mysx: *mut SERIALIZABLEXACT,
+    xid: TransactionId,
+    concurrent: impl FnOnce() -> PgResult<bool>,
+) -> PgResult<()> {
+    debug_assert!(TransactionIdIsValid(xid));
+    let sxidtag = SERIALIZABLEXIDTAG { xid };
+    let procno = my_procno();
+    LWLockAcquire(SerializableXactHashLock(), LW_EXCLUSIVE, procno)?;
+    let sp = hash_search(
+        shared().xid_hash,
+        &raw const sxidtag as *const u8,
+        HASH_FIND,
+        None,
+    )?;
+    let sxid = sp as *mut SERIALIZABLEXID;
+
+    if sxid.is_null() {
+        let conflictCommitSeqNo = SerialGetMinConflictCommitSeqNo(xid)?;
+        if conflictCommitSeqNo != 0 {
+            if conflictCommitSeqNo != InvalidSerCommitSeqNo
+                && (!SxactIsReadOnly(mysx)
+                    || conflictCommitSeqNo <= (*mysx).SeqNo.lastCommitBeforeSnapshot)
+            {
+                LWLockRelease(SerializableXactHashLock())?;
+                return Err(serialization_failure(&format!(
+                    "Canceled on conflict out to old pivot {xid}."
+                )));
+            }
+
+            if SxactHasSummaryConflictIn(mysx)
+                || !dlist_is_empty(&raw const (*mysx).inConflicts)
+            {
+                LWLockRelease(SerializableXactHashLock())?;
+                return Err(serialization_failure(&format!(
+                    "Canceled on identification as a pivot, with conflict out to old committed transaction {xid}."
+                )));
+            }
+
+            (*mysx).flags |= SXACT_FLAG_SUMMARY_CONFLICT_OUT;
+        }
+
+        LWLockRelease(SerializableXactHashLock())?;
+        return Ok(());
+    }
+    let sxact = (*sxid).myXact;
+    debug_assert!(TransactionIdEquals((*sxact).topXid, xid));
+    if sxact == mysx || SxactIsDoomed(sxact) {
+        LWLockRelease(SerializableXactHashLock())?;
+        return Ok(());
+    }
+
+    if SxactHasSummaryConflictOut(sxact) {
+        if !SxactIsPrepared(sxact) {
+            (*sxact).flags |= SXACT_FLAG_DOOMED;
+            LWLockRelease(SerializableXactHashLock())?;
+            return Ok(());
+        } else {
+            LWLockRelease(SerializableXactHashLock())?;
+            return Err(serialization_failure("Canceled on conflict out to old pivot."));
+        }
+    }
+
+    if SxactIsReadOnly(mysx)
+        && SxactIsCommitted(sxact)
+        && !SxactHasSummaryConflictOut(sxact)
+        && (!SxactHasConflictOut(sxact)
+            || (*mysx).SeqNo.lastCommitBeforeSnapshot
+                < (*sxact).SeqNo.earliestOutConflictCommit)
+    {
+        LWLockRelease(SerializableXactHashLock())?;
+        return Ok(());
+    }
+
+    if !concurrent()? {
+        LWLockRelease(SerializableXactHashLock())?;
+        return Ok(());
+    }
+
+    if RWConflictExists(mysx, sxact) {
+        LWLockRelease(SerializableXactHashLock())?;
+        return Ok(());
+    }
+
+    // FlagRWConflict's failure path releases SerializableXactHashLock
+    // itself (C's ereport longjmps past the release below); the release
+    // here runs only on the Ok path.
+    FlagRWConflict(mysx, sxact)?;
+    LWLockRelease(SerializableXactHashLock())?;
+    Ok(())
 }
 
 unsafe fn CheckTargetForConflictsIn(targettag: *mut PREDICATELOCKTARGETTAG) -> PgResult<()> {
@@ -2828,7 +2929,10 @@ unsafe fn OnConflict_CheckForSerializationFailure(
             ));
         } else if SxactIsPrepared(writer) {
             LWLockRelease(SerializableXactHashLock())?;
-            debug_assert!(MySerializableXact() == reader as *mut SERIALIZABLEXACT);
+            debug_assert!(
+                MySerializableXact() == reader as *mut SERIALIZABLEXACT
+                    || SHARED_READ.with(|c| c.get()).is_some_and(|s| s.sxact == reader as usize)
+            );
             return Err(serialization_failure(&format!(
                 "Canceled on conflict out to pivot {}, during read.",
                 (*writer).topXid

@@ -582,7 +582,7 @@ impl Pool for RuntimePool {
     }
 
     fn spawn(&self, job: Box<dyn FnOnce() + Send>) -> bool {
-        let work: Arc<dyn TaskSetWork> = Arc::new(Background { job: Mutex::new(Some(job)), arm: self.ambient.arm, stamp: SessionCarry::capture() }); // alloc: Cold
+        let work: Arc<dyn TaskSetWork> = Arc::new(Background { job: Mutex::new(Some(job)), arm: self.ambient.arm, stamp: SessionCarry::capture().past_transaction() }); // alloc: Cold
         let source: Arc<dyn runtime::MorselSource> = Arc::new(OneUnit); // alloc: Cold
         let spec = QuerySpec { query_id: self.query_ids.fetch_add(1, Ordering::Relaxed), tasksets: vec![TaskSetSpec { source, work, deps: Vec::new() }] }; // alloc: Cold
         let (_rg, _waiter) = self.rt.submit_with_width(spec, WidthRequest::unbounded(1));

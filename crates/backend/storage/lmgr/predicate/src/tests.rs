@@ -302,6 +302,85 @@ fn write_skew_pair_one_aborts_with_40001() {
     t2.join().unwrap();
 }
 
+// A pool claim's conflict-out check lands on its leader's sxact: with the edge
+// back (T2 read what T1 writes) and T2 committing first, T1 is doomed, and its
+// next claim raises 40001. The pool thread itself has no sxact.
+#[test]
+fn a_pool_claims_conflict_out_is_its_leaders() {
+    become_backend();
+    let (_gate, xmin) = exclusive();
+    let (xid1, xid2) = (xmin + 1, xmin + 2);
+
+    let (to_t2, from_t1) = mpsc::channel::<()>();
+    let (to_t1, from_t2) = mpsc::channel::<()>();
+    let t2 = std::thread::spawn(move || {
+        become_backend();
+        let snap = mvcc_snapshot();
+        crate::engine::test_acquire_sxact(xmin).unwrap();
+        crate::engine::RegisterPredicateLockingXid(xid2).unwrap();
+        crate::engine::PredicateLockPage(TESTDB, REL_B, false, 1, &snap).unwrap();
+        to_t1.send(()).unwrap();
+        from_t1.recv().unwrap();
+        crate::engine::PreCommit_CheckForSerializationFailure().unwrap();
+        crate::engine::ReleasePredicateLocks(true, false).unwrap();
+        to_t1.send(()).unwrap();
+    });
+    from_t2.recv().unwrap();
+
+    crate::engine::test_acquire_sxact(xmin).unwrap();
+    crate::engine::RegisterPredicateLockingXid(xid1).unwrap();
+    let snap = Box::new(types_snapshot::SnapshotData { xmin, xmax: xmin, ..mvcc_snapshot() });
+    let shared = predicate_seams::SharedRead {
+        sxact: crate::engine::ShareSerializableXact(),
+        snapshot: &*snap as *const _ as usize,
+    };
+    let claim = |check: fn(u32) -> types_error::PgResult<()>, xid| {
+        std::thread::spawn(move || {
+            become_backend();
+            assert!(crate::engine::EnterSharedRead(Some(shared)).is_none());
+            let r = check(xid);
+            assert_eq!(crate::engine::EnterSharedRead(None), Some(shared));
+            r
+        })
+        .join()
+        .unwrap()
+    };
+    let check: fn(u32) -> types_error::PgResult<()> = |xid| {
+        assert!(crate::engine::SharedConflictOutNeeded()?);
+        crate::engine::SharedConflictOut(xid)
+    };
+    // Its leader's own xid is no conflict; a concurrent writer's is, and a
+    // second claim finds it recorded.
+    claim(check, xid1).unwrap();
+    claim(check, xid2).unwrap();
+    claim(check, xid2).unwrap();
+
+    // T1 writes what T2 read.
+    crate::engine::CheckForSerializableConflictIn(TESTDB, REL_B, false, Some((1, 1)), 1).unwrap();
+    to_t2.send(()).unwrap();
+    from_t2.recv().unwrap();
+    let err = claim(check, xid2).unwrap_err();
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_T_R_SERIALIZATION_FAILURE);
+    crate::engine::ReleasePredicateLocks(false, false).unwrap();
+    t2.join().unwrap();
+}
+
+// Nothing a pool thread reads outside its leader's transaction passes for checked.
+#[test]
+fn an_unshared_pool_read_raises() {
+    become_backend();
+    let snap = mvcc_snapshot();
+    assert!(crate::engine::SharedConflictOutNeeded().is_err(), "no claim");
+    let none = predicate_seams::SharedRead { sxact: 0, snapshot: 0 };
+    crate::engine::EnterSharedRead(Some(none));
+    assert!(!crate::engine::SharedConflictOutNeeded().unwrap(), "a leader without an sxact");
+    crate::engine::PredicateLockRelation(TESTDB, REL_A, false, &snap).unwrap();
+    // The backend entry points never look into a claim's leader: they refuse.
+    crate::engine::EnterSharedRead(Some(predicate_seams::SharedRead { sxact: 8, snapshot: 8 }));
+    assert!(crate::engine::PredicateLockRelation(TESTDB, REL_A, false, &snap).is_err());
+    crate::engine::EnterSharedRead(None);
+}
+
 // Tuple-lock promotion: more than max_predicate_locks_per_page tuple locks on
 // one page promote to a page lock; a subsequent write to another tuple on the
 // page still sees the conflict.

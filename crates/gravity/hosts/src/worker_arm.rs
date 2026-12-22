@@ -138,11 +138,19 @@ claim_registry! {
     temp: TempAccount,
     toast: Toast,
     xmin: TransactionXmin,
+    serializable: SerializableRead,
 }
 
 impl SessionCarry {
     pub fn statement(&self) -> &StatementArm {
         &self.collations
+    }
+
+    /// The carry of work that may outlive the leader's transaction: a serializable read in it raises instead of reading
+    /// a transaction that may be gone.
+    pub fn past_transaction(mut self) -> SessionCarry {
+        self.serializable = None;
+        self
     }
 }
 
@@ -553,6 +561,36 @@ impl ClaimState for TransactionXmin {
         let own = procarray::TransactionXmin();
         procarray::set_transaction_xmin(*xmin);
         Ok(XminBack(own))
+    }
+}
+
+/// The leader's serializable transaction, for a heap claim's conflict-out checks (hosts heap_source.rs `Ssi::Claim`), as
+/// PostgreSQL's parallel worker attaches to it (AttachSerializableXact). The claim takes no predicate lock: the leader's
+/// bind locked the relations.
+struct SerializableRead;
+
+/// The thread's own, put back at the claim's end.
+struct SharedReadBack(Option<predicate_seams::SharedRead>);
+
+impl Drop for SharedReadBack {
+    fn drop(&mut self) {
+        if predicate_seams::enter_shared_read::is_installed() {
+            predicate_seams::enter_shared_read::call(self.0);
+        }
+    }
+}
+
+impl ClaimState for SerializableRead {
+    const NAME: &'static str = "serializable_read";
+    const STATICS: &'static [&'static str] = &["backend/storage/lmgr/predicate/src/engine.rs\tSHARED_READ"];
+    type Lead = Option<predicate_seams::SharedRead>;
+    type Armed = SharedReadBack;
+    fn capture() -> Self::Lead {
+        predicate_seams::share_serializable_read::is_installed().then(predicate_seams::share_serializable_read::call)
+    }
+    fn arm(shared: &Self::Lead) -> PgResult<SharedReadBack> {
+        let installed = predicate_seams::enter_shared_read::is_installed();
+        Ok(SharedReadBack(if installed { predicate_seams::enter_shared_read::call(*shared) } else { None }))
     }
 }
 
