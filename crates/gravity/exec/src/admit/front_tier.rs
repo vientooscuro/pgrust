@@ -330,16 +330,22 @@ pub(super) fn adopt(b: &mut Backend, f: &Front<'_>) -> bool {
         return false;
     }
     let Some(v) = tier().variants(f.main) else { return false };
-    // a variant read under another role or search path is that session's
-    let mine = || v.iter().filter(|w| w.deps.settings_hold());
-    let Some(w) = front::pick(mine().map(|w| &w.shape), f).and_then(|i| mine().nth(i)) else { return false };
-    // the program tier's rule (`shared_find`): every recorded read at the generation this thread's view holds
-    let moved = [Some(&w.deps), w.body.as_ref().map(|b| &b.tpl.0.deps)].into_iter().flatten().find(|d| !d.current());
-    if let Some(d) = moved {
+    // each variant alike in turn: one read under another role or search path is that session's, and one whose reads moved
+    // (the program tier's rule, `shared_find`: every recorded read at the generation this thread's view holds) may stand
+    // ahead of one filed since
+    let mut skip = 0u32;
+    let mut stale = false;
+    let w = loop {
+        let open = || v.iter().enumerate().filter(|&(i, w)| skip >> i & 1 == 0 && w.deps.settings_hold());
+        let Some((i, w)) = front::pick(open().map(|(_, w)| &w.shape), f).and_then(|n| open().nth(n)) else { break None };
+        let Some(d) = [Some(&w.deps), w.body.as_ref().map(|b| &b.tpl.0.deps)].into_iter().flatten().find(|d| !d.current()) else { break Some(w) };
         super::note_stale("front", d);
+        (skip, stale) = (skip | 1 << i, true);
+    };
+    if stale {
         tier().retire(f.main, Wide::dead);
-        return false;
     }
+    let Some(w) = w else { return false };
     debug_assert_eq!(w.db, init_small::globals::MyDatabaseId(), "the front key holds the database");
     if w.db != init_small::globals::MyDatabaseId() {
         return false;
