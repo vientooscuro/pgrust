@@ -72,7 +72,9 @@ pub(super) fn normal_line(buf: Buffer, off: u16) -> PgResult<bool> {
 
 /// The page's visible line pointers and their `page_flags`, in one walk, as heapam's `page_collect_tuples`: a page marked
 /// PD_ALL_VISIBLE under a snapshot not taken during recovery is answered from its line pointers (every normal one is visible,
-/// no tuple test); a serializable read (`ssi`: the relation, on the bind thread) still runs its conflict check per tuple.
+/// no tuple test). A serializable read (`ssi`: the relation, on the bind thread) runs its conflict check per tuple of any
+/// other page; on such a one every tuple is live and visible, for which the check finds nothing (a delete or an update
+/// clears the bit under the exclusive lock it marks the tuple under).
 /// Returns `(nvis, flags, direct)`, `direct` when no tuple went through the MVCC seam.
 #[inline(always)]
 pub(super) fn collect_visible(buf: Buffer, blk: BlockNumber, heap: Oid, want: usize, snapshot: &SnapshotData<'_>, vis: &mut [u16; MaxHeapTuplesPerPage], ssi: Option<&RelationData<'_>>) -> PgResult<(usize, u16, bool)> {
@@ -85,23 +87,20 @@ pub(super) fn collect_visible(buf: Buffer, blk: BlockNumber, heap: Oid, want: us
     let all_visible = page.is_all_visible() && !snapshot.takenDuringRecovery;
     // SAFETY: lines <= MaxHeapTuplesPerPage on a locked page (the walk's contract).
     let (nvis, flags) = unsafe {
-        if all_visible && ssi.is_none() {
+        if all_visible {
             crate::ops::scan::heap_window::walk_lines(&page, lines, want, vis)?
-        } else if all_visible {
-            walk::<true>(&page, lines, buf, blk, heap, want, snapshot, vis, ssi)?
         } else {
-            walk::<false>(&page, lines, buf, blk, heap, want, snapshot, vis, ssi)?
+            walk(&page, lines, buf, blk, heap, want, snapshot, vis, ssi)?
         }
     };
-    let direct = all_visible && ssi.is_none();
     // V4R-371: the offsets ascend without repeats, so as many as there are line pointers are exactly 1..=lines
-    Ok((nvis, flags | (direct as u16) * PAGE_ALL_VISIBLE | (nvis == lines as usize) as u16 * PAGE_IOTA, direct))
+    Ok((nvis, flags | (all_visible as u16) * PAGE_ALL_VISIBLE | (nvis == lines as usize) as u16 * PAGE_IOTA, all_visible))
 }
 
 /// # Safety — `lines <= MaxHeapTuplesPerPage` on a pinned, share-locked page.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn walk<const ALL_VISIBLE: bool>(page: &PageRef<'_>, lines: u16, buf: Buffer, blk: BlockNumber, heap: Oid, want: usize, snapshot: &SnapshotData<'_>, vis: &mut [u16; MaxHeapTuplesPerPage], ssi: Option<&RelationData<'_>>) -> PgResult<(usize, u16)> {
+unsafe fn walk(page: &PageRef<'_>, lines: u16, buf: Buffer, blk: BlockNumber, heap: Oid, want: usize, snapshot: &SnapshotData<'_>, vis: &mut [u16; MaxHeapTuplesPerPage], ssi: Option<&RelationData<'_>>) -> PgResult<(usize, u16)> {
     let mut memo = XidVisMemo::new();
     let (mut nvis, mut nonulls, mut full) = (0usize, true, true);
     let mut hinted_n = 0u64;
@@ -113,9 +112,9 @@ unsafe fn walk<const ALL_VISIBLE: bool>(page: &PageRef<'_>, lines: u16, buf: Buf
             let (ptr, len) = page.item_raw_unchecked(lpp);
             let mut tup = HeapTupleData::from_raw_parts(ptr, len, ItemPointerData::new(blk, off), heap);
             // H2: the hint bits settle an old committed live tuple before the MVCC seam (M2-inventory row 3)
-            let hinted = !ALL_VISIBLE && hinted_visible(tup.t_data().t_infomask, tup.t_data().xmin_raw(), snapshot.xmin);
+            let hinted = hinted_visible(tup.t_data().t_infomask, tup.t_data().xmin_raw(), snapshot.xmin);
             hinted_n += hinted as u64;
-            let valid = ALL_VISIBLE || hinted || heapam_visibility_seams::heap_tuple_satisfies_mvcc_page::call(&mut tup, snapshot, buf, &mut memo)?;
+            let valid = hinted || heapam_visibility_seams::heap_tuple_satisfies_mvcc_page::call(&mut tup, snapshot, buf, &mut memo)?;
             if let Some(rel) = ssi {
                 HeapCheckForSerializableConflictOut(valid, rel, &mut tup, buf, snapshot)?;
             }

@@ -9,8 +9,8 @@ use gravity_abi::site::{self, site::PAGE_FULL, site::PAGE_NONULLS};
 /// The page-window entries: ops/scan/raw.rs (`host!`).
 pub use super::raw::{heap_page_lane, heap_page_next};
 
-/// A page flag beside `PAGE_NONULLS` / `PAGE_FULL`: the page is PD_ALL_VISIBLE under a snapshot not taken in recovery and
-/// no serializable check ran, so every LP_NORMAL line pointer in `1..=nlp` is visible (the IR may walk them in place).
+/// A page flag beside `PAGE_NONULLS` / `PAGE_FULL`: the page is PD_ALL_VISIBLE under a snapshot not taken in recovery,
+/// so every LP_NORMAL line pointer in `1..=nlp` is visible (the IR may walk them in place).
 pub const PAGE_ALL_VISIBLE: u16 = 4;
 const _: () = assert!(PAGE_ALL_VISIBLE & (PAGE_FULL | PAGE_NONULLS) == 0);
 
