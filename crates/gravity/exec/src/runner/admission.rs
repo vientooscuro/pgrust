@@ -460,8 +460,8 @@ fn admit_either(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<
 /// it), and that admission is the statement's: served, or refused under the first refusal's reason. `whole`: the read is
 /// taken to its end (`plan_order`), else the bounded plan-order run (`effects::deny_all_bounded`: a read a count may stop).
 /// Answers whether it lowered again (`Backend::relowered`). Every other admission reads the counter twice, nothing more;
-/// the plan-order program is never filed under its content key (`admit_in`), so each admission of such a statement lowers
-/// twice.
+/// the plan-order program is filed apart from the licensed one (`admit_in`), and the refusal under the statement's front key,
+/// so a later admission of the shape, here or in another backend, takes both without a lowering or a decompose.
 pub fn or_plan_order<T>(whole: bool, mut f: impl FnMut() -> PgResult<Result<T, admit::Refused>>) -> PgResult<(Result<T, admit::Refused>, bool)> {
     let (g0, _) = (gravity_decompose::effects::grants(), gravity_decompose::effects::take_acted());
     match f()? {

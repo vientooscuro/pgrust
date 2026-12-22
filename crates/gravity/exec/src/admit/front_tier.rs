@@ -14,8 +14,12 @@
 //! only while the reads of its variant and of its program are current for the reader (`Deps::current`, the program
 //! tier's rule), and is let go once they are superseded.
 //!
+//! A licensed form the lowering refused is an entry too, with no program: its shape names the refusal
+//! (`super::SharedRefusal`), and the statement's plan-order form, filed under a front key of its own (`super::order_front`),
+//! is asked for without the licensed one's decompose.
+//!
 //! Never published, never read: under a private build (`l2cache::private_build_mode`), with the program tier off
-//! (`shared_key`), for an instrumented, publishing or plan-order statement (no front walk), or with
+//! (`shared_key`), for an instrumented or publishing statement (no front walk), or with
 //! `PGRUST_GRAVITY_SHARED_FRONT=off` (read once), which restores the per-backend front memo alone.
 
 use std::sync::Arc;
@@ -42,10 +46,16 @@ pub(super) struct Wide {
     _charge: memledger::Charge,
     shape: Shape,
     deps: gravity_deps::Deps,
+    /// `None`: the shape's key names a refusal (`super::SharedRefusal`).
+    body: Option<Body>,
+    db: types_core::Oid,
+    bytes: usize,
+}
+
+pub(super) struct Body {
     program: Arc<Program>,
     tpl: SharedTpl,
     recipes: Portable,
-    bytes: usize,
 }
 
 /// A recipe set as another backend may copy it: each recipe as its rung admitted it, with cells of its own
@@ -86,12 +96,12 @@ pub fn on() -> bool {
 }
 
 impl Wide {
-    fn new(shape: Shape, deps: gravity_deps::Deps, program: Arc<Program>, tpl: SharedTpl, recipes: Portable) -> Arc<Wide> {
+    fn new(shape: Shape, deps: gravity_deps::Deps, db: types_core::Oid, body: Option<Body>) -> Arc<Wide> {
         use memledger::charge::{release_of, Charge, Door};
         let own = shape.heap_bytes() as u64 + deps.heap_bytes() + memledger::arc_bytes::<Wide>();
-        let held = program.cache_bytes() + program.arena_used() + program.hosted.as_deref().map_or(0, gravity_lowerv4::hir::template_bytes);
-        let bytes = own as usize + recipes.0.len() * core::mem::size_of::<AdmitTpl>() + held;
-        let mut w = Arc::new(Wide { _charge: Charge::NONE, shape, deps, program, tpl, recipes, bytes }); // alloc: Program
+        let held = body.as_ref().map_or(0, |b| b.program.cache_bytes() + b.program.arena_used() + b.program.hosted.as_deref().map_or(0, gravity_lowerv4::hir::template_bytes) + b.recipes.0.len() * core::mem::size_of::<AdmitTpl>());
+        let bytes = own as usize + held;
+        let mut w = Arc::new(Wide { _charge: Charge::NONE, shape, deps, body, db, bytes }); // alloc: Program
         // the blocks the allocator just counted on this thread move to the program caches
         if let Some(m) = Arc::get_mut(&mut w) {
             m._charge = Charge::open(PROGRAM_CACHES, release_of(PROGRAM_CACHES), memledger::Kind::Region, Door::Heap, own);
@@ -101,8 +111,7 @@ impl Wide {
 
     /// Nothing it was made from can be served again in its database (`Deps::superseded_in`), whatever any thread's view.
     fn dead(&self) -> bool {
-        let db = self.tpl.0.db;
-        self.deps.superseded_in(db) || self.tpl.0.deps.superseded_in(db)
+        self.deps.superseded_in(self.db) || self.body.as_ref().is_some_and(|b| b.tpl.0.deps.superseded_in(self.db))
     }
 }
 
@@ -115,7 +124,7 @@ impl Tier {
     /// variant that serves the same statements by the same key is already there: the first stays (whoever adopted it
     /// holds its program), and `w` is not filed. Two publishers of one key at once may lose one variant: a miss.
     fn file(&self, main: u128, w: Arc<Wide>, dead: impl Fn(&Wide) -> bool) -> bool {
-        if self.holds(main, &w.shape, &w.deps, &dead) {
+        if self.holds(main, &w.shape, &w.deps, w.body.is_some(), &dead) {
             return false;
         }
         let old = self.0.peek(main);
@@ -128,9 +137,10 @@ impl Tier {
     }
 
     /// Whether a variant under `main` that is not `dead` serves the statements `shape` serves, by the same key and under
-    /// the settings `deps` was read under (another role's or search path's variant stands beside it).
-    fn holds(&self, main: u128, shape: &Shape, deps: &gravity_deps::Deps, dead: impl Fn(&Wide) -> bool) -> bool {
-        self.0.peek(main).is_some_and(|v| v.iter().any(|o| !dead(o) && o.shape.same(shape) && o.deps.same_settings(deps)))
+    /// the settings `deps` was read under (another role's or search path's variant stands beside it); `served`: by a
+    /// program, not a refusal.
+    fn holds(&self, main: u128, shape: &Shape, deps: &gravity_deps::Deps, served: bool, dead: impl Fn(&Wide) -> bool) -> bool {
+        self.0.peek(main).is_some_and(|v| v.iter().any(|o| !dead(o) && o.body.is_some() == served && o.shape.same(shape) && o.deps.same_settings(deps)))
     }
 
     fn variants(&self, main: u128) -> Option<Variants> {
@@ -276,13 +286,26 @@ pub(super) fn publish(f: &Front<'_>, key: ContentKey, program: &Arc<Program>, tp
         return not("front_tier.unpublished.deps");
     }
     // published already (this backend's earlier filing, another's): nothing is copied
-    if tier().holds(f.main, &shape, &deps, Wide::dead) {
+    if tier().holds(f.main, &shape, &deps, true, Wide::dead) {
         return false;
     }
     let Some(recipes) = portable(set) else { return not("front_tier.unpublished.recipes") };
-    let filed = tier().file(f.main, Wide::new(shape, deps, program.clone(), SharedTpl(tpl.clone()), recipes), Wide::dead);
+    let body = Body { program: program.clone(), tpl: SharedTpl(tpl.clone()), recipes };
+    let filed = tier().file(f.main, Wide::new(shape, deps, tpl.db, Some(body)), Wide::dead);
     FILED.with(|n| n.set(n.get() + filed as u64));
     filed
+}
+
+/// `publish` for a variant this admission filed under the key of a shared refusal.
+pub(super) fn publish_refusal(f: &Front<'_>, key: ContentKey) -> bool {
+    if !open(true) {
+        return false;
+    }
+    let Some((shape, deps)) = front::filed_shape(f).filter(|(s, _)| s.key() == key) else { return false };
+    if deps.committed_stamp().is_none() || !deps.current() || tier().holds(f.main, &shape, &deps, false, Wide::dead) {
+        return false;
+    }
+    tier().file(f.main, Wide::new(shape, deps, init_small::globals::MyDatabaseId(), None), Wide::dead)
 }
 
 leader_tls::leader_tls! {
@@ -311,28 +334,36 @@ pub(super) fn adopt(b: &mut Backend, f: &Front<'_>) -> bool {
     let mine = || v.iter().filter(|w| w.deps.settings_hold());
     let Some(w) = front::pick(mine().map(|w| &w.shape), f).and_then(|i| mine().nth(i)) else { return false };
     // the program tier's rule (`shared_find`): every recorded read at the generation this thread's view holds
-    if !w.deps.current() || !w.tpl.0.deps.current() {
-        super::note_stale("front", if w.deps.current() { &w.tpl.0.deps } else { &w.deps });
+    let moved = [Some(&w.deps), w.body.as_ref().map(|b| &b.tpl.0.deps)].into_iter().flatten().find(|d| !d.current());
+    if let Some(d) = moved {
+        super::note_stale("front", d);
         tier().retire(f.main, Wide::dead);
         return false;
     }
-    debug_assert_eq!(w.tpl.0.db, init_small::globals::MyDatabaseId(), "the front key holds the database");
-    if w.tpl.0.db != init_small::globals::MyDatabaseId() || w.program.owner.is_some() {
+    debug_assert_eq!(w.db, init_small::globals::MyDatabaseId(), "the front key holds the database");
+    if w.db != init_small::globals::MyDatabaseId() {
+        return false;
+    }
+    let Some(body) = &w.body else {
+        front::adopt(f, &w.shape, &w.deps);
+        return true;
+    };
+    if body.program.owner.is_some() {
         return false;
     }
     // this backend holds the variant's very program and template under the key (another shape of the same content key
     // brought them): only the variant is filed. Else they are filed first, which drops the front variants filed for the
     // program before them (`file_at`): a variant's estimates are bound over its own program's pipelines.
     let key = w.shape.key();
-    let held = b.graph_registry.contains_key(&key) && b.graph_words.get(&key).is_some_and(|(t, _)| Arc::ptr_eq(t, &w.tpl.0)) && b.cache.l2(key).is_some_and(|p| Arc::ptr_eq(&p, &w.program));
+    let held = b.graph_registry.contains_key(&key) && b.graph_words.get(&key).is_some_and(|(t, _)| Arc::ptr_eq(t, &body.tpl.0)) && b.cache.l2(key).is_some_and(|p| Arc::ptr_eq(&p, &body.program));
     if !held {
         // D3438: this backend's host state for a program filed without one (`None`: it does not rebuild here, a miss)
-        let owner = match w.program.hosted.as_ref().map(gravity_lowerv4::hir::rebuild) {
+        let owner = match body.program.hosted.as_ref().map(gravity_lowerv4::hir::rebuild) {
             Some(None) => return false,
             o => o.flatten(),
         };
-        let Some(set) = recipes(&w.recipes) else { return false };
-        let h: Filed = (w.program.clone(), w.tpl.0.clone(), set, owner);
+        let Some(set) = recipes(&body.recipes) else { return false };
+        let h: Filed = (body.program.clone(), body.tpl.0.clone(), set, owner);
         super::file_at(b, key, &h);
     }
     front::adopt(f, &w.shape, &w.deps);
@@ -350,7 +381,7 @@ pub(super) fn sweep_superseded() {
 /// D4579: DROP DATABASE: every variant lowered in `db` goes.
 pub(super) fn forget_database(db: types_core::Oid) {
     if let Some(t) = TIER.get() {
-        t.drop_where(|w| w.tpl.0.db == db);
+        t.drop_where(|w| w.db == db);
     }
 }
 
@@ -383,7 +414,8 @@ mod tests {
 
     /// A variant under content key `key` whose baked image is `image`, with `deps` its reads.
     fn wide(key: u128, image: u8, deps: gravity_deps::Deps) -> Arc<Wide> {
-        Wide::new(front::shape_for_test(ContentKey(key), image), deps.clone(), program(), tpl(deps), Portable(Box::new([])))
+        let body = Body { program: program(), tpl: tpl(deps.clone()), recipes: Portable(Box::new([])) };
+        Wide::new(front::shape_for_test(ContentKey(key), image), deps, 0, Some(body))
     }
 
     fn keys(t: &Tier, main: u128) -> Vec<(u128, usize)> {
@@ -423,6 +455,19 @@ mod tests {
         assert!(t.file(7, wide(100, 1, under(20)), Wide::dead));
         assert!(!t.file(7, wide(100, 1, under(10)), Wide::dead));
         assert_eq!(keys(&t, 7).len(), 2);
+    }
+
+    /// A refusal's shape stands beside a program's of the same key and images: neither hides the other's filing.
+    #[test]
+    fn a_refusals_variant_is_filed_beside_a_programs() {
+        let none = gravity_deps::Deps::default();
+        let refused = || Wide::new(front::shape_for_test(ContentKey(100), 1), gravity_deps::Deps::default(), 0, None);
+        let t = Tier::new(64, 1 << 30);
+        assert!(t.file(7, refused(), Wide::dead) && !t.file(7, refused(), Wide::dead));
+        assert!(t.file(7, wide(100, 1, none.clone()), Wide::dead));
+        assert!(!t.file(7, wide(100, 1, none), Wide::dead) && !t.file(7, refused(), Wide::dead));
+        assert_eq!(t.variants(7).unwrap().iter().map(|w| w.body.is_some()).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(t.drop_where(|w| w.db == 0), 1, "a dropped database's go together");
     }
 
     /// A bitmap tree whose recheck a front hit reads from its own plan is copied for the tier, and again for each
@@ -502,7 +547,7 @@ mod tests {
         assert!(t.file(5, wide(50, 0, read), Wide::dead));
         assert_eq!(t.drop_where(Wide::dead), 1);
         assert!(t.variants(5).is_none() && t.variants(3).is_some() && t.variants(1).is_some());
-        assert_eq!(t.drop_where(|w| w.tpl.0.db == 0), 3, "a dropped database's variants all go");
+        assert_eq!(t.drop_where(|w| w.db == 0), 3, "a dropped database's variants all go");
         assert_eq!(t.0.stats().entries, 0);
     }
 
@@ -523,8 +568,9 @@ mod tests {
         std::thread::spawn(move || {
             let v = t.variants(9).expect("published");
             assert_eq!(keys(t, 9), [(77, own)]);
-            assert!(v[0].deps.current() && v[0].tpl.0.deps.current() && v[0].program.owner.is_none());
-            assert!(recipes(&v[0].recipes).is_some_and(|r| r.is_empty()), "a recipe set of this thread's own");
+            let body = v[0].body.as_ref().expect("a program's variant");
+            assert!(v[0].deps.current() && body.tpl.0.deps.current() && body.program.owner.is_none());
+            assert!(recipes(&body.recipes).is_some_and(|r| r.is_empty()), "a recipe set of this thread's own");
             drop(t.0.remove(9));
             drop(v);
         })

@@ -1237,6 +1237,12 @@ fn reader_front(mut f: crate::inputs::front::Front<'_>, unsalted: bool) -> crate
     f
 }
 
+/// Front walk `f` for the plan-order run's program (`plan_order_key`), whole or bounded: another program of the same plan.
+fn order_front(mut f: crate::inputs::front::Front<'_>) -> crate::inputs::front::Front<'_> {
+    f.main = plan_order_key(ContentKey(f.main)).0;
+    f
+}
+
 struct Timing {
     decompose: u64,
     key: u64,
@@ -1389,11 +1395,14 @@ fn front_check(pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mcx<'static>, ps
 }
 
 /// `key`'s variant key, or (D4786) its list-salted key's when that is `filed`: a front variant of a program filed under
-/// its class-keyed lists' bytes names the salted key.
+/// its class-keyed lists' bytes names the salted key; in the plan-order run, that program's (`plan_order_key`).
 fn as_filed(key: ContentKey, graph: &PipelineGraph<'_>, guards: &[gravity_lower::inputs::key::EstGuard], filed: ContentKey) -> ContentKey {
     let k = ContentKey(gravity_lower::inputs::key::variant(key.0, guards, None));
     if k == filed {
         return k;
+    }
+    if gravity_decompose::effects::denying() {
+        return ContentKey(gravity_lower::inputs::key::variant(plan_order_key(list_salted(key, graph).unwrap_or(key)).0, guards, None));
     }
     list_salted(key, graph).map(|sk| ContentKey(gravity_lower::inputs::key::variant(sk.0, guards, None))).filter(|&sk| sk == filed).unwrap_or(k)
 }
@@ -1428,14 +1437,14 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     levers();
     // the front key (front.rs): a filed shape's program and words without decompose_in or key_and_nodes (no timer of its
     // own: the report line's total is the walk, the lookup and the bind)
-    // v5 errorhold: the plan-order program (every licence denied, `runner::recheck`) is the statement's own: never looked
-    // up, shared or filed (a filed program under its key is the licensed one)
+    // v5 errorhold: the plan-order program (every licence denied, `runner::recheck`) is found and filed apart from the
+    // licensed one, by its content key (`plan_order_key`) and its front key (`order_front`) alike
     let plan_order = gravity_decompose::effects::denying();
     // D2798: a publishing lowering takes no front variant (a front hit is the plain program's). C3 S4d: the walk runs under
     // no recording of its own (a memo-filed admission's records it, `graph`): a hit, a simple-protocol statement's steady
     // state, records nothing; a miss walks again under `reads` below.
     let empty = gravity_decompose::ops::empty_page(pstmt);
-    let front = if empty || is_instrumented() || is_publishing() || crate::inputs::knobs::seam::facts_on() || plan_order { None } else { crate::inputs::front::walk(arena, pstmt, None).map(|f| reader_front(f, unsalted)) };
+    let front = if empty || is_instrumented() || is_publishing() || crate::inputs::knobs::seam::facts_on() { None } else { crate::inputs::front::walk(arena, pstmt, None).map(|f| reader_front(f, unsalted)).map(|f| if plan_order { order_front(f) } else { f }) };
     // the process-wide front tier (`front_tier`): a miss of this backend's memo files what another backend published for
     // the shape as this backend's own, and the second look below is the first's code, every guard decided here
     let mut wide = false;
@@ -1466,6 +1475,19 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
                     front_check(pcx, arena, mcx, pstmt, (key, &h.1.guards), &nodes, front.as_ref().and_then(crate::inputs::front::filed_ir), (&synth, &derived), deps.as_ref())?;
                 }
                 return bind(mcx, pstmt, params, key, &nodes, h, None, est, Timing { decompose: 0, key: 0, lower: 0, backend: 0, hit: true, front: true, ir: None, shared: false, tier: if wide { "front" } else { "-" }, unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false, wide }, out);
+            }
+            // a licensed form of this very shape that a lowering refused: `or_plan_order` asks for the plan-order one
+            // now, which has a front variant of its own
+            if let Some(r) = (!plan_order).then(|| refused_front(key, &nodes, front.as_ref()?)).flatten() {
+                if crate::inputs::front::check_on() {
+                    let synth = front.as_ref().map(crate::inputs::front::filed_synth).unwrap_or_default();
+                    let derived = front.as_ref().map(crate::inputs::front::filed_derived).unwrap_or_default();
+                    let deps = front.as_ref().and_then(crate::inputs::front::filed_deps);
+                    front_check(pcx, arena, mcx, pstmt, (key, &[]), &nodes, None, (&synth, &derived), deps.as_ref())?;
+                }
+                fires::fire("front.refused");
+                gravity_decompose::effects::replay_lowering(r.granted, r.acted);
+                return Ok(refuse("lower", r.why.to_string())); // alloc: Cold
             }
         }
         // only a miss of the memo asks the tier: a variant this backend holds whose program or guards refuse the
@@ -1585,7 +1607,11 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     }
     // another backend's lowering of this graph refused it by Shape: its refusal, as that lowering left it, without one here
     if hit.is_none() && shared.is_some() && !plan_order {
-        if let Some(r) = refused_find(refusal_key(key, &graph), &graph, &facts) {
+        let rk = refusal_key(key, &graph);
+        if let Some(r) = refused_find(rk, &graph, &facts) {
+            if let Some(f) = front.as_ref() {
+                file_refused(f, ContentKey(rk), &r, &nodes, &graph, pstmt, &facts, reads);
+            }
             gravity_decompose::effects::replay_lowering(r.granted, r.acted);
             return Ok(refuse("lower", r.why.to_string())); // alloc: Cold
         }
@@ -1594,7 +1620,15 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
         Some(h) => h,
         None => match install(b, pcx, arena, &graph, &facts, pstmt, mcx, key, &nodes, &mut t, plan_deps.as_ref(), shared, salt, params)? {
             Ok(h) => h,
-            Err(r) => return Ok(Err(r)),
+            Err(r) => {
+                if let Some(f) = front.as_ref().filter(|_| shared.is_some() && !plan_order) {
+                    let rk = refusal_key(key, &graph);
+                    if let Some(r) = refused_find(rk, &graph, &facts) {
+                        file_refused(f, ContentKey(rk), &r, &nodes, &graph, pstmt, &facts, reads);
+                    }
+                }
+                return Ok(Err(r));
+            }
         },
     };
     // KEY-PREDICTED-ROWS road (b): the key the program is filed under (its variant, `file_local`), which the front variant
@@ -1609,7 +1643,6 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     // BindCx.graph: D411, a tree's rung recipe was missed and its front hit refused); D644: every shape not filed says why
     t.unfiled = match front.as_ref() {
         None if is_instrumented() || crate::inputs::knobs::seam::facts_on() => None,
-        None if plan_order => Some("the plan-order run's program (v5 errorhold) is never filed under the front key"),
         None => Some("no front walk (a node or field the walk does not key)"),
         // `key` is the program's variant key (road (b) above): a guarded program (a key::decide user) is filed under the
         // front too, as `front_check` keys it, and its front hit binds the plan's exact rows (the front key holds them), on
@@ -2458,6 +2491,38 @@ fn refused_find(rk: u128, graph: &PipelineGraph<'_>, facts: &RelcacheFacts) -> O
         return None;
     }
     gravity_lower::inputs::key::guards_hold(&r.guards, graph, facts).then_some(r)
+}
+
+/// `refused_find` on a front hit, which has no graph: the refusal the hit's key names, where its guards decide alike on
+/// this statement's literals, charges and relations (its estimates are the front key's), as a program's do (`admit_in`).
+#[cold]
+fn refused_front(key: ContentKey, nodes: &[Node<'_>], f: &crate::inputs::front::Front<'_>) -> Option<Arc<SharedRefusal>> {
+    use gravity_lower::inputs::key::{costs_hold, lits_hold};
+    shared_key(key, false)?;
+    let r = refusals().get(key.0)?;
+    if !r.deps.current() {
+        refusals().remove(key.0);
+        return None;
+    }
+    (r.granted && !r.acted && lits_hold(&r.guards, nodes) && costs_hold(&r.guards, &f.scans, &f.inits) && rels_hold(&r.guards)).then_some(r)
+}
+
+/// Files refusal `r` of a form with a plan-order one (`or_plan_order`) under front walk `f`, here and process-wide, so
+/// the next admission of the shape skips the decompose that finds it again. Every image and index morsel row counts as
+/// read (no lowering says which were): a hit's content key is `rk`.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn file_refused(f: &crate::inputs::front::Front<'_>, rk: ContentKey, r: &SharedRefusal, nodes: &[Node<'static>], graph: &PipelineGraph<'static>, pstmt: &PlannedStmt<'_>, facts: &RelcacheFacts, reads: gravity_deps::Recording) {
+    if !r.granted || r.acted || !gravity_lower::inputs::key::lits_walked(&r.guards, nodes, &f.nodes) {
+        return;
+    }
+    let needs = crate::inputs::front::needs(f, pstmt, facts);
+    let mut words: Vec<usize> = Vec::new(); // alloc: Cold
+    gravity_lower::inputs::project_island::island_consts(graph, &mut |n| words.push(n.as_raw().as_ptr() as usize));
+    let lits: Vec<u32> = r.guards.iter().map(|g| g.lit).collect(); // alloc: Cold
+    if crate::inputs::front::fill_reading_est(f, rk, nodes, needs, &lits, None, None, &reads.finish(), &words).is_ok() {
+        front_tier::publish_refusal(f, rk);
+    }
 }
 
 /// Files a licensed lowering's Shape refusal (`why`) for the other backends, under the program tier's rule: outside the

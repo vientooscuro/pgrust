@@ -108,6 +108,11 @@ impl Outcome {
 }
 
 fn run(text: &str) -> Option<Outcome> {
+    run_in(text, |f| f())
+}
+
+/// `run` with decompose inside `scope` (`deny_all`: the plan-order run's, whose programs have front variants too).
+fn run_in(text: &str, scope: fn(&mut dyn FnMut())) -> Option<Outcome> {
     let ctx = MemoryContext::new("front census");
     let fx = corpus::load(ctx.mcx(), text).ok()?;
     let arena = Arena::new(1 << 22);
@@ -116,11 +121,14 @@ fn run(text: &str) -> Option<Outcome> {
     let f = front::walk(arena.handle(), fx.stmt, Some(&mut rec))?;
     let needs = front::needs(&f, fx.stmt, &fx.facts);
     let mut islands = Vec::new();
-    let graph = decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).map_err(|_| ()).map(|g| {
-        gravity_lower::inputs::project_island::island_consts(&g, &mut |n| islands.push(n.as_const().unwrap().constvalue.as_u64()));
-        let mut nodes = Vec::new();
-        let k = gravity_lower::inputs::key::key_and_nodes(&g, &mut |n| nodes.push(n));
-        (k, positions(&f, &nodes))
+    let mut graph = Err(());
+    scope(&mut || {
+        graph = decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).map_err(|_| ()).map(|g| {
+            gravity_lower::inputs::project_island::island_consts(&g, &mut |n| islands.push(n.as_const().unwrap().constvalue.as_u64()));
+            let mut nodes = Vec::new();
+            let k = gravity_lower::inputs::key::key_and_nodes(&g, &mut |n| nodes.push(n));
+            (k, positions(&f, &nodes))
+        });
     });
     Some(Outcome { main: f.main, tl: f.tl, zone: f.zone, needs, trace, graph, islands })
 }
@@ -170,6 +178,33 @@ fn a_front_key_decides_what_decompose_decides() {
     }
     assert!(bad.is_empty(), "{} front-key rule violations:\n{}", bad.len(), bad.join("\n"));
     assert!(keyed > 100 && consts > 500, "the corpus exercises the walk ({keyed} fixtures, {consts} Consts)");
+}
+
+/// The rule of `a_front_key_decides_what_decompose_decides` for the plan-order run (every licence denied, whole and
+/// bounded), whose programs are filed under the front key's plan-order form.
+#[test]
+fn a_front_key_decides_what_a_plan_order_decompose_decides() {
+    use gravity_decompose::effects::{deny_all, deny_all_bounded};
+    seams();
+    let scopes: [fn(&mut dyn FnMut()); 2] = [|f| deny_all(f), |f| deny_all_bounded(f)];
+    let (mut kept, mut bad) = (0, Vec::new());
+    for path in fixtures() {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for scope in scopes {
+            let Some(base) = run_in(&text, scope) else { continue };
+            for (at, len, byte) in const_bytes(&text) {
+                let mut t = text.clone();
+                t.replace_range(at..at + len, &(byte ^ 1).to_string());
+                let Some(p) = run_in(&t, scope).filter(|p| base.serves(p)) else { continue };
+                kept += 1;
+                if base.graph != p.graph {
+                    bad.push(format!("{}: the front key holds, decompose differs ({:?} / {:?})", path.display(), base.graph.as_ref().map(|g| g.0), p.graph.as_ref().map(|g| g.0)));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} plan-order front-key rule violations:\n{}", bad.len(), bad.join("\n"));
+    assert!(kept > 500, "the corpus exercises the rule ({kept} Consts)");
 }
 
 /// PM3a: the census of what makes no front key. Over the corpus, every statement the walk refuses names the construct
