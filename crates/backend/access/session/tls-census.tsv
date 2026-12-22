@@ -809,7 +809,7 @@ backend/tcop/postgres/src/extended_query.rs	UNNAMED_STMT_PSRC	non-session
 backend/tcop/postgres/src/extended_query/repeat.rs	PREVIOUS	non-session	the leader's last unnamed source; forgotten at session end (forget_unnamed_stmt)
 backend/tcop/postgres/src/extended_query/repeat.rs	RECENT	non-session	the leader's parked unnamed sources; forgotten at session end (forget_unnamed_stmt)
 backend/tcop/postgres/src/extended_query/shared.rs	ARGS	non-session	the leader's unjournaled Bind arguments; forgotten at session end (forget_unnamed_stmt)
-backend/tcop/postgres/src/extended_query/shared.rs	OVERRIDES	non-session	the journal's settings memo by fingerprint; forgotten at session end (forget_unnamed_stmt)
+backend/tcop/postgres/src/extended_query/shared.rs	OVERRIDES	non-session	the journal's settings memo by fingerprint; forgotten at the thread's next session start (reset_session_statics)
 backend/tcop/postgres/src/extended_query/shared.rs	TRACKED	non-session	the leader's shared-statement probes; forgotten at session end (forget_unnamed_stmt)
 backend/tcop/postgres/src/lib.rs	DOING_COMMAND_READ	non-session
 backend/tcop/postgres/src/lib.rs	DOING_EXTENDED_QUERY_MESSAGE	non-session
