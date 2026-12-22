@@ -1490,6 +1490,13 @@ impl Held {
         self.past = Some((past, n));
     }
 
+    /// `n` pool bytes more, taken past G by the caller, on this hold of a draw G holds: counted on the statement's `past`.
+    pub(crate) fn grow_past(&mut self, past: Arc<PastCount>, n: u64) {
+        self.uncount(0);
+        self.pool += n;
+        self.past = Some((past, n));
+    }
+
     /// D4403: the small buffer's part of this hold given back to the buffer; its bytes stay held, on the big lane's account
     /// (a hold that settles, parks, resizes, moves to the pool or recharges is no longer a draw with no reservation).
     fn unsmall(&mut self) {

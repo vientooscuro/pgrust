@@ -477,8 +477,7 @@ impl RegionDepot {
         // parked page, so every take mapped and parked another (+1 entry a take, the scan under the lock growing with them)
         let want = region_bytes(bytes);
         // An ask its statement's grant cannot hold is served past it, where the parked region is taken warm (`region_past`).
-        // Taken here it failed its charge and was dropped, and the same bytes were mapped and faulted anew, every run
-        // (SERIALIZABLE, whose grant is one participant's: 1.5 ms on a 0.05 ms statement).
+        // Taken here it failed its charge and was dropped, and the same bytes were mapped and faulted anew, every run.
         if life.is_none() && stmt.is_some_and(|s| s.admitted() && s.left() < want as u64) {
             return None;
         }

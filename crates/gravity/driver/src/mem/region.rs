@@ -1073,10 +1073,10 @@ pub(crate) fn region_past(bytes: usize, w: Option<&mut u64>, stmt: Option<&crate
 /// commit makes its pages writable), so N statements' untouched floors are no commit charge and no RSS.
 /// The region of a breaker that starts small (`grant::starts_small`): a parked one whose grown pages stayed
 /// resident first (`RegionDepot::take_laid`: the longest at most `reserve`, of a reservation of at least `reserve`), its
-/// whole length its start (the taker arms at it), held now without waiting (G, else past G within the pool's room now;
-/// refused, it parks again); else a fresh floor reservation of `bytes` (`reserved_region`). Either is marked laid, its
-/// table laid at `reserve` (`lay_reserve`) whatever reservation the region was mapped with, and its partitions cut by its
-/// taker's `share` (`lay_share`, D3809), whoever opened it before.
+/// whole length its start (the taker arms at it), held now without waiting (its start in G and the rest past it
+/// (`warm_held`), else past G within the pool's room now; refused, it parks again); else a fresh floor reservation of
+/// `bytes` (`reserved_region`). Either is marked laid, its table laid at `reserve` (`lay_reserve`) whatever reservation the
+/// region was mapped with, and its partitions cut by its taker's `share` (`lay_share`, D3809), whoever opened it before.
 pub(crate) fn laid_region(bytes: usize, reserve: usize, share: usize, mut w: Option<&mut u64>, stmt: Option<&crate::mem::grant::Reservation>) -> Result<RegionBuf> {
     // the forced-spill and revoke test faults (`Grant::spill_every`, `revoke_every`) open every laid region cold, at its
     // start: a warm one holds what its last run grew to, so the run would ask for no room and the fault could refuse nothing
@@ -1085,7 +1085,11 @@ pub(crate) fn laid_region(bytes: usize, reserve: usize, share: usize, mut w: Opt
         if let Some(s) = stmt {
             s.region_draw()?;
         }
-        if let Some(b) = hold_warm(b, reserve, share, |len| crate::mem::grant::POOL.hold(len, stmt, None).or_else(|| road_held_now(len, w.as_deref_mut(), stmt, false))) {
+        let hold = |len: usize| match stmt.filter(|s| w.is_none() && len > bytes && s.admitted() && s.left() >= bytes as u64) {
+            Some(s) => warm_held(bytes, len, s),
+            None => crate::mem::grant::POOL.hold(len, stmt, None).or_else(|| road_held_now(len, w.as_deref_mut(), stmt, false)),
+        };
+        if let Some(b) = hold_warm(b, reserve, share, hold) {
             return Ok(b);
         }
     }
@@ -1093,6 +1097,29 @@ pub(crate) fn laid_region(bytes: usize, reserve: usize, share: usize, mut w: Opt
     b.set_laid(true);
     (b.lay, b.cut) = (reserve, share);
     Ok(b)
+}
+
+/// A warm region of `len` bytes for a slot admission counted at its start, `bytes` (`grant::footprint`): the start in G,
+/// the rest past it, as the growth it keeps from an earlier run. Whole in G it took the room of the slots and sort blocks
+/// opened after it: under SERIALIZABLE, whose grant is one participant's, a sort's work block then mapped a temp file every
+/// run (`work_within`: 1.5 ms on a 0.05 ms statement).
+fn warm_held(bytes: usize, len: usize, stmt: &crate::mem::grant::Reservation) -> Option<crate::mem::grant::Held> {
+    let (pool, grown) = (&crate::mem::grant::POOL, (len - bytes) as u64);
+    if past_cap(Some(stmt), false, grown) || !pool.take_trimming(grown) {
+        return None;
+    }
+    let Some(mut held) = pool.hold(bytes, Some(stmt), None) else {
+        pool.release(grown as usize);
+        return None;
+    };
+    held.grow_past(stmt.note_grown(grown), grown);
+    Some(held)
+}
+
+/// `laid_region` for `stmt`'s slot (tests).
+#[doc(hidden)]
+pub fn laid_witness(bytes: usize, reserve: usize, share: usize, stmt: &crate::mem::grant::Reservation) -> Result<RegionBuf> {
+    laid_region(bytes, reserve, share, None, Some(stmt))
 }
 
 /// `laid_region`'s warm take: the parked laid region `b` held for its taker by `hold` (its whole length), laid at `reserve`
