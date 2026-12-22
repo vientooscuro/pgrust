@@ -2,8 +2,8 @@
 //! drain under its spooled form (hashjoin/drain/lower.rs, row A2a) hands its records on in record order, where
 //! PostgreSQL's Hash Right / Right Anti Join goes bucket by bucket; the write it feeds is served only when that order
 //! picks no stored row (`order_free`), else refused by the name it gives.
-use gravity_decompose::ops::modifytable::trig_facts::{TRIG_INSERT, TRIG_UPDATE};
-use gravity_decompose::ops::shared::modifytable::WriteDesc;
+use gravity_decompose::ops::modifytable::trig_facts::{TrigExt, TRIG_INSERT, TRIG_UPDATE};
+use gravity_decompose::ops::shared::modifytable::{TargetKind, WriteDesc};
 use gravity_decompose::Op;
 use mcx::{CollectIn, GrowIn, Mcx, PgVec};
 use types_nodes::primnodes::INNER_VAR;
@@ -16,7 +16,7 @@ pub(crate) const PICKS_NOTHING: &str = "an INSERT .. ON CONFLICT DO NOTHING whos
 /// D3752's refusal of an INSERT .. ON CONFLICT DO UPDATE whose rows' order picks what it stores (`order_free`).
 pub(crate) const PICKS_UPDATE: &str = "an INSERT .. ON CONFLICT DO UPDATE whose rows, in an order that is not PostgreSQL's, may pick the update (a WHERE reading EXCLUDED or acting, a SET or trigger moving a key: D3752)";
 
-/// D3752: whether INSERT `w` (op `j` of `ops`, a heap INSERT with one target) stores PostgreSQL's rows whatever order its
+/// D3752: whether INSERT `w` (op `j` of `ops`, one heap target or one partitioned root) stores PostgreSQL's rows whatever order its
 /// rows come in, or the name it refuses by. A drain's spooled form hands its records on in record order where PostgreSQL's
 /// Hash Right / Right Anti Join goes bucket by bucket (DECISIONS 6b frees which row gets which VOLATILE value, never which
 /// row is stored). No ON CONFLICT: a plain INSERT (D2247). A BEFORE ROW trigger may rewrite a row first: refused.
@@ -33,16 +33,21 @@ pub(crate) const PICKS_UPDATE: &str = "an INSERT .. ON CONFLICT DO UPDATE whose 
 /// projection reads is a plain key column of it whose equal values are one image (`keysem::one_image` under its
 /// collation and the type's own built-in operator class), so equal keys mean equal reads and the rows differ only by
 /// their VOLATILE calls (which row gets which `nextval` is DECISIONS 6b's).
+///
+/// A partitioned root's arbiters are its own indexes, each leaf holding its partition of every one; a leaf's BEFORE ROW
+/// trigger refuses as the root's does, and with no conflict target so does a leaf that may hold an index of its own.
 pub(crate) fn order_free(gx: &Gx<'_, '_>, ops: &[Op<'_>], j: usize, w: &WriteDesc<'_>) -> Result<(), &'static str> {
     let Some(oc) = &w.on_conflict else { return Ok(()) };
     let why = if oc.update { PICKS_UPDATE } else { PICKS_NOTHING };
-    let Some(t) = w.targets.first().filter(|_| w.targets.len() == 1 && w.route.is_none()) else { return Err(why) };
-    let trig = gx.facts.trig_ext(t.relid);
-    if !trig.known || trig.before_row & (TRIG_INSERT | TRIG_UPDATE) != 0 {
+    let Some(t) = w.targets.first().filter(|t| w.targets.len() == 1 && w.route.is_some() == (t.kind == TargetKind::Partitioned)) else { return Err(why) };
+    let rewrites = |trig: TrigExt| !trig.known || trig.before_row & (TRIG_INSERT | TRIG_UPDATE) != 0;
+    if rewrites(gx.facts.trig_ext(t.relid)) || w.route.is_some() && (!w.leaves_known || w.leaves.iter().any(|l| rewrites(l.trig))) {
         return Err(why);
     }
     let arbiters: PgVec<'_, u32> = if !oc.arbiter.is_nil() {
         oc.arbiter.iter().collect_in(gx.mcx)
+    } else if w.route.is_some() {
+        root_arbiters(gx, w, t.relid).ok_or(why)?
     } else if t.indexes.iter().all(|i| i.known) {
         t.indexes.iter().filter(|i| i.unique || i.exclusion).map(|i| i.indexid).collect_in(gx.mcx)
     } else {
@@ -82,6 +87,21 @@ pub(crate) fn order_free(gx: &Gx<'_, '_>, ops: &[Op<'_>], j: usize, w: &WriteDes
         }
     }
     Ok(())
+}
+
+/// The unique indexes of partitioned root `root` when they are every index a leaf's rows are checked against (no conflict
+/// target): each of the root's indexes is valid (so every leaf holds its partition of it) and no leaf has more of them.
+fn root_arbiters<'g>(gx: &Gx<'g, '_>, w: &WriteDesc<'_>, root: u32) -> Option<PgVec<'g, u32>> {
+    let (mut ids, mut n, mut valid) = (PgVec::new_in(gx.mcx), 0usize, true);
+    let known = gx.facts.indexes_all(root, &mut |i| {
+        let e = gx.facts.index_ext(i.indexid);
+        valid &= e.known && e.valid;
+        n += 1;
+        if i.unique || e.exclusion {
+            ids.push_in(i.indexid);
+        }
+    });
+    (known && valid && w.leaves.iter().all(|l| usize::from(l.nindexes) == n)).then_some(ids)
 }
 
 /// ON CONFLICT DO UPDATE's WHERE as its quals (setrefs leaves it an implicit-AND list).

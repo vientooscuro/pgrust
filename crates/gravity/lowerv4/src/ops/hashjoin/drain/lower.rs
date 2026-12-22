@@ -17,7 +17,7 @@ use gravity_decompose::ops::shared::append::AppendDesc;
 use gravity_decompose::join::JoinDesc;
 use types_nodes::jointype::JoinType;
 use gravity_decompose::ops::shared::sort::SortForm;
-use gravity_decompose::ops::shared::modifytable::TargetKind;
+use gravity_decompose::ops::shared::modifytable::{TargetKind, WriteDesc};
 use gravity_decompose::Op;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{Block, Type, Value};
@@ -402,9 +402,11 @@ impl<'g> Gx<'g, '_> {
 
     /// drain (regress updatable_views#865, D2132 narrowed): the arms `first..=last` of a streamed probe union (`drained_arms`)
     /// fill drain `d`'s one spool in arm order (spool.rs, writesubplan's several-arms fill: the first arm declares it, each
-    /// later arm appends) when `d` ends in no write (a write's arms are `merge_drained_arms`') and its tail holds no Append
-    /// op, and each arm runs only filters, gates, projections and its one bare arm marker (no pruning step) before its
-    /// probe, its last op. PostgreSQL's Append under the hash join runs the arms one after the other, each probe's joined
+    /// later arm appends) when `d` ends in no write but a plain INSERT, which reads no position (`table_insert`; another
+    /// write's arms are `merge_drained_arms`'), and its tail holds no Append op, and each arm runs only filters, gates,
+    /// projections and its one bare arm marker before its probe, its last op. The marker prunes nothing, or under an INSERT
+    /// (never re-run: no recheck, and N3 keeps a rerun set out) by initial steps alone: a pruned arm fills nothing.
+    /// PostgreSQL's Append under the hash join runs the arms one after the other, each probe's joined
     /// rows handed on as it goes, then the drained build rows once the last arm ends; the spool holds the joined rows in
     /// that arm order and the drain reads them, then its drained records. The probes run whole before the drain's first
     /// row, which spool_admit.rs judges as for one probe (N1 over every arm, TAILSTOP, the whole-read mark).
@@ -412,13 +414,14 @@ impl<'g> Gx<'g, '_> {
         let ps = self.pipelines();
         let Some(jd) = ps.get(d).and_then(|p| p.ops.iter().position(|o| matches!(o, Op::Join(JoinDesc::Drain { .. })))) else { return false };
         let quiet = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_));
-        let marker = |o: &Op<'_>| matches!(o, Op::Append(AppendDesc::Arm { prune: None, .. }));
+        let write = ps[d].ops.iter().find_map(|o| if let Op::Write(w) = o { Some(w) } else { None });
+        let marker = |o: &Op<'_>| matches!(o, Op::Append(AppendDesc::Arm { prune, .. }) if prune.as_ref().is_none_or(|p| write.is_some() && !p.exec));
         let arm = |q: usize| {
             ps[q].ops.split_last().is_some_and(|(op, before)| {
                 matches!(op, Op::Join(JoinDesc::Probe { catalog: false, .. })) && before.iter().all(|o| quiet(o) || marker(o)) && before.iter().filter(|o| marker(o)).count() == 1
             })
         };
-        !matches!(self.end_kind(d), EndKind::RowOp(_)) && !ps[d].ops[jd + 1..].iter().any(|o| matches!(o, Op::Append(_))) && first <= last && last < d && (first..=last).all(arm)
+        write.is_none_or(table_insert) && !ps[d].ops[jd + 1..].iter().any(|o| matches!(o, Op::Append(_))) && first <= last && last < d && (first..=last).all(arm)
     }
 
     /// INNER-SPOOL: probe `k`'s RIGHT / FULL drain `(d, jd)` when the drain is a nest's embedded inner (`inner_drain_of`) and
@@ -468,7 +471,8 @@ impl<'g> Gx<'g, '_> {
     /// INSERT into one heap table is the same (a new row has no position, an INSERT never rechecks; the calls it makes per
     /// row run once each whatever the order, DECISIONS 6b), as is a MERGE into one view whose INSTEAD OF row triggers take
     /// each of its actions. D3752: so is such an INSERT's ON CONFLICT when the order its rows come in picks no stored row
-    /// (rerun/spool/upsert.rs `order_free`). Any other write keeps its position through the join and has no partial form.
+    /// (rerun/spool/upsert.rs `order_free`). So is an INSERT routed through a partitioned root (`root_insert`): the route
+    /// only picks the leaf each new row goes to. Any other write keeps its position through the join and has no partial form.
     pub(crate) fn a2a_write(&self, d: usize) -> Option<usize> {
         // A4-MATEND: a MERGE whose MATCHED rows read their position from the probe's own target scan
         if self.merge_drained_target(d).is_some() || self.drained_build_target(d).is_some() || self.merge_drained_arms(d).is_some() || self.hashed_union_build(d).is_some() {
@@ -477,9 +481,9 @@ impl<'g> Gx<'g, '_> {
         let ops = &self.pipelines()[d].ops;
         let (j, w) = ops.iter().enumerate().find_map(|(j, o)| if let Op::Write(w) = o { Some((j, w)) } else { None })?;
         let t = w.targets.first()?;
-        // D3752: a heap INSERT's ON CONFLICT whose stored rows are PostgreSQL's in any order
-        let conflict = w.on_conflict.is_none() || w.cmd == Cmd::Insert && t.kind == TargetKind::Heap && crate::rerun::spool::upsert::order_free(self, ops, j, w).is_ok();
-        let free = conflict && w.route.is_none() && w.mark_descs.iter().all(|m| m.lock == LockKind::None);
+        // D3752: a table INSERT's ON CONFLICT whose stored rows are PostgreSQL's in any order
+        let conflict = w.on_conflict.is_none() || table_insert(w) && crate::rerun::spool::upsert::order_free(self, ops, j, w).is_ok();
+        let free = conflict && (w.route.is_none() || root_insert(w)) && w.mark_descs.iter().all(|m| m.lock == LockKind::None);
         let lone = w.targets.len() == 1 && free && !ops.iter().any(|o| matches!(o, Op::Lock(_)));
         if w.cmd == Cmd::Merge {
             // ExecMerge's view arm (merge/view.rs): each action's INSTEAD OF row trigger is the write
@@ -496,11 +500,21 @@ impl<'g> Gx<'g, '_> {
         let instead = match w.cmd {
             Cmd::Update => t.kind == TargetKind::View && t.instead.update,
             Cmd::Delete => t.kind == TargetKind::View && t.instead.delete,
-            Cmd::Insert => t.kind == TargetKind::Heap,
+            Cmd::Insert => table_insert(w),
             _ => false,
         };
         (instead && lone && w.merge.is_none()).then_some(j)
     }
+}
+
+/// A plain INSERT routed through its one target, a partitioned root.
+fn root_insert(w: &WriteDesc<'_>) -> bool {
+    w.cmd == Cmd::Insert && w.merge.is_none() && w.route.is_some() && w.targets.len() == 1 && w.targets[0].kind == TargetKind::Partitioned
+}
+
+/// A plain INSERT into one heap table or through a partitioned root (`root_insert`).
+fn table_insert(w: &WriteDesc<'_>) -> bool {
+    root_insert(w) || w.cmd == Cmd::Insert && w.merge.is_none() && w.route.is_none() && w.targets.len() == 1 && w.targets[0].kind == TargetKind::Heap
 }
 
 /// D3669: the op where pipeline `k` enters a COPY-marked function or subquery row (rerun/epq/copy_row.rs `boundary`), 0
@@ -579,8 +593,7 @@ fn right_once(gx: &Gx<'_, '_>, k: usize) -> bool {
 fn conflict_refusal(gx: &Gx<'_, '_>, d: usize) -> Option<&'static str> {
     let ops = &gx.pipelines()[d].ops;
     let (j, w) = ops.iter().enumerate().find_map(|(j, o)| if let Op::Write(w) = o { Some((j, w)) } else { None })?;
-    let plain = w.cmd == Cmd::Insert && w.merge.is_none() && w.targets.len() == 1 && w.targets[0].kind == TargetKind::Heap && w.route.is_none();
-    let lone = plain && w.mark_descs.iter().all(|m| m.lock == LockKind::None) && !ops.iter().any(|o| matches!(o, Op::Lock(_)));
+    let lone = table_insert(w) && w.mark_descs.iter().all(|m| m.lock == LockKind::None) && !ops.iter().any(|o| matches!(o, Op::Lock(_)));
     if !lone || w.on_conflict.is_none() {
         return None;
     }
@@ -1099,6 +1112,7 @@ mod tests {
     use gravity_decompose::effects::Volatility;
     use gravity_decompose::graph::{Bound, InitPlan};
     use gravity_decompose::facts::nest::NestFacts;
+    use gravity_decompose::ops::shared::append::PruneDesc;
     use gravity_decompose::ops::shared::modifytable::{MergeDesc, OnConflict, RouteDesc, RowMark, Target, WriteDesc};
     use gravity_decompose::{Am, InsteadOf, MemberSet, NoFacts, PipelineGraph, PipelineNode, Source};
     use gravity_program::{Arena, ArenaBox, ArenaVec, End, Reason, SiteDesc, WaitPolicy, WritePlan};
@@ -1134,6 +1148,16 @@ mod tests {
         /// D3752: a heap INSERT .. ON CONFLICT (`bool`: DO UPDATE, else DO NOTHING)
         Upsert(bool),
         Route,
+        /// A plain INSERT routed through a partitioned root (`bool`: with ON CONFLICT DO NOTHING)
+        RootInsert(bool),
+        /// The same INSERT and `Insert`'s, under a RIGHT ANTI drain a partitioned table's two arms probe (pipelines 1 and 2,
+        /// the drain 3)
+        ArmsRootInsert,
+        ArmsInsert,
+        /// `ArmsRootInsert` with each arm pruned by initial steps (`bool`: and exec ones)
+        ArmsPruned(bool),
+        /// An INSTEAD OF view UPDATE over those arms
+        ArmsUpdate,
         LockMark,
         OldCols,
         MarkJunk,
@@ -1177,7 +1201,8 @@ mod tests {
         let both = InsteadOf { insert: false, update: true, delete: true, known: true };
         let mut w = match v {
             W::Delete => write(Cmd::Delete, TargetKind::View, both),
-            W::Insert | W::Upsert(_) => write(Cmd::Insert, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
+            W::RootInsert(_) | W::ArmsRootInsert | W::ArmsPruned(_) => write(Cmd::Insert, TargetKind::Partitioned, InsteadOf::NONE),
+            W::Insert | W::Upsert(_) | W::ArmsInsert => write(Cmd::Insert, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
             W::Cmd(c) => write(c, TargetKind::View, InsteadOf { insert: true, ..both }),
             W::Kind(k) => write(Cmd::Update, k, both),
             W::NoTrigger => write(Cmd::Update, TargetKind::View, InsteadOf { update: false, ..both }),
@@ -1192,7 +1217,11 @@ mod tests {
             W::Merge | W::MergeView | W::MergeHeap(_) => w.merge = Some(MergeDesc { join_cond: None, actions: ArenaVec::new_in(a), rowid_col: 0, target_cols: ArenaVec::new_in(a), returning_action: false }),
             W::Conflict => w.on_conflict = Some(OnConflict { update: true, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3 }),
             W::Upsert(update) => w.on_conflict = Some(OnConflict { update, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3 }),
-            W::Route => w.route = Some(RouteDesc { root_rti: 1, root_relid: 16390, root_natts: 3, cross_partition: false }),
+            W::RootInsert(true) => {
+                w.route = Some(RouteDesc { root_rti: 1, root_relid: 16390, root_natts: 3, cross_partition: false });
+                w.on_conflict = Some(OnConflict { update: false, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3 });
+            }
+            W::Route | W::RootInsert(false) | W::ArmsRootInsert | W::ArmsPruned(_) => w.route = Some(RouteDesc { root_rti: 1, root_relid: 16390, root_natts: 3, cross_partition: false }),
             W::DrainedRouted => {
                 w.route = Some(RouteDesc { root_rti: 4, root_relid: 16395, root_natts: 3, cross_partition: true });
                 w.mark_descs = &*Box::leak(vec![mark(LockKind::None, 0)].into_boxed_slice());
@@ -1212,16 +1241,32 @@ mod tests {
         }
         g.pipelines.push(b);
         let jt = match v {
-            W::DrainedTarget(_) => JoinType::JOIN_RIGHT_ANTI,
+            W::DrainedTarget(_) | W::ArmsRootInsert | W::ArmsPruned(_) | W::ArmsInsert | W::ArmsUpdate => JoinType::JOIN_RIGHT_ANTI,
             W::DrainedSemi(_) | W::DrainedRouted => JoinType::JOIN_RIGHT_SEMI,
             W::AggEnd(jt) => jt,
             _ => JoinType::JOIN_RIGHT,
         };
+        let prune = match v {
+            W::ArmsPruned(exec) => Some(PruneDesc { info: Box::leak(Box::default()), index: 0, initial: true, exec }),
+            _ => None,
+        };
+        let arm_op = |i| Op::Append(AppendDesc::Arm { i, n: 2, ordered: false, prune });
+        let arms = matches!(v, W::ArmsRootInsert | W::ArmsPruned(_) | W::ArmsInsert | W::ArmsUpdate);
+        let probe = || Op::Join(JoinDesc::Probe { slot: 0, jointype: jt, clauses: nil, keys: nil, qual: nil, unique: false, marks: true, decls: ArenaVec::new_in(a), inner_node: 1, outer_first: false, catalog: false });
+        if arms {
+            let mut arm = PipelineNode::new(a, 2, scan(Am::Heap), into(BreakerKind::Materialize, 1));
+            arm.push(arm_op(0));
+            arm.push(probe());
+            g.pipelines.push(arm);
+        }
         let mut k = PipelineNode::new(a, 2, scan(if v == W::Rc2Probe { Am::Pgrcolumnar } else { Am::Heap }), into(BreakerKind::Materialize, 1));
+        if arms {
+            k.push(arm_op(1));
+        }
         if v == W::MergeHeap(true) {
             k.source = Source::Range { site: SiteDesc::none_in(a), am: Am::Heap, scanrelid: 1, relid: 16390 };
         }
-        k.push(Op::Join(JoinDesc::Probe { slot: 0, jointype: jt, clauses: nil, keys: nil, qual: nil, unique: false, marks: true, decls: ArenaVec::new_in(a), inner_node: 1, outer_first: false, catalog: false }));
+        k.push(probe());
         g.pipelines.push(k);
         let end = match v {
             W::RootWrite(_) => into(BreakerKind::Materialize, 3),
@@ -1351,6 +1396,30 @@ mod tests {
     fn a2a_takes_a_plain_heap_insert() {
         assert_eq!(verdict(W::Insert), (Some(2), Some((2, 0)), None, None));
         assert_eq!(verdict(W::Cmd(Cmd::Insert)).0, None, "an INSERT into a view");
+    }
+
+    /// `INSERT INTO <partitioned> SELECT .. WHERE NOT EXISTS (..)`: an INSERT routed through a partitioned root takes the
+    /// spooled form as a heap INSERT does; its ON CONFLICT is judged by D3752's rule, and refuses by its name.
+    #[test]
+    fn a2a_takes_an_insert_routed_through_a_partitioned_root() {
+        assert_eq!(verdict(W::RootInsert(false)), (Some(2), Some((2, 0)), None, None));
+        assert_eq!(verdict(W::RootInsert(true)).1, None, "leaves unknown");
+        assert_eq!(with(W::RootInsert(true), |gx| conflict_refusal(gx, 2)), Some(crate::rerun::spool::upsert::PICKS_NOTHING));
+    }
+
+    /// The same under a RIGHT ANTI drain whose probe is a partitioned table's arms: each arm fills the one spool, into a heap
+    /// table or a partitioned root alike, arms the executor start prunes too (a generic plan's). A write that is no plain INSERT
+    /// keeps the arms' refusal, as do arms pruned by exec steps.
+    #[test]
+    fn a_plain_insert_takes_the_spooled_form_over_a_partitioned_probe() {
+        for v in [W::ArmsRootInsert, W::ArmsInsert, W::ArmsPruned(false)] {
+            let got = with(v, |gx| (gx.drained_arms(1), gx.a2a_write(3), [1, 2].map(|k| (gx.spooled_drain(k), gx.spool_refusal(k, 3, 0)))));
+            assert_eq!(got, (Some((1, 2)), Some(2), [(Some((3, 0)), None); 2]), "{v:?}");
+        }
+        for v in [W::ArmsUpdate, W::ArmsPruned(true)] {
+            let got = with(v, |gx| (gx.spooled_drain(1), gx.spool_refusal(1, 3, 0)));
+            assert_eq!(got, (None, Some("a spooled drain that is an arm of a union or reads one (D2132)")), "{v:?}");
+        }
     }
 
     /// D3752: a heap INSERT .. ON CONFLICT is A2a's only when rerun/spool/upsert.rs `order_free` passes it; on a source

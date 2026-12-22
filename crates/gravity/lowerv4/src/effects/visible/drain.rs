@@ -505,6 +505,8 @@ fn op_acts(gx: &Gx<'_, '_>, o: &Op<'_>, subs: &[i32], at: usize, depth: u8) -> b
         Op::Window(_) => crate::effects::window_acts(o, &a, &user_op),
         Op::Write(_) => gx.a2a_write(at).is_none_or(|j| !core::ptr::addr_eq(o, &gx.pipelines()[at].ops[j])),
         Op::Lock(_) => gx.free_lock(at, at).is_none_or(|j| !core::ptr::addr_eq(o, &gx.pipelines()[at].ops[j])),
+        // an arm the executor start prunes: its steps' values and comparison functions are all it calls
+        Op::Append(AppendDesc::Arm { prune: Some(d), .. }) if !d.exec => !steps(d, &mut |o| !o.exprs.iter().any(a) && o.cmpfns.iter().all(crate::effects::builtin_fn)),
         // rows moved, nothing called
         _ if crate::ops::hashjoin::drain::lower::bare_append(o) => false,
         _ => true,
