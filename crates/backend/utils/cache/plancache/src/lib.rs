@@ -99,6 +99,8 @@ struct CachedPlanSource {
     // Some only when the invalidation slot holds a value-specific plan.
     binding: Option<Vec<u8>>,
     depends_on_rls: bool,
+    // The settings it was analyzed under (`guc::store::plan_settings_fingerprint`).
+    settings: u64,
     rewrite_role_id: Oid,
     rewrite_row_security: bool,
     is_complete: bool,
@@ -602,6 +604,7 @@ fn create_cached_plan_flags(
         gplan: None,
         binding: None,
         depends_on_rls: false,
+        settings: 0,
         rewrite_role_id: InvalidOid,
         rewrite_row_security: false,
         is_complete: false,
@@ -686,9 +689,11 @@ pub fn CompleteCachedPlan(
     let depends_on_rls = query_list.iter().any(|q| q.hasRowSecurity);
     let rewrite_role_id = miscinit::GetUserId();
     let rewrite_row_security = guc_tables::backing::row_security();
+    let settings = guc::store::plan_settings_fingerprint();
     with_source(h, |src| {
         src.query_list = query_list;
         src.planner_locks = None;
+        src.settings = settings;
         src.depends_on_rls = depends_on_rls;
         src.rewrite_role_id = rewrite_role_id;
         src.rewrite_row_security = rewrite_row_security;
@@ -1359,6 +1364,7 @@ fn RevalidateCachedQuery(
     let depends_on_rls = query_list.iter().any(|q| q.hasRowSecurity);
     let rewrite_role_id = miscinit::GetUserId();
     let rewrite_row_security = guc_tables::backing::row_security();
+    let settings = guc::store::plan_settings_fingerprint();
     with_cache(|pc| {
         let src = source_mut(pc, h);
         src.query_ctx = new_qctx;
@@ -1371,6 +1377,7 @@ fn RevalidateCachedQuery(
             src.result_desc = result_desc;
         }
         src.depends_on_rls = depends_on_rls;
+        src.settings = settings;
         src.rewrite_role_id = rewrite_role_id;
         src.rewrite_row_security = rewrite_row_security;
         src.is_valid = true;
@@ -2539,6 +2546,24 @@ pub fn ResetPlanCache() {
     });
     if plancache_portal_seams::engine_plan_cache_reset::is_installed() {
         plancache_portal_seams::engine_plan_cache_reset::call();
+    }
+}
+
+/// DISCARD ALL's reset, after the settings went back: what it leaves to see is that nothing analyzed or planned under
+/// other settings lives on. A pooled session ends every request with one, mostly with no setting changed; then each
+/// valid source and plan is what a new analysis would build and stays, under the invalidation checks of any other.
+pub fn DiscardChangedPlans() {
+    let now = guc::store::plan_settings_fingerprint();
+    let stands = with_cache(|pc| {
+        (0..pc.saved_plan_list.len()).all(|i| {
+            let h = pc.saved_plan_list[i];
+            let src = source_mut(pc, h);
+            let (valid, settings, gplan) = (src.is_valid && src.requires_reval, src.settings, src.gplan);
+            !valid || settings == now && gplan.is_none_or(|p| { let p = plan_mut(pc, p); !p.is_valid || p.settings == now })
+        })
+    });
+    if !stands {
+        ResetPlanCache();
     }
 }
 

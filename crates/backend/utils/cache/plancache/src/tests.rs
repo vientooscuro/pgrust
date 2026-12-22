@@ -459,6 +459,39 @@ fn reset_plan_cache_skips_non_revalidatable_sources() {
     DropCachedPlan(h_sel);
 }
 
+// DISCARD ALL's reset: a source and plan made under the settings of now stay, and nothing keyed by the invalidation
+// count notices; one source or plan made under others and all go, as after ResetPlanCache.
+#[test]
+fn discard_all_keeps_what_was_planned_under_these_settings() {
+    install();
+    push_snapshot();
+    let h = make_saved_source(false);
+    let p = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    let count = PlanCacheInvalCounter();
+    DiscardChangedPlans();
+    assert!(CachedPlanIsValid(h));
+    assert_eq!(PlanCacheInvalCounter(), count);
+    let again = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(again, p, "not planned again");
+    ReleaseCachedPlan(again);
+
+    with_cache(|pc| plan_mut(pc, p).settings ^= 1);
+    DiscardChangedPlans();
+    assert!(!CachedPlanIsValid(h), "planned under other settings");
+    assert_ne!(PlanCacheInvalCounter(), count);
+    ReleaseCachedPlan(p);
+
+    let other = make_saved_source(false);
+    with_source(other, |s| s.settings ^= 1);
+    DiscardChangedPlans();
+    assert!(!CachedPlanIsValid(other), "analyzed under other settings");
+    let count = PlanCacheInvalCounter();
+    DiscardChangedPlans();
+    assert_eq!(PlanCacheInvalCounter(), count, "what is invalid already asks for no second reset");
+    DropCachedPlan(other);
+    DropCachedPlan(h);
+}
+
 // A revalidatable source with no retained raw tree (the sqlbody-style
 // CreateCachedPlanForQuery shape) re-analyzes through C's analyzed_parse_tree
 // arm: no re-parse, no parse analysis, just AcquireRewriteLocks + the rewrite

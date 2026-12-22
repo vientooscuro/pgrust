@@ -1518,6 +1518,7 @@ pub fn AdoptCachedPlan(
         gplan: None,
         binding: None,
         depends_on_rls: false,
+        settings: guc::store::plan_settings_fingerprint(),
         rewrite_role_id: miscinit::GetUserId(),
         rewrite_row_security: guc_tables::backing::row_security(),
         is_complete: true,
