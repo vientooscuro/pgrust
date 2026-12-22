@@ -51,6 +51,7 @@ pub use retval::check_sql_stmt_retval;
 pub(crate) const ANUM_PG_PROC_PRONAME: i32 = 2;
 pub(crate) const ANUM_PG_PROC_PROLANG: i32 = 5;
 pub(crate) const ANUM_PG_PROC_PROKIND: i32 = 10;
+pub(crate) const ANUM_PG_PROC_PROSECDEF: i32 = 11;
 pub(crate) const ANUM_PG_PROC_PROISSTRICT: i32 = 13;
 pub(crate) const ANUM_PG_PROC_PRORETSET: i32 = 14;
 pub(crate) const ANUM_PG_PROC_PROVOLATILE: i32 = 15;
@@ -60,6 +61,7 @@ pub(crate) const ANUM_PG_PROC_PROARGMODES: i32 = 22;
 pub(crate) const ANUM_PG_PROC_PROARGNAMES: i32 = 23;
 pub(crate) const ANUM_PG_PROC_PROSRC: i32 = 26;
 pub(crate) const ANUM_PG_PROC_PROSQLBODY: i32 = 28;
+pub(crate) const ANUM_PG_PROC_PROCONFIG: i32 = 29;
 
 pub fn init_seams() {
     fmgr_core::register_sql_language_handler(fmgr_sql);

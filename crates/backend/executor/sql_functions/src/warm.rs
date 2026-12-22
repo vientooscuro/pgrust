@@ -9,7 +9,7 @@
 use datum::Datum;
 use nodes_core::NodeWalker;
 use types_core::Oid;
-use types_error::PgResult;
+use types_error::{PgResult, ERRCODE_QUERY_CANCELED, ERROR};
 use types_nodes::plannodes::PlannedStmt;
 use types_nodes::primnodes::ParamKind;
 use types_nodes::Node;
@@ -32,8 +32,29 @@ struct Call {
 pub(crate) fn warm_calls(pstmt: &PlannedStmt<'_>, params: ParamListHandle) -> PgResult<u32> {
     let _barred = fmgr_core::UserCallsBarred::enter();
     let (mut left, mut admitted) = (CALLS_MAX, 0u32);
-    warm_plan(pstmt, params, 0, &mut left, &mut admitted)?;
+    isolated(|| {
+        let snap = snapmgr::GetTransactionSnapshot()?;
+        snapmgr::PushActiveSnapshot(&snap)?;
+        warm_plan(pstmt, params, 0, &mut left, &mut admitted)?;
+        snapmgr::PopActiveSnapshot()
+    })?;
     Ok(admitted)
+}
+
+/// `f` in a subtransaction: a body that does not prepare or plan costs only its own warm. A cancel or worse goes on.
+fn isolated(f: impl FnOnce() -> PgResult<()>) -> PgResult<()> {
+    use init_small::globals as g;
+    let held = (g::InterruptHoldoffCount(), g::QueryCancelHoldoffCount(), g::CritSectionCount());
+    xact::BeginInternalSubTransaction(None)?;
+    let Err(e) = f() else { return xact::ReleaseCurrentSubTransaction() };
+    if e.level <= ERROR {
+        elog::panic_on_crit_section_escape(&e);
+        g::SetInterruptHoldoffCount(held.0);
+        g::SetQueryCancelHoldoffCount(held.1);
+        g::SetCritSectionCount(held.2);
+    }
+    xact::RollbackAndReleaseCurrentSubTransaction()?;
+    if e.level > ERROR || e.sqlstate == ERRCODE_QUERY_CANCELED { Err(e) } else { Ok(()) }
 }
 
 fn warm_plan(pstmt: &PlannedStmt<'_>, params: ParamListHandle, depth: u32, left: &mut u32, admitted: &mut u32) -> PgResult<()> {
@@ -42,13 +63,14 @@ fn warm_plan(pstmt: &PlannedStmt<'_>, params: ParamListHandle, depth: u32, left:
             break;
         }
         *left -= 1;
-        warm_call(&call, depth, left, admitted)?;
+        isolated(|| warm_call(&call, depth, left, admitted))?;
     }
     Ok(())
 }
 
 /// A SQL-language function a plain call reaches through `fmgr_sql` with nothing resolved from the call site: no set
-/// result, no polymorphic argument or result, and not volatile (its statements read only and are planned together).
+/// result, no polymorphic argument or result, not volatile (its statements read only and are planned together), and
+/// neither SECURITY DEFINER nor with settings of its own: such a call plans as another user or under other settings.
 fn plain_sql_function(fn_oid: Oid) -> PgResult<bool> {
     let Some(tup) = SearchSysCache1(PROCOID, SysCacheKey::Value(Datum::from_oid(fn_oid)))? else { return Ok(false) };
     let attr = |n| SysCacheGetAttr(PROCOID, &tup, n).map(|(d, _)| d);
@@ -56,6 +78,8 @@ fn plain_sql_function(fn_oid: Oid) -> PgResult<bool> {
         if attr(crate::ANUM_PG_PROC_PROLANG)?.as_oid() != fmgr_core::SQL_LANGUAGE_ID
             || attr(crate::ANUM_PG_PROC_PROKIND)?.as_i8() != b'f' as i8
             || attr(crate::ANUM_PG_PROC_PRORETSET)?.as_bool()
+            || attr(crate::ANUM_PG_PROC_PROSECDEF)?.as_bool()
+            || !SysCacheGetAttr(PROCOID, &tup, crate::ANUM_PG_PROC_PROCONFIG)?.1
             || attr(crate::ANUM_PG_PROC_PROVOLATILE)?.as_i8() == b'v' as i8
             || crate::is_polymorphic(attr(crate::ANUM_PG_PROC_PRORETTYPE)?.as_oid())
         {

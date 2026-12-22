@@ -26,8 +26,8 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
-    /// The statement replay: the SQL-language bodies `pstmt` calls with arguments the plan already holds (constants, or
-    /// `params`' values), planned as their call would plan them and admitted by Gravity, nested calls of those too.
-    /// Nothing is executed. The statements admitted.
+    /// The statement replay: the SQL-language bodies `pstmt` calls, planned without arguments, and with them where the
+    /// plan already holds each (constants, or `params`' values), and admitted by Gravity, nested calls of those too.
+    /// Nothing is executed, and a body that fails costs only its own warm. The statements admitted.
     pub fn warm_calls<'s>(pstmt: &'s types_nodes::plannodes::PlannedStmt<'s>, params: types_portal::ParamListHandle) -> PgResult<u32>
 );
