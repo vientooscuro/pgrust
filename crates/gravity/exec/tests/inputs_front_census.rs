@@ -1,7 +1,7 @@
 //! V4R-7 (main 09-24, the front key's condition 2): the front key against decompose over the whole decompose corpus.
 //! Every by-value Const of every fixture the walk keys is perturbed in the plan text (the low bit of its first byte);
 //! where the front key still says "the same shape" (`main` equal, and `tl` / `zone` equal where `front::needs` says the
-//! fixture reads them), decompose must agree with the original: both refuse, or both give the same content key over the
+//! fixture reads them, and no root-island constant moved), decompose must agree with the original: both refuse, or both give the same content key over the
 //! same front positions. `-- --nocapture` lists the Consts the walk keys by value, by (plan node, field, parent).
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -95,6 +95,16 @@ struct Outcome {
     needs: (bool, bool),
     trace: Vec<(u64, Class, Site)>,
     graph: Result<(ContentKey, Option<Vec<u32>>), ()>,
+    /// The root islands' constants (gravity_lower project_island.rs), which the content key holds by value and the front
+    /// key as words: a hit needs them equal (`front::fill`'s `words`).
+    islands: Vec<u64>,
+}
+
+impl Outcome {
+    /// `front::pick`'s rule: a variant filed for `self` serves the statement of `other`.
+    fn serves(&self, other: &Outcome) -> bool {
+        self.main == other.main && (!self.needs.0 || self.tl == other.tl) && (!self.needs.1 || self.zone == other.zone) && self.islands == other.islands
+    }
 }
 
 fn run(text: &str) -> Option<Outcome> {
@@ -105,12 +115,14 @@ fn run(text: &str) -> Option<Outcome> {
     let mut rec = |n: Node<'_>, c: Class, s: Site| trace.push((n.as_const().unwrap().constvalue.as_u64(), c, s));
     let f = front::walk(arena.handle(), fx.stmt, Some(&mut rec))?;
     let needs = front::needs(&f, fx.stmt, &fx.facts);
+    let mut islands = Vec::new();
     let graph = decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).map_err(|_| ()).map(|g| {
+        gravity_lower::inputs::project_island::island_consts(&g, &mut |n| islands.push(n.as_const().unwrap().constvalue.as_u64()));
         let mut nodes = Vec::new();
         let k = gravity_lower::inputs::key::key_and_nodes(&g, &mut |n| nodes.push(n));
         (k, positions(&f, &nodes))
     });
-    Some(Outcome { main: f.main, tl: f.tl, zone: f.zone, needs, trace, graph })
+    Some(Outcome { main: f.main, tl: f.tl, zone: f.zone, needs, trace, graph, islands })
 }
 
 #[test]
@@ -143,7 +155,7 @@ fn a_front_key_decides_what_decompose_decides() {
             if class != Class::Word {
                 *listing.entry(format!("{class:?}\t{:?}.{} (in {:?})", site.plan, site.field, site.parent)).or_default() += 1;
             }
-            if base.main == p.main && (!base.needs.0 || base.tl == p.tl) && (!base.needs.1 || base.zone == p.zone) {
+            if base.serves(&p) {
                 same += 1;
                 if base.graph != p.graph {
                     bad.push(format!("{name}: {class:?} {:?}.{} (in {:?}): the front key holds, decompose differs ({:?} / {:?})", site.plan, site.field, site.parent, base.graph.as_ref().map(|g| g.0), p.graph.as_ref().map(|g| g.0)));
@@ -430,7 +442,7 @@ fn every_subscript_kind_is_walked_and_its_constants_keep_the_rule() {
                 bad.push(format!("{name}: a perturbed Const under a subscript leaves the walk"));
                 continue;
             };
-            if base.main == p.main && (!base.needs.0 || base.tl == p.tl) && (!base.needs.1 || base.zone == p.zone) && base.graph != p.graph {
+            if base.serves(&p) && base.graph != p.graph {
                 bad.push(format!("{name}: a Const under a subscript ({under:?}): the front key holds, decompose differs ({:?} / {:?})", base.graph.as_ref().map(|g| g.0), p.graph.as_ref().map(|g| g.0)));
             }
             for k in under {
