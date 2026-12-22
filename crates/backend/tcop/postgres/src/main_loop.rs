@@ -485,6 +485,8 @@ fn ready_state(mcx: Mcx<'_>, state: &mut LoopState) -> PgResult<()> {
     crate::stmt_trace::probe("rfq.flushed");
     crate::stmt_trace::flush();
     state.send_ready_for_query = false;
+    // Before the trims, which may drop the plan it copies.
+    extended_query::publish_offer();
     // D3652 P8: the cache cap trims, off the statement's latency (after its ReadyForQuery) and before the memory release.
     crate::passivate::trim_caches_at_idle()?;
     crate::passivate::release_after_statement()?;
@@ -584,6 +586,10 @@ fn dispatch_message<'mcx>(
     state: &mut LoopState,
 ) -> PgResult<()> {
     let input_message = &mut message;
+    // A pipelined message that may replace the plan the last Execute ran, or drop its source.
+    if [pqmsg::PARSE, pqmsg::BIND, pqmsg::EXECUTE, pqmsg::CLOSE, pqmsg::QUERY, pqmsg::FUNCTION_CALL].contains(&firstchar) {
+        extended_query::publish_offer();
+    }
     match firstchar {
         x if x == pqmsg::QUERY => {
             statement_start();

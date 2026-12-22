@@ -809,6 +809,7 @@ backend/tcop/postgres/src/extended_query.rs	UNNAMED_STMT_PSRC	non-session
 backend/tcop/postgres/src/extended_query/repeat.rs	PREVIOUS	non-session	the leader's last unnamed source; forgotten at session end (forget_unnamed_stmt)
 backend/tcop/postgres/src/extended_query/repeat.rs	RECENT	non-session	the leader's parked unnamed sources; forgotten at session end (forget_unnamed_stmt)
 backend/tcop/postgres/src/extended_query/shared.rs	ARGS	non-session	the leader's unjournaled Bind arguments; forgotten at session end (forget_unnamed_stmt)
+backend/tcop/postgres/src/extended_query/shared.rs	OFFER	non-session	the last Execute's unpublished statement; published at its ReadyForQuery, forgotten at session end (forget_unnamed_stmt)
 backend/tcop/postgres/src/extended_query/shared.rs	OVERRIDES	non-session	the journal's settings memo by fingerprint; forgotten at the thread's next session start (reset_session_statics)
 backend/tcop/postgres/src/extended_query/shared.rs	TRACKED	non-session	the leader's shared-statement probes; forgotten at session end (forget_unnamed_stmt)
 backend/tcop/postgres/src/lib.rs	DOING_COMMAND_READ	non-session
@@ -827,6 +828,7 @@ backend/tcop/postgres/src/session_tests.rs	INPUT_POS	non-session
 backend/tcop/postgres/src/session_tests.rs	PARAM_LOG_PROBE	non-session
 backend/tcop/postgres/src/session_tests.rs	PEAK_MESSAGE_USED	non-session
 backend/tcop/postgres/src/session_tests.rs	PLAN_CACHE_MODE	non-session
+backend/tcop/postgres/src/session_tests.rs	PUBLICATIONS	non-session
 backend/tcop/postgres/src/session_tests.rs	SNAPSHOT_REFS	non-session
 backend/tcop/postgres/src/session_tests.rs	THREAD_UP	non-session
 backend/tcop/postgres/src/session_tests.rs	WIRE	non-session

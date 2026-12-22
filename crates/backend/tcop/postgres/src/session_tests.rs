@@ -1050,6 +1050,33 @@ fn unnamed_select_failing_in_a_block_is_parked_over_the_rollback() {
     assert_eq!(crate::extended_query::plan_cache_counts("").unwrap(), (0, 2));
 }
 
+thread_local! {
+    // Each statement offered to the other backends, with the replies sent before its copies were made.
+    static PUBLICATIONS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn note_publication(sql: &str) {
+    let sent = WIRE.with(|w| frames(&w.borrow()).iter().map(|f| f.0 as char).collect());
+    PUBLICATIONS.with(|p| p.borrow_mut().push((sql.to_owned(), sent)));
+}
+
+fn unnamed_execute(sql: &str, value: &[u8]) -> Vec<u8> {
+    [parse_msg("", sql, &[INT4OID]), bind_msg("", "", &[value]), execute_msg("", 0)].concat()
+}
+
+// The copies for the other backends are made once the reply is out, or before a pipelined message that could drop the
+// statement.
+#[test]
+fn an_execute_is_published_after_its_reply() {
+    install_fixtures();
+    let pair = [unnamed_execute("select $1", b"43"), unnamed_execute("select $1 ", b"44")].concat();
+    run_session([unnamed_execute("select $1", b"42"), sync_msg(), pair, sync_msg()].concat());
+    let made = PUBLICATIONS.with(RefCell::take);
+    let of = |sql: &str, sent: &str| (sql.to_owned(), sent.to_owned());
+    // the pipeline's first reply waits in the send buffer for the Sync
+    assert_eq!(made, [of("select $1", "Z12DCZ"), of("select $1", "Z12DCZ"), of("select $1 ", "Z12DCZ12DC12DCZ")]);
+}
+
 #[test]
 fn a_bind_of_the_unnamed_statement_after_a_simple_query_is_an_error() {
     install_fixtures();

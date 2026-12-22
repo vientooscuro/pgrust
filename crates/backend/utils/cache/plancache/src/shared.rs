@@ -810,6 +810,11 @@ pub fn CachedPlanBoundGeneration(h: CachedPlanSourceHandle) -> Option<i32> {
     })
 }
 
+/// The source is there and valid. The handle may be stale.
+pub fn CachedPlanStands(h: CachedPlanSourceHandle) -> bool {
+    with_cache(|pc| source_opt(pc, h).is_some_and(|src| !src.dead && src.is_valid))
+}
+
 fn dependencies(relation_oids: &[Oid], stmts: &[PlannedStmt<'_>]) -> Vec<Domain> {
     let mut domains: Vec<Domain> = WATCHED.iter().map(|&id| Domain::Cat(id)).collect();
     let mut stripes: Vec<usize> = Vec::new();

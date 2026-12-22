@@ -28,11 +28,14 @@ thread_local! {
     static TRACKED: RefCell<Vec<Tracked>> = const { RefCell::new(Vec::new()) };
     // The parameter section of the last Bind whose arguments the journal has not seen.
     static ARGS: RefCell<Option<(CachedPlanSourceHandle, Vec<u8>)>> = const { RefCell::new(None) };
+    // The last Execute's, until it is published.
+    static OFFER: RefCell<Option<Offer>> = const { RefCell::new(None) };
 }
 
 pub(super) fn forget() {
     drop(TRACKED.with(RefCell::take));
     drop(ARGS.with(RefCell::take));
+    drop(OFFER.with(RefCell::take));
     // Keyed by a fingerprint alone: the next session on this thread reads its own overrides.
     drop(OVERRIDES.with(RefCell::take));
 }
@@ -162,9 +165,23 @@ fn kept_args(source: CachedPlanSourceHandle) -> Option<std::sync::Arc<[u8]>> {
     })
 }
 
-/// After an Execute ran `plan` of `source` to completion: offer the pair to
-/// the other backends, once per bound plan, or the source alone when its plan
-/// is not one to share. Both handles may be stale.
+/// What an Execute has to tell the other backends, kept until its reply is
+/// out: the copies are not the client's to wait for.
+struct Offer {
+    source: CachedPlanSourceHandle,
+    plan: CachedPlanHandle,
+    // The generation of `plan`, when it is what is offered.
+    plan_due: Option<i32>,
+    source_due: bool,
+    probe: SharedProbe,
+    declared: Vec<Oid>,
+    args: Option<std::sync::Arc<[u8]>>,
+}
+
+/// After an Execute ran `plan` of `source` to its end: offer the pair to the
+/// other backends, once per bound plan, or the source alone when its plan is
+/// not one to share. `publish` makes the copies, once the reply is out. Both
+/// handles may be stale.
 pub(super) fn after_execute(source: CachedPlanSourceHandle, plan: CachedPlanHandle) {
     let generation = plancache::CachedPlanBoundGeneration(source);
     let pending = TRACKED.with(|t| {
@@ -176,6 +193,29 @@ pub(super) fn after_execute(source: CachedPlanSourceHandle, plan: CachedPlanHand
     });
     let Some((plan_due, source_due, probe, declared)) = pending else { return };
     if !transaction_shares() {
+        return;
+    }
+    let offer = Offer { source, plan, plan_due, source_due, probe, declared, args: kept_args(source) };
+    OFFER.with(|o| *o.borrow_mut() = Some(offer));
+}
+
+/// Publish what the last Execute offered: after its ReadyForQuery, or before
+/// the next message that may replace its plan or drop its source. Reads no
+/// catalog and needs no transaction: the source, its plan and the catalog
+/// views they were built under are checked where the copies are made, so what
+/// moved since the Execute is refused there. An aborted block's rollback
+/// changes none of them.
+pub(super) fn publish() {
+    let Some(offer) = OFFER.with(RefCell::take) else { return };
+    let Offer { source, plan, plan_due, source_due, probe, declared, args } = offer;
+    if !plancache::CachedPlanStands(source) {
+        return;
+    }
+    #[cfg(test)]
+    crate::session_tests::note_publication(plancache::CachedPlanQueryString(source));
+    // An XID since the Execute: the transaction may see its own catalog changes.
+    if xact::GetTopTransactionIdIfAny() != InvalidTransactionId {
+        plancache::NoteSharedStatement(SharedEvent::Transaction);
         return;
     }
     let shareable = super::repeat::shareable(source);
@@ -191,12 +231,10 @@ pub(super) fn after_execute(source: CachedPlanSourceHandle, plan: CachedPlanHand
         if !published {
             plancache::ShareCachedSource(source, &probe, &declared);
         }
-        journal(&probe, source, &declared, kept_args(source), true);
-    } else if plan_due.is_some() && shareable {
+        journal(&probe, source, &declared, args, true);
+    } else if plan_due.is_some() && shareable && args.is_some() {
         // A plan for other arguments: the journal's are the latest execution's.
-        if let Some(args) = kept_args(source) {
-            journal(&probe, source, &declared, Some(args), false);
-        }
+        journal(&probe, source, &declared, args, false);
     }
     TRACKED.with(|t| {
         if let Some(e) = t.borrow_mut().iter_mut().find(|e| e.source == source) {

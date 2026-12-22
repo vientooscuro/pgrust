@@ -59,6 +59,11 @@ pub(crate) fn forget_unnamed_stmt() {
     UNNAMED_STMT_PSRC.with(|c| c.set(None));
 }
 
+/// Publish what the last Execute offered to the other backends (`shared::after_execute`).
+pub(crate) fn publish_offer() {
+    shared::publish();
+}
+
 pub(crate) fn trim_unnamed_plans() {
     repeat::trim();
 }
