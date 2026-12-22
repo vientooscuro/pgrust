@@ -131,6 +131,7 @@ struct CachedPlanSource {
     generic_cost: f64,
     total_custom_cost: f64,
     num_generic_plans: i64,
+    generic_refusals: i64,
     num_custom_plans: i64,
     source_ctx: *mut MemoryContext,
     query_ctx: *mut MemoryContext,
@@ -636,6 +637,7 @@ fn create_cached_plan_flags(
         generic_cost: -1.0,
         total_custom_cost: 0.0,
         num_generic_plans: 0,
+        generic_refusals: 0,
         num_custom_plans: 0,
         source_ctx,
         query_ctx,
@@ -1197,12 +1199,17 @@ pub fn GetAlternativePlan(
     Ok(AlternativePlan { handle, replaces })
 }
 
-/// No program takes the source's plan without arguments: the plans with them are the choice from now on, here and in
-/// the other backends.
+/// No program takes the source's plan without arguments for this call's values, which may be all there is to it
+/// (LIMIT $1 is a constant to a program only for a count of one or more). The session gives the plan up once most of its
+/// calls were refused it, twice at least; the process, when two sessions were and none ever ran it.
 pub fn RefuseGenericPlan(h: CachedPlanSourceHandle) {
     with_source(h, |src| {
-        src.generic_cost = f64::INFINITY;
-        shared::tell_generic(src, shared::Generic::REFUSED);
+        src.generic_refusals += 1;
+        if src.generic_refusals == 1 {
+            shared::tell_refusal(src);
+        } else if src.generic_refusals * 2 > src.num_generic_plans {
+            src.generic_cost = f64::INFINITY;
+        }
     });
 }
 
@@ -1816,6 +1823,10 @@ fn choose_custom_plan(h: CachedPlanSourceHandle, boundParams: ParamListHandle, s
             return false;
         }
         if src.cursor_options & CURSOR_OPT_CUSTOM_PLAN != 0 {
+            return true;
+        }
+        // Given up (`RefuseGenericPlan`).
+        if src.generic_cost == f64::INFINITY {
             return true;
         }
         if src.num_custom_plans < CUSTOM_PLANS {

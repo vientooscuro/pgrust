@@ -390,6 +390,10 @@ struct Costs {
     cheap: AtomicBool,
     // It holds what an inlined body's literal read from its session: PostgreSQL's first five calls each read that anew.
     private: AtomicBool,
+    // A session ran the generic plan to its end, or the statement replay admitted it.
+    ran: AtomicBool,
+    // How many sessions met a call no program takes it for.
+    refusals: AtomicU64,
 }
 
 // What a plan without arguments says for itself.
@@ -402,8 +406,6 @@ pub(super) struct Generic {
 }
 
 impl Generic {
-    pub(super) const REFUSED: Generic = Generic { cost: f64::INFINITY, cheap: false, private: false, withheld: false };
-
     fn of_stmts(stmts: &[PlannedStmt<'_>], private: bool) -> Generic {
         let cost = cached_plan_cost(stmts, false);
         let planning = cached_plan_cost(stmts, true) - cost;
@@ -430,6 +432,8 @@ impl Choice {
             generic: AtomicU64::new(f64::NAN.to_bits()),
             cheap: AtomicBool::new(false),
             private: AtomicBool::new(false),
+            ran: AtomicBool::new(false),
+            refusals: AtomicU64::new(0),
         })))
     }
 
@@ -450,6 +454,9 @@ impl Choice {
     fn prefers_generic(&self) -> Option<bool> {
         if self.0.private.load(Ordering::Relaxed) {
             return None;
+        }
+        if !self.0.ran.load(Ordering::Relaxed) && self.0.refusals.load(Ordering::Relaxed) >= 2 {
+            return Some(false);
         }
         let n = self.0.customs.load(Ordering::Acquire);
         if n < CUSTOM_PLANS as u64 {
@@ -494,10 +501,17 @@ pub(super) fn tell_custom(src: &mut CachedPlanSource, cost: f64) {
     }
 }
 
-/// The source's plan without arguments was built or refused.
+/// The source's plan without arguments was built.
 pub(super) fn tell_generic(src: &CachedPlanSource, generic: Generic) {
     if let Some(choice) = src.choice.as_ref().filter(|_| !generic.withheld && at_home(src)) {
         choice.note_generic(generic);
+    }
+}
+
+/// The session's first refusal of that plan (`RefuseGenericPlan`).
+pub(super) fn tell_refusal(src: &CachedPlanSource) {
+    if let Some(choice) = src.choice.as_ref().filter(|_| at_home(src)) {
+        choice.0.refusals.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -511,6 +525,8 @@ fn join(h: CachedPlanSourceHandle, e: &Entry) {
         let choice = &e.source.choice;
         if *e.binding == GENERIC {
             choice.note_generic(Generic::of_stmts(e.stmts, false));
+            // What is published was run or admitted.
+            choice.0.ran.store(true, Ordering::Relaxed);
         }
         if src.choice.is_none() {
             let (n, cost) = core::mem::take(&mut src.untold);
@@ -1776,6 +1792,7 @@ pub fn AdoptCachedPlan(
         generic_cost: -1.0,
         total_custom_cost: 0.0,
         num_generic_plans: 0,
+        generic_refusals: 0,
         num_custom_plans: 0,
         source_ctx,
         query_ctx,

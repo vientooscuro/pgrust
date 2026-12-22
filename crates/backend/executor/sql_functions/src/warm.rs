@@ -176,7 +176,7 @@ fn warm_call(call: &Call, depth: u32, left: &mut u32, admitted: &mut u32) -> PgR
                 true => plancache::GetCachedPlan(psrc, params.0, None, QueryEnvHandle::NULL)?,
                 false => plancache::GetCachedPlan(psrc, ParamListHandle::NULL, None, QueryEnvHandle::NULL)?,
             });
-            if admit(psrc, &mut cplan, params.0)? {
+            if admit(psrc, &mut cplan, params.0, call.args.is_some())? {
                 *admitted += 1;
                 crate::cache::offer_plan(&entry, qindex, cplan.0);
             }
@@ -195,8 +195,9 @@ fn warm_call(call: &Call, depth: u32, left: &mut u32, admitted: &mut u32) -> PgR
 }
 
 /// The admission in place of the start of `cplan`, the source's plan of one read-only statement. A plan no program takes
-/// gives way to the one the call's start would run instead (`start_alternative`).
-fn admit(psrc: plancache::CachedPlanSourceHandle, cplan: &mut Released, params: ParamListHandle) -> PgResult<bool> {
+/// gives way to the one the call's start would run instead (`start_alternative`). `known`: `params` are a call's values,
+/// not the NULLs that stand for unknown ones, whose refusal says nothing of the plan.
+fn admit(psrc: plancache::CachedPlanSourceHandle, cplan: &mut Released, params: ParamListHandle, known: bool) -> PgResult<bool> {
     use gravity_entry_seams::{admit_nested, BindOutcome, Replan};
     let only = |h| match plancache::CachedPlanStmtList(h) {
         [s] if plancache::plain_read(s) => Some(s),
@@ -208,7 +209,7 @@ fn admit(psrc: plancache::CachedPlanSourceHandle, cplan: &mut Released, params: 
         BindOutcome::Bound(admitted) => return Ok(admitted),
         BindOutcome::Alternative { strategy: Replan::Avoid(methods), .. } => methods,
         BindOutcome::Alternative { strategy: Replan::BindParameters, .. } => {
-            if generic.is_some() {
+            if known && generic.is_some() {
                 plancache::RefuseGenericPlan(psrc);
             }
             return Ok(false);

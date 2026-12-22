@@ -2521,10 +2521,6 @@ fn cheap_published_generic_plan_is_taken_before_any_custom_one() {
         let plan = function_call(h, 2);
         assert_eq!(CachedPlanSlotBound(h, plan), Some(!cheap), "{sql}");
         assert_eq!(calls().1 - planned.1, usize::from(!cheap));
-        // No program takes it: every session goes back to plans with arguments.
-        RefuseGenericPlan(h);
-        let plan = function_call(h, 3);
-        assert_eq!(CachedPlanSlotBound(h, plan), Some(true), "{sql}");
         DropCachedPlan(h);
     }
 }
@@ -2699,4 +2695,47 @@ fn plan_with_a_withheld_fold_is_not_published_from_the_slot() {
     PLANNER_COST.with(|c| c.set(1.0));
     DropCachedPlan(fresh);
     DropCachedPlan(h);
+}
+
+// Whether a program takes a plan without arguments can hang on their values (LIMIT $1): one refusal is one call's.
+#[test]
+fn refused_generic_plan_is_given_up_by_who_keeps_being_refused() {
+    let _serial = shared_setup();
+    // Refused, as a call finds out once it has the plan.
+    let refused = |h: CachedPlanSourceHandle, key: i32| {
+        let plan = function_call(h, key);
+        let generic = CachedPlanSlotBound(h, plan) == Some(false);
+        if generic {
+            RefuseGenericPlan(h);
+        }
+        generic
+    };
+    let (sql, scope): (_, &[u8]) = ("select body refused", b"fn refused 0");
+    publish_calls(sql, scope, 1..6);
+    let sessions: Vec<_> = (0..3).map(|_| adopt_function(&function_probe(scope), sql, &[INT4OID]).0).collect();
+    assert!(refused(sessions[0], 11));
+    assert!(refused(sessions[0], 12), "one refusal may be its arguments'");
+    assert!(!refused(sessions[0], 13), "always refused here");
+    assert!(refused(sessions[1], 14), "one session's refusals are not the process's");
+    assert!(!refused(sessions[2], 15), "two sessions' are, while no session ran the plan");
+
+    // A session runs it after all: from then on a refusal is the session's own matter.
+    let probe = function_probe(scope);
+    let h = function_source(sql, &[INT4OID], &probe);
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    let (fresh, _) = adopt_function(&probe, sql, &[INT4OID]);
+    for key in 21..31 {
+        assert_eq!(CachedPlanSlotBound(fresh, function_call(fresh, key)), Some(false));
+    }
+    for key in [31, 32] {
+        assert!(refused(fresh, key));
+    }
+    assert_eq!(CachedPlanSlotBound(fresh, function_call(fresh, 33)), Some(false), "most of its calls ran");
+    // The session that gave up stays so when the published plan is copied elsewhere.
+    assert!(!refused(sessions[0], 34));
+    for s in sessions.into_iter().chain([h, fresh]) {
+        DropCachedPlan(s);
+    }
 }
