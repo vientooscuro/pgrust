@@ -5,7 +5,7 @@
 use super::*;
 use crate::ops::shared::heap_fetch::is_sys;
 
-/// The all-visible page without a serializable check: every normal line pointer is visible. A page whose line pointers
+/// The all-visible page, a serializable read's too: every normal line pointer is visible. A page whose line pointers
 /// are all normal and in bounds (the common one) is answered in one branch-free pass over them: `vis` gets `1..=lines` and
 /// no tuple is touched (V4R-371, D1001): `PAGE_UNREAD` when the recipe wants attributes (the IR tests each row's header
 /// word), `PAGE_NONULLS | PAGE_FULL` at `want == 0` (H3). Any other page takes the walk: the line pointers last to first
