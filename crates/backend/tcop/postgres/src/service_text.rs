@@ -230,20 +230,29 @@ pub(crate) fn run_unlock_all(mcx: Mcx<'_>, stmt: Node<'_>, block: bool, later: &
 fn cleared(mcx: Mcx<'_>) -> PgResult<bool> {
     let user = miscinit::GetUserId();
     let path = catalog_namespace::ActiveSearchPathGeneration()?;
-    // Counted before the look below: what an invalidation changes while it goes on is asked again at the next call.
-    let now = Some((l2cache::view_moves(), sinval::SharedInvalidMessageCounter(), user, path));
+    cleared_under(
+        || (l2cache::view_moves(), sinval::SharedInvalidMessageCounter(), user, path),
+        || {
+            // Every function a call without arguments could mean, a schema-qualified name's too.
+            let found = catalog_namespace::FuncnameGetCandidates(mcx, &[PG_ADVISORY_UNLOCK_ALL], 0, &[], true, true)?;
+            Ok(matches!(&found[..], [f] if f.oid == F_PG_ADVISORY_UNLOCK_ALL)
+                && aclchk_seams::object_aclcheck::call(
+                    PROCEDURE_RELATION_ID,
+                    F_PG_ADVISORY_UNLOCK_ALL,
+                    user,
+                    types_nodes::parsenodes::ACL_EXECUTE,
+                )? == 0)
+        },
+    )
+}
+
+// The key is taken before the look: what an invalidation changes while it goes on is asked again at the next call.
+fn cleared_under(key: impl FnOnce() -> (u64, u64, Oid, u64), look: impl FnOnce() -> PgResult<bool>) -> PgResult<bool> {
+    let now = Some(key());
     if CLEARED.get() == now {
         return Ok(true);
     }
-    // Every function a call without arguments could mean, a schema-qualified name's too.
-    let found = catalog_namespace::FuncnameGetCandidates(mcx, &[PG_ADVISORY_UNLOCK_ALL], 0, &[], true, true)?;
-    let ours = matches!(&found[..], [f] if f.oid == F_PG_ADVISORY_UNLOCK_ALL)
-        && aclchk_seams::object_aclcheck::call(
-            PROCEDURE_RELATION_ID,
-            F_PG_ADVISORY_UNLOCK_ALL,
-            user,
-            types_nodes::parsenodes::ACL_EXECUTE,
-        )? == 0;
+    let ours = look()?;
     if ours {
         CLEARED.set(now);
     }
@@ -266,6 +275,40 @@ mod tests {
         assert_eq!((i16::from_be_bytes([rest[10], rest[11]]), i32::from_be_bytes(rest[12..16].try_into().unwrap())), (4, -1));
         assert_eq!((rest[16], rest[17]), (0, 0));
         assert_eq!(DATA_ROW, [0, 1, 0, 0, 0, 0], "one value of no bytes");
+    }
+
+    /// postgres --single prints its rows, it reads no wire: the query takes the ordinary way there, asked before anything
+    /// of a session (this test has none).
+    #[test]
+    fn a_client_without_a_wire_gets_no_wire_answer() {
+        let ctx = mcx::MemoryContext::new("service text dest");
+        let list = raw(ctx.mcx(), "SELECT pg_advisory_unlock_all()");
+        for dest in [CommandDest::Debug, CommandDest::None] {
+            assert!(run_unlock_all(ctx.mcx(), list[0].stmt.unwrap(), false, &[], dest).unwrap().is_none());
+        }
+    }
+
+    /// An invalidation taken in while the rights are read may have changed them after they were read: the finding does not
+    /// answer the next call. Nor does a refusal, or a finding under another key.
+    #[test]
+    fn a_finding_answers_only_under_the_key_it_was_begun_with() {
+        let (moves, looks) = (Cell::new(1), Cell::new(0));
+        let ask = |found: bool, moved_meanwhile: bool| {
+            let look = || {
+                looks.set(looks.get() + 1);
+                moves.set(moves.get() + u64::from(moved_meanwhile));
+                Ok(found)
+            };
+            (cleared_under(|| (moves.get(), 0, 10, 0), look).unwrap(), looks.replace(0))
+        };
+        CLEARED.set(None);
+        assert_eq!(ask(true, true), (true, 1));
+        assert_eq!(ask(false, false), (false, 1), "the rights went meanwhile");
+        assert_eq!(ask(true, false), (true, 1), "a refusal is not kept");
+        assert_eq!(ask(false, false), (true, 0), "nothing came since");
+        moves.set(9);
+        assert_eq!(ask(false, false), (false, 1), "an invalidation came");
+        CLEARED.set(None);
     }
 
     // The parser itself: this crate's fixtures would share their process-wide store with the session tests.
