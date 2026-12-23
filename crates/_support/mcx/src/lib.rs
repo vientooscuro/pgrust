@@ -2471,6 +2471,11 @@ impl MemoryContext {
         self.acct.limit.get()
     }
 
+    /// The bytes of its blocks, those of no allocation yet left out.
+    pub fn held_bytes(&self) -> usize {
+        self.acct.arena_footprint.get()
+    }
+
     pub fn register_reset_callback(&self, cb: impl FnOnce() + 'static) {
         if self.acct.send_root.get() {
             send_root_refuses("a reset callback", self.acct.name.get());

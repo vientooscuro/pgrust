@@ -2199,7 +2199,7 @@ impl Inner {
 
     /// D3213: the heap its sources keep between statements (`Source::kept_bytes`).
     pub(crate) fn kept_bytes(&self) -> usize {
-        self.sources.iter().flatten().map(|s| s.kept_bytes()).sum()
+        self.sources.iter().flatten().map(|s| s.kept_bytes() + s.context_bytes()).sum()
     }
 
     /// D4554: what its sources' parks would give back now (`Source::park_bytes`).

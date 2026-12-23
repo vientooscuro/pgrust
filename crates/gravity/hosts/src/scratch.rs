@@ -71,6 +71,10 @@ impl NodeScratch {
         }
     }
 
+    pub fn held_bytes(&self) -> usize {
+        self.node.held_bytes() + self.exec.held_bytes() + self.bind.as_ref().map_or(0, Root::held_bytes)
+    }
+
     pub fn used(&self) -> usize {
         self.node.used() + self.exec.used() + self.bind.as_ref().map_or(0, Root::used)
     }
@@ -109,6 +113,19 @@ impl NodeScratch {
 #[cfg(test)]
 mod tests {
     use super::{small_roots, NodeScratch};
+
+    /// What a scratch says it holds is its contexts' blocks.
+    #[test]
+    fn a_scratch_counts_its_contexts_blocks() {
+        let mut s = NodeScratch::new("GravityScratchTest").with_bind();
+        for _ in 0..2 {
+            s.mcx().alloc_bytes(100).unwrap();
+            s.exec_mcx().alloc_bytes(100_000).unwrap();
+            let blocks = [&s.node, &s.exec, s.bind.as_ref().unwrap()].map(|r| r.mcx().context().stats().arena_footprint);
+            assert!(blocks[1] >= 100_000 && s.held_bytes() == blocks.iter().sum::<usize>(), "{blocks:?}");
+            s.reset_exec();
+        }
+    }
 
     /// Under `small_roots` a scratch that holds little holds a small first block, not a bump root's 8 KiB keeper; the
     /// guard puts the bump roots back.

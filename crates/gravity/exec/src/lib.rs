@@ -604,7 +604,8 @@ impl Backend {
             g.adopt_sets();
         }
         if self.weights[i].bytes == 0 {
-            let bytes = admit::kept::own_bytes(&served, &[]).min(u32::MAX as u64) as u32;
+            // measured where it was admitted; the parts' sizes for one that came another way (`admit::kept`), at least
+            let bytes = admit::kept::own_bytes(&served, &[]).max(served.memo.kept.get() as u64).min(u32::MAX as u64) as u32;
             self.weights[i].bytes = bytes;
             self.weight += bytes as u64;
         }

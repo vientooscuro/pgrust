@@ -274,6 +274,10 @@ impl TidSource {
 }
 
 impl Source for TidSource {
+    fn context_bytes(&self) -> usize {
+        self.scratch.held_bytes()
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         self.scratch.home_statement();
         self.bind_pg(snapshot_of(b)).map_err(crate::stash)

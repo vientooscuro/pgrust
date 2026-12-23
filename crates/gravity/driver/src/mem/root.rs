@@ -75,6 +75,10 @@ impl Root {
         self.0.reset();
     }
 
+    pub fn held_bytes(&self) -> usize {
+        self.0.held_bytes()
+    }
+
     /// Bytes the context holds now.
     pub fn used(&self) -> usize {
         self.0.used()
