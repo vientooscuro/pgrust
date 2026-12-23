@@ -187,6 +187,21 @@ pub fn NoteSharedStatement(event: SharedEvent) {
 
 use NoteSharedStatement as note;
 
+/// What published statements take, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharedStatementBytes {
+    pub budget: usize,
+    /// The entries of the store, and those of them sessions read now.
+    pub stored: usize,
+    pub read: usize,
+    /// Let go by the store, still read.
+    pub outlived: usize,
+}
+
+pub fn SharedStatementMemory() -> SharedStatementBytes {
+    store().map_or(SharedStatementBytes::default(), Store::memory)
+}
+
 /// Process-wide counts since the server started, by event name.
 pub fn SharedStatementStats() -> [(&'static str, u64); EVENTS] {
     core::array::from_fn(|i| (EVENT_NAMES[i], COUNTS[i].load(Ordering::Relaxed)))
@@ -213,7 +228,8 @@ pub(super) fn log_at_exit() {
         line.push_str(&format!(" {name}={n}"));
     }
     if let Some(store) = store() {
-        line.push_str(&format!(" store_bytes={}", store.bytes.load(Ordering::Relaxed)));
+        let m = store.memory();
+        line.push_str(&format!(" store_bytes={} read_bytes={} outlived_bytes={}", m.stored, m.read, m.outlived));
     }
     // The journal and its replay count for the process, not for this backend.
     let warm = warm_statements::stats();
@@ -564,8 +580,8 @@ fn join(h: CachedPlanSourceHandle, e: &Entry) {
 // The parsed and analyzed statement. Entries of one statement that differ
 // only in their arguments hold it together.
 struct SourcePart {
+    head: Arc<Head>,
     command_tag: CommandTag,
-    param_types: Box<[Oid]>,
     cursor_options: i32,
     fixed_result: bool,
     requires_snapshot: bool,
@@ -585,8 +601,44 @@ struct SourcePart {
     choice: Choice,
     raw: &'static RawStmt<'static>,
     queries: &'static [Query<'static>],
-    // Holds the two trees above. Taken only by the drop.
+    result_desc: Option<&'static TupleDescData<'static>>,
+    // Holds the trees and the descriptor above. Taken only by the drop.
     root: Option<SendRoot>,
+}
+
+// The part a session's source reads for as long as it lives, past the entry:
+// a portal keeps the text by reference while its statement is analyzed anew.
+struct Head {
+    sql: Box<str>,
+    param_types: Box<[Oid]>,
+}
+
+/// A source's hold on its text and parameter types.
+pub(super) struct HeadPin(core::mem::ManuallyDrop<Arc<Head>>);
+
+impl HeadPin {
+    fn of(e: &Entry) -> HeadPin {
+        HeadPin(core::mem::ManuallyDrop::new(e.source.head.clone()))
+    }
+
+    // Both for the source that keeps this pin beside the reference.
+    fn sql(&self) -> &'static str {
+        // SAFETY: the box is never replaced, and the pin holds it.
+        unsafe { &*(&*self.0.sql as *const str) }
+    }
+
+    fn param_types(&self) -> &'static [Oid] {
+        // SAFETY: as `sql`.
+        unsafe { &*(&*self.0.param_types as *const [Oid]) }
+    }
+}
+
+impl Drop for HeadPin {
+    fn drop(&mut self) {
+        let _home = home().enter();
+        // SAFETY: dropped once, here.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.0) };
+    }
 }
 
 /// What the executor's side worked out about a published plan, kept with the
@@ -649,7 +701,6 @@ fn lock(kept: &Mutex<Vec<PlanNote>>) -> std::sync::MutexGuard<'_, Vec<PlanNote>>
 struct Entry {
     hash: u64,
     env: Env,
-    sql: Box<str>,
     declared: Box<[Oid]>,
     binding: Box<[u8]>,
     source: Arc<SourcePart>,
@@ -665,9 +716,16 @@ struct Entry {
     adopted: AtomicBool,
     stmts: &'static [PlannedStmt<'static>],
     notes: PlanNotes,
+    // Its share of `OUTLIVED` once the store let it go.
+    outlived: AtomicUsize,
     // Holds the plan. Taken only by the drop.
     root: Option<SendRoot>,
 }
+
+// The bytes of entries the store let go while sessions still read them (a
+// lazy source or a plan read in place holds its entry): no more in the store's
+// count, and nobody's to evict.
+static OUTLIVED: AtomicUsize = AtomicUsize::new(0);
 
 // SAFETY: the trees are plain nodes allocated in `root` and reachable only
 // through this value. Nothing writes to them or allocates in the root after
@@ -692,6 +750,7 @@ impl Drop for SourcePart {
 
 impl Drop for Entry {
     fn drop(&mut self) {
+        OUTLIVED.fetch_sub(*self.outlived.get_mut(), Ordering::Relaxed);
         if let Some(root) = self.root.take() {
             // SAFETY: the plan is unreachable once the entry is gone.
             unsafe { root.free_arena() };
@@ -720,8 +779,12 @@ impl Entry {
         standing
     }
 
+    fn sql(&self) -> &str {
+        &self.source.head.sql
+    }
+
     fn same_statement(&self, env: &Env, sql: &str, declared: &[Oid]) -> bool {
-        *self.sql == *sql && *self.declared == *declared && self.env == *env
+        *self.sql() == *sql && *self.declared == *declared && self.env == *env
     }
 
     // Never copied entries go first, then the least recently used.
@@ -783,39 +846,52 @@ pub fn CachedPlanSharedSelect(h: CachedPlanSourceHandle) -> bool {
     with_source(h, |src| src.lazy.is_some())
 }
 
-/// Give the source its own raw parse tree and query list, the copies an
-/// adoption used to make at once. The single place a lazy source's trees
-/// come from; a no-op for every other source and on every later call. A
-/// source that is invalid by now, or whose entry is no longer current for
+/// Give the source its own raw parse tree, query list and lists of what they
+/// depend on, and let the entry go. The single place a lazy source stops
+/// reading its entry; a no-op for every other source and on every later call.
+/// A source that is invalid by now, or whose entry is no longer current for
 /// this backend, gets the raw tree only and is left invalid: its next use
 /// analyzes the statement again through the usual revalidation.
 pub(super) fn materialize(h: CachedPlanSourceHandle) -> PgResult<()> {
     let lazy = with_source(h, |src| {
-        src.lazy.clone().map(|shared| (shared, src.source_ctx, src.query_ctx, src.is_valid, src.raw_parse_tree.is_some()))
+        debug_assert!(src.lazy.is_none() || src.query_ctx.is_null());
+        src.lazy.clone().map(|shared| (shared, src.source_ctx, src.is_valid, src.raw_parse_tree.is_some()))
     });
-    let Some((shared, source_ctx, query_ctx, valid, has_raw)) = lazy else { return Ok(()) };
+    let Some((shared, mut source_ctx, valid, has_raw)) = lazy else { return Ok(()) };
     let e: &Entry = &shared.0;
+    if source_ctx.is_null() {
+        source_ctx = leak_ctx("CachedPlanSource");
+        ctx_ref(source_ctx).set_ident(Some(ident_prefix(e.sql())));
+        with_source(h, |src| src.source_ctx = source_ctx);
+    }
     if !has_raw {
         // Kept across a failure below: the next call copies only what is missing.
         let raw = copy_raw_stmt_in(ctx_mcx(source_ctx), e.source.raw)?;
         with_source(h, |src| src.raw_parse_tree = Some(raw));
     }
-    let released = if valid && !query_ctx.is_null() && matches!(e.standing(), Standing::Current) {
-        let m = ctx_mcx(query_ctx);
-        let mut queries: PgVec<'static, Query<'static>> = PgVec::new_in(m);
-        queries.try_reserve_exact(e.source.queries.len()).map_err(|_| m.oom(e.source.queries.len()))?;
-        for q in e.source.queries {
-            queries.push(copyfuncs::copy_query(m, q)?);
-        }
-        let query_list: &'static [Query<'static>] = mcx::vec_borrow_in(m, queries)?;
+    let released = if valid && matches!(e.standing(), Standing::Current) {
+        let query_ctx = copy_context("CachedPlanQuery", e.source.query_bytes);
+        let own = match copy_lists(e, ctx_mcx(query_ctx)) {
+            Ok(own) => own,
+            Err(err) => {
+                reclaim_ctx(query_ctx);
+                return Err(err);
+            }
+        };
         with_source(h, |src| {
-            src.query_list = query_list;
+            src.query_ctx = query_ctx;
+            src.query_list = own.queries;
+            src.planner_locks = Some(own.lists.planner_locks);
+            src.relation_oids = own.lists.relation_oids;
+            src.inval_items = own.lists.inval_items;
             src.lazy.take()
         })
     } else {
         with_cache(|pc| {
             let src = source_mut(pc, h);
             src.planner_locks = None;
+            src.relation_oids = &[];
+            src.inval_items = &[];
             let released = src.lazy.take();
             if let Some(gplan) = invalidate_source_entry(src) {
                 plan_mut(pc, gplan).is_valid = false;
@@ -871,6 +947,16 @@ impl Store {
         self.shards[(hash >> 48) as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    // `gone` is out of `group`: its bytes go from the store's count to
+    // `OUTLIVED` until the last session that reads it is done, which may be
+    // this reference's drop.
+    fn let_go(&self, gone: &SharedStatement, group: &[SharedStatement]) {
+        let bytes = gone.0.charge(group);
+        gone.0.outlived.store(bytes, Ordering::Relaxed);
+        OUTLIVED.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
     fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -914,7 +1000,7 @@ impl Store {
                     Standing::OtherView => note(SharedEvent::View),
                     Standing::Dead => {
                         let gone = group.swap_remove(i);
-                        self.bytes.fetch_sub(gone.0.charge(group), Ordering::Relaxed);
+                        self.let_go(&gone, group);
                         dead.push(gone);
                         note(SharedEvent::Dead);
                         continue;
@@ -930,6 +1016,22 @@ impl Store {
         // Freed outside the lock.
         drop(dead);
         found
+    }
+
+    fn memory(&self) -> SharedStatementBytes {
+        let mut read = 0;
+        for shard in &self.shards {
+            let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for group in shard.groups.values() {
+                read += group.iter().filter(|e| Arc::strong_count(&e.0) > 1).map(|e| e.0.bytes + e.0.source.bytes).sum::<usize>();
+            }
+        }
+        SharedStatementBytes {
+            budget: self.budget,
+            stored: self.bytes.load(Ordering::Relaxed),
+            read,
+            outlived: OUTLIVED.load(Ordering::Relaxed),
+        }
     }
 
     fn insert(&self, entry: Entry) -> SharedEvent {
@@ -952,7 +1054,7 @@ impl Store {
             let mut shard = self.shard(hash);
             let group = shard.groups.entry(hash).or_default();
             let twin = group.iter().any(|e| {
-                e.0.same_statement(&entry.env, &entry.sql, &entry.declared) && e.0.binding == entry.binding
+                e.0.same_statement(&entry.env, entry.sql(), &entry.declared) && e.0.binding == entry.binding
             });
             if twin {
                 drop(entry);
@@ -960,7 +1062,7 @@ impl Store {
             } else {
                 // Another session's first publication of the statement got in since `snapshot` looked for its part.
                 let same_part = |e: &&SharedStatement| {
-                    e.0.same_statement(&entry.env, &entry.sql, &entry.declared) && matches!(e.0.standing(), Standing::Current)
+                    e.0.same_statement(&entry.env, entry.sql(), &entry.declared) && matches!(e.0.standing(), Standing::Current)
                 };
                 if let Some(part) = group.iter().find(same_part).map(|e| e.0.source.clone()) {
                     unkept = Some(core::mem::replace(&mut entry.source, part));
@@ -971,7 +1073,7 @@ impl Store {
                 let same: Vec<usize> = (0..group.len())
                     .filter(|&i| {
                         group[i].0.binding.len() != 1
-                            && group[i].0.same_statement(&entry.env, &entry.sql, &entry.declared)
+                            && group[i].0.same_statement(&entry.env, entry.sql(), &entry.declared)
                     })
                     .collect();
                 // The new entry may hold a displaced one's source part: charge it first.
@@ -985,7 +1087,7 @@ impl Store {
                         .expect("a full group");
                     let gone = group.swap_remove(oldest);
                     group.push(entry);
-                    self.bytes.fetch_sub(gone.0.charge(group), Ordering::Relaxed);
+                    self.let_go(&gone, group);
                     displaced.push(gone);
                 } else {
                     group.push(entry);
@@ -999,7 +1101,7 @@ impl Store {
             drop(unkept);
         }
         if self.bytes.load(Ordering::Relaxed) > self.budget {
-            self.evict();
+            self.evict(outcome.as_ref().ok());
         }
         outcome
     }
@@ -1018,12 +1120,17 @@ impl Store {
     // Until the store fits its budget again: the entries no backend ever
     // copied go first, so a sweep of statements used once does not push out
     // the ones every new connection takes. Least recently used first in each.
-    fn evict(&self) {
+    // One a session reads stays: its going would free nothing. With nothing
+    // else left the entry just made goes, `held` its publisher's reference.
+    fn evict(&self, held: Option<&SharedStatement>) {
+        let read = |e: &SharedStatement| {
+            Arc::strong_count(&e.0) > 1 + usize::from(held.is_some_and(|h| Arc::ptr_eq(&h.0, &e.0)))
+        };
         let mut ages: Vec<((bool, u64), usize, u64, *const Entry)> = Vec::new();
         for (s, shard) in self.shards.iter().enumerate() {
             let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
             for (&hash, group) in &shard.groups {
-                for e in group {
+                for e in group.iter().filter(|e| !read(e)) {
                     ages.push((e.0.eviction_rank(), s, hash, Arc::as_ptr(&e.0)));
                 }
             }
@@ -1038,9 +1145,9 @@ impl Store {
                 let mut shard = self.shards[s].lock().unwrap_or_else(|e| e.into_inner());
                 let Some(group) = shard.groups.get_mut(&hash) else { continue };
                 // Compared by address only: the entry may be gone already.
-                let Some(i) = group.iter().position(|e| Arc::as_ptr(&e.0) == ptr) else { continue };
+                let Some(i) = group.iter().position(|e| Arc::as_ptr(&e.0) == ptr && !read(e)) else { continue };
                 let gone = group.swap_remove(i);
-                self.bytes.fetch_sub(gone.0.charge(group), Ordering::Relaxed);
+                self.let_go(&gone, group);
                 if group.is_empty() {
                     shard.groups.remove(&hash);
                 }
@@ -1169,6 +1276,7 @@ struct Picked {
     sql: &'static str,
     command_tag: CommandTag,
     param_types: &'static [Oid],
+    result_desc: Option<Rc<TupleDescData<'static>>>,
     cursor_options: i32,
     fixed_result: bool,
     requires_snapshot: bool,
@@ -1237,6 +1345,7 @@ fn pick(
             sql: src.query_string,
             command_tag: src.commandTag,
             param_types: src.param_types,
+            result_desc: src.result_desc.clone(),
             cursor_options: src.cursor_options,
             fixed_result: src.fixed_result,
             requires_snapshot: src.requires_snapshot,
@@ -1330,9 +1439,9 @@ fn fitted_root<T>(
     }
 }
 
-type SourceCopy = (&'static RawStmt<'static>, &'static [Query<'static>], usize);
+type SourceCopy = (&'static RawStmt<'static>, &'static [Query<'static>], Option<&'static TupleDescData<'static>>, usize);
 
-// The raw tree and the query list, and the bytes the raw tree took.
+// The raw tree, the query list and its row, and the bytes the raw tree took.
 fn copy_source_trees(m: Mcx<'static>, p: &Picked) -> PgResult<SourceCopy> {
     let before = ctx_used(m.context());
     let raw = copy_raw_stmt_in(m, p.raw)?;
@@ -1342,7 +1451,18 @@ fn copy_source_trees(m: Mcx<'static>, p: &Picked) -> PgResult<SourceCopy> {
     for q in p.queries {
         queries.push(copyfuncs::copy_query(m, q)?);
     }
-    Ok((raw, mcx::vec_borrow_in(m, queries)?, raw_bytes))
+    let result_desc = match &p.result_desc {
+        Some(desc) => {
+            let mut held: PgVec<'static, TupleDescData<'static>> = PgVec::new_in(m);
+            held.try_reserve_exact(1).map_err(|_| m.oom(1))?;
+            let mut desc = tupdesc::CreateTupleDescCopy(m, desc)?;
+            desc.tdtypmod = -1; // a record type's number is the publisher's own
+            held.push(desc);
+            Some(&held.leak()[0])
+        }
+        None => None,
+    };
+    Ok((raw, mcx::vec_borrow_in(m, queries)?, result_desc, raw_bytes))
 }
 
 fn copy_plan(m: Mcx<'static>, stmts: &[PlannedStmt<'static>]) -> PgResult<&'static [PlannedStmt<'static>]> {
@@ -1362,19 +1482,21 @@ fn new_source_part(p: &Picked, word: u32) -> PgResult<(SourcePart, [usize; 2])> 
             Ok(())
         })?;
     }
-    let (root, (raw, queries, raw_bytes), used) = fitted_root(|m| copy_source_trees(m, p))?;
+    let (root, (raw, queries, result_desc, raw_bytes), used) = fitted_root(|m| copy_source_trees(m, p))?;
     let bytes = root.allocated()
         + SendRoot::HEADER_BYTES as usize
         + core::mem::size_of::<SourcePart>()
         + core::mem::size_of::<Costs>()
+        + core::mem::size_of::<Head>()
+        + p.sql.len()
         + core::mem::size_of_val(p.param_types)
         + core::mem::size_of_val(p.relation_oids)
         + core::mem::size_of_val(p.inval_items)
         + core::mem::size_of_val(&locks[..]);
     let part = SourcePart {
+        head: Arc::new(Head { sql: p.sql.into(), param_types: p.param_types.into() }),
         word,
         command_tag: p.command_tag,
-        param_types: p.param_types.into(),
         cursor_options: p.cursor_options,
         fixed_result: p.fixed_result,
         requires_snapshot: p.requires_snapshot,
@@ -1388,6 +1510,7 @@ fn new_source_part(p: &Picked, word: u32) -> PgResult<(SourcePart, [usize; 2])> 
         choice: Choice::new(),
         raw,
         queries,
+        result_desc,
         root: Some(root),
     };
     Ok((part, [raw_bytes, used.saturating_sub(raw_bytes)]))
@@ -1473,7 +1596,6 @@ fn snapshot(
         None => (None, &[][..], 0),
     };
     let bytes = root.as_ref().map_or(0, |root| root.allocated() + SendRoot::HEADER_BYTES as usize)
-        + picked.sql.len()
         + picked.binding.len()
         + core::mem::size_of::<Entry>()
         + core::mem::size_of_val(&deps[..])
@@ -1484,7 +1606,6 @@ fn snapshot(
     Ok(Entry {
         hash,
         env: probe.env.clone(),
-        sql: picked.sql.into(),
         declared: declared.into(),
         binding: picked.binding.into_boxed_slice(),
         source,
@@ -1496,6 +1617,7 @@ fn snapshot(
         adopted: AtomicBool::new(false),
         stmts,
         notes: PlanNotes::default(),
+        outlived: AtomicUsize::new(0),
         root,
     })
 }
@@ -1824,50 +1946,57 @@ pub fn SharedStatementCandidates(
     found
 }
 
-// What an adopted source owns from its first moment. Its raw tree and its
-// query list stay the entry's until something reads them (`materialize`).
-struct SourceTrees {
-    query_string: &'static str,
-    query: QueryFacts,
-    result_desc: Option<Rc<TupleDescData<'static>>>,
-    param_types: &'static [Oid],
-}
-
-// The part that goes with one analysis: it lives in the query arena.
-struct QueryFacts {
+// What goes with one analysis beside its trees: the entry's own while the
+// source is lazy, the source's in its query arena after.
+struct Lists {
     planner_locks: &'static [(Oid, i32)],
     relation_oids: &'static [Oid],
     inval_items: &'static [(i32, u32)],
-    search_path: SearchPathMatcher<'static>,
 }
 
-fn copy_query_facts(e: &Entry, query_mcx: Mcx<'static>) -> PgResult<Option<QueryFacts>> {
-    let planner_locks = mcx::slice_borrow_in(query_mcx, &e.source.locks)?;
-    let relation_oids = mcx::slice_borrow_in(query_mcx, &e.source.relation_oids)?;
-    let inval_items = mcx::slice_borrow_in(query_mcx, &e.source.inval_items)?;
-    // This backend's own matcher: its generation is thread-local. The path
-    // it names must be the one the entry was analyzed under.
-    let search_path = catalog_namespace::GetSearchPathMatcher(query_mcx)?;
+impl Lists {
+    // For a source that holds `shared` in `lazy` while it holds these:
+    // `materialize` and `readopt` replace both together, and nothing reads
+    // them past the source.
+    fn of(shared: &SharedStatement) -> Lists {
+        // SAFETY: the boxes live in the entry's source part, never replaced,
+        // which the source's reference keeps.
+        let part: &'static SourcePart = unsafe { &*Arc::as_ptr(&shared.0.source) };
+        Lists { planner_locks: &part.locks, relation_oids: &part.relation_oids, inval_items: &part.inval_items }
+    }
+}
+
+struct OwnLists {
+    queries: &'static [Query<'static>],
+    lists: Lists,
+}
+
+fn copy_lists(e: &Entry, m: Mcx<'static>) -> PgResult<OwnLists> {
+    let mut queries: PgVec<'static, Query<'static>> = PgVec::new_in(m);
+    queries.try_reserve_exact(e.source.queries.len()).map_err(|_| m.oom(e.source.queries.len()))?;
+    for q in e.source.queries {
+        queries.push(copyfuncs::copy_query(m, q)?);
+    }
+    Ok(OwnLists {
+        queries: mcx::vec_borrow_in(m, queries)?,
+        lists: Lists {
+            planner_locks: mcx::slice_borrow_in(m, &e.source.locks)?,
+            relation_oids: mcx::slice_borrow_in(m, &e.source.relation_oids)?,
+            inval_items: mcx::slice_borrow_in(m, &e.source.inval_items)?,
+        },
+    })
+}
+
+// This backend's own matcher: its generation is thread-local. None when the
+// path it names is not the one the entry was analyzed under.
+fn matcher_of(e: &Entry) -> PgResult<Option<SearchPathMatcher<'static>>> {
+    let search_path = catalog_namespace::GetSearchPathMatcher(lazy_mcx())?;
     if search_path.addTemp || search_path.addCatalog != e.env.add_catalog
         || search_path.schemas[..] != e.env.schemas[..]
     {
         return Ok(None);
     }
-    Ok(Some(QueryFacts { planner_locks, relation_oids, inval_items, search_path }))
-}
-
-fn copy_source(
-    e: &Entry,
-    source_mcx: Mcx<'static>,
-    query_mcx: Mcx<'static>,
-) -> PgResult<Option<SourceTrees>> {
-    let sql = mcx::slice_borrow_in(source_mcx, e.sql.as_bytes())?;
-    let query_string: &'static str = core::str::from_utf8(sql).expect("query_string is UTF-8");
-    let Some(query) = copy_query_facts(e, query_mcx)? else { return Ok(None) };
-    // Built from the entry's list: the descriptor keeps nothing of it.
-    let result_desc = plan_cache_compute_result_desc(source_mcx, e.source.queries)?;
-    let param_types = mcx::slice_borrow_in(source_mcx, &e.source.param_types)?;
-    Ok(Some(SourceTrees { query_string, query, result_desc, param_types }))
+    Ok(Some(search_path))
 }
 
 // The invalidation callbacks walk the saved list only.
@@ -1950,24 +2079,18 @@ pub(super) fn readopt(h: CachedPlanSourceHandle) -> PgResult<bool> {
     let Some((probe, first)) = fits? else { return Ok(false) };
     let e: &Entry = &first.0;
 
-    let query_ctx = copy_context("CachedPlanQuery", e.source.query_bytes);
-    let facts = match copy_query_facts(e, ctx_mcx(query_ctx)) {
-        Ok(Some(facts)) => facts,
-        other => {
-            reclaim_ctx(query_ctx);
-            return other.map(|_| false);
-        }
-    };
+    let Some(search_path) = matcher_of(e)? else { return Ok(false) };
     ReleaseGenericPlan(h);
     let (old_ctx, old_lazy) = with_source(h, |src| {
-        let mut old_ctx = core::mem::replace(&mut src.query_ctx, query_ctx);
+        let mut old_ctx = core::mem::replace(&mut src.query_ctx, core::ptr::null_mut());
         // Dropped before its arena is.
-        src.search_path = Some(facts.search_path);
+        src.search_path = Some(search_path);
         src.rewrites += 1;
         src.query_list = &[];
-        src.planner_locks = Some(facts.planner_locks);
-        src.relation_oids = facts.relation_oids;
-        src.inval_items = facts.inval_items;
+        let lists = Lists::of(&first);
+        src.planner_locks = Some(lists.planner_locks);
+        src.relation_oids = lists.relation_oids;
+        src.inval_items = lists.inval_items;
         src.depends_on_rls = false;
         src.rewrite_role_id = miscinit::GetUserId();
         src.rewrite_row_security = guc_tables::backing::row_security();
@@ -1994,6 +2117,29 @@ pub(super) fn readopt(h: CachedPlanSourceHandle) -> PgResult<bool> {
     locked.map(|_| false)
 }
 
+// Sessions keep more of what the store let go than the store may hold (a
+// change of the catalog under many idle connections): this one stops adding.
+fn past_outlived() -> bool {
+    let kept = OUTLIVED.load(Ordering::Relaxed);
+    kept != 0 && store().is_some_and(|s| kept > s.budget)
+}
+
+// `h` and the session's sources whose entries are of no more use take what
+// they need of them, and let them go.
+#[cold]
+fn own_sources(h: CachedPlanSourceHandle) -> PgResult<()> {
+    let stale = with_cache(|pc| {
+        let saved = pc.saved_plan_list.clone();
+        saved.into_iter().filter(|&s| {
+            source_opt(pc, s).is_some_and(|src| !src.is_valid && src.lazy.is_some())
+        }).collect::<Vec<_>>()
+    });
+    for s in stale {
+        materialize(s)?;
+    }
+    materialize(h)
+}
+
 /// Build in this backend the complete, valid, unsaved source that Parse
 /// would have built for the statement (CreateCachedPlan + CompleteCachedPlan)
 /// without parsing or analyzing it. `moves` is the probe's view count from
@@ -2009,28 +2155,24 @@ pub fn AdoptCachedPlan(
         return Ok(None);
     }
     rearm_after_exit_teardown();
-    let source_ctx = leak_ctx("CachedPlanSource");
-    // Small until the query list is copied in, if it ever is.
-    let query_ctx = copy_context("CachedPlanQuery", e.source.query_bytes);
-    let trees = match copy_source(e, ctx_mcx(source_ctx), ctx_mcx(query_ctx)) {
-        Ok(Some(trees)) => trees,
-        // Whatever the copy held of the two arenas is dropped by now.
-        other => {
-            reclaim_ctx(query_ctx);
-            reclaim_ctx(source_ctx);
-            return other.map(|_| {
-                note(SharedEvent::Environment);
-                None
-            });
-        }
+    let Some(search_path) = matcher_of(e)? else {
+        note(SharedEvent::Environment);
+        return Ok(None);
     };
-    ctx_ref(source_ctx).set_ident(Some(ident_prefix(trees.query_string)));
+    let result_desc = match e.source.result_desc {
+        Some(desc) => Some(Rc::new(tupdesc::CreateTupleDescCopy(lazy_mcx(), desc)?)),
+        None => None,
+    };
+    // The entry's own text, types and lists: the source has no arena until it
+    // needs trees of its own (`materialize`).
+    let head = HeadPin::of(e);
+    let lists = Lists::of(shared);
     let h = register_source(CachedPlanSource {
         rung: None,
         handle_gen: 0,
-        query_string: trees.query_string,
+        query_string: head.sql(),
         commandTag: e.source.command_tag,
-        param_types: trees.param_types,
+        param_types: head.param_types(),
         cursor_options: e.source.cursor_options,
         fixed_result: e.source.fixed_result,
         requires_reval: true,
@@ -2041,11 +2183,11 @@ pub fn AdoptCachedPlan(
         reanalyze: None,
         post_rewrite: None,
         query_list: &[],
-        planner_locks: Some(trees.query.planner_locks),
-        relation_oids: trees.query.relation_oids,
-        inval_items: trees.query.inval_items,
-        search_path: Some(trees.query.search_path),
-        result_desc: trees.result_desc,
+        planner_locks: Some(lists.planner_locks),
+        relation_oids: lists.relation_oids,
+        inval_items: lists.inval_items,
+        search_path: Some(search_path),
+        result_desc,
         gplan: None,
         binding: None,
         depends_on_rls: false,
@@ -2059,6 +2201,7 @@ pub fn AdoptCachedPlan(
         dead: false,
         sized_query_ctx: true,
         lazy: Some(shared.clone()),
+        head: Some(head),
         share: None,
         share_word: 0,
         share_readopts: false,
@@ -2075,13 +2218,16 @@ pub fn AdoptCachedPlan(
         num_generic_plans: 0,
         generic_refusals: 0,
         num_custom_plans: 0,
-        source_ctx,
-        query_ctx,
+        source_ctx: core::ptr::null_mut(),
+        query_ctx: core::ptr::null_mut(),
         pending_query_ctxs: Vec::new(),
     });
     match verify(h, moves) {
         Ok(true) => {
             e.adopted.store(true, Ordering::Relaxed);
+            if past_outlived() {
+                own_sources(h)?;
+            }
             note(if e.env.of_function() { SharedEvent::FunctionSourceHit } else { SharedEvent::SourceHit });
             note_lazy(0);
             Ok(Some(h))
@@ -2131,7 +2277,8 @@ pub fn AdoptBoundPlan(
     let fits = with_source(h, |src| {
         src.is_saved && src.is_valid && !src.dead && !src.is_oneshot && src.gplan.is_none()
             && src.binding.is_none() && !src.depends_on_rls && src.pending_query_ctxs.is_empty()
-            && *src.query_string == *e.sql && *src.param_types == *e.source.param_types
+            && (core::ptr::eq(src.query_string, e.sql()) || *src.query_string == *e.sql())
+            && *src.param_types == *e.source.head.param_types
             && src.cursor_options == e.source.cursor_options && src.rewrite_role_id == user
             && src.search_path.as_ref().is_some_and(|m| {
                 m.generation == active_path && !m.addTemp && m.addCatalog == e.env.add_catalog
@@ -2314,6 +2461,10 @@ pub(super) mod test_support {
             }
         }
 
+        pub(crate) fn memory(&self) -> SharedStatementBytes {
+            self.0.memory()
+        }
+
         pub(crate) fn publish_source(
             &self,
             h: CachedPlanSourceHandle,
@@ -2330,7 +2481,7 @@ pub(super) mod test_support {
         /// two entries hold one source part, whose costs both sessions then count in.
         pub(crate) fn publish_race(&self, both: [(CachedPlanSourceHandle, CachedPlanHandle); 2], probe: &SharedProbe) -> bool {
             let entries = both.map(|(h, plan)| snapshot(&self.0, h, Some(plan), probe, &[], Some(0)).unwrap_or_else(|why| panic!("{why:?}")));
-            let (sql, declared) = (entries[0].sql.clone(), entries[0].declared.clone());
+            let (sql, declared) = (Box::<str>::from(entries[0].sql()), entries[0].declared.clone());
             for (entry, (h, _)) in entries.into_iter().zip(both) {
                 assert_eq!(self.0.insert_function(h, entry), SharedEvent::Published);
             }

@@ -2141,6 +2141,171 @@ fn lazy_source_invalidated_before_its_first_read_is_analyzed_again() {
     }
 }
 
+/// An adopted source reads its entry's text, types and lists in place and has no arena. Whole, it holds nothing of the
+/// entry but the text, which a portal may still name after the entry is gone.
+#[test]
+fn an_adopted_source_has_no_arena_until_it_leaves_its_entry() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let sql = "SELECT shared source in place";
+    let (h, plan, found) = published(&store, sql);
+    let keep = found[0].clone();
+    let (h2, h3) = (adopt_saved(&found), adopt_saved(&found));
+    let same = |a, b| {
+        let of = |h| with_source(h, |s| (s.relation_oids.as_ptr(), s.inval_items.as_ptr(), s.planner_locks.map(<[_]>::as_ptr)));
+        of(a) == of(b)
+    };
+    assert!(same(h2, h3) && core::ptr::eq(CachedPlanQueryString(h2), CachedPlanQueryString(h3)), "both read the entry's");
+    for s in [h2, h3] {
+        assert!(with_source(s, |s| s.source_ctx.is_null() && s.query_ctx.is_null() && s.relation_oids == [TEST_RELID]));
+        assert_eq!((CachedPlanQueryString(s), CachedPlanParamTypes(s)), (sql, &[INT4OID][..]));
+    }
+    let (ours, theirs) = (CachedPlanResultDesc(h2).unwrap(), CachedPlanResultDesc(h).unwrap());
+    assert!(tupdesc::equalRowTypes(&ours, &theirs) && ours.tdtypmod == -1);
+
+    let text = CachedPlanQueryString(h2);
+    assert_eq!(CachedPlanQueryList(h2).unwrap().len(), 1);
+    assert!(with_source(h2, |s| {
+        s.lazy.is_none() && !s.source_ctx.is_null() && !s.query_ctx.is_null() && s.relation_oids == [TEST_RELID]
+    }));
+    assert!(!same(h2, h3));
+    // An invalid one keeps its raw tree and no list: the callbacks have no more to match.
+    PlanCacheRelCallback(datum::Datum::from_oid(types_core::InvalidOid), TEST_RELID);
+    assert!(CachedPlanRawParseTree(h3).unwrap().is_some());
+    assert!(with_source(h3, |s| s.lazy.is_none() && !s.is_valid && s.relation_oids.is_empty() && s.query_ctx.is_null()));
+    drop(found);
+    drop(store);
+    assert_eq!(entry_plan(&keep).1, 1, "neither source holds the entry");
+    drop(keep);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+    assert_eq!((text, CachedPlanQueryString(h3), CachedPlanParamTypes(h3)), (sql, sql, &[INT4OID][..]));
+    DropCachedPlan(h2);
+    DropCachedPlan(h3);
+}
+
+/// An entry a session reads is counted, stays in a store past its budget, and once a catalog change takes it out counts
+/// as outlived until its last reader is done.
+#[test]
+fn entries_sessions_read_are_counted_and_never_evicted() {
+    let _serial = shared_setup();
+    let sql = |i: usize| format!("SELECT shared read {i}");
+    let publish = |store: &TestStore, i: usize| {
+        let h = shared_source(&sql(i));
+        let (plan, _) = bound(h, 1);
+        assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Published);
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    };
+    let measure = TestStore::new(64 << 20);
+    publish(&measure, 0);
+    let one = measure.bytes();
+    let outlived = measure.memory().outlived;
+    drop(measure);
+
+    let store = TestStore::new(one * 4 + one / 2);
+    let read = |i: usize| adopt_saved(&store.candidates(&open_probe(), &sql(i), &[INT4OID]));
+    let held = |i: usize| !store.candidates(&open_probe(), &sql(i), &[INT4OID]).is_empty();
+    publish(&store, 1);
+    let mut readers = vec![read(1)];
+    for i in 2..=9 {
+        publish(&store, i);
+    }
+    assert!(held(1) && !held(2) && !held(6) && held(9));
+    let m = store.memory();
+    assert_eq!((m.stored, m.read, m.outlived - outlived), (one * 4, one, 0));
+    readers.extend([7, 8, 9].map(read));
+    assert_eq!(store.memory().read, one * 4);
+    // No entry could go: the one just made does.
+    publish(&store, 10);
+    assert!(!held(10) && [1, 7, 8, 9].into_iter().all(held));
+    assert_eq!(store.memory().stored, one * 4);
+
+    // Dead entries leave the store at the next lookup, their readers keep them.
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    assert!(l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID)));
+    assert!(![1, 7, 8, 9].into_iter().any(held));
+    let m = store.memory();
+    assert_eq!((m.stored, m.read, m.outlived - outlived), (0, 0, one * 4));
+    assert_eq!(CachedPlanQueryString(readers[0]), sql(1));
+    // The use that finds a source out of date takes it off its entry, as the drop does.
+    assert!(CachedPlanQueryList(readers[0]).unwrap().is_empty());
+    assert_eq!(store.memory().outlived - outlived, one * 3);
+    readers.into_iter().for_each(DropCachedPlan);
+    assert_eq!(store.memory().outlived, outlived);
+}
+
+/// Publishers replace, kill and evict entries while other threads adopt them, read them and leave them. What it finds is a
+/// sanitizer's to say; the answers are the statements' own either way.
+#[test]
+fn entries_go_while_other_threads_read_them() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const STATEMENTS: usize = 10;
+    let _serial = shared_setup();
+    let sql = |i: usize| format!("SELECT shared race {i}");
+    let measure = TestStore::new(64 << 20);
+    let first = published(&measure, &sql(0));
+    let one = measure.bytes();
+    ReleaseCachedPlan(first.1);
+    DropCachedPlan(first.0);
+    drop((first.2, measure));
+
+    let store = std::sync::Arc::new(TestStore::new(one * 5));
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..3).map(|t| {
+        let (store, done) = (store.clone(), done.clone());
+        std::thread::spawn(move || {
+            install();
+            InitPlanCache().unwrap();
+            push_snapshot();
+            let mut kept: Vec<(CachedPlanSourceHandle, usize)> = Vec::new();
+            let mut adopted = 0;
+            for round in 0.. {
+                l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+                let (i, probe) = ((round * 7 + t) % STATEMENTS, open_probe());
+                let found = store.candidates(&probe, &sql(i), &[INT4OID]);
+                if let Some(h) = found.first().and_then(|f| AdoptCachedPlan(f, probe.moves()).unwrap()) {
+                    drop(found);
+                    SaveCachedPlan(h).unwrap();
+                    kept.push((h, i));
+                    adopted += 1;
+                }
+                if kept.len() > 4 || (done.load(Ordering::Relaxed) && !kept.is_empty()) {
+                    let (h, i) = kept.remove(0);
+                    assert!(with_source(h, |s| s.relation_oids == [TEST_RELID] || !s.is_valid));
+                    if round % 2 == 0 {
+                        // Its own copy, or the raw tree alone when the entry died.
+                        assert!(CachedPlanQueryList(h).unwrap().len() <= 1);
+                    }
+                    assert_eq!(CachedPlanQueryString(h), sql(i));
+                    DropCachedPlan(h);
+                } else if done.load(Ordering::Relaxed) {
+                    return adopted;
+                }
+            }
+            unreachable!()
+        })
+    }).collect();
+    for round in 0..400 {
+        if round % 50 == 49 {
+            l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+            l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+        }
+        let h = shared_source(&sql(round % STATEMENTS));
+        let (plan, _) = bound(h, 1);
+        let outcome = store.publish(h, plan, &open_probe(), &[INT4OID]);
+        assert!(matches!(outcome, SharedEvent::Published | SharedEvent::Duplicate), "{outcome:?}");
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+        if round % 8 == 0 {
+            std::thread::yield_now();
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    let adopted: usize = readers.into_iter().map(|r| r.join().unwrap()).sum();
+    assert!(adopted > 0);
+}
+
 // Statements of SQL function bodies (shared.rs). Their entries live in the
 // process's own store: every test names its own function.
 const BODY_OPTIONS: i32 = types_portal::CURSOR_OPT_PARALLEL_OK | types_portal::CURSOR_OPT_NO_SCROLL;

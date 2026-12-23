@@ -122,6 +122,9 @@ struct CachedPlanSource {
     // query list are still the published entry's. Every reader of either goes
     // through shared::materialize or shared::peek.
     lazy: Option<shared::SharedStatement>,
+    // Holds `query_string` and `param_types` of a source made from an entry, past `lazy`.
+    #[allow(dead_code)]
+    head: Option<shared::HeadPin>,
     // A statement of an SQL function's body, with what its analysis was made
     // under: a plan it needs may be a copy of a published one.
     share: Option<Box<shared::Env>>,
@@ -203,6 +206,8 @@ struct PlanCache {
     handle_gen: u32,
     // Those releases are C's abandoned refcounts: no-ops, never staleness.
     torn_down: bool,
+    // What a lazy source has of its own: its search path matcher and its row.
+    lazy_ctx: *mut MemoryContext,
 }
 
 thread_local! {
@@ -216,6 +221,7 @@ thread_local! {
             saved_plan_list: Vec::new(),
             handle_gen: 0,
             torn_down: false,
+            lazy_ctx: core::ptr::null_mut(),
         }))
     };
 }
@@ -255,6 +261,15 @@ fn plan_mut(pc: &mut PlanCache, h: CachedPlanHandle) -> &mut CachedPlan {
 
 fn with_plan<R>(h: CachedPlanHandle, f: impl FnOnce(&mut CachedPlan) -> R) -> R {
     with_cache(|pc| f(plan_mut(pc, h)))
+}
+
+fn lazy_mcx() -> Mcx<'static> {
+    let mut ctx = with_cache(|pc| pc.lazy_ctx);
+    if ctx.is_null() {
+        ctx = leak_ctx("CachedPlanLazy");
+        with_cache(|pc| pc.lazy_ctx = ctx);
+    }
+    ctx_mcx(ctx)
 }
 
 fn leak_ctx(name: &'static str) -> *mut MemoryContext {
@@ -467,6 +482,7 @@ fn ReleaseAllCachedPlansAtExit(_code: i32, _arg: usize) {
         pc.sources = Vec::new();
         pc.source_free = Vec::new();
         pc.saved_plan_list = Vec::new();
+        ctxs.push(core::mem::replace(&mut pc.lazy_ctx, core::ptr::null_mut()));
         pc.torn_down = true;
         ctxs
     });
@@ -647,6 +663,7 @@ fn create_cached_plan_flags(
         dead: false,
         sized_query_ctx: false,
         lazy: None,
+        head: None,
         share: None,
         share_word: 0,
         share_readopts: false,
@@ -787,13 +804,14 @@ pub fn CachedPlanIdleBytes(h: CachedPlanSourceHandle) -> Option<usize> {
         let src = source_mut(pc, h);
         if src.dead || !src.is_saved || !src.is_valid || src.is_oneshot
             || src.depends_on_rls || src.live_plans != 1 || !src.pending_query_ctxs.is_empty()
-            || src.source_ctx.is_null() || src.query_ctx.is_null()
+            || (src.lazy.is_none() && (src.source_ctx.is_null() || src.query_ctx.is_null()))
         {
             return None;
         }
         let gplan = src.gplan?;
-        let bytes = ctx_ref(src.source_ctx).subtree_used()
-            .checked_add(ctx_ref(src.query_ctx).subtree_used())?
+        let own = |ctx: *mut MemoryContext| if ctx.is_null() { 0 } else { ctx_ref(ctx).subtree_used() };
+        let bytes = own(src.source_ctx)
+            .checked_add(own(src.query_ctx))?
             .checked_add(src.binding.as_ref().map_or(0, Vec::capacity))?
             // The trees it would otherwise have copied: held alive by this source.
             .checked_add(src.lazy.as_ref().map_or(0, shared::SharedStatement::source_bytes))?;
