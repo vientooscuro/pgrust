@@ -271,8 +271,8 @@ fn try_lookup(h: CachedPlanSourceHandle, previous: Lookup) -> PgResult<Option<Ca
         let p = plan_mut(pc, trial);
         p.refcount += 1; // The caller's pin, released below on rejection.
         let shape = lookup(p, false);
-        // An inlined body's literal is read again by each plan PostgreSQL builds for these calls.
-        let same = !p.inlined_literal && shape.is_some_and(|q| q.path == previous.path && q.rows == previous.rows);
+        // Such a constant is computed again by each plan PostgreSQL builds for these calls.
+        let same = !p.own_constant && shape.is_some_and(|q| q.path == previous.path && q.rows == previous.rows);
         let cost = cached_plan_cost(p.stmt_list, false);
         let generic = shared::Generic::of(p);
         let s = source_mut(pc, h);
@@ -406,10 +406,10 @@ fn bound_plan(
 fn keep_bound(h: CachedPlanSourceHandle, plan: CachedPlanHandle, key: Vec<u8>, built: bool) {
     with_cache(|pc| {
         let p = plan_mut(pc, plan);
-        // A plan holding what an inlined body's literal read from the session
-        // now is not the plan of a later call with the same arguments: it is
-        // this call's custom plan and stays out of the slot.
-        let kept = !p.inlined_literal;
+        // A plan holding a constant of its own planning is not the plan of a
+        // later call with the same arguments: it is this call's custom plan
+        // and stays out of the slot.
+        let kept = !p.own_constant;
         p.refcount += 1 + i32::from(kept); // One for the new portal and one for the source.
         p.is_saved = true;
         let cost = cached_plan_cost(p.stmt_list, true);

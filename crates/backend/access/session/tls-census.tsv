@@ -1101,6 +1101,7 @@ backend/utils/error/elog/src/stack.rs	STATEMENT_SUPPRESSED	session
 backend/utils/fmgr/dfmgr/src/lib.rs	FILE_LIST	non-session
 backend/utils/fmgr/fmgr_core/src/lib.rs	CFUNC_HASH	non-session
 backend/utils/fmgr/fmgr_core/src/lib.rs	USER_CALLS_BARRED	non-session	a scoped guard count (UserCallsBarred), zero outside the replay's planning, and a running count of the folds it withheld
+backend/utils/fmgr/fmgr_core/src/lib.rs	USER_FOLD	non-session	one planning's mark that a user function was folded, reset by plancache begin_plan
 backend/utils/hash/dynahash/src/lib.rs	SEQ_SCANS	non-session
 backend/utils/init/init_small/src/globals.rs	$cell	session
 backend/utils/init/init_small/src/globals.rs	ABORT_PENDING	session
