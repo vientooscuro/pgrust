@@ -655,7 +655,7 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
     let (site, mut wplan) = (targets[0].site.clone(), targets[0].plan.clone());
     if let Some(f) = (cmd == Cmd::Insert).then(|| insert_calls(b, mt)).flatten().filter(|f| !f.acts_past_call) {
         wplan.defer = !returns_sys(mt);
-        wplan.apart = !f.may_write && insert_apart(b, mt, &targets[0]);
+        wplan.apart = !f.may_write && !f.insert_moves && insert_apart(b, mt, &targets[0], f.outlives_abort);
         wplan.batch = wplan.apart && wplan.defer && mt.withCheckOptionLists.is_nil();
     }
     open.push(Op::Write(WriteDesc { cmd, rti, site, plan: wplan, set, returning, on_conflict, epq: mt.epqParam, marks: &mt.rowMarks, merge, targets: targets.leak(), tableoid_col, checks: checks.leak(), route, leaves: leaves.leak(), leaves_known, old_new, mark_descs: mark_descs.leak(), copy_arms: copy_arms.leak(), members: c.set, old_cols: old_cols.leak() }));
@@ -673,14 +673,26 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
 /// no user code either, whose own calls the walk does not see), none of the table's own expressions, no scan of the table
 /// in its source or RETURNING. A scan would not see the rows, but it prunes the pages it reads, and the next row goes
 /// where that freed room. Another write of the statement, a row lock or a conflict arm reads it too.
-fn insert_apart<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>, target: &Target<'_>) -> bool {
+fn insert_apart<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>, target: &Target<'_>, outlives: bool) -> bool {
     let top = b.stmt.planTree.and_then(|n| n.as_modify_table()).is_some_and(|m| core::ptr::eq(m as *const ModifyTable<'_> as *const u8, mt as *const ModifyTable<'_> as *const u8));
     let alone = !b.stmt.subplans.iter().flatten().any(|r| r.as_modify_table().is_some());
     if !matches!(target.kind, TargetKind::Heap | TargetKind::Partitioned) || !top || !alone || mt.onConflictAction != 0 || !b.stmt.rowMarks.is_nil() || scans_target(b, target) {
         return false;
     }
     // a partitioned target's rows are its leaves', whose hosts read their own (hosts write.rs `run_batched`)
-    target.kind == TargetKind::Partitioned || crate::effects::own_exprs_apart(b.facts, b.arena, target.relid)
+    match target.kind {
+        TargetKind::Partitioned => !outlives,
+        _ => (!outlives || unique_by_sequence(mt, target)) && crate::effects::own_exprs_apart(b.facts, b.arena, target.relid, outlives),
+    }
+}
+
+/// A source that advances a sequence or the PRNG has advanced it for every row of a batch when one of them fails, and the
+/// next statement sees how far. So its rows go in together only when none fails there: each unique index of the target has
+/// a key column its own row's nextval fills (a serial's, an identity's), whose values do not repeat.
+fn unique_by_sequence(mt: &ModifyTable<'_>, target: &Target<'_>) -> bool {
+    let Some(src) = mt.plan.lefttree.and_then(|p| p.as_plan()) else { return false };
+    let filled = |a: i16| src.targetlist.iter().filter_map(|n| n.as_target_entry()).any(|te| te.resno == a && crate::catalog::casts::sequence_of(te.expr).is_some());
+    target.indexes.iter().filter(|i| i.unique || i.exclusion).all(|i| target.plan.indexes().iter().any(|p| p.index_oid == i.indexid && p.keys().iter().take(i.nkeys as usize).any(|&a| filled(a))))
 }
 
 /// A relation of the statement beside its target is the target, or may be one of its partitions.
@@ -707,7 +719,7 @@ fn insert_calls<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Option<crat
     let entries = |ls: &'p NodeList<'p>| ls.iter().filter_map(|l| l.as_list()).flat_map(|l| l.iter());
     let mut exprs: Vec<Node<'p>> = entries(&mt.returningLists).map(|e| e.as_target_entry().map_or(e, |te| te.expr)).collect(); // alloc: Cold
     exprs.extend(entries(&mt.withCheckOptionLists).map(|w| w.as_with_check_option().map_or(Some(w), |c| c.qual)).flatten()); // alloc: Cold
-    let mut all = crate::rerun::of_plan(b.stmt, b.facts, b.arena, src);
+    let mut all = crate::rerun::of_source(b.stmt, b.facts, b.arena, src);
     for &e in exprs.iter() {
         if all.acts_past_call {
             break;

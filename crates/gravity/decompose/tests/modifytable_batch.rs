@@ -19,6 +19,8 @@ mod harness;
 #[derive(Clone, Copy, PartialEq)]
 enum Exprs {
     Unread,
+    /// An operator class in SQL or PL.
+    Interpreted,
     None,
     Call(u32),
 }
@@ -79,15 +81,19 @@ impl Facts for Own<'_> {
         match funcid {
             VOLATILE_USER => user(Volatility::Volatile),
             STABLE_USER => user(Volatility::Stable),
+            3348 => user(Volatility::Stable),
             f => self.inner.func(f),
         }
     }
-    fn row_exprs(&self, _relid: u32, f: &mut dyn for<'n> FnMut(Node<'n>)) -> bool {
+    fn row_exprs(&self, _relid: u32, f: &mut dyn for<'n> FnMut(Node<'n>, bool)) -> bool {
         if let Exprs::Call(funcid) = self.exprs {
             let ctx = MemoryContext::new("row_exprs");
-            f(Node::mk(ctx.mcx(), FuncExpr { funcid, funcresulttype: 16, ..Default::default() }).unwrap());
+            f(Node::mk(ctx.mcx(), FuncExpr { funcid, funcresulttype: 16, ..Default::default() }).unwrap(), false);
         }
         self.exprs != Exprs::Unread
+    }
+    fn keys_compiled(&self, _relid: u32) -> bool {
+        self.exprs != Exprs::Interpreted
     }
 }
 
@@ -118,6 +124,9 @@ fn an_insert_of_many_rows_is_batched_when_its_tables_own_expressions_are_read() 
 fn a_check_or_index_expression_that_may_read_the_table_keeps_the_rows_one_by_one() {
     assert_eq!(plan_of(SELECT.0, SELECT.1, Exprs::Call(VOLATILE_USER)), (true, false));
     assert_eq!(plan_of(SELECT.0, SELECT.1, Exprs::Call(STABLE_USER)), (true, false), "a user function's own calls are not seen");
+    assert_eq!(plan_of(SELECT.0, SELECT.1, Exprs::Interpreted), (true, false));
+    // pg_current_xact_id_if_assigned: NULL until a row went in
+    assert_eq!(plan_of(SELECT.0, SELECT.1, Exprs::Call(3348)), (true, false));
 }
 
 #[test]

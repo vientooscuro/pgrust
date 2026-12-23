@@ -97,6 +97,16 @@ pub struct RouteHost {
     /// before the next leaf's first row, so the rows, their index entries and their events keep the statement's order.
     batch: bool,
     run: Option<(usize, u32)>,
+    /// How many partition keys `routes_apart` was asked for, and its answer for all of them.
+    keys: (usize, bool),
+}
+
+/// Routing by key `k` runs no code that may read a table (decompose `effects::own`): its comparisons are compiled, its
+/// expressions quiet.
+fn routes_apart(mcx: Mcx<'static>, k: &execpartition::PartitionKeyData) -> bool {
+    let compared = (0..k.partnatts as usize).all(|i| crate::facts::compiled(k.partsupfunc[i].borrow().fn_oid) && crate::facts::compiled_key(mcx, k.partopfamily[i], k.partopcintype[i], k.parttypid[i]));
+    let facts = crate::facts::RelcacheFacts::new(mcx);
+    compared && (k.partexprs.is_nil() || gravity_program::Arena::try_new(1 << 14).is_some_and(|a| k.partexprs.iter().all(|n| gravity_decompose::effects::expr_apart(&facts, a.handle(), n))))
 }
 
 /// The rows of a run that go in one by one first: rows spread over the leaves never fill a batch.
@@ -106,7 +116,7 @@ impl RouteHost {
     pub fn new(plan: &WritePlan) -> RouteHost {
         let scratch = NodeScratch::new("GravityRouteHost");
         let sm = scratch.mcx();
-        RouteHost { root: plan.route.as_ref().map_or(plan.target_rel, |r| r.root), cmd: plan.cmd, merge: MergeOps::NONE, conflict: plan.conflict, arbiters: plan.arbiters.to_vec(), conflict_leaf: None, last_leaf: None, sys: (plan.sys, plan.sys_header), ins: false, old: plan.old, sys_old: plan.sys_old, modified: None, checks: None, checks_of: plan.checks_of, routing: None, own: None, stmt: None, hosts: Vec::new(), cid: 0, snapshot: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, conv_values: mcx::PgVec::new_in(sm), conv_nulls: mcx::PgVec::new_in(sm), scratch, defer: plan.defer, batch: plan.batch, run: None } // alloc: Node
+        RouteHost { root: plan.route.as_ref().map_or(plan.target_rel, |r| r.root), cmd: plan.cmd, merge: MergeOps::NONE, conflict: plan.conflict, arbiters: plan.arbiters.to_vec(), conflict_leaf: None, last_leaf: None, sys: (plan.sys, plan.sys_header), ins: false, old: plan.old, sys_old: plan.sys_old, modified: None, checks: None, checks_of: plan.checks_of, routing: None, own: None, stmt: None, hosts: Vec::new(), cid: 0, snapshot: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, conv_values: mcx::PgVec::new_in(sm), conv_nulls: mcx::PgVec::new_in(sm), scratch, defer: plan.defer, batch: plan.batch, run: None, keys: (0, false) } // alloc: Node
     }
 
     pub fn with_modified(mut self, cols: Option<ModifiedCols>) -> RouteHost {
@@ -202,6 +212,7 @@ impl RouteHost {
         }
         self.stmt = None;
         self.run = None;
+        self.keys = (0, false);
         if let Some(r) = self.routing.take() {
             drop(r.router);
             drop(r.slot);
@@ -223,7 +234,7 @@ impl RouteHost {
         if self.own.is_some() {
             return self.write_own(op, pos, values, isnull);
         }
-        let RouteHost { routing, hosts, modified, checks, checks_of, cid, snapshot, words, conv_values, conv_nulls, arbiters, conflict, conflict_leaf, last_leaf, stmt, sys, old, sys_old, defer, batch, run, .. } = self;
+        let RouteHost { routing, hosts, modified, checks, checks_of, cid, snapshot, words, conv_values, conv_nulls, arbiters, conflict, conflict_leaf, last_leaf, stmt, sys, old, sys_old, defer, batch, run, keys, .. } = self;
         let r = routing.as_mut().expect("gravity: write on an unbound route host");
         *last_leaf = None;
         if op != WriteOp::Insert {
@@ -262,7 +273,12 @@ impl RouteHost {
                 Some(&both)
             }
         };
-        let idx = r.router.find_partition(&mut r.slot, exec, &mut r.pdir, cols)?;
+        // the rows held go in before another partition's lock is waited for, as PostgreSQL's did before this row was routed
+        let mut settle = || match run.and_then(|(leaf, _)| hosts[leaf].as_mut()) {
+            Some(h) => h.settle_pg(),
+            None => Ok(()),
+        };
+        let idx = r.router.find_partition_after(&mut r.slot, exec, &mut r.pdir, cols, &mut settle)?;
         exectuples::exec_clear_tuple(&mut r.slot, mcx);
         if hosts.len() <= idx {
             hosts.resize_with(idx + 1, || None); // alloc: Node
@@ -298,7 +314,11 @@ impl RouteHost {
                 None => 1,
             };
             *run = Some((idx, len));
-            hosts[idx].as_mut().expect("just built").run_batched(len > RUN);
+            // a partitioned table opened since brings its own key
+            if len > RUN && keys.0 != r.router.keys().len() {
+                *keys = (r.router.keys().len(), r.router.keys().all(|k| routes_apart(exec, k)));
+            }
+            hosts[idx].as_mut().expect("just built").run_batched(len > RUN && keys.1);
         }
         let host = hosts[idx].as_mut().expect("just built");
         *last_leaf = Some(idx);

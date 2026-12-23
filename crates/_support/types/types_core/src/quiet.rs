@@ -996,6 +996,31 @@ pub fn call_local_state(funcid: u32) -> bool {
     has(&CALL_LOCAL_STATE, funcid)
 }
 
+/// The STABLE builtins of PostgreSQL 18.6 whose answer an INSERT moves as its rows go in: the transaction's xid once a row
+/// assigned it (pg_current_xact_id_if_assigned 3348, txid_current_if_assigned 5060), what the statistics views read
+/// (pg_stat_*: a backend's xid and wait, the counters under stats_fetch_consistency = none), a slot's position
+/// (pg_get_replication_slots). Those that read a relation's size, the locks or a sequence are VOLATILE.
+pub const INSERT_MOVES: [u32; 106] = [
+    1136, 1391, 1392, 1393, 1928, 1929, 1930, 1931, 1932, 1933, 1934, 1935, 1936, 1937, 1938, 1939,
+    1940, 1941, 1942, 1943, 1944, 1945, 1972, 2022, 2094, 2306, 2758, 2759, 2760, 2761, 2762, 2769,
+    2770, 2771, 2772, 2773, 2781, 2782, 2783, 2784, 2788, 2844, 2845, 2853, 2857, 2859, 2878, 2879,
+    2978, 2979, 2980, 3054, 3055, 3056, 3057, 3065, 3066, 3067, 3068, 3069, 3070, 3074, 3075, 3099,
+    3150, 3151, 3152, 3160, 3161, 3177, 3195, 3317, 3318, 3348, 3426, 3428, 3781, 3788, 5053, 5060,
+    6107, 6118, 6169, 6185, 6186, 6187, 6188, 6189, 6190, 6191, 6217, 6231, 6309, 6310, 6314, 6327,
+    6328, 6329, 6355, 6356, 6358, 6359, 6360, 6361, 6366, 6377,
+];
+
+/// Builtin `funcid` is an `INSERT_MOVES` row.
+pub fn insert_moves(funcid: u32) -> bool {
+    INSERT_MOVES.binary_search(&funcid).is_ok()
+}
+
+/// Builtin `funcid` advances state that a failed statement leaves advanced: a sequence, the session's PRNG
+/// (`CALL_LOCAL_ACT` but the clock and pg_strong_random).
+pub fn outlives_abort(funcid: u32) -> bool {
+    matches!(funcid, 1574 | 1598 | 6339 | 6340 | 6341 | 6212)
+}
+
 /// Reads that raise on no input over a true array (an array a stored column or an array constructor holds): a missing
 /// dimension answers NULL. Moved from decompose catalog `array_bound` (read under `Scope::fetch`).
 pub const ARRAY_BOUND: [Fact; 2] = [

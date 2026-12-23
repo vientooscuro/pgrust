@@ -164,8 +164,9 @@ pub struct WriteHost {
     /// A routed leaf's answer (`run_batched`), asked at the first run of rows long enough.
     leaf_batches: Option<bool>,
     /// The insert state the rows that go in one by one share from the second on (`pins`): their target page stays pinned
-    /// from row to row. Only while nothing reads the table between two of them (`WritePlan.apart`): a reader prunes the page
-    /// if nobody else pins it.
+    /// from row to row. Only while nothing reads the table between two of them (`WritePlan.apart`: a reader prunes the page
+    /// if nobody else pins it) and no index insertion waits for another transaction: VACUUM FREEZE waits for the last pin,
+    /// and the deadlock detector does not see whose it is.
     bulk: Option<tableam_vocab::BulkInsertStateData>,
     pins: bool,
     /// This execution's rows take the short road (`plain_rows`).
@@ -599,8 +600,15 @@ impl WriteHost {
             && !self.triggers.as_ref().is_some_and(|t| t.before.is_some())
     }
 
+    fn unpin(&mut self) {
+        if let Some(b) = self.bulk.as_mut() {
+            b.current_buf = None;
+        }
+    }
+
     /// The rows held back go in (write_batch.rs).
     fn flush(&mut self, heap: &Relation<'static>) -> PgResult<()> {
+        self.unpin();
         match self.batch.as_mut() {
             Some(b) => b.flush(heap, self.cid, &mut self.maint, self.triggers.as_mut(), self.root.as_ref()),
             None => Ok(()),
@@ -626,7 +634,7 @@ impl WriteHost {
         if on && self.leaf_batches.is_none() {
             let heap = self.heap.as_ref().expect("gravity: a run on an unbound writer");
             // the arena holds the walk's lists over one table's expressions
-            let apart = |arena: gravity_program::Arena| gravity_decompose::effects::own_exprs_apart(&crate::facts::RelcacheFacts::new(self.scratch.exec_mcx()), arena.handle(), heap.rd_id);
+            let apart = |arena: gravity_program::Arena| gravity_decompose::effects::own_exprs_apart(&crate::facts::RelcacheFacts::new(self.scratch.exec_mcx()), arena.handle(), heap.rd_id, false);
             self.leaf_batches = Some(self.batch_rows(heap) && gravity_program::Arena::try_new(1 << 16).is_some_and(apart));
         }
         self.batching = on && self.leaf_batches == Some(true);
@@ -1083,7 +1091,7 @@ impl WriteHost {
             let mut tup = heaptuple::heap_form_tuple(mcx, &heap.rd_att, &self.values[..n], &self.nulls[..n])?;
             let bulk = if self.pins { Some(self.bulk.get_or_insert_with(heapam::hio::GetRowInsertState)) } else { None };
             heapam::heap_insert(heap, tup.as_tuple_mut(), self.cid, if bulk.is_some() { tableam_vocab::TABLE_INSERT_ROW_PLACEMENT } else { 0 }, bulk)?;
-            self.pins = apart && self.recipe.apart && !(self.routed || self.moved_in) && !self.triggers.as_ref().is_some_and(|t| t.before.is_some());
+            self.pins = apart && !self.maint.may_wait() && self.recipe.apart && !(self.routed || self.moved_in) && !self.triggers.as_ref().is_some_and(|t| t.before.is_some());
             self.sys.from_tuple(tup.as_tuple(), heap.rd_id);
             tup.as_tuple().t_self
         } else {
@@ -1760,9 +1768,7 @@ impl Writer for WriteHost {
     }
 
     fn settle(&mut self, failed: Option<&gravity_driver::Error>) -> Result<()> {
-        if let Some(b) = self.bulk.as_mut() {
-            b.current_buf = None;
-        }
+        self.unpin();
         let Some(b) = self.batch.as_ref() else { return Ok(()) };
         let Some(e) = failed else { return self.settle_pg().map_err(crate::stash) };
         if b.is_empty() {

@@ -1,4 +1,4 @@
-Parsed test spec with 2 sessions
+Parsed test spec with 3 sessions
 
 starting permutation: ab ains b1 ac bcnt
 step ab: BEGIN;
@@ -238,3 +238,22 @@ step ac: COMMIT;
 step bfar: INSERT INTO ib SELECT g + 5000, 'b' FROM ib_src;
 ERROR:  could not serialize access due to read/write dependencies among transactions
 step bc: COMMIT;
+
+starting permutation: bb b1 actid vac ban bc
+step bb: BEGIN;
+step b1: INSERT INTO ib VALUES (150, 'b');
+step actid: INSERT INTO ib SELECT g, 'a' FROM ib_src WHERE g BETWEEN 140 AND 160 ORDER BY g RETURNING ctid IS NOT NULL AND k < 0 AS x; <waiting ...>
+step vac: VACUUM (FREEZE) ib;
+step ban: ANALYZE ib;
+step bc: COMMIT;
+step actid: <... completed>
+ERROR:  duplicate key value violates unique constraint "ib_pkey"
+
+starting permutation: bb bp apart block bc
+step bb: BEGIN;
+step bp: INSERT INTO ibp VALUES (89, 'b');
+step apart: INSERT INTO ibp SELECT CASE WHEN g < 90 THEN g ELSE g + 20 END, 'a' FROM ib_src WHERE g <= 95 ORDER BY g; <waiting ...>
+step block: LOCK TABLE ibp2 IN ACCESS EXCLUSIVE MODE;
+step bc: COMMIT;
+step apart: <... completed>
+ERROR:  duplicate key value violates unique constraint "ibp1_pkey"

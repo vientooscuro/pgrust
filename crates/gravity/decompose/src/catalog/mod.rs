@@ -872,8 +872,14 @@ pub trait Facts {
     }
     /// The expressions a row inserted into relation `relid` runs outside the statement's plan, each handed to `f` planned:
     /// the enforced CHECKs, the generated columns, the indexes' expression keys and predicates, the WHEN of its AFTER ROW
-    /// INSERT triggers. False when the facts cannot read them all (the default).
-    fn row_exprs(&self, _relid: u32, _f: &mut dyn for<'n> FnMut(Node<'n>)) -> bool {
+    /// INSERT triggers; `true` with one that runs after the row went into the heap (an index's, a trigger's). False when the
+    /// facts cannot read them all (the default).
+    fn row_exprs(&self, _relid: u32, _f: &mut dyn for<'n> FnMut(Node<'n>, bool)) -> bool {
+        false
+    }
+    /// The operator classes of relation `relid`'s indexes compare in compiled code (internal or C, an extension's too), over
+    /// types that lead to no user type's comparison. False when one is SQL or PL code, or unread (the default).
+    fn keys_compiled(&self, _relid: u32) -> bool {
         false
     }
     /// A range type's subtype (`pg_range.rngsubtype`, C `get_range_subtype`): none for a type that is no range, or a

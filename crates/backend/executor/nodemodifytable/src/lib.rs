@@ -531,7 +531,12 @@ fn exec_constraints_impl<'mcx, const ROW: bool>(
 
 /// A stored expression as ExecPrepareExpr plans it.
 pub fn planned_expression<'mcx>(mcx: mcx::Mcx<'mcx>, src: &str) -> PgResult<types_nodes::Node<'mcx>> {
-    let node = clauses::eval_const_expressions(mcx, readfuncs::stringToNode(mcx, src)?)?;
+    planned_node(mcx, readfuncs::stringToNode(mcx, src)?)
+}
+
+/// `planned_expression` of a node the relcache holds.
+pub fn planned_node<'mcx>(mcx: mcx::Mcx<'mcx>, node: types_nodes::Node<'mcx>) -> PgResult<types_nodes::Node<'mcx>> {
+    let node = clauses::eval_const_expressions(mcx, node)?;
     nodes_core::fix_opfuncids(node)?;
     Ok(node)
 }
