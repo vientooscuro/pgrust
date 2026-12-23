@@ -72,6 +72,9 @@ pub(crate) fn build_instead(
     params: ParamListHandle,
     queryEnv: QueryEnvHandle,
 ) -> PgResult<Option<CachedPlanHandle>> {
+    if !CachedPlanSourceLives(h) {
+        return Ok(None);
+    }
     let rewrites = with_source(h, |src| src.rewrites);
     let role = miscinit::GetUserId();
     // A function body the planner inlines is rewritten for the role planning.
@@ -102,7 +105,7 @@ pub fn GetAdmittedPlan(
     refused: CachedPlanHandle,
     admit: &mut dyn FnMut(CachedPlanHandle, &'static PlannedStmt<'static>) -> PgResult<bool>,
 ) -> PgResult<Option<CachedPlanHandle>> {
-    if !source_lives(h) {
+    if !CachedPlanSourceLives(h) {
         return Ok(None);
     }
     let generic = !refused.is_null() && CachedPlanIsSourceGeneric(refused);

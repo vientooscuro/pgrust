@@ -305,7 +305,8 @@ fn run_replanned(
     }
     let mut held = Held(None, None);
     let source = if !cplan.is_null() {
-        plancache::CachedPlanSourceOf(cplan)
+        let Some(source) = plancache::CachedPlanLiveSource(cplan) else { return Err(error) };
+        source
     } else if gravity_entry_seams::replan_source::is_installed() && params == ParamListHandle::NULL && query_env == QueryEnvHandle::NULL {
         let s = plancache::CachedPlanSourceHandle(gravity_entry_seams::replan_source::call(source_text, plan.stmt_location, plan.stmt_len)?);
         if s.0 == 0 {
@@ -520,7 +521,7 @@ fn start_other_plan(
         let source = match statement {
             _ if !cplan.is_null() => plancache::CachedPlanLiveSource(cplan),
             Some(make) if query_env == QueryEnvHandle::NULL => {
-                own = make()?;
+                own = make()?.filter(|&s| plancache::CachedPlanSourceLives(s));
                 own
             }
             _ => None,

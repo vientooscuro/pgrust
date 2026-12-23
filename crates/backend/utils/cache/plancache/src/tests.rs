@@ -321,12 +321,44 @@ fn a_dropped_source_offers_no_other_plan() {
     assert_eq!(CachedPlanLiveSource(plan), Some(h));
     DropCachedPlan(h);
     assert_eq!(CachedPlanLiveSource(plan), None, "the pinned plan outlives its source");
+    assert!(with_cache(|pc| source_mut(pc, h).dead), "tombstoned, its handle still the slot's");
+    let calls = PLANNER_CALLS.with(Cell::get);
     for dead in [h, CachedPlanSourceHandle(0)] {
         assert!(!CachedPlanSourceIsValid(dead));
+        assert!(GetAlternativePlan(dead, plan, ParamListHandle::NULL, None, &[]).unwrap().is_none());
         let found = GetAdmittedPlan(dead, ParamListHandle::NULL, QueryEnvHandle::NULL, plan, &mut |_, _| panic!("a plan of a dropped source"));
         assert!(found.unwrap().is_none());
     }
+    assert_eq!(PLANNER_CALLS.with(Cell::get), calls, "nothing planned");
     ReleaseCachedPlan(plan);
+    assert!(!CachedPlanSourceLives(h), "the last pin frees the slot");
+}
+
+#[test]
+fn a_source_dropped_while_its_other_plans_are_tried_harms_none_of_them() {
+    install();
+    push_snapshot();
+    for admitted in [true, false] {
+        let h = make_saved_source(true);
+        let refused = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+        let mut asked = 0;
+        let found = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, &mut |_, _| {
+            asked += 1;
+            if asked == 1 {
+                DropCachedPlan(h);
+            }
+            Ok(admitted)
+        })
+        .unwrap();
+        assert_eq!((found.is_some(), CachedPlanSourceLives(h)), (admitted, false));
+        if let Some(plan) = found {
+            assert_eq!(CachedPlanStmtList(plan).len(), 1);
+            ReleaseCachedPlan(plan);
+        }
+        ReleaseCachedPlan(refused);
+        let (idx, _) = decode(h.0);
+        with_cache(|pc| assert!(pc.sources[idx].is_none(), "every pin is given back"));
+    }
 }
 
 #[test]
