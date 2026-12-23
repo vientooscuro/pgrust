@@ -104,6 +104,26 @@ fn a_take_after_two_puts_of_one_key_gets_the_newer_then_the_older() {
     assert_eq!(park.len(), 1);
 }
 
+/// A session of many small statements: past its newest few the park holds no more than `session_nodes_bytes`, the least
+/// recently parked gone first.
+#[test]
+fn many_small_nodes_stay_within_a_sessions_bytes() {
+    use mempolicy::consts::{get, K};
+    let (probe, _) = node();
+    let b = probe.bytes();
+    probe.teardown();
+    let fit = (get(K::SessionNodesBytes) as usize / b).max(mempolicy::keep::SESSION_NEWEST);
+    let puts = fit + 5;
+    let mut park = Park::with_bytes(puts, usize::MAX);
+    let content = Arc::new(p_rows(64)).key;
+    for k in 0..puts {
+        park.put(key(k as u64), node().0);
+        assert_eq!(park.len(), (k + 1).min(fit), "put {k}");
+    }
+    assert_eq!((park.evictions(), park.bytes()), (5, fit * b));
+    assert!(park.take(key(4), content).is_none() && park.take(key(5), content).is_some());
+}
+
 #[test]
 fn the_byte_cap_evicts_older_entries_and_keeps_the_one_just_parked() {
     let (probe, _) = node();

@@ -82,7 +82,29 @@ pub(super) fn applies(pstmt: &'static PlannedStmt<'static>, params: ParamListHan
     !super::is_instrumented() && !super::is_publishing() && !gravity_decompose::effects::denying() && !crate::inputs::knobs::seam::facts_on()
         && !(!params.is_null() && types_portal::params::defers_to_evaluation(params))
         && !super::entry::partial_reader(pstmt)
+        && !small(pstmt)
         && front_tier::open(false)
+}
+
+/// One node, or one over another, and no subplan. The walk over so few costs less than a look at the note: one more piece
+/// of shared memory a session's first execution reads before it is in this processor's cache.
+fn small(pstmt: &PlannedStmt<'_>) -> bool {
+    let leaf = |n| matches!(inputs(n), Some((None, None)));
+    pstmt.subplans.len() == 0 && match pstmt.planTree.and_then(inputs) {
+        Some((None, None)) => true,
+        Some((Some(under), None)) => leaf(under),
+        _ => false,
+    }
+}
+
+fn inputs<'m>(n: Node<'m>) -> Option<(Option<Node<'m>>, Option<Node<'m>>)> {
+    n.as_plan().filter(|_| !holds_plans(n)).map(|p| (p.lefttree, p.righttree))
+}
+
+/// A node whose inputs are no `lefttree` / `righttree`.
+fn holds_plans(n: Node<'_>) -> bool {
+    use types_nodes::NodeTag::*;
+    matches!(n.node_tag(), T_Append | T_MergeAppend | T_SubqueryScan | T_BitmapAnd | T_BitmapOr | T_CustomScan | T_ForeignScan | T_ModifyTable)
 }
 
 /// The admission of `pstmt` from its plan's notes into `out`; false, with `out` empty: none serves it.
@@ -245,6 +267,27 @@ mod tests {
         assert!(n.serves(&HERE).is_some());
         drop(w);
         assert!(n.serves(&HERE).is_none(), "the tier let the program go");
+    }
+
+    /// A plan of one or two nodes takes and leaves no note; a third node, a second input, a node with its inputs in a list of
+    /// its own or a subplan makes the note worth the look.
+    #[test]
+    fn a_plan_of_one_or_two_nodes_has_no_note() {
+        use types_nodes::plannodes::{Append, NestLoop, Plan, SeqScan, Sort};
+        let ctx = mcx::MemoryContext::new("small plans");
+        let m = ctx.mcx();
+        let scan = || Node::mk(m, SeqScan::default()).unwrap();
+        fn over<'m>(m: Mcx<'m>, under: Node<'m>) -> Node<'m> {
+            Node::mk(m, Sort { plan: Plan { lefttree: Some(under), ..Default::default() }, ..Default::default() }).unwrap()
+        }
+        let sort = |under| over(m, under);
+        let of = |n| small(&PlannedStmt { planTree: Some(n), ..Default::default() });
+        assert!(of(scan()) && of(sort(scan())));
+        assert!(!of(sort(sort(scan()))));
+        let join = NestLoop { join: types_nodes::plannodes::Join { plan: Plan { lefttree: Some(scan()), righttree: Some(scan()), ..Default::default() }, ..Default::default() }, ..Default::default() };
+        assert!(!of(Node::mk(m, join).unwrap()));
+        assert!(!of(Node::mk(m, Append::default()).unwrap()) && !of(sort(Node::mk(m, Append::default()).unwrap())));
+        assert!(!small(&PlannedStmt::default()), "no plan, no note either way");
     }
 
     /// A transaction with DDL of its own admits by the whole walk (`applies`).

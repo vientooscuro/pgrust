@@ -253,6 +253,11 @@ impl Park {
             self.remove(victim);
             self.evictions += 1;
         }
+        while !mempolicy::keep::session_nodes_keep(self.live, self.total as u64) {
+            let victim = self.lru_victim();
+            self.remove(victim);
+            self.evictions += 1;
+        }
         // under a rail (the pool gated) a parked Node keeps its image, never its regions: another
         // backend's park is out of admission's reach, and the depot the regions go to is trimmable;
         // ungated, only over the park budget — largest first, the one just parked included
