@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::marker::PhantomData;
+
 use types_core::TransactionId;
 use types_error::PgResult;
 use types_rel::RelationData;
@@ -116,6 +119,69 @@ seam_core::seam!(
     // SERIALIZABLEXACT* into shared memory; threads share the address space,
     // so it crosses to workers as a usize (0 = InvalidSerializableXact).
     pub fn share_serializable_xact() -> usize
+);
+
+/// What a pool claim's conflict-out checks read of its leader's serializable
+/// transaction: the SERIALIZABLEXACT (0 = none) and its transaction snapshot,
+/// both in place until the leader's transaction ends. An sxact without a
+/// snapshot is withheld: a read SSI should know of raises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedRead {
+    pub sxact: usize,
+    pub snapshot: usize,
+}
+
+impl SharedRead {
+    /// For work that may outlive the leader's transaction.
+    pub fn withheld(self) -> SharedRead {
+        SharedRead { snapshot: 0, ..self }
+    }
+}
+
+thread_local! {
+    static SXACT_HOLDS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Held by the leader of a section from before it shares its sxact until its
+/// last claim ended: noticing RO_SAFE meanwhile must not free the sxact.
+pub struct SxactHold(PhantomData<*const ()>);
+
+impl SxactHold {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> SxactHold {
+        SXACT_HOLDS.with(|c| c.set(c.get() + 1));
+        SxactHold(PhantomData)
+    }
+}
+
+impl Drop for SxactHold {
+    fn drop(&mut self) {
+        SXACT_HOLDS.with(|c| c.set(c.get() - 1));
+    }
+}
+
+pub fn sxact_held() -> bool {
+    SXACT_HOLDS.with(|c| c.get()) != 0
+}
+
+seam_core::seam!(
+    // Withheld unless the caller has an SxactHold.
+    pub fn share_serializable_read() -> SharedRead
+);
+
+seam_core::seam!(
+    // Makes `shared` this thread's (None: no claim); returns what it replaced.
+    pub fn enter_shared_read(shared: Option<SharedRead>) -> Option<SharedRead>
+);
+
+seam_core::seam!(
+    // check_for_serializable_conflict_out_needed for a claim, whose leader's
+    // bind found the relation in need of the checks.
+    pub fn shared_conflict_out_needed() -> PgResult<bool>
+);
+
+seam_core::seam!(
+    pub fn shared_conflict_out(xid: TransactionId) -> PgResult<()>
 );
 
 seam_core::seam!(

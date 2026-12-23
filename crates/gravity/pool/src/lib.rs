@@ -582,7 +582,7 @@ impl Pool for RuntimePool {
     }
 
     fn spawn(&self, job: Box<dyn FnOnce() + Send>) -> bool {
-        let work: Arc<dyn TaskSetWork> = Arc::new(Background { job: Mutex::new(Some(job)), arm: self.ambient.arm, stamp: SessionCarry::capture() }); // alloc: Cold
+        let work: Arc<dyn TaskSetWork> = Arc::new(Background { job: Mutex::new(Some(job)), arm: self.ambient.arm, stamp: SessionCarry::capture().past_transaction() }); // alloc: Cold
         let source: Arc<dyn runtime::MorselSource> = Arc::new(OneUnit); // alloc: Cold
         let spec = QuerySpec { query_id: self.query_ids.fetch_add(1, Ordering::Relaxed), tasksets: vec![TaskSetSpec { source, work, deps: Vec::new() }] }; // alloc: Cold
         let (_rg, _waiter) = self.rt.submit_with_width(spec, WidthRequest::unbounded(1));
@@ -668,6 +668,8 @@ impl RuntimePool {
         // skewsplit (D3320): a running claim may be cut for an idle worker where the cursor allows it (never in a led section:
         // its claims are emitted in claim order); a half must clear the runtime's photo-finish floor
         let board = (lead.is_none() && width >= 2 && claims.split_running()).then(|| gravity_driver::claimcut::Board::new(runtime::DEFAULT_T_MIN_NS));
+        // before the capture shares the leader's sxact; dropped after `quiesce`, whose drop waits for the claims
+        let _sxact = predicate_seams::SxactHold::new();
         let work = Arc::new(Work { // alloc: Exec
             job: raw::erase_job(job),
             claims: raw::erase_claims(claims),

@@ -10,6 +10,7 @@ name = "gravity_pool"
 path = "src/lib.rs"
 
 [dependencies]
+predicate_seams = { path = "../../backend/storage/lmgr/predicate_seams" }
 # D3902: spill I/O polls the statement's cancel between chunks
 cancelpoll = { path = "../../_support/cancelpoll" }
 gravity_abi = { path = "../abi" }
@@ -70,7 +71,6 @@ syscache_seams = { path = "../../backend/utils/cache/syscache_seams" }
 smgr_seams = { path = "../../backend/storage/smgr/smgr_seams" }
 xloginsert_seams = { path = "../../backend/access/transam/xloginsert_seams" }
 transam_xlog_seams = { path = "../../backend/access/transam/transam_xlog_seams" }
-predicate_seams = { path = "../../backend/storage/lmgr/predicate_seams" }
 pruneheap_seams = { path = "../../backend/access/heap/pruneheap_seams" }
 freespace_seams = { path = "../../backend/storage/freespace/freespace_seams" }
 catalog_seams = { path = "../../backend/catalog/catalog_seams" }

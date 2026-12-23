@@ -244,6 +244,12 @@ fn has_section(program: &Program, widths: &[u16]) -> bool {
     widths.iter().enumerate().any(|(p, &w)| w >= 2 && gravity_parallel::Section::plan(program, p, w, true).is_some())
 }
 
+/// Whether a SERIALIZABLE statement runs on the leader alone: a heap claim checks its reads against the leader's
+/// transaction (hosts heap_source.rs `Ssi::Claim`), a columnar one does not. The index forms refuse at their captures.
+fn serializable_serial(a: &Admitted) -> bool {
+    xact::IsolationIsSerializable() && (0..a.program.sites.len()).any(|i| a.registry.granule_recipe(i).is_some() || a.registry.fetch_recipe(i).is_some())
+}
+
 /// D3014O: every site a worker probes (`SiteDesc::worker_probe`) reads this execution's frozen image of its index, captured
 /// here on the leader (`WorkerProbe::capture`) and filed in this execution's `Resolved` by registry entry, where each
 /// worker's filter binds it (D3117: never in the cached recipe, which other statements' executions share); `false` when
@@ -527,7 +533,7 @@ impl RunnerPlan {
         let initial = crate::ops::append::proto::Initial::decide(&program, a)?;
         initial.pruned_sites(&program).into_iter().for_each(|s| resolved.prune_site(s));
         // D3663: the relation sets the initial pruning keeps members of, resolved over those members alone
-        super::drive::file_pruned_sets(mcx, &initial, &a.registry, &mut resolved)?;
+        super::drive::file_pruned_sets(mcx, &initial, &a.registry, snap, &mut resolved)?;
         let hashagg = matches!(program.pipelines[0].ends_in, End::Breaker(Breaker { kind: BreakerKind::HashAgg, .. }));
         // a column's code lane groups by code per part; a path's (M6 R3, `shred_kind::TEXT_CODES`) is only a filter's compare
         let site0 = usize::try_from(program.pipelines[0].driving_site).ok().map(|s| &program.sites[s]);
@@ -615,7 +621,8 @@ impl RunnerPlan {
             // An index-only site the pool reads by leaf pages: every claim joins the run's shared walk (a claim after its
             // end gets no row), so one per participant and one spare; the walk is captured when a run starts
             // (`late_words`). Under two leaf workers, without the recipe's leaf form, or in an instrumented execution
-            // (EXPLAIN ANALYZE: the serial walk's Heap Fetches are PostgreSQL's), the leader walks it alone.
+            // (EXPLAIN ANALYZE: the serial walk's Heap Fetches are PostgreSQL's), the leader walks it alone; so it does under
+            // SERIALIZABLE, where the capture refuses (the walk's page locks are the backend's), as for the ranges below.
             // An ordered index site the pool reads in key ranges: a claim is a range in index order (the emit hands the
             // claims' rows on in claim order), cut when a run starts (`late_words`); one claim until then. Under two
             // workers (the leaf walk's rule), without the recipe's ranges form, or in an instrumented execution, the
@@ -709,7 +716,10 @@ impl RunnerPlan {
         // Even a wide grant may have only leader runs after nesting and claim sizing.
         // The protocols below can narrow those widths but cannot start a new section.
         let may_run_workers = width >= 2 && has_section(&program, &widths);
-        if may_run_workers && !capture_probes(mcx, a, &mut resolved, &mut filed)? {
+        if may_run_workers && serializable_serial(a) {
+            widths.iter_mut().for_each(|w| *w = 0);
+            fires::fire("exec.serializable.serial"); // shapecheck fire signal: a serializable statement kept on the leader for a columnar site
+        } else if may_run_workers && !capture_probes(mcx, a, &mut resolved, &mut filed)? {
             widths.iter_mut().for_each(|w| *w = 0);
             fires::fire("nest.probe.serial");
         } else if filed > 0 {
@@ -967,14 +977,14 @@ fn claims_of(mcx: Mcx<'static>, registry: &HostRegistry, site: usize, desc: &gra
         let set = match r.set.is_some() && !pruned {
             true => Some(match resolved.rel_set(site) {
                 Some(s) => s.clone(),
-                None => Arc::new(heap_source::RelSet::resolve(mcx, r)?), // alloc: Exec
+                None => Arc::new(heap_source::RelSet::resolve(mcx, r, Some(&**snap))?), // alloc: Exec
             }),
             false => None,
         };
         let blocks = match &set {
             Some(s) => s.total(),
             None if pruned => 0,
-            None => heap_source::nblocks(mcx, r.heap)?,
+            None => heap_source::nblocks_read(mcx, r.heap, snap)?,
         };
         // a relation of no blocks hands out no claim: the serial arm's section-end call is what opens the leader's table;
         // any other runs `by_work`'s heap rule (one worker per BLOCK_C0 blocks up to the grant, the leader alone under

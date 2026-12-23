@@ -301,7 +301,23 @@ pub fn HeapCheckForSerializableConflictOut(
     if !predicate_seams::check_for_serializable_conflict_out_needed::call(relation, snapshot)? {
         return Ok(());
     }
+    match conflict_out_xid(visible, tuple, buffer)? {
+        Some(xid) => predicate_seams::check_for_serializable_conflict_out::call(relation, xid, snapshot),
+        None => Ok(()),
+    }
+}
 
+/// HeapCheckForSerializableConflictOut in a pool claim, against its leader's transaction; the caller asked
+/// `shared_conflict_out_needed` for the page.
+pub fn HeapCheckForSharedConflictOut(visible: bool, tuple: &mut HeapTupleData<'_>, buffer: Buffer) -> PgResult<()> {
+    match conflict_out_xid(visible, tuple, buffer)? {
+        Some(xid) => predicate_seams::shared_conflict_out::call(xid),
+        None => Ok(()),
+    }
+}
+
+/// The top-level xid whose write `tuple`'s reader may have missed, None when there is none to check.
+fn conflict_out_xid(visible: bool, tuple: &mut HeapTupleData<'_>, buffer: Buffer) -> PgResult<Option<TransactionId>> {
     let transaction_xmin = snapmgr_seams::transaction_xmin::call();
     let htsv = hv_seam::heap_tuple_satisfies_vacuum::call(tuple, transaction_xmin, buffer)?;
     let hdr = tuple.t_data();
@@ -310,7 +326,7 @@ pub fn HeapCheckForSerializableConflictOut(
     let xid = match htsv {
         HTSV_Result::HEAPTUPLE_LIVE => {
             if visible {
-                return Ok(());
+                return Ok(None);
             }
             hdr.xmin()
         }
@@ -322,27 +338,23 @@ pub fn HeapCheckForSerializableConflictOut(
             };
             if TransactionIdPrecedes(x, transaction_xmin) {
                 debug_assert!(!visible);
-                return Ok(());
+                return Ok(None);
             }
             x
         }
         HTSV_Result::HEAPTUPLE_INSERT_IN_PROGRESS => hdr.xmin(),
         HTSV_Result::HEAPTUPLE_DEAD => {
             debug_assert!(!visible);
-            return Ok(());
+            return Ok(None);
         }
     };
     debug_assert!(TransactionIdIsValid(xid));
 
     if xid == xact_seams::get_top_transaction_id_if_any::call() {
-        return Ok(());
+        return Ok(None);
     }
     let xid = subtrans_seams::sub_trans_get_topmost_transaction::call(xid)?;
-    if TransactionIdPrecedes(xid, transaction_xmin) {
-        return Ok(());
-    }
-
-    predicate_seams::check_for_serializable_conflict_out::call(relation, xid, snapshot)
+    Ok((!TransactionIdPrecedes(xid, transaction_xmin)).then_some(xid))
 }
 
 fn initscan(

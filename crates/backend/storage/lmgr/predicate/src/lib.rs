@@ -37,7 +37,7 @@ fn rel_fields(rel: &RelationData<'_>) -> RelFields {
 }
 
 pub fn PredicateLockRelation(rel: &RelationData<'_>, snapshot: &SnapshotData<'_>) -> PgResult<()> {
-    if !engine::SerializableXactActive() {
+    if !engine::SerializableReadActive() {
         return Ok(());
     }
     let f = rel_fields(rel);
@@ -49,7 +49,7 @@ pub fn PredicateLockPage(
     blkno: BlockNumber,
     snapshot: &SnapshotData<'_>,
 ) -> PgResult<()> {
-    if !engine::SerializableXactActive() {
+    if !engine::SerializableReadActive() {
         return Ok(());
     }
     let f = rel_fields(rel);
@@ -62,7 +62,7 @@ pub fn PredicateLockTID(
     snapshot: &SnapshotData<'_>,
     tuple_xid: TransactionId,
 ) -> PgResult<()> {
-    if !engine::SerializableXactActive() {
+    if !engine::SerializableReadActive() {
         return Ok(());
     }
     let f = rel_fields(rel);
@@ -82,7 +82,7 @@ pub fn CheckForSerializableConflictOutNeeded(
     rel: &RelationData<'_>,
     snapshot: &SnapshotData<'_>,
 ) -> PgResult<bool> {
-    if !engine::SerializableXactActive() {
+    if !engine::SerializableReadActive() {
         return Ok(false);
     }
     let f = rel_fields(rel);
@@ -94,7 +94,7 @@ pub fn CheckForSerializableConflictOut(
     xid: TransactionId,
     snapshot: &SnapshotData<'_>,
 ) -> PgResult<()> {
-    if !engine::SerializableXactActive() {
+    if !engine::SerializableReadActive() {
         return Ok(());
     }
     let f = rel_fields(rel);
@@ -189,6 +189,10 @@ pub fn init_seams() {
     predicate_seams::release_predicate_locks::set(engine::ReleasePredicateLocks);
     predicate_seams::share_serializable_xact::set(engine::ShareSerializableXact);
     predicate_seams::attach_serializable_xact::set(engine::AttachSerializableXact);
+    predicate_seams::share_serializable_read::set(engine::ShareSerializableRead);
+    predicate_seams::enter_shared_read::set(engine::EnterSharedRead);
+    predicate_seams::shared_conflict_out_needed::set(engine::SharedConflictOutNeeded);
+    predicate_seams::shared_conflict_out::set(engine::SharedConflictOut);
     predicate_seams::set_serializable_transaction_snapshot::set(
         engine::SetSerializableTransactionSnapshot,
     );

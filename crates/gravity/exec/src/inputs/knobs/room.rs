@@ -40,10 +40,9 @@ pub(crate) fn work_mem_set() -> bool {
     guc::store::with_store(|reg| reg.find_index("work_mem").map(|i| reg[i].gen().source as i32 > DYNAMIC_DEFAULT)).flatten().unwrap_or(true)
 }
 
-/// The width a parallel program may run at: `max_parallel_workers_per_gather` bounded by `max_parallel_workers` and the driver's `MAX_WIDTH` (noted once); 0 without a pool or under SERIALIZABLE.
+/// The width a parallel program may run at: `max_parallel_workers_per_gather` bounded by `max_parallel_workers` and the driver's `MAX_WIDTH` (noted once); 0 without a pool. A SERIALIZABLE transaction's sites that no pool thread may read stay serial by site (runner/plan.rs `serializable_serial`).
 pub(crate) fn granted_width() -> u16 {
-    // SERIALIZABLE: a pool thread takes no predicate locks (the source's SSI check is its backend's thread's), so serial
-    if installed_pool().is_none() || xact::IsolationIsSerializable() {
+    if installed_pool().is_none() {
         return 0;
     }
     let per_gather = guc_tables::vars::max_parallel_workers_per_gather.read().max(0);

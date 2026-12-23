@@ -788,10 +788,10 @@ pub fn resolve_pull(mcx: Mcx<'static>, registry: &HostRegistry, snap: &Rc<Snapsh
 /// D3663: files each relation set `initial` prunes, its surviving members alone (hosts `RelSet::resolve_kept`), or the
 /// site as pruned when none survives: no other member is opened, sized, read or counted, as PostgreSQL never initializes
 /// a subplan its initial pruning removed.
-pub(crate) fn file_pruned_sets(mcx: Mcx<'_>, initial: &crate::ops::append::proto::Initial, registry: &HostRegistry, resolved: &mut granule_source::Resolved) -> PgResult<()> {
+pub(crate) fn file_pruned_sets(mcx: Mcx<'_>, initial: &crate::ops::append::proto::Initial, registry: &HostRegistry, snap: &SnapshotData<'static>, resolved: &mut granule_source::Resolved) -> PgResult<()> {
     for (s, valid) in initial.set_sites() {
         let Some(r) = registry.range_recipe(s).filter(|r| r.set.is_some()) else { continue };
-        let set = heap_source::RelSet::resolve_kept(mcx, r, &|i| crate::ops::append::prune::member(valid, i))?;
+        let set = heap_source::RelSet::resolve_kept(mcx, r, Some(snap), &|i| crate::ops::append::prune::member(valid, i))?;
         match set.is_empty() {
             true => resolved.prune_site(s),
             false => resolved.file_rel_set(s, Arc::new(set)), // alloc: Exec
@@ -803,12 +803,12 @@ pub(crate) fn file_pruned_sets(mcx: Mcx<'_>, initial: &crate::ops::append::proto
 /// D3663: a pull's relation sets that `program`'s Appends prune at the executor start (a statement's or an arm's, under
 /// plan `pstmt` and parameters `params`), their survivors filed in the pull's `Resolved` (`resolve_pull` makes one for
 /// such a program) for the sources' bind.
-pub fn file_pull_sets(mcx: Mcx<'_>, program: &Program, registry: &HostRegistry, pstmt: Option<&'static PlannedStmt<'static>>, params: ParamListHandle, pulled: Option<&mut (dyn std::any::Any + Send + Sync)>) -> PgResult<()> {
+pub fn file_pull_sets(mcx: Mcx<'_>, program: &Program, registry: &HostRegistry, pstmt: Option<&'static PlannedStmt<'static>>, params: ParamListHandle, snap: &SnapshotData<'static>, pulled: Option<&mut (dyn std::any::Any + Send + Sync)>) -> PgResult<()> {
     if !program.sites.iter().any(|d| d.set_prune.is_some()) {
         return Ok(());
     }
     if let Some(r) = pulled.and_then(|p| p.downcast_mut::<granule_source::Resolved>()) {
-        file_pruned_sets(mcx, &crate::ops::append::proto::Initial::decide_in(program, pstmt, params)?, registry, r)?;
+        file_pruned_sets(mcx, &crate::ops::append::proto::Initial::decide_in(program, pstmt, params)?, registry, snap, r)?;
     }
     Ok(())
 }
@@ -895,7 +895,7 @@ fn run_once(mcx: Mcx<'static>, entry: &mut gravity_driver::Entry, a: &mut Admitt
     let initial = crate::ops::append::proto::Initial::decide(&a.program, a)?;
     initial.pruned_sites(&a.program).into_iter().for_each(|s| resolved.prune_site(s));
     // D3663: the relation sets the initial pruning keeps members of, resolved over those members alone
-    file_pruned_sets(mcx, &initial, &a.registry, &mut resolved)?;
+    file_pruned_sets(mcx, &initial, &a.registry, snap, &mut resolved)?;
     // D280: the protocols' words (src.verdicts engage on a serial pgrc program), bound as a parallel program's plan words
     let serial = serial_words(mcx, a, snap, lease.grant(), params, nulls, Some(&initial))?;
     let (params, nulls) = serial.as_deref().map_or((params, nulls), |s| s.words());

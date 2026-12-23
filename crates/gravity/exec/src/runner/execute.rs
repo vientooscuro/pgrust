@@ -186,7 +186,7 @@ fn step_slot(b: &mut Backend, at: At<'_>, home: bool, portal: &Portal<'static>, 
         let snap = s.pins.snap.clone().expect("registered");
         snapmgr::PushActiveSnapshot(&snap)?;
         // D264: a serial pull over a granule relation resolves the statement's relations itself (no producers here)
-        let opened = resolve_pull(amcx, &a.registry, &snap).and_then(|mut pulled| file_pull_sets(amcx, &a.program, &a.registry, a.pstmt, crate::ops::append::proto::Initial::params_of(a), pulled.as_deref_mut()).map(|()| pulled)).and_then(|pulled| {
+        let opened = resolve_pull(amcx, &a.registry, &snap).and_then(|mut pulled| file_pull_sets(amcx, &a.program, &a.registry, a.pstmt, crate::ops::append::proto::Initial::params_of(a), &snap, pulled.as_deref_mut()).map(|()| pulled)).and_then(|pulled| {
             s.pins.pulled = pulled;
             // D288: its v4 protocols too (a serial pgrc program's src.verdicts), their words bound as the entry's serial pull's
             s.pins.serial = pull_words(amcx, a, &snap, &s.kparams[..s.nkparams], &s.knulls[..s.nkparams])?;
@@ -328,7 +328,7 @@ fn bounded_step(entry: &mut gravity_driver::Entry, a: &mut Admitted, slot: &mut 
                 s.pins.serial.as_deref().map_or(Ok(()), SerialWords::end)?;
                 s.pins.serial = None;
                 s.pins.pulled = resolve_pull(amcx, &arm.registry, s.pins.snap.as_ref().expect("registered"))?;
-                file_pull_sets(amcx, &arm.program, &arm.registry, pstmt, params, s.pins.pulled.as_deref_mut())?;
+                file_pull_sets(amcx, &arm.program, &arm.registry, pstmt, params, s.pins.snap.as_ref().expect("registered"), s.pins.pulled.as_deref_mut())?;
                 let parts = glue::binding_parts(s.pins.snap.as_ref().expect("registered"), s.cid, &s.kparams[..s.nkparams], &s.knulls[..s.nkparams], s.pins.pulled.as_deref());
                 arm.registry.rewind();
                 run.open(entry, None, &arm.program, &mut arm.registry, parts, crate::inputs::knobs::grant::unadmitted_for(&arm.program, 1)).map_err(glue::pg_error)?;
