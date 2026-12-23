@@ -1368,6 +1368,10 @@ fn snapshot(
     if l2cache::view_moves() != probe.moves {
         return Err(SharedEvent::Moved);
     }
+    // A view can be ahead of what this backend has processed: the statement may then be of an older row than it says.
+    if !inval::local::InvalidationsSettled() {
+        return Err(SharedEvent::Stale);
+    }
 
     let mut split = [0usize; 4];
     let source = match store.source_for(hash, &probe.env, picked.sql, declared) {

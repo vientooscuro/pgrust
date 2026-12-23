@@ -111,6 +111,7 @@ fn install() {
         });
         syscache_seams::pg_type_element_shape::set(|_| Ok(None));
         syscache_seams::pg_type_typrelid::set(|typid| Ok(Some(if typid >= AROUND_TYPE { typid - 1000 } else { 0 })));
+        sinval_seams::shared_invalid_messages_pending::set(|| MESSAGE_PENDING.get());
         miscinit_seams::get_user_id::set(|| 10);
         miscinit_seams::is_bootstrap_processing_mode::set(|| false);
         aclchk_seams::object_aclcheck::set(|_, _, _, _| Ok(0));
@@ -2248,6 +2249,8 @@ thread_local! {
     static PLANNER_WITHHOLDS: Cell<bool> = const { Cell::new(false) };
     // The type of a value in a body the planner inlined, all of which it folded away.
     static PLANNER_INLINES_ROW: Cell<Option<Oid>> = const { Cell::new(None) };
+    // A message queued for this backend.
+    static MESSAGE_PENDING: Cell<bool> = const { Cell::new(false) };
     // The inliner analyzed the body, then declined it (a body with a FROM clause): nothing of it is in the plan.
     static PLANNER_DECLINES: Cell<bool> = const { Cell::new(false) };
 }
@@ -2963,6 +2966,44 @@ fn a_statement_depends_on_every_catalog_its_analysis_reads() {
         l2cache::bump(l2cache::Domain::Cat(cache));
         assert!(store.candidates(&open_probe(), sql, &[INT4OID]).is_empty(), "cache {cache}");
     }
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+// A committer has moved the generation of pg_proc and not queued its message, when another message of that cache reaches
+// this backend: its view is the new one, the rows it read are the old ones, and no session to come is told so.
+#[test]
+fn nothing_is_published_between_a_senders_bump_and_its_message() {
+    use std::sync::mpsc::channel;
+    let _serial = shared_setup();
+    let sql = "SELECT old row";
+    let store = TestStore::new(64 << 20);
+    open_probe();
+    let (stands, bumped) = channel();
+    let (queue, queued) = channel::<()>();
+    let committer = std::thread::spawn(move || {
+        let sending = l2cache::sending();
+        l2cache::bump(l2cache::Domain::Cat(PROCOID));
+        stands.send(()).unwrap();
+        queued.recv().unwrap();
+        drop(sending);
+    });
+    bumped.recv().unwrap();
+    assert!(l2cache::sync_view(l2cache::Domain::Cat(PROCOID)), "another sender's message");
+    let probe = open_probe();
+    let h = shared_source(sql);
+    let (plan, _) = bound(h, 1);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Stale, "the message is not in the queue");
+    MESSAGE_PENDING.set(true);
+    queue.send(()).unwrap();
+    committer.join().unwrap();
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Stale, "the message is not processed");
+
+    // It is: the generation is known already, and still what was read before no longer holds.
+    assert!(!l2cache::sync_view(l2cache::Domain::Cat(PROCOID)));
+    MESSAGE_PENDING.set(false);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Moved);
+    assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Published);
     ReleaseCachedPlan(plan);
     DropCachedPlan(h);
 }
