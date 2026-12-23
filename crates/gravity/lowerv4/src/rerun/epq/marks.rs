@@ -422,7 +422,14 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     let subset = if lock { sub_sets(gx, k, &made[..], &skip[..]) } else if moving || nested { move_sets(gx, k, &made[..], &skip[..]) } else { PgVec::new_in(mcx) };
     // D3568 HASHSET (`hashed_sets`): or the set a hashed SubPlan step there probes, rebuilt or probed as built
     // D3778: or a write's, its sets all kept ones (`kept_sets`)
-    let hashed = if lock { hashed_sets(gx, k, &made[..], &skip[..]) } else if write { kept_sets(gx, k, &made[..], &skip[..]) } else { PgVec::new_in(mcx) };
+    let mut hashed = if lock { hashed_sets(gx, k, &made[..], &skip[..]) } else if write { kept_sets(gx, k, &made[..], &skip[..]) } else { PgVec::new_in(mcx) };
+    // or the ones the write's other arms probe, each child of a partitioned or inherited target with a set of its own: the
+    // recheck of a row of `k` reads none of them, and steps past their builds (`hashed_skipped`)
+    if write && arm(k) {
+        for a in (0..gx.pipelines().len()).filter(|&a| a != k && arm(a) && runner_write(gx, a)) {
+            hashed.extend_in(kept_sets(gx, a, &(0..a).collect_in(mcx)[..], &[]));
+        }
+    }
     if subset.iter().any(|q| !made.contains(q) && !init.contains(q)) {
         fires::fire("epq.sub_set"); // shapecheck fire signal (D3379 SUBSET): a lock's recheck reruns a producer's SubPlan step over its set
     }
@@ -696,10 +703,13 @@ fn hashed_sets<'g>(gx: &Gx<'g, '_>, k: usize, made: &[usize], skip: &[usize]) ->
         for o in ps[r].ops.iter() {
             let Op::SubPlan(d) = o else { continue };
             let SubForm::Hashed { slot } = d.form else { continue };
-            match (0..r).rev().find(|&q| ps[q].desc.produces() == Some(slot)) {
-                Some(q) if !out.contains(&q) => out.push_in(q),
-                Some(_) => {}
-                None => return PgVec::new_in(gx.mcx),
+            let Some(q) = (0..r).rev().find(|&q| ps[q].desc.produces() == Some(slot)) else { return PgVec::new_in(gx.mcx) };
+            // a partitioned or inherited relation's arms build one set together
+            let arm = |q: &usize| ps[*q].desc.produces() == Some(slot) && ps[*q].ops.iter().any(crate::graph::is_arm);
+            for q in core::iter::once(q).chain((0..q).rev().take_while(|_| arm(&q)).take_while(arm)) {
+                if !out.contains(&q) {
+                    out.push_in(q);
+                }
             }
         }
     }
