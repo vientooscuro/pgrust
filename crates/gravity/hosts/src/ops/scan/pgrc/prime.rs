@@ -73,6 +73,21 @@ impl Drop for LoadEnd {
     }
 }
 
+fn load(p: PgResult<Primed>) {
+    let p = p.unwrap_or_else(|_| Primed { errors: 1, ..Primed::default() });
+    RELATIONS.store(p.relations as u64, Ordering::Relaxed);
+    GENERATIONS.store(p.generations as u64, Ordering::Relaxed);
+    PARTS.store(p.parts as u64, Ordering::Relaxed);
+    ERRORS.store(p.errors as u64, Ordering::Relaxed);
+    FACTS_LOADED.store(p.complete as u64, Ordering::Relaxed);
+    FACTS_FOLDED.store(p.completed as u64, Ordering::Relaxed);
+    FACTS_BYTES.store(p.section_bytes, Ordering::Relaxed);
+    COMPLETION_MICROS.store(p.completion_micros, Ordering::Relaxed);
+    MICROS.store(p.micros, Ordering::Relaxed);
+    pgrc_am::catalog::log(false, format!("gravity: columnar catalog loaded: {} relations, {} generations, {} parts, sections {} complete / {} completed in {} us ({} bytes held), {} errors, {} us, part fds {} open of {}", p.relations, p.generations, p.parts, p.complete, p.completed, p.completion_micros, p.section_bytes, p.errors, p.micros, pgrc_read::fdpool::census().0, pgrc_read::fdpool::budget())); // alloc: Cold
+    DONE.store(true, Ordering::Release);
+}
+
 /// The startup process after StartupXLOG (redo done, no connection yet): at a primary's start, at a standby's
 /// promotion and at every in-process crash restart (startup_seams `columnar_after_recovery`, launch_backend's
 /// `rtpool::gravity_after_recovery`). pgrc's WAL redo recovers every directory (pgrc_wal `rm_cleanup`) and keeps a live
