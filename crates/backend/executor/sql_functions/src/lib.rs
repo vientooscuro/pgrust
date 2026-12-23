@@ -1265,10 +1265,7 @@ fn start_replanned(state: &mut SqlFcacheState<'_>, i: usize, eflags: i32, origin
         return Err(original);
     }
     let params = state.params_h;
-    let found = plancache::GetAdmittedPlan(source, params, QueryEnvHandle::NULL, state.cplan, &mut |plan, stmt| match admit_nested::call(plan, stmt, params) {
-        Err(e) if e.message().starts_with("gravity: refused (") => Ok(false),
-        r => r,
-    })?;
+    let found = plancache::GetAdmittedPlan(source, params, QueryEnvHandle::NULL, state.cplan, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params))?;
     let Some(new) = found else { return Err(original) };
     let old = std::mem::replace(&mut state.cplan, new);
     plancache::ReleaseCachedPlan(old);

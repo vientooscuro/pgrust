@@ -38,6 +38,16 @@ seam_core::seam!(
     pub fn admit_nested<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<BindOutcome>
 );
 
+/// Whether Gravity admits `pstmt` as it stands. A refusal is the answer no, with or without a plan to try instead.
+pub fn admits<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<bool> {
+    match admit_nested::call(cplan, pstmt, params) {
+        Ok(BindOutcome::Bound(admitted)) => Ok(admitted),
+        Ok(BindOutcome::Alternative { .. }) => Ok(false),
+        Err(e) if e.message().starts_with("gravity: refused (") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 seam_core::seam!(
     pub fn start_bound(h: types_portal::QueryDescHandle, eflags: i32) -> PgResult<BindOutcome>
 );
