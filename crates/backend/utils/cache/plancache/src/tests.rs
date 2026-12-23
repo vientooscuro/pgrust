@@ -26,12 +26,16 @@ const TEST_FUNC_HASH: u32 = 0x00AB_CDEF;
 thread_local! {
     static PLANNER_CALLS: Cell<u32> = const { Cell::new(0) };
     static PLANNER_COST: Cell<f64> = const { Cell::new(1.0) };
+    /// The rung the planner runs under (`ladder::under`), and what each rung's plan costs.
+    pub(crate) static PLANNER_RUNG: Cell<Option<u8>> = const { Cell::new(None) };
     static PLAN_CACHE_MODE_VAR: Cell<i32> = const { Cell::new(0) };
     static LOCKS_TAKEN: Cell<u32> = const { Cell::new(0) };
     static LOCK_TRACE: std::cell::RefCell<Option<Vec<(Oid, i32)>>> = const { std::cell::RefCell::new(None) };
     static PLANNER_DEPENDS_ON_ROLE: Cell<bool> = const { Cell::new(false) };
     static USAGE_TITLES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+const RUNG_COSTS: [f64; 5] = [50.0, 10.0, 30.0, 5.0, 40.0];
 
 fn stub_planner<'a, 'mcx>(
     mcx: mcx::Mcx<'mcx>,
@@ -56,7 +60,7 @@ fn stub_planner<'a, 'mcx>(
     let tree = Node::mk(
         mcx,
         ResultPlan {
-            plan: Plan { total_cost: PLANNER_COST.with(Cell::get), ..Plan::default() },
+            plan: Plan { total_cost: PLANNER_RUNG.get().map_or(PLANNER_COST.get(), |r| RUNG_COSTS[r as usize]), ..Plan::default() },
             resconstantqual: None,
         },
     )?;
@@ -303,6 +307,64 @@ fn generic_plan_built_once_and_warm_hit_reuses_it() {
     ReleaseCachedPlan(p1);
     ReleaseCachedPlan(p2);
     DropCachedPlan(h);
+}
+
+#[test]
+fn a_refused_plan_gives_way_to_the_cheapest_admitted_one() {
+    install();
+    push_snapshot();
+    let h = make_saved_source(true);
+    let get = || GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    let cost = |p| cached_plan_cost(CachedPlanStmtList(p), false);
+    let refused = get();
+    let mut asked = Vec::new();
+    // no plan admitted: the source keeps the one it had
+    let none = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, &mut |p, _| {
+        asked.push(cost(p));
+        Ok(false)
+    });
+    assert!(none.unwrap().is_none());
+    assert_eq!(asked, [5.0, 10.0, 30.0, 40.0, 50.0], "the cheapest first");
+    assert_eq!(with_source(h, |s| (s.rung, s.gplan)), (None, Some(refused)));
+    // the cheapest is refused too: the next one runs, and takes the generic slot
+    let new = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, &mut |p, _| Ok(cost(p) > 5.0)).unwrap().unwrap();
+    assert_eq!(cost(new), 10.0);
+    ReleaseCachedPlan(refused);
+    let calls = PLANNER_CALLS.with(Cell::get);
+    let again = get();
+    assert_eq!((again, PLANNER_CALLS.with(Cell::get)), (new, calls), "a rerun searches no more");
+    ReleaseCachedPlan(again);
+    ReleaseCachedPlan(new);
+    // a plan built later (a custom one too) is built under the rung found, until the statement is analyzed again
+    let built = BuildCachedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL).unwrap();
+    with_plan(built, |p| p.refcount += 1);
+    assert_eq!(cost(built), 10.0);
+    ReleaseCachedPlan(built);
+    PlanCacheRelCallback(Datum::from_oid(InvalidOid), TEST_RELID);
+    let fresh = get();
+    assert_eq!((cost(fresh), with_source(h, |s| s.rung)), (1.0, None));
+    ReleaseCachedPlan(fresh);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn an_order_picked_write_keeps_its_refusal() {
+    use types_nodes::plannodes::{Append, Limit, ModifyTable, PlannedStmt};
+    let m = test_mcx();
+    let leaf = || Node::mk(m, ResultPlan { plan: Plan::default(), resconstantqual: None }).unwrap();
+    let write = |onConflictAction, input| {
+        let plan = Plan { lefttree: Some(input), ..Plan::default() };
+        let tree = Node::mk(m, ModifyTable { plan, operation: CmdType::CMD_INSERT, onConflictAction, ..ModifyTable::default() }).unwrap();
+        PlannedStmt { commandType: CmdType::CMD_INSERT, planTree: Some(tree), ..PlannedStmt::default() }
+    };
+    let limit = || Node::mk(m, Limit { plan: Plan { lefttree: Some(leaf()), ..Plan::default() }, ..Limit::default() }).unwrap();
+    let append = Node::mk(m, Append { appendplans: types_nodes::NodeList::make1(m, limit()).unwrap(), ..Append::default() }).unwrap();
+    assert!(replannable_write(&write(0, leaf())));
+    assert!(!replannable_write(&write(1, leaf())), "ON CONFLICT DO NOTHING");
+    assert!(!replannable_write(&write(0, limit())));
+    assert!(!replannable_write(&write(0, append)), "a LIMIT in a UNION ALL's arm");
+    let read = PlannedStmt { commandType: CmdType::CMD_SELECT, planTree: Some(leaf()), ..PlannedStmt::default() };
+    assert!(!replannable_write(&read));
 }
 
 #[test]

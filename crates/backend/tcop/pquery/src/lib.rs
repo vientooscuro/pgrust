@@ -14,7 +14,7 @@ use ::types_nodes::plannodes::PlannedStmt;
 use ::types_nodes::primnodes::TargetEntry;
 use ::types_nodes::NodeTag;
 use ::types_portal::{
-    FetchDirection, ParamListHandle, Portal, PortalData, PortalStrategy, QueryCompletion,
+    CachedPlanHandle, FetchDirection, ParamListHandle, Portal, PortalData, PortalStrategy, QueryCompletion,
     QueryDescHandle, QueryEnvHandle, StmtListHandle, TuplestoreHandle, CMDTAG_DELETE,
     CMDTAG_INSERT, CMDTAG_MERGE, CMDTAG_SELECT, CMDTAG_UNKNOWN, CMDTAG_UPDATE, CURSOR_OPT_HOLD,
     CURSOR_OPT_NO_SCROLL, CURSOR_OPT_SCROLL, FETCH_ALL, PORTAL_DEFINED, PORTAL_MULTI_QUERY,
@@ -218,6 +218,7 @@ fn ProcessQuery(
     source_text: &str,
     params: ParamListHandle,
     query_env: QueryEnvHandle,
+    cplan: CachedPlanHandle,
     dest: &mut DestReceiver<'_>,
     qc: Option<&mut QueryCompletion>,
 ) -> PgResult<()> {
@@ -233,6 +234,13 @@ fn ProcessQuery(
     )?;
 
     let mut owner = QueryDescOwner(query_desc);
+    let started = start_write(plan, query_desc, 0)?;
+    if let Some(error) = started {
+        // refused before the start took anything: the statement is planned again, and this desc goes
+        owner.disarm();
+        FreeQueryDesc(query_desc);
+        return run_replanned(plan, source_text, params, query_env, cplan, error, dest, qc);
+    }
     run_process_query(query_desc, dest, qc)?;
     owner.disarm();
 
@@ -241,13 +249,89 @@ fn ProcessQuery(
     Ok(())
 }
 
+/// ExecutorStart of `plan`; the error of a write Gravity refused at its admission, whose caller may run another plan of it.
+pub fn start_write(plan: &PlannedStmt<'_>, query_desc: QueryDescHandle, eflags: i32) -> PgResult<Option<Box<types_error::PgError>>> {
+    use gravity_entry_seams::{start_bound, BindOutcome};
+    if start_bound::is_installed() && (plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE) {
+        return match start_bound::call(query_desc, eflags)? {
+            BindOutcome::Bound(_) => Ok(None),
+            BindOutcome::Alternative { error, .. } if plancache::replannable_write(plan) => Ok(Some(error)),
+            BindOutcome::Alternative { error, .. } => Err(error),
+        };
+    }
+    execmain_seams::executor_start::call(query_desc, eflags)?;
+    Ok(None)
+}
+
+/// The cheapest plan of `source`'s statement Gravity admits, pinned for the caller; `refused` the plan it did not.
+pub fn admitted_plan(
+    source: plancache::CachedPlanSourceHandle,
+    params: ParamListHandle,
+    query_env: QueryEnvHandle,
+    refused: CachedPlanHandle,
+) -> PgResult<Option<CachedPlanHandle>> {
+    use gravity_entry_seams::admit_nested;
+    if !admit_nested::is_installed() {
+        return Ok(None);
+    }
+    plancache::GetAdmittedPlan(source, params, query_env, refused, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params))
+}
+
+/// A write refused at its start run under another plan, or its refusal `error`.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn run_replanned(
+    plan: &PlannedStmt<'_>,
+    source_text: &str,
+    params: ParamListHandle,
+    query_env: QueryEnvHandle,
+    cplan: CachedPlanHandle,
+    error: Box<types_error::PgError>,
+    dest: &mut DestReceiver<'_>,
+    qc: Option<&mut QueryCompletion>,
+) -> PgResult<()> {
+    /// The new plan's pin and the message statement's own source, released on every road.
+    struct Held(Option<CachedPlanHandle>, Option<plancache::CachedPlanSourceHandle>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                plancache::ReleaseCachedPlan(p);
+            }
+            if let Some(s) = self.1.take() {
+                plancache::DropCachedPlan(s);
+            }
+        }
+    }
+    let mut held = Held(None, None);
+    let source = if !cplan.is_null() {
+        plancache::CachedPlanSourceOf(cplan)
+    } else if gravity_entry_seams::replan_source::is_installed() && params == ParamListHandle::NULL && query_env == QueryEnvHandle::NULL {
+        let s = plancache::CachedPlanSourceHandle(gravity_entry_seams::replan_source::call(source_text, plan.stmt_location, plan.stmt_len)?);
+        held.1 = Some(s);
+        s
+    } else {
+        return Err(error);
+    };
+    let Some(new) = admitted_plan(source, params, query_env, cplan)? else { return Err(error) };
+    held.0 = Some(new);
+    let [stmt] = plancache::CachedPlanStmtList(new) else { return Err(error) };
+    if execmain_seams::note_cplan_for_query_desc::is_installed() {
+        execmain_seams::note_cplan_for_query_desc::call(new);
+    }
+    let query_desc = CreateQueryDesc(stmt, source_text, Some(snapmgr::GetActiveSnapshot()), None, dest.mydest(), params, query_env, 0)?;
+    let mut owner = QueryDescOwner(query_desc);
+    execmain_seams::executor_start::call(query_desc, 0)?;
+    run_process_query(query_desc, dest, qc)?;
+    owner.disarm();
+    FreeQueryDesc(query_desc);
+    Ok(())
+}
+
 fn run_process_query(
     query_desc: QueryDescHandle,
     dest: &mut DestReceiver<'_>,
     qc: Option<&mut QueryCompletion>,
 ) -> PgResult<()> {
-    execmain_seams::executor_start::call(query_desc, 0)?;
-
     execmain_seams::executor_run::call(query_desc, ForwardScanDirection, 0, dest)?;
 
     if let Some(qc) = qc {
@@ -1073,7 +1157,7 @@ fn PortalRunMulti<'mcx>(
                 execmain_seams::note_cplan_for_query_desc::call(cplan);
             }
             with_source_text(portal, |source_text| {
-                ProcessQuery(pstmt, source_text, params, query_env, receiver, stmt_qc)
+                ProcessQuery(pstmt, source_text, params, query_env, cplan, receiver, stmt_qc)
             })?;
 
             if guc_tables::backing::log_executor_stats() {

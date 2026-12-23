@@ -336,6 +336,63 @@ pub(crate) fn max_width(f: &dyn crate::catalog::Facts, t: u32) -> Option<u64> {
     Some(a8(8 + sub) + sub + 1)
 }
 
+/// The order PostgreSQL's table of `hj`'s build hands its rows on in, noted where an INSERT may show it (`order_shows`):
+/// each clause's hash of its build side as ExecHashJoin reads it, and what sizes the table.
+fn drain_order<'p>(b: &mut Builder<'p, '_>, hj: &'p HashJoin<'p>, hash: &'p Hash<'p>) {
+    let (Some(mcx), Some(input), true) = (b.alloc, hash.plan.lefttree.and_then(|n| n.as_plan()), order_shows(b.stmt)) else { return };
+    let cx = crate::effects::Cx::new(b.stmt, b.facts, b.arena);
+    let mut keys = NodeList::nil();
+    for c in hj.hashclauses.iter() {
+        let key = c.as_op_expr().filter(|o| o.args.len() == 2).and_then(|o| {
+            let x = o.args.nth(1);
+            let (_, f) = crate::catalog::keysem::hash_join_procs(b.facts, o.opno, o.inputcollid)?;
+            let calm = !crate::expr::has_subplan(x) && !crate::effects::of_expr(&cx, x, &crate::effects::PLAIN).acts && !crate::effects::of_call(b.facts, f).acts;
+            let args = calm.then(|| NodeList::make1(mcx, x).ok())??;
+            Node::mk(mcx, types_nodes::primnodes::FuncExpr { funcid: f, funcresulttype: 23, inputcollid: o.inputcollid, args, location: -1, ..Default::default() }).ok()
+        });
+        if key.is_none_or(|k| keys.lappend(mcx, k).is_err()) {
+            keys = NodeList::nil();
+            break;
+        }
+    }
+    let Some(keys) = Node::mk_list(mcx, keys).ok().and_then(|l| l.as_list()) else { return };
+    let (hash_node, width, skew) = (hash.plan.plan_node_id, input.plan_width, hash.skewTable != 0);
+    b.graph.drain_orders.push(crate::graph::DrainOrder { hash_node, keys, width, skew, charge: row_charge(b, input) }); // alloc: Cold
+}
+
+/// An INSERT of the statement reads its rows' order: ON CONFLICT stores the first of a key, a LIMIT below it the first
+/// rows (down the one-input nodes a subquery's LIMIT leaves between).
+fn order_shows(stmt: &types_nodes::plannodes::PlannedStmt<'_>) -> bool {
+    fn limited(mut n: Option<Node<'_>>) -> bool {
+        while let Some(x) = n {
+            if x.as_limit().is_some() {
+                return true;
+            }
+            n = match x.as_subquery_scan() {
+                Some(s) => s.subplan,
+                None => x.as_plan().filter(|p| p.righttree.is_none()).and_then(|p| p.lefttree),
+            };
+        }
+        false
+    }
+    stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).filter_map(|n| n.as_modify_table()).any(|m| m.operation == types_nodes::nodes_enums::CmdType::CMD_INSERT && (m.onConflictAction != 0 || limited(m.plan.lefttree)))
+}
+
+/// The bytes ExecHashTableInsert charges a row of `input`: HJTUPLE_OVERHEAD, the minimal tuple's header and its columns,
+/// each at its alignment; the columns of no fixed length take the rest of the planned width.
+fn row_charge(b: &Builder<'_, '_>, input: &types_nodes::plannodes::Plan<'_>) -> u32 {
+    let len = |te: Node<'_>| crate::catalog::expr_type::type_of(te).and_then(|t| b.facts.type_row(t)).map_or(0, |r| r.typlen.max(0) as u64);
+    let (mut off, mut fixed) = (0u64, true);
+    for l in input.targetlist.iter().map(len) {
+        // a fixed column's alignment: its length up to a double's (uuid and name, longer, are byte-aligned)
+        let align = if matches!(l, 2 | 4 | 8) { l } else { 1 };
+        off = off.next_multiple_of(align) + l;
+        fixed &= l > 0;
+    }
+    let data = if fixed { off } else { off.max(input.plan_width.max(0) as u64) };
+    u32::try_from(16 + 16 + data).unwrap_or(u32::MAX)
+}
+
 fn map_hash_join<'p>(b: &mut Builder<'p, '_>, hj: &'p HashJoin<'p>) -> Result<Open<'p>, Refusal> {
     let (plan, k) = (&hj.join.plan, Kind::HashJoin);
     let id = plan.plan_node_id;
@@ -418,6 +475,7 @@ fn map_hash_join<'p>(b: &mut Builder<'p, '_>, hj: &'p HashJoin<'p>) -> Result<Op
         let mut out = crate::ops::shared::breaker::emit(b, id, slot);
         crate::ops::shared::breaker::consume(b, &mut out, m);
         out.push(Op::Join(JoinDesc::Drain { matches: m, jointype: jt }));
+        drain_order(b, hj, hash);
         out
     } else {
         probe

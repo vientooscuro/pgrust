@@ -1688,6 +1688,10 @@ fn walk_graph<'p>(graph: &PipelineGraph<'p>, visit: Visit<'_, 'p>) -> (ContentKe
         let _ = fmt::Write::write_fmt(&mut h, format_args!("{ip:?}"));
     }
     record_rows(&mut h, graph);
+    for o in graph.drain_orders.iter() {
+        (o.hash_node, o.width, o.skew, o.charge).hash(&mut h);
+        nodes(&mut h, visit, o.keys);
+    }
     let tables = h.tables;
     alias(&mut h, &at, tables.as_slice());
     (ContentKey(h.key()), h.listed, tables)

@@ -1043,6 +1043,7 @@ backend/utils/cache/plancache/src/tests.rs	REWRITE_LOCK_CALLS	non-session
 backend/utils/cache/plancache/src/tests.rs	USAGE_TITLES	non-session
 backend/utils/cache/plancache/src/tests.rs	MESSAGE_PENDING	non-session
 backend/utils/cache/plancache/src/tests.rs	PLANNER_INLINES_ROW	non-session
+backend/utils/cache/plancache/src/tests.rs	PLANNER_RUNG	non-session
 backend/utils/cache/relcache/src/l2core.rs	TD_CLEANUP_ARMED	non-session
 backend/utils/cache/relcache/src/l2core.rs	TD_MIRRORS	non-session
 backend/utils/cache/relcache/src/l2core.rs	TD_NEXT_PRUNE	non-session

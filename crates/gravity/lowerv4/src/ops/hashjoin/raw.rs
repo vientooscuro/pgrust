@@ -14,7 +14,7 @@ use gravity_driver::{Error, Partial, PartitionPlan, Region, State};
 use gravity_kernels::table::image::AlignedImage;
 
 use crate::ops::hashjoin::layout;
-use crate::ops::hashjoin::build::{ALLOW, A_DENSE, A_KEEP, A_MARKS, BITS, DENSE, DIR, D_CSTR, D_VARLENA, EMPTY, END, FAILED, FLAGS, FORM, F_COMPACT, F_DUP, F_FP128, F_RANGE, F_RANGE0, F_SPLIT, GUARD, GUARD_BUCKETS, HASH, HDR, HI, KEPT, KIND, LIMIT, LO, LOW, MARKS, N, NULLKEY, PHASE, REC, RF_BITS, SLOTS, TOP, WORDS};
+use crate::ops::hashjoin::build::{ALLOW, A_DENSE, A_KEEP, A_MARKS, A_ORDER, BITS, DENSE, DIR, D_CSTR, D_VARLENA, EMPTY, END, FAILED, FLAGS, FORM, F_COMPACT, F_DUP, F_FP128, F_RANGE, F_RANGE0, F_SPLIT, GUARD, GUARD_BUCKETS, HASH, HDR, HI, KEPT, KIND, LIMIT, LO, LOW, MARKS, N, NULLKEY, PHASE, REC, RF_BITS, SLOTS, TOP, WORDS};
 use crate::ops::hashjoin::strategies::rowfilter;
 use crate::ops::hashjoin::rt::{dir_bits, past_share};
 use crate::ops::hashjoin::strategies::dense_bits as bits;
@@ -429,6 +429,9 @@ pub(crate) unsafe fn kept(d: *const u8) -> usize {
 /// count, `KEPT` theirs, `F_SPLIT` set.
 unsafe fn split(t: &Rt) {
     let (mut i, mut j) = (0, t.n);
+    if rd::<u8>(t.d, ALLOW) & A_ORDER != 0 {
+        (i, j) = (split_in_order(t), 0);
+    }
     while i < j {
         if *t.link(i) & LOW != NULLKEY {
             i += 1;
@@ -441,6 +444,23 @@ unsafe fn split(t: &Rt) {
     }
     (i..t.n).for_each(|k| *t.link(k) &= !LOW);
     (wr::<u64>(t.d, N, i as u64), wr::<u64>(t.d, KEPT, (t.n - i) as u64), wr::<u8>(t.d, FLAGS, rd::<u8>(t.d, FLAGS) | F_SPLIT));
+}
+
+/// `split`'s records in their order: the keyed ones moved up in place, the others through a copy; the keyed count.
+unsafe fn split_in_order(t: &Rt) -> usize {
+    let (mut held, mut n) = (gravity_fn::arena::ChargedVec::<u8>::new(Some(memledger::charge::statement_owner()), memledger::Kind::HashBuild), 0);
+    for i in 0..t.n {
+        if *t.link(i) & LOW == NULLKEY {
+            held.with_vec(|v| v.extend_from_slice(core::slice::from_raw_parts(t.rec(i), t.rec))); // alloc: Exec charged
+        } else {
+            if n != i {
+                core::ptr::copy_nonoverlapping(t.rec(i), t.rec(n), t.rec);
+            }
+            n += 1;
+        }
+    }
+    held.with_vec(|v| core::ptr::copy_nonoverlapping(v.as_ptr(), t.rec(n), v.len()));
+    n
 }
 
 /// The marks array placed past the records, its offset in `MARKS` (the directory follows it, `Rt::dir`); its bytes

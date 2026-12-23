@@ -18,6 +18,36 @@ use crate::ops::hashjoin::spill::raw::{file_len, serialize_each, serialize_over}
 use crate::ops::hashjoin::drain::part::{claim_parts, phase, resume, CLAIMED, PH_END};
 use crate::ops::hashjoin::drain::spill::{drain_head, u_part, MAGIC_U};
 
+gravity_abi::host! {
+    /// The records `[from, to)` of spool `h`, a drain's joined and drained rows, sorted as PostgreSQL's hash join returns them
+    /// (pg_order.rs `arrange`): `total` the build's keyed records, `est` and `width` (the skew table's bit 32) the Hash's
+    /// estimate, `shape` the bytes a row is charged, the record's columns (bit 32) and the hash values' count (bit 48). The
+    /// table is sized by the statement's work_mem and hash_mem_multiplier now, as ExecHashTableCreate reads them. 0, or
+    /// `ERROR` with the error stashed.
+    /// # Safety — `h` is a live spool cell whose records `[0, to)` are written, each `shape`'s columns wide.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn drain_pg_order(ctx: *mut Ctx, h: u64, from: u64, to: u64, total: u64, est: u64, width: u64, shape: u64) -> i64 {
+        use gravity_program::cost::pg_hash::{hash_sizes, Unmatched};
+        if to <= from + 1 {
+            return 0;
+        }
+        let (charge, nc, nkeys) = (shape & u32::MAX as u64, (shape >> 32 & 0xffff) as usize, (shape >> 48) as usize);
+        let mem = guc_tables::vars::work_mem.read() as f64 * guc_tables::vars::hash_mem_multiplier.read() * 1024.0;
+        let sizes = hash_sizes(total, est as f64, width as u32 as i32, width >> 32 != 0, mem, charge);
+        let (rec, n) = (nc + nc.div_ceil(8), (to - from) as usize);
+        let base = (h as usize as *const u8).add(gravity_kernels::ops::shared::object::entries::SPOOL_BASE).cast::<u64>().read();
+        let spool = core::slice::from_raw_parts_mut((base as usize as *mut u64).add(from as usize * rec), n * rec);
+        let owner = || crate::rep::varlena::raw::value::owner(ctx as u64, usize::MAX);
+        let kind = |o: Option<(memledger::Owner, memledger::Kind)>| o.map_or(memledger::Kind::Region, |o| o.1);
+        let mut work = gravity_fn::arena::ChargedVec::new(owner().map(|o| o.0), kind(owner()));
+        work.with_vec(|w| {
+            w.reserve_exact(n); // alloc: Exec charged
+            crate::ops::hashjoin::drain::pg_order::arrange(spool, nc, nkeys, &Unmatched::new(&sizes, charge), w, &mut Vec::with_capacity(rec)); // alloc: Exec
+        });
+        0
+    }
+}
+
 /// The drain part of the partition at pair region `m` written and flushed: `drain_pieces` put to the stage as they come
 /// (no copy of the part; the stage writes it as epochs of its own size, which a read joins back). A partition no kept row
 /// reached is not written: the drain reads its build part whole. 0, or `FAILED` held.

@@ -247,12 +247,19 @@ fn compute(px: &Px<'_, '_>, slot: u8, build: usize) -> Shape {
             _ => crate::refuse!(bp.node_id, Reason::Shape { why: ShapeWhy("a join payload the build row cannot bound") }),
         },
     };
+    let mut pay = pay;
+    gx.sort_reads(build, &mut |n| {
+        uses(n, INNER_VAR, &mut pay);
+    });
     if pay.len() > crate::ops::hashjoin::layout::MAX_PAY {
         crate::refuse!(bp.node_id, Reason::Shape { why: ShapeWhy("a join payload wider than PostgreSQL's 1664 target columns") });
     }
     let mut s = new_shape(slot, build, probe, pay, false);
     if fifo {
         s.allow |= crate::ops::hashjoin::build::A_FIFO;
+    }
+    if gx.sorted_build(build) {
+        s.allow |= crate::ops::hashjoin::build::A_ORDER;
     }
     if rf {
         s.allow |= crate::ops::hashjoin::build::A_RF;

@@ -8875,6 +8875,7 @@ dependencies = [
  "gravity_lower",
  "gravity_program",
  "guc_seams",
+ "guc_tables",
  "init_small",
  "leader_tls",
  "mbutils_seams",

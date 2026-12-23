@@ -2008,6 +2008,7 @@ pub fn AdoptCachedPlan(
     };
     ctx_ref(source_ctx).set_ident(Some(ident_prefix(trees.query_string)));
     let h = register_source(CachedPlanSource {
+        rung: None,
         handle_gen: 0,
         query_string: trees.query_string,
         commandTag: e.source.command_tag,

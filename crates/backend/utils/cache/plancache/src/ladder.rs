@@ -1,0 +1,138 @@
+//! Another plan for a write Gravity refuses at its admission. The planner's switches steer it away from the join and scan
+//! methods whose write forms the lowering may not take (`RUNGS`); each rung's plan is built, and the cheapest one admitted
+//! is run. The refusal comes before the executor takes anything (exec admit/entry), so nothing is undone. The rung is kept
+//! on the source: its later plans, generic or custom, are built under it, until the statement is analyzed again.
+use super::*;
+use types_nodes::Node;
+
+/// The planner methods each rung turns off.
+const RUNGS: &[&[&str]] = &[
+    &["enable_mergejoin"],
+    &["enable_mergejoin", "enable_nestloop", "enable_indexscan", "enable_indexonlyscan", "enable_bitmapscan"],
+    &["enable_hashjoin", "enable_nestloop"],
+    &["enable_hashjoin", "enable_mergejoin", "enable_indexscan", "enable_indexonlyscan", "enable_bitmapscan"],
+    &["enable_hashjoin", "enable_mergejoin", "enable_bitmapscan"],
+];
+
+/// The switches a rung turns on first, the session's own `SET enable_hashjoin = off` among them: they are costs, and the
+/// one plan Gravity takes may need the method they price out (tcop's `REPLAN_DEFAULTS`).
+#[cfg(not(test))]
+const METHODS: &[&str] = &[
+    "enable_seqscan",
+    "enable_indexscan",
+    "enable_indexonlyscan",
+    "enable_bitmapscan",
+    "enable_tidscan",
+    "enable_sort",
+    "enable_incremental_sort",
+    "enable_hashagg",
+    "enable_material",
+    "enable_memoize",
+    "enable_nestloop",
+    "enable_mergejoin",
+    "enable_hashjoin",
+];
+
+/// `stmt` writes, and no part of what it writes is picked by its rows' order, which is the plan's: no ON CONFLICT (the
+/// first row of a key) and no LIMIT.
+pub fn replannable_write(stmt: &PlannedStmt<'_>) -> bool {
+    fn ordered(n: Node<'_>) -> bool {
+        if n.as_limit().is_some() || n.as_modify_table().is_some_and(|m| m.onConflictAction != 0) {
+            return true;
+        }
+        let list = n.as_append().map(|a| &a.appendplans).or_else(|| n.as_merge_append().map(|a| &a.mergeplans));
+        list.is_some_and(|l| l.iter().any(ordered))
+            || n.as_subquery_scan().and_then(|s| s.subplan).is_some_and(ordered)
+            || n.as_plan().is_some_and(|p| p.lefttree.is_some_and(ordered) || p.righttree.is_some_and(ordered))
+    }
+    let write = matches!(stmt.commandType, CmdType::CMD_INSERT | CmdType::CMD_UPDATE | CmdType::CMD_DELETE | CmdType::CMD_MERGE);
+    (write || stmt.hasModifyingCTE) && stmt.utilityStmt.is_none() && !stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).any(ordered)
+}
+
+/// The cheapest plan of `h`'s one statement, built for `params` as the refused plan was, that `admit` takes; `None` when it
+/// takes none. The caller's pin on it is its own; a refused generic plan gives up its slot to it.
+pub fn GetAdmittedPlan(
+    h: CachedPlanSourceHandle,
+    params: ParamListHandle,
+    queryEnv: QueryEnvHandle,
+    refused: CachedPlanHandle,
+    admit: &mut dyn FnMut(CachedPlanHandle, &'static PlannedStmt<'static>) -> PgResult<bool>,
+) -> PgResult<Option<CachedPlanHandle>> {
+    let generic = !refused.is_null() && CachedPlanIsSourceGeneric(refused);
+    let bound = if generic { ParamListHandle::NULL } else { params };
+    let kept = with_source(h, |src| src.rung);
+    let mut plans: Vec<(f64, usize, CachedPlanHandle)> = Vec::with_capacity(RUNGS.len());
+    let mut search = || -> PgResult<Option<usize>> {
+        for rung in 0..RUNGS.len() {
+            with_source(h, |src| src.rung = Some(rung as u8));
+            let plan = BuildCachedPlan(h, bound, queryEnv)?;
+            with_cache(|pc| {
+                let saved = source_mut(pc, h).is_saved;
+                let p = plan_mut(pc, plan);
+                p.refcount += 1;
+                p.is_saved = saved;
+                plans.push((cached_plan_cost(p.stmt_list, false), rung, plan));
+            });
+        }
+        plans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (i, &(_, _, plan)) in plans.iter().enumerate() {
+            if let [stmt] = CachedPlanStmtList(plan) {
+                if admit(plan, stmt)? {
+                    return Ok(Some(i));
+                }
+            }
+        }
+        Ok(None)
+    };
+    let found = search();
+    let chosen = found.as_ref().ok().copied().flatten().map(|i| plans.swap_remove(i));
+    with_source(h, |src| src.rung = chosen.map_or(kept, |c| Some(c.1 as u8)));
+    for (_, _, plan) in plans {
+        ReleaseCachedPlan(plan);
+    }
+    found?;
+    let Some((cost, _, plan)) = chosen else { return Ok(None) };
+    if generic {
+        let replaced = with_cache(|pc| {
+            if !plan_mut(pc, plan).is_valid {
+                return false;
+            }
+            let src = source_mut(pc, h);
+            if !src.is_valid || src.gplan != Some(refused) {
+                return false;
+            }
+            (src.gplan, src.generic_cost) = (Some(plan), cost);
+            plan_mut(pc, plan).refcount += 1;
+            true
+        });
+        if replaced {
+            ReleaseCachedPlan(refused);
+        }
+    }
+    Ok(Some(plan))
+}
+
+/// `plan` run under the switches of rung `rung`, for the planner alone.
+#[cfg(not(test))]
+pub(crate) fn under<R>(rung: Option<u8>, plan: impl FnOnce() -> PgResult<R>) -> PgResult<R> {
+    let Some(names) = rung.and_then(|r| RUNGS.get(r as usize)) else { return plan() };
+    let nest = guc::NewGUCNestLevel();
+    let planned = (|| {
+        let on = METHODS.iter().filter(|n| !names.contains(n)).map(|n| (n, "on"));
+        for (name, value) in on.chain(names.iter().map(|n| (n, "off"))) {
+            guc::set_config_option(name, Some(value), types_guc::PGC_USERSET, types_guc::PGC_S_SESSION, guc::GUC_ACTION_SAVE, true, ERROR, false)?;
+        }
+        plan()
+    })();
+    guc::AtEOXact_GUC(false, nest);
+    planned
+}
+
+/// The unit tests' planner reads the rung itself: they hold no GUC tables.
+#[cfg(test)]
+pub(crate) fn under<R>(rung: Option<u8>, plan: impl FnOnce() -> PgResult<R>) -> PgResult<R> {
+    tests::PLANNER_RUNG.set(rung);
+    let r = plan();
+    tests::PLANNER_RUNG.set(None);
+    r
+}
