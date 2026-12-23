@@ -2,12 +2,14 @@
 //! plan calls are prepared as their first call in a session would (`fmgr_sql`), their statements planned without
 //! arguments, and for a call whose arguments the plan already holds, with them too. Each plan is admitted by Gravity as
 //! a nested start admits it and offered to the other backends, so the first client call after a restart finds the
-//! body's analysis, its plans and their programs. Nothing is executed: no user function runs
+//! body's analysis, its plans and their programs. A PL/pgSQL function is prepared by its own crate (`warm_plpgsql`), its
+//! statements planned without arguments and admitted here. Nothing is executed: no user function runs
 //! (`fmgr_core::UserCallsBarred`: the planner folds none, a handler entered for one raises), and a plan that lacks what
 //! a folded user function would give is not published (plancache, by `fmgr_core::withheld_folds`).
 
 use datum::Datum;
 use nodes_core::NodeWalker;
+use types_core::catalog::{FirstNormalObjectId, RECORDARRAYOID, RECORDOID};
 use types_core::Oid;
 use types_error::{PgResult, ERRCODE_QUERY_CANCELED, ERROR};
 use types_nodes::plannodes::PlannedStmt;
@@ -38,9 +40,16 @@ impl Left {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Body {
+    Sql,
+    PlPgSql,
+}
+
 /// One call to prepare: the function, its input collation and its arguments, if the plan holds every one.
 struct Call {
     fn_oid: Oid,
+    body: Body,
     collation: Oid,
     args: Option<Vec<(Datum, bool)>>,
 }
@@ -74,43 +83,86 @@ fn isolated(f: impl FnOnce() -> PgResult<()>) -> PgResult<()> {
 }
 
 fn warm_plan(pstmt: &PlannedStmt<'_>, params: ParamListHandle, depth: u32, left: &mut Left, admitted: &mut u32) -> PgResult<()> {
-    for call in calls(pstmt, params, &mut plain_sql_function)? {
+    for call in calls(pstmt, params, &mut plain_function)? {
         if left.take(&call) {
-            isolated(|| warm_call(&call, depth, left, admitted))?;
+            isolated(|| match call.body {
+                Body::Sql => warm_call(&call, depth, left, admitted),
+                Body::PlPgSql => warm_plpgsql(&call, depth, left, admitted),
+            })?;
         }
     }
     Ok(())
 }
 
-/// A SQL-language function a plain call reaches through `fmgr_sql` with nothing resolved from the call site: no set
-/// result, no polymorphic argument or result, not volatile (its statements read only and are planned together), and
-/// neither SECURITY DEFINER nor with settings of its own: such a call plans as another user or under other settings.
-fn plain_sql_function(fn_oid: Oid) -> PgResult<bool> {
-    let Some(tup) = SearchSysCache1(PROCOID, SysCacheKey::Value(Datum::from_oid(fn_oid)))? else { return Ok(false) };
+/// The function's statements are planned as `GetCachedPlan` plans them without arguments: a call's own are never known
+/// to its plans. Of a function warmed before in this session nothing is left to offer, and nothing is planned.
+fn warm_plpgsql(call: &Call, depth: u32, left: &mut Left, admitted: &mut u32) -> PgResult<()> {
+    if !sql_functions_seams::warm_plpgsql::is_installed() {
+        return Ok(());
+    }
+    sql_functions_seams::warm_plpgsql::call(call.fn_oid, call.collation, &mut |psrc, expression| {
+        let psrc = plancache::CachedPlanSourceHandle(psrc);
+        let mut cplan = Released(plancache::GetCachedPlan(psrc, ParamListHandle::NULL, None, QueryEnvHandle::NULL)?);
+        // NULLs of the parameters' types: a list for the admission to resolve parameters in, never values.
+        let nulls: Vec<ParamExternData> = plancache::CachedPlanParamTypes(psrc)
+            .iter()
+            .map(|&ptype| ParamExternData { value: Datum::null(), isnull: true, pflags: PARAM_FLAG_CONST, ptype })
+            .collect();
+        let params = Registered(if nulls.is_empty() { ParamListHandle::NULL } else {
+            // SAFETY: `nulls` outlives the handle, freed by `Registered`'s drop first.
+            unsafe { types_portal::params::register_pl_owned(&nulls) }
+        });
+        let taken = expression || admit(psrc, &mut cplan, params.0, false)?;
+        *admitted += u32::from(taken && !expression);
+        if depth + 1 < DEPTH_MAX {
+            for stmt in plancache::CachedPlanStmtList(cplan.0).iter().filter(|s| s.utilityStmt.is_none()) {
+                warm_plan(stmt, ParamListHandle::NULL, depth + 1, left, admitted)?;
+            }
+        }
+        Ok(taken)
+    })
+}
+
+/// A function of one of the two languages a plain call reaches through its handler with nothing resolved from the call
+/// site: no set result, no polymorphic or record argument or result, in SQL not volatile (its statements read only and
+/// are planned together), and neither SECURITY DEFINER nor with settings of its own: such a call plans as another user
+/// or under other settings.
+fn plain_function(fn_oid: Oid) -> PgResult<Option<Body>> {
+    let Some(tup) = SearchSysCache1(PROCOID, SysCacheKey::Value(Datum::from_oid(fn_oid)))? else { return Ok(None) };
     let attr = |n| SysCacheGetAttr(PROCOID, &tup, n).map(|(d, _)| d);
-    let r = (|| -> PgResult<bool> {
-        if attr(crate::ANUM_PG_PROC_PROLANG)?.as_oid() != fmgr_core::SQL_LANGUAGE_ID
-            || attr(crate::ANUM_PG_PROC_PROKIND)?.as_i8() != b'f' as i8
+    let r = (|| -> PgResult<Option<Body>> {
+        let scratch = mcx::MemoryContext::new("sqlfn warm");
+        let language = attr(crate::ANUM_PG_PROC_PROLANG)?.as_oid();
+        let body = if language == fmgr_core::SQL_LANGUAGE_ID {
+            Body::Sql
+        } else if fn_oid >= FirstNormalObjectId
+            && lsyscache::get_language_name(scratch.mcx(), language, true)?.is_some_and(|n| n.as_str() == "plpgsql")
+        {
+            Body::PlPgSql
+        } else {
+            return Ok(None);
+        };
+        let resolved = |t: Oid| crate::is_polymorphic(t) || (body == Body::PlPgSql && matches!(t, RECORDOID | RECORDARRAYOID));
+        if attr(crate::ANUM_PG_PROC_PROKIND)?.as_i8() != b'f' as i8
             || attr(crate::ANUM_PG_PROC_PRORETSET)?.as_bool()
             || attr(crate::ANUM_PG_PROC_PROSECDEF)?.as_bool()
             || !SysCacheGetAttr(PROCOID, &tup, crate::ANUM_PG_PROC_PROCONFIG)?.1
-            || attr(crate::ANUM_PG_PROC_PROVOLATILE)?.as_i8() == b'v' as i8
-            || crate::is_polymorphic(attr(crate::ANUM_PG_PROC_PRORETTYPE)?.as_oid())
+            || (body == Body::Sql && attr(crate::ANUM_PG_PROC_PROVOLATILE)?.as_i8() == b'v' as i8)
+            || resolved(attr(crate::ANUM_PG_PROC_PRORETTYPE)?.as_oid())
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let scratch = mcx::MemoryContext::new("sqlfn warm");
         let argtypes = crate::read_oidvector_attr(scratch.mcx(), attr(crate::ANUM_PG_PROC_PROARGTYPES)?)?;
-        Ok(argtypes.len() <= crate::cache::MAX_SQL_FN_ARGS && !argtypes.iter().any(|&t| crate::is_polymorphic(t)))
+        Ok((argtypes.len() <= crate::cache::MAX_SQL_FN_ARGS && !argtypes.iter().any(|&t| resolved(t))).then_some(body))
     })();
     ReleaseSysCache(tup);
     r
 }
 
-/// The plan's calls (`FuncExpr`, one per function, one with known arguments if there is any) of the functions `sql`
+/// The plan's calls (`FuncExpr`, one per function, one with known arguments if there is any) of the functions `body`
 /// accepts, in plan order: the targets, quals, function scans and VALUES lists of every plan node and subplan.
-fn calls(pstmt: &PlannedStmt<'_>, params: ParamListHandle, sql: &mut dyn FnMut(Oid) -> PgResult<bool>) -> PgResult<Vec<Call>> {
-    let mut w = Calls { params, sql, out: Vec::new() };
+fn calls(pstmt: &PlannedStmt<'_>, params: ParamListHandle, body: &mut dyn FnMut(Oid) -> PgResult<Option<Body>>) -> PgResult<Vec<Call>> {
+    let mut w = Calls { params, body, out: Vec::new() };
     if let Some(n) = pstmt.planTree {
         plan_node(n, &mut w)?;
     }
@@ -141,7 +193,7 @@ fn plan_node<'mcx>(n: Node<'mcx>, w: &mut Calls<'_>) -> PgResult<()> {
 
 struct Calls<'a> {
     params: ParamListHandle,
-    sql: &'a mut dyn FnMut(Oid) -> PgResult<bool>,
+    body: &'a mut dyn FnMut(Oid) -> PgResult<Option<Body>>,
     out: Vec<Call>,
 }
 
@@ -153,9 +205,13 @@ impl<'mcx> NodeWalker<'mcx> for Calls<'_> {
                 if taken.is_none_or(|i| self.out[i].args.is_none()) {
                     let args = known_args(f.args.iter(), self.params);
                     match taken {
-                        Some(i) if args.is_some() => self.out[i] = Call { fn_oid: f.funcid, collation: f.inputcollid, args },
-                        None if (self.sql)(f.funcid)? => self.out.push(Call { fn_oid: f.funcid, collation: f.inputcollid, args }),
-                        _ => {}
+                        Some(i) if args.is_some() => self.out[i] = Call { collation: f.inputcollid, args, ..self.out[i] },
+                        Some(_) => {}
+                        None => {
+                            if let Some(body) = (self.body)(f.funcid)? {
+                                self.out.push(Call { fn_oid: f.funcid, body, collation: f.inputcollid, args });
+                            }
+                        }
                     }
                 }
             }
@@ -324,7 +380,7 @@ mod tests {
         let mut asked = Vec::new();
         let got = calls(&pstmt, ParamListHandle::NULL, &mut |f| {
             asked.push(f);
-            Ok(f != 20_003)
+            Ok((f != 20_003).then_some(Body::Sql))
         })
         .unwrap();
         let taken: Vec<(Oid, Option<Vec<usize>>)> = got.iter().map(|c| (c.fn_oid, c.args.as_ref().map(|v| v.iter().map(|a| a.0.as_usize()).collect()))).collect();
@@ -339,7 +395,7 @@ mod tests {
     /// Calls with unknown arguments ahead of the known ones in plan order leave those their share, and the reverse.
     #[test]
     fn each_kind_of_call_has_its_own_budget() {
-        let call = |known: bool| Call { fn_oid: 20_000, collation: 0, args: known.then(Vec::new) };
+        let call = |known: bool| Call { fn_oid: 20_000, body: Body::Sql, collation: 0, args: known.then(Vec::new) };
         let mut left = Left { known: 2, unknown: 1 };
         let taken: Vec<bool> = [false, false, true, false, true, true].iter().map(|&k| left.take(&call(k))).collect();
         assert_eq!(taken, [true, false, true, false, true, false]);

@@ -28,6 +28,18 @@ seam_core::seam!(
 seam_core::seam!(
     /// The statement replay: the SQL-language bodies `pstmt` calls, planned without arguments, and with them where the
     /// plan already holds each (constants, or `params`' values), and admitted by Gravity, nested calls of those too.
+    /// PL/pgSQL bodies are planned without arguments.
     /// Nothing is executed, and a body that fails costs only its own warm. The statements admitted.
     pub fn warm_calls<'s>(pstmt: &'s types_nodes::plannodes::PlannedStmt<'s>, params: types_portal::ParamListHandle) -> PgResult<u32>
+);
+
+seam_core::seam!(
+    /// The statement replay: the statements and the expressions (true) of a PL/pgSQL function prepared in order, each
+    /// handed to `admit` by its `CachedPlanSourceHandle`, which plans it without arguments and says whether the other
+    /// backends may have it.
+    pub fn warm_plpgsql(
+        fn_oid: types_core::Oid,
+        collation: types_core::Oid,
+        admit: &mut dyn FnMut(u64, bool) -> PgResult<bool>,
+    ) -> PgResult<()>
 );

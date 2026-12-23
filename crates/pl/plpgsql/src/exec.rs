@@ -39,6 +39,8 @@ use types_portal::params::{ParamExternData, PARAM_FLAG_CONST};
 use crate::ast::*;
 use crate::errcodes::EXCEPTION_LABEL_MAP;
 
+pub(crate) mod warm;
+
 // CHECK_FOR_INTERRUPTS() (miscadmin.h), the heapam pattern: cold seam call
 // gated on the InterruptPending flag. A raised cancel/die comes back as the
 // Err; exception_matches_conditions keeps OTHERS from catching it (C parity).
