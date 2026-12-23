@@ -1400,6 +1400,7 @@ gravity/exec/src/inputs/front.rs	MEMO	non-session
 gravity/exec/src/inputs/front.rs	ZONE_ASKED	non-session	set by a walk that asks the session's zone; cleared at each walk's start
 gravity/exec/src/inputs/knobs/grant.rs	HANDED	non-session
 gravity/exec/src/inputs/knobs/grant.rs	KNOB_SNAPSHOT	non-session
+gravity/exec/src/inputs/knobs/grant.rs	NARROW_NOTES	non-session
 gravity/exec/src/inputs/knobs/grant.rs	OVERDRAW_LOGGED	non-session
 gravity/exec/src/inputs/knobs/grant.rs	RUNNING	non-session
 gravity/exec/src/inputs/knobs/grant.rs	SLOTS	non-session
