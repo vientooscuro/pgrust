@@ -496,7 +496,7 @@ struct Share {
 }
 
 // After the statement or the expression ran to its end: offer the plan without arguments it ran, or, while it runs
-// custom plans, its analysis, to the other backends.
+// custom plans or one no other backend may take, its analysis, to the other backends.
 fn offer_plan(expr_id: u32) {
     use plancache::SharedEvent;
     let taken = EXPR_PLANS.with(|t| {
@@ -511,7 +511,8 @@ fn offer_plan(expr_id: u32) {
     if !share.probe.current() || plancache::CachedPlanSharedSelect(psrc) {
         return;
     }
-    let open = match plancache::CachedPlanSlotGeneric(psrc) {
+    let generic = plancache::CachedPlanSlotGeneric(psrc);
+    let open = match generic.filter(|&cplan| !plancache::CachedPlanIsOwn(cplan)) {
         Some(cplan) => matches!(
             plancache::ShareFunctionPlan(psrc, cplan, &share.probe, 0),
             SharedEvent::Transaction | SharedEvent::Private
@@ -521,7 +522,7 @@ fn offer_plan(expr_id: u32) {
                 share.source_offered = true;
                 plancache::ShareFunctionSource(psrc, &share.probe, 0);
             }
-            true
+            generic.is_none()
         }
     };
     if open {

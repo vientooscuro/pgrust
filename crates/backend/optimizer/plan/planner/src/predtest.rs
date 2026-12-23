@@ -892,6 +892,7 @@ fn operator_predicate_proof<'mcx>(
             location: -1,
         },
     )?;
+    fmgr_core::note_fold(test_expr.as_op_expr().expect("made above").opfuncid);
     let result = execexpr::evaluate_expr(mcx, test_expr, BOOLOID, -1, InvalidOid)?;
     let result = result.as_const().expect("evaluate_expr yields a Const");
     if result.constisnull {

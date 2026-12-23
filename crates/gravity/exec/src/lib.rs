@@ -973,12 +973,12 @@ mod d1789_slot_owners {
         assert!(k5000.values().all(|&n| n <= crate::admit::memo::WAYS));
     }
 
-    fn program() -> Arc<Program> {
+    pub(crate) fn program() -> Arc<Program> {
         let layout = Layout { nsites: 0, out_natts: 0, out_rows: 1, scratch_bytes: 0, exec_bytes: 0 };
         Arc::new(Program::with_pipelines(layout, &[], &[], WritePlan::SELECT, [(Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite), Code::hand(nop))])) // alloc: Cold
     }
 
-    fn admitted(p: &Arc<Program>) -> Box<Admitted> {
+    pub(crate) fn admitted(p: &Arc<Program>) -> Box<Admitted> {
         let key_exprs = shapes::KeyExprs { stable: Vec::new().into_boxed_slice(), exprs: Vec::new(), acl_funcs: Vec::new(), filters: 0, rechecks: 0 }; // alloc: Cold
         Box::new(Admitted { shape: "d1789", program: p.clone(), registry: shapes::empty_registry(), key_exprs, nkparams: 0, keys: [shapes::KeySrc::Const(0); shapes::SHAPE_PARAMS], cmd: gravity_program::Cmd::Select, out_natts: 0, eval_at_execute: false, sort_keys: [0; 4], nsort: 0, walk: None, pstmt: None, graph: None, params: types_portal::ParamListHandle::NULL, query_env: types_portal::QueryEnvHandle::NULL, timezone: None, memo: Default::default(), keep: None, ident: None, roads: Default::default() }) // alloc: Cold
     }

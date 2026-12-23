@@ -232,6 +232,10 @@ pub(super) fn try_parse(sql: &str, declared: &[Oid]) -> PgResult<bool> {
     snapmgr::PushActiveSnapshot(&snap)?;
     let ok = current(source) && plancache::TryLockCachedQuery(source)? && current(source);
     snapmgr::PopActiveSnapshot()?;
-    if !ok { clear() }
+    if ok {
+        plancache::RestartCachedPlan(source);
+    } else {
+        clear();
+    }
     Ok(ok)
 }

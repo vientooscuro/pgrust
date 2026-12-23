@@ -120,6 +120,7 @@ libc = "0.2"
 
 [dev-dependencies]
 pgrc_read = { path = "../../backend/access/pgrcolumnar/pgrc_read" } # m3_fetch.rs test: FetchRecipe::for_test's registry
+gravity_hosts_rig = { path = "../hosts_rig" } # admit/entry/run.rs failed_open: a bitmap recipe
 gravity_parallel = { path = "../parallel", features = ["fixture-pool"] }
 gravity_program = { path = "../program", features = ["hand", "rig"] }
 plancache_portal_seams = { path = "../../backend/utils/cache/plancache_portal_seams" }
