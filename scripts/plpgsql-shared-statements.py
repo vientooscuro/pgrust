@@ -36,6 +36,12 @@ create type pls.rev as (v int);
 create collation pls.coll (provider = libc, locale = 'C');
 create text search configuration pls.conf (copy = simple);
 create function pls.nested(p pls.around) returns int language plpgsql stable as $$ begin return ((p).f).g; end $$;
+create function pls.mk(x int) returns pls.inside language sql stable as $$ select row($1, $1 * 10)::pls.inside $$;
+create function pls.pick(x int) returns int language sql stable as $$ select (pls.mk($1)).g $$;
+create function pls.picked(x int) returns int language plpgsql stable as $$ declare r int; begin select pls.pick(x) into r; return r; end $$;
+create function pls.each(x int) returns setof pls.inside language sql stable as $$ select k, k * 10 from pls.t where k <= $1 $$;
+create function pls.summed(x int) returns int language plpgsql stable as $$
+declare r int; begin select sum((e).g) into r from pls.each(x) e; return r; end $$;
 create function pls.collated(a text) returns bool language plpgsql stable as $$ begin return a < 'B' collate pls.coll; end $$;
 create function pls.words(a text) returns tsvector language plpgsql stable as $$ begin return to_tsvector('pls.conf', a); end $$;
 create function pls.tsv(a text) returns tsvector language plpgsql immutable as $$ begin return to_tsvector('pls.conf', a); end $$;
@@ -391,6 +397,10 @@ CALLS = [
     ("trigger-other", "insert into pls.tt2 values ('y', $1::bigint) returning *", [1]),
     ("nested", "select pls.nested($1::pls.around)", ['("(1,2)")']),
     ("nested-top", "select (($1::pls.around).f).g", ['("(1,2)")']),
+    ("inlined", "select pls.picked($1::int)", [1]),
+    ("inlined-top", "select pls.pick($1::int)", [1]),
+    ("inlined-rows", "select pls.summed($1::int)", [3]),
+    ("inlined-rows-top", "select (e).g from pls.each($1::int) e order by 1", [2]),
     ("collated", "select pls.collated($1::text)", ["a"]),
     ("collated-top", "select $1::text < 'B' collate pls.coll", ["a"]),
     ("words", "select pls.words($1::text)", ["running dogs"]),
@@ -640,7 +650,7 @@ def transcript(conninfo, isolation):
             log(tag, s.Q(q))
         everywhere(tag, only)
 
-    meaning("attributes swapped", {"nested", "nested-top"},
+    meaning("attributes swapped", {"nested", "nested-top", "inlined", "inlined-top", "inlined-rows", "inlined-rows-top"},
             "alter type pls.inside rename attribute g to x", "alter type pls.inside rename attribute h to g")
     meaning("collation made anew", {"collated", "collated-top"}, "drop collation pls.coll", "create collation pls.coll (provider = icu, locale = 'en')")
     meaning("label added", {"ranked", "ranked-top"}, "alter type pls.grade add value 'a' before 'b'")

@@ -1067,8 +1067,8 @@ impl<'a> nodes_core::NodeWalker<'a> for RowTypes {
     }
 }
 
-fn row_type_relations(queries: &[Query<'static>]) -> PgResult<Vec<Oid>> {
-    let mut types = RowTypes(Vec::new());
+fn row_type_relations(queries: &[Query<'static>], inlined: Vec<Oid>) -> PgResult<Vec<Oid>> {
+    let mut types = RowTypes(inlined);
     for q in queries {
         nodes_core::query_tree_walker(q, &mut types, 0)?;
     }
@@ -1100,6 +1100,9 @@ struct Picked {
     binding: Vec<u8>,
     stmts: &'static [PlannedStmt<'static>],
     unnest_mode: i32,
+    // The types its plan was built from by inlining, and for a plan copied from an entry that entry's relations.
+    inlined_types: Vec<Oid>,
+    copied_relations: Vec<Oid>,
 }
 
 // The source and the plan in its slot, if both are of the shared kind. A
@@ -1165,6 +1168,8 @@ fn pick(
             binding,
             stmts: &[],
             unnest_mode: 0,
+            inlined_types: Vec::new(),
+            copied_relations: Vec::new(),
         };
         let Some(cplan) = cplan else { return Ok(picked) };
         let plan = plan_opt(pc, cplan).ok_or(Ineligible)?;
@@ -1183,6 +1188,11 @@ fn pick(
         }
         picked.stmts = plan.stmt_list;
         picked.unnest_mode = plan.unnest_mode;
+        picked.inlined_types.clone_from(&plan.inlined_types);
+        if let Some(pin) = &plan.shared {
+            let relation = |&(domain, _): &(Domain, u64)| if let Domain::Rel(relid) = domain { Some(relid) } else { None };
+            picked.copied_relations.extend(pin.0.deps.iter().filter_map(relation));
+        }
         Ok(picked)
     })
 }
@@ -1330,7 +1340,7 @@ fn snapshot(
     {
         return Err(SharedEvent::Environment);
     }
-    let picked = pick(h, cplan, probe, function.is_some())?;
+    let mut picked = pick(h, cplan, probe, function.is_some())?;
     // A function's statement is declared with its resolved argument types.
     let declared = if function.is_some() { picked.param_types } else { declared };
     let hash = group_hash(&probe.env, picked.sql, declared);
@@ -1340,8 +1350,10 @@ fn snapshot(
     if function.is_some() && picked.queries.iter().any(|q| body_reads_session(picked.raw, q)) {
         return Err(SharedEvent::Ineligible);
     }
-    let mut relations = row_type_relations(picked.queries).map_err(|_| SharedEvent::CopyFailed)?;
+    let inlined = core::mem::take(&mut picked.inlined_types);
+    let mut relations = row_type_relations(picked.queries, inlined).map_err(|_| SharedEvent::CopyFailed)?;
     relations.extend_from_slice(picked.relation_oids);
+    relations.append(&mut picked.copied_relations);
     // No catalog access and no lock from here on: the views checked below
     // are the ones the copies are made under.
     let domains = dependencies(&relations, picked.stmts);
@@ -1628,9 +1640,20 @@ fn body_reads_session(raw: &RawStmt<'_>, q: &Query<'_>) -> bool {
     walk(false) && (names_the_clock(raw) || walk(true))
 }
 
+// What the plan being built took from the function bodies inlined into it.
+pub(super) struct Inlined {
+    // A constant that reads the session.
+    pub(super) literal: bool,
+    pub(super) types: Vec<Oid>,
+}
+
 thread_local! {
-    // The plan being built holds a constant of an inlined body that reads the session.
-    static INLINED_LITERAL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static INLINED: core::cell::RefCell<Inlined> =
+        const { core::cell::RefCell::new(Inlined { literal: false, types: Vec::new() }) };
+}
+
+fn literal_noted() -> bool {
+    INLINED.with(|i| i.borrow().literal)
 }
 
 /// The planner parsed and analyzed the body of an SQL function to put it into
@@ -1638,33 +1661,42 @@ thread_local! {
 /// no check of the statement's own query sees. A plan with a constant whose
 /// input may read the session is this backend's alone.
 pub fn NoteInlinedFunctionBody(raw: &RawStmt<'_>, q: &Query<'_>) {
-    if !INLINED_LITERAL.get() && body_reads_session(raw, q) {
-        INLINED_LITERAL.set(true);
-    }
+    NoteInlinedSessionLiteral(InlinedBodyReadsSession(raw, q));
 }
 
 /// `NoteInlinedFunctionBody` in two steps, for an inliner that analyzes a body
 /// before it knows whether the body goes into the plan at all: whether the
 /// analyzed body holds such a literal (false when one is already noted) ...
 pub fn InlinedBodyReadsSession(raw: &RawStmt<'_>, q: &Query<'_>) -> bool {
-    !INLINED_LITERAL.get() && body_reads_session(raw, q)
+    !literal_noted() && body_reads_session(raw, q)
 }
 
 /// ... and, once the body went into the plan, that verdict.
 pub fn NoteInlinedSessionLiteral(reads: bool) {
     if reads {
-        INLINED_LITERAL.set(true);
+        INLINED.with(|i| i.borrow_mut().literal = true);
     }
+}
+
+/// This body of an SQL function went into the plan being built: whoever copies the plan depends on the types of its
+/// expressions, which simplification may leave no trace of (`(row(1, 2)::t).a`).
+pub fn NoteInlinedRowTypes(q: &Query<'_>) -> PgResult<()> {
+    // SAFETY: the walk only reads the query, during this call.
+    let q: &Query<'_> = unsafe { core::mem::transmute(q) };
+    let mut types = RowTypes(INLINED.with(|i| core::mem::take(&mut i.borrow_mut().types)));
+    let walked = nodes_core::query_tree_walker(q, &mut types, 0);
+    INLINED.with(|i| i.borrow_mut().types = types.0);
+    walked.map(|_| ())
 }
 
 // Around one plan's planning: a function run by the planner plans its own
 // statements in between.
-pub(super) fn begin_plan() -> bool {
-    INLINED_LITERAL.replace(false)
+pub(super) fn begin_plan() -> Inlined {
+    end_plan(Inlined { literal: false, types: Vec::new() })
 }
 
-pub(super) fn end_plan(outer: bool) -> bool {
-    INLINED_LITERAL.replace(outer)
+pub(super) fn end_plan(outer: Inlined) -> Inlined {
+    INLINED.with(|i| i.replace(outer))
 }
 
 /// Read the source's query list without keeping any of it: a source that
@@ -2059,6 +2091,8 @@ fn register_plan(
             function_lookup: false,
             settings: guc::store::plan_settings_fingerprint(),
             inlined_literal: false,
+            // The entry's relations are read off the entry (`pick`).
+            inlined_types: Vec::new(),
             withheld: false,
             stmt_list,
             executor_locks: None,

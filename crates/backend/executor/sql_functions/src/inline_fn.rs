@@ -338,6 +338,7 @@ fn inline_body<'a, 'mcx>(
         }
     }
     plancache::NoteInlinedSessionLiteral(reads_session);
+    plancache::NoteInlinedRowTypes(query)?;
     Ok(Some(newexpr))
 }
 

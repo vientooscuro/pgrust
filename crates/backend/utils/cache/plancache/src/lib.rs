@@ -35,7 +35,7 @@ mod unnamed;
 pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, CachedPlanSlotBound,
     CachedPlanSlotGeneric, CachedPlanStands,
-    InlinedBodyReadsSession, LinkSharedExpression, LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedSessionLiteral, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan, ShareFunctionSource, SharedEvent,
+    InlinedBodyReadsSession, LinkSharedExpression, LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedRowTypes, NoteInlinedSessionLiteral, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan, ShareFunctionSource, SharedEvent,
     SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
     SharedStatementStats, UnlinkSharedFunction, WithCachedPlanQueryList,
 };
@@ -156,6 +156,8 @@ struct CachedPlan {
     // The planner inlined a function body with a constant whose input may
     // read the session (`shared::NoteInlinedFunctionBody`).
     inlined_literal: bool,
+    // The types of the values the inlined bodies handle: folded away, they can be nowhere in the plan.
+    inlined_types: Vec<Oid>,
     // The statement replay kept the planner from folding a user function
     // (`fmgr_core::UserCallsBarred`): not the plan a session would build.
     withheld: bool,
@@ -1657,7 +1659,7 @@ fn BuildCachedPlan(
         requires_snapshot,
         boundParams,
     );
-    let inlined_literal = shared::end_plan(outer);
+    let inlined = shared::end_plan(outer);
     let withheld = fmgr_core::withheld_folds() != folds;
     let stmt_list = match result {
         Ok(list) => list,
@@ -1716,7 +1718,8 @@ fn BuildCachedPlan(
             admitting_for: None,
             function_lookup: false,
             settings,
-            inlined_literal,
+            inlined_literal: inlined.literal,
+            inlined_types: inlined.types,
             withheld,
             stmt_list,
             executor_locks: None,

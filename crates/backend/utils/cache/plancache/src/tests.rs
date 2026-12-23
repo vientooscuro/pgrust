@@ -47,6 +47,12 @@ fn stub_planner<'a, 'mcx>(
     if let Some((literal, consttype)) = PLANNER_INLINES.get() {
         stub_inlines(literal, consttype);
     }
+    if let Some(consttype) = PLANNER_INLINES_ROW.get() {
+        let m = test_mcx();
+        let mut q = select_query(m, false);
+        retarget(m, &mut q, |konst| Node::mk(m, Const { consttype, ..*konst.as_const().unwrap() }).unwrap());
+        NoteInlinedRowTypes(&q)?;
+    }
     let tree = Node::mk(
         mcx,
         ResultPlan {
@@ -2240,6 +2246,8 @@ thread_local! {
     static PLANNER_INLINES: Cell<Option<(&'static str, Oid)>> = const { Cell::new(None) };
     // A fold of a user function the statement replay bars.
     static PLANNER_WITHHOLDS: Cell<bool> = const { Cell::new(false) };
+    // The type of a value in a body the planner inlined, all of which it folded away.
+    static PLANNER_INLINES_ROW: Cell<Option<Oid>> = const { Cell::new(None) };
     // The inliner analyzed the body, then declined it (a body with a FROM clause): nothing of it is in the plan.
     static PLANNER_DECLINES: Cell<bool> = const { Cell::new(false) };
 }
@@ -2897,6 +2905,48 @@ fn a_field_of_a_field_depends_on_the_row_type_between() {
         ReleaseCachedPlan(plan);
         DropCachedPlan(h);
     }
+}
+
+// `(row(1, 2)::t).a` of an inlined body is `1` in the plan.
+#[test]
+fn a_plan_depends_on_the_row_types_of_the_bodies_inlined_into_it() {
+    let _serial = shared_setup();
+    let sql = "SELECT inlined row";
+    let stores = [TestStore::new(64 << 20), TestStore::new(64 << 20)];
+    let probe = open_probe();
+    let h = shared_source(sql);
+    PLANNER_INLINES_ROW.set(Some(INSIDE_TYPE));
+    let (plan, _) = bound(h, 1);
+    PLANNER_INLINES_ROW.set(None);
+    assert_eq!(stores[0].publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+
+    // Whoever copied the plan did not build it, and publishes it for the same types.
+    let reader = open_probe();
+    let found = stores[0].candidates(&reader, sql, &[INT4OID]);
+    let copy = AdoptCachedPlan(&found[0], reader.moves()).unwrap().expect("adopted");
+    SaveCachedPlan(copy).unwrap();
+    CachedPlanQueryList(copy).unwrap();
+    let copied = with_int_param(1, |params| {
+        assert!(AdoptBoundPlan(copy, &found, params).unwrap());
+        GetBoundPlan(copy, params).unwrap().0
+    });
+    assert_eq!(stores[1].publish(copy, copied, &reader, &[INT4OID]), SharedEvent::Published);
+    drop(found);
+
+    relation_moves(INSIDE_TYPE);
+    for store in &stores {
+        assert!(store.candidates(&open_probe(), sql, &[INT4OID]).is_empty());
+    }
+    // The next plan of the thread inlined nothing.
+    let (other, _) = bound(h, 2);
+    assert_eq!(stores[0].publish(h, other, &open_probe(), &[INT4OID]), SharedEvent::Published);
+    relation_moves(INSIDE_TYPE);
+    assert_eq!(stores[0].candidates(&open_probe(), sql, &[INT4OID]).len(), 1);
+    for plan in [plan, copied, other] {
+        ReleaseCachedPlan(plan);
+    }
+    DropCachedPlan(copy);
+    DropCachedPlan(h);
 }
 
 // What analysis and planning read beside the plancache callbacks' caches: a name of these catalogs can mean another
