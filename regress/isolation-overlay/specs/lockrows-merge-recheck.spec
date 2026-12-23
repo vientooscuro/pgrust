@@ -1,0 +1,51 @@
+# A row lock or a write over a merge join, both sides pulled from their indexes. The
+# recheck runs the join once over the locked row's newest version and must leave
+# the statement's own scans where they stopped: every later row still joins.
+
+setup
+{
+  CREATE TABLE mrg_a (id int PRIMARY KEY, v int);
+  CREATE TABLE mrg_b (id int PRIMARY KEY, lim int);
+  INSERT INTO mrg_a SELECT g, g FROM generate_series(1, 200) g;
+  INSERT INTO mrg_b SELECT g, 1000 FROM generate_series(1, 200) g;
+}
+setup { VACUUM ANALYZE mrg_a; }
+setup { VACUUM ANALYZE mrg_b; }
+
+teardown { DROP TABLE mrg_a, mrg_b; }
+
+session s1
+step b1     { BEGIN; }
+step out5   { UPDATE mrg_a SET v = 1000000 WHERE id = 5; }
+step touch5 { UPDATE mrg_a SET v = v WHERE id = 5; }
+step two    { UPDATE mrg_a SET v = 1000000 WHERE id IN (5, 100); }
+step b5     { UPDATE mrg_b SET lim = 0 WHERE id = 5; }
+step nob5   { DELETE FROM mrg_b WHERE id = 5; }
+step c1     { COMMIT; }
+
+session s2
+setup       { SET enable_hashjoin = off; SET enable_nestloop = off; SET enable_sort = off; }
+step b2     { BEGIN; }
+step x      { EXPLAIN (COSTS OFF) SELECT a.id FROM mrg_a a JOIN mrg_b b ON a.id = b.id AND a.v < b.lim FOR UPDATE; }
+step both   { SELECT a.id, b.lim FROM mrg_a a JOIN mrg_b b ON a.id = b.id AND a.v < b.lim FOR UPDATE; }
+step lim    { SELECT a.id, b.lim FROM mrg_a a JOIN mrg_b b ON a.id = b.id AND a.v < b.lim ORDER BY a.id LIMIT 20 FOR UPDATE OF a; }
+step upd    { WITH u AS (UPDATE mrg_a a SET v = a.v + 1 FROM mrg_b b WHERE a.id = b.id AND a.v < b.lim RETURNING a.id) SELECT count(*), sum(id) FROM u; }
+step updt   { UPDATE mrg_a a SET v = a.v + 5000 FROM mrg_b b WHERE a.id = b.id AND a.v < b.lim; }
+step del    { DELETE FROM mrg_a a USING mrg_b b WHERE a.id = b.id AND a.v < b.lim; }
+step mrg    { MERGE INTO mrg_a a USING mrg_b b ON a.id = b.id AND a.v < b.lim WHEN MATCHED THEN UPDATE SET v = a.v + 5000; }
+step cnt    { SELECT count(*), count(*) FILTER (WHERE v BETWEEN 5000 AND 9999) AS raised FROM mrg_a; }
+step c2     { COMMIT; }
+
+permutation x b1 out5 b2 both c1 c2
+permutation b1 touch5 b2 both c1 c2
+permutation b1 two b2 both c1 c2
+permutation b1 nob5 b2 both c1 c2
+permutation b1 b5 b2 both c1 c2
+permutation b1 out5 b2 lim c1 c2
+permutation b1 touch5 b2 lim c1 c2
+# writes: every row the merge reaches after the recheck is still written
+permutation b1 out5 b2 upd c1 c2
+permutation b1 out5 b2 updt c1 cnt c2
+permutation b1 touch5 b2 updt c1 cnt c2
+permutation b1 out5 b2 del c1 cnt c2
+permutation b1 out5 b2 mrg c1 cnt c2

@@ -90,3 +90,33 @@ pub(super) fn pull(mut frame: Frame, members: &[u16]) -> gravity_driver::Result<
     // outer pipeline on the leader), and nothing else uses the frame while the members run.
     unsafe { frame.as_mut() }.pull_members(members, 1)
 }
+
+#[cfg(test)]
+mod tests {
+    use gravity_program::protos::{Proto, ProtoKind, MERGE_PULLED};
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[test]
+    fn a_recheck_pulls_nothing_and_leaves_the_statements_pull() {
+        let asked = Rc::new(Cell::new(0));
+        let seen = asked.clone();
+        let own = PullCell::new(Box::new(move || {
+            seen.set(seen.get() + 1);
+            Ok(true)
+        }));
+        let statement = [7, own.handle()];
+        let (mut words, mut nulls) = (statement.to_vec(), vec![1, 1]);
+        let p = Proto::new(ProtoKind::Markable, 1).words(1, 1).arg(MERGE_PULLED);
+        let ended = super::super::proto::fresh(&p, &mut words, &mut nulls).expect("one handle word");
+        assert_eq!((words[0], &nulls[..]), (7, &[1, 0][..]));
+        assert_ne!(words[1], statement[1]);
+        // SAFETY: both handles are live cells' heads, called as the IR calls them; `op` reads no ctx.
+        let pull = |h: u64| unsafe { op(h as *mut PullHead, core::ptr::null_mut()) };
+        assert_eq!((pull(words[1]), pull(words[1]), asked.get()), (0, 0, 0), "ended, the statement's inner not run");
+        assert_eq!((pull(statement[1]), asked.get()), (1, 1));
+        drop(ended);
+        assert!(super::super::proto::fresh(&p, &mut words[..1], &mut nulls).is_err());
+    }
+}

@@ -71,6 +71,26 @@ impl Protocol for Markable {
     }
 }
 
+/// A recheck's own pulled inner, alive until the recheck returns.
+pub struct Ended {
+    _cell: Box<super::raw::PullCell>,
+}
+
+/// An ended pull laid over a recheck's own copy of the words (exec rerun/epq.rs `recheck_on`): the rerun ran the inner
+/// whole on the recheck's node, so the merge finds no row past the stored ones, as EvalPlanQualStart's fresh inner ends
+/// after its test tuple. The statement's own pull stays where it stopped: ended by the recheck, it would drop every inner
+/// row not yet read.
+pub fn fresh(p: &Proto, words: &mut [u64], nulls: &mut [u8]) -> PgResult<Ended> {
+    let base = p.words.base as usize;
+    if p.words.n != 1 || base >= words.len() || base >= nulls.len() {
+        return Err(glue::internal("gravity: merge.join's pulled inner is not one handle word of the recheck's"));
+    }
+    let cell = super::raw::PullCell::new(Box::new(|| Ok(false))); // alloc: Cold
+    words[base] = cell.handle();
+    nulls[base] = 0;
+    Ok(Ended { _cell: cell })
+}
+
 /// MJ-AHEAD (as window W10's store and setop's generation `holdable`): an error PostgreSQL raises at the inner row whose
 /// code raised it, which a budgeted pull reads ahead of the merge: not a cancel, a resource, system or internal error, nor
 /// a refusal, which the statement raises wherever it meets them.

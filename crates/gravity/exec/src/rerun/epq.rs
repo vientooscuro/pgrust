@@ -194,16 +194,19 @@ fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &m
     // mergecmd tw-core-197 (D1933 MEMO): and every memo (a Cache proto) an empty one in the copy, as EvalPlanQualStart's
     // fresh Memoize has an empty cache (ops/memoize/proto.rs `fresh`)
     let memos: Vec<&gravity_program::protos::Proto> = program.v4.iter().flat_map(|d| d.protos.iter()).filter(|p| p.kind == gravity_program::protos::ProtoKind::Cache).collect(); // alloc: Cold
-    let copied = own_words(program) || !fresh.is_empty() || !memos.is_empty();
+    // and a merge join's pulled inner (a Markable proto) an ended one: the rerun has run it whole (ops/mergejoin/proto.rs)
+    let pulls: Vec<&gravity_program::protos::Proto> = program.v4.iter().flat_map(|d| d.protos.iter()).filter(|p| p.kind == gravity_program::protos::ProtoKind::Markable).collect(); // alloc: Cold
+    let copied = own_words(program) || !fresh.is_empty() || !memos.is_empty() || !pulls.is_empty();
     let (mut words, mut nulls) = if copied { (binding.parts.params.to_vec(), binding.parts.param_nulls.to_vec()) } else { (Vec::new(), Vec::new()) }; // alloc: Cold
     // the recheck's own spools, alive until it returns (the copy covers every word they name)
-    let need = fresh.iter().chain(memos.iter()).map(|p| p.words.base as usize + p.words.n as usize).max().unwrap_or(0);
+    let need = fresh.iter().chain(memos.iter()).chain(pulls.iter()).map(|p| p.words.base as usize + p.words.n as usize).max().unwrap_or(0);
     if words.len() < need {
         words.resize(need, 0); // alloc: Cold
         nulls.resize(need, 0); // alloc: Cold
     }
     let _spools = fresh.iter().map(|p| crate::ops::material::proto::fresh(p, &mut words, &mut nulls)).collect::<PgResult<Vec<_>>>()?; // alloc: Cold
     let _memos = memos.iter().map(|p| crate::ops::memoize::proto::fresh(p, &mut words, &mut nulls)).collect::<PgResult<Vec<_>>>()?; // alloc: Cold
+    let _pulls = pulls.iter().map(|p| crate::ops::mergejoin::proto::fresh(p, &mut words, &mut nulls)).collect::<PgResult<Vec<_>>>()?; // alloc: Cold
     let own = Binding { parts: gravity_driver::BindingParts { params: &words, param_nulls: &nulls, ..binding.parts }, sink: binding.sink, rows_processed: 0 };
     let held: &Binding<'_> = if copied { &own } else { binding };
     // D2673: the InitPlans EvalPlanQualStart arms afresh (below the write or lock) run again where this recheck first reads
