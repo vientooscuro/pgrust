@@ -410,8 +410,8 @@ mod tests {
         use std::io::Write;
         let (done, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for round in 0..2u64 {
-                let region = |i: u64| crate::mem::region::reserved_region(REAP_MIN, 80 * MIB + (round * 4 + i) * (1 << 16), None, None, true);
+            for round in 0..2usize {
+                let region = |i: usize| crate::mem::region::reserved_region(REAP_MIN, (80 << 20) + (round * 4 + i) * (1 << 16), None, None, true);
                 let regions: Vec<_> = (0..4).map(|i| region(i).expect("a reservation")).collect();
                 let (handed, reaped) = (HANDED.load(Ordering::Relaxed), REAPED.load(Ordering::Relaxed));
                 POISON.store(handed + 4, Ordering::Release);
