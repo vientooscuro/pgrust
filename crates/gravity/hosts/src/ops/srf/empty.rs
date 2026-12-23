@@ -1,15 +1,17 @@
-//! Empty or short unnest input to a scalar initplan. The normal executor entry has
+//! Empty or short unnest input to a scalar initplan: an array sorted or an integer sum. The normal executor entry has
 //! already checked permissions. Inspect the parameter again on every call.
 use datum::Datum;
 use mcx::Mcx;
 use types_core::Oid;
 use types_error::PgResult;
 use types_nodes::plannodes::{FunctionScan, Plan, PlannedStmt, Sort};
-use types_nodes::primnodes::{ParamKind, SubLinkType};
+use types_nodes::primnodes::{Aggref, ParamKind, SubLinkType};
 use types_portal::{params, ParamListHandle};
 
 enum Output<'m> {
     Rows(&'m FunctionScan<'m>, &'m Sort<'m>, Oid, Datum),
+    /// The sum's aggregate, the fallback of a sum over no value, the scan's element type and array.
+    Sum(&'m FunctionScan<'m>, &'m Aggref<'m>, (Datum, bool), Oid, Datum),
     Array(Oid),
     Default(Datum, bool),
 }
@@ -49,6 +51,7 @@ fn resolve<'m>(
         return None;
     }
     let child = ps.subplans.iter().next()??;
+    let mut total = None;
     let (p, result, out) = match init.subLinkType {
         SubLinkType::ARRAY_SUBLINK => {
             let sort = child.as_sort()?;
@@ -97,6 +100,7 @@ fn resolve<'m>(
             {
                 return None;
             }
+            total = Some(sum);
             (&agg.plan, param, Output::Default(fallback.constvalue, fallback.constbyval))
         }
         _ => return None,
@@ -157,11 +161,12 @@ fn resolve<'m>(
         return None;
     }
     if !slot.isnull && !super::raw::empty_array(slot.value, f.funcresulttype) {
-        let Output::Array(elem) = out else {
-            return None;
-        };
+        let elem = f.funcresulttype;
         if elem < types_core::catalog::FirstNormalObjectId {
             return None;
+        }
+        if let (Output::Default(value, byval), Some(sum)) = (&out, total) {
+            return Some(Output::Sum(scan, sum, (*value, *byval), elem, slot.value));
         }
         let key = p.targetlist.iter().next()?.as_target_entry()?;
         if key.resjunk {
@@ -195,6 +200,15 @@ pub fn scalar_in(
 ) -> PgResult<Option<Datum>> {
     match resolve(ps, params, expected) {
         Some(Output::Rows(scan, sort, elem, value)) => super::singleton::sorted(mcx, scan, sort, params, elem, value),
+        Some(Output::Sum(scan, sum, fallback, elem, value)) => {
+            use super::singleton::Total;
+            match super::singleton::total(mcx, scan, sum, params, elem, value)? {
+                None => Ok(None),
+                Some(Total::Value(d)) => Ok(Some(d)),
+                Some(Total::Null) if expected.is_some() && !fallback.1 => super::raw::copy_inline_numeric(mcx, fallback.0),
+                Some(Total::Null) => Ok(Some(fallback.0)),
+            }
+        }
         Some(Output::Array(elem)) => {
             let image = arrayfuncs::construct_empty_array(mcx, elem)?;
             Ok(Some(Datum::from_u64(image.leak().as_ptr() as u64)))
