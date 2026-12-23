@@ -1,0 +1,304 @@
+Parsed test spec with 2 sessions
+
+starting permutation: rc ins other c1
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5);
+step other: INSERT INTO fkp VALUES ('k5', 6);
+ERROR:  insert or update on table "fkp" violates foreign key constraint "fkp_x_y_fkey"
+step c1: COMMIT;
+
+starting permutation: rc nul c1 n
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step nul: INSERT INTO fkp VALUES ('nokey', NULL);
+step c1: COMMIT;
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: b2 val rc ins c2 c1 n
+step b2: BEGIN;
+step val: UPDATE fkp_pk SET v = 1 WHERE a = 5;
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5);
+step c2: COMMIT;
+step c1: COMMIT;
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: b2 key rc ins c2 c1
+step b2: BEGIN;
+step key: UPDATE fkp_pk SET a = 50 WHERE a = 5;
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step ins: <... completed>
+ERROR:  insert or update on table "fkp" violates foreign key constraint "fkp_x_y_fkey"
+step c1: COMMIT;
+
+starting permutation: b2 key rc ins r2 c1 n
+step b2: BEGIN;
+step key: UPDATE fkp_pk SET a = 50 WHERE a = 5;
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step r2: ROLLBACK;
+step ins: <... completed>
+step c1: COMMIT;
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: b2 key back rc ins c2 c1 n
+step b2: BEGIN;
+step key: UPDATE fkp_pk SET a = 50 WHERE a = 5;
+step back: UPDATE fkp_pk SET a = 5 WHERE a = 50;
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step ins: <... completed>
+step c1: COMMIT;
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: b2 del rc ins c2 c1
+step b2: BEGIN;
+step del: DELETE FROM fkp_pk WHERE a = 5;
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step ins: <... completed>
+ERROR:  insert or update on table "fkp" violates foreign key constraint "fkp_x_y_fkey"
+step c1: COMMIT;
+
+starting permutation: b2 del new rc ins c2 c1
+step b2: BEGIN;
+step del: DELETE FROM fkp_pk WHERE a = 5;
+step new: INSERT INTO fkp_pk VALUES (5, 'k5', 2);
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step ins: <... completed>
+ERROR:  insert or update on table "fkp" violates foreign key constraint "fkp_x_y_fkey"
+step c1: COMMIT;
+
+starting permutation: b2 del rc ins r2 c1 n
+step b2: BEGIN;
+step del: DELETE FROM fkp_pk WHERE a = 5;
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step r2: ROLLBACK;
+step ins: <... completed>
+step c1: COMMIT;
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: rr b2 key ins c2 c1
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step b2: BEGIN;
+step key: UPDATE fkp_pk SET a = 50 WHERE a = 5;
+step ins: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step ins: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c1: COMMIT;
+
+starting permutation: rr b2 key c2 ins c1
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step b2: BEGIN;
+step key: UPDATE fkp_pk SET a = 50 WHERE a = 5;
+step c2: COMMIT;
+step ins: INSERT INTO fkp VALUES ('k5', 5);
+ERROR:  could not serialize access due to concurrent update
+step c1: COMMIT;
+
+starting permutation: rr b2 val c2 ins c1
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step b2: BEGIN;
+step val: UPDATE fkp_pk SET v = 1 WHERE a = 5;
+step c2: COMMIT;
+step ins: INSERT INTO fkp VALUES ('k5', 5);
+step c1: COMMIT;
+
+starting permutation: rc ins b2 del c1 r2
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5);
+step b2: BEGIN;
+step del: DELETE FROM fkp_pk WHERE a = 5; <waiting ...>
+step c1: COMMIT;
+step del: <... completed>
+ERROR:  update or delete on table "fkp_pk" violates foreign key constraint "fkp_x_y_fkey" on table "fkp"
+step r2: ROLLBACK;
+
+starting permutation: rc ins b2 key c1 r2
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5);
+step b2: BEGIN;
+step key: UPDATE fkp_pk SET a = 50 WHERE a = 5; <waiting ...>
+step c1: COMMIT;
+step key: <... completed>
+ERROR:  update or delete on table "fkp_pk" violates foreign key constraint "fkp_x_y_fkey" on table "fkp"
+step r2: ROLLBACK;
+
+starting permutation: rc ins b2 val c2 c1 n
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step ins: INSERT INTO fkp VALUES ('k5', 5);
+step b2: BEGIN;
+step val: UPDATE fkp_pk SET v = 1 WHERE a = 5;
+step c2: COMMIT;
+step c1: COMMIT;
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: b2 hold ridx plain c2 n
+step b2: BEGIN;
+step hold: LOCK TABLE fkp_pk IN ACCESS EXCLUSIVE MODE;
+step ridx: REINDEX TABLE fkp_pk;
+step plain: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step plain: <... completed>
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: warm b2 hold ridx plain c2 n
+step warm: INSERT INTO fkp VALUES ('k6', 6);
+step b2: BEGIN;
+step hold: LOCK TABLE fkp_pk IN ACCESS EXCLUSIVE MODE;
+step ridx: REINDEX TABLE fkp_pk;
+step plain: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step plain: <... completed>
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    2
+(1 row)
+
+
+starting permutation: warm b2 hold move plain c2 n
+step warm: INSERT INTO fkp VALUES ('k6', 6);
+step b2: BEGIN;
+step hold: LOCK TABLE fkp_pk IN ACCESS EXCLUSIVE MODE;
+step move: DELETE FROM fkp_pk WHERE a = 5; CLUSTER fkp_pk USING fkp_pk_pkey;
+step plain: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step plain: <... completed>
+ERROR:  insert or update on table "fkp" violates foreign key constraint "fkp_x_y_fkey"
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: warm ridxc plain other n
+step warm: INSERT INTO fkp VALUES ('k6', 6);
+step ridxc: REINDEX INDEX CONCURRENTLY fkp_pk_pkey;
+step plain: INSERT INTO fkp VALUES ('k5', 5);
+step other: INSERT INTO fkp VALUES ('k5', 6);
+ERROR:  insert or update on table "fkp" violates foreign key constraint "fkp_x_y_fkey"
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    2
+(1 row)
+

@@ -7,6 +7,8 @@
 // violation DETAIL permission check is the superuser fast path.
 #![allow(non_snake_case, non_upper_case_globals)]
 
+mod probe;
+
 use core::cell::RefCell;
 use datum::Datum;
 use mcx::{Mcx, MemoryContext, PgHashMap, PgString, PgVec};
@@ -80,6 +82,7 @@ struct RiConstraintInfo {
     conname: NameData,
     pk_relid: Oid,
     fk_relid: Oid,
+    conindid: Oid,
     confmatchtype: i8,
     nkeys: usize,
     ndelsetcols: usize,
@@ -108,6 +111,7 @@ fn cache_mcx() -> &'static MemoryContext {
             ::mcx::register_session_cleanup(Box::new(|| {
                 RI_CONSTRAINT_CACHE.with(|c| drop(c.borrow_mut().take()));
                 RI_QUERY_CACHE.with(|c| drop(c.borrow_mut().take()));
+                probe::forget_probes();
                 // The syscache callback list is session-scoped too, so the
                 // next session on this thread must re-register.
                 RI_HASHTABLES_BUILT.with(|f| f.set(false));
@@ -165,6 +169,7 @@ fn ri_InitHashTables() -> PgResult<()> {
 // map -- invalid entries are unlinked from that list -- so the 1000 bound reads
 // the map's length.
 fn InvalidateConstraintCacheCallBack(_arg: Datum, _cacheid: i32, hashvalue: u32) {
+    probe::forget_probes();
     RI_CONSTRAINT_CACHE.with(|c| {
         let mut b = c.borrow_mut();
         let Some(m) = b.as_mut() else { return };
@@ -414,6 +419,16 @@ fn RI_FKey_check<'mcx>(mcx: Mcx<'mcx>, tgdata: &RiTriggerData<'_, 'mcx>) -> PgRe
             }
         },
         _ => {}
+    }
+
+    let mut vals = [Datum::null(); RI_MAX_NUMKEYS];
+    let mut nulls = [false; RI_MAX_NUMKEYS];
+    ri_ExtractValues(fk_rel, newtup, &riinfo, false, &mut vals, &mut nulls);
+    if let Some(found) = probe::referenced(mcx, &riinfo, fk_rel, &pk_rel, &vals[..riinfo.nkeys])? {
+        if !found {
+            return Err(ri_ReportViolation(mcx, &riinfo, &pk_rel, fk_rel, newtup, None, RI_PLAN_CHECK_LOOKUPPK, false, false));
+        }
+        return pk_rel.close(types_rel::NoLock);
     }
 
     spi::SPI_connect()?;
@@ -1470,6 +1485,7 @@ fn ri_LoadConstraintInfo(constraint_oid: Oid) -> PgResult<RiConstraintInfo> {
         conname: unsafe { *(req(Anum_conname)?.as_usize() as *const NameData) },
         pk_relid: req(Anum_confrelid)?.as_oid(),
         fk_relid: req(Anum_conrelid)?.as_oid(),
+        conindid: req(Anum_conindid)?.as_oid(),
         confmatchtype: req(Anum_confmatchtype)?.as_i8(),
         nkeys: 0,
         ndelsetcols: 0,
