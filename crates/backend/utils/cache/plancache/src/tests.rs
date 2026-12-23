@@ -2810,3 +2810,25 @@ fn plpgsql_statement_is_adopted_with_its_plan_or_its_analysis() {
     DropCachedPlan(next);
     DropCachedPlan(h);
 }
+
+// The EXECUTE checks of a plan's start are remembered for the user that passed them, until this backend's view of the
+// catalogs moves (a REVOKE is one more invalidation).
+#[test]
+fn passed_start_checks_hold_for_their_user_and_view() {
+    let _serial = shared_setup();
+    let probe = function_probe(b"fn start checks 0");
+    let h = function_source("select body start checks", &[], &probe);
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    let mark = StartCheckMark();
+    assert!(!CachedPlanStartChecked(plan, mark));
+    NoteCachedPlanStartChecked(plan, mark);
+    assert!(CachedPlanStartChecked(plan, StartCheckMark()));
+    miscinit::SetUserIdAndSecContext(11, 0);
+    assert!(!CachedPlanStartChecked(plan, StartCheckMark()), "another role");
+    miscinit::SetUserIdAndSecContext(10, 0);
+    assert!(CachedPlanStartChecked(plan, StartCheckMark()));
+    l2cache::bump(l2cache::Domain::Cat(PROCOID));
+    assert!(!CachedPlanStartChecked(plan, StartCheckMark()), "pg_proc changed");
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}

@@ -169,6 +169,8 @@ struct CachedPlan {
     generation: i32,
     is_saved: bool,
     is_valid: bool,
+    // Who passed the plan's EXECUTE checks last: the user, and the view of the catalogs they were made under.
+    start_checked: Option<(Oid, u64)>,
     // Null for a plan read from a published entry until something of its own
     // (the executor lock targets) is stored.
     plan_ctx: *mut MemoryContext,
@@ -899,6 +901,22 @@ pub fn ReleaseCachedPlan(cplan: CachedPlanHandle) {
         reclaim_ctx(ctx);
     }
     drop(pinned);
+}
+
+/// Whose the EXECUTE checks of a start made now are, and under which view of the catalogs.
+pub fn StartCheckMark() -> (Oid, u64) {
+    (miscinit::GetUserId(), l2cache::view_moves())
+}
+
+/// The EXECUTE checks ExecutorStart makes over the plan passed under this very mark: they would pass again. Caller must
+/// hold a refcount on `cplan`.
+pub fn CachedPlanStartChecked(cplan: CachedPlanHandle, mark: (Oid, u64)) -> bool {
+    with_plan(cplan, |p| p.start_checked) == Some(mark)
+}
+
+/// They passed; `mark` was taken before they were made.
+pub fn NoteCachedPlanStartChecked(cplan: CachedPlanHandle, mark: (Oid, u64)) {
+    with_plan(cplan, |p| p.start_checked = Some(mark));
 }
 
 // Extra refcount on a live plan; pairs with ReleaseCachedPlan.
@@ -1710,6 +1728,7 @@ fn BuildCachedPlan(
             generation,
             is_saved: false,
             is_valid: true,
+            start_checked: None,
             plan_ctx,
             shared: None,
         };

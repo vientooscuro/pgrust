@@ -1000,7 +1000,7 @@ fn level_ready() -> bool {
 }
 
 /// `execmain_seams::short_rows_ready`: ExecutorStart's checks of a FOR loop's cursor that `short_rows` answers.
-fn short_rows_ready(stmt: &'static PlannedStmt<'static>, params: ParamListHandle) -> PgResult<bool> {
+fn short_rows_ready(stmt: &'static PlannedStmt<'static>, params: ParamListHandle, checked: bool) -> PgResult<bool> {
     if !relation_free(stmt) || !gravity_hosts::ops::srf::recordset::may_complete_inline(stmt, params) {
         return Ok(false);
     }
@@ -1012,7 +1012,9 @@ fn short_rows_ready(stmt: &'static PlannedStmt<'static>, params: ParamListHandle
     crate::runner::grant_start();
     let cx = gravity_driver::mem::root::Root::new("GravityShortRows");
     crate::runner::start_checks(stmt, gravity_program::Cmd::Select, cx.mcx())?;
-    crate::runner::start_gates::plan_gates(stmt, None)?;
+    if !checked {
+        crate::runner::start_gates::plan_gates(stmt, None)?;
+    }
     Ok(true)
 }
 
@@ -1052,6 +1054,7 @@ fn try_spi_array(
     stmt: &'static PlannedStmt<'static>,
     params: ParamListHandle,
     target: (types_core::Oid, bool, i32),
+    checked: bool,
     dest: &mut DestReceiver<'_>,
 ) -> PgResult<bool> {
     let DestReceiver::SpiScalar { mcx, value } = dest else { return Ok(false) };
@@ -1066,7 +1069,9 @@ fn try_spi_array(
     // plan walk used for plans that have no compiled program.
     crate::runner::grant_start();
     crate::runner::start_checks(stmt, gravity_program::Cmd::Select, *mcx)?;
-    crate::runner::start_gates::plan_gates(stmt, None)?;
+    if !checked {
+        crate::runner::start_gates::plan_gates(stmt, None)?;
+    }
     let _running = Running::enter();
     let _sent = gravity_driver::ahead_trace::statement(false);
     let (oid, byval, typmod) = target;

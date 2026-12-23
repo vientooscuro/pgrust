@@ -253,7 +253,13 @@ fn cursor_open_internal(
         }
         let short = match stmt_slice {
             [stmt] if in_loop && execmain_seams::short_rows_ready::is_installed() => {
-                execmain_seams::short_rows_ready::call(stmt, params)?
+                let mark = plancache::StartCheckMark();
+                let checked = plancache::CachedPlanStartChecked(cplan, mark);
+                let ready = execmain_seams::short_rows_ready::call(stmt, params, checked)?;
+                if ready && !checked {
+                    plancache::NoteCachedPlanStartChecked(cplan, mark);
+                }
+                ready
             }
             _ => false,
         };

@@ -519,13 +519,18 @@ fn _SPI_execute_plan(
                     && execmain_seams::try_spi_array::is_installed()
                 {
                     let target = plancache::FixedSpiScalarTarget(psrc, cplan, options.params);
-                    let served = if let Some(t) = target {
+                    if let Some(t) = target {
                         let _p8 = execmain_seams::p8ctx::spi_scope();
-                        execmain_seams::try_spi_array::call(stmt, options.params, t, dest)?
+                        let mark = plancache::StartCheckMark();
+                        let checked = plancache::CachedPlanStartChecked(cplan, mark);
+                        let served = execmain_seams::try_spi_array::call(stmt, options.params, t, checked, dest)?;
+                        if served && !checked {
+                            plancache::NoteCachedPlanStartChecked(cplan, mark);
+                        }
+                        served
                     } else {
                         false
-                    };
-                    served
+                    }
                 } else {
                     false
                 };

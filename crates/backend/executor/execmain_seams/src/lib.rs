@@ -47,18 +47,20 @@ seam_core::seam!(
 
 seam_core::seam!(
     // Synchronous only. The caller pins the statement and owns the result context.
+    // `checked`: the plan's EXECUTE checks would pass (plancache `CachedPlanStartChecked`).
     pub fn try_spi_array<'d, 'mcx>(
         stmt: &'static PlannedStmt<'static>,
         params: ParamListHandle,
         target: (types_core::Oid, bool, i32),
+        checked: bool,
         dest: &'d mut DestReceiver<'mcx>,
     ) -> PgResult<bool>
 );
 
 seam_core::seam!(
     // The cursor of a PL/pgSQL FOR loop reads one short jsonb_to_recordset, which `short_rows` answers whole: the
-    // checks its ExecutorStart would make are made here in its place. False: start it.
-    pub fn short_rows_ready(stmt: &'static PlannedStmt<'static>, params: ParamListHandle) -> PgResult<bool>
+    // checks its ExecutorStart would make are made here in its place (`checked` as above). False: start it.
+    pub fn short_rows_ready(stmt: &'static PlannedStmt<'static>, params: ParamListHandle, checked: bool) -> PgResult<bool>
 );
 
 seam_core::seam!(

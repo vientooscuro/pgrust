@@ -2067,6 +2067,7 @@ fn register_plan(
             generation: src.generation,
             is_saved: false,
             is_valid: true,
+            start_checked: None,
             plan_ctx: core::ptr::null_mut(),
             shared: Some(pin),
         };
