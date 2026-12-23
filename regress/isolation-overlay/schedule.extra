@@ -466,3 +466,4 @@ test: lockrows-d4688-refbuild-feed
 test: lockrows-claim-inner
 test: index-insert-error-dead-items
 test: insert-batch-conflicts
+test: insert-batch-order
