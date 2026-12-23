@@ -30,6 +30,7 @@ fd = { path = "../../backend/storage/file/fd" }
 xact = { path = "../../backend/access/transam/xact" }
 init_small = { path = "../../backend/utils/init/init_small" }
 waiter = { path = "../../backend/storage/ipc/waiter" }
+lwlock = { path = "../../backend/storage/lmgr/lwlock" }
 pgsync = { path = "../../_support/pgsync" }
 postgres_seams = { path = "../../backend/tcop/postgres_seams" }
 types_core = { path = "../../_support/types/types_core" }

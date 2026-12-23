@@ -85,6 +85,21 @@ pub fn LockAcquireExtended(
     reportMemoryError: bool,
     logLockFailure: bool,
 ) -> PgResult<LockAcquireResult> {
+    lwlock::LWLockScoped(|| {
+        LockAcquireExtendedInternal(
+            locktag, lockmode, sessionLock, dontWait, reportMemoryError, logLockFailure,
+        )
+    })
+}
+
+fn LockAcquireExtendedInternal(
+    locktag: &LOCKTAG,
+    lockmode: LOCKMODE,
+    sessionLock: bool,
+    dontWait: bool,
+    reportMemoryError: bool,
+    logLockFailure: bool,
+) -> PgResult<LockAcquireResult> {
     let lockmethodid = locktag.locktag_lockmethodid as LOCKMETHODID;
     let lockMethodTable = lock_method_checked(lockmethodid, lockmode)?;
 
@@ -317,6 +332,10 @@ pub fn LockAcquireExtended(
 }
 
 pub fn LockRelease(locktag: &LOCKTAG, lockmode: LOCKMODE, sessionLock: bool) -> PgResult<bool> {
+    lwlock::LWLockScoped(|| LockReleaseInternal(locktag, lockmode, sessionLock))
+}
+
+fn LockReleaseInternal(locktag: &LOCKTAG, lockmode: LOCKMODE, sessionLock: bool) -> PgResult<bool> {
     let lockmethodid = locktag.locktag_lockmethodid as LOCKMETHODID;
     let lockMethodTable = lock_method_checked(lockmethodid, lockmode)?;
 

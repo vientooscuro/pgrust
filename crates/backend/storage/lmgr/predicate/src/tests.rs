@@ -302,6 +302,60 @@ fn write_skew_pair_one_aborts_with_40001() {
     t2.join().unwrap();
 }
 
+// A write that fails as the pivot (R reads what W writes, W read what T wrote
+// and committed) returns with no LWLock held: the caller's cleanup runs before
+// the abort and may need the same partition.
+#[test]
+fn a_failed_write_check_holds_no_lwlock() {
+    become_backend();
+    let (_gate, xmin) = exclusive();
+    const REL_C: u32 = 30031;
+    const REL_D: u32 = 30032;
+
+    let snap = mvcc_snapshot();
+    crate::engine::test_acquire_sxact(xmin).unwrap();
+    crate::engine::PredicateLockPage(TESTDB, REL_C, false, 1, &snap).unwrap();
+
+    std::thread::spawn(move || {
+        become_backend();
+        crate::engine::test_acquire_sxact(xmin).unwrap();
+        crate::engine::CheckForSerializableConflictIn(TESTDB, REL_C, false, Some((1, 1)), 1)
+            .unwrap();
+        crate::engine::PreCommit_CheckForSerializationFailure().unwrap();
+        crate::engine::ReleasePredicateLocks(true, false).unwrap();
+    })
+    .join()
+    .unwrap();
+
+    let (to_r, from_w) = mpsc::channel::<()>();
+    let (to_w, from_r) = mpsc::channel::<()>();
+    let r = std::thread::spawn(move || {
+        become_backend();
+        let snap = mvcc_snapshot();
+        crate::engine::test_acquire_sxact(xmin).unwrap();
+        crate::engine::PredicateLockPage(TESTDB, REL_D, false, 1, &snap).unwrap();
+        to_w.send(()).unwrap();
+        from_w.recv().unwrap();
+        crate::engine::ReleasePredicateLocks(false, false).unwrap();
+    });
+    from_r.recv().unwrap();
+
+    let err = crate::engine::CheckForSerializableConflictIn(TESTDB, REL_D, false, None, 1)
+        .unwrap_err();
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("Canceled on identification as a pivot, during write."),
+        "unexpected detail: {msg}"
+    );
+    let mut held = 0;
+    lwlock::ForEachLWLockHeldByMe(|_, _| held += 1);
+    lwlock::LWLockReleaseAll().unwrap();
+    crate::engine::ReleasePredicateLocks(false, false).unwrap();
+    to_r.send(()).unwrap();
+    r.join().unwrap();
+    assert_eq!(held, 0, "LWLocks held by the failed check");
+}
+
 // Tuple-lock promotion: more than max_predicate_locks_per_page tuple locks on
 // one page promote to a page lock; a subsequent write to another tuple on the
 // page still sees the conflict.

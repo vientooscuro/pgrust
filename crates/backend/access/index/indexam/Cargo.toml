@@ -25,6 +25,7 @@ types_slot = { path = "../../../../_support/types/types_slot" }
 types_tuple = { path = "../../../../_support/types/types_tuple" }
 types_brin = { path = "../../../../_support/types/types_brin" }
 brin = { path = "../../brin/brin" }
+lwlock = { path = "../../../storage/lmgr/lwlock" }
 predicate = { path = "../../../storage/lmgr/predicate" }
 types_nbtree = { path = "../../../../_support/types/types_nbtree" }
 relation_seams = { path = "../../common/relation_seams" }

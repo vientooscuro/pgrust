@@ -16,7 +16,7 @@ use dynahash::{
 };
 use lwlock::{
     main_lock, LWLock, LWLockAcquire, LWLockHeldByMe, LWLockHeldByMeInMode, LWLockInitialize,
-    LWLockRelease, LW_EXCLUSIVE, LW_SHARED,
+    LWLockRelease, LWLockScoped, LW_EXCLUSIVE, LW_SHARED,
 };
 use types_core::{
     BlockNumber, InvalidBlockNumber, InvalidTransactionId, OffsetNumber, Oid, ProcNumber, Size,
@@ -632,6 +632,13 @@ pub fn GetSerializableTransactionSnapshot<'m>(
     snapshot: &mut SnapshotData<'m>,
     mcx: mcx::Mcx<'m>,
 ) -> PgResult<()> {
+    LWLockScoped(|| GetSerializableTransactionSnapshotInternal(snapshot, mcx))
+}
+
+fn GetSerializableTransactionSnapshotInternal<'m>(
+    snapshot: &mut SnapshotData<'m>,
+    mcx: mcx::Mcx<'m>,
+) -> PgResult<()> {
     debug_assert!(xact_seams::isolation_is_serializable::call());
 
     if recovery_in_progress() {
@@ -659,6 +666,13 @@ pub fn GetSerializableTransactionSnapshot<'m>(
 // GetSerializableTransactionSnapshotInt re-checks the source is still
 // running under SerializableXactHashLock.
 pub fn SetSerializableTransactionSnapshot(
+    snapshot_xmin: TransactionId,
+    source: Option<(VirtualTransactionId, i32)>,
+) -> PgResult<()> {
+    LWLockScoped(|| SetSerializableTransactionSnapshotInternal(snapshot_xmin, source))
+}
+
+fn SetSerializableTransactionSnapshotInternal(
     snapshot_xmin: TransactionId,
     source: Option<(VirtualTransactionId, i32)>,
 ) -> PgResult<()> {
@@ -866,8 +880,6 @@ fn GetSerializableTransactionSnapshotInt(source: SnapshotSource<'_, '_>) -> PgRe
                     && !SxactIsDoomed(othersxact)
                     && !SxactIsReadOnly(othersxact)
                 {
-                    // Err propagates with the lock held; the abort path's
-                    // LWLockReleaseAll plays C's error-longjmp release.
                     SetPossibleUnsafeConflict(sxact, othersxact)?;
                 }
                 cur = (*cur).next;
@@ -925,6 +937,10 @@ fn CreateLocalPredicateLockHash() -> PgResult<()> {
 }
 
 pub fn RegisterPredicateLockingXid(xid: TransactionId) -> PgResult<()> {
+    LWLockScoped(|| RegisterPredicateLockingXidInternal(xid))
+}
+
+fn RegisterPredicateLockingXidInternal(xid: TransactionId) -> PgResult<()> {
     unsafe {
         if MySerializableXact() == InvalidSerializableXact {
             return Ok(());
@@ -1068,6 +1084,10 @@ unsafe fn RemoveTargetIfNoLongerUsed(
 }
 
 unsafe fn DeleteChildTargetLocks(newtargettag: *const PREDICATELOCKTARGETTAG) -> PgResult<()> {
+    LWLockScoped(|| DeleteChildTargetLocksInternal(newtargettag))
+}
+
+unsafe fn DeleteChildTargetLocksInternal(newtargettag: *const PREDICATELOCKTARGETTAG) -> PgResult<()> {
     let procno = my_procno();
     LWLockAcquire(SerializablePredicateListLock(), LW_SHARED, procno)?;
     let sxact = MySerializableXact();
@@ -1215,6 +1235,14 @@ unsafe fn DecrementParentLocks(targettag: *const PREDICATELOCKTARGETTAG) -> PgRe
 }
 
 unsafe fn CreatePredicateLock(
+    targettag: *const PREDICATELOCKTARGETTAG,
+    targettaghash: u32,
+    sxact: *mut SERIALIZABLEXACT,
+) -> PgResult<()> {
+    LWLockScoped(|| CreatePredicateLockInternal(targettag, targettaghash, sxact))
+}
+
+unsafe fn CreatePredicateLockInternal(
     targettag: *const PREDICATELOCKTARGETTAG,
     targettaghash: u32,
     sxact: *mut SERIALIZABLEXACT,
@@ -1599,6 +1627,18 @@ pub fn PredicateLockPageSplit(
     oldblkno: BlockNumber,
     newblkno: BlockNumber,
 ) -> PgResult<()> {
+    LWLockScoped(|| {
+        PredicateLockPageSplitInternal(db_oid, rd_id, uses_local_buffers, oldblkno, newblkno)
+    })
+}
+
+fn PredicateLockPageSplitInternal(
+    db_oid: Oid,
+    rd_id: Oid,
+    uses_local_buffers: bool,
+    oldblkno: BlockNumber,
+    newblkno: BlockNumber,
+) -> PgResult<()> {
     unsafe {
         if !TransactionIdIsValid((*shared().pred_xact).SxactGlobalXmin) {
             return Ok(());
@@ -1674,7 +1714,11 @@ unsafe fn SetNewSxactGlobalXmin() -> PgResult<()> {
     Ok(())
 }
 
-pub fn ReleasePredicateLocks(mut isCommit: bool, isReadOnlySafe: bool) -> PgResult<()> {
+pub fn ReleasePredicateLocks(isCommit: bool, isReadOnlySafe: bool) -> PgResult<()> {
+    LWLockScoped(|| ReleasePredicateLocksInternal(isCommit, isReadOnlySafe))
+}
+
+fn ReleasePredicateLocksInternal(mut isCommit: bool, isReadOnlySafe: bool) -> PgResult<()> {
     unsafe {
         let mut partiallyReleasing = false;
 
@@ -2221,6 +2265,15 @@ pub fn CheckForSerializableConflictOut(
     xid: TransactionId,
     snapshot: &SnapshotData<'_>,
 ) -> PgResult<()> {
+    LWLockScoped(|| CheckForSerializableConflictOutInternal(rd_id, uses_local_buffers, xid, snapshot))
+}
+
+fn CheckForSerializableConflictOutInternal(
+    rd_id: Oid,
+    uses_local_buffers: bool,
+    xid: TransactionId,
+    snapshot: &SnapshotData<'_>,
+) -> PgResult<()> {
     unsafe {
         if !SerializationNeededForRead(rd_id, uses_local_buffers, snapshot)? {
             return Ok(());
@@ -2325,6 +2378,10 @@ pub fn CheckForSerializableConflictOut(
 }
 
 unsafe fn CheckTargetForConflictsIn(targettag: *mut PREDICATELOCKTARGETTAG) -> PgResult<()> {
+    LWLockScoped(|| CheckTargetForConflictsInInternal(targettag))
+}
+
+unsafe fn CheckTargetForConflictsInInternal(targettag: *mut PREDICATELOCKTARGETTAG) -> PgResult<()> {
     debug_assert!(MySerializableXact() != InvalidSerializableXact);
 
     let procno = my_procno();
@@ -2386,9 +2443,8 @@ unsafe fn CheckTargetForConflictsIn(targettag: *mut PREDICATELOCKTARGETTAG) -> P
                     ))
                 && !RWConflictExists(sxact, mysx)
             {
-                // Failure path: FlagRWConflict released the xact hash lock;
-                // the partition lock rides out on LWLockReleaseAll at abort
-                // (C's ereport longjmp does the same).
+                // Failure path: FlagRWConflict released the xact hash lock,
+                // the scope releases the partition lock.
                 FlagRWConflict(sxact, mysx)?;
             }
 
@@ -2514,6 +2570,21 @@ pub fn TransferPredicateLocksToHeapRelation(
 // heap-target HASH_ENTER succeeds, and each new lock entry is preceded by a
 // removal so lock_hash cannot overflow.
 fn DropAllPredicateLocksFromTable(
+    db_id: Oid,
+    rel_id: Oid,
+    heap_id: Oid,
+    uses_local_buffers: bool,
+    is_index: bool,
+    transfer: bool,
+) -> PgResult<()> {
+    LWLockScoped(|| {
+        DropAllPredicateLocksFromTableInternal(
+            db_id, rel_id, heap_id, uses_local_buffers, is_index, transfer,
+        )
+    })
+}
+
+fn DropAllPredicateLocksFromTableInternal(
     db_id: Oid,
     rel_id: Oid,
     heap_id: Oid,
@@ -2680,6 +2751,17 @@ pub fn CheckTableForSerializableConflictIn(
     rd_id: Oid,
     uses_local_buffers: bool,
 ) -> PgResult<()> {
+    LWLockScoped(|| {
+        CheckTableForSerializableConflictInInternal(db_id, heap_id, rd_id, uses_local_buffers)
+    })
+}
+
+fn CheckTableForSerializableConflictInInternal(
+    db_id: Oid,
+    heap_id: Oid,
+    rd_id: Oid,
+    uses_local_buffers: bool,
+) -> PgResult<()> {
     unsafe {
         if !TransactionIdIsValid((*shared().pred_xact).SxactGlobalXmin) {
             return Ok(());
@@ -2840,6 +2922,10 @@ unsafe fn OnConflict_CheckForSerializationFailure(
 }
 
 pub fn PreCommit_CheckForSerializationFailure() -> PgResult<()> {
+    LWLockScoped(PreCommit_CheckForSerializationFailureInternal)
+}
+
+fn PreCommit_CheckForSerializationFailureInternal() -> PgResult<()> {
     unsafe {
         if MySerializableXact() == InvalidSerializableXact {
             return Ok(());
@@ -2999,6 +3085,10 @@ fn recover_corrupt_record(msg: &'static str) -> Box<PgError> {
 // can rebuild the SSI state. The in-memory sxact itself is NOT torn down here;
 // it lives on (unowned) for the no-crash COMMIT/ROLLBACK PREPARED path.
 pub fn AtPrepare_PredicateLocks() -> PgResult<()> {
+    LWLockScoped(AtPrepare_PredicateLocksInternal)
+}
+
+fn AtPrepare_PredicateLocksInternal() -> PgResult<()> {
     unsafe {
         let sxact = MySerializableXact();
         if sxact == InvalidSerializableXact {
@@ -3084,6 +3174,10 @@ pub fn PostPrepare_PredicateLocks(_xid: TransactionId) -> PgResult<()> {
 // MySerializableXact is clobbered (COMMIT/ROLLBACK PREPARED runs outside any
 // serializable transaction, so it is Invalid), exactly as C does.
 pub fn PredicateLockTwoPhaseFinish(xid: TransactionId, isCommit: bool) -> PgResult<()> {
+    LWLockScoped(|| PredicateLockTwoPhaseFinishInternal(xid, isCommit))
+}
+
+fn PredicateLockTwoPhaseFinishInternal(xid: TransactionId, isCommit: bool) -> PgResult<()> {
     unsafe {
         let sxidtag = SERIALIZABLEXIDTAG { xid };
         let procno = my_procno();
@@ -3113,6 +3207,14 @@ pub fn PredicateLockTwoPhaseFinish(xid: TransactionId, isCommit: bool) -> PgResu
 // Rebuilds a SERIALIZABLEXACT (per-xact record) and re-acquires each predicate
 // lock (per-lock record) at recovery / COMMIT PREPARED / ROLLBACK PREPARED time.
 pub fn predicatelock_twophase_recover(
+    xid: TransactionId,
+    _info: u16,
+    recdata: &[u8],
+) -> PgResult<()> {
+    LWLockScoped(|| predicatelock_twophase_recover_internal(xid, _info, recdata))
+}
+
+fn predicatelock_twophase_recover_internal(
     xid: TransactionId,
     _info: u16,
     recdata: &[u8],
@@ -3264,6 +3366,10 @@ pub struct PredicateLockStatusEntry {
 }
 
 pub fn GetPredicateLockStatusData() -> PgResult<Vec<PredicateLockStatusEntry>> {
+    LWLockScoped(GetPredicateLockStatusDataInternal)
+}
+
+fn GetPredicateLockStatusDataInternal() -> PgResult<Vec<PredicateLockStatusEntry>> {
     let procno = my_procno();
     // Consistency: all partition locks ascending, then SerializableXactHashLock.
     for i in 0..NUM_PREDICATELOCK_PARTITIONS {
@@ -3302,6 +3408,10 @@ pub fn GetPredicateLockStatusData() -> PgResult<Vec<PredicateLockStatusEntry>> {
 }
 
 pub fn GetSafeSnapshotBlockingPids(blocked_pid: i32, output_size: usize) -> PgResult<Vec<i32>> {
+    LWLockScoped(|| GetSafeSnapshotBlockingPidsInternal(blocked_pid, output_size))
+}
+
+fn GetSafeSnapshotBlockingPidsInternal(blocked_pid: i32, output_size: usize) -> PgResult<Vec<i32>> {
     let procno = my_procno();
     let mut pids = Vec::new();
     LWLockAcquire(SerializableXactHashLock(), LW_SHARED, procno)?;

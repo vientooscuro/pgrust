@@ -32,6 +32,7 @@ use ::types_tuple::{
 use ::xloginsert_seams::{REGBUF_KEEP_DATA, REGBUF_STANDARD, REGBUF_WILL_INIT};
 
 use ::elog::CritSection;
+use ::lwlock::LWLockScoped;
 
 use crate::hio::{RelationGetBufferForTuple, RelationPutHeapTuple, HEAP_INSERT_SPECULATIVE};
 use crate::{HeapTupleHeaderGetUpdateXid, MultiXactIdGetUpdateXid};
@@ -310,6 +311,16 @@ pub fn heap_insert(
     options: i32,
     bistate: Option<&mut BulkInsertStateData>,
 ) -> PgResult<()> {
+    LWLockScoped(|| heap_insert_internal(relation, tup, cid, options, bistate))
+}
+
+fn heap_insert_internal(
+    relation: &RelationData<'_>,
+    tup: &mut HeapTupleData<'_>,
+    cid: CommandId,
+    options: i32,
+    bistate: Option<&mut BulkInsertStateData>,
+) -> PgResult<()> {
     let xid = xact_seams::get_current_transaction_id::call()?;
 
     heap_prepare_insert(relation, tup, xid, cid, options)?;
@@ -574,6 +585,17 @@ mod multi_insert_pages_tests {
 /// `heap_multi_insert`: slots are materialized in place; `tts_tid` and the
 /// slot tuples' `t_self` receive the TIDs.
 pub fn heap_multi_insert<'mcx>(
+    mcx: ::mcx::Mcx<'mcx>,
+    relation: &RelationData<'mcx>,
+    slots: &mut [&mut ::types_slot::SlotData<'mcx>],
+    cid: CommandId,
+    options: i32,
+    bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
+) -> PgResult<()> {
+    LWLockScoped(|| heap_multi_insert_internal(mcx, relation, slots, cid, options, bistate))
+}
+
+fn heap_multi_insert_internal<'mcx>(
     mcx: ::mcx::Mcx<'mcx>,
     relation: &RelationData<'mcx>,
     slots: &mut [&mut ::types_slot::SlotData<'mcx>],
@@ -1548,6 +1570,18 @@ pub fn heap_delete(
     tmfd: &mut TM_FailureData,
     changing_part: bool,
 ) -> PgResult<TM_Result> {
+    LWLockScoped(|| heap_delete_internal(relation, tid, cid, crosscheck, wait, tmfd, changing_part))
+}
+
+fn heap_delete_internal(
+    relation: &RelationData<'_>,
+    tid: &ItemPointerData,
+    cid: CommandId,
+    crosscheck: Option<&SnapshotData<'_>>,
+    wait: bool,
+    tmfd: &mut TM_FailureData,
+    changing_part: bool,
+) -> PgResult<TM_Result> {
     let xid = xact_seams::get_current_transaction_id::call()?;
 
     if xact_seams::is_in_parallel_mode::call() {
@@ -1883,6 +1917,20 @@ pub fn heap_delete(
 /// from it.
 #[allow(clippy::too_many_arguments)]
 pub fn heap_lock_tuple(
+    relation: &RelationData<'_>,
+    tid: &ItemPointerData,
+    cid: CommandId,
+    mode: LockTupleMode,
+    wait_policy: LockWaitPolicy,
+    follow_updates: bool,
+    tmfd: &mut TM_FailureData,
+) -> PgResult<(TM_Result, BufferPin)> {
+    LWLockScoped(|| {
+        heap_lock_tuple_internal(relation, tid, cid, mode, wait_policy, follow_updates, tmfd)
+    })
+}
+
+fn heap_lock_tuple_internal(
     relation: &RelationData<'_>,
     tid: &ItemPointerData,
     cid: CommandId,
@@ -2409,6 +2457,10 @@ pub fn simple_heap_delete(relation: &RelationData<'_>, tid: &ItemPointerData) ->
 /// `heap_finish_speculative`: replace the speculative token in t_ctid with a
 /// real self-pointing ctid.
 pub fn heap_finish_speculative(relation: &RelationData<'_>, tid: &ItemPointerData) -> PgResult<()> {
+    LWLockScoped(|| heap_finish_speculative_internal(relation, tid))
+}
+
+fn heap_finish_speculative_internal(relation: &RelationData<'_>, tid: &ItemPointerData) -> PgResult<()> {
     let block = ItemPointerGetBlockNumber(tid);
     let pin = BufferPin::adopt(bufmgr_seams::read_buffer::call(relation, block)?)
         .expect("ReadBuffer returned InvalidBuffer");
@@ -2461,6 +2513,10 @@ pub fn heap_finish_speculative(relation: &RelationData<'_>, tid: &ItemPointerDat
 /// `heap_abort_speculative`: super-delete — xmin goes invalid so the tuple is
 /// immediately dead to everyone, including our own transaction.
 pub fn heap_abort_speculative(relation: &RelationData<'_>, tid: &ItemPointerData) -> PgResult<()> {
+    LWLockScoped(|| heap_abort_speculative_internal(relation, tid))
+}
+
+fn heap_abort_speculative_internal(relation: &RelationData<'_>, tid: &ItemPointerData) -> PgResult<()> {
     let xid = xact_seams::get_current_transaction_id::call()?;
 
     let block = ItemPointerGetBlockNumber(tid);
@@ -2768,6 +2824,25 @@ fn log_heap_update(
 /// (`RelationGetIndexAttrBitmap`): updates on `relhasindex` relations panic;
 /// indexless relations take the C empty-bitmap path (HOT when same-page).
 pub fn heap_update(
+    relation: &RelationData<'_>,
+    otid: &ItemPointerData,
+    newtup: &mut HeapTupleData<'_>,
+    cid: CommandId,
+    crosscheck: Option<&SnapshotData<'_>>,
+    wait: bool,
+    tmfd: &mut TM_FailureData,
+    lockmode: &mut LockTupleMode,
+    update_indexes: &mut TU_UpdateIndexes,
+) -> PgResult<TM_Result> {
+    LWLockScoped(|| {
+        heap_update_internal(
+            relation, otid, newtup, cid, crosscheck, wait, tmfd, lockmode, update_indexes,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn heap_update_internal(
     relation: &RelationData<'_>,
     otid: &ItemPointerData,
     newtup: &mut HeapTupleData<'_>,

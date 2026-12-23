@@ -136,6 +136,48 @@ fn release_all_and_foreach() {
 }
 
 #[test]
+fn scoped_error_releases_only_its_own_locks() {
+    let slots = [new_lock(0), new_lock(0), new_lock(0)];
+    let [outer, a, b] = [&slots[0].lock, &slots[1].lock, &slots[2].lock];
+    let holdoff = globals::InterruptHoldoffCount();
+    LWLockAcquire(outer, LW_EXCLUSIVE, 0).unwrap();
+
+    let failed: PgResult<()> = LWLockScoped(|| {
+        LWLockAcquire(a, LW_EXCLUSIVE, 0)?;
+        LWLockAcquire(b, LW_SHARED, 0)?;
+        Err(Box::new(PgError::error("under both")))
+    });
+    assert!(failed.is_err());
+    assert!(LWLockHeldByMeInMode(outer, LW_EXCLUSIVE));
+    assert_eq!(LWLocksHeldCount(), 1);
+    assert_eq!(state(a) & LW_LOCK_MASK, 0);
+    assert_eq!(state(b) & LW_LOCK_MASK, 0);
+
+    // a success keeps what it returns with (heap_inplace_lock)
+    LWLockScoped(|| LWLockAcquire(a, LW_EXCLUSIVE, 0)).unwrap();
+    assert!(LWLockHeldByMe(a));
+
+    LWLockRelease(a).unwrap();
+    LWLockRelease(outer).unwrap();
+    assert_eq!(globals::InterruptHoldoffCount(), holdoff);
+}
+
+#[test]
+fn an_error_in_a_critical_section_keeps_its_locks() {
+    let slot = new_lock(0);
+    let lock = &slot.lock;
+    globals::StartCriticalSection();
+    let failed: PgResult<()> = LWLockScoped(|| {
+        LWLockAcquire(lock, LW_EXCLUSIVE, 0)?;
+        Err(Box::new(PgError::error("half-changed page")))
+    });
+    assert!(failed.is_err());
+    assert!(LWLockHeldByMe(lock));
+    globals::EndCriticalSection();
+    LWLockRelease(lock).unwrap();
+}
+
+#[test]
 fn disown_and_release_disowned() {
     let slot = new_lock(0);
     let lock = &slot.lock;
