@@ -6,7 +6,7 @@ use mcx::MemoryContext;
 use types_core::{Oid, INT4OID};
 use types_nodes::node_tree::Node;
 use types_nodes::plannodes::{Plan, Result as ResultPlan};
-use types_nodes::primnodes::{Const, OnConflictExpr, SubLink, SubLinkType, TargetEntry};
+use types_nodes::primnodes::{Const, FieldSelect, OnConflictExpr, Param, ParamKind, SubLink, SubLinkType, TargetEntry};
 use types_nodes::rawnodes::SelectStmt;
 use types_snapshot::{SnapshotData, SnapshotType};
 use types_storage::lock::LOCKACQUIRE_OK;
@@ -16,6 +16,9 @@ use super::*;
 const TEST_RELID: Oid = 50001;
 const ONCONFLICT_RELID: Oid = 50002;
 const CALL_RELID: Oid = 50003;
+// Composite types, each over the relation 1000 below it.
+const AROUND_TYPE: Oid = 60001;
+const INSIDE_TYPE: Oid = 60002;
 // A funcid the generic plan depends on (setrefs would key its PlanInvalItem on
 // PROCOID); the hash value the object-inval message carries.
 const TEST_FUNC_HASH: u32 = 0x00AB_CDEF;
@@ -96,6 +99,12 @@ fn install() {
                 typcollation: types_core::InvalidOid,
             }))
         });
+        syscache_seams::pg_type_base_shape::set(|_| {
+            let shape = syscache_seams::PgTypeBaseShape { typtype: b'c' as i8, typbasetype: 0, typtypmod: -1, typelem: 0, typsubscript: 0 };
+            Ok(Some(shape))
+        });
+        syscache_seams::pg_type_element_shape::set(|_| Ok(None));
+        syscache_seams::pg_type_typrelid::set(|typid| Ok(Some(if typid >= AROUND_TYPE { typid - 1000 } else { 0 })));
         miscinit_seams::get_user_id::set(|| 10);
         miscinit_seams::is_bootstrap_processing_mode::set(|| false);
         aclchk_seams::object_aclcheck::set(|_, _, _, _| Ok(0));
@@ -2831,4 +2840,61 @@ fn passed_start_checks_hold_for_their_user_and_view() {
     assert!(!CachedPlanStartChecked(plan, StartCheckMark()), "pg_proc changed");
     ReleaseCachedPlan(plan);
     DropCachedPlan(h);
+}
+
+// Replaces the expression of the query's only target.
+fn retarget<'m>(m: mcx::Mcx<'m>, q: &mut Query<'m>, expr: impl FnOnce(Node<'m>) -> Node<'m>) {
+    let tle = q.targetList.nth(0).as_target_entry().unwrap();
+    let expr = expr(tle.expr);
+    let entry = TargetEntry {
+        expr,
+        resno: 1,
+        resname: None,
+        ressortgroupref: 0,
+        resorigtbl: types_core::InvalidOid,
+        resorigcol: 0,
+        resjunk: false,
+    };
+    let mut list = types_nodes::list::NodeList::nil();
+    list.lappend(m, Node::mk(m, entry).unwrap()).unwrap();
+    q.targetList = list;
+}
+
+fn relation_moves(typid: Oid) {
+    l2cache::bump(l2cache::Domain::Rel(typid - 1000));
+}
+
+// `((p).f).g`: nothing but the selection of `f` says what type `g` is a field of.
+#[test]
+fn a_field_of_a_field_depends_on_the_row_type_between() {
+    let _serial = shared_setup();
+    let sql = "SELECT nested fields";
+    let store = TestStore::new(64 << 20);
+    for typid in [AROUND_TYPE, INSIDE_TYPE] {
+        let probe = open_probe();
+        let h = CreateCachedPlan(Some(&select_raw(test_mcx())), sql, CommandTag::SELECT).unwrap();
+        let m = SourceQueryMcx(h);
+        let mut q = select_query(m, true);
+        retarget(m, &mut q, |_| {
+            let param = Param {
+                paramkind: ParamKind::PARAM_EXTERN, paramid: 1, paramtype: AROUND_TYPE, paramtypmod: -1,
+                paramcollid: types_core::InvalidOid, location: -1,
+            };
+            [INSIDE_TYPE, INT4OID].into_iter().fold(Node::mk(m, param).unwrap(), |arg, resulttype| {
+                let field = FieldSelect { arg, fieldnum: 1, resulttype, resulttypmod: -1, resultcollid: types_core::InvalidOid };
+                Node::mk(m, field).unwrap()
+            })
+        });
+        let mut list = PgVec::new_in(m);
+        list.push(q);
+        CompleteCachedPlan(h, list, &[INT4OID], types_portal::CURSOR_OPT_PARALLEL_OK, true).unwrap();
+        SaveCachedPlan(h).unwrap();
+        let (plan, _) = bound(h, 1);
+        assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+        assert_eq!(store.candidates(&open_probe(), sql, &[INT4OID]).len(), 1);
+        relation_moves(typid);
+        assert!(store.candidates(&open_probe(), sql, &[INT4OID]).is_empty(), "ALTER TYPE of {typid}");
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    }
 }

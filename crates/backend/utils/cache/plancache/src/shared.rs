@@ -1035,23 +1035,16 @@ fn dependencies(relation_oids: &[Oid], stmts: &[PlannedStmt<'_>]) -> Vec<Domain>
     domains
 }
 
-// The relations whose rows the query handles by value alone (`(v).field`, `row(...)::t`): ALTER TYPE or ALTER TABLE of
-// one changes what the query means, and no range table entry names it.
+// The user types of a query's expressions. The rows it handles by value alone (`(v).field`, `row(...)::t`) are of
+// relations no range table entry names, and ALTER TYPE or ALTER TABLE of one changes what the query means.
 struct RowTypes(Vec<Oid>);
 
 impl<'a> nodes_core::NodeWalker<'a> for RowTypes {
     fn visit(&mut self, node: types_nodes::Node<'a>) -> PgResult<bool> {
-        use types_nodes::NodeTag::*;
         if let Some(q) = node.as_query() {
             return self.visit_query_ref(q);
         }
-        if matches!(
-            node.node_tag(),
-            T_Const | T_Var | T_Param | T_OpExpr | T_FuncExpr | T_Aggref | T_WindowFunc | T_ArrayExpr | T_RelabelType
-                | T_CoerceViaIO | T_ArrayCoerceExpr | T_ConvertRowtypeExpr | T_RowExpr | T_FieldStore | T_CoerceToDomain
-                | T_SubscriptingRef
-        ) {
-            let t = nodes_core::node_funcs::expr_type(node);
+        if let Some(t) = nodes_core::node_funcs::expr_type_opt(node) {
             if t >= types_core::catalog::FirstNormalObjectId && !self.0.contains(&t) {
                 self.0.push(t);
             }

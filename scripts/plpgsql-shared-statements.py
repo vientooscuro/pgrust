@@ -29,6 +29,11 @@ create table pls_a.p(k int primary key, v text); insert into pls_a.p values (1, 
 create table pls_b.p(k int primary key, v varchar(20)); insert into pls_b.p values (1, 'from b');
 analyze pls.t; analyze pls_a.p; analyze pls_b.p;
 
+-- What a statement means beyond the relations it names.
+create type pls.inside as (g int, h int);
+create type pls.around as (f pls.inside);
+create function pls.nested(p pls.around) returns int language plpgsql stable as $$ begin return ((p).f).g; end $$;
+
 create function pls.expr(n int) returns text language plpgsql stable as $$
 declare a int := 0; b int := 1; t int; r text := '';
 begin
@@ -354,6 +359,12 @@ CALLS = [
     ("trigger", "insert into pls.tt values ($1::int, 'x'), (2, null) returning *", [1]),
     ("trigger-update", "update pls.tt set note = 'z' where id = $1::int returning *", [1]),
     ("trigger-other", "insert into pls.tt2 values ('y', $1::bigint) returning *", [1]),
+    ("nested", "select pls.nested($1::pls.around)", ['("(1,2)")']),
+    ("nested-top", "select (($1::pls.around).f).g", ['("(1,2)")']),
+    ("kinds", """select j.a, array(select i from generate_series(1, 2) i), ((select row(j.a, 2)::pls.inside)).h, grouping(j.a),
+        json_object('a': j.a returning jsonb), json_value('{"a": 1}'::jsonb, '$.a' returning int), coalesce(j.a, 0), greatest(j.a, 1),
+        nullif(j.a, 3), j.a is distinct from 3, current_user = session_user, case j.a when 2 then 'two' end, xmlforest(j.a as x)::text
+        from json_table('[1, 2, 3]'::jsonb, '$[*]' columns (a int path '$')) j where j.a > $1::int group by j.a order by 1""", [1]),
     ("e-div", "select pls.e_div($1::int)", [0]),
     ("e-nested", "select pls.e_nested($1::int)", [0]),
     ("e-sql", "select pls.e_sql($1::int)", [0]),
@@ -575,6 +586,18 @@ def transcript(conninfo, isolation):
     sweep("uncommitted new", conn(), {"fact"})
     a.Q("rollback")
     everywhere("rolled back", {"fact"})
+
+    # What the statements mean changes while their text, their relations and their types' OIDs stay.
+    def meaning(tag, only, *ddl):
+        for x in (conn(), conn()):
+            for _ in range(8):
+                sweep(f"{tag} before", x, only)
+        for q in ddl:
+            log(tag, s.Q(q))
+        everywhere(tag, only)
+
+    meaning("attributes swapped", {"nested", "nested-top"},
+            "alter type pls.inside rename attribute g to x", "alter type pls.inside rename attribute h to g")
 
     # The relation, its columns' types and its statistics.
     s.Q("alter table pls.t add column extra int default 5")
