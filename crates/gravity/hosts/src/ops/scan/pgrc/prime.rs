@@ -44,6 +44,8 @@ pub fn kick_off(spawn: &dyn Fn(Box<dyn FnOnce() + Send>) -> bool) -> bool {
     if KICKED.swap(true, Ordering::AcqRel) {
         return false;
     }
+    // the second kick's load is not over because the first one's is
+    DONE.store(false, Ordering::Release);
     crate::ops::scan::heap_window::probe_device();
     // held by the job itself: one dropped before its run, and one that panics, ends the wait too
     let end = LoadEnd;
