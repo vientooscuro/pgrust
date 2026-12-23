@@ -1168,6 +1168,48 @@ pub fn LWLockReleaseAll() -> PgResult<()> {
     Ok(())
 }
 
+/// How many LWLocks this thread holds: a mark for [`LWLockReleaseAbove`].
+#[inline]
+pub fn LWLocksHeldCount() -> usize {
+    with_held(|held| held.num_held)
+}
+
+/// Releases the LWLocks taken since `mark`, newest first, for an error that
+/// left them held. In a critical section they stay: the error becomes a PANIC,
+/// and until then no one may see the half-changed page.
+#[cold]
+#[inline(never)]
+pub fn LWLockReleaseAbove(mark: usize) {
+    if globals::CritSectionCount() > 0 {
+        return;
+    }
+    while let Some(lock) =
+        with_held(|held| (held.num_held > mark).then(|| held.locks[held.num_held - 1].lock))
+    {
+        // SAFETY: see LWLockReleaseAll.
+        LWLockRelease(unsafe { &*lock }).expect("newest held LWLock");
+    }
+}
+
+/// Runs `f`; when it fails, releases the LWLocks it took and left held. C
+/// leaves them to AbortTransaction's LWLockReleaseAll, which runs right after
+/// ereport's longjmp. An `Err` first returns through callers whose cleanup may
+/// want the same lock (the end of an index scan re-locks its leaf to flag dead
+/// items) and would then wait on itself.
+#[inline]
+pub fn LWLockScoped<T>(f: impl FnOnce() -> PgResult<T>) -> PgResult<T> {
+    let mark = LWLocksHeldCount();
+    let result = f();
+    if let Err(err) = &result {
+        // errstart already made an ereport in a critical section a PANIC; an
+        // error built by hand gets here as an ERROR and must not reach the
+        // caller's cleanup, which could wait on the page it left locked.
+        elog::panic_on_crit_section_escape(err);
+        LWLockReleaseAbove(mark);
+    }
+    result
+}
+
 pub fn ForEachLWLockHeldByMe(mut callback: impl FnMut(&LWLock, LWLockMode)) {
     let (snapshot, n) = with_held(|held| (held.locks, held.num_held));
     for held in &snapshot[..n] {

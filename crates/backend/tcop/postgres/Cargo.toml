@@ -140,10 +140,10 @@ aclchk_seams = { path = "../../catalog/aclchk_seams" }
 queryjumble = { path = "../../nodes/queryjumble" }
 copyfuncs = { path = "../../nodes/copyfuncs" }
 execmain_seams = { path = "../../executor/execmain_seams" }
+lwlock = { path = "../../storage/lmgr/lwlock" }
 
 [dev-dependencies]
 fmgr_core = { path = "../../utils/fmgr/fmgr_core" }
-lwlock = { path = "../../storage/lmgr/lwlock" }
 lock = { path = "../../storage/lmgr/lock" }
 predicate_seams = { path = "../../storage/lmgr/predicate_seams" }
 procarray = { path = "../../storage/ipc/procarray" }

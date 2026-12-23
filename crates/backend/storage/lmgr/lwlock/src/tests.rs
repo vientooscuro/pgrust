@@ -136,6 +136,74 @@ fn release_all_and_foreach() {
 }
 
 #[test]
+fn scoped_error_releases_only_its_own_locks() {
+    let slots = [new_lock(0), new_lock(0), new_lock(0)];
+    let [outer, a, b] = [&slots[0].lock, &slots[1].lock, &slots[2].lock];
+    let holdoff = globals::InterruptHoldoffCount();
+    LWLockAcquire(outer, LW_EXCLUSIVE, 0).unwrap();
+
+    let failed: PgResult<()> = LWLockScoped(|| {
+        LWLockAcquire(a, LW_EXCLUSIVE, 0)?;
+        LWLockAcquire(b, LW_SHARED, 0)?;
+        Err(Box::new(PgError::error("under both")))
+    });
+    assert!(failed.is_err());
+    assert!(LWLockHeldByMeInMode(outer, LW_EXCLUSIVE));
+    assert_eq!(LWLocksHeldCount(), 1);
+    assert_eq!(state(a) & LW_LOCK_MASK, 0);
+    assert_eq!(state(b) & LW_LOCK_MASK, 0);
+
+    // a success keeps what it returns with (heap_inplace_lock)
+    LWLockScoped(|| LWLockAcquire(a, LW_EXCLUSIVE, 0)).unwrap();
+    assert!(LWLockHeldByMe(a));
+
+    LWLockRelease(a).unwrap();
+    LWLockRelease(outer).unwrap();
+    assert_eq!(globals::InterruptHoldoffCount(), holdoff);
+}
+
+// The error leaves as a PANIC from the scope itself: the cleanup after it (here
+// one that wants the same page) never runs, and no one sees the changed page.
+#[test]
+fn an_error_in_a_critical_section_panics_before_the_cleanup() {
+    let slot = new_lock(0);
+    let lock = &slot.lock;
+    let mut cleaned_up = false;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let failed: PgResult<()> = LWLockScoped(|| {
+            LWLockAcquire(lock, LW_EXCLUSIVE, 0)?;
+            globals::StartCriticalSection();
+            Err(Box::new(PgError::new(ERROR, "half-changed page")))
+        });
+        cleaned_up = true;
+        failed
+    }));
+    let held = LWLockHeldByMeInMode(lock, LW_EXCLUSIVE);
+    globals::SetCritSectionCount(0);
+    LWLockRelease(lock).unwrap();
+    assert!(unwound
+        .expect_err("an error in a critical section must be a PANIC")
+        .is::<types_error::PanicExitThread>());
+    assert!(!cleaned_up);
+    assert!(held, "the half-changed page was unlocked before the PANIC");
+}
+
+// A cleanup's own check for left-over locks keeps them in a critical section.
+#[test]
+fn release_above_keeps_locks_in_a_critical_section() {
+    let slot = new_lock(0);
+    let lock = &slot.lock;
+    let mark = LWLocksHeldCount();
+    LWLockAcquire(lock, LW_EXCLUSIVE, 0).unwrap();
+    globals::StartCriticalSection();
+    LWLockReleaseAbove(mark);
+    assert!(LWLockHeldByMe(lock));
+    globals::EndCriticalSection();
+    LWLockReleaseAbove(mark);
+    assert!(!LWLockHeldByMe(lock));
+}
+
+#[test]
 fn disown_and_release_disowned() {
     let slot = new_lock(0);
     let lock = &slot.lock;

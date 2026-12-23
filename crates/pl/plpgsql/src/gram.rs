@@ -179,6 +179,7 @@ impl<'a, 'mcx> Parser<'a, 'mcx> {
             expr_id: self.comp.new_expr_id(),
             target_param: -1,
             target_is_local: false,
+            dotted: Default::default(),
         }
     }
 
@@ -3194,6 +3195,7 @@ mod tests {
                 expr_id: 0,
                 target_param: -1,
                 target_is_local: false,
+                dotted: Default::default(),
             });
         }
         comp.build_variable("x", 1, scalar_int_type(), true).unwrap();
@@ -3229,6 +3231,7 @@ mod tests {
                 expr_id: 0,
                 target_param: -1,
                 target_is_local: false,
+                dotted: Default::default(),
             });
         }
         comp.build_variable("x", 1, scalar_int_type(), true).unwrap();

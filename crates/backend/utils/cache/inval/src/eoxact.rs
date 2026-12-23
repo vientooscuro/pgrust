@@ -168,6 +168,7 @@ pub(crate) fn l2_bump_for_messages(msgs: &[SharedInvalidationMessage], scoped: O
 // sinval send never re-enters inval: dense subgroup slices go straight to the
 // seam under the live borrow — alloc-free, like C.
 fn send_group(state: &InvalState<'_>, group: &InvalidationMsgsGroup) -> PgResult<()> {
+    let _sending = l2cache::sending();
     for subgroup in [CAT_CACHE_MSGS, REL_CACHE_MSGS] {
         let msgs = subgroup_slice(&state.msg_arrays, group, subgroup);
         if !msgs.is_empty() {
@@ -539,8 +540,10 @@ pub fn ProcessCommittedInvalidationMessages(
         }
     }
 
+    let sending = l2cache::sending();
     l2_bump_for_messages(msgs, None);
     sinval_seams::send_shared_invalid_messages::call(msgs)?;
+    drop(sending);
 
     if relcache_init_file_inval {
         relcache_seams::relation_cache_init_file_post_invalidate::call()?;

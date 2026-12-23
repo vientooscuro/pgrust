@@ -2,11 +2,15 @@
 // _close — the plpgsql FOR-IN-query lane. The portal keeps the CachedPlan
 // refcount even for unsaved plans (C copies the stmt list into the portal
 // context instead).
+use core::cell::Cell;
+use std::rc::Rc;
+
 use datum::Datum;
-use tcop_dest::CreateDestReceiver;
+use tcop_dest::{CreateDestReceiver, DestReceiver};
 use types_dest::CommandDest;
 use types_error::{PgResult, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_CURSOR_DEFINITION};
 use types_portal::params::{ParamExternData, PARAM_FLAG_CONST};
+use types_tuple::TupleDescData;
 use types_portal::{
     FetchDirection, ParamListHandle, Portal, StmtListHandle,
     CURSOR_OPT_NO_SCROLL, CURSOR_OPT_SCROLL,
@@ -24,13 +28,22 @@ use crate::{
 pub struct SpiCursor {
     pub portal: Portal<'static>,
     stmts: StmtListHandle,
+    short: Cell<Short>,
+}
+
+// The portal of a FOR loop that `execmain_seams::short_rows` answers is there for its name, its text and its plan pin,
+// but is not started.
+enum Short {
+    No,
+    Ready { desc: Rc<TupleDescData<'static>>, read_only: bool },
+    Read,
 }
 
 impl SpiCursor {
     // Re-wrap an already-open portal (the portal owns its stmts handle;
     // PortalDrop frees it).
     pub fn from_portal(portal: Portal<'static>) -> SpiCursor {
-        SpiCursor { portal, stmts: StmtListHandle::NULL }
+        SpiCursor { portal, stmts: StmtListHandle::NULL, short: Cell::new(Short::No) }
     }
 }
 
@@ -89,7 +102,13 @@ pub fn SPI_cursor_open(
             })
             .collect()
     };
-    cursor_open_internal(name, ptr, &params, read_only)
+    cursor_open_internal(name, ptr, &params, read_only, false)
+}
+
+/// `SPI_cursor_open_with_paramlist` for a loop that only fetches the unnamed cursor forward and closes it, in one
+/// transaction: a query of a few rows that needs no executor is not started.
+pub fn SPI_cursor_open_loop(ptr: SpiPlanPtr, params: &[ParamExternData], read_only: bool) -> PgResult<SpiCursor> {
+    cursor_open_internal(None, ptr, params, read_only, true)
 }
 
 // SPI_cursor_open_with_paramlist (spi.c): copyParamList fetches every slot
@@ -101,7 +120,7 @@ pub fn SPI_cursor_open_with_paramlist(
     params: &[ParamExternData],
     read_only: bool,
 ) -> PgResult<SpiCursor> {
-    cursor_open_internal(name, ptr, params, read_only)
+    cursor_open_internal(name, ptr, params, read_only, false)
 }
 
 fn cursor_open_internal(
@@ -109,6 +128,7 @@ fn cursor_open_internal(
     ptr: SpiPlanPtr,
     caller_params: &[ParamExternData],
     read_only: bool,
+    in_loop: bool,
 ) -> PgResult<SpiCursor> {
     let Some(state) = source_info(ptr) else {
         panic!("SPI_cursor_open: invalid plan");
@@ -122,7 +142,8 @@ fn cursor_open_internal(
             .into());
     };
     let cursor_options = state.cursor_options;
-    if plancache::CachedPlanResultDesc(psrc).is_none() {
+    let desc = plancache::CachedPlanResultDesc(psrc);
+    if desc.is_none() {
         let tag = plancache::CachedPlanCommandTag(psrc);
         let cmdname = if tag == types_portal::CMDTAG_SELECT {
             "SELECT INTO"
@@ -227,16 +248,29 @@ fn cursor_open_internal(
             }
         }
 
-        let snapshot = if read_only {
-            snapmgr::GetActiveSnapshot()
-        } else {
+        if !read_only {
             xact::CommandCounterIncrement()?;
-            snapmgr::GetTransactionSnapshot()?
+        }
+        let short = match stmt_slice {
+            [stmt] if in_loop && execmain_seams::short_rows_ready::is_installed() => {
+                let mark = plancache::StartCheckMark();
+                let checked = plancache::CachedPlanStartChecked(cplan, mark);
+                let ready = execmain_seams::short_rows_ready::call(stmt, params, checked)?;
+                if ready && !checked {
+                    plancache::NoteCachedPlanStartChecked(cplan, mark);
+                }
+                ready
+            }
+            _ => false,
         };
-
-        pquery::PortalStart(&portal, params, 0, Some(snapshot))?;
-
-        Ok(SpiCursor { portal, stmts })
+        let short = match desc.filter(|_| short) {
+            Some(desc) => Short::Ready { desc, read_only },
+            None => {
+                start_portal(&portal, params, read_only)?;
+                Short::No
+            }
+        };
+        Ok(SpiCursor { portal, stmts, short: Cell::new(short) })
     })();
     // Pop the error context stack (spi.c:1780).
     let result = result.map_err(|e| errctx.transpose(e));
@@ -244,6 +278,32 @@ fn cursor_open_internal(
 
     _SPI_end_call(true);
     result
+}
+
+fn start_portal(portal: &Portal<'static>, params: ParamListHandle, read_only: bool) -> PgResult<()> {
+    let snapshot =
+        if read_only { snapmgr::GetActiveSnapshot() } else { snapmgr::GetTransactionSnapshot()? };
+    pquery::PortalStart(portal, params, 0, Some(snapshot))
+}
+
+// Every row of a cursor that was not started. None: it is started now and fetched from as any other.
+fn fetch_short(
+    portal: &Portal<'static>,
+    desc: &Rc<TupleDescData<'static>>,
+    read_only: bool,
+    count: i64,
+    dest: &mut DestReceiver<'_>,
+) -> PgResult<Option<u64>> {
+    let (cplan, params, env) = {
+        let p = portal.borrow();
+        (p.cplan, p.portalParams, p.queryEnv)
+    };
+    let stmt = &plancache::CachedPlanStmtList(cplan)[0];
+    let rows = execmain_seams::short_rows::call(stmt, params, env, count as u64, desc, dest)?;
+    if rows.is_none() {
+        start_portal(portal, params, read_only)?;
+    }
+    Ok(rows)
 }
 
 // _SPI_cursor_operation + SPI_cursor_fetch (spi.c).
@@ -263,7 +323,24 @@ pub fn SPI_cursor_fetch(cursor: &SpiCursor, forward: bool, count: i64) -> PgResu
         let mut dest = CreateDestReceiver(CommandDest::Spi);
         let direction =
             if forward { FetchDirection::FETCH_FORWARD } else { FetchDirection::FETCH_BACKWARD };
-        let nfetched = pquery::PortalRunFetch(&cursor.portal, direction, count, &mut dest)?;
+        let short = match cursor.short.replace(Short::No) {
+            Short::No => None,
+            Short::Read => {
+                cursor.short.set(Short::Read);
+                return Ok(());
+            }
+            Short::Ready { desc, read_only } => {
+                let rows = fetch_short(&cursor.portal, &desc, read_only, count, &mut dest)?;
+                if rows.is_some() {
+                    cursor.short.set(Short::Read);
+                }
+                rows
+            }
+        };
+        let nfetched = match short {
+            Some(n) => n,
+            None => pquery::PortalRunFetch(&cursor.portal, direction, count, &mut dest)?,
+        };
         with_current(|c| c.processed = nfetched);
         if _SPI_checktuples() {
             return Err(cursor_tuple_count_inconsistent());

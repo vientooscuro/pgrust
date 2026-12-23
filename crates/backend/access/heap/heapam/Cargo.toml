@@ -38,6 +38,7 @@ multixact_seams = { path = "../../transam/multixact_seams" }
 xact_seams = { path = "../../transam/xact_seams" }
 parallel_seams = { path = "../../transam/parallel_seams" }
 lmgr = { path = "../../../storage/lmgr/lmgr" }
+lwlock = { path = "../../../storage/lmgr/lwlock" }
 inval = { path = "../../../utils/cache/inval" }
 smgr = { path = "../../../storage/smgr/smgr" }
 pgstat = { path = "../../../utils/activity/pgstat" }
@@ -72,7 +73,6 @@ varsup = { path = "../../transam/varsup" }
 controldata_utils = { path = "../../../../common/controldata_utils" }
 shmem = { path = "../../../storage/ipc/shmem" }
 fd = { path = "../../../storage/file/fd" }
-lwlock = { path = "../../../storage/lmgr/lwlock" }
 lmgr_proc = { path = "../../../storage/lmgr/lmgr_proc" }
 procarray = { path = "../../../storage/ipc/procarray" }
 origin_seams = { path = "../../../replication/origin_seams" }

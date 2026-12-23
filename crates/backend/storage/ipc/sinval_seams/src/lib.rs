@@ -26,3 +26,8 @@ seam_core::seam!(
 seam_core::seam!(
     pub fn shared_invalid_message_counter() -> u64
 );
+
+seam_core::seam!(
+    // A message queued for this backend is not processed yet.
+    pub fn shared_invalid_messages_pending() -> bool
+);

@@ -5,8 +5,8 @@ use core::cell::RefCell;
 use std::rc::Rc;
 
 use cache_syscache::cacheinfo::{
-    AMOPOPID, AUTHMEMROLEMEM, AUTHOID, DATABASEOID, FOREIGNDATAWRAPPEROID, FOREIGNSERVEROID,
-    NAMESPACEOID, OPEROID, PROCOID, TYPEOID,
+    AMOPOPID, AMPROCNUM, AUTHMEMROLEMEM, AUTHOID, CASTSOURCETARGET, CLAOID, COLLOID, DATABASEOID, ENUMOID,
+    FOREIGNDATAWRAPPEROID, FOREIGNSERVEROID, NAMESPACEOID, OPEROID, PROCOID, TSCONFIGMAP, TSCONFIGOID, TSDICTOID, TYPEOID,
 };
 use catalog_namespace::SearchPathMatcher;
 use datum::Datum;
@@ -33,11 +33,13 @@ mod pl_fixed;
 mod shared;
 mod unnamed;
 pub use shared::{
-    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanNotes, CachedPlanSharedSelect, CachedPlanSlotBound,
-    CachedPlanStands, PlanNote, PlanNotes,
-    InlinedBodyReadsSession, LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedSessionLiteral, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan, SharedEvent,
+    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanNotes, CachedPlanSharedSelect,
+    CachedPlanSlotBound, CachedPlanSlotGeneric, CachedPlanStands, InlinedBodyReadsSession, LinkSharedExpression,
+    LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedRowTypes, NoteInlinedSessionLiteral, NoteSharedStatement,
+    PlanNote, PlanNotes, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan,
+    ShareFunctionSource, SharedEvent,
     SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
-    SharedStatementStats, WithCachedPlanQueryList,
+    SharedStatementStats, UnlinkSharedFunction, WithCachedPlanQueryList,
 };
 pub use unnamed::{GetBoundPlan, GetFunctionPlan};
 
@@ -119,10 +121,21 @@ struct CachedPlanSource {
     // A statement of an SQL function's body, with what its analysis was made
     // under: a plan it needs may be a copy of a published one.
     share: Option<Box<shared::Env>>,
+    // The publisher's word such a statement was adopted or linked with (`SharedStatement::word`).
+    share_word: u32,
+    // Invalid, it may take the published analysis in place (`shared::readopt`).
+    share_readopts: bool,
+    // `unnamed::try_lookup` refused its trial plan here: another would be planned in full for the same answer.
+    lookup_refused: bool,
+    // What the custom and generic plans of that statement cost the process so far.
+    choice: Option<shared::Choice>,
+    // Custom plans to count there once the statement is published: how many, and their costs' sum.
+    untold: (u64, f64),
     generation: i32,
     generic_cost: f64,
     total_custom_cost: f64,
     num_generic_plans: i64,
+    generic_refusals: i64,
     num_custom_plans: i64,
     source_ctx: *mut MemoryContext,
     query_ctx: *mut MemoryContext,
@@ -139,12 +152,17 @@ struct CachedPlan {
     admitting_for: Option<CachedPlanHandle>,
     // Only a generic plan checked against its first custom index lookup.
     function_lookup: bool,
-    // The settings the planner ran under (`guc::store::plan_settings_fingerprint`):
-    // an admission's plan, or a plan built inside one, is built under others.
+    // The settings the plan was asked for under (`guc::store::plan_settings_fingerprint`):
+    // a plan built inside an admission's planning is asked for under others than the session's.
     settings: u64,
     // The planner inlined a function body with a constant whose input may
     // read the session (`shared::NoteInlinedFunctionBody`).
     inlined_literal: bool,
+    // The types of the values the inlined bodies handle: folded away, they can be nowhere in the plan.
+    inlined_types: Vec<Oid>,
+    // The statement replay kept the planner from folding a user function
+    // (`fmgr_core::UserCallsBarred`): not the plan a session would build.
+    withheld: bool,
     stmt_list: &'static [PlannedStmt<'static>],
     executor_locks: Option<&'static [(Oid, i32)]>,
     plan_role_id: Oid,
@@ -155,6 +173,8 @@ struct CachedPlan {
     generation: i32,
     is_saved: bool,
     is_valid: bool,
+    // Who passed the plan's EXECUTE checks last: the user, and the view of the catalogs they were made under.
+    start_checked: Option<(Oid, u64)>,
     // Null for a plan read from a published entry until something of its own
     // (the executor lock targets) is stored.
     plan_ctx: *mut MemoryContext,
@@ -615,12 +635,18 @@ fn create_cached_plan_flags(
         sized_query_ctx: false,
         lazy: None,
         share: None,
+        share_word: 0,
+        share_readopts: false,
+        lookup_refused: false,
+        choice: None,
+        untold: (0, 0.0),
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
         generic_cost: -1.0,
         total_custom_cost: 0.0,
         num_generic_plans: 0,
+        generic_refusals: 0,
         num_custom_plans: 0,
         source_ctx,
         query_ctx,
@@ -881,6 +907,22 @@ pub fn ReleaseCachedPlan(cplan: CachedPlanHandle) {
     drop(pinned);
 }
 
+/// Whose the EXECUTE checks of a start made now are, and under which view of the catalogs.
+pub fn StartCheckMark() -> (Oid, u64) {
+    (miscinit::GetUserId(), l2cache::view_moves())
+}
+
+/// The EXECUTE checks ExecutorStart makes over the plan passed under this very mark: they would pass again. Caller must
+/// hold a refcount on `cplan`.
+pub fn CachedPlanStartChecked(cplan: CachedPlanHandle, mark: (Oid, u64)) -> bool {
+    with_plan(cplan, |p| p.start_checked) == Some(mark)
+}
+
+/// They passed; `mark` was taken before they were made.
+pub fn NoteCachedPlanStartChecked(cplan: CachedPlanHandle, mark: (Oid, u64)) {
+    with_plan(cplan, |p| p.start_checked = Some(mark));
+}
+
 // Extra refcount on a live plan; pairs with ReleaseCachedPlan.
 pub fn IncrCachedPlan(cplan: CachedPlanHandle) {
     with_cache(|pc| {
@@ -1090,13 +1132,15 @@ fn get_cached_plan(
             let built = build_generic_plan(h, queryEnv)?;
             ReleaseGenericPlan(h);
             with_cache(|pc| {
-                let cost = cached_plan_cost(plan_mut(pc, built).stmt_list, false);
                 let p = plan_mut(pc, built);
+                let cost = cached_plan_cost(p.stmt_list, false);
+                let generic = shared::Generic::of(p);
                 p.refcount += 1;
                 p.is_saved = is_saved;
                 let src = source_mut(pc, h);
                 src.gplan = Some(built);
                 src.generic_cost = cost;
+                shared::tell_generic(src, generic);
             });
             plan = Some(built);
             // A losing generic plan is kept but not executed.
@@ -1107,10 +1151,14 @@ fn get_cached_plan(
     if customplan {
         let built = BuildCachedPlan(h, boundParams, queryEnv)?;
         with_cache(|pc| {
-            let cost = cached_plan_cost(plan_mut(pc, built).stmt_list, true);
+            let p = plan_mut(pc, built);
+            let (cost, withheld) = (cached_plan_cost(p.stmt_list, true), p.withheld);
             let src = source_mut(pc, h);
             src.total_custom_cost += cost;
             src.num_custom_plans += 1;
+            if !withheld {
+                shared::tell_custom(src, cost);
+            }
         });
         plan = Some(built);
     }
@@ -1152,6 +1200,7 @@ pub fn GetAlternativePlan(
     // again on every call. Never put it into an unbound source slot.
     let replaces = replaces.or_else(|| unnamed::matching_plan(h, bound));
     // Planner settings must not leak into execution, including nested SQL calls.
+    let asked_under = guc::store::plan_settings_fingerprint();
     let nest = guc::NewGUCNestLevel();
     let planned = (|| {
         for &name in disabled {
@@ -1169,8 +1218,24 @@ pub fn GetAlternativePlan(
         let p = plan_mut(pc, handle);
         p.refcount += 1;
         p.is_saved = saved;
+        // What a session under these settings runs in the refused plan's place, so another one may copy it.
+        p.settings = asked_under;
     });
     Ok(AlternativePlan { handle, replaces })
+}
+
+/// No program takes the source's plan without arguments for this call's values, which may be all there is to it
+/// (LIMIT $1 is a constant to a program only for a count of one or more). The session gives the plan up once most of its
+/// calls were refused it, twice at least; the process, when two sessions were and none ever ran it.
+pub fn RefuseGenericPlan(h: CachedPlanSourceHandle) {
+    with_source(h, |src| {
+        src.generic_refusals += 1;
+        if src.generic_refusals == 1 {
+            shared::tell_refusal(src);
+        } else if src.generic_refusals * 2 > src.num_generic_plans {
+            src.generic_cost = f64::INFINITY;
+        }
+    });
 }
 
 impl AlternativePlan {
@@ -1202,6 +1267,7 @@ impl AlternativePlan {
                 return false;
             }
             let cost = cached_plan_cost(p.stmt_list, false);
+            let generic = shared::Generic::of(p);
             let src = source_mut(pc, h);
             if !src.is_valid || src.gplan != Some(old) {
                 return false;
@@ -1209,6 +1275,7 @@ impl AlternativePlan {
             src.gplan = Some(self.handle);
             if src.binding.is_none() {
                 src.generic_cost = cost;
+                shared::tell_generic(src, generic);
             }
             plan_mut(pc, self.handle).refcount += 1;
             true
@@ -1271,6 +1338,11 @@ fn RevalidateCachedQuery(
         AcquirePlannerLocks(h, query_list, false)?;
     }
 
+    // Not for a caller that is about to read the query list: a re-adopted source has none of its own yet.
+    if release_generic && shared::readopt(h)? {
+        return Ok(());
+    }
+
     // Reanalysis starts from the source's own raw tree.
     shared::materialize(h)?;
     let (reanalyze, post_rewrite, raw_parse_tree, analyzed_parse_tree) = with_source(h, |src| {
@@ -1290,6 +1362,9 @@ fn RevalidateCachedQuery(
         src.relation_oids = &[];
         src.inval_items = &[];
         src.search_path = None;
+        // The costs were those of plans under the catalog and the statistics of before.
+        drop(src.choice.take());
+        src.untold = (0, 0.0);
         let old_qctx = core::mem::replace(&mut src.query_ctx, core::ptr::null_mut());
         let mut ctxs = Vec::new();
         if !old_qctx.is_null() {
@@ -1577,6 +1652,7 @@ fn BuildCachedPlan(
     ctx_ref(plan_ctx).set_ident(Some(ident_prefix(query_string)));
     let settings = guc::store::plan_settings_fingerprint();
     let outer = shared::begin_plan();
+    let folds = fmgr_core::withheld_folds();
     let result = build_stmt_list(
         ctx_mcx(plan_ctx),
         query_list,
@@ -1585,7 +1661,8 @@ fn BuildCachedPlan(
         requires_snapshot,
         boundParams,
     );
-    let inlined_literal = shared::end_plan(outer);
+    let inlined = shared::end_plan(outer);
+    let withheld = fmgr_core::withheld_folds() != folds;
     let stmt_list = match result {
         Ok(list) => list,
         Err(e) => {
@@ -1643,7 +1720,9 @@ fn BuildCachedPlan(
             admitting_for: None,
             function_lookup: false,
             settings,
-            inlined_literal,
+            inlined_literal: inlined.literal,
+            inlined_types: inlined.types,
+            withheld,
             stmt_list,
             executor_locks: None,
             plan_role_id,
@@ -1654,6 +1733,7 @@ fn BuildCachedPlan(
             generation,
             is_saved: false,
             is_valid: true,
+            start_checked: None,
             plan_ctx,
             shared: None,
         };
@@ -1745,6 +1825,9 @@ fn copy_query_in(mcx: Mcx<'static>, q: &Query<'static>) -> PgResult<Query<'stati
     copyfuncs::copy_query(mcx, q)
 }
 
+// How many custom plans' costs the generic plan's is compared with (plancache.c choose_custom_plan).
+const CUSTOM_PLANS: i64 = 5;
+
 fn choose_custom_plan(h: CachedPlanSourceHandle, boundParams: ParamListHandle, spi_cursor: bool) -> bool {
     if with_source(h, |src| src.is_oneshot) {
         return true;
@@ -1769,7 +1852,15 @@ fn choose_custom_plan(h: CachedPlanSourceHandle, boundParams: ParamListHandle, s
         if src.cursor_options & CURSOR_OPT_CUSTOM_PLAN != 0 {
             return true;
         }
-        if src.num_custom_plans < 5 {
+        // Given up (`RefuseGenericPlan`).
+        if src.generic_cost == f64::INFINITY {
+            return true;
+        }
+        if src.num_custom_plans < CUSTOM_PLANS {
+            // The custom plans this session would build first, the process has built: their costs decide now.
+            if let Some(generic) = shared::process_prefers_generic(src) {
+                return !generic;
+            }
             // A saved PL array expression with only one possible scan
             // cannot amortize five rounds of parameter specialization.
             // This is below both the explicit GUC and cursor overrides.

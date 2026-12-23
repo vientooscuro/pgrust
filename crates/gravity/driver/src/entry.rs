@@ -676,6 +676,9 @@ impl Entry {
     }
 
     fn release(&mut self, key: Option<PlanKey>, mut node: Box<Node>) {
+        if node.state() == NodeState::Bound {
+            node.drop_error_locks();
+        }
         node.cool_workers();
         node.arena_census();
         // RULE 7: the statement's unspent reservation stays out of the depot's park budget while its regions park

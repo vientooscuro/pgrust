@@ -14,7 +14,10 @@
 //! key that also names its function (`SharedFunctionProbe`), with the plan
 //! bound to its call's arguments or the plan built without arguments. A
 //! reader's source keeps its owner's hooks; wherever it would build a plan,
-//! it first looks for the published one (`published_plan`).
+//! it first looks for the published one (`published_plan`). A statement or an
+//! expression of a PL/pgSQL function is one more such statement: its
+//! arguments never key a plan, so only its plan without them is published,
+//! or, while custom plans run, its analysis alone (`ShareFunctionSource`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -34,8 +37,12 @@ const GENERIC: [u8; 1] = [0xff];
 // The key of an entry with no plan at all: the analyzed statement alone.
 const SOURCE: [u8; 1] = [0xfe];
 
-// The syscaches the plancache callbacks listen to (InitPlanCache).
-const WATCHED: [i32; 10] = [
+// The syscaches the plancache callbacks listen to (InitPlanCache), then what else parse analysis and the planner read:
+// casts, collations, a type's default ordering and its support, and what an immutable function folded into the plan
+// reads (text search, the labels of enums). A session analyzes its first statement under those of now, whatever a
+// published analysis was made under. The other catalogs reach a statement through these or through its relations, whose
+// relcache messages stand for their rules, policies, triggers, constraints, indexes and extended statistics.
+const WATCHED: [i32; 18] = [
     PROCOID,
     TYPEOID,
     NAMESPACEOID,
@@ -46,6 +53,14 @@ const WATCHED: [i32; 10] = [
     AUTHMEMROLEMEM,
     AUTHOID,
     DATABASEOID,
+    CASTSOURCETARGET,
+    COLLOID,
+    CLAOID,
+    AMPROCNUM,
+    TSCONFIGOID,
+    TSCONFIGMAP,
+    TSDICTOID,
+    ENUMOID,
 ];
 
 const OWNER: memledger::Owner =
@@ -308,10 +323,10 @@ pub fn SharedStatementProbe(mcx: Mcx<'_>) -> PgResult<Option<SharedProbe>> {
     probe_in(mcx, &[])
 }
 
-/// The probe for one statement of an SQL function's body. `scope` is not
-/// empty and names everything the statement's analysis reads from its
-/// function: the pg_proc row version, the statement's index, the parameters'
-/// collation and the result type.
+/// The probe for one statement of a function's body. `scope` is not empty and
+/// names everything the statement's analysis reads from its function: the
+/// pg_proc row version, the statement's index, the parameters' collation and
+/// the result type; for PL/pgSQL what its variables are at the moment.
 pub fn SharedFunctionProbe(mcx: Mcx<'_>, scope: &[u8]) -> PgResult<Option<SharedProbe>> {
     debug_assert!(!scope.is_empty());
     if !functions_on() {
@@ -377,6 +392,170 @@ fn group_hash(env: &Env, sql: &str, declared: &[Oid]) -> u64 {
     h.finish()
 }
 
+// The two sides of plancache.c's choice between custom and generic plans, summed over the backends that planned one
+// statement of a function body under the same generations. A new session then chooses as one that has built its five
+// custom plans does. Costs only: whatever is chosen is checked and locked as ever.
+struct Costs {
+    customs: AtomicU64,
+    // The sum of their costs, as f64 bits.
+    total: AtomicU64,
+    // As f64 bits, NaN before a generic plan is built.
+    generic: AtomicU64,
+    // The generic plan costs less than making any custom one ready.
+    cheap: AtomicBool,
+    // It holds what an inlined body's literal read from its session: PostgreSQL's first five calls each read that anew.
+    private: AtomicBool,
+    // A session ran the generic plan to its end, or the statement replay admitted it.
+    ran: AtomicBool,
+    // How many sessions met a call no program takes it for.
+    refusals: AtomicU64,
+}
+
+// What a plan without arguments says for itself.
+#[derive(Clone, Copy)]
+pub(super) struct Generic {
+    cost: f64,
+    cheap: bool,
+    private: bool,
+    withheld: bool,
+}
+
+impl Generic {
+    fn of_stmts(stmts: &[PlannedStmt<'_>], private: bool) -> Generic {
+        let cost = cached_plan_cost(stmts, false);
+        let planning = cached_plan_cost(stmts, true) - cost;
+        Generic { cost, cheap: cost < READY_FACTOR * planning, private, withheld: false }
+    }
+
+    pub(super) fn of(plan: &CachedPlan) -> Generic {
+        Generic { withheld: plan.withheld, ..Generic::of_stmts(plan.stmt_list, plan.inlined_literal) }
+    }
+}
+
+// plancache.c charges a custom plan its planning only. Here it is also lowered to a program and compiled: a plan of 75
+// relations took 11 ms to make ready (190 units by plancache.c) and ran, at 350 units, in half a millisecond. The price:
+// a generic plan under this bound is taken uncompared, so the five custom plans that could show it up may never be
+// built, where PostgreSQL would stay with clearly cheaper custom ones; and over a partitioned table it locks every
+// partition a custom plan would have pruned at planning.
+const READY_FACTOR: f64 = 10.0;
+
+pub(super) struct Choice(core::mem::ManuallyDrop<Arc<Costs>>);
+
+impl Choice {
+    fn new() -> Choice {
+        let _home = home().enter();
+        Choice(core::mem::ManuallyDrop::new(Arc::new(Costs {
+            customs: AtomicU64::new(0),
+            total: AtomicU64::new(0f64.to_bits()),
+            generic: AtomicU64::new(f64::NAN.to_bits()),
+            cheap: AtomicBool::new(false),
+            private: AtomicBool::new(false),
+            ran: AtomicBool::new(false),
+            refusals: AtomicU64::new(0),
+        })))
+    }
+
+    fn note_customs(&self, n: u64, cost: f64) {
+        let add = |bits| Some((f64::from_bits(bits) + cost).to_bits());
+        let _ = self.0.total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
+        self.0.customs.fetch_add(n, Ordering::Release);
+    }
+
+    fn note_generic(&self, generic: Generic) {
+        self.0.generic.store(generic.cost.to_bits(), Ordering::Relaxed);
+        self.0.cheap.store(generic.cheap, Ordering::Relaxed);
+        self.0.private.store(generic.private, Ordering::Relaxed);
+    }
+
+    // None while the process has built too few custom plans to say, or when each session is to count its own. An
+    // unknown generic cost is for the plan's builder to learn, as in plancache.c.
+    fn prefers_generic(&self) -> Option<bool> {
+        if self.0.private.load(Ordering::Relaxed) {
+            return None;
+        }
+        if !self.0.ran.load(Ordering::Relaxed) && self.0.refusals.load(Ordering::Relaxed) >= 2 {
+            return Some(false);
+        }
+        let n = self.0.customs.load(Ordering::Acquire);
+        if n < CUSTOM_PLANS as u64 {
+            return self.0.cheap.load(Ordering::Relaxed).then_some(true);
+        }
+        let generic = f64::from_bits(self.0.generic.load(Ordering::Relaxed));
+        Some(generic.is_nan() || generic < f64::from_bits(self.0.total.load(Ordering::Relaxed)) / n as f64)
+    }
+}
+
+impl Clone for Choice {
+    fn clone(&self) -> Choice {
+        Choice(core::mem::ManuallyDrop::new(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for Choice {
+    fn drop(&mut self) {
+        let _home = home().enter();
+        // SAFETY: dropped once, here.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
+// Whether what this session plans for the source is what the statement's other sessions would: SET, SET ROLE and a
+// security context leave a source valid. Elsewhere the session's own counts decide, and nothing is told.
+fn at_home(src: &CachedPlanSource) -> bool {
+    src.share.as_deref().is_some_and(|env| {
+        (env.user, env.sec_context) == miscinit::GetUserIdAndSecContext()
+            && env.settings == guc::store::plan_settings_fingerprint()
+    })
+}
+
+/// A custom plan of the source was built, at this cost with its planning.
+pub(super) fn tell_custom(src: &mut CachedPlanSource, cost: f64) {
+    if !at_home(src) {
+        return;
+    }
+    match &src.choice {
+        Some(choice) => choice.note_customs(1, cost),
+        None => src.untold = (src.untold.0 + 1, src.untold.1 + cost),
+    }
+}
+
+/// The source's plan without arguments was built.
+pub(super) fn tell_generic(src: &CachedPlanSource, generic: Generic) {
+    if let Some(choice) = src.choice.as_ref().filter(|_| !generic.withheld && at_home(src)) {
+        choice.note_generic(generic);
+    }
+}
+
+/// The session's first refusal of that plan (`RefuseGenericPlan`).
+pub(super) fn tell_refusal(src: &CachedPlanSource) {
+    if let Some(choice) = src.choice.as_ref().filter(|_| at_home(src)) {
+        choice.0.refusals.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn process_prefers_generic(src: &CachedPlanSource) -> Option<bool> {
+    src.choice.as_ref().filter(|_| at_home(src))?.prefers_generic()
+}
+
+// The source of the entry's statement counts with the process from here on, what it planned so far included.
+fn join(h: CachedPlanSourceHandle, e: &Entry) {
+    with_source(h, |src| {
+        let choice = &e.source.choice;
+        if *e.binding == GENERIC {
+            choice.note_generic(Generic::of_stmts(e.stmts, false));
+            // What is published was run or admitted.
+            choice.0.ran.store(true, Ordering::Relaxed);
+        }
+        if src.choice.is_none() {
+            let (n, cost) = core::mem::take(&mut src.untold);
+            if n > 0 {
+                choice.note_customs(n, cost);
+            }
+            src.choice = Some(choice.clone());
+        }
+    });
+}
+
 // The parsed and analyzed statement. Entries of one statement that differ
 // only in their arguments hold it together.
 struct SourcePart {
@@ -397,6 +576,8 @@ struct SourcePart {
     bytes: usize,
     // A reader has told the journal of the statement's use (`SharedStatement::first_use`).
     used: AtomicBool,
+    // Used for a function body's statement only.
+    choice: Choice,
     raw: &'static RawStmt<'static>,
     queries: &'static [Query<'static>],
     // Holds the two trees above. Taken only by the drop.
@@ -544,6 +725,11 @@ impl SharedStatement {
     /// What its plan takes, which a plan reading it in place keeps alive.
     pub(super) fn plan_bytes(&self) -> usize {
         self.0.plan_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn own_bytes(&self) -> usize {
+        self.0.bytes
     }
 
     /// True once per published statement: for the first backend that copies it and asks.
@@ -720,14 +906,20 @@ impl Store {
     }
 
     fn insert(&self, entry: Entry) -> SharedEvent {
+        self.insert_held(entry).map_or_else(|why| why, |_| SharedEvent::Published)
+    }
+
+    fn insert_held(&self, mut entry: Entry) -> Result<SharedStatement, SharedEvent> {
         if entry.bytes + entry.source.bytes > self.budget / 4 {
             let _home = home().enter();
             drop(entry);
-            return SharedEvent::TooLarge;
+            return Err(SharedEvent::TooLarge);
         }
         let hash = entry.hash;
         entry.last_use.store(self.tick(), Ordering::Relaxed);
         let mut displaced = Vec::new();
+        // Freed outside the lock, as the displaced entries.
+        let mut unkept = None;
         let outcome = {
             let _home = home().enter();
             let mut shard = self.shard(hash);
@@ -737,8 +929,15 @@ impl Store {
             });
             if twin {
                 drop(entry);
-                SharedEvent::Duplicate
+                Err(SharedEvent::Duplicate)
             } else {
+                // Another session's first publication of the statement got in since `snapshot` looked for its part.
+                let same_part = |e: &&SharedStatement| {
+                    e.0.same_statement(&entry.env, &entry.sql, &entry.declared) && matches!(e.0.standing(), Standing::Current)
+                };
+                if let Some(part) = group.iter().find(same_part).map(|e| e.0.source.clone()) {
+                    unkept = Some(core::mem::replace(&mut entry.source, part));
+                }
                 // The plan without arguments and the statement without a plan
                 // are one per statement, beside its bindings.
                 let generic = entry.binding.len() == 1;
@@ -751,6 +950,7 @@ impl Store {
                 // The new entry may hold a displaced one's source part: charge it first.
                 self.bytes.fetch_add(entry.charge(group), Ordering::Relaxed);
                 let entry = SharedStatement::new(entry);
+                let held = entry.clone();
                 if !generic && same.len() >= GROUP_MAX {
                     let oldest = same
                         .into_iter()
@@ -763,14 +963,29 @@ impl Store {
                 } else {
                     group.push(entry);
                 }
-                SharedEvent::Published
+                Ok(held)
             }
         };
         drop(displaced);
+        if unkept.is_some() {
+            let _home = home().enter();
+            drop(unkept);
+        }
         if self.bytes.load(Ordering::Relaxed) > self.budget {
             self.evict();
         }
         outcome
+    }
+
+    // `insert` for a function body's statement, whose source then counts with the process.
+    fn insert_function(&self, h: CachedPlanSourceHandle, entry: Entry) -> SharedEvent {
+        match self.insert_held(entry) {
+            Ok(held) => {
+                join(h, &held.0);
+                SharedEvent::Published
+            }
+            Err(why) => why,
+        }
     }
 
     // Until the store fits its budget again: the entries no backend ever
@@ -877,6 +1092,46 @@ fn dependencies(relation_oids: &[Oid], stmts: &[PlannedStmt<'_>]) -> Vec<Domain>
     domains
 }
 
+// The user types of a query's expressions. The rows it handles by value alone (`(v).field`, `row(...)::t`) are of
+// relations no range table entry names, and ALTER TYPE or ALTER TABLE of one changes what the query means.
+struct RowTypes(Vec<Oid>);
+
+impl<'a> nodes_core::NodeWalker<'a> for RowTypes {
+    fn visit(&mut self, node: types_nodes::Node<'a>) -> PgResult<bool> {
+        if let Some(q) = node.as_query() {
+            return self.visit_query_ref(q);
+        }
+        if let Some(t) = nodes_core::node_funcs::expr_type_opt(node) {
+            if t >= types_core::catalog::FirstNormalObjectId && !self.0.contains(&t) {
+                self.0.push(t);
+            }
+        }
+        nodes_core::expression_tree_walker(node, self)
+    }
+
+    fn visit_query_ref(&mut self, q: &'a Query<'a>) -> PgResult<bool> {
+        nodes_core::query_tree_walker(q, self, 0)
+    }
+}
+
+fn row_type_relations(queries: &[Query<'static>], inlined: Vec<Oid>) -> PgResult<Vec<Oid>> {
+    let mut types = RowTypes(inlined);
+    for q in queries {
+        nodes_core::query_tree_walker(q, &mut types, 0)?;
+    }
+    let mut relations = Vec::new();
+    for t in types.0 {
+        let base = lsyscache::typ::getBaseType(t)?;
+        let element = lsyscache::typ::get_element_type(base)?;
+        let row = if element == InvalidOid { base } else { lsyscache::typ::getBaseType(element)? };
+        let relid = lsyscache::typ::get_typ_typrelid(row)?;
+        if relid != InvalidOid && !relations.contains(&relid) {
+            relations.push(relid);
+        }
+    }
+    Ok(relations)
+}
+
 struct Picked {
     sql: &'static str,
     command_tag: CommandTag,
@@ -892,6 +1147,9 @@ struct Picked {
     binding: Vec<u8>,
     stmts: &'static [PlannedStmt<'static>],
     unnest_mode: i32,
+    // The types its plan was built from by inlining, and for a plan copied from an entry that entry's relations.
+    inlined_types: Vec<Oid>,
+    copied_relations: Vec<Oid>,
 }
 
 // The source and the plan in its slot, if both are of the shared kind. A
@@ -957,15 +1215,17 @@ fn pick(
             binding,
             stmts: &[],
             unnest_mode: 0,
+            inlined_types: Vec::new(),
+            copied_relations: Vec::new(),
         };
         let Some(cplan) = cplan else { return Ok(picked) };
         let plan = plan_opt(pc, cplan).ok_or(Ineligible)?;
         // A function's plan may have been built while a statement that calls
         // it was planned for an admission, under that planning's settings:
-        // a plan of this statement, but not the one this environment's planner returns.
+        // a plan of this statement, but not the one this environment runs.
         if !plan.is_valid || !plan.is_saved || plan.depends_on_role
             || (!generic && plan.function_lookup)
-            || (function && plan.settings != probe.env.settings) || plan.inlined_literal
+            || (function && plan.settings != probe.env.settings) || plan.inlined_literal || plan.withheld
             || plan.admitting_for.is_some() || TransactionIdIsValid(plan.saved_xmin)
             || plan.plan_role_id != probe.env.user || (plan.plan_ctx.is_null() && plan.shared.is_none())
             || plan.unnest_mode != guc_tables::backing::pgrust_gravity_unnest()
@@ -975,6 +1235,11 @@ fn pick(
         }
         picked.stmts = plan.stmt_list;
         picked.unnest_mode = plan.unnest_mode;
+        picked.inlined_types.clone_from(&plan.inlined_types);
+        if let Some(pin) = &plan.shared {
+            let relation = |&(domain, _): &(Domain, u64)| if let Domain::Rel(relid) = domain { Some(relid) } else { None };
+            picked.copied_relations.extend(pin.0.deps.iter().filter_map(relation));
+        }
         Ok(picked)
     })
 }
@@ -1068,6 +1333,7 @@ fn new_source_part(p: &Picked, word: u32) -> PgResult<(SourcePart, [usize; 2])> 
     let bytes = root.allocated()
         + SendRoot::HEADER_BYTES as usize
         + core::mem::size_of::<SourcePart>()
+        + core::mem::size_of::<Costs>()
         + core::mem::size_of_val(p.param_types)
         + core::mem::size_of_val(p.relation_oids)
         + core::mem::size_of_val(p.inval_items)
@@ -1086,6 +1352,7 @@ fn new_source_part(p: &Picked, word: u32) -> PgResult<(SourcePart, [usize; 2])> 
         query_bytes: used.saturating_sub(raw_bytes),
         bytes,
         used: AtomicBool::new(false),
+        choice: Choice::new(),
         raw,
         queries,
         root: Some(root),
@@ -1120,7 +1387,7 @@ fn snapshot(
     {
         return Err(SharedEvent::Environment);
     }
-    let picked = pick(h, cplan, probe, function.is_some())?;
+    let mut picked = pick(h, cplan, probe, function.is_some())?;
     // A function's statement is declared with its resolved argument types.
     let declared = if function.is_some() { picked.param_types } else { declared };
     let hash = group_hash(&probe.env, picked.sql, declared);
@@ -1130,9 +1397,13 @@ fn snapshot(
     if function.is_some() && picked.queries.iter().any(|q| body_reads_session(picked.raw, q)) {
         return Err(SharedEvent::Ineligible);
     }
+    let inlined = core::mem::take(&mut picked.inlined_types);
+    let mut relations = row_type_relations(picked.queries, inlined).map_err(|_| SharedEvent::CopyFailed)?;
+    relations.extend_from_slice(picked.relation_oids);
+    relations.append(&mut picked.copied_relations);
     // No catalog access and no lock from here on: the views checked below
     // are the ones the copies are made under.
-    let domains = dependencies(picked.relation_oids, picked.stmts);
+    let domains = dependencies(&relations, picked.stmts);
     let mut deps = Vec::with_capacity(domains.len());
     for domain in domains {
         let view = l2cache::view_gen(domain);
@@ -1143,6 +1414,10 @@ fn snapshot(
     }
     if l2cache::view_moves() != probe.moves {
         return Err(SharedEvent::Moved);
+    }
+    // A view can be ahead of what this backend has processed: the statement may then be of an older row than it says.
+    if !inval::local::InvalidationsSettled() {
+        return Err(SharedEvent::Stale);
     }
 
     let mut split = [0usize; 4];
@@ -1242,6 +1517,14 @@ pub fn CachedPlanSlotBound(h: CachedPlanSourceHandle, cplan: CachedPlanHandle) -
     })
 }
 
+/// The plan without arguments in the source's slot, if the source has run one.
+pub fn CachedPlanSlotGeneric(h: CachedPlanSourceHandle) -> Option<CachedPlanHandle> {
+    with_cache(|pc| {
+        let src = source_opt(pc, h)?;
+        src.gplan.filter(|_| !src.dead && src.is_valid && src.binding.is_none() && src.num_generic_plans > 0)
+    })
+}
+
 /// Publish one statement of an SQL function's body with the plan `cplan` in
 /// its source's slot: the plan bound to its arguments, or the plan built
 /// without them. `probe` is the `SharedFunctionProbe` taken before the
@@ -1258,7 +1541,7 @@ pub fn ShareFunctionPlan(
         return SharedEvent::Off;
     };
     let outcome = match snapshot(store, h, Some(cplan), probe, &[], Some(word)) {
-        Ok(entry) => store.insert(entry),
+        Ok(entry) => store.insert_function(h, entry),
         Err(why) => why,
     };
     let outcome = if outcome == SharedEvent::Published { SharedEvent::FunctionPublished } else { outcome };
@@ -1266,12 +1549,52 @@ pub fn ShareFunctionPlan(
     outcome
 }
 
+/// `ShareFunctionPlan` for a statement that ran a plan of its own arguments
+/// which no key names: the analysis alone, once per statement.
+/// `SourcePublished`, or why not: `Duplicate` when the statement has an entry.
+pub fn ShareFunctionSource(h: CachedPlanSourceHandle, probe: &SharedProbe, word: u32) -> SharedEvent {
+    let Some(store) = store() else {
+        note(SharedEvent::Off);
+        return SharedEvent::Off;
+    };
+    let outcome = match snapshot(store, h, None, probe, &[], Some(word)) {
+        Ok(entry) => store.insert_function(h, entry),
+        Err(why) => why,
+    };
+    let outcome = if outcome == SharedEvent::Published { SharedEvent::SourcePublished } else { outcome };
+    note(outcome);
+    outcome
+}
+
 /// The source is one statement of the function body `probe` names: when it
-/// needs a plan, it may copy the published one instead of building it.
-pub fn LinkSharedFunction(h: CachedPlanSourceHandle, probe: &SharedProbe) {
+/// needs a plan, it may copy the published one instead of building it, and
+/// when it must be analyzed anew, the published analysis (`readopt`). `word`
+/// as for `ShareFunctionPlan`.
+pub fn LinkSharedFunction(h: CachedPlanSourceHandle, probe: &SharedProbe, word: u32) {
+    link(h, probe, word, true);
+}
+
+/// `LinkSharedFunction` for a source whose scope holds what may change between
+/// two analyses (the types of PL/pgSQL records): only its owner can say
+/// whether the published analysis is still the one it needs.
+pub fn LinkSharedExpression(h: CachedPlanSourceHandle, probe: &SharedProbe) {
+    link(h, probe, 0, false);
+}
+
+fn link(h: CachedPlanSourceHandle, probe: &SharedProbe, word: u32, readopts: bool) {
     debug_assert!(probe.env.of_function());
     let link = Box::new(probe.env.clone());
-    drop(with_source(h, |src| src.share.replace(link)));
+    drop(with_source(h, |src| {
+        src.share_word = word;
+        src.share_readopts = readopts;
+        src.share.replace(link)
+    }));
+}
+
+/// The source was analyzed anew under other variables than its link names: it
+/// is this backend's own from here on.
+pub fn UnlinkSharedFunction(h: CachedPlanSourceHandle) {
+    drop(with_source(h, |src| (src.share.take(), src.choice.take())));
 }
 
 // A new Parse must re-evaluate input functions such as 'now'::timestamp
@@ -1303,7 +1626,7 @@ impl<'a> nodes_core::NodeWalker<'a> for SessionLiteral {
                 UNKNOWNOID | TEXTARRAYOID => self.body,
                 // Not a time of day: its zone is found with today's date.
                 DATEOID | TIMESTAMPOID | TIMESTAMPTZOID => self.body && self.clock_free,
-                _ => false,
+                _ => self.body && !c.constisnull && is_empty_array(c)?,
             };
             return Ok(!c.constisnull && !fixed);
         }
@@ -1313,6 +1636,19 @@ impl<'a> nodes_core::NodeWalker<'a> for SessionLiteral {
     fn visit_query_ref(&mut self, q: &'a Query<'a>) -> PgResult<bool> {
         nodes_core::query_tree_walker(q, self, 0)
     }
+}
+
+// '{}' of any array type: its input called no element's input.
+fn is_empty_array(c: &types_nodes::primnodes::Const) -> PgResult<bool> {
+    let ptr = c.constvalue.as_usize() as *const u8;
+    if c.constbyval || c.constlen != -1 || ptr.is_null() || !cfg!(target_endian = "little") {
+        return Ok(false);
+    }
+    // SAFETY: a non-null varlena constant of a live tree; only an ordinary 4B-U image is read past its first byte.
+    let empty = unsafe {
+        *ptr & 3 == 0 && matches!(datum::VarlenaRef::from_ptr(ptr).as_bytes(), image if image.len() == 16 && image[4..8] == [0; 4])
+    };
+    Ok(empty && lsyscache::typ::get_element_type(c.consttype)? != InvalidOid)
 }
 
 /// The query holds a constant whose input may read the session.
@@ -1356,9 +1692,20 @@ fn body_reads_session(raw: &RawStmt<'_>, q: &Query<'_>) -> bool {
     walk(false) && (names_the_clock(raw) || walk(true))
 }
 
+// What the plan being built took from the function bodies inlined into it.
+pub(super) struct Inlined {
+    // A constant that reads the session.
+    pub(super) literal: bool,
+    pub(super) types: Vec<Oid>,
+}
+
 thread_local! {
-    // The plan being built holds a constant of an inlined body that reads the session.
-    static INLINED_LITERAL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static INLINED: core::cell::RefCell<Inlined> =
+        const { core::cell::RefCell::new(Inlined { literal: false, types: Vec::new() }) };
+}
+
+fn literal_noted() -> bool {
+    INLINED.with(|i| i.borrow().literal)
 }
 
 /// The planner parsed and analyzed the body of an SQL function to put it into
@@ -1366,33 +1713,42 @@ thread_local! {
 /// no check of the statement's own query sees. A plan with a constant whose
 /// input may read the session is this backend's alone.
 pub fn NoteInlinedFunctionBody(raw: &RawStmt<'_>, q: &Query<'_>) {
-    if !INLINED_LITERAL.get() && body_reads_session(raw, q) {
-        INLINED_LITERAL.set(true);
-    }
+    NoteInlinedSessionLiteral(InlinedBodyReadsSession(raw, q));
 }
 
 /// `NoteInlinedFunctionBody` in two steps, for an inliner that analyzes a body
 /// before it knows whether the body goes into the plan at all: whether the
 /// analyzed body holds such a literal (false when one is already noted) ...
 pub fn InlinedBodyReadsSession(raw: &RawStmt<'_>, q: &Query<'_>) -> bool {
-    !INLINED_LITERAL.get() && body_reads_session(raw, q)
+    !literal_noted() && body_reads_session(raw, q)
 }
 
 /// ... and, once the body went into the plan, that verdict.
 pub fn NoteInlinedSessionLiteral(reads: bool) {
     if reads {
-        INLINED_LITERAL.set(true);
+        INLINED.with(|i| i.borrow_mut().literal = true);
     }
+}
+
+/// This body of an SQL function went into the plan being built: whoever copies the plan depends on the types of its
+/// expressions, which simplification may leave no trace of (`(row(1, 2)::t).a`).
+pub fn NoteInlinedRowTypes(q: &Query<'_>) -> PgResult<()> {
+    // SAFETY: the walk only reads the query, during this call.
+    let q: &Query<'_> = unsafe { core::mem::transmute(q) };
+    let mut types = RowTypes(INLINED.with(|i| core::mem::take(&mut i.borrow_mut().types)));
+    let walked = nodes_core::query_tree_walker(q, &mut types, 0);
+    INLINED.with(|i| i.borrow_mut().types = types.0);
+    walked.map(|_| ())
 }
 
 // Around one plan's planning: a function run by the planner plans its own
 // statements in between.
-pub(super) fn begin_plan() -> bool {
-    INLINED_LITERAL.replace(false)
+pub(super) fn begin_plan() -> Inlined {
+    end_plan(Inlined { literal: false, types: Vec::new() })
 }
 
-pub(super) fn end_plan(outer: bool) -> bool {
-    INLINED_LITERAL.replace(outer)
+pub(super) fn end_plan(outer: Inlined) -> Inlined {
+    INLINED.with(|i| i.replace(outer))
 }
 
 /// Read the source's query list without keeping any of it: a source that
@@ -1427,21 +1783,20 @@ pub fn SharedStatementCandidates(
 // query list stay the entry's until something reads them (`materialize`).
 struct SourceTrees {
     query_string: &'static str,
-    planner_locks: &'static [(Oid, i32)],
-    relation_oids: &'static [Oid],
-    inval_items: &'static [(i32, u32)],
-    search_path: SearchPathMatcher<'static>,
+    query: QueryFacts,
     result_desc: Option<Rc<TupleDescData<'static>>>,
     param_types: &'static [Oid],
 }
 
-fn copy_source(
-    e: &Entry,
-    source_mcx: Mcx<'static>,
-    query_mcx: Mcx<'static>,
-) -> PgResult<Option<SourceTrees>> {
-    let sql = mcx::slice_borrow_in(source_mcx, e.sql.as_bytes())?;
-    let query_string: &'static str = core::str::from_utf8(sql).expect("query_string is UTF-8");
+// The part that goes with one analysis: it lives in the query arena.
+struct QueryFacts {
+    planner_locks: &'static [(Oid, i32)],
+    relation_oids: &'static [Oid],
+    inval_items: &'static [(i32, u32)],
+    search_path: SearchPathMatcher<'static>,
+}
+
+fn copy_query_facts(e: &Entry, query_mcx: Mcx<'static>) -> PgResult<Option<QueryFacts>> {
     let planner_locks = mcx::slice_borrow_in(query_mcx, &e.source.locks)?;
     let relation_oids = mcx::slice_borrow_in(query_mcx, &e.source.relation_oids)?;
     let inval_items = mcx::slice_borrow_in(query_mcx, &e.source.inval_items)?;
@@ -1453,18 +1808,21 @@ fn copy_source(
     {
         return Ok(None);
     }
+    Ok(Some(QueryFacts { planner_locks, relation_oids, inval_items, search_path }))
+}
+
+fn copy_source(
+    e: &Entry,
+    source_mcx: Mcx<'static>,
+    query_mcx: Mcx<'static>,
+) -> PgResult<Option<SourceTrees>> {
+    let sql = mcx::slice_borrow_in(source_mcx, e.sql.as_bytes())?;
+    let query_string: &'static str = core::str::from_utf8(sql).expect("query_string is UTF-8");
+    let Some(query) = copy_query_facts(e, query_mcx)? else { return Ok(None) };
     // Built from the entry's list: the descriptor keeps nothing of it.
     let result_desc = plan_cache_compute_result_desc(source_mcx, e.source.queries)?;
     let param_types = mcx::slice_borrow_in(source_mcx, &e.source.param_types)?;
-    Ok(Some(SourceTrees {
-        query_string,
-        planner_locks,
-        relation_oids,
-        inval_items,
-        search_path,
-        result_desc,
-        param_types,
-    }))
+    Ok(Some(SourceTrees { query_string, query, result_desc, param_types }))
 }
 
 // The invalidation callbacks walk the saved list only.
@@ -1494,22 +1852,100 @@ fn unwatch(h: CachedPlanSourceHandle) {
 // transaction, and every invalidation those locks delivered processed.
 fn verify(h: CachedPlanSourceHandle, moves: u64) -> PgResult<bool> {
     watch(h);
-    let locked = (|| {
-        let mut snapshot_set = false;
-        if !snapmgr::ActiveSnapshotSet() {
-            let snap: snapmgr::Snapshot = snapmgr::GetTransactionSnapshot()?;
-            snapmgr::PushActiveSnapshot(&snap)?;
-            snapshot_set = true;
-        }
-        let locked = TryLockCachedQuery(h);
-        if snapshot_set {
-            snapmgr::PopActiveSnapshot()?;
-        }
-        locked
-    })();
+    let locked = lock_adopted(h);
     let valid = with_source(h, |src| src.is_valid);
     unwatch(h);
     Ok(locked? && valid && l2cache::view_moves() == moves)
+}
+
+fn lock_adopted(h: CachedPlanSourceHandle) -> PgResult<bool> {
+    let mut snapshot_set = false;
+    if !snapmgr::ActiveSnapshotSet() {
+        let snap: snapmgr::Snapshot = snapmgr::GetTransactionSnapshot()?;
+        snapmgr::PushActiveSnapshot(&snap)?;
+        snapshot_set = true;
+    }
+    let locked = TryLockCachedQuery(h);
+    if snapshot_set {
+        snapmgr::PopActiveSnapshot()?;
+    }
+    locked
+}
+
+/// An invalid source of a function body's statement (DISCARD ALL, a changed
+/// catalog, another search path) takes the published analysis of that
+/// statement, if there is one this backend's view and environment allow, in
+/// place of analyzing it anew: what the function's first call on a new
+/// connection does. A statement with a literal that reads the session is
+/// never published (`body_reads_session`), so it is always analyzed. False
+/// leaves the source invalid.
+pub(super) fn readopt(h: CachedPlanSourceHandle) -> PgResult<bool> {
+    let linked = with_source(h, |src| {
+        let env = src.share.as_deref()?;
+        (src.share_readopts && src.is_saved && !src.dead && !src.is_oneshot && !src.fixed_result).then(|| {
+            (env.scope.clone(), src.query_string, src.param_types, src.cursor_options, src.share_word, src.result_desc.clone())
+        })
+    });
+    let Some((scope, sql, declared, cursor_options, word, old_desc)) = linked else { return Ok(false) };
+    let scratch = leak_ctx("SharedStatement probe");
+    let fits = (|| -> PgResult<Option<(SharedProbe, SharedStatement)>> {
+        let Some(probe) = SharedFunctionProbe(ctx_mcx(scratch), &scope)? else { return Ok(None) };
+        let Some(first) = SharedStatementCandidates(&probe, sql, declared).into_iter().next() else { return Ok(None) };
+        let e: &Entry = &first.0;
+        // The row the owner built its result from: a change is for the usual reanalysis to judge.
+        let desc = plan_cache_compute_result_desc(ctx_mcx(scratch), e.source.queries)?;
+        let same_row = match (&old_desc, &desc) {
+            (None, None) => true,
+            (Some(o), Some(n)) => tupdesc::equalRowTypes(o, n),
+            _ => false,
+        };
+        Ok((same_row && e.source.word == word && e.source.cursor_options == cursor_options).then_some((probe, first)))
+    })();
+    reclaim_ctx(scratch);
+    let Some((probe, first)) = fits? else { return Ok(false) };
+    let e: &Entry = &first.0;
+
+    let query_ctx = copy_context("CachedPlanQuery", e.source.query_bytes);
+    let facts = match copy_query_facts(e, ctx_mcx(query_ctx)) {
+        Ok(Some(facts)) => facts,
+        other => {
+            reclaim_ctx(query_ctx);
+            return other.map(|_| false);
+        }
+    };
+    ReleaseGenericPlan(h);
+    let (old_ctx, old_lazy) = with_source(h, |src| {
+        let mut old_ctx = core::mem::replace(&mut src.query_ctx, query_ctx);
+        // Dropped before its arena is.
+        src.search_path = Some(facts.search_path);
+        src.query_list = &[];
+        src.planner_locks = Some(facts.planner_locks);
+        src.relation_oids = facts.relation_oids;
+        src.inval_items = facts.inval_items;
+        src.depends_on_rls = false;
+        src.rewrite_role_id = miscinit::GetUserId();
+        src.rewrite_row_security = guc_tables::backing::row_security();
+        src.share = Some(Box::new(probe.env.clone()));
+        src.choice = Some(e.source.choice.clone());
+        src.untold = (0, 0.0);
+        src.is_valid = true;
+        if !old_ctx.is_null() && src.live_plans > 0 {
+            src.pending_query_ctxs.push((src.generation, core::mem::replace(&mut old_ctx, core::ptr::null_mut())));
+        }
+        (old_ctx, src.lazy.replace(first.clone()))
+    });
+    drop(old_lazy);
+    reclaim_ctx(old_ctx);
+    let locked = lock_adopted(h);
+    if matches!(locked, Ok(true)) && l2cache::view_moves() == probe.moves {
+        e.adopted.store(true, Ordering::Relaxed);
+        note(SharedEvent::FunctionSourceHit);
+        note_lazy(0);
+        return Ok(true);
+    }
+    invalidate_source(h);
+    note(SharedEvent::Lost);
+    locked.map(|_| false)
 }
 
 /// Build in this backend the complete, valid, unsaved source that Parse
@@ -1558,10 +1994,10 @@ pub fn AdoptCachedPlan(
         reanalyze: None,
         post_rewrite: None,
         query_list: &[],
-        planner_locks: Some(trees.planner_locks),
-        relation_oids: trees.relation_oids,
-        inval_items: trees.inval_items,
-        search_path: Some(trees.search_path),
+        planner_locks: Some(trees.query.planner_locks),
+        relation_oids: trees.query.relation_oids,
+        inval_items: trees.query.inval_items,
+        search_path: Some(trees.query.search_path),
         result_desc: trees.result_desc,
         gplan: None,
         binding: None,
@@ -1577,12 +2013,18 @@ pub fn AdoptCachedPlan(
         sized_query_ctx: true,
         lazy: Some(shared.clone()),
         share: None,
+        share_word: 0,
+        share_readopts: false,
+        lookup_refused: false,
+        choice: e.env.of_function().then(|| e.source.choice.clone()),
+        untold: (0, 0.0),
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
         generic_cost: -1.0,
         total_custom_cost: 0.0,
         num_generic_plans: 0,
+        generic_refusals: 0,
         num_custom_plans: 0,
         source_ctx,
         query_ctx,
@@ -1701,6 +2143,9 @@ fn register_plan(
             function_lookup: false,
             settings: guc::store::plan_settings_fingerprint(),
             inlined_literal: false,
+            // The entry's relations are read off the entry (`pick`).
+            inlined_types: Vec::new(),
+            withheld: false,
             stmt_list,
             executor_locks: None,
             plan_role_id,
@@ -1711,6 +2156,7 @@ fn register_plan(
             generation: src.generation,
             is_saved: false,
             is_valid: true,
+            start_checked: None,
             plan_ctx: core::ptr::null_mut(),
             shared: Some(pin),
         };
@@ -1785,6 +2231,7 @@ pub(super) fn published_plan(
         return Ok(None);
     }
     let plan = register_plan(h, pin.clone(), stmt_list);
+    join(h, e);
     e.adopted.store(true, Ordering::Relaxed);
     note(SharedEvent::FunctionPlanHit);
     Ok(Some(plan))
@@ -1827,6 +2274,20 @@ pub(super) mod test_support {
                 Ok(entry) => self.0.insert(entry),
                 Err(why) => why,
             }
+        }
+
+        /// Two sessions that each found no entry for their statement publish their plans, one after the other. Whether the
+        /// two entries hold one source part, whose costs both sessions then count in.
+        pub(crate) fn publish_race(&self, both: [(CachedPlanSourceHandle, CachedPlanHandle); 2], probe: &SharedProbe) -> bool {
+            let entries = both.map(|(h, plan)| snapshot(&self.0, h, Some(plan), probe, &[], Some(0)).unwrap_or_else(|why| panic!("{why:?}")));
+            let (sql, declared) = (entries[0].sql.clone(), entries[0].declared.clone());
+            for (entry, (h, _)) in entries.into_iter().zip(both) {
+                assert_eq!(self.0.insert_function(h, entry), SharedEvent::Published);
+            }
+            let found = self.0.candidates(&probe.env, &sql, &declared);
+            let choice = |h| with_source(h, |src| Arc::as_ptr(&src.choice.as_ref().expect("joined").0));
+            found.len() == 2 && Arc::ptr_eq(&found[0].0.source, &found[1].0.source)
+                && both.iter().all(|&(h, _)| choice(h) == Arc::as_ptr(&found[0].0.source.choice.0))
         }
 
         pub(crate) fn candidates(&self, probe: &SharedProbe, sql: &str, declared: &[Oid]) -> Vec<SharedStatement> {

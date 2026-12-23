@@ -1,5 +1,6 @@
 // heapam.c inplace lane.
 use ::elog::CritSection;
+use ::lwlock::LWLockScoped;
 use ::mcx::Mcx;
 use ::tableam_vocab::TM_Result;
 use ::types_core::{Buffer, CommandId};
@@ -41,6 +42,15 @@ fn on_page_tuple<'any>(
 /// `release_callback` runs after the buffer lock drops, before the wait
 /// (C's contract); an open callback set, so C's fn-pointer stays a dyn.
 pub fn heap_inplace_lock(
+    relation: &RelationData<'_>,
+    oldtup: &HeapTupleData<'_>,
+    buffer: Buffer,
+    release_callback: &mut dyn FnMut() -> PgResult<()>,
+) -> PgResult<bool> {
+    LWLockScoped(|| heap_inplace_lock_internal(relation, oldtup, buffer, release_callback))
+}
+
+fn heap_inplace_lock_internal(
     relation: &RelationData<'_>,
     oldtup: &HeapTupleData<'_>,
     buffer: Buffer,
@@ -315,6 +325,16 @@ pub fn heap_inplace_unlock(
 /// data. No other transaction can see the tuple as visible meanwhile (its inserter is running), and an abort takes
 /// it away whole, so an in-place change is safe; the command id is backend-local and needs no WAL.
 pub fn heap_overwrite_own_insert(
+    mcx: Mcx<'_>,
+    relation: &RelationData<'_>,
+    tid: ::types_tuple::ItemPointerData,
+    data: &[u8],
+    cid: CommandId,
+) -> PgResult<()> {
+    LWLockScoped(|| heap_overwrite_own_insert_internal(mcx, relation, tid, data, cid))
+}
+
+fn heap_overwrite_own_insert_internal(
     mcx: Mcx<'_>,
     relation: &RelationData<'_>,
     tid: ::types_tuple::ItemPointerData,

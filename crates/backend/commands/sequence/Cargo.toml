@@ -57,5 +57,6 @@ funcapi = { path = "../../utils/fmgr/funcapi" }
 tupdesc = { path = "../../access/common/tupdesc" }
 typcache_seams = { path = "../../utils/cache/typcache_seams" }
 elog = { path = "../../utils/error/elog" }
+lwlock = { path = "../../storage/lmgr/lwlock" }
 objectaccess = { path = "../../catalog/objectaccess" }
 mbutils = { path = "../../utils/mb/mbutils" }

@@ -214,6 +214,7 @@ pub fn init_seams() {
         plpgsql_inline_handler,
         plpgsql_validator,
     );
+    sql_functions_seams::warm_plpgsql::set(warm_plpgsql);
     use guc_tables::GucVarAccessors;
     guc_tables::vars::plpgsql_variable_conflict.install(GucVarAccessors {
         get: gucs::variable_conflict,
@@ -1255,6 +1256,25 @@ fn plpgsql_call_handler(
     let rc = spi::SPI_finish()?;
     assert_eq!(rc, spi::SPI_OK_FINISH, "SPI_finish failed");
     Ok(result)
+}
+
+// plpgsql_call_handler up to the function's first statement, then `exec::warm` in place of running it.
+fn warm_plpgsql(
+    fn_oid: Oid,
+    collation: Oid,
+    admit: &mut dyn FnMut(u64, bool) -> PgResult<bool>,
+) -> PgResult<()> {
+    ensure_library_loaded()?;
+    let rc = spi::SPI_connect_ext(0)?;
+    assert_eq!(rc, spi::SPI_OK_CONNECT, "SPI_connect failed");
+    let entry = plpgsql_compile(fn_oid, collation, false, CallKind::Function, None)?;
+    entry.use_count.set(entry.use_count.get() + 1);
+    let r = crate::exec::warm::warm_function(&entry.func, admit);
+    entry.use_count.set(entry.use_count.get() - 1);
+    r?;
+    let rc = spi::SPI_finish()?;
+    assert_eq!(rc, spi::SPI_OK_FINISH, "SPI_finish failed");
+    Ok(())
 }
 
 fn plpgsql_inline_handler(

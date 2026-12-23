@@ -6,7 +6,7 @@ use mcx::MemoryContext;
 use types_core::{Oid, INT4OID};
 use types_nodes::node_tree::Node;
 use types_nodes::plannodes::{Plan, Result as ResultPlan};
-use types_nodes::primnodes::{Const, OnConflictExpr, SubLink, SubLinkType, TargetEntry};
+use types_nodes::primnodes::{Const, FieldSelect, OnConflictExpr, Param, ParamKind, SubLink, SubLinkType, TargetEntry};
 use types_nodes::rawnodes::SelectStmt;
 use types_snapshot::{SnapshotData, SnapshotType};
 use types_storage::lock::LOCKACQUIRE_OK;
@@ -16,6 +16,9 @@ use super::*;
 const TEST_RELID: Oid = 50001;
 const ONCONFLICT_RELID: Oid = 50002;
 const CALL_RELID: Oid = 50003;
+// Composite types, each over the relation 1000 below it.
+const AROUND_TYPE: Oid = 60001;
+const INSIDE_TYPE: Oid = 60002;
 // A funcid the generic plan depends on (setrefs would key its PlanInvalItem on
 // PROCOID); the hash value the object-inval message carries.
 const TEST_FUNC_HASH: u32 = 0x00AB_CDEF;
@@ -38,8 +41,17 @@ fn stub_planner<'a, 'mcx>(
     _bound_params: ParamListHandle,
 ) -> PgResult<PlannedStmt<'mcx>> {
     PLANNER_CALLS.with(|c| c.set(c.get() + 1));
+    if PLANNER_WITHHOLDS.get() {
+        fmgr_core::note_withheld_fold();
+    }
     if let Some((literal, consttype)) = PLANNER_INLINES.get() {
         stub_inlines(literal, consttype);
+    }
+    if let Some(consttype) = PLANNER_INLINES_ROW.get() {
+        let m = test_mcx();
+        let mut q = select_query(m, false);
+        retarget(m, &mut q, |konst| Node::mk(m, Const { consttype, ..*konst.as_const().unwrap() }).unwrap());
+        NoteInlinedRowTypes(&q)?;
     }
     let tree = Node::mk(
         mcx,
@@ -93,6 +105,13 @@ fn install() {
                 typcollation: types_core::InvalidOid,
             }))
         });
+        syscache_seams::pg_type_base_shape::set(|_| {
+            let shape = syscache_seams::PgTypeBaseShape { typtype: b'c' as i8, typbasetype: 0, typtypmod: -1, typelem: 0, typsubscript: 0 };
+            Ok(Some(shape))
+        });
+        syscache_seams::pg_type_element_shape::set(|_| Ok(None));
+        syscache_seams::pg_type_typrelid::set(|typid| Ok(Some(if typid >= AROUND_TYPE { typid - 1000 } else { 0 })));
+        sinval_seams::shared_invalid_messages_pending::set(|| MESSAGE_PENDING.get());
         miscinit_seams::get_user_id::set(|| 10);
         miscinit_seams::is_bootstrap_processing_mode::set(|| false);
         aclchk_seams::object_aclcheck::set(|_, _, _, _| Ok(0));
@@ -2013,7 +2032,7 @@ fn function_probe(scope: &[u8]) -> SharedProbe {
 fn own_hooks(h: CachedPlanSourceHandle, probe: &SharedProbe) {
     SetCachedPlanReanalyze(h, stub_reanalyze, 7);
     SetCachedPlanPostRewrite(h, stub_post_rewrite, 3);
-    LinkSharedFunction(h, probe);
+    LinkSharedFunction(h, probe, 0);
     SaveCachedPlan(h).unwrap();
 }
 
@@ -2155,9 +2174,9 @@ fn function_body_bound_plan_and_lookup_trial_are_copied() {
     });
     assert_eq!(PLANNER_CALLS.with(Cell::get), planned, "the first call's plan is the one bound to 1");
     assert_eq!(CachedPlanCounts(h), (0, 1));
-    // A changed argument: the trial plan without arguments is the published one.
+    // A changed argument: the published plan without arguments, known to cost less than making another one ready.
     let next = lookup_call(h, 2, 1);
-    assert_eq!(next, (next.0, true, true));
+    assert_eq!(next, (next.0, false, true));
     assert_eq!(PLANNER_CALLS.with(Cell::get), planned, "nothing was planned here");
     assert_eq!(lookup_call(h, 3, 1), next);
     DropCachedPlan(h);
@@ -2168,6 +2187,8 @@ fn function_body_keeps_its_generic_plan_beside_two_bindings() {
     let _serial = shared_setup();
     let (sql, scope): (_, &[u8]) = ("select body bindings", b"fn bindings 0");
     let probe = function_probe(scope);
+    // Too dear a generic plan to be taken untried.
+    PLANNER_COST.with(|c| c.set(1000.0));
     let h = function_source(sql, &[INT4OID], &probe);
     let generic = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
     assert_eq!(ShareFunctionPlan(h, generic, &probe, 0), SharedEvent::FunctionPublished);
@@ -2265,6 +2286,12 @@ fn function_body_literals_that_read_the_session_stay_private() {
 // built: (a string literal of the body, the type of the constant it became).
 thread_local! {
     static PLANNER_INLINES: Cell<Option<(&'static str, Oid)>> = const { Cell::new(None) };
+    // A fold of a user function the statement replay bars.
+    static PLANNER_WITHHOLDS: Cell<bool> = const { Cell::new(false) };
+    // The type of a value in a body the planner inlined, all of which it folded away.
+    static PLANNER_INLINES_ROW: Cell<Option<Oid>> = const { Cell::new(None) };
+    // A message queued for this backend.
+    static MESSAGE_PENDING: Cell<bool> = const { Cell::new(false) };
     // The inliner analyzed the body, then declined it (a body with a FROM clause): nothing of it is in the plan.
     static PLANNER_DECLINES: Cell<bool> = const { Cell::new(false) };
 }
@@ -2369,6 +2396,655 @@ fn plan_with_a_declined_body_is_kept_for_the_same_arguments() {
     PLANNER_INLINES.set(None);
     assert!(hit);
     ReleaseCachedPlan(again);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+// On another thread, as another backend: plan the statement for `keys` in turn and publish what each call ran.
+fn publish_calls(sql: &'static str, scope: &'static [u8], keys: std::ops::Range<i32>) {
+    std::thread::spawn(move || {
+        install();
+        InitPlanCache().unwrap();
+        push_snapshot();
+        let probe = function_probe(scope);
+        let h = function_source(sql, &[INT4OID], &probe);
+        for key in keys {
+            let plan = with_int_param(key, |params| GetFunctionPlan(h, params).unwrap());
+            ShareFunctionPlan(h, plan, &probe, 0);
+            ReleaseCachedPlan(plan);
+        }
+        DropCachedPlan(h);
+    })
+    .join()
+    .unwrap();
+}
+
+fn calls() -> (usize, usize) {
+    (REANALYZE_CALLS.with(Cell::get) as usize, PLANNER_CALLS.with(Cell::get) as usize)
+}
+
+fn function_call(h: CachedPlanSourceHandle, key: i32) -> CachedPlanHandle {
+    let plan = with_int_param(key, |params| GetFunctionPlan(h, params).unwrap());
+    ReleaseCachedPlan(plan);
+    plan
+}
+
+#[test]
+fn function_body_is_copied_again_after_discard_all() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body discarded", b"fn discarded 0");
+    publish_calls(sql, scope, 1..2);
+    let before = calls();
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    function_call(h, 1);
+    for _ in 0..8 {
+        DiscardPlans();
+        assert!(!CachedPlanIsValid(h));
+        let plan = function_call(h, 1);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(true));
+    }
+    assert_eq!(calls(), before, "neither analyzed nor planned here");
+    assert_eq!(CachedPlanCounts(h), (0, 1), "copies do not count towards a generic plan");
+    // Other arguments: planned here, from the copied analysis.
+    DiscardPlans();
+    function_call(h, 2);
+    assert_eq!(calls(), (before.0, before.1 + 1));
+
+    // ANALYZE or ALTER TABLE: the published statement is of before.
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    PlanCacheRelCallback(datum::Datum::from_oid(types_core::InvalidOid), TEST_RELID);
+    function_call(h, 1);
+    assert_eq!(calls(), (before.0 + 1, before.1 + 2));
+    assert!(with_source(h, |s| s.choice.is_none()), "nor do the costs of before count");
+    DropCachedPlan(h);
+}
+
+// A body with 'today' or 'now' is never published, so each DISCARD ALL has it read anew; so is a body whose published
+// analysis is another user's, another path's or another result row's.
+#[test]
+fn function_body_that_may_not_be_copied_is_analyzed_after_discard_all() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body private", b"fn private 0");
+    let probe = function_probe(scope);
+    let h = function_source(sql, &[INT4OID], &probe);
+    function_call(h, 1);
+    let before = calls();
+    for n in 1..4 {
+        DiscardPlans();
+        function_call(h, 1);
+        assert_eq!(calls().0, before.0 + n);
+    }
+    DropCachedPlan(h);
+
+    let (sql, scope): (_, &[u8]) = ("select body other user", b"fn other user 0");
+    publish_calls(sql, scope, 1..2);
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    function_call(h, 1);
+    let before = calls();
+    miscinit::SetUserIdAndSecContext(11, 0);
+    DiscardPlans();
+    function_call(h, 1);
+    miscinit::SetUserIdAndSecContext(10, 0);
+    assert_eq!(calls(), (before.0 + 1, before.1 + 1), "the other role's analysis and plan stay its own");
+    DiscardPlans();
+    function_call(h, 1);
+    assert_eq!(calls(), (before.0 + 1, before.1 + 1));
+    with_source(h, |s| s.share_word = 1);
+    DiscardPlans();
+    function_call(h, 1);
+    assert_eq!(calls().0, before.0 + 2, "another result shape is for the reanalysis to judge");
+    DropCachedPlan(h);
+}
+
+#[test]
+fn custom_plan_costs_of_every_backend_choose_the_generic_plan() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body chosen", b"fn chosen 0");
+    // Three plans there and two here: the sixth call, here, takes the generic plan.
+    publish_calls(sql, scope, 1..4);
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    for key in [11, 12] {
+        let plan = function_call(h, key);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(true), "{key}");
+    }
+    let plan = function_call(h, 13);
+    assert_eq!(CachedPlanSlotBound(h, plan), Some(false));
+    assert_eq!(CachedPlanCounts(h), (1, 2));
+    // A new session starts with it.
+    let probe = function_probe(scope);
+    let plan = with_int_param(14, |params| GetFunctionPlan(h, params).unwrap());
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    let planned = calls();
+    let (fresh, _) = adopt_function(&probe, sql, &[INT4OID]);
+    let plan = function_call(fresh, 21);
+    assert_eq!(CachedPlanSlotBound(fresh, plan), Some(false));
+    assert_eq!(calls(), planned);
+    // plan_cache_mode outranks what the process knows.
+    guc_tables::vars::plan_cache_mode.write(guc_tables::consts::PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN);
+    function_call(fresh, 22);
+    guc_tables::vars::plan_cache_mode.write(guc_tables::consts::PLAN_CACHE_MODE_AUTO);
+    assert_eq!(calls(), (planned.0, planned.1 + 1));
+    DropCachedPlan(fresh);
+    DropCachedPlan(h);
+
+    // A generic plan that costs more than the custom ones is built once in the process, not once per session.
+    let (sql, scope): (_, &[u8]) = ("select body custom", b"fn custom 0");
+    publish_calls(sql, scope, 1..6);
+    PLANNER_COST.with(|c| c.set(1e9));
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let planned = calls();
+    function_call(h, 31);
+    PLANNER_COST.with(|c| c.set(1.0));
+    assert_eq!(calls().1 - planned.1, 2, "the generic plan, then the custom one");
+    let (fresh, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let planned = calls();
+    let plan = function_call(fresh, 32);
+    assert_eq!(CachedPlanSlotBound(fresh, plan), Some(true));
+    assert_eq!(calls().1 - planned.1, 1);
+    DropCachedPlan(fresh);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn cheap_published_generic_plan_is_taken_before_any_custom_one() {
+    let _serial = shared_setup();
+    let publish = |sql: &'static str, scope: &'static [u8], cost: f64| {
+        std::thread::spawn(move || {
+            install();
+            InitPlanCache().unwrap();
+            push_snapshot();
+            PLANNER_COST.with(|c| c.set(cost));
+            let probe = function_probe(scope);
+            let h = function_source(sql, &[INT4OID], &probe);
+            let bound = with_int_param(1, |params| GetFunctionPlan(h, params).unwrap());
+            assert_eq!(ShareFunctionPlan(h, bound, &probe, 0), SharedEvent::FunctionPublished);
+            ReleaseCachedPlan(bound);
+            let generic = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+            assert_eq!(ShareFunctionPlan(h, generic, &probe, 0), SharedEvent::FunctionPublished);
+            ReleaseCachedPlan(generic);
+            DropCachedPlan(h);
+        })
+        .join()
+        .unwrap();
+    };
+    for (sql, scope, cost, cheap) in [
+        ("select body cheap", &b"fn cheap 0"[..], 1.0, true),
+        ("select body dear", &b"fn dear 0"[..], 1000.0, false),
+    ] {
+        publish(sql, scope, cost);
+        let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+        let planned = calls();
+        // The plan for these very arguments goes first.
+        let plan = function_call(h, 1);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(true));
+        assert_eq!(calls(), planned);
+        let plan = function_call(h, 2);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(!cheap), "{sql}");
+        assert_eq!(calls().1 - planned.1, usize::from(!cheap));
+        DropCachedPlan(h);
+    }
+}
+
+// The plan a session runs in place of one no program takes is another session's to copy, unless it was asked for
+// under the settings of a planning in progress.
+#[test]
+fn alternative_of_a_refused_generic_plan_is_published() {
+    let _serial = shared_setup();
+    for (n, own) in [true, false].into_iter().enumerate() {
+        let scope: &'static [u8] = Box::leak(format!("fn alternative {n}").into_bytes().into_boxed_slice());
+        let sql: &'static str = Box::leak(format!("select body alternative {n}").into_boxed_str());
+        let probe = function_probe(scope);
+        let h = function_source(sql, &[INT4OID], &probe);
+        let refused = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+        let candidate = GetAlternativePlan(h, ParamListHandle::NULL, Some(refused), &[]).unwrap();
+        let plan = candidate.handle;
+        if !own {
+            with_plan(plan, |p| p.settings ^= 1);
+        }
+        ReleaseCachedPlan(refused);
+        candidate.admitted();
+        let outcome = ShareFunctionPlan(h, plan, &probe, 0);
+        assert_eq!(outcome == SharedEvent::FunctionPublished, own, "{outcome:?}");
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    }
+}
+
+// 'now' of an inlined body: PostgreSQL reads it anew in each of a session's first five plans, whatever other sessions planned.
+#[test]
+fn inlined_session_literal_keeps_each_session_to_its_own_count() {
+    use types_core::DATEOID;
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body counts alone", b"fn counts alone 0");
+    publish_calls(sql, scope, 1..6);
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    PLANNER_INLINES.set(Some(("today", DATEOID)));
+    let before = calls();
+    for key in 11..16 {
+        let plan = with_int_param(key, |params| GetFunctionPlan(h, params).unwrap());
+        assert_ne!(CachedPlanSlotBound(h, plan), Some(false), "{key}");
+        ReleaseCachedPlan(plan);
+    }
+    assert_eq!(calls().1 - before.1, 6, "the generic plan was built once, to be told apart, and five custom ones");
+    let plan = function_call(h, 16);
+    assert_eq!(CachedPlanSlotBound(h, plan), Some(false), "the sixth call's");
+    PLANNER_INLINES.set(None);
+    DropCachedPlan(h);
+}
+
+// Two published bindings called in turn: the trial of a plan without arguments is refused once, not at every change.
+#[test]
+fn refused_lookup_trial_is_not_repeated_over_copied_plans() {
+    let _serial = shared_setup();
+    let scope: &'static [u8] = b"fn refused trial 0";
+    // Neither key's scan returns the rows the plan without arguments expects.
+    std::thread::spawn(move || {
+        install();
+        InitPlanCache().unwrap();
+        push_snapshot();
+        let probe = function_probe(scope);
+        let h = function_source(LOOKUP_SQL, &[INT4OID], &probe);
+        for key in [-1, -9] {
+            let plan = with_int_param(key, |params| GetFunctionPlan(h, params).unwrap());
+            assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+            ReleaseCachedPlan(plan);
+        }
+        DropCachedPlan(h);
+    })
+    .join()
+    .unwrap();
+
+    let (h, _) = adopt_function(&function_probe(scope), LOOKUP_SQL, &[INT4OID]);
+    let planned = calls().1;
+    for key in [-1, -9, -1, -9, -1, -9] {
+        let plan = function_call(h, key);
+        assert_eq!(CachedPlanSlotBound(h, plan), Some(true), "{key}");
+    }
+    assert_eq!(calls().1 - planned, 1, "one trial");
+    DropCachedPlan(h);
+}
+
+// SET of a planner setting or a changed security context leaves the source valid, but what is planned then is not what
+// the statement's other sessions would plan.
+#[test]
+fn costs_of_another_environment_are_not_the_process_s() {
+    let _serial = shared_setup();
+    let elsewhere = |on: bool| miscinit::SetUserIdAndSecContext(10, i32::from(on));
+    // Too dear a generic plan to be taken untried.
+    PLANNER_COST.with(|c| c.set(1000.0));
+    let (sql, scope): (_, &[u8]) = ("select body elsewhere", b"fn elsewhere 0");
+    publish_calls(sql, scope, 1..2);
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    elsewhere(true);
+    PLANNER_COST.with(|c| c.set(1e9));
+    for key in 11..17 {
+        function_call(h, key);
+    }
+    elsewhere(false);
+    PLANNER_COST.with(|c| c.set(1000.0));
+    let (fresh, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let plan = function_call(fresh, 21);
+    assert_eq!(CachedPlanSlotBound(fresh, plan), Some(true), "one custom plan is known, not seven");
+    DropCachedPlan(fresh);
+    DropCachedPlan(h);
+
+    // Built before the statement was published: only what was planned at home is told.
+    let (sql, scope): (_, &[u8]) = ("select body told later", b"fn told later 0");
+    let probe = function_probe(scope);
+    let h = function_source(sql, &[INT4OID], &probe);
+    elsewhere(true);
+    for key in 1..5 {
+        function_call(h, key);
+    }
+    elsewhere(false);
+    let plan = with_int_param(5, |params| GetFunctionPlan(h, params).unwrap());
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    let (fresh, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let plan = function_call(fresh, 21);
+    assert_eq!(CachedPlanSlotBound(fresh, plan), Some(true));
+    DropCachedPlan(fresh);
+    DropCachedPlan(h);
+
+    // The process's word is for its own environment too.
+    PLANNER_COST.with(|c| c.set(1.0));
+    let (sql, scope): (_, &[u8]) = ("select body decided", b"fn decided 0");
+    publish_calls(sql, scope, 1..6);
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    elsewhere(true);
+    let plan = function_call(h, 11);
+    assert_eq!(CachedPlanSlotBound(h, plan), Some(true), "this session has built no plan yet");
+    elsewhere(false);
+    let plan = function_call(h, 12);
+    assert_eq!(CachedPlanSlotBound(h, plan), Some(false));
+    DropCachedPlan(h);
+}
+
+// The statement replay's plan that lacks a barred fold stays the replay's, whenever it is offered, and its cost is told
+// to nobody.
+#[test]
+fn plan_with_a_withheld_fold_is_not_published_from_the_slot() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body withheld", b"fn withheld 0");
+    let probe = function_probe(scope);
+    let h = function_source(sql, &[INT4OID], &probe);
+    PLANNER_WITHHOLDS.set(true);
+    function_call(h, 8);
+    PLANNER_WITHHOLDS.set(false);
+    // The next statement's call of the same arguments: nothing is planned, the slot answers.
+    let planned = calls().1;
+    let plan = with_int_param(8, |params| GetFunctionPlan(h, params).unwrap());
+    assert_eq!(calls().1, planned);
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::Ineligible);
+    ReleaseCachedPlan(plan);
+
+    PLANNER_COST.with(|c| c.set(1000.0));
+    PLANNER_WITHHOLDS.set(true);
+    for key in 11..17 {
+        function_call(h, key);
+    }
+    PLANNER_WITHHOLDS.set(false);
+    ReleaseGenericPlan(h);
+    with_source(h, |s| s.num_custom_plans = 0);
+    let plan = with_int_param(21, |params| GetFunctionPlan(h, params).unwrap());
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    let (fresh, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let plan = function_call(fresh, 22);
+    assert_eq!(CachedPlanSlotBound(fresh, plan), Some(true), "one custom plan is told");
+    PLANNER_COST.with(|c| c.set(1.0));
+    DropCachedPlan(fresh);
+    DropCachedPlan(h);
+}
+
+// Whether a program takes a plan without arguments can hang on their values (LIMIT $1): one refusal is one call's.
+#[test]
+fn refused_generic_plan_is_given_up_by_who_keeps_being_refused() {
+    let _serial = shared_setup();
+    // Refused, as a call finds out once it has the plan.
+    let refused = |h: CachedPlanSourceHandle, key: i32| {
+        let plan = function_call(h, key);
+        let generic = CachedPlanSlotBound(h, plan) == Some(false);
+        if generic {
+            RefuseGenericPlan(h);
+        }
+        generic
+    };
+    let (sql, scope): (_, &[u8]) = ("select body refused", b"fn refused 0");
+    publish_calls(sql, scope, 1..6);
+    let sessions: Vec<_> = (0..3).map(|_| adopt_function(&function_probe(scope), sql, &[INT4OID]).0).collect();
+    assert!(refused(sessions[0], 11));
+    assert!(refused(sessions[0], 12), "one refusal may be its arguments'");
+    assert!(!refused(sessions[0], 13), "always refused here");
+    assert!(refused(sessions[1], 14), "one session's refusals are not the process's");
+    assert!(!refused(sessions[2], 15), "two sessions' are, while no session ran the plan");
+
+    // A session runs it after all: from then on a refusal is the session's own matter.
+    let probe = function_probe(scope);
+    let h = function_source(sql, &[INT4OID], &probe);
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    let (fresh, _) = adopt_function(&probe, sql, &[INT4OID]);
+    for key in 21..31 {
+        assert_eq!(CachedPlanSlotBound(fresh, function_call(fresh, key)), Some(false));
+    }
+    for key in [31, 32] {
+        assert!(refused(fresh, key));
+    }
+    assert_eq!(CachedPlanSlotBound(fresh, function_call(fresh, 33)), Some(false), "most of its calls ran");
+    // The session that gave up stays so when the published plan is copied elsewhere.
+    assert!(!refused(sessions[0], 34));
+    for s in sessions.into_iter().chain([h, fresh]) {
+        DropCachedPlan(s);
+    }
+}
+
+#[test]
+fn racing_first_publications_share_one_source_part() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let (sql, scope): (_, &[u8]) = ("select body raced", b"fn raced 0");
+    let probe = function_probe(scope);
+    let both = [1, 2].map(|key| {
+        let h = function_source(sql, &[INT4OID], &probe);
+        (h, function_call(h, key))
+    });
+    assert!(store.publish_race(both, &probe));
+    // The part that was not kept is not charged.
+    let entries = store.candidates(&probe, sql, &[INT4OID]);
+    let part = entry_bytes(&entries[0]) - entries[0].own_bytes();
+    assert_eq!(store.bytes(), part + entries.iter().map(SharedStatement::own_bytes).sum::<usize>());
+    drop(entries);
+    for (h, _) in both {
+        DropCachedPlan(h);
+    }
+}
+
+// One statement of a PL/pgSQL function: its plan without arguments, or its analysis alone while custom plans run.
+#[test]
+fn plpgsql_statement_is_adopted_with_its_plan_or_its_analysis() {
+    let _serial = shared_setup();
+    let expression = |h: CachedPlanSourceHandle, probe: &SharedProbe| {
+        with_source(h, |s| s.post_rewrite = None);
+        LinkSharedExpression(h, probe);
+    };
+    let (sql, scope): (_, &[u8]) = ("select plpgsql statement", b"pl statement 0");
+    std::thread::spawn(move || {
+        install();
+        InitPlanCache().unwrap();
+        push_snapshot();
+        let probe = function_probe(scope);
+        let h = function_source(sql, &[INT4OID], &probe);
+        assert_eq!(CachedPlanSlotGeneric(h), None);
+        assert_eq!(ShareFunctionSource(h, &probe, 0), SharedEvent::SourcePublished);
+        assert_eq!(ShareFunctionSource(h, &probe, 0), SharedEvent::Duplicate);
+        DropCachedPlan(h);
+    })
+    .join()
+    .unwrap();
+
+    let before = calls();
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    expression(h, &function_probe(scope));
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(calls(), (before.0, before.1 + 1), "the analysis is the other backend's, the plan is built here");
+    assert_eq!(CachedPlanSlotGeneric(h), Some(plan));
+    assert_eq!(ShareFunctionPlan(h, plan, &function_probe(scope), 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    let (next, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    expression(next, &function_probe(scope));
+    let plan = GetCachedPlan(next, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(calls(), (before.0, before.1 + 1), "both are");
+    ReleaseCachedPlan(plan);
+
+    // Only the owner knows what its records are by now: the source does not take the published analysis by itself.
+    DiscardPlans();
+    ReleaseCachedPlan(GetCachedPlan(next, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap());
+    assert_eq!(calls().0, before.0 + 1);
+    // Analyzed under other variables than the key names: the published plan is not its plan.
+    UnlinkSharedFunction(next);
+    DiscardPlans();
+    ReleaseCachedPlan(GetCachedPlan(next, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap());
+    assert_eq!(calls(), (before.0 + 2, before.1 + 2));
+    DropCachedPlan(next);
+    DropCachedPlan(h);
+}
+
+// The EXECUTE checks of a plan's start are remembered for the user that passed them, until this backend's view of the
+// catalogs moves (a REVOKE is one more invalidation).
+#[test]
+fn passed_start_checks_hold_for_their_user_and_view() {
+    let _serial = shared_setup();
+    let probe = function_probe(b"fn start checks 0");
+    let h = function_source("select body start checks", &[], &probe);
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    let mark = StartCheckMark();
+    assert!(!CachedPlanStartChecked(plan, mark));
+    NoteCachedPlanStartChecked(plan, mark);
+    assert!(CachedPlanStartChecked(plan, StartCheckMark()));
+    miscinit::SetUserIdAndSecContext(11, 0);
+    assert!(!CachedPlanStartChecked(plan, StartCheckMark()), "another role");
+    miscinit::SetUserIdAndSecContext(10, 0);
+    assert!(CachedPlanStartChecked(plan, StartCheckMark()));
+    l2cache::bump(l2cache::Domain::Cat(PROCOID));
+    assert!(!CachedPlanStartChecked(plan, StartCheckMark()), "pg_proc changed");
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+// Replaces the expression of the query's only target.
+fn retarget<'m>(m: mcx::Mcx<'m>, q: &mut Query<'m>, expr: impl FnOnce(Node<'m>) -> Node<'m>) {
+    let tle = q.targetList.nth(0).as_target_entry().unwrap();
+    let expr = expr(tle.expr);
+    let entry = TargetEntry {
+        expr,
+        resno: 1,
+        resname: None,
+        ressortgroupref: 0,
+        resorigtbl: types_core::InvalidOid,
+        resorigcol: 0,
+        resjunk: false,
+    };
+    let mut list = types_nodes::list::NodeList::nil();
+    list.lappend(m, Node::mk(m, entry).unwrap()).unwrap();
+    q.targetList = list;
+}
+
+fn relation_moves(typid: Oid) {
+    l2cache::bump(l2cache::Domain::Rel(typid - 1000));
+}
+
+// `((p).f).g`: nothing but the selection of `f` says what type `g` is a field of.
+#[test]
+fn a_field_of_a_field_depends_on_the_row_type_between() {
+    let _serial = shared_setup();
+    let sql = "SELECT nested fields";
+    let store = TestStore::new(64 << 20);
+    for typid in [AROUND_TYPE, INSIDE_TYPE] {
+        let probe = open_probe();
+        let h = CreateCachedPlan(Some(&select_raw(test_mcx())), sql, CommandTag::SELECT).unwrap();
+        let m = SourceQueryMcx(h);
+        let mut q = select_query(m, true);
+        retarget(m, &mut q, |_| {
+            let param = Param {
+                paramkind: ParamKind::PARAM_EXTERN, paramid: 1, paramtype: AROUND_TYPE, paramtypmod: -1,
+                paramcollid: types_core::InvalidOid, location: -1,
+            };
+            [INSIDE_TYPE, INT4OID].into_iter().fold(Node::mk(m, param).unwrap(), |arg, resulttype| {
+                let field = FieldSelect { arg, fieldnum: 1, resulttype, resulttypmod: -1, resultcollid: types_core::InvalidOid };
+                Node::mk(m, field).unwrap()
+            })
+        });
+        let mut list = PgVec::new_in(m);
+        list.push(q);
+        CompleteCachedPlan(h, list, &[INT4OID], types_portal::CURSOR_OPT_PARALLEL_OK, true).unwrap();
+        SaveCachedPlan(h).unwrap();
+        let (plan, _) = bound(h, 1);
+        assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+        assert_eq!(store.candidates(&open_probe(), sql, &[INT4OID]).len(), 1);
+        relation_moves(typid);
+        assert!(store.candidates(&open_probe(), sql, &[INT4OID]).is_empty(), "ALTER TYPE of {typid}");
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    }
+}
+
+// `(row(1, 2)::t).a` of an inlined body is `1` in the plan.
+#[test]
+fn a_plan_depends_on_the_row_types_of_the_bodies_inlined_into_it() {
+    let _serial = shared_setup();
+    let sql = "SELECT inlined row";
+    let stores = [TestStore::new(64 << 20), TestStore::new(64 << 20)];
+    let probe = open_probe();
+    let h = shared_source(sql);
+    PLANNER_INLINES_ROW.set(Some(INSIDE_TYPE));
+    let (plan, _) = bound(h, 1);
+    PLANNER_INLINES_ROW.set(None);
+    assert_eq!(stores[0].publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+
+    // Whoever copied the plan did not build it, and publishes it for the same types.
+    let reader = open_probe();
+    let found = stores[0].candidates(&reader, sql, &[INT4OID]);
+    let copy = AdoptCachedPlan(&found[0], reader.moves()).unwrap().expect("adopted");
+    SaveCachedPlan(copy).unwrap();
+    CachedPlanQueryList(copy).unwrap();
+    let copied = with_int_param(1, |params| {
+        assert!(AdoptBoundPlan(copy, &found, params).unwrap());
+        GetBoundPlan(copy, params).unwrap().0
+    });
+    assert_eq!(stores[1].publish(copy, copied, &reader, &[INT4OID]), SharedEvent::Published);
+    drop(found);
+
+    relation_moves(INSIDE_TYPE);
+    for store in &stores {
+        assert!(store.candidates(&open_probe(), sql, &[INT4OID]).is_empty());
+    }
+    // The next plan of the thread inlined nothing.
+    let (other, _) = bound(h, 2);
+    assert_eq!(stores[0].publish(h, other, &open_probe(), &[INT4OID]), SharedEvent::Published);
+    relation_moves(INSIDE_TYPE);
+    assert_eq!(stores[0].candidates(&open_probe(), sql, &[INT4OID]).len(), 1);
+    for plan in [plan, copied, other] {
+        ReleaseCachedPlan(plan);
+    }
+    DropCachedPlan(copy);
+    DropCachedPlan(h);
+}
+
+// What analysis and planning read beside the plancache callbacks' caches: a name of these catalogs can mean another
+// object, or the object something else, with the statement's text and relations as they were.
+#[test]
+fn a_statement_depends_on_every_catalog_its_analysis_reads() {
+    let _serial = shared_setup();
+    let sql = "SELECT every catalog";
+    let store = TestStore::new(64 << 20);
+    let h = shared_source(sql);
+    let (plan, _) = bound(h, 1);
+    for cache in [CASTSOURCETARGET, COLLOID, CLAOID, AMPROCNUM, TSCONFIGOID, TSCONFIGMAP, TSDICTOID, ENUMOID] {
+        assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Published, "after cache {cache}'s");
+        l2cache::bump(l2cache::Domain::Cat(cache));
+        assert!(store.candidates(&open_probe(), sql, &[INT4OID]).is_empty(), "cache {cache}");
+    }
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+// A committer has moved the generation of pg_proc and not queued its message, when another message of that cache reaches
+// this backend: its view is the new one, the rows it read are the old ones, and no session to come is told so.
+#[test]
+fn nothing_is_published_between_a_senders_bump_and_its_message() {
+    use std::sync::mpsc::channel;
+    let _serial = shared_setup();
+    let sql = "SELECT old row";
+    let store = TestStore::new(64 << 20);
+    open_probe();
+    let (stands, bumped) = channel();
+    let (queue, queued) = channel::<()>();
+    let committer = std::thread::spawn(move || {
+        let sending = l2cache::sending();
+        l2cache::bump(l2cache::Domain::Cat(PROCOID));
+        stands.send(()).unwrap();
+        queued.recv().unwrap();
+        drop(sending);
+    });
+    bumped.recv().unwrap();
+    assert!(l2cache::sync_view(l2cache::Domain::Cat(PROCOID)), "another sender's message");
+    let probe = open_probe();
+    let h = shared_source(sql);
+    let (plan, _) = bound(h, 1);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Stale, "the message is not in the queue");
+    MESSAGE_PENDING.set(true);
+    queue.send(()).unwrap();
+    committer.join().unwrap();
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Stale, "the message is not processed");
+
+    // It is: the generation is known already, and still what was read before no longer holds.
+    assert!(!l2cache::sync_view(l2cache::Domain::Cat(PROCOID)));
+    MESSAGE_PENDING.set(false);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Moved);
+    assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Published);
     ReleaseCachedPlan(plan);
     DropCachedPlan(h);
 }

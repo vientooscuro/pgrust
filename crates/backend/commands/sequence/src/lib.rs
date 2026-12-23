@@ -1426,6 +1426,10 @@ pub fn nextval_advance(
 }
 
 pub fn nextval_internal(mcx: Mcx<'_>, relid: Oid, check_permissions: bool) -> PgResult<i64> {
+    lwlock::LWLockScoped(|| nextval_in(mcx, relid, check_permissions))
+}
+
+fn nextval_in(mcx: Mcx<'_>, relid: Oid, check_permissions: bool) -> PgResult<i64> {
     let seqrel = init_sequence(mcx, relid)?;
 
     if check_permissions
@@ -1605,6 +1609,10 @@ fn do_setval_entry(relid: Oid, next: i64, iscalled: bool) -> PgResult<()> {
 }
 
 pub fn do_setval(mcx: Mcx<'_>, relid: Oid, next: i64, iscalled: bool) -> PgResult<()> {
+    lwlock::LWLockScoped(|| setval_in(mcx, relid, next, iscalled))
+}
+
+fn setval_in(mcx: Mcx<'_>, relid: Oid, next: i64, iscalled: bool) -> PgResult<()> {
     let seqrel = init_sequence(mcx, relid)?;
 
     if aclchk::pg_class_aclcheck(relid, miscinit::GetUserId(), ACL_UPDATE)?

@@ -308,18 +308,20 @@ pub fn view_gen(domain: Domain) -> u64 {
 }
 
 /// Advance this thread's view of `domain` to the current global generation.
-/// Called wherever sinval processing drops L1 entries of the domain.
-#[inline]
+/// Called wherever sinval processing drops L1 entries of the domain. The
+/// current generation may already be that of messages this thread has not
+/// processed (`Sending`), so each message counts as a move, advance or not.
 /// Returns whether the view advanced.
+#[inline]
 pub fn sync_view(domain: Domain) -> bool {
     ensure_view();
+    moved();
     let g = current_gen(domain);
     match domain {
         Domain::Cat(id) => CAT_VIEW.with(|a| {
             if let Some(c) = a.get(id as usize) {
                 if g > c.get() {
                     c.set(g);
-                    moved();
                     return true;
                 }
             }
@@ -329,7 +331,6 @@ pub fn sync_view(domain: Domain) -> bool {
             let c = &a[rel_stripe(relid)];
             if g > c.get() {
                 c.set(g);
-                moved();
                 return true;
             }
             false
@@ -340,6 +341,7 @@ pub fn sync_view(domain: Domain) -> bool {
 pub fn sync_view_all_cat() -> bool {
     let mut advanced = false;
     ensure_view();
+    moved();
     for (i, g) in CAT_GENS.iter().enumerate() {
         let v = g.load(Ordering::Acquire);
         CAT_VIEW.with(|a| {
@@ -349,14 +351,12 @@ pub fn sync_view_all_cat() -> bool {
             }
         });
     }
-    if advanced {
-        moved();
-    }
     advanced
 }
 
 pub fn sync_view_all_rel() -> bool {
     ensure_view();
+    moved();
     let mut advanced = false;
     for (i, g) in REL_GENS.iter().enumerate() {
         let v = g.load(Ordering::Acquire);
@@ -366,9 +366,6 @@ pub fn sync_view_all_rel() -> bool {
                 advanced = true;
             }
         });
-    }
-    if advanced {
-        moved();
     }
     advanced
 }
@@ -393,6 +390,32 @@ pub fn rel_gen_snapshot() -> Vec<u64> {
 #[inline]
 pub fn rel_stripe_of(relid: Oid) -> usize {
     rel_stripe(relid)
+}
+
+static SENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Held by a sender from before its first bump until its last message is in
+/// the shared queue. In between, a thread that processes another message of
+/// the domain adopts the bumped generation with the sender's old rows still in
+/// its own caches, and no message says so yet: what it derives from them is
+/// not of that generation (`sends_in_flight`).
+pub struct Sending(());
+
+pub fn sending() -> Sending {
+    SENDING.fetch_add(1, Ordering::SeqCst);
+    Sending(())
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        // Never below zero: a crash cycle forgets the senders that died.
+        let _ = SENDING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+}
+
+/// Some generation may have moved for a message that is not in the queue yet.
+pub fn sends_in_flight() -> bool {
+    SENDING.load(Ordering::SeqCst) != 0
 }
 
 /// Bump `domain`'s global generation (sender side, BEFORE the corresponding
@@ -434,6 +457,7 @@ pub fn bump_all_cat() {
 /// (a change committed but killed before its inval send is otherwise served
 /// stale forever).
 pub fn bump_all_after_crash() {
+    SENDING.store(0, Ordering::SeqCst);
     bump_all_cat();
     bump_all_rel();
 }
