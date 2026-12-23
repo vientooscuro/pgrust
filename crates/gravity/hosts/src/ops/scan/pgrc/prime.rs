@@ -24,6 +24,8 @@ pub struct Primed {
 
 static KICKED: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicBool = AtomicBool::new(false);
+/// A load dropped before its run was given its second kick.
+static AGAIN: AtomicBool = AtomicBool::new(false);
 static RELATIONS: AtomicU64 = AtomicU64::new(0);
 static GENERATIONS: AtomicU64 = AtomicU64::new(0);
 static PARTS: AtomicU64 = AtomicU64::new(0);
@@ -43,22 +45,32 @@ pub fn kick_off(spawn: &dyn Fn(Box<dyn FnOnce() + Send>) -> bool) -> bool {
         return false;
     }
     crate::ops::scan::heap_window::probe_device();
-    spawn(Box::new(|| load(prime_columnar()))) // alloc: Cold
+    // held by the job itself: one dropped before its run, and one that panics, ends the wait too
+    let end = LoadEnd;
+    spawn(Box::new(move || { // alloc: Cold
+        let _end = end;
+        load(prime_columnar());
+    }))
 }
 
-fn load(p: PgResult<Primed>) {
-    let p = p.unwrap_or_else(|_| Primed { errors: 1, ..Primed::default() });
-    RELATIONS.store(p.relations as u64, Ordering::Relaxed);
-    GENERATIONS.store(p.generations as u64, Ordering::Relaxed);
-    PARTS.store(p.parts as u64, Ordering::Relaxed);
-    ERRORS.store(p.errors as u64, Ordering::Relaxed);
-    FACTS_LOADED.store(p.complete as u64, Ordering::Relaxed);
-    FACTS_FOLDED.store(p.completed as u64, Ordering::Relaxed);
-    FACTS_BYTES.store(p.section_bytes, Ordering::Relaxed);
-    COMPLETION_MICROS.store(p.completion_micros, Ordering::Relaxed);
-    MICROS.store(p.micros, Ordering::Relaxed);
-    pgrc_am::catalog::log(false, format!("gravity: columnar catalog loaded: {} relations, {} generations, {} parts, sections {} complete / {} completed in {} us ({} bytes held), {} errors, {} us, part fds {} open of {}", p.relations, p.generations, p.parts, p.complete, p.completed, p.completion_micros, p.section_bytes, p.errors, p.micros, pgrc_read::fdpool::census().0, pgrc_read::fdpool::budget())); // alloc: Cold
-    DONE.store(true, Ordering::Release);
+/// The load's end, however it came to it: `wait_done` holds the server's start until then.
+struct LoadEnd;
+
+impl Drop for LoadEnd {
+    fn drop(&mut self) {
+        if DONE.load(Ordering::Acquire) {
+            return;
+        }
+        ERRORS.fetch_add(1, Ordering::Relaxed);
+        // never begun: the first serve may hand it over once more. Begun, the catalog is live and is not loaded over.
+        let again = !pgrc_am::catalog::is_live() && !AGAIN.swap(true, Ordering::AcqRel);
+        let after = if again { "the first statement starts it again" } else { "a columnar table it did not reach answers with an error until a restart" };
+        eprintln!("WARNING:  gravity: the columnar catalog's load failed or was dropped, the server goes on without it: {after}"); // alloc: Cold
+        DONE.store(true, Ordering::Release);
+        if again {
+            KICKED.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// The startup process after StartupXLOG (redo done, no connection yet): at a primary's start, at a standby's
@@ -195,3 +207,19 @@ fn prime_dirs(dirs: Vec<(RelFileLocator, String)>) -> PgResult<Primed> {
     Ok(p)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A job that panics while it holds the load's end ends the wait (one dropped unrun: tests/prime_dropped_load.rs).
+    #[test]
+    fn a_load_that_panics_is_over() {
+        let end = LoadEnd;
+        let job = move || {
+            let _end = end;
+            panic!("the test's");
+        };
+        assert!(std::panic::catch_unwind(job).is_err());
+        assert!(DONE.load(Ordering::Acquire));
+    }
+}
