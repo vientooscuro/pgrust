@@ -2160,8 +2160,11 @@ fn an_adopted_source_has_no_arena_until_it_leaves_its_entry() {
         assert!(with_source(s, |s| s.source_ctx.is_null() && s.query_ctx.is_null() && s.relation_oids == [TEST_RELID]));
         assert_eq!((CachedPlanQueryString(s), CachedPlanParamTypes(s)), (sql, &[INT4OID][..]));
     }
-    let (ours, theirs) = (CachedPlanResultDesc(h2).unwrap(), CachedPlanResultDesc(h).unwrap());
-    assert!(tupdesc::equalRowTypes(&ours, &theirs) && ours.tdtypmod == -1);
+    {
+        // The publisher's lies in its source's arena: not held past the source.
+        let (ours, theirs) = (CachedPlanResultDesc(h2).unwrap(), CachedPlanResultDesc(h).unwrap());
+        assert!(tupdesc::equalRowTypes(&ours, &theirs) && ours.tdtypmod == -1);
+    }
 
     let text = CachedPlanQueryString(h2);
     assert_eq!(CachedPlanQueryList(h2).unwrap().len(), 1);
