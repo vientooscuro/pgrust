@@ -155,56 +155,60 @@ fn the_parks_count_is_what_the_account_gives_back() {
         let limit = get(K::SessionNodesBytes) as usize;
         let programs = programs();
         let heaviest = (0..35).map(|k| { let n = build(&programs, k); let b = n.bytes(); n.teardown(); b }).max().unwrap();
-        let (mut outer, mut inner) = (Park::with_bytes(256, usize::MAX), Park::with_bytes(256, usize::MAX));
-        let base = memledger::net_now();
-        let agrees = |counted: usize, at: &str| {
-            let real = memledger::net_now() - base;
-            assert!((counted as i64 - real).abs() * 10 <= real, "{at}: counted {counted}, the account holds {real}");
-        };
-        // held open over other statements' runs, as cursors
-        let mut open: Vec<(u64, Box<Node>)> = Vec::new();
-        let (mut full, mut x) = (0, 0x9e37_79b9_7f4a_7c15u64);
-        for step in 0..1_500u64 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            // some statements hot, the rest once in a long while
-            let k = if x % 3 == 0 { x / 3 % 12 } else { x / 3 % 600 };
-            let n = start(&mut outer, &programs, k);
-            // its functions' statements, on the level below, while it runs
-            for j in 0..x / 7 % 3 {
-                let k = x / 11 % 300 + j;
-                let m = start(&mut inner, &programs, k);
-                inner.put(key(k), m);
+        // the first round fills the pools of blocks and regions kept for reuse; the second leaves nothing more
+        for round in 0..2 {
+            let (mut outer, mut inner) = (Park::with_bytes(256, usize::MAX), Park::with_bytes(256, usize::MAX));
+            let base = memledger::net_now();
+            let agrees = |counted: usize, at: &str| {
+                let real = memledger::net_now() - base;
+                assert!((counted as i64 - real).abs() * 10 <= real, "{at}: counted {counted}, the account holds {real}");
+            };
+            // held open over other statements' runs, as cursors
+            let mut open: Vec<(u64, Box<Node>)> = Vec::new();
+            let (mut full, mut x) = (0, 0x9e37_79b9_7f4a_7c15u64);
+            for step in 0..1_500u64 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // some statements hot, the rest once in a long while
+                let k = if x % 3 == 0 { x / 3 % 12 } else { x / 3 % 600 };
+                let n = start(&mut outer, &programs, k);
+                // its functions' statements, on the level below, while it runs
+                for j in 0..x / 7 % 3 {
+                    let k = x / 11 % 300 + j;
+                    let m = start(&mut inner, &programs, k);
+                    inner.put(key(k), m);
+                }
+                if open.len() < 6 && x / 13 % 5 == 0 {
+                    open.push((k, n));
+                } else {
+                    outer.put(key(k), n);
+                }
+                if x / 17 % 9 == 0 && !open.is_empty() {
+                    let (k, n) = open.remove((x / 19) as usize % open.len());
+                    outer.put(key(k), n);
+                }
+                for p in [&outer, &inner] {
+                    assert!(p.len() <= mempolicy::keep::SESSION_NEWEST || p.bytes() <= limit, "step {step}: {} in {}", p.bytes(), p.len());
+                    full += usize::from(p.bytes() + heaviest > limit);
+                }
+                if step % 50 == 49 {
+                    let out = open.iter().map(|(_, n)| n.bytes()).sum::<usize>();
+                    agrees(outer.bytes() + inner.bytes() + out, &format!("step {step}, {} open", open.len()));
+                }
             }
-            if open.len() < 6 && x / 13 % 5 == 0 {
-                open.push((k, n));
-            } else {
+            assert!(full > 1_000 && outer.evictions() > 100 && inner.evictions() > 100, "both at their limit: {full}, {}, {}", outer.evictions(), inner.evictions());
+            for (k, n) in open.drain(..) {
                 outer.put(key(k), n);
             }
-            if x / 17 % 9 == 0 && !open.is_empty() {
-                let (k, n) = open.remove((x / 19) as usize % open.len());
-                outer.put(key(k), n);
-            }
-            for p in [&outer, &inner] {
-                assert!(p.len() <= mempolicy::keep::SESSION_NEWEST || p.bytes() <= limit, "step {step}: {} in {}", p.bytes(), p.len());
-                full += usize::from(p.bytes() + heaviest > limit);
-            }
-            if step % 50 == 49 {
-                let out = open.iter().map(|(_, n)| n.bytes()).sum::<usize>();
-                agrees(outer.bytes() + inner.bytes() + out, &format!("step {step}, {} open", open.len()));
-            }
+            agrees(outer.bytes() + inner.bytes(), "all parked");
+            inner.clear();
+            agrees(outer.bytes(), "the nested level ended");
+            outer.clear();
+            drop((outer, inner, open));
+            let left = memledger::net_now() - base;
+            assert!(round == 0 || left < 64 << 10, "round {round}: {left} bytes left behind by empty parks");
         }
-        assert!(full > 1_000 && outer.evictions() > 100 && inner.evictions() > 100, "both at their limit: {full}, {}, {}", outer.evictions(), inner.evictions());
-        for (k, n) in open.drain(..) {
-            outer.put(key(k), n);
-        }
-        agrees(outer.bytes() + inner.bytes(), "all parked");
-        inner.clear();
-        agrees(outer.bytes(), "the nested level ended");
-        outer.clear();
-        let left = memledger::net_now() - base;
-        assert!(left.unsigned_abs() < 64 << 10, "{left} bytes left behind by empty parks");
         memledger::unbind_backend();
     })
     .join()
