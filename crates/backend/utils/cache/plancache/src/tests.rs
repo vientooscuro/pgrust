@@ -51,6 +51,9 @@ fn stub_planner<'a, 'mcx>(
     if let Some((literal, consttype)) = PLANNER_INLINES.get() {
         stub_inlines(literal, consttype);
     }
+    if let Some(oid) = PLANNER_FOLDS.get() {
+        fmgr_core::note_fold(oid);
+    }
     if let Some(consttype) = PLANNER_INLINES_ROW.get() {
         let m = test_mcx();
         let mut q = select_query(m, false);
@@ -115,7 +118,7 @@ fn install() {
         });
         syscache_seams::pg_type_element_shape::set(|_| Ok(None));
         syscache_seams::pg_type_typrelid::set(|typid| Ok(Some(if typid >= AROUND_TYPE { typid - 1000 } else { 0 })));
-        sinval_seams::shared_invalid_messages_pending::set(|| MESSAGE_PENDING.get());
+        l2cache::set_messages_pending_probe(|| MESSAGE_PENDING.get());
         miscinit_seams::get_user_id::set(|| 10);
         miscinit_seams::is_bootstrap_processing_mode::set(|| false);
         aclchk_seams::object_aclcheck::set(|_, _, _, _| Ok(0));
@@ -2353,6 +2356,8 @@ thread_local! {
     static PLANNER_INLINES: Cell<Option<(&'static str, Oid)>> = const { Cell::new(None) };
     // A fold of a user function the statement replay bars.
     static PLANNER_WITHHOLDS: Cell<bool> = const { Cell::new(false) };
+    // The function whose answer the planner puts into the plan.
+    static PLANNER_FOLDS: Cell<Option<Oid>> = const { Cell::new(None) };
     // The type of a value in a body the planner inlined, all of which it folded away.
     static PLANNER_INLINES_ROW: Cell<Option<Oid>> = const { Cell::new(None) };
     // A message queued for this backend.
@@ -2694,6 +2699,7 @@ fn inlined_session_literal_keeps_each_session_to_its_own_count() {
     assert_eq!(calls().1 - before.1, 6, "the generic plan was built once, to be told apart, and five custom ones");
     let plan = function_call(h, 16);
     assert_eq!(CachedPlanSlotBound(h, plan), Some(false), "the sixth call's");
+    assert_eq!(calls().1 - before.1, 7, "and built then: the first one's literal is five calls old");
     PLANNER_INLINES.set(None);
     DropCachedPlan(h);
 }
@@ -3111,5 +3117,97 @@ fn nothing_is_published_between_a_senders_bump_and_its_message() {
     assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Moved);
     assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Published);
     ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+// A user-made function marked immutable may read a table all the same. PostgreSQL asks it at each planning, so the plan
+// that holds its answer lives as long as there and is no other session's; the analysis has asked nothing.
+#[test]
+fn a_plan_with_a_folded_user_function_is_its_sessions_alone() {
+    let _serial = shared_setup();
+    let (sql, scope): (_, &[u8]) = ("select body folded", b"fn folded 0");
+    let probe = function_probe(scope);
+    let h = function_source(sql, &[INT4OID], &probe);
+    PLANNER_FOLDS.set(Some(types_core::catalog::FirstNormalObjectId));
+    let folds = SharedStatementStats()[SharedEvent::UserFold as usize].1;
+    let ask = |h, key| with_int_param(key, |params| GetFunctionPlan(h, params).unwrap());
+    let before = calls().1;
+    for _ in 0..2 {
+        let plan = ask(h, 1);
+        assert!(CachedPlanIsOwn(plan));
+        assert_eq!(CachedPlanSlotBound(h, plan), None, "the next call with the same argument asks the function again");
+        assert_eq!(ShareFunctionPlan(h, plan, &probe, 0), SharedEvent::Ineligible);
+        ReleaseCachedPlan(plan);
+    }
+    assert_eq!(calls().1 - before, 2);
+    assert_eq!(SharedStatementStats()[SharedEvent::UserFold as usize].1 - folds, 2);
+    assert_eq!(ShareFunctionSource(h, &probe, 0), SharedEvent::SourcePublished);
+
+    // Another session takes the analysis and asks for itself, five times over before it settles on one plan.
+    let (next, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    let before = calls();
+    for key in 11..16 {
+        let plan = ask(next, key);
+        assert_ne!(CachedPlanSlotBound(next, plan), Some(false), "{key}");
+        ReleaseCachedPlan(plan);
+    }
+    let sixth = ask(next, 16);
+    assert_eq!(CachedPlanSlotBound(next, sixth), Some(false));
+    assert_eq!(ShareFunctionPlan(next, sixth, &function_probe(scope), 0), SharedEvent::Ineligible);
+    ReleaseCachedPlan(sixth);
+    let seventh = ask(next, 17);
+    assert_eq!(seventh, sixth, "PostgreSQL's generic plan keeps the answer it was built with");
+    ReleaseCachedPlan(seventh);
+    assert_eq!(calls().0, before.0, "nothing was analyzed");
+
+    // A builtin's answer is the catalogs'.
+    PLANNER_FOLDS.set(Some(types_core::catalog::FirstNormalObjectId - 1));
+    let (sql, scope): (_, &[u8]) = ("select body folded builtin", b"fn folded 1");
+    let probe = function_probe(scope);
+    let builtin = function_source(sql, &[INT4OID], &probe);
+    let plan = ask(builtin, 1);
+    assert!(!CachedPlanIsOwn(plan));
+    assert_eq!(ShareFunctionPlan(builtin, plan, &probe, 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    PLANNER_FOLDS.set(None);
+
+    // A statement planned while another is (the function's own) marks its own plan only.
+    fmgr_core::note_fold(types_core::catalog::FirstNormalObjectId);
+    let plan = ask(builtin, 2);
+    assert!(!CachedPlanIsOwn(plan));
+    assert!(fmgr_core::replace_user_fold(false), "the outer planning's mark stands");
+    ReleaseCachedPlan(plan);
+    for h in [builtin, next, h] {
+        DropCachedPlan(h);
+    }
+}
+
+// An unnamed statement the client parses again is a new one to PostgreSQL: its plan is built, and the function asked, anew.
+#[test]
+fn a_parse_of_the_same_text_asks_a_folded_user_function_again() {
+    let _serial = shared_setup();
+    let ask = |h| {
+        let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+        ReleaseCachedPlan(plan);
+        plan
+    };
+    let h = shared_source("SELECT folded unnamed");
+    PLANNER_FOLDS.set(Some(types_core::catalog::FirstNormalObjectId));
+    let first = ask(h);
+    assert_eq!(ask(h), first, "two executions of one Parse");
+    RestartCachedPlan(h);
+    assert_ne!(ask(h), first);
+    for key in 1..8 {
+        ReleaseCachedPlan(bound(h, key).0);
+        RestartCachedPlan(h);
+        assert_eq!(CachedPlanCounts(h), (0, 0), "no count of plans outlives its statement");
+    }
+    PLANNER_FOLDS.set(None);
+
+    let h2 = shared_source("SELECT unfolded unnamed");
+    let first = ask(h2);
+    RestartCachedPlan(h2);
+    assert_eq!(ask(h2), first, "any other plan is kept");
+    DropCachedPlan(h2);
     DropCachedPlan(h);
 }

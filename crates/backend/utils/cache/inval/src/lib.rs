@@ -368,4 +368,8 @@ pub fn init_seams() {
     l2cache::set_pending_invals_probe(|| TransactionHasPendingInvalidationMessages());
     // C3 S4b: what a program read is checked against this transaction's own messages (gravity_deps `Deps::current`)
     l2cache::set_pending_touch_probe(PendingInvalidationsTouchParts);
+    l2cache::set_messages_pending_probe(|| {
+        sinval_seams::shared_invalid_messages_pending::is_installed()
+            && sinval_seams::shared_invalid_messages_pending::call()
+    });
 }

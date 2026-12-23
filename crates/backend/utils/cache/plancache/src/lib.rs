@@ -127,6 +127,9 @@ struct CachedPlanSource {
     share_word: u32,
     // Invalid, it may take the published analysis in place (`shared::readopt`).
     share_readopts: bool,
+    // A plan of it held such a constant (`CachedPlan::own_constant`): PostgreSQL computes it in each of the first
+    // plans, so none is taken before its time.
+    own_constant: bool,
     // `unnamed::try_lookup` refused its trial plan here: another would be planned in full for the same answer.
     lookup_refused: bool,
     // What the custom and generic plans of that statement cost the process so far.
@@ -159,9 +162,10 @@ struct CachedPlan {
     // The settings the plan was asked for under (`guc::store::plan_settings_fingerprint`):
     // a plan built inside an admission's planning is asked for under others than the session's.
     settings: u64,
-    // The planner inlined a function body with a constant whose input may
-    // read the session (`shared::NoteInlinedFunctionBody`).
-    inlined_literal: bool,
+    // It holds a constant the next planning may compute otherwise: what an
+    // inlined body's literal read from the session (`shared::NoteInlinedFunctionBody`)
+    // or a user-made function's answer (`fmgr_core::note_fold`).
+    own_constant: bool,
     // The types of the values the inlined bodies handle: folded away, they can be nowhere in the plan.
     inlined_types: Vec<Oid>,
     // The statement replay kept the planner from folding a user function
@@ -644,6 +648,7 @@ fn create_cached_plan_flags(
         share: None,
         share_word: 0,
         share_readopts: false,
+        own_constant: false,
         lookup_refused: false,
         choice: None,
         untold: (0, 0.0),
@@ -1058,6 +1063,25 @@ pub fn MarkCachedPlanReparsed(h: CachedPlanSourceHandle) {
     with_source(h, |src| src.reparsed = true);
 }
 
+/// The client parsed the statement's text again and is given this source for it. PostgreSQL has a new statement there: a
+/// constant this one's plans hold (`CachedPlan::own_constant`) is computed anew.
+pub fn RestartCachedPlan(h: CachedPlanSourceHandle) {
+    if !with_source(h, |src| src.own_constant) {
+        return;
+    }
+    ReleaseGenericPlan(h);
+    with_source(h, |src| {
+        (src.generic_cost, src.total_custom_cost) = (-1.0, 0.0);
+        (src.num_generic_plans, src.num_custom_plans) = (0, 0);
+    });
+}
+
+/// No other session may take this plan: it holds a constant of its own planning, or lacks a fold a session would make.
+/// The statement's analysis may still be shared. The handle may be stale.
+pub fn CachedPlanIsOwn(cplan: CachedPlanHandle) -> bool {
+    with_cache(|pc| shared::plan_opt(pc, cplan).is_some_and(|p| p.own_constant || p.withheld))
+}
+
 fn bump_inval_counter() {
     INVAL_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
 }
@@ -1158,6 +1182,10 @@ fn get_cached_plan(
             plan = Some(built);
             // A losing generic plan is kept but not executed.
             customplan = choose_custom_plan(h, boundParams, spi_cursor);
+            // One built before its time is not: its constant would be older than the one PostgreSQL's has.
+            if customplan && with_source(h, |src| src.own_constant && src.num_custom_plans < CUSTOM_PLANS) {
+                ReleaseGenericPlan(h);
+            }
         }
     }
 
@@ -1673,6 +1701,7 @@ fn BuildCachedPlan(
         build_stmt_list(ctx_mcx(plan_ctx), query_list, query_string, cursor_options, requires_snapshot, boundParams)
     });
     let inlined = shared::end_plan(outer);
+    let own_constant = inlined.literal || inlined.folded;
     let withheld = fmgr_core::withheld_folds() != folds;
     let stmt_list = match result {
         Ok(list) => list,
@@ -1722,6 +1751,7 @@ fn BuildCachedPlan(
     Ok(with_cache(|pc| {
         pc.handle_gen = pc.handle_gen.wrapping_add(1);
         let src = source_mut(pc, h);
+        src.own_constant |= own_constant;
         src.generation += 1;
         src.live_plans += 1;
         let generation = src.generation;
@@ -1732,7 +1762,7 @@ fn BuildCachedPlan(
             admitting_for: None,
             function_lookup: false,
             settings,
-            inlined_literal: inlined.literal,
+            own_constant,
             inlined_types: inlined.types,
             withheld,
             stmt_list,
@@ -1869,6 +1899,9 @@ fn choose_custom_plan(h: CachedPlanSourceHandle, boundParams: ParamListHandle, s
             return true;
         }
         if src.num_custom_plans < CUSTOM_PLANS {
+            if src.own_constant {
+                return true;
+            }
             // The custom plans this session would build first, the process has built: their costs decide now.
             if let Some(generic) = shared::process_prefers_generic(src) {
                 return !generic;

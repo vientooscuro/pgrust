@@ -147,6 +147,8 @@ struct ShareSlot {
     // The plan last offered to the other backends.
     settled: u64,
     bound_offers: u8,
+    // The analysis alone was offered: its plans are this backend's own (`plancache::CachedPlanIsOwn`).
+    source_offered: bool,
 }
 
 // A function called with ever new arguments plans anew each time: the first calls' plans are the ones another
@@ -155,7 +157,7 @@ const BOUND_OFFERS: u8 = 2;
 
 impl ShareSlot {
     fn new(probe: Option<plancache::SharedProbe>) -> Self {
-        ShareSlot { probe, settled: 0, bound_offers: 0 }
+        ShareSlot { probe, settled: 0, bound_offers: 0, source_offered: false }
     }
 }
 
@@ -722,6 +724,12 @@ pub(crate) fn offer_plan(entry: &SqlFnEntry, qindex: usize, cplan: types_portal:
             return;
         }
         let psrc = s.plansources.borrow()[qindex];
+        if plancache::CachedPlanIsOwn(cplan) {
+            if !core::mem::replace(&mut slot.source_offered, true) && !plancache::CachedPlanSharedSelect(psrc) {
+                plancache::ShareFunctionSource(psrc, probe, s.share_word(qindex));
+            }
+            return;
+        }
         let Some(bound) = plancache::CachedPlanSlotBound(psrc, cplan) else { return };
         // A source that still reads the other backends' trees has only their plans.
         if (bound && slot.bound_offers >= BOUND_OFFERS) || plancache::CachedPlanSharedSelect(psrc) {

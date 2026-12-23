@@ -131,6 +131,13 @@ pub fn pending_touch(relids: &[Oid], storage: &[Oid], cat_ids: &[i32], under: bo
     f(relids, storage, cat_ids, under)
 }
 
+// Installed by inval::init_seams: a message queued for this backend is not processed yet.
+static MESSAGES_PROBE: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+pub fn set_messages_pending_probe(f: fn() -> bool) {
+    MESSAGES_PROBE.store(f as *mut (), Ordering::Release);
+}
+
 #[inline]
 fn probe(slot: &std::sync::atomic::AtomicPtr<()>) -> bool {
     let p = slot.load(Ordering::Acquire);
@@ -398,7 +405,7 @@ static SENDING: AtomicUsize = AtomicUsize::new(0);
 /// the shared queue. In between, a thread that processes another message of
 /// the domain adopts the bumped generation with the sender's old rows still in
 /// its own caches, and no message says so yet: what it derives from them is
-/// not of that generation (`sends_in_flight`).
+/// not of that generation (`settled`).
 pub struct Sending(());
 
 pub fn sending() -> Sending {
@@ -414,8 +421,18 @@ impl Drop for Sending {
 }
 
 /// Some generation may have moved for a message that is not in the queue yet.
+#[inline]
 pub fn sends_in_flight() -> bool {
     SENDING.load(Ordering::SeqCst) != 0
+}
+
+/// This backend's caches are of the generations its views name: no sender
+/// stands between its bumps and the queue, and nothing queued waits for this
+/// backend. What was read since `view_moves` last moved is then of these
+/// generations too, and may be published as such.
+pub fn settled() -> bool {
+    // The senders first: one that is gone by now has queued its messages.
+    !sends_in_flight() && !probe(&MESSAGES_PROBE)
 }
 
 /// Bump `domain`'s global generation (sender side, BEFORE the corresponding

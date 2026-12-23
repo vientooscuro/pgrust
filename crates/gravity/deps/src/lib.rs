@@ -57,6 +57,8 @@ pub struct Deps {
     /// Read under this thread's own uncommitted DDL: the own-invalidation count then (l2cache `own_seq`); 0: read under
     /// the committed catalog state.
     own: u64,
+    /// This thread's view count under which alone the reads hold; 0: under any (`settle`).
+    until: u64,
 }
 
 impl Deps {
@@ -103,6 +105,19 @@ impl Deps {
         }
     }
 
+    /// These reads were made since this thread's view count was `since`. A view can be ahead of the messages this thread
+    /// has processed (l2cache `Sending`), and an old row read then passes for one at the new generation. So the reads are
+    /// the committed state's only when no message was processed between them and none waits now; else they hold here, as
+    /// the caches they came from do, until the views move, and may never be shared.
+    pub fn settle(&mut self, since: u64) {
+        let now = l2cache::view_moves();
+        if self.items.is_empty() || self.until == 0 && now == since && l2cache::settled() {
+            return;
+        }
+        self.lagged |= self.until != 0 && self.until != now;
+        self.until = now;
+    }
+
     /// D4010: setting `key` read at value fingerprint `value`; two values of one key in one recording hold nowhere.
     fn add_setting(&mut self, key: u32, value: u64) {
         let d = Dep::Setting(key);
@@ -146,6 +161,9 @@ impl Deps {
         if self.lagged || self.wraps.is_some_and(|w| w != l2cache::oid_wraps()) {
             return false;
         }
+        if self.until != 0 && self.until != l2cache::view_moves() {
+            return false;
+        }
         if self.own != 0 {
             if self.own != l2cache::own_seq() {
                 return false;
@@ -182,6 +200,9 @@ impl Deps {
         }
         if self.wraps.is_some_and(|w| w != l2cache::oid_wraps()) {
             return Some("an OID wrap".to_string()); // alloc: Cold
+        }
+        if self.until != 0 && self.until != l2cache::view_moves() {
+            return Some("a read ahead of the messages processed".to_string()); // alloc: Cold
         }
         if self.own != 0 {
             if self.own != l2cache::own_seq() {
@@ -246,9 +267,10 @@ impl Deps {
     /// D3938: what was read with the generations it was read at, one value for a process-wide cache's key: an entry made
     /// from these reads is found again only while they would read the same (a moved generation, an OID wrap, is another
     /// key; the old entry ages out). `None` when what was read may not be the committed catalog state (a lagged view, this
-    /// thread's own uncommitted DDL, a parallel worker or a historic snapshot): nothing made from it may be shared.
+    /// thread's own uncommitted DDL, a parallel worker or a historic snapshot, a message not processed yet: `settle`):
+    /// nothing made from it may be shared.
     pub fn committed_stamp(&self) -> Option<u128> {
-        if self.lagged || self.own != 0 {
+        if self.lagged || self.own != 0 || self.until != 0 {
             return None;
         }
         let ws = self.items.iter().flat_map(|&(d, g)| [encode(d), g]);
@@ -272,6 +294,10 @@ impl Deps {
             }
         }
         self.lagged |= other.lagged;
+        if other.until != 0 {
+            self.lagged |= self.until != 0 && self.until != other.until;
+            self.until = other.until;
+        }
         if other.own != 0 {
             if self.own == 0 {
                 self.own = other.own;
@@ -422,6 +448,8 @@ pub fn armed() -> bool {
 /// an error) still gives them to its outer.
 pub struct Recording {
     depth: usize,
+    /// This thread's view count at the start (`Deps::settle`).
+    since: u64,
     done: bool,
 }
 
@@ -433,28 +461,31 @@ impl Recording {
             s.len()
         });
         rearm();
-        Recording { depth, done: false }
+        // the first read of a view counts as a move
+        l2cache::view_gen(l2cache::Domain::Cat(0));
+        Recording { depth, since: l2cache::view_moves(), done: false }
     }
 
     pub fn finish(mut self) -> Deps {
         self.done = true;
-        pop(self.depth)
+        pop(self.depth, self.since)
     }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
         if !self.done {
-            pop(self.depth);
+            pop(self.depth, self.since);
         }
     }
 }
 
-fn pop(depth: usize) -> Deps {
+fn pop(depth: usize, since: u64) -> Deps {
     let mine = STACK.with(|s| {
         let mut s = s.borrow_mut();
         debug_assert_eq!(s.len(), depth, "gravity_deps: recordings end innermost first");
-        let mine = s.pop().unwrap_or_default();
+        let mut mine = s.pop().unwrap_or_default();
+        mine.settle(since);
         if let Some(outer) = s.last_mut() {
             outer.merge(&mine);
         }

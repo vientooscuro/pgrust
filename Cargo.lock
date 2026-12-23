@@ -15904,7 +15904,6 @@ dependencies = [
  "postgres_seams",
  "pquery_seams",
  "rewrite_handler_seams",
- "sinval_seams",
  "snapmgr",
  "syscache_seams",
  "tupdesc",

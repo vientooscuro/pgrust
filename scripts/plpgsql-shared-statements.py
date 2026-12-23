@@ -55,6 +55,17 @@ create view pls.vw as select 1 as x;
 create function pls.viewed() returns int language plpgsql stable as $$ declare r int; begin select x into r from pls.vw; return r; end $$;
 create operator pls.<+> (function = int4pl, leftarg = int, rightarg = int);
 create function pls.combined(x int) returns int language plpgsql stable as $$ begin return x operator(pls.<+>) 3; end $$;
+create table pls.src(v int); insert into pls.src values (1);
+create function pls.imm() returns int language plpgsql immutable as $$ begin return (select v from pls.src); end $$;
+create function pls.imm_sql() returns int language sql immutable as $$ select v from pls.src $$;
+create function pls.imm_simple(x int) returns int language plpgsql stable as $$ begin return pls.imm() + x; end $$;
+create function pls.imm_stmt(x int) returns int language plpgsql stable as $$
+declare r int; begin select pls.imm() + k into r from pls.t where k = x; return r; end $$;
+create function pls.imm_fixed() returns int language plpgsql stable as $$
+declare r int; begin select pls.imm() + count(*) into r from pls.src; return r; end $$;
+create function pls.imm_body(x int) returns int language sql stable as $$ select pls.imm_sql() + k from pls.t where k = $1 $$;
+create function pls.imm_noarg() returns int language sql stable as $$ select pls.imm_sql() + count(*)::int from pls.src $$;
+create function pls.lit() returns text language sql stable as $$ select 'now'::timestamptz::text $$;
 create function pls.ordered(x int) returns text language plpgsql stable as $$
 declare r text; begin
   select string_agg((e).v::text, ',' order by e) into r from (select row(i)::pls.rev as e from generate_series(1, x) i) s; return r;
@@ -409,6 +420,14 @@ CALLS = [
     ("words-folded-top", "select pls.tsv('running dogs')::text || pls.std() || $1::text", [""]),
     ("ranked", "select pls.ranked() + $1::int", [0]),
     ("ranked-top", "select pls.rank('b') + $1::int", [0]),
+    ("wrong-top", "select pls.imm() + $1::int", [0]),
+    ("wrong-top-noarg", "select pls.imm() as a, pls.imm_sql() as b", []),
+    ("wrong-where", "select k from pls.t where k = pls.imm() + $1::int", [0]),
+    ("wrong-simple", "select pls.imm_simple($1::int)", [0]),
+    ("wrong-stmt", "select pls.imm_stmt($1::int)", [3]),
+    ("wrong-fixed", "select pls.imm_fixed() + $1::int", [0]),
+    ("wrong-body", "select pls.imm_body($1::int)", [3]),
+    ("wrong-noarg", "select pls.imm_noarg() + $1::int", [0]),
     ("viewed", "select pls.viewed() + $1::int", [0]),
     ("viewed-top", "select x + $1::int from pls.vw", [0]),
     ("combined", "select pls.combined($1::int)", [5]),
@@ -655,6 +674,24 @@ def transcript(conninfo, isolation):
     meaning("collation made anew", {"collated", "collated-top"}, "drop collation pls.coll", "create collation pls.coll (provider = icu, locale = 'en')")
     meaning("label added", {"ranked", "ranked-top"}, "alter type pls.grade add value 'a' before 'b'")
     meaning("words mapped", {"words", "words-top", "words-folded", "words-folded-top"}, "alter text search configuration pls.conf alter mapping for asciiword with english_stem")
+    # A function marked immutable reads a table: PostgreSQL asks it at every planning and keeps the answer as long as the plan.
+    wrong = {n for n, _, _ in CALLS if n.startswith("wrong")}
+    meaning("rows changed", wrong, "update pls.src set v = v + 1")
+    x = conn()
+    log("prepare", x.c.prepare(b"wrong", b"select pls.imm() + $1::int").status)
+    x.Q("prepare wrong_sql(int) as select pls.imm() + k from pls.t where k = $1")
+    x.Q("prepare wrong_noarg as select pls.imm() + 1")
+    for i in range(9):
+        s.Q("update pls.src set v = v + 1")
+        sweep(f"rows moving {i}", x, wrong)
+        log(f"rows moving {i} named", x.show(x.c.exec_prepared(b"wrong", [b"0"])))
+        log(f"rows moving {i} prepared", (x.Q("execute wrong_sql(1)"), x.Q("execute wrong_noarg"), x.Q("select pls.imm() + 2")))
+    # A literal of an inlined body reads the clock at every planning too.
+    seen = []
+    for _ in range(4):
+        seen.append(str(x.P("select pls.lit()")))
+        time.sleep(0.005)
+    log("clock moving", len(set(seen)))
     meaning("view replaced", {"viewed", "viewed-top"}, "create or replace view pls.vw as select 2 as x")
     meaning("operator made anew", {"combined", "combined-top"},
             "drop operator pls.<+> (int, int)", "create operator pls.<+> (function = int4mul, leftarg = int, rightarg = int)")

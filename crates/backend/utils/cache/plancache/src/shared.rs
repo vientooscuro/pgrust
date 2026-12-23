@@ -114,9 +114,12 @@ pub enum SharedEvent {
     FunctionPublished,
     /// A statement was published without a plan.
     SourcePublished,
+    /// The planner put a user-made function's answer into a plan built here,
+    /// which no other session takes.
+    UserFold,
 }
 
-const EVENTS: usize = SharedEvent::SourcePublished as usize + 1;
+const EVENTS: usize = SharedEvent::UserFold as usize + 1;
 const EVENT_NAMES: [&str; EVENTS] = [
     "source_hits",
     "plan_hits",
@@ -140,6 +143,7 @@ const EVENT_NAMES: [&str; EVENTS] = [
     "function_plan_hits",
     "function_published",
     "source_published",
+    "user_folds",
 ];
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -403,7 +407,8 @@ struct Costs {
     generic: AtomicU64,
     // The generic plan costs less than making any custom one ready.
     cheap: AtomicBool,
-    // It holds what an inlined body's literal read from its session: PostgreSQL's first five calls each read that anew.
+    // It holds a constant of its own planning (`CachedPlan::own_constant`): PostgreSQL's first five calls each compute
+    // that anew.
     private: AtomicBool,
     // A session ran the generic plan to its end, or the statement replay admitted it.
     ran: AtomicBool,
@@ -428,7 +433,7 @@ impl Generic {
     }
 
     pub(super) fn of(plan: &CachedPlan) -> Generic {
-        Generic { withheld: plan.withheld, ..Generic::of_stmts(plan.stmt_list, plan.inlined_literal) }
+        Generic { withheld: plan.withheld, ..Generic::of_stmts(plan.stmt_list, plan.own_constant) }
     }
 }
 
@@ -1004,7 +1009,7 @@ fn source_opt(pc: &mut PlanCache, h: CachedPlanSourceHandle) -> Option<&mut Cach
     pc.sources.get_mut(idx).and_then(Option::as_mut).filter(|s| s.handle_gen == generation)
 }
 
-fn plan_opt(pc: &mut PlanCache, h: CachedPlanHandle) -> Option<&mut CachedPlan> {
+pub(super) fn plan_opt(pc: &mut PlanCache, h: CachedPlanHandle) -> Option<&mut CachedPlan> {
     if h.0 as u32 == 0 {
         return None;
     }
@@ -1178,7 +1183,7 @@ fn pick(
         // a plan of this statement, but not the one this environment runs.
         if !plan.is_valid || !plan.is_saved || plan.depends_on_role
             || (!generic && plan.function_lookup)
-            || (function && plan.settings != probe.env.settings) || plan.inlined_literal || plan.withheld
+            || (function && plan.settings != probe.env.settings) || plan.own_constant || plan.withheld
             || plan.admitting_for.is_some() || TransactionIdIsValid(plan.saved_xmin)
             || plan.plan_role_id != probe.env.user || (plan.plan_ctx.is_null() && plan.shared.is_none())
             || plan.unnest_mode != guc_tables::backing::pgrust_gravity_unnest()
@@ -1369,7 +1374,7 @@ fn snapshot(
         return Err(SharedEvent::Moved);
     }
     // A view can be ahead of what this backend has processed: the statement may then be of an older row than it says.
-    if !inval::local::InvalidationsSettled() {
+    if !l2cache::settled() {
         return Err(SharedEvent::Stale);
     }
 
@@ -1649,11 +1654,14 @@ pub(super) struct Inlined {
     // A constant that reads the session.
     pub(super) literal: bool,
     pub(super) types: Vec<Oid>,
+    // From a user-made function the planner ran, inlined body or not. Kept by
+    // `fmgr_core` meanwhile.
+    pub(super) folded: bool,
 }
 
 thread_local! {
     static INLINED: core::cell::RefCell<Inlined> =
-        const { core::cell::RefCell::new(Inlined { literal: false, types: Vec::new() }) };
+        const { core::cell::RefCell::new(Inlined { literal: false, types: Vec::new(), folded: false }) };
 }
 
 fn literal_noted() -> bool {
@@ -1696,11 +1704,20 @@ pub fn NoteInlinedRowTypes(q: &Query<'_>) -> PgResult<()> {
 // Around one plan's planning: a function run by the planner plans its own
 // statements in between.
 pub(super) fn begin_plan() -> Inlined {
-    end_plan(Inlined { literal: false, types: Vec::new() })
+    swap_plan(Inlined { literal: false, types: Vec::new(), folded: false })
 }
 
 pub(super) fn end_plan(outer: Inlined) -> Inlined {
-    INLINED.with(|i| i.replace(outer))
+    let own = swap_plan(outer);
+    if own.folded {
+        note(SharedEvent::UserFold);
+    }
+    own
+}
+
+fn swap_plan(next: Inlined) -> Inlined {
+    let folded = fmgr_core::replace_user_fold(next.folded);
+    Inlined { folded, ..INLINED.with(|i| i.replace(next)) }
 }
 
 /// Read the source's query list without keeping any of it: a source that
@@ -1969,6 +1986,7 @@ pub fn AdoptCachedPlan(
         share: None,
         share_word: 0,
         share_readopts: false,
+        own_constant: false,
         lookup_refused: false,
         choice: e.env.of_function().then(|| e.source.choice.clone()),
         untold: (0, 0.0),
@@ -2098,7 +2116,7 @@ fn register_plan(
             admitting_for: None,
             function_lookup: false,
             settings: guc::store::plan_settings_fingerprint(),
-            inlined_literal: false,
+            own_constant: false,
             // The entry's relations are read off the entry (`pick`).
             inlined_types: Vec::new(),
             withheld: false,
