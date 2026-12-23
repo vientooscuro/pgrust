@@ -26,16 +26,6 @@ fn a_nest_inner_btree_probe_under_an_order_free_end_is_marked() {
     let sites = index_sites("tpch-003.plan");
     assert!(!sites.is_empty(), "tpch-003 has an index site");
     assert!(sites.iter().all(|s| s.1), "tpch-003's nest inner probe is a worker probe: {sites:?}");
-    // the nest sits over a hash join, whose spill pair makes the probe again for a pass of its own: the exec weighs and
-    // captures a probe by the pipelines whose workers make it
-    let l = common::lower_fixture(&text("tpch-003.plan")).expect("decomposes").expect("lowers");
-    let ps = &l.descs.pipelines;
-    let pairs: Vec<usize> = (0..ps.len()).filter(|&k| matches!(ps[k].claims, gravity_program::ClaimKind::SpillPartitions { .. })).collect();
-    for d in l.descs.sites.iter().filter(|d| d.worker_probe()) {
-        let by: Vec<usize> = (0..ps.len()).filter(|&k| d.probed_by.may(k)).collect();
-        assert!(by.len() < ps.len(), "a known set: {by:?} of {}", ps.len());
-        assert!(by.iter().any(|k| pairs.contains(k)) && by.iter().any(|k| !pairs.contains(k)), "the probe's pipeline and a pair's pass: {by:?}, pairs {pairs:?}");
-    }
 }
 
 /// bench-018: a range over the primary key read by an index scan that drives its pipeline (no nest): never marked.
@@ -69,21 +59,74 @@ fn a_nest_ahead_of_an_outer_first_probe_is_marked() {
     assert!(sites.iter().all(|s| s.1), "tpch-008's nest inner probes are worker probes: {sites:?}");
 }
 
-/// No fixture's worker probe is left without its pipelines (the exec would keep the whole statement on the leader).
+/// One worker probe as lowered: the program pipeline it names, that pipeline's `pass_of`, and the graph pipeline the two
+/// come from.
+#[derive(Debug, PartialEq)]
+struct Named {
+    index: u32,
+    pipeline: usize,
+    pass_of: Option<usize>,
+    graph: usize,
+}
+
+/// Every worker probe of `plan`'s lowering, each checked against the decomposed graph: the pipeline it names, or the one
+/// that is a pass of, comes from a graph pipeline with a nest over that index. `None` when the plan is refused.
+fn named(plan: &str, what: &str) -> Option<Vec<Named>> {
+    use gravity_decompose::{join::JoinDesc, Op, Source};
+    let l = common::lower_fixture(plan)?.ok()?;
+    let (ctx, arena) = (mcx::MemoryContext::new("probe names"), gravity_program::Arena::new(1 << 20));
+    let fx = gravity_decompose::corpus::load(ctx.mcx(), plan).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let g = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).ok()?;
+    let ps = &l.descs.pipelines;
+    // the program keeps the graph's order, each pass right after its pipeline
+    let of_graph: Vec<usize> = (0..ps.len()).filter(|&i| ps[i].pass_of().is_none()).collect();
+    assert_eq!(of_graph.len(), g.pipelines.len(), "{what}: one program pipeline a graph pipeline, passes apart");
+    let nests = |k: usize, index: u32| g.pipelines[k].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Nest { inner, .. }) if matches!(inner.source, Source::Index { indexid, .. } if indexid == index)));
+    let list = || (0..ps.len()).map(|i| format!("{i}: {:?} pass_of {:?} -> {:?}", ps[i].claims, ps[i].pass_of(), ps[i].ends_in)).collect::<Vec<_>>().join("\n  ");
+    Some(l.descs.sites.iter().filter(|d| d.worker_probe()).map(|d| {
+        let by: Vec<usize> = (0..ps.len()).filter(|&i| d.probed_by.may(i)).collect();
+        assert!(by.len() == 1 && !d.probed_by.may(ps.len()), "{what}: index {} names {by:?} of\n  {}", d.index, list());
+        let pass_of = ps[by[0]].pass_of();
+        let base = pass_of.unwrap_or(by[0]);
+        let graph = of_graph.iter().position(|&i| i == base).expect("a pass of a graph pipeline");
+        assert!(nests(graph, d.index), "{what}: index {} names pipeline {}, whose graph pipeline {graph} has no nest over it:\n  {}", d.index, by[0], list());
+        Named { index: d.index, pipeline: by[0], pass_of, graph }
+    }).collect())
+}
+
+/// The exec weighs a probe and captures its index image by the pipeline the site names: over every fixture it is the one
+/// that probes, passes added ahead of it (a spill pair of a build it reads) included. A pair never makes a nest again (its
+/// probe is followed by filters and projections alone, hashjoin spill/build.rs `ChainTail`).
 #[test]
-fn every_worker_probe_names_its_pipelines() {
-    let (mut sites, mut passes) = (0, 0);
+fn every_worker_probe_names_its_pipeline() {
+    let (mut sites, mut moved) = (0, Vec::new());
     for e in std::fs::read_dir(common::plans_dir()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "plan")) {
         let plan = std::fs::read_to_string(&e).unwrap();
         if !plan.contains("NESTLOOP") {
             continue;
         }
-        let Some(Ok(l)) = common::lower_fixture(&plan) else { continue };
-        for d in l.descs.sites.iter().filter(|d| d.worker_probe()) {
-            let by: Vec<usize> = (0..l.descs.pipelines.len()).filter(|&k| d.probed_by.may(k)).collect();
-            assert!(!by.is_empty() && !d.probed_by.may(l.descs.pipelines.len()), "{}: {by:?} of {}", e.display(), l.descs.pipelines.len());
-            (sites, passes) = (sites + 1, passes + (by.len() > 1) as usize);
+        let what = e.file_stem().unwrap().to_string_lossy().into_owned();
+        for n in named(&plan, &what).unwrap_or_default() {
+            sites += 1;
+            if n.pipeline != n.graph {
+                moved.push((what.clone(), n));
+            }
         }
     }
-    assert!(sites > 0 && passes > 0, "{sites} worker probes, {passes} made by several pipelines");
+    println!("{sites} worker probes, behind a pass: {moved:?}");
+    assert!(sites > 0 && !moved.is_empty(), "{sites} worker probes, {} behind a pass", moved.len());
+}
+
+/// tpch-010 under HAVING count(*) > 1000: the group splits in two passes, the second reading the scan and running the nest
+/// again (`Px::remake`) with a site of its own, which names the pass and not the pipeline it repeats.
+#[test]
+fn a_remade_nest_names_its_own_pass() {
+    const HAVING: &str = ":plan.qual ({OPEXPR :opno 419 :opfuncid 477 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({AGGREF :aggfnoid 2803 :aggtype 20 :aggcollid 0 :inputcollid 0 :aggtranstype 20 :aggargtypes <> :aggdirectargs <> :args <> :aggorder <> :aggdistinct <> :aggfilter <> :aggstar true :aggvariadic false :aggkind n :aggpresorted false :agglevelsup 0 :aggsplit 0 :aggno 1 :aggtransno 1 :location 148} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :constisnull false :location 159 :constvalue 4 [ 232 3 0 0 0 0 0 0 ]}) :location 157})";
+    let plan = text("tpch-010.plan");
+    let at = plan.find("{AGG ").expect("tpch-010 groups");
+    let plan = format!("{}{}", &plan[..at], plan[at..].replacen(":plan.qual <>", HAVING, 1));
+    let got = named(&plan, "tpch-010 having").expect("lowers");
+    println!("{got:?}");
+    let first = got.iter().find(|n| n.pass_of.is_none()).expect("the first pass's probe");
+    assert!(got.iter().any(|n| n.pass_of == Some(first.pipeline) && n.index == first.index), "the second pass's probe names the second pass: {got:?}");
 }
