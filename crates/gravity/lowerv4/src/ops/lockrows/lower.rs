@@ -279,7 +279,9 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     // D3276 (DRAINED LOCK): so does one beside drained CTEs (made first, their source sites numbered before its own);
     // D3379 LOCKPOST: or beside a post CTE (its pipelines made last, its source sites numbered before the lock's)
     let drained = !px.gx.after_emit().is_empty();
-    let site = match arm || !marks.pos.is_empty() || product || subs || init || drained {
+    // so does one over a hashed SubPlan: its set's build is a pipeline made after this one, its source site numbered first
+    let set = p.ops[..j].iter().any(|o| matches!(o, Op::SubPlan(_))) && px.gx.pipelines().len() > 1;
+    let site = match arm || !marks.pos.is_empty() || product || subs || init || drained || set {
         true => px.add_late_site(SiteDesc::write(d.plan.target_rel, natts)),
         false => Rc::new(Cell::new(px.add_site(SiteDesc::write(relid, natts)))),
     };
