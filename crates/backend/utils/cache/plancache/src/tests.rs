@@ -2264,6 +2264,72 @@ fn the_publisher_reads_what_it_published_once() {
     DropCachedPlan(h);
 }
 
+/// The session that published a statement drops it, discards everything or ends, while another one reads its entry: the
+/// reader's text, lists, row and plan stay, and so does what it copies of the entry after.
+#[test]
+fn a_reader_outlives_its_publisher() {
+    let _serial = shared_setup();
+    let ends: [(&str, fn(CachedPlanSourceHandle)); 4] = [
+        ("dropped", |h| {
+            DropCachedPlan(h);
+            assert_eq!(PlanCacheCensus(), (0, 0, 0));
+        }),
+        ("DISCARD ALL", |h| {
+            DropCachedPlan(h);
+            DiscardPlans();
+        }),
+        ("DISCARD PLANS", |_| DiscardPlans()),
+        ("the connection closed", |_| ReleaseAllCachedPlansAtExit(0, 0)),
+    ];
+    for (i, (how, end)) in ends.into_iter().enumerate() {
+        let sql = format!("SELECT shared publisher ends {i}");
+        let (published, is_out) = std::sync::mpsc::channel::<Vec<String>>();
+        let (read, go) = std::sync::mpsc::channel::<()>();
+        let text = sql.clone();
+        let publisher = std::thread::spawn(move || {
+            install();
+            InitPlanCache().unwrap();
+            push_snapshot();
+            l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+            let probe = open_probe();
+            let h = shared_source(&text);
+            let (plan, _) = bound(h, 7);
+            assert!(ShareCachedPlan(h, plan, &probe, &[INT4OID]));
+            assert!(with_source(h, |s| s.lazy.is_some()), "the publisher reads the entry too");
+            published.send(plan_text(plan)).unwrap();
+            ReleaseCachedPlan(plan);
+            go.recv().unwrap();
+            end(h);
+            // The thread's own end is every session's.
+            ReleaseAllCachedPlansAtExit(0, 0);
+        });
+        let plan_was = is_out.recv().unwrap();
+        l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+        let probe = open_probe();
+        let found = SharedStatementCandidates(&probe, &sql, &[INT4OID]);
+        let readers = [adopt_saved(&found), adopt_saved(&found)];
+        let (plan, hit) = with_int_param(7, |params| {
+            assert!(AdoptBoundPlan(readers[0], &found, params).unwrap());
+            GetBoundPlan(readers[0], params).unwrap()
+        });
+        assert!(hit);
+        drop(found);
+        read.send(()).unwrap();
+        publisher.join().unwrap();
+
+        assert_eq!(plan_text(plan), plan_was, "{how}");
+        for h in readers {
+            assert_eq!((CachedPlanQueryString(h), CachedPlanParamTypes(h)), (&*sql, &[INT4OID][..]), "{how}");
+            assert!(CachedPlanIsValid(h) && with_source(h, |s| s.lazy.is_some() && s.relation_oids == [TEST_RELID]), "{how}");
+            assert!(CachedPlanResultDesc(h).is_some_and(|d| d.natts == 1), "{how}");
+            assert_eq!(CachedPlanQueryList(h).unwrap().len(), 1, "{how}");
+            assert!(with_source(h, |s| s.lazy.is_none() && s.is_valid), "{how}");
+        }
+        ReleaseCachedPlan(plan);
+        readers.into_iter().for_each(DropCachedPlan);
+    }
+}
+
 /// An entry a session reads is counted, stays in a store past its budget, and once a catalog change takes it out counts
 /// as outlived until its last reader is done.
 #[test]
