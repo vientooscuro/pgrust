@@ -1110,7 +1110,7 @@ fn discard_shell(shell: &Portal<'static>) {
         )
     };
     if !query_desc.is_null() {
-        execmain_seams::release_query_desc::call(query_desc);
+        execmain_seams::release_parked_query_desc::call(query_desc);
     }
     if !stmts.is_null() {
         pquery_seams::stmt_list_free::call(stmts);

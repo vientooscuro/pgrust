@@ -116,9 +116,10 @@ const NO_PROC_UNFILED: &str = "bind: a plan raising a missing order proc is neve
 /// D2663, C3 S4c: bind's fallthrough line for an admission a catalog change overtook (the memo never files it).
 const CATALOG_UNFILED: &str = "bind: a catalog row the admission read changed during it: the plan is not filed in the memo";
 
-/// The memo key of `pstmt` under `cplan` (its place in the plan's list), `None` for a custom plan or none.
+/// The memo key of `pstmt` under `cplan` (its place in the plan's list), `None` for a custom plan or none, and for a plan
+/// that is gone: a cleanup asks after the abort released the portal's plan.
 pub fn entry_key(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>) -> Option<PlanKey> {
-    if cplan.is_null() {
+    if cplan.is_null() || !plancache::CachedPlanLives(cplan) {
         return None;
     }
     let i = plancache::CachedPlanStmtList(cplan).iter().position(|s| core::ptr::eq(s as *const PlannedStmt<'_> as *const u8, pstmt as *const PlannedStmt<'_> as *const u8))?;

@@ -1048,6 +1048,12 @@ fn plan_opt(pc: &mut PlanCache, h: CachedPlanHandle) -> Option<&mut CachedPlan> 
     pc.plans.get_mut(idx).and_then(Option::as_mut).filter(|p| p.handle_gen == generation)
 }
 
+/// Whether the handle still names a plan. Every other reader of a plan's
+/// handle asserts it.
+pub fn CachedPlanLives(h: CachedPlanHandle) -> bool {
+    with_cache(|pc| plan_opt(pc, h).is_some())
+}
+
 /// The notes kept with the plan when it is a published one this backend reads
 /// in place. As the plan's statements, they are good while the caller's
 /// reference to the plan is.

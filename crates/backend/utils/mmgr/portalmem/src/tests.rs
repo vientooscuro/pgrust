@@ -363,13 +363,51 @@ fn session_teardown_drops_held_portals_and_ends_their_stores() {
     EnablePortalManager();
 }
 
+fn install_desc_releases() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        execmain_seams::release_query_desc::set(|q| log(format!("release_qd({})", q.0)));
+        execmain_seams::release_parked_query_desc::set(|q| log(format!("release_parked_qd({})", q.0)));
+    });
+}
+
+// A Bind that takes a parked shell and fails (a revalidation's 0A000, a constant's 22012) leaves the cleanup a retained
+// desc whose plan the abort has already released: it goes the way of a failed portal's, never as a parked one, which
+// would ask for that plan.
+#[test]
+fn a_taken_shell_whose_bind_fails_goes_as_a_failed_portal() {
+    setup();
+    install_desc_releases();
+    let psrc = PlanSourceHandle(182);
+    let shell = CreatePortal("", false, false).unwrap();
+    assert!(remove_from_table(&shell).is_some());
+    {
+        let mut p = shell.borrow_mut();
+        p.portalContext = None;
+        p.plansource = psrc;
+        p.queryDesc = QueryDescHandle(74);
+        p.cplan = CachedPlanHandle(75);
+    }
+    with_mgr(|m| m.parked.push((psrc, shell.clone()))).unwrap();
+    TakeParkedPortal(psrc).unwrap().expect("parked shell");
+    EVENTS.with(|e| e.borrow_mut().clear());
+
+    AtAbort_Portals().unwrap();
+    AtCleanup_Portals().unwrap();
+
+    let ev = events();
+    let at = |what: &str| ev.iter().position(|e| e == what);
+    assert!(at("release_cplan(75)").is_some_and(|plan| at("release_qd(74)").is_some_and(|desc| plan < desc)), "{ev:?}");
+    assert_eq!(at("release_parked_qd(74)"), None);
+}
+
 // A parked (retained-execution) shell pins its plan, query descriptor and
 // statement list; the Portals teardown phase must release them like
 // discard_shell does on displacement.
 #[test]
 fn session_teardown_releases_parked_shells() {
     setup();
-    execmain_seams::release_query_desc::set(|q| log(format!("release_qd({})", q.0)));
+    install_desc_releases();
     let shell = CreatePortal("", false, false).unwrap();
     remove_from_table(&shell).unwrap();
     {
@@ -384,7 +422,7 @@ fn session_teardown_releases_parked_shells() {
     session_teardown_portals();
 
     let ev = events();
-    for want in ["release_qd(71)", "stmt_list_free(72)", "release_cplan(73)"] {
+    for want in ["release_parked_qd(71)", "stmt_list_free(72)", "release_cplan(73)"] {
         assert!(ev.contains(&want.to_owned()), "{want} missing: {ev:?}");
     }
     assert!(shell.borrow().cplan.is_null());

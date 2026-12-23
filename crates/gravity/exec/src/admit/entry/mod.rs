@@ -57,6 +57,7 @@ pub fn init_seams() {
     es::free_query_desc::set(free_query_desc);
     es::note_cplan_for_query_desc::set(note_cplan_for_query_desc);
     es::release_query_desc::set(release_query_desc);
+    es::release_parked_query_desc::set(release_parked_query_desc);
     es::executor_start::set(executor_start);
     es::try_spi_array::set(try_spi_array);
     es::short_rows_ready::set(short_rows_ready);
@@ -306,7 +307,7 @@ fn ensure_drain() {
 }
 
 /// The desc table at the session's end. The descs parked portal shells hold are not dropped here: the portal manager's
-/// Portals-phase teardown releases every parked shell's desc (`release_query_desc`), while every context and the backend
+/// Portals-phase teardown releases every parked shell's desc (`release_parked_query_desc`), while every context and the backend
 /// levels are alive, before this State-phase cleanup runs.
 fn drain_parked() {
     DRAIN.set(false);
@@ -1942,14 +1943,23 @@ fn parked_program_stays(parked_trims: u64) -> bool {
     parked_trims == pool_trims() && !elog::config::proc_exit_inprogress()
 }
 
+/// The desc of a portal that failed, was taken off its park by a Bind that failed, or got another plan. Its own plan may be
+/// gone: `qd.cplan` and the statement in it are not read here.
 fn release_query_desc(h: QueryDescHandle) {
+    release(h, |_| false);
+}
+
+/// The desc of a shell still parked, which goes (evicted, or its statement dropped) and pins the plan meanwhile.
+fn release_parked_query_desc(h: QueryDescHandle) {
+    release(h, |qd| qd.parked && parked_program_stays(qd.parked_trims));
+}
+
+fn release(h: QueryDescHandle, keeps: impl FnOnce(&QueryDesc) -> bool) {
     if !is_ours(h) {
         foreign(h);
     }
     let mut qd = remove(h);
-    let closed = run::close(&mut qd, false);
-    let clean = qd.parked && closed.is_ok() && parked_program_stays(qd.parked_trims);
-    drop(closed);
+    let clean = run::close(&mut qd, false).is_ok() && keeps(&qd);
     if let Some(serve) = qd.serve.take() {
         match clean {
             true => keyed::unpark(serve.home, serve.key, qd.cplan, qd.plannedstmt(), serve.a),
@@ -2193,6 +2203,18 @@ mod removed_tests {
             assert!(e.hint().is_some_and(|h| !h.is_empty()), "{road:?}");
             assert_eq!(crate::runner::refusal_of(&e), Some(&msg["gravity: refused (".len()..msg.len() - 1]));
         }
+    }
+
+    /// The cleanup of a failed Bind comes after the abort released the portal's plan: a handle that names no plan has no
+    /// key, and asking is no error (it crashed the server).
+    #[test]
+    fn a_plan_that_is_gone_has_no_key() {
+        let p = types_nodes::plannodes::PlannedStmt::default();
+        let gone = types_portal::CachedPlanHandle((3 << 32) | 1);
+        assert!(!plancache::CachedPlanLives(gone));
+        assert_eq!(crate::runner::entry_key(gone, &p), None);
+        assert_eq!(super::keyed::key_of(gone, &p), None);
+        assert_eq!(crate::runner::entry_key(types_portal::CachedPlanHandle::NULL, &p), None);
     }
 
     /// A portal parked at the session's end goes after the plan cache did: its program must not ask for the plan's key.

@@ -47,7 +47,7 @@ pub fn key_of(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>) -> Option<PlanKe
     entry_key(cplan, pstmt)
 }
 
-/// The admission of a retained execution whose parked portal goes (evicted, or its rearm declined): it ran clean, so it
+/// The admission of a retained execution whose parked portal goes (evicted, or its statement dropped): it ran clean, so it
 /// goes back into the memo slot it was lent from, as a named portal's (`Backend::give_back_away`); a replanned
 /// statement's retires.
 pub fn unpark(home: usize, key: Option<PlanKey>, cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, a: Box<Admitted>) {

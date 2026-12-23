@@ -83,6 +83,39 @@ def failing_midway(admin):
     s.close()
 
 
+def failing_binds(admin):
+    """A Bind that fails after it took the statement's retained portal: the table changed under it, a value its plan cannot
+    be made for. The error is the client's, and the session goes on; so do the others when it hangs up there."""
+    rows, folded = "select * from sp.bound where v > $1", "select count(*) from sp.bound where v > 10 / $1"
+    for block in (False, True):
+        for leave in (False, True):
+            for query, change, bad, code in (
+                (rows, "alter table sp.bound add column c int", 1, "0A000"),
+                (rows, "alter table sp.bound drop column v", 1, "42703"),
+                (rows, "drop table sp.bound", 1, "42P01"),
+                (folded, None, 0, "22012"),
+                (rows, None, "x", "22P02"),
+            ):
+                admin.sql("drop table if exists sp.bound", "create table sp.bound as select g as id, g as v from generate_series(1, 9) g")
+                s = Session()
+                s.pg.prepare(b"s", query.encode(), [23])
+                run = lambda v: s.pg.exec_prepared(b"s", [str(v).encode()])
+                for _ in range(3):
+                    assert run(1).status == pq.ExecStatus.TUPLES_OK
+                if change:
+                    admin.sql(change)
+                if block:
+                    s.sql("begin")
+                assert run(bad).error_field(pq.DiagnosticField.SQLSTATE) == code.encode(), (query, change)
+                if not leave:
+                    if block:
+                        s.sql("rollback")
+                    assert (run(1).status == pq.ExecStatus.TUPLES_OK) == (change is None)
+                    assert s.rows("select 1") == [("1",)]
+                s.close()
+                assert Session().rows("select 1") == [("1",)]
+
+
 def roles(admin):
     """What a session may read is its role's, whoever ran the statement before."""
     query = "select count(*), sum(v) from sp.t where id <= $1"
@@ -341,7 +374,7 @@ analyze sp.t; analyze sp.big; analyze sp.own; analyze sp.late; analyze sp.ddl; a
 def main():
     admin = Session()
     admin.sql(SETUP)
-    for check in (many_statements, failing_midway, roles, row_security, search_paths, settings, parameters,
+    for check in (many_statements, failing_midway, failing_binds, roles, row_security, search_paths, settings, parameters,
                   changes_by_others, changes_by_this_transaction, files):
         check(admin)
         print(check.__name__, "ok")
