@@ -269,6 +269,10 @@ fn error_entry(err: &PgError) {
     g::SetInterruptHoldoffCount(0);
     g::SetQueryCancelHoldoffCount(0);
     g::SetCritSectionCount(0);
+
+    /* AbortTransaction's first step, taken here: the report and the timeouts
+     * before it must not wait on a lock the error left held. */
+    lwlock::LWLockReleaseAll().expect("held LWLocks");
 }
 
 /// `error_recovery` for a worker without a main loop (the statement replay), after one statement's error: what of it

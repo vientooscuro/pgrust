@@ -501,10 +501,15 @@ impl TaskSetWork for Work {
         // the claim's stashed errors are its own (StashScope): `fail` takes them before it ends, and what an unwound
         // claim left goes with it, never the thread's next claim's
         let _stash = gravity_hosts::StashScope::enter();
+        // the LWLocks a failed call left held go before the leader ends the section: its cleanup may want the same page
+        let locks = lwlock::LWLocksHeldCount();
         // unwind-ok: worker-containment
         match unwind::catch(|| self.body(range.clone())) {
             Ok(Ok(())) => {}
-            Ok(Err((ordinal, e))) => self.fail(range.start, ordinal, e),
+            Ok(Err((ordinal, e))) => {
+                lwlock::LWLockReleaseAbove(locks);
+                self.fail(range.start, ordinal, e)
+            }
             Err(unwind) => {
                 // an exit unwind (a FATAL's thread exit, a PANIC, a kill) fails the section and goes on, never
                 // flattened; D611: PoolRetireRaw (a fence that moved between the pre-claim gate and this claim) is an
@@ -527,6 +532,7 @@ impl TaskSetWork for Work {
                 // D314: a PostgreSQL ERROR raised by unwinding in the claim (a host's, parked below the JIT'd frames and
                 // resumed at `Code::call`) is the claim's error with its SQLSTATE, as a PostgreSQL worker's reaches the
                 // leader; a structured payload above ERROR keeps the host error
+                lwlock::LWLockReleaseAbove(locks);
                 let e = match raised_error(unwind) {
                     Some(pg) => stash(pg),
                     None => Error::host("gravity: worker panicked in a claim"),

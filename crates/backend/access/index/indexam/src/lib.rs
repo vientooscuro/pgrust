@@ -12,6 +12,7 @@ use core::mem::MaybeUninit;
 use std::rc::Rc;
 
 use datum::Datum;
+use lwlock::LWLockScoped;
 use tableam::{BatchFetch, INDEX_FETCH_BATCH_MAX};
 use mcx::Mcx;
 use types_core::Oid;
@@ -158,18 +159,20 @@ pub fn index_insert<'mcx>(
         )?;
     }
 
-    am_insert(
-        mcx,
-        kind,
-        indexRelation,
-        values,
-        isnull,
-        heap_t_ctid,
-        heapRelation,
-        checkUnique,
-        indexUnchanged,
-        am_cache,
-    )
+    LWLockScoped(|| {
+        am_insert(
+            mcx,
+            kind,
+            indexRelation,
+            values,
+            isnull,
+            heap_t_ctid,
+            heapRelation,
+            checkUnique,
+            indexUnchanged,
+            am_cache,
+        )
+    })
 }
 
 /// Q2 (Track 4.2): begin a CHUNKED (resumable) ambulkdelete when the AM
@@ -192,7 +195,7 @@ pub fn index_bulk_delete_chunked_begin<'mcx>(
     }
     relation_checks(info.index)?;
     match IndexAmKind::from_relam(info.index.rd_rel.relam) {
-        IndexAmKind::Btree => Ok(Some(nbtree::bt_chunked_bulkdelete_begin(info, istat)?)),
+        IndexAmKind::Btree => Ok(Some(LWLockScoped(|| nbtree::bt_chunked_bulkdelete_begin(info, istat))?)),
         _ => Ok(None),
     }
 }
@@ -215,7 +218,7 @@ pub fn index_vacuum_cleanup_chunked_begin<'mcx>(
     }
     relation_checks(info.index)?;
     match IndexAmKind::from_relam(info.index.rd_rel.relam) {
-        IndexAmKind::Btree => Ok(Some(nbtree::bt_chunked_cleanup_begin(info, istat)?)),
+        IndexAmKind::Btree => Ok(Some(LWLockScoped(|| nbtree::bt_chunked_cleanup_begin(info, istat))?)),
         _ => Ok(None),
     }
 }
@@ -238,7 +241,7 @@ pub fn index_bulk_delete<'mcx>(
         );
     }
     relation_checks(info.index)?;
-    match IndexAmKind::from_relam(info.index.rd_rel.relam) {
+    LWLockScoped(|| match IndexAmKind::from_relam(info.index.rd_rel.relam) {
         IndexAmKind::Btree => nbtree::btbulkdelete(mcx, info, istat, dead_items),
         IndexAmKind::Hash => hash::hashbulkdelete(info, istat, dead_items),
         IndexAmKind::Gin => gin::ginbulkdelete(mcx, info, istat, dead_items),
@@ -253,7 +256,7 @@ pub fn index_bulk_delete<'mcx>(
         IndexAmKind::Mock => Ok(istat.unwrap_or_default()),
         #[allow(unreachable_patterns)]
         _ => mock_outside_tests(),
-    }
+    })
 }
 
 /// index_bulk_delete with C's collect-only callback shape (validate_index).
@@ -263,7 +266,7 @@ pub fn index_bulk_delete_collect<'mcx>(
     callback: &mut (dyn FnMut(&ItemPointerData) -> PgResult<()> + '_),
 ) -> PgResult<IndexBulkDeleteResult> {
     relation_checks(info.index)?;
-    match IndexAmKind::from_relam(info.index.rd_rel.relam) {
+    LWLockScoped(|| match IndexAmKind::from_relam(info.index.rd_rel.relam) {
         IndexAmKind::Btree => nbtree::btbulkdelete_collect(mcx, info, callback),
         IndexAmKind::Hash => hash::hashbulkdelete_collect(info, callback),
         IndexAmKind::Gin => gin::ginbulkdelete_collect(mcx, info, callback),
@@ -277,7 +280,7 @@ pub fn index_bulk_delete_collect<'mcx>(
         // Reachable only with the mock feature (IndexAmKind::Mock); dead otherwise.
         #[allow(unreachable_patterns)]
         _ => unreachable!("IndexAmKind match is exhaustive (relscan/src/lib.rs:31); every supported AM has a TID-collect lane"),
-    }
+    })
 }
 
 /// index_vacuum_cleanup.
@@ -296,7 +299,7 @@ pub fn index_vacuum_cleanup<'mcx>(
         );
     }
     relation_checks(info.index)?;
-    match IndexAmKind::from_relam(info.index.rd_rel.relam) {
+    LWLockScoped(|| match IndexAmKind::from_relam(info.index.rd_rel.relam) {
         IndexAmKind::Btree => nbtree::btvacuumcleanup(mcx, info, istat),
         IndexAmKind::Hash => hash::hashvacuumcleanup(info, istat),
         IndexAmKind::Gin => gin::ginvacuumcleanup(mcx, info, istat),
@@ -323,7 +326,7 @@ pub fn index_vacuum_cleanup<'mcx>(
         IndexAmKind::Mock => Ok(istat),
         #[allow(unreachable_patterns)]
         _ => mock_outside_tests(),
-    }
+    })
 }
 
 pub fn index_insert_cleanup(
@@ -334,7 +337,7 @@ pub fn index_insert_cleanup(
     let kind = IndexAmKind::from_relam(indexRelation.rd_rel.relam);
 
     if kind.has_aminsertcleanup() {
-        am_insert_cleanup(kind, indexRelation, am_cache)?;
+        LWLockScoped(|| am_insert_cleanup(kind, indexRelation, am_cache))?;
     }
     Ok(())
 }
@@ -445,7 +448,7 @@ pub fn index_getbitmap<'mcx>(
     bitmap: &mut tidbitmap::TIDBitmap<'_>,
 ) -> PgResult<i64> {
     scan.kill_prior_tuple = false;
-    let ntids = am_getbitmap(scan, bitmap)?;
+    let ntids = LWLockScoped(|| am_getbitmap(scan, bitmap))?;
     pgstat_count_index_tuples(scan, ntids as u64);
     Ok(ntids)
 }
@@ -515,7 +518,7 @@ pub fn index_rescan<'mcx>(
     scan.xs_heap_continue = false;
     scan.xs_prefetch = types_relscan::IndexPrefetchState::reset();
 
-    am_rescan(scan, keys, orderbys)
+    LWLockScoped(|| am_rescan(scan, keys, orderbys))
 }
 
 /// Executor-skeleton park (no C counterpart): release everything per-run —
@@ -528,7 +531,7 @@ pub fn index_parkscan(scan: &mut IndexScanDescData<'_>) -> PgResult<()> {
         fetch::end(heapfetch);
     }
     match scan.opaque {
-        IndexScanOpaque::Btree(_) => nbtree::btparkscan(scan)?,
+        IndexScanOpaque::Btree(_) => LWLockScoped(|| nbtree::btparkscan(scan))?,
         _ => unreachable!("index_parkscan on a non-btree scan"),
     }
     debug_assert!(!scan.xs_temp_snap);
@@ -574,7 +577,7 @@ pub fn index_endscan(mut scan: IndexScanDescData<'_>) -> PgResult<()> {
         fetch::end(heapfetch);
     }
 
-    am_endscan(&mut scan)?;
+    LWLockScoped(|| am_endscan(&mut scan))?;
 
     if scan.xs_temp_snap {
         ::snapmgr::UnregisterSnapshot(scan.xs_temp_snapshot.take().as_ref());
@@ -590,7 +593,7 @@ pub fn index_markpos(scan: &mut IndexScanDescData<'_>) -> PgResult<()> {
         return Err(missing_procedure("ammarkpos", scan.index_rel()));
     }
 
-    am_markpos(scan)
+    LWLockScoped(|| am_markpos(scan))
 }
 
 pub fn index_restrpos(scan: &mut IndexScanDescData<'_>) -> PgResult<()> {
@@ -608,7 +611,7 @@ pub fn index_restrpos(scan: &mut IndexScanDescData<'_>) -> PgResult<()> {
     scan.kill_prior_tuple = false; // for safety
     scan.xs_heap_continue = false;
 
-    am_restrpos(scan)
+    LWLockScoped(|| am_restrpos(scan))
 }
 
 /// Next TID satisfying the scan keys, or `None` when exhausted. On success the
@@ -618,7 +621,7 @@ pub fn index_getnext_tid(
     direction: ScanDirection,
 ) -> PgResult<Option<ItemPointerData>> {
     // amgettuple sets xs_heaptid/xs_recheck, reading kill_prior_tuple before the reset below.
-    let found = am_gettuple(scan, direction)?;
+    let found = LWLockScoped(|| am_gettuple(scan, direction))?;
 
     // Reset kill flag immediately for safety
     scan.kill_prior_tuple = false;

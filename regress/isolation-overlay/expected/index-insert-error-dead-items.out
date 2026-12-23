@@ -1,0 +1,34 @@
+Parsed test spec with 3 sessions
+
+starting permutation: wbig rr
+step wbig: UPDATE ixerr SET v = repeat('x', 3000) WHERE k = 1;
+ERROR:  index row size 3016 exceeds btree version 4 maximum 2704 for index "ixerr_k_v"
+step rr: SELECT v FROM ixerr WHERE k = 20;
+v
+-
+a
+(1 row)
+
+
+starting permutation: rb wb tb wr rr tu tc wu wc rc
+step rb: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step wb: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step tb: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step wr: SELECT x FROM ixerr_other WHERE id = 1;
+x
+-
+0
+(1 row)
+
+step rr: SELECT v FROM ixerr WHERE k = 20;
+v
+-
+a
+(1 row)
+
+step tu: UPDATE ixerr_other SET x = 1 WHERE id = 1;
+step tc: COMMIT;
+step wu: UPDATE ixerr SET v = 'c' WHERE k = 1;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step wc: COMMIT;
+step rc: COMMIT;

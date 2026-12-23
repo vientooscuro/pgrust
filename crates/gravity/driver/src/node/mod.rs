@@ -410,6 +410,8 @@ pub struct Node {
     /// generic EXECUTE over 2000 partitions spent 3 of its 29 ms in 4 million site reads. Cleared around every call
     /// (`call_claim_at_raw`, `call_pipeline_raw`: a nested run's sweep inside the call is the call's too) and at a bind.
     swept: core::cell::Cell<bool>,
+    /// The LWLocks its thread held when it was applied (`drop_error_locks`).
+    locks: usize,
     /// M8 (RT-1): runs nested inside a leader call still on the stack (`Entry::run_nested`): while nonzero, a stopped claim
     /// releases no source pin (the outer call's row still reads its own); its error's release is the outer call's.
     nested: u32,
@@ -482,7 +484,7 @@ impl Node {
         let sched = crate::lives::Schedule::of_in(&program, a);
         let exec_mark = a.mark();
         let rels = inner.rels_read();
-        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, producers, later_claim: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
+        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, producers, later_claim: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
         node.inner.spill = &mut *node.spill as *mut SpillTable;
         node.inner.spill_index = 0;
         node
@@ -1936,6 +1938,7 @@ impl Node {
 
     pub fn apply(&mut self, b: &mut Binding<'_>) -> Result<()> {
         assert_eq!(self.state, NodeState::Built, "apply on a {:?} node", self.state);
+        self.locks = lwlock::LWLocksHeldCount();
         let bref = b.as_ref();
         let mut failed = None;
         self.for_each_host(|h| {
@@ -1947,6 +1950,7 @@ impl Node {
             // D4602: every host unbinds, the one whose bind failed and those never bound included (a worker slot's failed
             // open does the same: section.rs `bind_hosts`, then `detach`). A bind may take statement state before the step
             // that fails (D4599: a bitmap source's recheck qual), and the node parks after this error with what it holds.
+            self.drop_error_locks();
             self.for_each_host(|h| h.unbind());
             return Err(e);
         }
@@ -1966,6 +1970,15 @@ impl Node {
         self.inner.stmt_owner = stmt_context();
         self.state = NodeState::Bound;
         Ok(())
+    }
+
+    /// A host returns with every LWLock it took released, so one still held at the run's end is a failed call's. It goes
+    /// before the hosts' cleanup, as PostgreSQL's AbortTransaction starts with LWLockReleaseAll: an index source's unbind
+    /// flags dead items on its leaf, the page an UPDATE's failed index insert may have left locked.
+    pub(crate) fn drop_error_locks(&self) {
+        if lwlock::LWLocksHeldCount() > self.locks {
+            lwlock::LWLockReleaseAbove(self.locks);
+        }
     }
 
     pub fn remove(&mut self) {
