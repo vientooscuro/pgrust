@@ -2233,6 +2233,37 @@ fn every_reason_to_leave_the_entry_lets_it_go() {
     }
 }
 
+/// The publisher reads its own entry once the statement is out: its query arena goes, its plan and its row stay. Made whole
+/// again by another binding, it keeps its trees whatever it publishes next.
+#[test]
+fn the_publisher_reads_what_it_published_once() {
+    let _serial = shared_setup();
+    let sql = "SELECT shared by its publisher";
+    let probe = open_probe();
+    let h = shared_source(sql);
+    let (plan, _) = bound(h, 7);
+    let text = plan_text(plan);
+    assert!(ShareCachedPlan(h, plan, &probe, &[INT4OID]));
+    assert!(with_source(h, |s| {
+        s.lazy.is_some() && s.query_ctx.is_null() && !s.source_ctx.is_null() && s.relation_oids == [TEST_RELID] && s.search_path.is_some()
+    }));
+    let planned = PLANNER_CALLS.with(Cell::get);
+    let (again, hit) = bound(h, 7);
+    assert!(hit && again == plan && plan_text(again) == text);
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned);
+    assert!(CachedPlanResultDesc(h).is_some() && with_source(h, |s| s.lazy.is_some()));
+    ReleaseCachedPlan(again);
+
+    let (other, hit) = bound(h, 9);
+    assert!(!hit && with_source(h, |s| s.lazy.is_none() && s.query_list.len() == 1 && !s.query_ctx.is_null()));
+    assert!(ShareCachedPlan(h, other, &open_probe(), &[INT4OID]));
+    assert!(with_source(h, |s| s.lazy.is_none()), "its arguments change: the trees stay its own");
+    assert_eq!(plan_text(plan), text);
+    ReleaseCachedPlan(plan);
+    ReleaseCachedPlan(other);
+    DropCachedPlan(h);
+}
+
 /// An entry a session reads is counted, stays in a store past its budget, and once a catalog change takes it out counts
 /// as outlived until its last reader is done.
 #[test]

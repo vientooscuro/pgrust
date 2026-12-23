@@ -846,6 +846,40 @@ pub fn CachedPlanSharedSelect(h: CachedPlanSourceHandle) -> bool {
     with_source(h, |src| src.lazy.is_some())
 }
 
+// The publisher's source reads what it published, as an adopted one does, and
+// its query arena goes. Its plan stays: the planner worked on a copy of the
+// query list. Once only: a source that had to copy its trees back is one
+// whose arguments keep changing.
+fn read_entry(h: CachedPlanSourceHandle, held: SharedStatement) {
+    if held.0.outlived.load(Ordering::Relaxed) != 0 || past_outlived() {
+        return;
+    }
+    let matcher = with_source(h, |src| {
+        let may = src.lazy.is_none() && !src.left_entry && src.is_saved && src.is_valid && !src.dead
+            && src.raw_parse_tree.is_some() && !src.query_ctx.is_null() && src.pending_query_ctxs.is_empty();
+        if may { src.search_path.take() } else { None }
+    });
+    let Some(matcher) = matcher else { return };
+    let copy = catalog_namespace::CopySearchPathMatcher(lazy_mcx(), &matcher);
+    let Ok(copy) = copy else {
+        with_source(h, |src| src.search_path = Some(matcher));
+        return;
+    };
+    let lists = Lists::of(&held);
+    let arena = with_source(h, |src| {
+        src.search_path = Some(copy);
+        src.query_list = &[];
+        src.planner_locks = Some(lists.planner_locks);
+        src.relation_oids = lists.relation_oids;
+        src.inval_items = lists.inval_items;
+        src.sized_query_ctx = true;
+        src.lazy = Some(held);
+        core::mem::replace(&mut src.query_ctx, core::ptr::null_mut())
+    });
+    drop(matcher);
+    reclaim_ctx(arena);
+}
+
 /// Give the source its own raw parse tree, query list and lists of what they
 /// depend on, and let the entry go. The single place a lazy source stops
 /// reading its entry; a no-op for every other source and on every later call.
@@ -899,6 +933,7 @@ pub(super) fn materialize(h: CachedPlanSourceHandle) -> PgResult<()> {
             released
         })
     };
+    with_source(h, |src| src.left_entry = true);
     // Outside the cache borrow: the last reference frees the entry.
     drop(released);
     note_lazy(1);
@@ -1104,6 +1139,17 @@ impl Store {
             self.evict(outcome.as_ref().ok());
         }
         outcome
+    }
+
+    // `insert` whose publisher reads the entry from then on.
+    fn insert_read(&self, h: CachedPlanSourceHandle, entry: Entry) -> SharedEvent {
+        match self.insert_held(entry) {
+            Ok(held) => {
+                read_entry(h, held);
+                SharedEvent::Published
+            }
+            Err(why) => why,
+        }
     }
 
     // `insert` for a function body's statement, whose source then counts with the process.
@@ -1637,7 +1683,7 @@ pub fn ShareCachedPlan(
         return false;
     };
     let outcome = match snapshot(store, h, Some(cplan), probe, declared, None) {
-        Ok(entry) => store.insert(entry),
+        Ok(entry) => store.insert_read(h, entry),
         Err(why) => why,
     };
     note(outcome);
@@ -1655,7 +1701,7 @@ pub fn ShareCachedSource(h: CachedPlanSourceHandle, probe: &SharedProbe, declare
         return SharedEvent::Off;
     };
     let outcome = match snapshot(store, h, None, probe, declared, None) {
-        Ok(entry) => store.insert(entry),
+        Ok(entry) => store.insert_read(h, entry),
         Err(why) => why,
     };
     let outcome = if outcome == SharedEvent::Published { SharedEvent::SourcePublished } else { outcome };
@@ -2202,6 +2248,7 @@ pub fn AdoptCachedPlan(
         sized_query_ctx: true,
         lazy: Some(shared.clone()),
         head: Some(head),
+        left_entry: false,
         share: None,
         share_word: 0,
         share_readopts: false,

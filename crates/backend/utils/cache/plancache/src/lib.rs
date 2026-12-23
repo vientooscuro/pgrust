@@ -125,6 +125,8 @@ struct CachedPlanSource {
     // Holds `query_string` and `param_types` of a source made from an entry, past `lazy`.
     #[allow(dead_code)]
     head: Option<shared::HeadPin>,
+    // It read an entry and stopped (`materialize`): publishing again leaves it its own trees.
+    left_entry: bool,
     // A statement of an SQL function's body, with what its analysis was made
     // under: a plan it needs may be a copy of a published one.
     share: Option<Box<shared::Env>>,
@@ -666,6 +668,7 @@ fn create_cached_plan_flags(
         sized_query_ctx: false,
         lazy: None,
         head: None,
+        left_entry: false,
         share: None,
         share_word: 0,
         share_readopts: false,
