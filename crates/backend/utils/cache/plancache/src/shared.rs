@@ -34,8 +34,10 @@ const GENERIC: [u8; 1] = [0xff];
 // The key of an entry with no plan at all: the analyzed statement alone.
 const SOURCE: [u8; 1] = [0xfe];
 
-// The syscaches the plancache callbacks listen to (InitPlanCache).
-const WATCHED: [i32; 10] = [
+// The syscaches the plancache callbacks listen to (InitPlanCache), and the casts: a session analyzes its first
+// statement under those of now, whatever a published analysis was made under.
+const WATCHED: [i32; 11] = [
+    CASTSOURCETARGET,
     PROCOID,
     TYPEOID,
     NAMESPACEOID,
@@ -1030,6 +1032,53 @@ fn dependencies(relation_oids: &[Oid], stmts: &[PlannedStmt<'_>]) -> Vec<Domain>
     domains
 }
 
+// The relations whose rows the query handles by value alone (`(v).field`, `row(...)::t`): ALTER TYPE or ALTER TABLE of
+// one changes what the query means, and no range table entry names it.
+struct RowTypes(Vec<Oid>);
+
+impl<'a> nodes_core::NodeWalker<'a> for RowTypes {
+    fn visit(&mut self, node: types_nodes::Node<'a>) -> PgResult<bool> {
+        use types_nodes::NodeTag::*;
+        if let Some(q) = node.as_query() {
+            return self.visit_query_ref(q);
+        }
+        if matches!(
+            node.node_tag(),
+            T_Const | T_Var | T_Param | T_OpExpr | T_FuncExpr | T_Aggref | T_WindowFunc | T_ArrayExpr | T_RelabelType
+                | T_CoerceViaIO | T_ArrayCoerceExpr | T_ConvertRowtypeExpr | T_RowExpr | T_FieldStore | T_CoerceToDomain
+                | T_SubscriptingRef
+        ) {
+            let t = nodes_core::node_funcs::expr_type(node);
+            if t >= types_core::catalog::FirstNormalObjectId && !self.0.contains(&t) {
+                self.0.push(t);
+            }
+        }
+        nodes_core::expression_tree_walker(node, self)
+    }
+
+    fn visit_query_ref(&mut self, q: &'a Query<'a>) -> PgResult<bool> {
+        nodes_core::query_tree_walker(q, self, 0)
+    }
+}
+
+fn row_type_relations(queries: &[Query<'static>]) -> PgResult<Vec<Oid>> {
+    let mut types = RowTypes(Vec::new());
+    for q in queries {
+        nodes_core::query_tree_walker(q, &mut types, 0)?;
+    }
+    let mut relations = Vec::new();
+    for t in types.0 {
+        let base = lsyscache::typ::getBaseType(t)?;
+        let element = lsyscache::typ::get_element_type(base)?;
+        let row = if element == InvalidOid { base } else { lsyscache::typ::getBaseType(element)? };
+        let relid = lsyscache::typ::get_typ_typrelid(row)?;
+        if relid != InvalidOid && !relations.contains(&relid) {
+            relations.push(relid);
+        }
+    }
+    Ok(relations)
+}
+
 struct Picked {
     sql: &'static str,
     command_tag: CommandTag,
@@ -1285,9 +1334,11 @@ fn snapshot(
     if function.is_some() && picked.queries.iter().any(|q| body_reads_session(picked.raw, q)) {
         return Err(SharedEvent::Ineligible);
     }
+    let mut relations = row_type_relations(picked.queries).map_err(|_| SharedEvent::CopyFailed)?;
+    relations.extend_from_slice(picked.relation_oids);
     // No catalog access and no lock from here on: the views checked below
     // are the ones the copies are made under.
-    let domains = dependencies(picked.relation_oids, picked.stmts);
+    let domains = dependencies(&relations, picked.stmts);
     let mut deps = Vec::with_capacity(domains.len());
     for domain in domains {
         let view = l2cache::view_gen(domain);
