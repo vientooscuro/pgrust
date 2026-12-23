@@ -56,6 +56,25 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
+    // The cursor of a PL/pgSQL FOR loop reads one short jsonb_to_recordset, which `short_rows` answers whole: the
+    // checks its ExecutorStart would make are made here in its place. False: start it.
+    pub fn short_rows_ready(stmt: &'static PlannedStmt<'static>, params: ParamListHandle) -> PgResult<bool>
+);
+
+seam_core::seam!(
+    // The rows of a cursor `short_rows_ready` accepted, fewer than `count`, into `dest`, which is started here. How
+    // many; None: nothing was sent, start the cursor after all.
+    pub fn short_rows<'d, 'mcx>(
+        stmt: &'static PlannedStmt<'static>,
+        params: ParamListHandle,
+        env: QueryEnvHandle,
+        count: u64,
+        desc: &'d std::rc::Rc<types_tuple::TupleDescData<'static>>,
+        dest: &'d mut DestReceiver<'mcx>,
+    ) -> PgResult<Option<u64>>
+);
+
+seam_core::seam!(
     pub fn executor_start(query_desc: QueryDescHandle, eflags: i32) -> PgResult<()>
 );
 

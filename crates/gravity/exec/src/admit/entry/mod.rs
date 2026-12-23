@@ -59,6 +59,8 @@ pub fn init_seams() {
     es::release_query_desc::set(release_query_desc);
     es::executor_start::set(executor_start);
     es::try_spi_array::set(try_spi_array);
+    es::short_rows_ready::set(short_rows_ready);
+    es::short_rows::set(short_rows);
     gravity_entry_seams::start_bound::set(start_bound);
     gravity_entry_seams::admit_nested::set(admit_nested);
     es::executor_run::set(executor_run);
@@ -979,6 +981,70 @@ fn admit_nested(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamL
     }
 }
 
+/// A statement SPI may run without an executor start: a plain read of no relation, on the leader, that nothing hooks,
+/// instruments or orders.
+fn relation_free(stmt: &'static PlannedStmt<'static>) -> bool {
+    stmt.commandType == CmdType::CMD_SELECT && stmt.canSetTag
+        && stmt.utilityStmt.is_none() && !stmt.hasModifyingCTE && stmt.rowMarks.is_nil()
+        && stmt.relationOids.is_nil() && stmt.permInfos.is_nil() && stmt.partPruneInfos.is_nil()
+        && !stmt.parallelModeNeeded && !stmt.dependsOnRole && !stmt.transientPlan
+        && !xact::IsInParallelMode() && snapmgr::ActiveSnapshotSet() && !reached_later(stmt)
+        && !crate::runner::executor_hooks_active() && !crate::runner::in_plan_order()
+        && crate::admit::mode() == crate::admit::Mode::Graph
+        && gravity_expr::nodes::func::standalone_execute_checks()
+}
+
+/// The backend's next level is free and counts nothing for a report.
+fn level_ready() -> bool {
+    matches!(crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| !b.reporting()), Ok(Some(true)))
+}
+
+/// `execmain_seams::short_rows_ready`: ExecutorStart's checks of a FOR loop's cursor that `short_rows` answers.
+fn short_rows_ready(stmt: &'static PlannedStmt<'static>, params: ParamListHandle) -> PgResult<bool> {
+    if !relation_free(stmt) || !gravity_hosts::ops::srf::recordset::may_complete_inline(stmt, params) {
+        return Ok(false);
+    }
+    stack_depth_core::check_stack_depth()?;
+    let _nested = Nesting::enter(true);
+    if !level_ready() {
+        return Ok(false);
+    }
+    crate::runner::grant_start();
+    let cx = gravity_driver::mem::root::Root::new("GravityShortRows");
+    crate::runner::start_checks(stmt, gravity_program::Cmd::Select, cx.mcx())?;
+    crate::runner::start_gates::plan_gates(stmt, None)?;
+    Ok(true)
+}
+
+fn short_rows(
+    stmt: &'static PlannedStmt<'static>,
+    params: ParamListHandle,
+    env: types_portal::QueryEnvHandle,
+    count: u64,
+    desc: &Rc<types_tuple::TupleDescData<'static>>,
+    dest: &mut DestReceiver<'_>,
+) -> PgResult<Option<u64>> {
+    use gravity_hosts::ops::srf::recordset::{self, Fetch};
+    let _nested = Nesting::enter(true);
+    let _running = Running::enter();
+    let rows = match recordset::fetch(stmt, params, env, count, desc)? {
+        None => return Ok(None),
+        Some(Fetch::Empty) => Vec::new(),
+        Some(Fetch::One(row)) => vec![row], // alloc: Exec
+        Some(Fetch::Few(rows)) => rows,
+    };
+    dest.startup(CmdType::CMD_SELECT as i32, desc)?;
+    let cx = gravity_driver::mem::root::Root::new("GravityShortRows");
+    let mut sink = crate::receivers::DestSink::new(raw::identity_mcx(&cx), desc.clone(), dest);
+    let n = desc.natts as usize;
+    for row in &rows {
+        sink.send_row(&row.values[..n], &row.nulls[..n])?;
+    }
+    drop(sink);
+    crate::runner::check_after_teardown()?;
+    Ok(Some(rows.len() as u64))
+}
+
 /// Execute only SPI's relation-free scalar array expression. All values
 /// belong to the live parameter list or to the receiver's per-call context.
 #[inline(never)]
@@ -989,22 +1055,12 @@ fn try_spi_array(
     dest: &mut DestReceiver<'_>,
 ) -> PgResult<bool> {
     let DestReceiver::SpiScalar { mcx, value } = dest else { return Ok(false) };
-    if value.is_some() || stmt.commandType != CmdType::CMD_SELECT || !stmt.canSetTag
-        || stmt.utilityStmt.is_some() || stmt.hasModifyingCTE || !stmt.rowMarks.is_nil()
-        || !stmt.relationOids.is_nil() || !stmt.permInfos.is_nil()
-        || stmt.subplans.len() != 1 || !stmt.partPruneInfos.is_nil()
-        || stmt.parallelModeNeeded || stmt.dependsOnRole || stmt.transientPlan
-        || xact::IsInParallelMode() || !snapmgr::ActiveSnapshotSet() || reached_later(stmt)
-        || crate::runner::executor_hooks_active() || crate::runner::in_plan_order()
-        || crate::admit::mode() != crate::admit::Mode::Graph
-        || !gravity_expr::nodes::func::standalone_execute_checks()
-    {
+    if value.is_some() || stmt.subplans.len() != 1 || !relation_free(stmt) {
         return Ok(false);
     }
     stack_depth_core::check_stack_depth()?;
     let _nested = Nesting::enter(true);
-    let ready = crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| !b.reporting());
-    if !matches!(ready, Ok(Some(true))) { return Ok(false); }
+    if !level_ready() { return Ok(false); }
 
     // Use the same per-execution checks as a regular start, with the
     // plan walk used for plans that have no compiled program.

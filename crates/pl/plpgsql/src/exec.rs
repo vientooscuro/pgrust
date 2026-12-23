@@ -5162,7 +5162,12 @@ impl<'a> Estate<'a> {
         let params = self.setup_param_list_under_spi(query, &paramnos, &argtypes, false)?;
         spi_frame!(frame, &query.query, query.parse_mode);
         let _live = LiveSpiExpr::set((self as *mut Estate<'a>).cast(), query);
-        let cursor = SPI_cursor_open_with_paramlist(None, plan, &params, self.readonly_func)?;
+        // A COMMIT in the loop would hold the portal, which takes a started one.
+        let cursor = if self.atomic {
+            spi::SPI_cursor_open_loop(plan, &params, self.readonly_func)?
+        } else {
+            SPI_cursor_open_with_paramlist(None, plan, &params, self.readonly_func)?
+        };
         drop(frame);
 
         let result = self.exec_for_query(label, var, &cursor, body, true);

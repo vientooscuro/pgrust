@@ -31,7 +31,7 @@ pub use execute::{
 };
 pub use cursor::{
     SPI_cursor_close, SPI_cursor_close_portal, SPI_cursor_fetch, SPI_cursor_open,
-    SPI_cursor_open_extended, SPI_cursor_open_with_paramlist, SPI_scroll_cursor_fetch,
+    SPI_cursor_open_extended, SPI_cursor_open_loop, SPI_cursor_open_with_paramlist, SPI_scroll_cursor_fetch,
     SPI_scroll_cursor_move, SpiCursor,
 };
 pub use plan::{
