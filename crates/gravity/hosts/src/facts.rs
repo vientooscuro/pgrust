@@ -268,7 +268,10 @@ impl Facts for RelcacheFacts<'_> {
         let x = matches!(TableAm::of(&r), Some(TableAm::Heap))
             .then(|| bufmgr_seams::relation_get_number_of_blocks_in_fork::call(&r, types_core::ForkNumber::MAIN_FORKNUM).ok())
             .flatten()
-            .map(|pages| u64::from(pages).saturating_mul(types_storage::bufpage::MaxHeapTuplesPerPage as u64));
+            .map(rows_of_pages);
+        if x.is_some() {
+            remember_heap(&r);
+        }
         let _ = r.close(NoLock);
         x
     }
@@ -906,6 +909,45 @@ struct WriteLead {
     indexes: Option<Vec<IndexShape>>,
 }
 
+/// A heap `rel_rows_bound` opened: its file, as this thread's catalog views had it (`seen`).
+#[derive(Clone, Copy)]
+struct KnownHeap {
+    relid: u32,
+    file: types_storage::RelFileLocator,
+    seen: gravity_deps::Opaque,
+}
+
+/// The heaps kept, each in the place its OID names; two that share one take turns, each opened again.
+const KNOWN_HEAPS: usize = 64;
+
+leader_tls::leader_tls! {
+    thread_local! {
+        static HEAPS: [std::cell::Cell<Option<KnownHeap>>; KNOWN_HEAPS] = const { [const { std::cell::Cell::new(None) }; KNOWN_HEAPS] };
+    }
+}
+
+fn rows_of_pages(pages: types_core::BlockNumber) -> u64 {
+    u64::from(pages).saturating_mul(types_storage::bufpage::MaxHeapTuplesPerPage as u64)
+}
+
+/// `r`'s file for `known_rows_bound`. Not a mapped catalog's (its file is the relation map's) nor a temporary table's (its
+/// size is its session's to ask).
+fn remember_heap(r: &types_rel::RelationData<'_>) {
+    if r.rd_backend == types_core::INVALID_PROC_NUMBER && r.rd_rel.relfilenode != 0 {
+        let relid = r.rd_id;
+        HEAPS.with(|h| h[relid as usize % KNOWN_HEAPS].set(Some(KnownHeap { relid, file: r.rd_locator.get(), seen: gravity_deps::Opaque::now() })));
+    }
+}
+
+/// `Facts::rel_rows_bound` of a heap this thread asked before, without opening it: its file is the one it had while no
+/// invalidation reached this thread since (a TRUNCATE, a rewrite or a move sends the relation's, this transaction's own at
+/// its command's end), and the file's size is the process's (md's cache, moved by whoever extends or truncates it).
+/// `None`: ask the relation.
+pub fn known_rows_bound(relid: u32) -> Option<u64> {
+    let k = HEAPS.with(|h| h[relid as usize % KNOWN_HEAPS].get()).filter(|k| k.relid == relid && k.file.dbOid == init_small::globals::MyDatabaseId() && k.seen == gravity_deps::Opaque::now())?;
+    smgr_seams::smgr_known_nblocks::call(k.file, types_core::ForkNumber::MAIN_FORKNUM).map(rows_of_pages)
+}
+
 leader_tls::leader_tls! {
     thread_local! {
         /// The last `heap_twin` lead (D3615 (a)).
@@ -1308,5 +1350,47 @@ mod tests {
         assert!((top_share(0.0, &[], 50.0, 1000, 0).unwrap() - 0.02).abs() < 1e-9);
         assert!(top_share(0.0, &[], -0.5, 1000, 0).unwrap() < 0.01);
         assert!(top_share(0.0, &[], 0.0, 1000, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod known_heap_tests {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    use super::*;
+
+    /// The size of file 7001's main fork, as md keeps it (0: unknown).
+    static PAGES: AtomicU32 = AtomicU32::new(3);
+
+    fn known(relid: u32, file: u32) {
+        let file = types_storage::RelFileLocator::new(1663, init_small::globals::MyDatabaseId(), file);
+        HEAPS.with(|h| h[relid as usize % KNOWN_HEAPS].set(Some(KnownHeap { relid, file, seen: gravity_deps::Opaque::now() })));
+    }
+
+    /// A heap's bound follows its file's size without the relation, and is unknown once anything reached this thread that
+    /// may have given the relation another file, for another relation, in another database and for a file nobody measured.
+    #[test]
+    fn a_known_heaps_bound_is_its_files_size_until_its_file_may_have_changed() {
+        smgr_seams::smgr_known_nblocks::set(|f, _| (f.relNumber == 7001).then(|| PAGES.load(Relaxed)).filter(|&n| n != 0));
+        assert_eq!(known_rows_bound(500), None, "never asked");
+        known(500, 7001);
+        assert_eq!(known_rows_bound(500), Some(rows_of_pages(3)));
+        PAGES.store(9, Relaxed);
+        assert_eq!(known_rows_bound(500), Some(rows_of_pages(9)), "another backend extended the file");
+        PAGES.store(0, Relaxed);
+        assert_eq!(known_rows_bound(500), None, "nobody knows the size");
+        PAGES.store(9, Relaxed);
+        assert_eq!(known_rows_bound(500 + KNOWN_HEAPS as u32), None, "the relation of the same place");
+        l2cache::note_local_inval();
+        assert_eq!(known_rows_bound(500), None, "an invalidation: the relation may have another file");
+        known(500, 7001);
+        l2cache::note_own_invals();
+        assert_eq!(known_rows_bound(500), None, "this transaction's own DDL");
+        known(500, 7001);
+        let db = init_small::globals::MyDatabaseId();
+        init_small::globals::SetMyDatabaseId(db + 1);
+        assert_eq!(known_rows_bound(500), None, "the thread's next session, in another database");
+        init_small::globals::SetMyDatabaseId(db);
+        assert!(known_rows_bound(500).is_some());
     }
 }

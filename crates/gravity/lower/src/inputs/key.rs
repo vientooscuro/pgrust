@@ -912,7 +912,11 @@ pub fn rel_decide(relid: u32, rows: u64, decide: Decide, args: [u64; 4]) -> u64 
 
 /// What relation guard `g` decides on its relation's pages now (`None`: no bound, the relation is gone or not a heap).
 fn rel_outcome(g: &EstGuard, facts: &dyn Facts) -> Option<u64> {
-    facts.rel_rows_bound(g.at as u32).map(|rows| (g.decide)(rows, &g.args))
+    rel_outcome_of(g, facts.rel_rows_bound(g.at as u32))
+}
+
+fn rel_outcome_of(g: &EstGuard, bound: Option<u64>) -> Option<u64> {
+    bound.map(|rows| (g.decide)(rows, &g.args))
 }
 
 /// Whether `guards` holds a relation guard (`rel_decide`): each serve of its program decides it again (`rels_hold`).
@@ -923,7 +927,12 @@ pub fn has_rels(guards: &[EstGuard]) -> bool {
 /// Whether every relation guard of `guards` decides as it did on its relation's pages now (one page count each; true
 /// without one): a front hit's and a plan memo serve's check (the estimate guards are the front key's, the plan's).
 pub fn rels_hold(guards: &[EstGuard], facts: &dyn Facts) -> bool {
-    guards.iter().filter(|g| g.lit == REL).all(|g| rel_outcome(g, facts) == Some(g.want))
+    rels_hold_by(guards, |relid| facts.rel_rows_bound(relid))
+}
+
+/// `rels_hold` with each relation's bound (`Facts::rel_rows_bound`) from `bound`.
+pub fn rels_hold_by(guards: &[EstGuard], mut bound: impl FnMut(u32) -> Option<u64>) -> bool {
+    guards.iter().filter(|g| g.lit == REL).all(|g| rel_outcome_of(g, bound(g.at as u32)) == Some(g.want))
 }
 
 /// Names each literal guard of `guards` by its literal's first position among `nodes`, the admitted graph's key walk

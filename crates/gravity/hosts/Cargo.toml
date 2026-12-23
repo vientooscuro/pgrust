@@ -155,6 +155,7 @@ regex_spencer = { path = "../../_support/types/regex", package = "regex" }
 procarray_seams = { path = "../../backend/storage/ipc/procarray_seams" }
 # D4246: a claim runs under its leader's TransactionXmin
 procarray = { path = "../../backend/storage/ipc/procarray" }
+smgr_seams = { path = "../../backend/storage/smgr/smgr_seams" }
 
 [dev-dependencies]
 # D4487: the tests read an open part's fault log (OpenPart::faults), kept only under this feature
@@ -181,7 +182,6 @@ test_boot = { path = "../../_support/test_boot" }
 seam_core = { path = "../../_support/seam_core" }
 rls_seams = { path = "../../backend/utils/misc/rls_seams" }
 genam_seams = { path = "../../backend/access/index/genam_seams" }
-smgr_seams = { path = "../../backend/storage/smgr/smgr_seams" }
 xloginsert_seams = { path = "../../backend/access/transam/xloginsert_seams" }
 predicate_seams = { path = "../../backend/storage/lmgr/predicate_seams" }
 pruneheap_seams = { path = "../../backend/access/heap/pruneheap_seams" }

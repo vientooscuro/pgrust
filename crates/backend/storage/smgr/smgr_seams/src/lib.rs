@@ -1,6 +1,6 @@
 use types_core::{BlockNumber, ForkNumber};
 use types_error::PgResult;
-use types_storage::{RelFileLocatorBackend, WriteChunk};
+use types_storage::{RelFileLocator, RelFileLocatorBackend, WriteChunk};
 
 seam_core::seam!(
     pub fn smgr_release_rel_locator(rlocator: RelFileLocatorBackend) -> PgResult<()>
@@ -28,6 +28,12 @@ seam_core::seam!(
 seam_core::seam!(
     // smgrnblocks_cached (smgr.c): recovery-gated cache read.
     pub fn smgr_nblocks_cached(rlocator: RelFileLocatorBackend, forknum: ForkNumber) -> BlockNumber
+);
+
+seam_core::seam!(
+    // The process's kept size of a permanent relation's fork (md nblocks_cache), what smgrnblocks answers from; None
+    // when no backend measured it since a change of unknown size. Opens nothing.
+    pub fn smgr_known_nblocks(rlocator: RelFileLocator, forknum: ForkNumber) -> Option<BlockNumber>
 );
 
 seam_core::seam!(

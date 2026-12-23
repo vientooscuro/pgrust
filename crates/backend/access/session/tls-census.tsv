@@ -1474,6 +1474,7 @@ gravity/fn/tests/hostcall.rs	ALLOCS	non-session
 gravity/fn/tests/result_life_scribble.rs	KEPT	non-session
 gravity/fn/tests/window_alloc.rs	ALLOCS	non-session
 gravity/hosts/src/facts.rs	FUNCS	non-session
+gravity/hosts/src/facts.rs	HEAPS	non-session	the files of heaps asked for their pages, keyed by the thread's view count and the database
 gravity/hosts/src/facts.rs	LEAD	non-session
 gravity/hosts/src/facts.rs	WLEAD	non-session
 gravity/hosts/src/lib.rs	PENDING	non-session
@@ -1521,6 +1522,7 @@ gravity/kernels/src/dict/strategies/percode.rs	PINS	non-session
 gravity/kernels/src/ops/agg/trans/entries/raw.rs	CANON	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	BIG	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	CMP_ERR	non-session
+gravity/kernels/src/ops/sort/rowsort.rs	HEAPS	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	HEAPS_SWEPT	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	SAVED	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	STASH	non-session

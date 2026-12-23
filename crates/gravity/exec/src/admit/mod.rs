@@ -1720,13 +1720,15 @@ fn shared_find(sk: u128, graph: &PipelineGraph<'_>, facts: &RelcacheFacts) -> Op
 }
 
 /// PS1-21 / PS1-26 step 1b: whether `guards`' relation guards (lower key.rs `rel_decide`) decide as they did on their
-/// relations' pages now: one page count each, and no context made for guards without one.
+/// relations' pages now: one page count each. A relation is opened, and a context made for it, only when this thread does
+/// not know its file or no backend its size (hosts `known_rows_bound`).
 pub(crate) fn rels_hold(guards: &[gravity_lower::inputs::key::EstGuard]) -> bool {
-    if !gravity_lower::inputs::key::has_rels(guards) {
-        return true;
-    }
-    let ctx = gravity_driver::mem::root::Root::new("GravityRelGuards");
-    gravity_lower::inputs::key::rels_hold(guards, &RelcacheFacts::new(ctx.mcx()))
+    gravity_lower::inputs::key::rels_hold_by(guards, |relid| {
+        gravity_hosts::facts::known_rows_bound(relid).or_else(|| {
+            let ctx = gravity_driver::mem::root::Root::new("GravityRelGuards");
+            gravity_decompose::Facts::rel_rows_bound(&RelcacheFacts::new(ctx.mcx()), relid)
+        })
+    })
 }
 
 /// What a `bind` binds: a program with its template, its recipes and this backend's host state for one filed without it.

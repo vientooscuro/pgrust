@@ -909,6 +909,7 @@ pub fn init_seams() {
     });
     smgr_seams::smgr_cached_nblocks::set(smgr_cached_nblocks_raw);
     smgr_seams::smgr_nblocks_cached::set(smgrnblocks_cached);
+    smgr_seams::smgr_known_nblocks::set(md::nblocks_cache::lookup);
     smgr_seams::smgr_set_cached_nblocks::set(smgr_set_cached_nblocks);
     smgr_seams::smgr_nblocks_cache_purge_db::set(md::nblocks_cache::purge_db);
     smgr_seams::smgr_nblocks_cache_clear::set(md::nblocks_cache::clear);
