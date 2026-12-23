@@ -388,6 +388,18 @@ fn case_lines(case: &str, relid: u32, qual: impl for<'m> FnOnce(Mcx<'m>) -> Node
     out
 }
 
+/// The pin is aarch64's: its costs are fused (fma_sites.rs). A host that rounds each product may differ in the last digits.
+fn same_costs(got: &str, want: &str) -> bool {
+    let close = |(g, w): (&str, &str)| {
+        let cost = |t: &str| t.trim_end_matches(';').parse::<f64>().ok();
+        g == w || cost(g).zip(cost(w)).is_some_and(|(g, w)| (g - w).abs() <= 1e-14 * w.abs())
+    };
+    got == want
+        || !cfg!(target_arch = "aarch64")
+            && got.split(' ').count() == want.split(' ').count()
+            && got.split(' ').zip(want.split(' ')).all(close)
+}
+
 /// Captured from e59aa10685f (planner tests built with the check-test profile on aarch64).
 const GOLDEN: &[&str] = &[
     "a = 42: index 16431 rows 1.0 startup 0.2925 total 8.31 indextotal 4.300000000000001 indexsel 1e-5 pathtype 341; am(1.0) 0.2925 4.300000000000001 1e-5 0.9700000286102295 1.0; am(25.0) 0.2925 4.14 1e-5 0.9700000286102295 1.0",
@@ -458,7 +470,7 @@ fn btcostestimate_outputs_are_pinned() {
             op(m, INT4_LT_OP, INT4LT_PROC, 16, a_plus_b(m), int4(m, 52_000)),
         )
     }));
-    if got != GOLDEN {
+    if got.len() != GOLDEN.len() || !got.iter().zip(GOLDEN).all(|(g, w)| same_costs(g, w)) {
         panic!(
             "btcostestimate outputs moved off the pin (captured from e59aa10685f); actual:\n{}",
             got.iter().map(|l| format!("    {l:?},")).collect::<Vec<_>>().join("\n")
