@@ -53,6 +53,8 @@ pub struct ExplainState<'mcx> {
     pub memory: bool,
     pub settings: bool,
     pub generic: bool,
+    /// A rule rewrote the statement into several queries, this one of them.
+    pub several: bool,
     /// pgrust-only EXPLAIN (ENGINE) (single-executor Phase 0.2): annotate
     /// each node with the engine that owns it (lane / spine / fused-arm /
     /// runtime) and the lane RefuseReason for spine nodes. Requires ANALYZE
@@ -111,6 +113,7 @@ pub fn NewExplainState(mcx: Mcx<'_>) -> PgResult<ExplainState<'_>> {
         memory: false,
         settings: false,
         generic: false,
+        several: false,
         engine: false,
         serialize: EXPLAIN_SERIALIZE_NONE,
         format: EXPLAIN_FORMAT_TEXT,

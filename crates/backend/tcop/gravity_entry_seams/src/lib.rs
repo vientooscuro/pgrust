@@ -38,9 +38,16 @@ seam_core::seam!(
     pub fn admit_nested<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<BindOutcome>
 );
 
-/// Whether Gravity admits `pstmt` as it stands. A refusal is the answer no, with or without a plan to try instead.
-pub fn admits<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<bool> {
-    match admit_nested::call(cplan, pstmt, params) {
+seam_core::seam!(
+    /// `admit_nested` of the client's own statement: its reader takes every row, where a nested one's may count them.
+    pub fn admit_whole<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<BindOutcome>
+);
+
+/// Whether Gravity admits `pstmt` as it stands, a statement of a function's (`nested`) or the client's own. A refusal is the
+/// answer no, with or without a plan to try instead.
+pub fn admits<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle, nested: bool) -> PgResult<bool> {
+    let answer = if nested { admit_nested::call(cplan, pstmt, params) } else { admit_whole::call(cplan, pstmt, params) };
+    match answer {
         Ok(BindOutcome::Bound(admitted)) => Ok(admitted),
         Ok(BindOutcome::Alternative { .. }) => Ok(false),
         Err(e) if e.message().starts_with("gravity: refused (") => Ok(false),

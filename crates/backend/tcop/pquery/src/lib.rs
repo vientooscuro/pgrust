@@ -264,17 +264,19 @@ pub fn start_write(plan: &PlannedStmt<'_>, query_desc: QueryDescHandle, eflags: 
     Ok(None)
 }
 
-/// The cheapest plan of `source`'s statement Gravity admits, pinned for the caller; `refused` the plan it did not.
+/// The cheapest plan of `source`'s statement Gravity admits, pinned for the caller; `refused` the plan it did not,
+/// `nested`: a function's statement.
 pub fn admitted_plan(
     source: plancache::CachedPlanSourceHandle,
     params: ParamListHandle,
     query_env: QueryEnvHandle,
     refused: CachedPlanHandle,
+    nested: bool,
 ) -> PgResult<Option<CachedPlanHandle>> {
-    if !gravity_entry_seams::admit_nested::is_installed() {
+    if !gravity_entry_seams::admit_whole::is_installed() {
         return Ok(None);
     }
-    plancache::GetAdmittedPlan(source, params, query_env, refused, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params))
+    plancache::GetAdmittedPlan(source, params, query_env, refused, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, nested))
 }
 
 /// A plan found for a refused write: its pin, and the plan source made for the search, released on every road.
@@ -302,7 +304,8 @@ impl Replanned {
 }
 
 /// EXPLAIN's: the plan the write planned as `plan` (of cached plan `cplan`, or of `query`) runs under when Gravity refuses
-/// that one; `None` when it runs as planned, or, with a WARNING, when no plan of it is admitted.
+/// that one; `None` when it runs as planned, or, with a WARNING, when no plan of it is admitted or a
+/// rule made it one of several statements (not `lone`), which `run_replanned` plans no other way.
 pub fn plan_run_instead<'s>(
     plan: &'s PlannedStmt<'s>,
     cplan: CachedPlanHandle,
@@ -310,13 +313,14 @@ pub fn plan_run_instead<'s>(
     source_text: &str,
     params: ParamListHandle,
     query_env: QueryEnvHandle,
+    lone: bool,
 ) -> PgResult<Option<Replanned>> {
-    let write = plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE;
-    if !write || !gravity_entry_seams::admit_nested::is_installed() {
+    let write = plan.utilityStmt.is_none() && (plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE);
+    if !write || !gravity_entry_seams::admit_whole::is_installed() {
         return Ok(None);
     }
     use gravity_entry_seams::BindOutcome;
-    let refusal = match gravity_entry_seams::admit_nested::call(cplan, plan, params) {
+    let refusal = match gravity_entry_seams::admit_whole::call(cplan, plan, params) {
         Ok(BindOutcome::Bound(_)) => return Ok(None),
         Ok(BindOutcome::Alternative { error, .. }) => error,
         Err(e) if e.message().starts_with("gravity: refused (") => e,
@@ -324,7 +328,7 @@ pub fn plan_run_instead<'s>(
     };
     // the plan shown is one the statement does not run under
     let warn = || ereport(WARNING).errmsg(format!("the statement will fail: {}", refusal.message())).finish(loc("plan_run_instead"));
-    if !plancache::replannable_write(plan) {
+    if !lone || !plancache::replannable_write(plan) {
         warn()?;
         return Ok(None);
     }
@@ -341,7 +345,7 @@ pub fn plan_run_instead<'s>(
             source
         }
     };
-    held.0 = admitted_plan(source, params, query_env, cplan)?;
+    held.0 = admitted_plan(source, params, query_env, cplan, false)?;
     if held.0.is_none() {
         warn()?;
         return Ok(None);
@@ -375,7 +379,7 @@ fn run_replanned(
     } else {
         return Err(error);
     };
-    let Some(new) = admitted_plan(source, params, query_env, cplan)? else { return Err(error) };
+    let Some(new) = admitted_plan(source, params, query_env, cplan, false)? else { return Err(error) };
     held.0 = Some(new);
     let Some(stmt) = held.stmt() else { return Err(error) };
     if execmain_seams::note_cplan_for_query_desc::is_installed() {

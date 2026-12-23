@@ -62,7 +62,8 @@ pub fn init_seams() {
     es::short_rows_ready::set(short_rows_ready);
     es::short_rows::set(short_rows);
     gravity_entry_seams::start_bound::set(start_bound);
-    gravity_entry_seams::admit_nested::set(admit_nested);
+    gravity_entry_seams::admit_nested::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, true));
+    gravity_entry_seams::admit_whole::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, false));
     es::executor_run::set(executor_run);
     es::executor_finish::set(executor_finish);
     es::executor_finish_and_park::set(executor_finish_and_park);
@@ -958,7 +959,8 @@ fn start_bound(h: QueryDescHandle, eflags: i32) -> PgResult<gravity_entry_seams:
 /// The statement replay's admission of a SQL-language body's statement (`gravity_entry_seams::admit_nested`): what
 /// `start_ours` admits for a plain nested start (the nested mark, a level, the plan key's recording rule), dropped
 /// once admitted. No snapshot, serve or grant is taken and nothing is evaluated; the process-wide tiers keep the program.
-fn admit_nested(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamListHandle) -> PgResult<gravity_entry_seams::BindOutcome> {
+/// `nested` false: the client's own statement's (`admit_whole`), without the nested mark, so its reader counts no rows.
+fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamListHandle, nested: bool) -> PgResult<gravity_entry_seams::BindOutcome> {
     use gravity_entry_seams::BindOutcome;
     if crate::runner::executor_hooks_active() || crate::runner::in_plan_order() {
         return Ok(BindOutcome::Bound(false));
@@ -967,7 +969,7 @@ fn admit_nested(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamL
     if refusal(pstmt.commandType, 0, true, false).is_some() || !matches!(current_of::cursor(pstmt), current_of::Cursor::Plain) {
         return Ok(BindOutcome::Bound(false));
     }
-    let _nested = Nesting::enter(true);
+    let _nested = nested.then(|| Nesting::enter(true));
     let got = crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
         let stack0 = stack_depth_core::exceeded_count();
         let admitted = match keyed::key_of(cplan, pstmt).is_some() {

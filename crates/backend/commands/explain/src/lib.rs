@@ -99,6 +99,7 @@ pub fn ExplainQuery<'mcx>(
         }
     } else {
         let last = rewritten.len() - 1;
+        es.several = last > 0;
         for (i, q) in rewritten.into_iter().enumerate() {
             ExplainOneQuery(mcx, q, CURSOR_OPT_PARALLEL_OK, None, &mut es, query_string, params, query_env)?;
             if i != last {
@@ -184,7 +185,8 @@ pub fn standard_ExplainOneQuery<'mcx>(
     // the planner consumes the query; a write may be planned once more below, unless a function folded by the planner
     // moved a setting (the role, search_path) in between
     let settings = guc::store::plan_settings_generation();
-    let again = match query.commandType != CmdType::CMD_SELECT || query.hasModifyingCTE {
+    // (GENERIC_PLAN's has no values to run with)
+    let again = match !es.generic && (query.commandType != CmdType::CMD_SELECT || query.hasModifyingCTE) {
         true => Some(copyfuncs::copy_query(mcx, &query)?),
         false => None,
     };
@@ -193,7 +195,7 @@ pub fn standard_ExplainOneQuery<'mcx>(
     let plan: &'mcx PlannedStmt<'mcx> = mcx::alloc_leak_in(mcx, plan)?;
     // a write Gravity refuses under this plan runs under another one (pquery `run_replanned`): that is the plan to show
     let instead = match &again {
-        Some(query) if settings == guc::store::plan_settings_generation() => pquery::plan_run_instead(plan, CachedPlanHandle::NULL, Some(query), query_string, params, query_env)?,
+        Some(query) if settings == guc::store::plan_settings_generation() => pquery::plan_run_instead(plan, CachedPlanHandle::NULL, Some(query), query_string, params, query_env, !es.several)?,
         _ => None,
     };
     let planduration = planstart.elapsed();
