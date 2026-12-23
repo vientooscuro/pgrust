@@ -256,8 +256,8 @@ mod tests {
 
     /// A breaker source fed by a projection pipeline over a constant source (the producer's last op decides `before`).
     fn graph_over_breaker(a: ArenaRef, m: Mcx<'static>, ops: Vec<Op<'static>>) -> PipelineGraph<'static> {
-        let producer = pipe(a, Source::Const, vec![Op::Project(tlist(m, &[var(m, 1)]))]);
-        graph(a, vec![producer, pipe(a, Source::Breaker { slot: 0 }, ops)])
+        let producer = pipe(a, Source::Const, vec![Op::Project(tlist(m, &[var(m, 1)]))]); // alloc: Cold
+        graph(a, vec![producer, pipe(a, Source::Breaker { slot: 0 }, ops)]) // alloc: Cold
     }
 
     #[test]
@@ -266,46 +266,46 @@ mod tests {
         let tl = tlist(m, &[worthy(m)]);
         let at = |g: &PipelineGraph<'static>, k: usize, j: usize| root_island(g, k, j, tl.nth(0));
         // a projection before a constant LIMIT, through projections and LEFT nested loops (a breaker source: the rule)
-        let g = graph_over_breaker(a, m, vec![Op::Project(tl), limit(10, None)]);
+        let g = graph_over_breaker(a, m, vec![Op::Project(tl), limit(10, None)]); // alloc: Cold
         assert!(at(&g, 1, 0), "Project, Limit 10");
-        let g = graph_over_breaker(a, m, vec![Op::Project(tl), Op::Project(tlist(m, &[var(m, 1)])), limit(200, Some(56))]);
+        let g = graph_over_breaker(a, m, vec![Op::Project(tl), Op::Project(tlist(m, &[var(m, 1)])), limit(200, Some(56))]); // alloc: Cold
         assert!(at(&g, 1, 0), "Project, Project, Limit 200 OFFSET 56: 256 rows");
-        let g = graph_over_breaker(a, m, vec![Op::Project(tl), limit(200, Some(57))]);
+        let g = graph_over_breaker(a, m, vec![Op::Project(tl), limit(200, Some(57))]); // alloc: Cold
         assert!(!at(&g, 1, 0), "257 rows");
-        let g = graph_over_breaker(a, m, vec![Op::Project(tl), Op::Filter(int4(m, 1)), limit(10, None)]);
+        let g = graph_over_breaker(a, m, vec![Op::Project(tl), Op::Filter(int4(m, 1)), limit(10, None)]); // alloc: Cold
         assert!(!at(&g, 1, 0), "a filter between the projection and the LIMIT");
         let ties = Some(gravity_decompose::ops::TieDesc { keys: gravity_program::ArenaVec::new_in(a), colls: gravity_program::ArenaVec::new_in(a), rows: gravity_program::ArenaVec::new_in(a), over: 0 });
-        let g = graph_over_breaker(a, m, vec![Op::Project(tl), Op::Limit { count: Bound::Const(10), offset: Bound::All, ties }]);
+        let g = graph_over_breaker(a, m, vec![Op::Project(tl), Op::Limit { count: Bound::Const(10), offset: Bound::All, ties }]); // alloc: Cold
         assert!(!at(&g, 1, 0), "WITH TIES");
-        let g = graph_over_breaker(a, m, vec![Op::Project(tl), Op::Limit { count: Bound::Expr(int4(m, 10)), offset: Bound::All, ties: None }]);
+        let g = graph_over_breaker(a, m, vec![Op::Project(tl), Op::Limit { count: Bound::Expr(int4(m, 10)), offset: Bound::All, ties: None }]); // alloc: Cold
         assert!(!at(&g, 1, 0), "a parametrized LIMIT");
-        let g = graph_over_breaker(a, m, vec![Op::Project(tl)]);
+        let g = graph_over_breaker(a, m, vec![Op::Project(tl)]); // alloc: Cold
         assert!(!at(&g, 1, 0), "no LIMIT over a breaker that is no top-k");
-        let g = graph_over_breaker(a, m, vec![Op::Project(tl), limit(10, None)]);
+        let g = graph_over_breaker(a, m, vec![Op::Project(tl), limit(10, None)]); // alloc: Cold
         assert!(!at(&g, 1, 1), "the LIMIT is no projection");
         // a rerun member
-        let mut g = graph_over_breaker(a, m, vec![Op::Project(tl), limit(10, None)]);
+        let mut g = graph_over_breaker(a, m, vec![Op::Project(tl), limit(10, None)]); // alloc: Cold
         let mut pipes = gravity_program::ArenaVec::new_in(a);
         pipes.push(1u16);
         g.reruns.push(gravity_decompose::graph::Rerun { node_id: 1, plan_id: 1, pipelines: pipes, slots: [0; 4] });
         assert!(!at(&g, 1, 0), "a rerun member");
         // a range source: its own, or any pipeline's of the program (the island keeps them all on the leader)
-        let g = graph(a, vec![pipe(a, range(a), vec![Op::Project(tl), limit(10, None)])]);
+        let g = graph(a, vec![pipe(a, range(a), vec![Op::Project(tl), limit(10, None)])]); // alloc: Cold
         assert!(!at(&g, 0, 0), "a range source");
-        let mut g = graph_over_breaker(a, m, vec![Op::Project(tl), limit(10, None)]);
-        g.pipelines.push(pipe(a, range(a), vec![]));
+        let mut g = graph_over_breaker(a, m, vec![Op::Project(tl), limit(10, None)]); // alloc: Cold
+        g.pipelines.push(pipe(a, range(a), vec![])); // alloc: Cold
         assert!(!at(&g, 1, 0), "another pipeline's range source");
         // a constant source and a small VALUES list, whatever follows; a long list does not
-        let g = graph(a, vec![pipe(a, Source::Const, vec![Op::Project(tl)])]);
+        let g = graph(a, vec![pipe(a, Source::Const, vec![Op::Project(tl)])]); // alloc: Cold
         assert!(at(&g, 0, 0), "a constant source");
-        let rows = |n: usize| -> &'static NodeList<'static> { mcx::alloc_leak_in(m, NodeList::from_slice(m, &vec![tlist(m, &[int4(m, 1)]).nth(0); n]).unwrap()).unwrap() };
-        let g = graph(a, vec![pipe(a, Source::Values { scanrelid: 1, lists: rows(3) }, vec![Op::Filter(int4(m, 1)), Op::Project(tl)])]);
+        let rows = |n: usize| -> &'static NodeList<'static> { mcx::alloc_leak_in(m, NodeList::from_slice(m, &vec![tlist(m, &[int4(m, 1)]).nth(0); n]).unwrap()).unwrap() }; // alloc: Cold
+        let g = graph(a, vec![pipe(a, Source::Values { scanrelid: 1, lists: rows(3) }, vec![Op::Filter(int4(m, 1)), Op::Project(tl)])]); // alloc: Cold
         assert!(at(&g, 0, 1), "three VALUES rows");
-        let g = graph(a, vec![pipe(a, Source::Values { scanrelid: 1, lists: rows(300) }, vec![Op::Project(tl)])]);
+        let g = graph(a, vec![pipe(a, Source::Values { scanrelid: 1, lists: rows(300) }, vec![Op::Project(tl)])]); // alloc: Cold
         assert!(!at(&g, 0, 0), "300 VALUES rows");
         // the lever
         set_project_island(false);
-        let g = graph(a, vec![pipe(a, Source::Const, vec![Op::Project(tl)])]);
+        let g = graph(a, vec![pipe(a, Source::Const, vec![Op::Project(tl)])]); // alloc: Cold
         assert!(!at(&g, 0, 0) && !any(&g) && few_mask(&g, 0) == 0, "off");
         set_project_island(true);
         assert!(any(&g) && few_mask(&g, 0) == 1, "on again");

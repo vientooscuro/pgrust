@@ -1452,3 +1452,36 @@ fn a_folded_user_function_is_noted_for_the_plan() {
     crate::classify::note_folds(op_expr(mcx, 551, F_INT4PL, 23, &[user(F_USER_IMMUTABLE), one])).unwrap();
     assert!(mark());
 }
+
+// The statement replay asks no user-made function: a call of one stays a call, in the plan and in an estimate alike, and
+// the plan is counted as one no session would build.
+#[test]
+fn a_barred_user_function_is_left_uncomputed_and_counted() {
+    let ctx = cx();
+    let mcx = ctx.mcx();
+    let one = int4_const(mcx, Some(1));
+    let barred = fmgr_core::UserCallsBarred::enter();
+    let count = |f: &dyn Fn()| {
+        let before = fmgr_core::withheld_folds();
+        f();
+        fmgr_core::withheld_folds() != before
+    };
+    let call = func_expr(mcx, F_USER_IMMUTABLE, &[one]);
+    assert!(count(&|| assert!(crate::eval_const_expressions(mcx, call).unwrap().as_func_expr().is_some())));
+    assert!(count(&|| {
+        let stable = func_expr(mcx, F_USER_STABLE, &[one]);
+        assert!(crate::fold::estimate_expression_value(mcx, stable).unwrap().as_func_expr().is_some());
+    }));
+    assert!(count(&|| assert!(!crate::classify::planner_may_evaluate(op_expr(mcx, 551, F_INT4PL, 23, &[call, one])).unwrap())));
+    assert!(!count(&|| {
+        assert!(crate::classify::planner_may_evaluate(op_expr(mcx, 551, F_INT4PL, 23, &[one, one])).unwrap());
+        // It would not have run: an argument is no constant, or the plan cannot hold a stable function's answer.
+        let var = Node::mk_var(mcx, 1, 1, 23, -1, 0, 0).unwrap();
+        crate::eval_const_expressions(mcx, func_expr(mcx, F_USER_IMMUTABLE, &[var])).unwrap();
+        crate::eval_const_expressions(mcx, func_expr(mcx, F_USER_STABLE, &[one])).unwrap();
+    }));
+    assert!(!fmgr_core::replace_user_fold(false), "nothing was folded");
+    drop(barred);
+    assert!(crate::eval_const_expressions(mcx, call).unwrap().as_const().is_some());
+    fmgr_core::replace_user_fold(false);
+}

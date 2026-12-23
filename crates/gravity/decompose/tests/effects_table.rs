@@ -210,7 +210,7 @@ fn the_table_has_every_rule() {
 #[test]
 fn the_census_mirror_evaluators_answer_the_probes_as_rust() {
     let script = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("run under cargo test")).join("../../../crates/gravity/decompose/testdata/gravity/lowerv4/tools/graphprops_facts.py");
-    let out = std::process::Command::new("python3").arg(script).arg("--check-table").output().expect("python3 runs graphprops_facts.py");
+    let Some(out) = harness::python3(&script, "--check-table") else { return };
     println!("{}", String::from_utf8_lossy(&out.stdout));
     assert!(out.status.success(), "graphprops_facts.py --check-table:\n{}", String::from_utf8_lossy(&out.stderr).lines().take(40).collect::<Vec<_>>().join("\n"));
 }

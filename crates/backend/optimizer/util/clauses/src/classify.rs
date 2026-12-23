@@ -149,6 +149,20 @@ pub fn contain_mutable_functions(clause: Node<'_>) -> PgResult<bool> {
     ContainMutable.visit(clause)
 }
 
+struct Barred;
+
+impl<'mcx> NodeWalker<'mcx> for Barred {
+    fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
+        Ok(check_functions_in_node(node, &mut |f| Ok(!fmgr_core::planner_may_call(f)))?
+            || expression_tree_walker(node, self)?)
+    }
+}
+
+/// `fmgr_core::planner_may_call` for every function of an expression that is evaluated whole.
+pub(crate) fn planner_may_evaluate(clause: Node<'_>) -> PgResult<bool> {
+    Barred.visit(clause).map(|barred| !barred)
+}
+
 struct NoteFolds;
 
 impl<'mcx> NodeWalker<'mcx> for NoteFolds {
