@@ -390,7 +390,9 @@ impl<'g> Gx<'g, '_> {
         let pb = &self.pipelines()[b];
         let (last, body) = pb.ops.split_last()?;
         let reads = crate::rerun::union_arms::target_feeds(self, b, w).is_some();
-        let built = matches!(last, Op::Join(JoinDesc::Build { .. })) && body.iter().skip(1).all(|o| matches!(o, Op::Filter(_) | Op::Project(_)));
+        // an UPDATE's or DELETE's INNER probes in the build, as `drained_build_target`'s
+        let one = |o: &Op<'_>| dml && matches!(o, Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER, catalog: false, .. })) && self.drains_placed();
+        let built = matches!(last, Op::Join(JoinDesc::Build { .. })) && body.iter().skip(1).all(|o| matches!(o, Op::Filter(_) | Op::Project(_)) || one(o));
         let k = self.life_of(d, m)?.0 as usize;
         let (probe, before) = self.pipelines()[k].ops.split_last()?;
         let entry = copy_entry(self, k);

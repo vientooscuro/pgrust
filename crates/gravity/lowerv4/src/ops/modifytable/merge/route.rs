@@ -228,7 +228,7 @@ fn joined_union(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Option<usize> {
     let ps = gx.pipelines();
     let pre = || ps[k].ops.iter().take_while(|o| !matches!(o, Op::Write(_)));
     let fed = drained(gx, k);
-    let plain = |o: &Op<'_>| crate::graph::is_arm(o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Join(JoinDesc::Probe { .. })) && (!matches!(o, Op::Join(_)) || crate::rerun::epq::marks::write_joins(o));
+    let plain = |o: &Op<'_>| crate::graph::is_arm(o) || crate::ops::modifytable::update_built::left_built(gx, k, w, o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Join(JoinDesc::Probe { .. })) && (!matches!(o, Op::Join(_)) || crate::rerun::epq::marks::write_joins(o));
     let under = if fed { crate::ops::hashjoin::drain::lower::outer_fed(gx, k, w).filter(|_| gx.drains_placed()) } else { None };
     if !pre().skip(usize::from(fed)).all(plain) || fed && under.is_none() {
         return None;
@@ -517,6 +517,17 @@ fn moving(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, r: &RouteDesc) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use gravity_abi::breaker::{Breaker, BreakerKind};
+    use gravity_decompose::join::JoinDesc;
+    use gravity_decompose::ops::shared::append::AppendDesc;
+    use gravity_decompose::ops::shared::modifytable::{MergeDesc, Target, TargetKind, WriteDesc};
+    use gravity_decompose::{Am, InsteadOf, MemberSet, NoFacts, Op, PipelineGraph, PipelineNode, Source};
+    use gravity_program::{Arena, ArenaVec, Cmd, End, Pipeline, Reason, SiteDesc, WritePlan};
+    use types_nodes::jointype::JoinType;
+    use types_nodes::list::NodeList;
+
+    use crate::graph::Gx;
+
     /// `super::cells_of` over a test context, its answer copied out.
     fn cells_of(sets: &[Vec<i16>], root: &dyn Fn(i16) -> i16, generated: &[i16], natts: usize) -> Option<Vec<usize>> {
         super::cells_of(sets, root, generated, natts, mcx::MemoryContext::new("test").mcx()).map(|v| v.to_vec())
@@ -549,5 +560,69 @@ mod tests {
         assert_eq!(cells_of(&[vec![2]], &id, &[2], 3), None);
         let none = |_: i16| 0;
         assert_eq!(cells_of(&[vec![1]], &none, &[], 3), None);
+    }
+
+    /// `union_targets` (else `None`) of a write of two relations whose scans settle under a hash build the write's
+    /// pipeline probes: `joins` its probes in order, `true` the one of the targets' build, `false` another relation's;
+    /// `sorted`: its rows a breaker's, not a scan's.
+    fn hashed(merge: bool, joins: &[(JoinType, bool)], sorted: bool) -> Option<Vec<usize>> {
+        let rig = mcx::MemoryContext::new("GravityPlanRig");
+        let arena = Arena::new(1 << 16);
+        let a = arena.handle();
+        let nil: &NodeList<'_> = Box::leak(Box::new(NodeList::nil()));
+        let into = |kind, slot| Pipeline::serial(-1, End::Breaker(Breaker::sized(kind, 4096).in_slot(slot)), Reason::NoDrivingSite);
+        let scan = |rti: u16| Source::Range { site: SiteDesc::none_in(a), am: Am::Heap, scanrelid: rti as _, relid: 16390 + u32::from(rti) };
+        let build = || Op::Join(JoinDesc::Build { keys: nil, decls: ArenaVec::new_in(a), pg_tuple: u32::MAX });
+        let mut g = PipelineGraph::new(a);
+        for rti in [1, 2] {
+            let mut feed = PipelineNode::new(a, 1, scan(rti), into(BreakerKind::Materialize, 0));
+            feed.push(Op::Append(AppendDesc::Feed { slot: 0, ordered: false }));
+            g.pipelines.push(feed);
+        }
+        let mut b = PipelineNode::new(a, 2, Source::Breaker { slot: 0 }, into(BreakerKind::HashBuild, 1));
+        b.push(Op::Append(AppendDesc::Union { slot: 0, children: 2, prune: None }));
+        b.push(build());
+        g.pipelines.push(b);
+        let mut other = PipelineNode::new(a, 3, scan(7), into(BreakerKind::HashBuild, 2));
+        other.push(build());
+        g.pipelines.push(other);
+        let source = if sorted { Source::Breaker { slot: 3 } } else { scan(9) };
+        let mut k = PipelineNode::new(a, 4, source, Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite));
+        for &(jointype, target) in joins {
+            let (slot, inner_node) = if target { (1, 2) } else { (2, 3) };
+            k.push(Op::Join(JoinDesc::Probe { slot, jointype, clauses: nil, keys: nil, qual: nil, unique: false, marks: false, decls: ArenaVec::new_in(a), inner_node, outer_first: false, catalog: false }));
+        }
+        let cmd = if merge { Cmd::Merge } else { Cmd::Update };
+        let mut targets = ArenaVec::new_in(a);
+        for rti in [1u32, 2] {
+            let plan = WritePlan::write(a, cmd, 16390 + rti, &[]);
+            targets.push(Target { rti, relid: 16390 + rti, kind: TargetKind::Heap, site: SiteDesc::none_in(a), plan, indexes: ArenaVec::new_in(a), junk_col: 1, wholerow_col: 0, instead: InsteadOf::NONE, generated: ArenaVec::new_in(a), set: None, returning: None, merge: None, to_root: ArenaVec::new_in(a) });
+        }
+        let merge = merge.then(|| MergeDesc { join_cond: None, actions: ArenaVec::new_in(a), rowid_col: 0, target_cols: ArenaVec::new_in(a), returning_action: false });
+        let (site, plan) = (SiteDesc::none_in(a), WritePlan::write(a, cmd, 16391, &[]));
+        k.push(Op::Write(WriteDesc { cmd, rti: 1, site, plan, set: None, returning: None, on_conflict: None, epq: 0, marks: nil, merge, targets: targets.leak(), tableoid_col: 2, checks: &[], route: None, leaves: &[], leaves_known: false, old_new: Default::default(), mark_descs: &[], copy_arms: &[], members: MemberSet::default(), old_cols: &[] }));
+        g.pipelines.push(k);
+        let gx = Gx { graph: &g, facts: &NoFacts, catalog: &gravity_expr::PgCatalog, over: None, mcx: rig.mcx() };
+        let Some(Op::Write(w)) = g.pipelines[4].ops.last() else { unreachable!() };
+        super::union_targets(&gx, 4, w).map(|f| f.to_vec())
+    }
+
+    /// Several relations hashed together: a MERGE keeps its unmatched source rows (LEFT), a sorted source's too; an UPDATE
+    /// or DELETE probes other builds beside the targets', and never null-extends a target.
+    #[test]
+    fn a_write_of_several_hashed_relations_finds_their_scans() {
+        use JoinType::{JOIN_ANTI as ANTI, JOIN_FULL as FULL, JOIN_INNER as INNER, JOIN_LEFT as LEFT};
+        let feeds = Some(vec![0, 1]);
+        for sorted in [false, true] {
+            assert_eq!(hashed(true, &[(INNER, true)], sorted), feeds);
+            assert_eq!(hashed(true, &[(LEFT, true)], sorted), feeds);
+            assert_eq!(hashed(true, &[(FULL, true)], sorted), None);
+        }
+        assert_eq!(hashed(false, &[(INNER, true)], false), feeds);
+        for other in [ANTI, LEFT, INNER] {
+            assert_eq!(hashed(false, &[(other, false), (INNER, true)], false), feeds, "{other:?} before");
+            assert_eq!(hashed(false, &[(INNER, true), (other, false)], false), feeds, "{other:?} after");
+        }
+        assert_eq!(hashed(false, &[(LEFT, true)], false), None);
     }
 }

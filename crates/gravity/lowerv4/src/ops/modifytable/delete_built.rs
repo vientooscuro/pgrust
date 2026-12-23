@@ -139,7 +139,7 @@ pub(super) fn union_feeds<'g>(gx: &crate::graph::Gx<'g, '_>, k: usize, w: &Write
     let nested = if first.is_none() { crate::ops::modifytable::update_built::nest_union(gx, k, w) } else { None };
     let in_nest = |o: &Op<'_>| nested.is_some() && matches!(o, Op::Join(JoinDesc::Nest { .. }));
     let lead = nested.is_some() && crate::ops::modifytable::update_built::copied_union(gx, k, w);
-    let chain = p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).enumerate().all(|(i, o)| i == 0 && (first.is_some() || lead) || in_nest(o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_)) || crate::rerun::epq::marks::write_joins(o));
+    let chain = p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).enumerate().all(|(i, o)| i == 0 && (first.is_some() || lead) || in_nest(o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_)) || crate::rerun::epq::marks::write_joins(o) || crate::ops::modifytable::update_built::left_built(gx, k, w, o));
     first.or(nested).filter(|_| chain)
 }
 

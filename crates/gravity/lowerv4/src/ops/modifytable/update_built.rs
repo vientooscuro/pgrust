@@ -411,7 +411,7 @@ pub(crate) fn sorted_outer<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) -> 
 /// D3501 (e2e v5/decorrelate_d2857_write_source: `UPDATE t .. FROM (SELECT *, (SELECT count(*) FROM r WHERE r.ab = s.a ..)
 /// cnt FROM s) s WHERE t.a = s.a`, which the planner decorrelates into a Hash Left Join over the grouped
 /// `gravity_decorrelated` subquery, a COPY-marked row, above the source probing the hashed target): op `o` of a hashed
-/// target's chain (update.rs, delete_built.rs), or D3725 of an UPDATE's chain over its target's own scan (River's
+/// target's chain (update.rs, delete_built.rs), or D3725 of a chain over its target's own scan (update.rs, delete.rs; River's
 /// JobSchedule), is a LEFT hash probe whose build no scan of a result relation feeds (a written row is never null-extended). Its inner relation's mark positions as under a lock's LEFT join (rerun/epq/marks.rs
 /// `sites_in`, D2048 / D3287 (b)): a null-extended row stores the inner's ctid NULL or its COPY row empty, so the recheck
 /// null-extends again, as EvalPlanQualFetchRowMark's no-row does; else the recheck reruns the build over the stored row,
