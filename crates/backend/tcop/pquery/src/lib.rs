@@ -476,10 +476,26 @@ pub fn PortalStart(
     eflags: i32,
     snapshot: Option<Snapshot>,
 ) -> PgResult<()> {
+    PortalStartFrom(portal, params, eflags, snapshot, None)
+}
+
+/// Makes a plan source of the statement a portal without a cached plan runs, its parameters typed as the portal's; `None`
+/// where it cannot be analyzed again as it was.
+pub type StatementSource<'a> = &'a dyn Fn() -> PgResult<Option<plancache::CachedPlanSourceHandle>>;
+
+/// `PortalStart`; `statement` is asked for when the plan is refused and the portal holds no cached one. The portal's text
+/// does not tell its statement: a DECLARE CURSOR's plan has no location in it.
+pub fn PortalStartFrom(
+    portal: &Portal<'static>,
+    params: ParamListHandle,
+    eflags: i32,
+    snapshot: Option<Snapshot>,
+    statement: Option<StatementSource<'_>>,
+) -> PgResult<()> {
     let stmts = portal.borrow().stmts;
     let locks = !stmts.is_null() && matches!(stmt_list::resolve(stmts), [s] if plancache::replannable_lock(s));
     match portal_start(portal, params, eflags, snapshot.clone(), locks)? {
-        gravity_entry_seams::BindOutcome::Alternative { error, .. } => start_other_plan(portal, params, eflags, snapshot, error),
+        gravity_entry_seams::BindOutcome::Alternative { error, .. } => start_other_plan(portal, params, eflags, snapshot, statement, error),
         gravity_entry_seams::BindOutcome::Bound(_) => Ok(()),
     }
 }
@@ -492,27 +508,25 @@ fn start_other_plan(
     params: ParamListHandle,
     eflags: i32,
     snapshot: Option<Snapshot>,
+    statement: Option<StatementSource<'_>>,
     error: Box<types_error::PgError>,
 ) -> PgResult<()> {
     let found = run_protected(portal, false, || {
-        let (stmts, cplan, query_env, text) = {
+        let (cplan, query_env) = {
             let p = portal.borrow();
-            (p.stmts, p.cplan, p.queryEnv, p.sourceText.unwrap_or(""))
+            (p.cplan, p.queryEnv)
         };
         let mut own = None;
-        let source = if !cplan.is_null() {
-            plancache::CachedPlanSourceOf(cplan)
-        } else if gravity_entry_seams::replan_source::is_installed() && params == ParamListHandle::NULL && query_env == QueryEnvHandle::NULL {
-            let s = &stmt_list::resolve(stmts)[0];
-            let s = plancache::CachedPlanSourceHandle(gravity_entry_seams::replan_source::call(text, s.stmt_location, s.stmt_len)?);
-            own = Some(s);
-            s
-        } else {
-            return Err(error);
+        let source = match statement {
+            _ if !cplan.is_null() => plancache::CachedPlanLiveSource(cplan),
+            Some(make) if query_env == QueryEnvHandle::NULL => {
+                own = make()?;
+                own
+            }
+            _ => None,
         };
-        // DECLARE CURSOR's text is a statement of its own around the SELECT
-        let select = plancache::CachedPlanRawParseTree(source)?.and_then(|r| r.stmt).is_some_and(|n| n.as_select_stmt().is_some());
-        let found = if select { admitted_plan(source, params, query_env, cplan) } else { Ok(None) };
+        let Some(source) = source else { return Err(error) };
+        let found = admitted_plan(source, params, query_env, cplan);
         // a pinned plan outlives its dropped source (plancache `DropCachedPlan`)
         own.into_iter().for_each(plancache::DropCachedPlan);
         found?.ok_or(error)

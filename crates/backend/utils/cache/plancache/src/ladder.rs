@@ -102,6 +102,9 @@ pub fn GetAdmittedPlan(
     refused: CachedPlanHandle,
     admit: &mut dyn FnMut(CachedPlanHandle, &'static PlannedStmt<'static>) -> PgResult<bool>,
 ) -> PgResult<Option<CachedPlanHandle>> {
+    if !source_lives(h) {
+        return Ok(None);
+    }
     let generic = !refused.is_null() && CachedPlanIsSourceGeneric(refused);
     let bound = if generic { ParamListHandle::NULL } else { params };
     let kept = with_source(h, |src| src.rung);

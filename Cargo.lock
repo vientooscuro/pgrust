@@ -16261,6 +16261,7 @@ dependencies = [
  "parser_analyze",
  "parser_seams",
  "pg_sema_seams",
+ "plancache",
  "planner",
  "pmsignal_seams",
  "portalcmds_seams",

@@ -24,6 +24,7 @@ types_resowner = { path = "../../../_support/types/types_resowner" }
 copyfuncs = { path = "../../nodes/copyfuncs" }
 nodes_params = { path = "../../nodes/params" }
 postgres = { path = "../../tcop/postgres" }
+plancache = { path = "../../utils/cache/plancache" }
 pquery = { path = "../../tcop/pquery" }
 queryjumble = { path = "../../nodes/queryjumble" }
 parser_analyze = { path = "../../parser/parser_analyze" }

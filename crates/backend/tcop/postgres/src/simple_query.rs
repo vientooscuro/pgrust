@@ -1072,7 +1072,11 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
                 )
             };
 
-            pquery::PortalStart(&portal, ParamListHandle::NULL, 0, None)?;
+            let statement = || {
+                let source = replan_source(query_string, plantree_list[0].stmt_location, plantree_list[0].stmt_len)?;
+                Ok(Some(plancache::CachedPlanSourceHandle(source)).filter(|s| s.0 != 0))
+            };
+            pquery::PortalStartFrom(&portal, ParamListHandle::NULL, 0, None, Some(&statement))?;
             crate::stmt_trace::probe("q.portalstart");
 
             /* Output format: text unless FETCH from a binary cursor. */

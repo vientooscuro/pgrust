@@ -313,6 +313,23 @@ fn generic_plan_built_once_and_warm_hit_reuses_it() {
 }
 
 #[test]
+fn a_dropped_source_offers_no_other_plan() {
+    install();
+    push_snapshot();
+    let h = make_saved_source(true);
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(CachedPlanLiveSource(plan), Some(h));
+    DropCachedPlan(h);
+    assert_eq!(CachedPlanLiveSource(plan), None, "the pinned plan outlives its source");
+    for dead in [h, CachedPlanSourceHandle(0)] {
+        assert!(!CachedPlanSourceIsValid(dead));
+        let found = GetAdmittedPlan(dead, ParamListHandle::NULL, QueryEnvHandle::NULL, plan, &mut |_, _| panic!("a plan of a dropped source"));
+        assert!(found.unwrap().is_none());
+    }
+    ReleaseCachedPlan(plan);
+}
+
+#[test]
 fn a_refused_plan_gives_way_to_the_cheapest_admitted_one() {
     install();
     push_snapshot();

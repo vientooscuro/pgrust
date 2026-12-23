@@ -951,6 +951,19 @@ pub fn CachedPlanSourceOf(cplan: CachedPlanHandle) -> CachedPlanSourceHandle {
     with_plan(cplan, |plan| plan.source)
 }
 
+/// `cplan`'s source, `None` once it was dropped: a pinned plan outlives it.
+pub fn CachedPlanLiveSource(cplan: CachedPlanHandle) -> Option<CachedPlanSourceHandle> {
+    Some(CachedPlanSourceOf(cplan)).filter(|&h| source_lives(h))
+}
+
+fn source_lives(h: CachedPlanSourceHandle) -> bool {
+    if h.0 == 0 {
+        return false;
+    }
+    let (idx, generation) = decode(h.0);
+    with_cache(|pc| pc.sources.get(idx).and_then(Option::as_ref).is_some_and(|s| s.handle_gen == generation))
+}
+
 pub fn CachedPlanIsSourceGeneric(cplan: CachedPlanHandle) -> bool {
     with_cache(|pc| {
         let src = plan_mut(pc, cplan).source;
@@ -967,7 +980,7 @@ pub fn CachedPlanIsValid(h: CachedPlanSourceHandle) -> bool {
 }
 
 pub fn CachedPlanSourceIsValid(h: CachedPlanSourceHandle) -> bool {
-    with_cache(|pc| source_mut(pc, h).is_valid)
+    source_lives(h) && with_cache(|pc| source_mut(pc, h).is_valid)
 }
 
 pub fn CachedPlanSourceRequiresReanalysis(h: CachedPlanSourceHandle) -> PgResult<bool> {
