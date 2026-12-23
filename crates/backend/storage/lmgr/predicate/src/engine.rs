@@ -1235,17 +1235,15 @@ unsafe fn DeleteChildTargetLocksInternal(newtargettag: *const PREDICATELOCKTARGE
     Ok(())
 }
 
-pub fn PredicateLocksPerRelation() -> i32 {
-    if max_predicate_locks_per_relation() < 0 {
-        (max_predicate_locks_per_xact() / (-max_predicate_locks_per_relation())) - 1
-    } else {
-        max_predicate_locks_per_relation()
-    }
-}
-
 unsafe fn MaxPredicateChildLocks(tag: *const PREDICATELOCKTARGETTAG) -> i32 {
     match GET_PREDICATELOCKTARGETTAG_TYPE(&*tag) {
-        PREDLOCKTAG_RELATION => PredicateLocksPerRelation(),
+        PREDLOCKTAG_RELATION => {
+            if max_predicate_locks_per_relation() < 0 {
+                (max_predicate_locks_per_xact() / (-max_predicate_locks_per_relation())) - 1
+            } else {
+                max_predicate_locks_per_relation()
+            }
+        }
         PREDLOCKTAG_PAGE => max_predicate_locks_per_page(),
         PREDLOCKTAG_TUPLE => {
             debug_assert!(false);

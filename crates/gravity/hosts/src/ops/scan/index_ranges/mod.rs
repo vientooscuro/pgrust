@@ -141,9 +141,12 @@ impl RangesRecipe {
     /// One run's ranges over `index` with `keys` (`SiteRecipe::bind_keys`: the recipe's keys bound to the run's key words;
     /// a by-reference argument's image lives as long as the execution), cut into at most `parts` ranges: `None` when it
     /// does not hold: not imageable, a function it or a key calls not pool-hosted, or a first key column whose stored type
-    /// is not its operator class's. A SERIALIZABLE transaction locks the whole index first, as the leaf walk's capture does.
-    /// The leader's thread, when the pipeline's run starts.
+    /// is not its operator class's. Nor under SERIALIZABLE. The leader's thread, when the pipeline's run starts.
     pub fn capture(&self, index: &Relation<'_>, heap: &Relation<'_>, keys: &[ScanKeyData], snapshot: &types_snapshot::SnapshotData<'_>, in_recovery: bool, parts: usize) -> PgResult<Option<Arc<Filed>>> {
+        // unproven under SERIALIZABLE: no statement of the stand's or the tests' takes this form there
+        if xact_seams::isolation_is_serializable::is_installed() && xact_seams::isolation_is_serializable::call() {
+            return Ok(None);
+        }
         let Some(images) = keys.iter().map(SharedScanKey::of).collect::<Option<Vec<SharedScanKey>>>() else { return Ok(None) }; // alloc: Exec
         if !images.iter().all(|k| k.func == 0 || gravity_fn::session::pool_hosted(k.func)) {
             return Ok(None);

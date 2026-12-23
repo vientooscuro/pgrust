@@ -49,15 +49,6 @@ pub struct WorkerProbe {
     pub keys: Vec<ScanKeyData>,
 }
 
-/// The page and tuple locks a serializable read may hold on a relation before PostgreSQL promotes them to one on the
-/// relation (`MaxPredicateChildLocks`).
-pub fn locks_before_relation() -> u64 {
-    match predicate_seams::predicate_locks_per_relation::is_installed() {
-        true => predicate_seams::predicate_locks_per_relation::call().max(0) as u64,
-        false => 0,
-    }
-}
-
 impl WorkerProbe {
     /// `None` when the recipe's walk is not a plain point probe a worker serves: every key a bound `column op value` key
     /// word in key order (no search array, row comparison, null test or ORDER BY), a forward heap walk (not index-only),
@@ -75,8 +66,8 @@ impl WorkerProbe {
 
     /// The execution's image of `index` (the site's), for the workers (exec runner plan.rs files it in the execution's
     /// `Resolved`): `None` when it does not hold: not imageable, a function it or a key calls not pool-hosted. A
-    /// SERIALIZABLE read under `snapshot` locks the whole index first (`capture_locked`): the exec's `probes_locked` weighs
-    /// that before it asks. The leader's thread, once per execution; it goes with
+    /// SERIALIZABLE read under `snapshot` locks the whole index first (`capture_locked`): the exec's `keep_probes_fine`
+    /// weighs that before it asks. The leader's thread, once per execution; it goes with
     /// the execution's `Resolved` (a REINDEX moves the locator; the next execution captures its own).
     /// `in_recovery` is the leader's `TransactionStartedDuringRecovery`.
     pub fn capture(&self, index: &Relation<'_>, snapshot: &types_snapshot::SnapshotData<'_>, in_recovery: bool) -> PgResult<Option<Arc<Filed>>> {

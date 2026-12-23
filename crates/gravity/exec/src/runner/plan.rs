@@ -252,19 +252,18 @@ fn serializable_serial(a: &Admitted) -> bool {
     xact::IsolationIsSerializable() && (0..a.program.sites.len()).any(|i| a.registry.granule_recipe(i).is_some() || a.registry.fetch_recipe(i).is_some())
 }
 
-/// A SERIALIZABLE statement's wide pipelines whose workers would probe a site stay on the leader where that would cost a
-/// writer conflicts PostgreSQL's plan does not: the wide form locks the probed index and its heap whole, a serial probe
-/// the leaves and rows it reads. They run wide where PostgreSQL would end with the relation's lock too: a scan of this
-/// statement takes it, or more rows probe than it locks one by one.
+/// A SERIALIZABLE statement's wide pipelines whose workers would probe a site stay on the leader unless a scan of this
+/// statement locks the probed heap whole anyway: the wide form locks it and its index from the start, a serial probe the
+/// leaves and rows it reads as it reads them. That PostgreSQL may promote those to the relation's lock in the end is no
+/// licence: a writer that comes before it does conflicts with the wide form alone.
 fn keep_probes_fine(a: &Admitted, widths: &mut [u16]) {
     if !xact::IsolationIsSerializable() {
         return;
     }
-    let limit = gravity_hosts::ops::scan::index_probe::locks_before_relation();
     let sites = || 0..a.program.sites.len();
     let scanned = |heap| sites().filter_map(|i| a.registry.range_recipe(i)).any(|r| r.set.as_deref().map_or(r.heap == heap, |s| s.contains(&heap)));
     for (i, k) in sites().filter_map(|i| probed_wide(&a.program.sites[i], widths).map(|k| (i, k))).collect::<Vec<_>>() { // alloc: Exec
-        if a.program.pipelines[k].predicted_rows <= limit && !a.registry.worker_probe(i).is_some_and(|p| scanned(p.range.heap)) {
+        if !a.registry.worker_probe(i).is_some_and(|p| scanned(p.range.heap)) {
             widths[k] = 0;
             fires::fire("nest.probe.fine"); // shapecheck fire signal: a serializable nest kept on the leader for its fine predicate locks
         }
