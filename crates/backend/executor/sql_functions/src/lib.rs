@@ -1306,7 +1306,9 @@ fn start_alternative(
         }
         _ => return Err(original),
     };
-    let candidate = plancache::GetAlternativePlan(source, state.params_h, replaces, disabled)?;
+    let Some(candidate) = plancache::GetAlternativePlan(source, state.cplan, state.params_h, replaces, disabled)? else {
+        return Err(original);
+    };
     let list = plancache::CachedPlanStmtList(candidate.handle);
     if !matches!(list, [s] if plancache::plain_read(s)) {
         plancache::ReleaseCachedPlan(candidate.handle);

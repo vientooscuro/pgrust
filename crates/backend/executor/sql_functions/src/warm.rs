@@ -310,7 +310,7 @@ fn admit(psrc: plancache::CachedPlanSourceHandle, cplan: &mut Released, params: 
             return Ok(false);
         }
     };
-    let candidate = plancache::GetAlternativePlan(psrc, params, generic, methods)?;
+    let Some(candidate) = plancache::GetAlternativePlan(psrc, cplan.0, params, generic, methods)? else { return Ok(false) };
     *cplan = Released(candidate.handle);
     let admitted = match only(cplan.0) {
         Some(stmt) => matches!(admit_nested::call(cplan.0, stmt, params)?, BindOutcome::Bound(true)),
