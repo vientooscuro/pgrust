@@ -318,8 +318,38 @@ impl Store {
     }
 
     /// The next entry out at the budget: the first of the order by `EVICT_ORDER` (under lru the least recently used).
-    fn victim(&self) -> Option<Key> {
-        EVICT_ORDER.iter().find_map(|&g| self.lru.range(order_key(g, 0)..order_key(g + 1, 0)).next().map(|(_, k)| *k))
+    fn victim(&self) -> Option<(u64, Key)> {
+        EVICT_ORDER.iter().find_map(|&g| self.lru.range(order_key(g, 0)..order_key(g + 1, 0)).next().map(|(&row, &k)| (row, k)))
+    }
+
+    /// The next entry out goes, false when there is none. Its row leaves the order whatever the map says of its key: a row
+    /// without an entry would come up again for ever, under the store's lock.
+    fn evict_next(&mut self, at_cap: bool) -> bool {
+        let Some((row, key)) = self.victim() else { return false };
+        self.lru.remove(&row);
+        if self.map.contains_key(&key) {
+            self.evict(&key, at_cap);
+        } else {
+            self.recount();
+            eprintln!("WARNING:  gravity: condition cache: an eviction row without its entry, dropped; {} bytes counted again", held()); // alloc: Cold
+        }
+        true
+    }
+
+    /// The bytes held read again from the entries: what counted them is not to be trusted. A publisher on another thread may
+    /// add its granule beside this, a drift of one granule at most.
+    #[cold]
+    fn recount(&self) {
+        let mut segs = [0i64; 3];
+        // bounded("other: once over the resident entries, only after a row without its entry")
+        for e in self.map.values() {
+            let c = e.charge.load(Ordering::Acquire);
+            if c & LIVE != 0 {
+                segs[seg_of(c)] += (c & !META) as i64;
+            }
+        }
+        HELD.store(segs.iter().sum(), Ordering::Relaxed);
+        SEG_HELD.iter().zip(segs).for_each(|(s, n)| s.store(n, Ordering::Relaxed));
     }
 
     /// Unlink `key`'s entry at the budget (an insert's or a trim's eviction): the byte clock, the ghost, the counts.
@@ -407,8 +437,9 @@ impl Store {
         }
         // bounded("other: the cache's budget holds: entries out by EVICT_ORDER until it does, one unlink each, at most the cache's entries; a stop would leave the cache over its budget")
         while held() > cap {
-            let Some(k) = self.victim() else { break };
-            self.evict(&k, true);
+            if !self.evict_next(true) {
+                break;
+            }
         }
     }
 
@@ -541,8 +572,9 @@ pub fn trim_to(bytes: u64) -> u64 {
     // bounded("other: the memory budget's reclaim hook: least recently used entries unlinked until the cache holds the asked bytes, one unlink each, at most the cache's entries; the reclaimer owns it, and a stop would leave the budget's ask unmet")
     while held() > bytes {
         // by `EVICT_ORDER`: under lru the least recently used, under W-TinyLFU probation's first
-        let Some(oldest) = s.victim() else { break };
-        s.evict(&oldest, false);
+        if !s.evict_next(false) {
+            break;
+        }
     }
     drop(guard);
     before.saturating_sub(held())
@@ -740,8 +772,9 @@ pub fn entry_for_mode(fp: [u64; 2], unit: [u64; 2], owner: &Arc<dyn Any + Send +
     }
     // bounded("other: the cache's capacity holds: least recently used entries unlinked until the new entry fits, one unlink each, at most the cache's entries; a stop would leave the cache over its budget")
     while held() + need > cap {
-        let Some((_, oldest)) = s.lru.pop_first() else { break };
-        s.evict(&oldest, true);
+        if !s.evict_next(true) {
+            break;
+        }
     }
     s.link(key, &e);
     e
@@ -840,6 +873,53 @@ mod tests {
     fn serial() -> pgsync::MutexGuard<'static, ()> {
         static L: OnceLock<Mutex<()>> = OnceLock::new();
         pgsync::lock(L.get_or_init(|| Mutex::new(())))
+    }
+
+    /// An order row whose entry is gone, and bytes on the count that no entry holds: the reclaim and an insert past the
+    /// capacity both drop the row, count again and end. On a thread of its own, and the process ends if it hangs: it would
+    /// turn for ever under the store's lock, and every other test wait for that.
+    #[test]
+    fn a_row_without_its_entry_is_dropped_and_the_bytes_counted_again() {
+        use std::io::Write;
+        let _s = serial();
+        set_capacity(100 << 20);
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let o = owner();
+            let fill = |id: u64| {
+                let e = entry_for_mode([97, id], [97, 9], &o, 3, 100, ConditionCacheMode::Full);
+                e.put(2, &[5, 0], 100, 8);
+                e
+            };
+            let row = order_key(tinylfu::WINDOW, 0);
+            let stale = |id: u64| {
+                pgsync::lock(store()).lru.insert(row, ([97, id], [97, 9], 0));
+                HELD.fetch_add(200 << 20, Ordering::Relaxed);
+            };
+            let _first = fill(1);
+            stale(77);
+            trim_to(0);
+            {
+                let s = pgsync::lock(store());
+                assert!(s.lru.is_empty() && s.map.is_empty(), "{} rows, {} entries", s.lru.len(), s.map.len());
+                assert_eq!(held(), 0);
+            }
+            let _second = fill(2);
+            let real = held();
+            assert_ne!(real, 0);
+            stale(78);
+            let _third = fill(3);
+            let s = pgsync::lock(store());
+            assert!(!s.lru.contains_key(&row));
+            assert_eq!((s.map.len(), s.lru.len()), (2, 2), "the entries' own bytes fit: they stay");
+            assert!(held() >= real && held() < 1 << 20, "{} bytes", held());
+            drop(s);
+            done.send(()).unwrap();
+        });
+        if let Err(e) = wait.recv_timeout(std::time::Duration::from_secs(60)) {
+            let _ = writeln!(std::io::stderr(), "a_row_without_its_entry_is_dropped_and_the_bytes_counted_again: {e}");
+            std::process::exit(101);
+        }
     }
 
     #[test]
