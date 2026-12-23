@@ -680,8 +680,7 @@ fn insert_apart<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>, target: &Targe
         return false;
     }
     // a partitioned target's rows are its leaves', whose hosts read their own (hosts write.rs `run_batched`)
-    let mut quiet = true;
-    target.kind == TargetKind::Partitioned || b.facts.row_exprs(target.relid, &mut |n| quiet &= reads_no_table(b.facts, b.arena, n)) && quiet
+    target.kind == TargetKind::Partitioned || crate::effects::own_exprs_apart(b.facts, b.arena, target.relid)
 }
 
 /// A relation of the statement beside its target is the target, or may be one of its partitions.
@@ -695,12 +694,6 @@ fn returns_sys<'p>(mt: &'p ModifyTable<'p>) -> bool {
     let sys = |n: Node<'p>| n.as_var().is_some_and(|v| v.varattno < 0 && v.varattno != -6 /* tableoid */);
     let entries = mt.returningLists.iter().filter_map(|l| l.as_list()).flat_map(|l| l.iter());
     entries.map(|e| e.as_target_entry().map_or(e, |te| te.expr)).any(|e| !crate::expr::walk(e, &mut |n| !sys(n)))
-}
-
-/// `insert_apart`'s rule for one expression of the table's own: no VOLATILE call but a call-local one, no user code.
-pub fn reads_no_table(facts: &dyn crate::catalog::Facts, arena: gravity_program::ArenaRef, n: Node<'_>) -> bool {
-    let f = crate::rerun::of_expr_alone(facts, arena, n);
-    !f.acts_past_call && !f.may_write
 }
 
 /// The facts of every call an INSERT makes per row (source, RETURNING, check options, the statement's other subplans); none

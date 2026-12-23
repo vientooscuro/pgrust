@@ -625,7 +625,9 @@ impl WriteHost {
     pub(crate) fn run_batched(&mut self, on: bool) {
         if on && self.leaf_batches.is_none() {
             let heap = self.heap.as_ref().expect("gravity: a run on an unbound writer");
-            self.leaf_batches = Some(self.batch_rows(heap) && own_expressions_quiet(self.scratch.exec_mcx(), heap.rd_id));
+            // the arena holds the walk's lists over one table's expressions
+            let apart = |arena: gravity_program::Arena| gravity_decompose::effects::own_exprs_apart(&crate::facts::RelcacheFacts::new(self.scratch.exec_mcx()), arena.handle(), heap.rd_id);
+            self.leaf_batches = Some(self.batch_rows(heap) && gravity_program::Arena::try_new(1 << 16).is_some_and(apart));
         }
         self.batching = on && self.leaf_batches == Some(true);
         if !on {
@@ -1513,16 +1515,6 @@ impl WriteHost {
         self.lockmode = Some(m);
         Ok(m)
     }
-}
-
-/// No expression a row of `relid` runs outside the plan may read a table (decompose `insert_apart`'s rule).
-fn own_expressions_quiet(mcx: Mcx<'static>, relid: Oid) -> bool {
-    use gravity_decompose::Facts;
-    // the walk's lists over one table's expressions
-    let Some(arena) = gravity_program::Arena::try_new(1 << 16) else { return false };
-    let facts = crate::facts::RelcacheFacts::new(mcx);
-    let mut quiet = true;
-    facts.row_exprs(relid, &mut |n| quiet &= gravity_decompose::ops::modifytable::reads_no_table(&facts, arena.handle(), n)) && quiet
 }
 
 /// The slot's xmin (the port's `slot_xmin`).
