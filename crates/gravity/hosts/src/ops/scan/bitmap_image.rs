@@ -84,6 +84,8 @@ pub fn install_fan_out(f: FanOut) {
 /// parallel btree scan through its own image view and scan (`maxbytes / width` of bitmap each), the leader unions the
 /// frozen bitmaps into `tbm`. `None` when the image path or the fan-out does not apply (`tbm` untouched: the caller
 /// walks); backward scans are not asked for here (the morsel form's walk is forward).
+/// Under SERIALIZABLE the leader locks the index whole. That costs a writer nothing: the bitmap's heap source locked the heap
+/// whole at its bind, and an entry goes into the index only for a row written to that heap.
 #[allow(clippy::too_many_arguments)]
 pub fn getbitmap_wide(index: &Relation<'_>, snapshot: &Rc<SnapshotData<'static>>, keys: &[ScanKeyData], in_recovery: bool, width: u16, maxbytes: usize, tbm: &mut tidbitmap::TIDBitmap<'_>) -> PgResult<Option<u64>> {
     let Some(fan) = FAN_OUT.get().copied() else { return Ok(None) };

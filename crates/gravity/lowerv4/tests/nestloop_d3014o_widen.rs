@@ -26,11 +26,15 @@ fn a_nest_inner_btree_probe_under_an_order_free_end_is_marked() {
     let sites = index_sites("tpch-003.plan");
     assert!(!sites.is_empty(), "tpch-003 has an index site");
     assert!(sites.iter().all(|s| s.1), "tpch-003's nest inner probe is a worker probe: {sites:?}");
-    // the exec weighs and captures a probe by the pipeline whose workers make it
+    // the nest sits over a hash join, whose spill pair makes the probe again for a pass of its own: the exec weighs and
+    // captures a probe by the pipelines whose workers make it
     let l = common::lower_fixture(&text("tpch-003.plan")).expect("decomposes").expect("lowers");
+    let ps = &l.descs.pipelines;
+    let pairs: Vec<usize> = (0..ps.len()).filter(|&k| matches!(ps[k].claims, gravity_program::ClaimKind::SpillPartitions { .. })).collect();
     for d in l.descs.sites.iter().filter(|d| d.worker_probe()) {
-        let k = usize::try_from(d.probed_by).expect("a probed site names its pipeline");
-        assert!(l.descs.pipelines[k].is_eligible(), "pipeline {k} probes site {} on workers", d.index);
+        let by: Vec<usize> = (0..ps.len()).filter(|&k| d.probed_by.may(k)).collect();
+        assert!(by.len() < ps.len(), "a known set: {by:?} of {}", ps.len());
+        assert!(by.iter().any(|k| pairs.contains(k)) && by.iter().any(|k| !pairs.contains(k)), "the probe's pipeline and a pair's pass: {by:?}, pairs {pairs:?}");
     }
 }
 
@@ -63,4 +67,23 @@ fn a_nest_ahead_of_an_outer_first_probe_is_marked() {
     let sites = index_sites("tpch-008.plan");
     assert!(sites.len() >= 3, "tpch-008 has its three nest inner index sites: {sites:?}");
     assert!(sites.iter().all(|s| s.1), "tpch-008's nest inner probes are worker probes: {sites:?}");
+}
+
+/// No fixture's worker probe is left without its pipelines (the exec would keep the whole statement on the leader).
+#[test]
+fn every_worker_probe_names_its_pipelines() {
+    let (mut sites, mut passes) = (0, 0);
+    for e in std::fs::read_dir(common::plans_dir()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "plan")) {
+        let plan = std::fs::read_to_string(&e).unwrap();
+        if !plan.contains("NESTLOOP") {
+            continue;
+        }
+        let Ok(Ok(l)) = common::lower_fixture(&plan) else { continue };
+        for d in l.descs.sites.iter().filter(|d| d.worker_probe()) {
+            let by: Vec<usize> = (0..l.descs.pipelines.len()).filter(|&k| d.probed_by.may(k)).collect();
+            assert!(!by.is_empty() && !d.probed_by.may(l.descs.pipelines.len()), "{}: {by:?} of {}", e.display(), l.descs.pipelines.len());
+            (sites, passes) = (sites + 1, passes + (by.len() > 1) as usize);
+        }
+    }
+    assert!(sites > 0 && passes > 0, "{sites} worker probes, {passes} made by several pipelines");
 }

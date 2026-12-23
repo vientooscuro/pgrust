@@ -449,7 +449,7 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
     if mechs.iter().enumerate().any(|(i, m)| m.k != i) {
         let mut at = mcx::pg_vec![in plan_mcx; u16::MAX; n];
         mechs.iter().enumerate().for_each(|(i, m)| at[m.k] = i as u16);
-        to_program(arena, &mut px.protos, &mut pipelines, &at, node);
+        to_program(arena, &mut px.protos, &mut pipelines, &mut px.sites, &at, node);
     }
     // D824 (V4R-298): a lazy build names its probe's pipeline, both in program order
     for &(b, q) in px.lazy.iter() {
@@ -793,10 +793,13 @@ fn assembles(l: &Lowered, nodes: &[i32], root: i32) {
 
 /// Program order is `resolve`'s (each pass right after its `after`): every make-time pipeline reference, a graph index or a
 /// pass's virtual id (`Px::add_pass`), becomes its program index: protocols' pipeline / peer, the two-pass admit's pass 1,
-/// the lives slots are read from, join.buildside's skip mask (D276: `arg` bit 8 + p = pipeline p, p < 40).
-fn to_program(arena: ArenaRef, protos: &mut [gravity_program::protos::Proto], pipelines: &mut [Pipeline], at: &[u16], node: i32) {
+/// the lives slots are read from, the pipelines a worker probes a site from, join.buildside's skip mask (D276: `arg` bit 8 + p = pipeline p, p < 40).
+fn to_program(arena: ArenaRef, protos: &mut [gravity_program::protos::Proto], pipelines: &mut [Pipeline], sites: &mut [gravity_program::SiteDesc], at: &[u16], node: i32) {
     let map = |x: u16| at.get(x as usize).copied().filter(|&i| i != u16::MAX).unwrap_or(x);
     super::tail::seeded_arms(protos, map); // B4c-2: a seeded drain's run ends at its drain
+    for d in sites.iter_mut() {
+        d.probed_by = d.probed_by.map(|k| at.get(k).copied().filter(|&i| i != u16::MAX).map(usize::from));
+    }
     for p in protos.iter_mut() {
         p.pipeline = map(p.pipeline);
         if peer_is_pipeline(p.kind) {
@@ -974,7 +977,7 @@ mod tests {
         let mut protos = [Proto::new(ProtoKind::TwoPass, 3).peer(0), Proto::new(ProtoKind::Facts, 2)];
         let p = Pipeline::eligible(-1, End::Sink, 0);
         let mut pipes = [p, p.consuming_from_in(a, 5, LifeId(3)).consuming_from_in(a, 7, LifeId(0)), p, p.consuming_from_in(a, 5, LifeId(1))];
-        super::to_program(a, &mut protos, &mut pipes, &at, -1);
+        super::to_program(a, &mut protos, &mut pipes, &mut [], &at, -1);
         assert_eq!((protos[0].pipeline, protos[0].peer, protos[1].pipeline, protos[1].peer), (1, 0, 3, NONE));
         assert_eq!((pipes[1].consumes, pipes[1].consumes_from), (&[5u8, 7][..], &[LifeId(1), LifeId(0)][..]));
         assert_eq!((pipes[3].consumes, pipes[3].consumes_from), (&[5u8][..], &[LifeId(2)][..]));
@@ -999,7 +1002,7 @@ mod tests {
         protos[2].pipeline = 1;
         let p = Pipeline::eligible(-1, End::Sink, 0);
         let mut pipes = [p, p, p, p, p.consuming_from_in(a, 6, LifeId(1))];
-        super::to_program(a, &mut protos, &mut pipes, &at, -1);
+        super::to_program(a, &mut protos, &mut pipes, &mut [], &at, -1);
         assert_eq!((protos[0].pipeline, protos[0].arg), (1, 3), "the seeded run takes in the spliced pair");
         assert_eq!((protos[2].pipeline, protos[2].arg), (1, 3), "spill_pair's run on the seeded probe is the same union");
         assert_eq!((protos[3].pipeline, protos[3].arg), (3, 2), "an Append's run moves its start only");
@@ -1021,7 +1024,7 @@ mod tests {
         let at = [0u16, 1, 2, 3, 4, 5];
         let mut protos = [Proto::new(ProtoKind::Arms, 0).slot(5).arg(4), Proto::new(ProtoKind::Follows, 3).peer(0)];
         let mut pipes = [fold, build, sink.consuming_from_in(a, 5, LifeId(1)), fold, sink.consuming_from_in(a, 5, LifeId(3)), sink.consuming_from_in(a, 5, LifeId(0))];
-        super::to_program(a, &mut protos, &mut pipes, &at, -1);
+        super::to_program(a, &mut protos, &mut pipes, &mut [], &at, -1);
         assert_eq!(pipes[2].consumes_from, &[LifeId(1)][..], "the build's reader keeps the build's life");
         assert_eq!(pipes[4].consumes_from, &[LifeId(3)][..], "the run's reader reads its last arm");
         assert_eq!(pipes[5].consumes_from, &[LifeId(3)][..], "a reader naming the probe's life reads the run's last arm");
@@ -1034,7 +1037,7 @@ mod tests {
         let at = [0u16, 2, 3, 1];
         let arg = 0xAB00_0000_0000_00CDu64 | (1 << (8 + 1)) | (1 << (8 + 3));
         let mut protos = [Proto { arg, ..Proto::new(ProtoKind::BuildSide, 2).peer(0) }];
-        super::to_program(arena.handle(), &mut protos, &mut [], &at, -1);
+        super::to_program(arena.handle(), &mut protos, &mut [], &mut [], &at, -1);
         assert_eq!(protos[0].arg, 0xAB00_0000_0000_00CD | (1 << (8 + 2)) | (1 << (8 + 1)));
     }
 
@@ -1048,7 +1051,7 @@ mod tests {
         let kept = [ProtoKind::Verdicts, ProtoKind::SortMerge];
         for &k in ProtoKind::ALL {
             let mut protos = [Proto::new(k, 3).peer(0b10)];
-            super::to_program(arena.handle(), &mut protos, &mut [], &at, -1);
+            super::to_program(arena.handle(), &mut protos, &mut [], &mut [], &at, -1);
             let peer = if kept.contains(&k) { 0b10 } else { 3 };
             assert_eq!((protos[0].pipeline, protos[0].peer), (2, peer), "{k:?}: the pipeline moves; the peer {}", if peer == 3 { "moves" } else { "stays" });
         }
@@ -1076,6 +1079,30 @@ mod tests {
         assert!(crate::catch(1, || super::assembles(&good, &[7, 9], 1)).is_ok());
         let r = crate::catch(1, || super::assembles(&bad, &[7, 9], 1)).expect_err("a malformed DAG refuses");
         assert!(matches!(r.reason, crate::Reason::Bug { .. }) && r.node == 7, "{} at node {}", r.reason, r.node);
+    }
+
+    /// A site's probing pipelines follow the renumbering of each pass a lowering adds: a spill pair or a heads pass ahead of
+    /// the nest's pipeline, a pass over the nest's own pipeline (which probes the site as well), both at once.
+    #[test]
+    fn a_probed_site_names_program_pipelines() {
+        use gravity_program::program::ProbedBy;
+        let of = |ks: &[usize]| ks.iter().fold(ProbedBy::NONE, |s, &k| s.with(k));
+        // `at[id]`: the program index of a graph pipeline or a pass's id (3 graph pipelines, then the passes)
+        let cases: [(&str, &[u16], &[usize], &[usize]); 5] = [
+            ("a pass after pipeline 0", &[0, 2, 3, 1], &[2], &[3]),
+            ("a pass over the nest's pipeline", &[0, 1, 2, 3], &[2, 3], &[2, 3]),
+            ("a pass ahead and one over", &[0, 2, 3, 1, 4], &[2, 4], &[3, 4]),
+            ("two passes ahead", &[0, 2, 4, 1, 3], &[2], &[4]),
+            ("the nest's pipeline first", &[0, 2, 3, 1], &[0], &[0]),
+        ];
+        for (what, at, marked, want) in cases {
+            let a = Arena::new(1 << 16);
+            let mut sites = [gravity_program::SiteDesc::none_in(a.handle()), gravity_program::SiteDesc::none_in(a.handle())];
+            sites[1].probed_by = of(marked);
+            super::to_program(a.handle(), &mut [], &mut [], &mut sites, at, -1);
+            assert_eq!(sites[1].probed_by, of(want), "{what}");
+            assert_eq!(sites[0].probed_by, ProbedBy::NONE, "{what}: a site no worker probes");
+        }
     }
 }
 

@@ -262,18 +262,23 @@ fn keep_probes_fine(a: &Admitted, widths: &mut [u16]) {
     }
     let sites = || 0..a.program.sites.len();
     let scanned = |heap| sites().filter_map(|i| a.registry.range_recipe(i)).any(|r| r.set.as_deref().map_or(r.heap == heap, |s| s.contains(&heap)));
-    for (i, k) in sites().filter_map(|i| probed_wide(&a.program.sites[i], widths).map(|k| (i, k))).collect::<Vec<_>>() { // alloc: Exec
-        if !a.registry.worker_probe(i).is_some_and(|p| scanned(p.range.heap)) {
-            widths[k] = 0;
-            fires::fire("nest.probe.fine"); // shapecheck fire signal: a serializable nest kept on the leader for its fine predicate locks
+    for i in sites().filter(|&i| a.program.sites[i].worker_probe()) {
+        if a.registry.worker_probe(i).is_some_and(|p| scanned(p.range.heap)) {
+            continue;
+        }
+        for (k, w) in widths.iter_mut().enumerate() {
+            if *w >= 2 && a.program.sites[i].probed_by.may(k) {
+                *w = 0;
+                fires::fire("nest.probe.fine"); // shapecheck fire signal: a serializable nest kept on the leader for its fine predicate locks
+            }
         }
     }
 }
 
-/// The wide pipeline whose workers probe site `d`: none when the leader alone runs the nest, on its own index source.
-fn probed_wide(d: &gravity_program::SiteDesc, widths: &[u16]) -> Option<usize> {
-    let k = usize::try_from(d.probed_by).ok().filter(|_| d.worker_probe())?;
-    widths.get(k).is_some_and(|&w| w >= 2).then_some(k)
+/// Whether a wide pipeline's workers may probe site `d`; when none does the leader alone runs its nests, on its own index
+/// source.
+fn probed_wide(d: &gravity_program::SiteDesc, widths: &[u16]) -> bool {
+    d.worker_probe() && widths.iter().enumerate().any(|(k, &w)| w >= 2 && d.probed_by.may(k))
 }
 
 /// D3014O: every site a worker probes (`SiteDesc::worker_probe`) reads this execution's frozen image of its index, captured
@@ -286,7 +291,7 @@ fn capture_probes(mcx: Mcx<'_>, a: &Admitted, snap: &SnapshotData<'static>, widt
     let mut held = true;
     for (site, d) in a.program.sites.iter().enumerate() {
         // under SERIALIZABLE the capture locks the index whole: only for a pipeline that runs wide
-        if !d.worker_probe() || xact::IsolationIsSerializable() && probed_wide(d, widths).is_none() {
+        if !d.worker_probe() || xact::IsolationIsSerializable() && !probed_wide(d, widths) {
             continue;
         }
         // the worker's heap read publishes the attribute lanes and a last RowId lane (hosts index_probe.rs)
