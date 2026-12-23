@@ -146,7 +146,7 @@ fn commit_sends_catalog_message_after_local_processing() {
 }
 
 // Between a batch's bumps and its queueing every other backend can learn that the generations it adopts may be of
-// messages it has not seen (`InvalidationsSettled`).
+// messages it has not seen (l2cache `settled`).
 #[test]
 fn every_sender_stands_announced_until_its_batch_is_queued() {
     install();

@@ -569,7 +569,7 @@ pub fn SharedInvalidMessagesPending() -> bool {
         let procno = st.my_procno.get();
         st.nextmsg.get() < st.nummsgs.get()
             || procno < 0
-            // SeqCst: read after `l2cache::sends_in_flight`, whose sender set it first.
+            // SeqCst: read after l2cache's `sends_in_flight` (`settled`), whose sender set it first.
             || st.seg.get().is_none_or(|seg| seg.proc_states()[procno as usize].hasMessages.load(SeqCst))
     })
 }

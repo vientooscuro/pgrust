@@ -1369,7 +1369,7 @@ fn snapshot(
         return Err(SharedEvent::Moved);
     }
     // A view can be ahead of what this backend has processed: the statement may then be of an older row than it says.
-    if !inval::local::InvalidationsSettled() {
+    if !l2cache::settled() {
         return Err(SharedEvent::Stale);
     }
 

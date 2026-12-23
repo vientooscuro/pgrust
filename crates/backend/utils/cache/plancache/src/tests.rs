@@ -111,7 +111,7 @@ fn install() {
         });
         syscache_seams::pg_type_element_shape::set(|_| Ok(None));
         syscache_seams::pg_type_typrelid::set(|typid| Ok(Some(if typid >= AROUND_TYPE { typid - 1000 } else { 0 })));
-        sinval_seams::shared_invalid_messages_pending::set(|| MESSAGE_PENDING.get());
+        l2cache::set_messages_pending_probe(|| MESSAGE_PENDING.get());
         miscinit_seams::get_user_id::set(|| 10);
         miscinit_seams::is_bootstrap_processing_mode::set(|| false);
         aclchk_seams::object_aclcheck::set(|_, _, _, _| Ok(0));
