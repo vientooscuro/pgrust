@@ -3,14 +3,36 @@
 
 use gravity_driver_rig as common;
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 
 use common::*;
 use gravity_abi::{Datum, ScanPos};
 use gravity_driver::mem::root::Root;
 use gravity_driver::{box_source, ArenaBox, ArenaRef, BindingRef, Cursor, Derive, Locker, Node, Park, Result, Source, SourceBox, Window, Writer};
-use gravity_program::{Generation, Handle, PlanKey, SiteDesc, WritePlan};
+use gravity_program::{Generation, Handle, PlanKey, Program, SiteDesc, WritePlan};
 use mempolicy::consts::{get, K};
+
+/// Door 1 as the server's allocator counts it: every block in and out on the calling thread's account.
+struct Door1;
+
+unsafe impl GlobalAlloc for Door1 {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = System.alloc(l);
+        if !p.is_null() {
+            memledger::door_heap(l.size() as isize);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        System.dealloc(p, l);
+        memledger::door_heap(-(l.size() as isize));
+    }
+}
+
+#[global_allocator]
+static A: Door1 = Door1;
 
 /// A source with a scratch of two contexts, as the hosts': `kept` bytes of the Node's life in one, a run's in the other.
 struct Scratch {
@@ -103,11 +125,15 @@ impl Derive for ScratchDerive {
     }
 }
 
-/// Statement `k`: its program's rows (the arena's weight) and what its source keeps differ from its neighbours'.
-fn build(k: u64) -> Box<Node> {
-    let rows = 64u32 << (2 * (k % 5));
+/// The programs, which the plans hold and no park counts: their rows are most of an arena's weight.
+fn programs() -> Vec<Arc<Program>> {
+    (0..5).map(|i| Arc::new(p_rows(64 << (2 * i)))).collect()
+}
+
+/// Statement `k`: its program and what its source keeps differ from its neighbours'.
+fn build(programs: &[Arc<Program>], k: u64) -> Box<Node> {
     let kept = [0, 200, 9_000, 0, 40_000, 1_500, 120_000][(k % 7) as usize];
-    Box::new(Node::build(Arc::new(p_rows(rows)), &mut ScratchDerive { kept }))
+    Box::new(Node::build(programs[(k % 5) as usize].clone(), &mut ScratchDerive { kept }))
 }
 
 fn key(k: u64) -> PlanKey {
@@ -115,9 +141,8 @@ fn key(k: u64) -> PlanKey {
 }
 
 /// One run of statement `k`: its Node taken or built, its source given a run's bytes.
-fn start(park: &mut Park, k: u64) -> Box<Node> {
-    let rows = 64u32 << (2 * (k % 5));
-    let mut n = park.take(key(k), p_rows(rows).key).unwrap_or_else(|| build(k));
+fn start(park: &mut Park, programs: &[Arc<Program>], k: u64) -> Box<Node> {
+    let mut n = park.take(key(k), programs[(k % 5) as usize].key).unwrap_or_else(|| build(programs, k));
     let run = 100 + 7_000 * (k % 4);
     n.source_mut(0).expect("a source").seek(&[run as Datum], &[0]).unwrap();
     n
@@ -128,7 +153,8 @@ fn the_parks_count_is_what_the_account_gives_back() {
     std::thread::spawn(|| {
         memledger::bind_backend(3990, 9990);
         let limit = get(K::SessionNodesBytes) as usize;
-        let heaviest = (0..35).map(|k| { let n = build(k); let b = n.bytes(); n.teardown(); b }).max().unwrap();
+        let programs = programs();
+        let heaviest = (0..35).map(|k| { let n = build(&programs, k); let b = n.bytes(); n.teardown(); b }).max().unwrap();
         let (mut outer, mut inner) = (Park::with_bytes(256, usize::MAX), Park::with_bytes(256, usize::MAX));
         let base = memledger::net_now();
         let agrees = |counted: usize, at: &str| {
@@ -144,11 +170,11 @@ fn the_parks_count_is_what_the_account_gives_back() {
             x ^= x << 17;
             // some statements hot, the rest once in a long while
             let k = if x % 3 == 0 { x / 3 % 12 } else { x / 3 % 600 };
-            let n = start(&mut outer, k);
+            let n = start(&mut outer, &programs, k);
             // its functions' statements, on the level below, while it runs
             for j in 0..x / 7 % 3 {
                 let k = x / 11 % 300 + j;
-                let m = start(&mut inner, k);
+                let m = start(&mut inner, &programs, k);
                 inner.put(key(k), m);
             }
             if open.len() < 6 && x / 13 % 5 == 0 {
