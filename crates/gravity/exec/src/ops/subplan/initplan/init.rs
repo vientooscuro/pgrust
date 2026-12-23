@@ -392,6 +392,14 @@ pub(crate) fn rearm(state: &AtomicU32) -> PgResult<()> {
 #[derive(Default)]
 pub struct Carried(Vec<CarriedInit>);
 
+#[cfg(test)]
+impl Carried {
+    /// A value of no cell: `carry_in` refuses it.
+    pub(crate) fn stray() -> Carried {
+        Carried(vec![CarriedInit { base: usize::MAX, pairs: Box::new([]), copies: Copies::new(None) }])
+    }
+}
+
 struct CarriedInit {
     /// The Init proto's handle word.
     base: usize,

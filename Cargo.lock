@@ -8017,6 +8017,7 @@ dependencies = [
  "gravity_expr",
  "gravity_fn",
  "gravity_hosts",
+ "gravity_hosts_rig",
  "gravity_kernels",
  "gravity_lower",
  "gravity_lowerv4",
