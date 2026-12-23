@@ -6,7 +6,7 @@ use ::elog::ereport;
 use ::mcx::{Mcx, MemoryContext, PgVec};
 use ::types_dest::CommandDest;
 use ::types_error::{
-    ErrorLocation, PgResult, DEBUG3, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERROR,
+    ErrorLocation, PgResult, DEBUG3, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERROR, WARNING,
 };
 use ::types_nodes::node_tree::Node;
 use ::types_nodes::nodes_enums::CmdType;
@@ -302,7 +302,7 @@ impl Replanned {
 }
 
 /// EXPLAIN's: the plan the write planned as `plan` (of cached plan `cplan`, or of `query`) runs under when Gravity refuses
-/// that one; `None` when it runs as planned, or no plan of it is admitted.
+/// that one; `None` when it runs as planned, or, with a WARNING, when no plan of it is admitted.
 pub fn plan_run_instead<'s>(
     plan: &'s PlannedStmt<'s>,
     cplan: CachedPlanHandle,
@@ -312,7 +312,20 @@ pub fn plan_run_instead<'s>(
     query_env: QueryEnvHandle,
 ) -> PgResult<Option<Replanned>> {
     let write = plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE;
-    if !write || !gravity_entry_seams::admit_nested::is_installed() || !plancache::replannable_write(plan) || gravity_entry_seams::admits(cplan, plan, params)? {
+    if !write || !gravity_entry_seams::admit_nested::is_installed() {
+        return Ok(None);
+    }
+    use gravity_entry_seams::BindOutcome;
+    let refusal = match gravity_entry_seams::admit_nested::call(cplan, plan, params) {
+        Ok(BindOutcome::Bound(_)) => return Ok(None),
+        Ok(BindOutcome::Alternative { error, .. }) => error,
+        Err(e) if e.message().starts_with("gravity: refused (") => e,
+        Err(e) => return Err(e),
+    };
+    // the plan shown is one the statement does not run under
+    let warn = || ereport(WARNING).errmsg(format!("the statement will fail: {}", refusal.message())).finish(loc("plan_run_instead"));
+    if !plancache::replannable_write(plan) {
+        warn()?;
         return Ok(None);
     }
     let mut held = Replanned(None, None);
@@ -329,7 +342,11 @@ pub fn plan_run_instead<'s>(
         }
     };
     held.0 = admitted_plan(source, params, query_env, cplan)?;
-    Ok(held.0.is_some().then_some(held))
+    if held.0.is_none() {
+        warn()?;
+        return Ok(None);
+    }
+    Ok(Some(held))
 }
 
 /// A write refused at its start run under another plan, or its refusal `error`.
