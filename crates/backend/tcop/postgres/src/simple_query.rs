@@ -1,5 +1,7 @@
 // exec_simple_query + the pg_parse/analyze/rewrite/plan wrapper family
 // (postgres.c). Parser/rewriter/planner are seams (lanes in flight).
+use core::cell::Cell;
+
 use ::elog::ereport;
 use ::mcx::{Mcx, PgVec};
 use ::types_core::CommandTag;
@@ -679,8 +681,18 @@ fn replan_eligible(p: &PlannedStmt<'_>) -> bool {
         && gravity_entry_seams::simple_refused_at_admission::is_installed()
 }
 
-/// A refused write of a simple Query message as a plan source, for pquery to plan it again (`gravity_entry_seams`).
+thread_local! {
+    /// `guc::store::plan_settings_generation` as the running statement of a simple Query message was analyzed.
+    static ANALYZED_UNDER: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A refused write of a simple Query message as a plan source, for pquery to plan it again (`gravity_entry_seams`). 0 when
+/// a setting moved since its analysis: a function folded by the planner may set the role or search_path, and the text
+/// analyzed again would be another query.
 pub(crate) fn replan_source(text: &str, location: i32, len: i32) -> PgResult<u64> {
+    if ANALYZED_UNDER.get() != guc::store::plan_settings_generation() {
+        return Ok(0);
+    }
     let from = location.max(0) as usize;
     let text = match len {
         n if n > 0 => text.get(from..from + n as usize),
@@ -962,6 +974,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
             (!is_last).then(|| mcx.context().new_child_wholesale("per-parsetree message context"));
         let smcx: Mcx<'_> = per_parsetree_context.as_ref().map_or(mcx, |c| c.mcx());
         let result = (|| -> PgResult<()> {
+            ANALYZED_UNDER.set(guc::store::plan_settings_generation());
             let querytree_list = pg_analyze_and_rewrite_fixedparams(
                 smcx,
                 parsetree,
