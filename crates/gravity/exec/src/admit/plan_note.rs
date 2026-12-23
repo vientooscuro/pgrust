@@ -73,8 +73,8 @@ impl Note {
     }
 }
 
-fn notes(of: &plancache::PlanNotes) -> impl Iterator<Item = &Note> {
-    of.iter().filter_map(|n| n.downcast_ref::<Note>())
+fn notes(kept: &[Option<plancache::KeptNote>]) -> impl Iterator<Item = &Note> {
+    kept.iter().flatten().filter_map(|n| n.get::<Note>())
 }
 
 /// Whether this admission is of the kind notes are for: a whole reader's plain program, every parameter bound.
@@ -87,14 +87,15 @@ pub(super) fn applies(pstmt: &'static PlannedStmt<'static>, params: ParamListHan
 
 /// The admission of `pstmt` from its plan's notes into `out`; false, with `out` empty: none serves it.
 pub(super) fn admit(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, of: &plancache::PlanNotes, relsets: bool, out: &mut Option<Admitted>) -> PgResult<bool> {
-    if of.iter().next().is_none() {
+    let kept = of.all();
+    if notes(&kept).next().is_none() {
         return Ok(false);
     }
     let phases = crate::phases::on();
     let t0 = (b.reporting() || phases).then(std::time::Instant::now);
     let facts = super::extern_ints(params); // alloc: Program
     let now = Session::now(relsets, &facts);
-    let Some((n, w)) = notes(of).find_map(|n| n.serves(&now).map(|w| (n, w))) else { return Ok(false) };
+    let Some((n, w)) = notes(&kept).find_map(|n| n.serves(&now).map(|w| (n, w))) else { return Ok(false) };
     let Some(body) = w.body.as_ref() else { return Ok(false) };
     let mut gp = genp::Genp::default();
     if !params.is_null() {
@@ -155,9 +156,10 @@ impl Noting<'_> {
             return Ok(());
         }
         let at = Session::now(self.relsets, self.facts);
+        let kept = self.notes.all();
         if front::check_on() {
             let differs = |n: &Note| n.key != key || n.nodes.len() != nodes.len() || n.nodes.iter().zip(nodes).any(|(a, b)| !a.ptr_eq(*b)) || n.est.as_deref() != est;
-            if let Some(n) = notes(self.notes).find(|n| n.serves(&at).is_some()).filter(|&n| differs(n)) {
+            if let Some(n) = notes(&kept).find(|n| n.serves(&at).is_some()).filter(|&n| differs(n)) {
                 return Err(Box::new(types_error::PgError::error(format!("gravity plan note: Reason::Bug: the plan's note says {:032x} over {} nodes, the front walk {:032x} over {}", n.key.0, n.nodes.len(), key.0, nodes.len())).with_sqlstate(types_error::ERRCODE_INTERNAL_ERROR))); // alloc: Cold
             }
         }
@@ -165,15 +167,17 @@ impl Noting<'_> {
             fires::fire("front.plan_note.private");
             return Ok(());
         };
-        if notes(self.notes).any(|n| n.at == at && n.genp.is_some() == self.genp.is_some() && Weak::ptr_eq(&n.wide, &Arc::downgrade(&w))) {
+        if notes(&kept).any(|n| n.at == at && n.genp.is_some() == self.genp.is_some() && Weak::ptr_eq(&n.wide, &Arc::downgrade(&w))) {
             return Ok(());
         }
-        let noted = self.notes.add(|| {
+        // a note of before a catalog change, or of a program the tier let go, serves nobody again
+        let spent = kept.iter().flatten().find(|n| n.get::<Note>().is_some_and(|n| n.wide.strong_count() == 0 || !n.deps.current()));
+        let replaced = self.notes.keep(spent, || {
             let mut deps = w.deps.clone(); // alloc: Cold
             deps.absorb(&h.1.deps);
-            Box::new(Note { at, main: f.main, key, nodes: nodes.into(), est: est.map(Box::from), genp: self.genp.map(Box::from), deps, wide: Arc::downgrade(&w) }) // alloc: Cold
+            Arc::new(Note { at, main: f.main, key, nodes: nodes.into(), est: est.map(Box::from), genp: self.genp.map(Box::from), deps, wide: Arc::downgrade(&w) }) // alloc: Cold
         });
-        fires::fire(if noted { "front.plan_note.filed" } else { "front.plan_note.full" });
+        fires::fire(if replaced { "front.plan_note.replaced" } else { "front.plan_note.filed" });
         Ok(())
     }
 }

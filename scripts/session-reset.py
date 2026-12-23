@@ -2,6 +2,7 @@
 answer, effect and error on every repeat, as the text's parse is kept after the first.
 
 Runs on PostgreSQL too, with the same answers. Connects by the PG* environment as a superuser."""
+import threading
 import psycopg
 from psycopg import pq
 
@@ -101,6 +102,16 @@ def the_snapshot(admin):
                 admin.run("insert into sr.seen values (1)")
                 assert s.value("select count(*) from sr.seen") == ("1" if level == "READ COMMITTED" else "0"), opening
                 assert s.run("COMMIT") == [("COMMIT",)]
+    # no isolation level after a query, in its own message or in the block's next one
+    for _ in range(3):
+        assert s.run("SELECT pg_advisory_unlock_all();BEGIN ISOLATION LEVEL SERIALIZABLE") == [UNLOCKED, "25001"]
+        s.run("ROLLBACK")
+        assert s.run("BEGIN;SELECT pg_advisory_unlock_all();SET TRANSACTION ISOLATION LEVEL SERIALIZABLE") == [("BEGIN",), UNLOCKED, "25001"]
+        s.run("ROLLBACK")
+        s.run("BEGIN")
+        assert s.run("SELECT pg_advisory_unlock_all()") == [UNLOCKED]
+        assert s.run("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE") == ["25001"]
+        s.run("ROLLBACK")
 
 
 def the_function(admin):
@@ -146,6 +157,28 @@ def look_alikes(admin):
         assert s.run("SET SESSION AUTHORIZATION DEFAULT; SELEC 1") == ["42601"]
 
 
+def many_texts(admin):
+    """More texts than the server keeps, one after another, while another session goes on with its reset."""
+    done, failed = threading.Event(), []
+
+    def reset():
+        s = Session()
+        while not done.is_set():
+            if s.run(RESET) != RESET_ANSWER or s.run("COMMIT") != [("COMMIT",)]:
+                failed.append("the reset's answer")
+                return
+
+    others = [threading.Thread(target=reset) for _ in range(2)]
+    [t.start() for t in others]
+    s = Session()
+    for n in range(1000):
+        assert s.run(f"RESET no_such_{n}") == ["42704"]
+        assert s.run("RESET ALL;" + " " * n + "CLOSE ALL") == [("RESET",), ("CLOSE CURSOR ALL",)]
+    done.set()
+    [t.join() for t in others]
+    assert not failed, failed
+
+
 SETUP = """
 drop schema if exists sr cascade;
 do $$ begin
@@ -162,7 +195,7 @@ do $$ begin execute format('grant temporary on database %I to sr_user', current_
 def main():
     admin = Session()
     assert all(isinstance(a, tuple) for a in admin.run(SETUP))
-    for check in (the_reset, in_a_block, the_snapshot, the_function, look_alikes):
+    for check in (the_reset, in_a_block, the_snapshot, the_function, look_alikes, many_texts):
         check(admin)
         print(check.__name__, "ok")
 

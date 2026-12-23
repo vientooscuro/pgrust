@@ -1912,27 +1912,36 @@ fn a_published_plans_notes_are_every_readers_until_it_goes() {
             GetBoundPlan(h2, params).unwrap().0
         })
     };
-    let seen = |notes: &PlanNotes| notes.iter().map(|n| n.downcast_ref::<Note>().expect("a note").0).collect::<Vec<_>>();
+    let seen = |notes: &PlanNotes| notes.all().iter().flatten().map(|n| n.get::<Note>().expect("a note").0).collect::<Vec<_>>();
     let alive = std::sync::Arc::new(());
     let first = adopt_saved(&found);
     let read = bound(first);
     let notes = CachedPlanNotes(read).expect("a plan read in place");
     assert!(seen(notes).is_empty());
     for i in 1..=4 {
-        assert!(notes.add(|| Box::new(Note(i, alive.clone()))));
+        assert!(!notes.keep(None, || std::sync::Arc::new(Note(i, alive.clone()))), "a free place");
     }
-    assert!(!notes.add(|| unreachable!("no place is left")));
+    // Full: a note its reader found spent goes first, else the oldest; a reader keeps what it holds.
+    let held = notes.all();
+    assert!(notes.keep(held[2].as_ref(), || std::sync::Arc::new(Note(5, alive.clone()))));
+    assert_eq!(seen(notes), [1, 2, 4, 5]);
+    assert!(notes.keep(held[2].as_ref(), || std::sync::Arc::new(Note(6, alive.clone()))));
+    assert_eq!(seen(notes), [2, 4, 5, 6]);
+    assert_eq!(held[0].as_ref().and_then(|n| n.get::<Note>()).map(|n| n.0), Some(1));
+    drop(held);
     ReleaseCachedPlan(read);
     DropCachedPlan(first);
 
     let second = adopt_saved(&found);
     let read = bound(second);
-    assert_eq!(seen(CachedPlanNotes(read).unwrap()), [1, 2, 3, 4]);
+    assert_eq!(seen(CachedPlanNotes(read).unwrap()), [2, 4, 5, 6]);
     drop(found);
     drop(store);
     assert_eq!(std::sync::Arc::strong_count(&alive), 5, "the plan keeps its entry, and the entry its notes");
+    assert!(CachedPlanLives(read));
     ReleaseCachedPlan(read);
     DropCachedPlan(second);
+    assert!(!CachedPlanLives(read) && !CachedPlanLives(CachedPlanHandle::NULL));
     assert_eq!(std::sync::Arc::strong_count(&alive), 1);
     ReleaseCachedPlan(plan);
     DropCachedPlan(h);

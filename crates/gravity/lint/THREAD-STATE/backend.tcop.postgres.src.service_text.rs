@@ -1,1 +1,3 @@
-backend/tcop/postgres/src/service_text.rs	CLEARED	pgport	key:(the thread's view count, the role, the search path's generation)	leader	pg_advisory_unlock_all() found to be the built-in function, with EXECUTE for the role; asked again when any of the three moves
+backend/tcop/postgres/src/service_text.rs	BLOCKS	unittest	test	test	the service texts' unit tests: the blocks this thread still gets from their counting allocator (#[cfg(test)] mod tests)
+backend/tcop/postgres/src/service_text.rs	CLEARED	pgport	key:(the invalidations the thread took in, the role, the search path's generation)	leader	pg_advisory_unlock_all() found to be the built-in function, with EXECUTE for the role; asked again when any of the three moves
+backend/tcop/postgres/src/service_text.rs	NET	unittest	test	test	the service texts' unit tests: this thread's net bytes from their counting allocator (#[cfg(test)] mod tests)

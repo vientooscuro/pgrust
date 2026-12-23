@@ -4,8 +4,10 @@
 use core::cell::Cell;
 
 use mcx::{Mcx, PgVec, SendRoot};
-use pgsync::OnceLock;
+use pgsync::atomic::{AtomicBool, Ordering};
+use pgsync::RwLock;
 use types_core::Oid;
+use types_dest::CommandDest;
 use types_error::PgResult;
 use types_nodes::node_tree::Node;
 use types_nodes::parsenodes::{SetOperation, TransactionStmtKind::*, VariableSetKind::*};
@@ -13,7 +15,7 @@ use types_nodes::rawnodes::{DistinctClause, RawStmt};
 use types_nodes::NodeTag;
 use types_portal::{QueryCompletion, CMDTAG_SELECT};
 
-// A driver has a handful; the rest of the texts are parsed as they come.
+// A driver has a handful. Past them a new text takes the place of one no one sent lately (`Kept::place`).
 const PLACES: usize = 32;
 const TEXT_MAX: usize = 256;
 
@@ -23,52 +25,105 @@ const PROCEDURE_RELATION_ID: Oid = 1255;
 
 struct Parsed {
     text: Box<str>,
+    // Lives in `root`; read under the lock alone, which hands no reference out (`parsed`).
     list: &'static [RawStmt<'static>],
-    // Holds the list, for the life of the process.
-    _root: SendRoot,
+    // Taken only by the drop.
+    root: Option<SendRoot>,
+    // Sent since the hand last passed.
+    used: AtomicBool,
 }
 
-// SAFETY: the trees are plain nodes in `_root`, written once before the value
-// is shared and only read since (`parsed` copies out of them), and the root is
-// a parentless SendRoot that no thread frees.
+// SAFETY: the trees are plain nodes in `root`, a parentless SendRoot any
+// thread may free, written once before the value is shared and only read since.
 unsafe impl Send for Parsed {}
 // SAFETY: as `Send`: shared references only read.
 unsafe impl Sync for Parsed {}
 
-static KEPT: [OnceLock<Parsed>; PLACES] = [const { OnceLock::new() }; PLACES];
+impl Parsed {
+    // `list` copied. The root goes with the value however the copy ends.
+    fn of(text: &str, list: &[RawStmt<'_>]) -> PgResult<Parsed> {
+        let root = SendRoot::new_owned_unpooled_sized("ServiceText", OWNER, 1024);
+        let mut p = Parsed { text: text.into(), list: &[], root: Some(root), used: AtomicBool::new(false) };
+        let mcx = p.root.as_mut().expect("made above").mcx();
+        // SAFETY: what is allocated through the handle is reached through the value alone, whose drop frees the root.
+        p.list = copy_list(unsafe { core::mem::transmute::<Mcx<'_>, Mcx<'static>>(mcx) }, list)?.leak();
+        Ok(p)
+    }
+}
+
+impl Drop for Parsed {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            // SAFETY: the list was reached through this value alone.
+            unsafe { root.free_arena() };
+        }
+    }
+}
+
+struct Kept {
+    texts: Vec<Parsed>,
+    hand: usize,
+}
+
+static KEPT: RwLock<Kept> = RwLock::new(Kept { texts: Vec::new(), hand: 0 });
+
+impl Kept {
+    fn of(&self, text: &str) -> Option<&Parsed> {
+        self.texts.iter().find(|p| *p.text == *text)
+    }
+
+    // The text the newcomer takes the place of: the next one not sent since the hand was there before.
+    fn place(&mut self) -> usize {
+        loop {
+            let i = self.hand;
+            self.hand = (i + 1) % self.texts.len();
+            if !self.texts[i].used.swap(false, Ordering::Relaxed) {
+                return i;
+            }
+        }
+    }
+}
 
 const OWNER: memledger::Owner = memledger::Owner::Cache(memledger::Holder::Of(memledger::Consumer::CatalogL2));
 
 /// The parse of `text` when it was kept: a copy, as the statements may write to their trees.
 pub(crate) fn parsed<'mcx>(mcx: Mcx<'mcx>, text: &str) -> PgResult<Option<PgVec<'mcx, RawStmt<'mcx>>>> {
-    let Some(p) = KEPT.iter().map_while(|p| p.get()).find(|p| *p.text == *text) else { return Ok(None) };
+    let kept = KEPT.read().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = kept.of(text) else { return Ok(None) };
+    if !p.used.load(Ordering::Relaxed) {
+        p.used.store(true, Ordering::Relaxed);
+    }
     copy_list(mcx, p.list).map(Some)
 }
 
 /// Keep the parse of `text` if it is all commands of constant meaning.
 pub(crate) fn keep(text: &str, list: &[RawStmt<'_>]) {
-    if text.len() > TEXT_MAX || list.is_empty() || KEPT[PLACES - 1].get().is_some() || !list.iter().all(|r| r.stmt.is_some_and(constant)) {
+    if text.len() > TEXT_MAX || list.is_empty() || !list.iter().all(|r| r.stmt.is_some_and(constant)) {
         return;
     }
     // Nothing of the parse follows a setting: no string, no quoted or non-ASCII name.
     if !text.bytes().all(|b| b.is_ascii() && !matches!(b, b'\'' | b'"' | b'\\' | b'$')) {
         return;
     }
-    if KEPT.iter().map_while(|p| p.get()).any(|p| *p.text == *text) {
+    if KEPT.read().unwrap_or_else(|e| e.into_inner()).of(text).is_some() {
         return;
     }
+    // What the texts take is made and freed on their account, whichever session does it: declared first, it ends last.
     let _home = memledger::Home::of(OWNER.acct()).enter();
-    let mut root = SendRoot::new_owned_unpooled("ServiceText", OWNER);
-    // SAFETY: the list lives in the root's context, which its holder never frees.
-    let kept = copy_list(unsafe { core::mem::transmute::<Mcx<'_>, Mcx<'static>>(root.mcx()) }, list);
-    let Ok(kept) = kept else { return };
-    let mut p = Parsed { text: text.into(), list: kept.leak(), _root: root };
-    for place in &KEPT {
-        match place.set(p) {
-            Ok(()) => return,
-            Err(back) => p = back,
-        }
-    }
+    let Ok(p) = Parsed::of(text, list) else { return };
+    let mut kept = KEPT.write().unwrap_or_else(|e| e.into_inner());
+    // Another session was quicker: `p` goes, once the lock is let go.
+    let gone = if kept.of(text).is_some() {
+        Some(p)
+    } else if kept.texts.len() < PLACES {
+        kept.texts.push(p);
+        None
+    } else {
+        let i = kept.place();
+        Some(core::mem::replace(&mut kept.texts[i], p))
+    };
+    drop(kept);
+    drop(gone);
 }
 
 fn copy_list<'d>(mcx: Mcx<'d>, list: &[RawStmt<'_>]) -> PgResult<PgVec<'d, RawStmt<'d>>> {
@@ -130,9 +185,9 @@ fn unlocks_all(stmt: Node<'_>) -> bool {
 }
 
 thread_local! {
-    // The views, the role and the search path under which the name was found
-    // to be the built-in function's and the role to have EXECUTE on it.
-    static CLEARED: Cell<Option<(u64, Oid, u64)>> = const { Cell::new(None) };
+    // The invalidations taken in (the views' moves, the messages), the role and the search path under which the name
+    // was found to be the built-in function's and the role to have EXECUTE on it.
+    static CLEARED: Cell<Option<(u64, u64, Oid, u64)>> = const { Cell::new(None) };
 }
 
 // RowDescription of one column, void, by the function's name; its row, void's empty text.
@@ -140,12 +195,20 @@ const ROW_DESCRIPTION: &[u8] = b"\x00\x01pg_advisory_unlock_all\x00\x00\x00\x00\
 const DATA_ROW: &[u8] = b"\x00\x01\x00\x00\x00\x00";
 
 /// `stmt` run here when it is the reset's query, its rows sent. None: it takes the ordinary way, as anything that would
-/// tell the two apart asks for: a snapshot the transaction keeps (`explicit`: a block the client opened), another
+/// tell the two apart asks for: a client that reads no wire (--single), the transaction's first snapshot, another
 /// function under the name, no EXECUTE on this one, a hook or a setting that reports queries or plans.
-pub(crate) fn run_unlock_all(mcx: Mcx<'_>, stmt: Node<'_>, explicit: bool) -> PgResult<Option<QueryCompletion>> {
+/// `block`: in a block the client opened. `later`: the statements the message runs after it.
+pub(crate) fn run_unlock_all(mcx: Mcx<'_>, stmt: Node<'_>, block: bool, later: &[RawStmt<'_>], dest: CommandDest) -> PgResult<Option<QueryCompletion>> {
     use guc_tables::backing as g;
+    // A query takes its transaction's first snapshot: what the transaction sees from then on, and no isolation level after
+    // it (25001). Only a reset's DISCARDs, or the end of the message, ask nothing of it.
+    let snapshot_shows = || {
+        !snapmgr::FirstSnapshotSet()
+            && (block || !later.iter().all(|r| r.stmt.is_some_and(|s| s.node_tag() == NodeTag::T_DiscardStmt)))
+    };
     if stmt.node_tag() != NodeTag::T_SelectStmt || !unlocks_all(stmt)
-        || (explicit && xact::IsolationUsesXactSnapshot())
+        || dest != CommandDest::Remote
+        || snapshot_shows()
         || execmain_seams::tap_executor_hooks_active::call_if_or(false, |f| f())
         || queryjumble::IsQueryIdEnabled()
         || g::Debug_print_parse() || g::Debug_print_rewritten() || g::Debug_print_plan()
@@ -167,8 +230,9 @@ pub(crate) fn run_unlock_all(mcx: Mcx<'_>, stmt: Node<'_>, explicit: bool) -> Pg
 fn cleared(mcx: Mcx<'_>) -> PgResult<bool> {
     let user = miscinit::GetUserId();
     let path = catalog_namespace::ActiveSearchPathGeneration()?;
-    let now = |moves| Some((moves, user, path));
-    if CLEARED.get() == now(l2cache::view_moves()) {
+    // Counted before the look below: what an invalidation changes while it goes on is asked again at the next call.
+    let now = Some((l2cache::view_moves(), sinval::SharedInvalidMessageCounter(), user, path));
+    if CLEARED.get() == now {
         return Ok(true);
     }
     // Every function a call without arguments could mean, a schema-qualified name's too.
@@ -181,7 +245,7 @@ fn cleared(mcx: Mcx<'_>) -> PgResult<bool> {
             types_nodes::parsenodes::ACL_EXECUTE,
         )? == 0;
     if ours {
-        CLEARED.set(now(l2cache::view_moves()));
+        CLEARED.set(now);
     }
     Ok(ours)
 }
@@ -241,5 +305,126 @@ mod tests {
             keep(text, &raw(mcx, text));
             assert!(parsed(mcx, text).unwrap().is_none(), "{text}");
         }
+        texts_make_room(mcx);
     }
+
+    // A part of the test above: the texts are the process's.
+    fn texts_make_room(mcx: Mcx<'_>) {
+        // One in use stays while others come once and go.
+        for n in 0..3 * PLACES {
+            assert!(parsed(mcx, "COMMIT").unwrap().is_some(), "after {n} others");
+            let text = format!("RESET ALL{}", " ".repeat(n + 1));
+            keep(&text, &raw(mcx, &text));
+            assert!(KEPT.read().unwrap().of(&text).is_some(), "{n}: not kept");
+        }
+        assert_eq!(KEPT.read().unwrap().texts.len(), PLACES);
+
+        // A thousand texts in turn, while another session sends one they push out: it reads the parser's tree or none, and
+        // what the texts take stays what PLACES of them take.
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let victim = "RESET victim;CLOSE ALL";
+        let turns = |rounds: usize| {
+            let ctx = mcx::MemoryContext::new("service text turns");
+            let texts: Vec<String> = (0..1000).map(|n| format!("RESET a{n};UNLISTEN *")).collect();
+            let lists: Vec<_> = texts.iter().map(|t| raw(ctx.mcx(), t)).collect();
+            let before = NET.get();
+            for _ in 0..rounds {
+                texts.iter().zip(&lists).for_each(|(t, l)| keep(t, l));
+            }
+            NET.get() - before
+        };
+        let other = std::thread::spawn(move || {
+            let ctx = mcx::MemoryContext::new("service text reader");
+            let list = raw(ctx.mcx(), victim);
+            let want = format!("{:?}", list.iter().map(|r| r.stmt).collect::<Vec<_>>());
+            let (mut net, mut read, mut lost) = (0, 0, 0);
+            while !DONE.load(Ordering::Relaxed) || read == 0 || lost == 0 {
+                let scratch = mcx::MemoryContext::new("service text read");
+                match parsed(scratch.mcx(), victim).unwrap() {
+                    Some(got) => {
+                        read += 1;
+                        assert_eq!(format!("{:?}", got.iter().map(|r| r.stmt).collect::<Vec<_>>()), want);
+                    }
+                    None => {
+                        lost += 1;
+                        let before = NET.get();
+                        keep(victim, &list);
+                        net += NET.get() - before;
+                    }
+                }
+            }
+            net
+        });
+        let mut net = turns(5);
+        DONE.store(true, Ordering::Relaxed);
+        while !other.is_finished() {
+            net += turns(1);
+        }
+        net += other.join().unwrap();
+        // the places held smaller texts before: they grow once, not with every text
+        assert!(net < (PLACES * 8192) as isize, "{net} bytes more after thousands of texts");
+    }
+
+    /// A parse taken in gives back every byte when it goes, and one whose copy fails half-way leaves none.
+    #[test]
+    fn a_kept_parse_gives_its_root_back() {
+        let ctx = mcx::MemoryContext::new("service text root");
+        let list = raw(ctx.mcx(), &"CLOSE ALL;".repeat(400));
+        // what a root takes to be made at all
+        BLOCKS.set(1000);
+        drop(Parsed::of("a text", &[]).unwrap());
+        let bare = 1000 - BLOCKS.replace(u32::MAX);
+        let mut failed = 0;
+        for blocks in bare.. {
+            let before = NET.get();
+            BLOCKS.set(blocks);
+            let p = Parsed::of("a text", &list);
+            BLOCKS.set(u32::MAX);
+            let done = p.is_ok();
+            if done {
+                assert!(NET.get() - before > 400 * core::mem::size_of::<RawStmt<'_>>() as isize, "the counter sees the root's blocks");
+            }
+            drop(p);
+            assert_eq!(NET.get(), before, "{blocks} blocks");
+            if done {
+                break;
+            }
+            failed += 1;
+        }
+        assert!(failed >= 2, "the copy failed before its vector and in its trees");
+    }
+
+    thread_local! {
+        // This thread's bytes from the global allocator, less those it gave back.
+        static NET: Cell<isize> = const { Cell::new(0) };
+        // How many blocks as large as a context's this thread still gets.
+        static BLOCKS: Cell<u32> = const { Cell::new(u32::MAX) };
+    }
+
+    struct Counting;
+
+    // SAFETY: the system's allocator, counted.
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+            if l.size() >= 1024 {
+                match BLOCKS.try_with(Cell::get) {
+                    Ok(0) => return core::ptr::null_mut(),
+                    Ok(n) if n != u32::MAX => BLOCKS.set(n - 1),
+                    _ => {}
+                }
+            }
+            let _ = NET.try_with(|n| n.set(n.get() + l.size() as isize));
+            // SAFETY: the caller's contract.
+            unsafe { std::alloc::System.alloc(l) }
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+            let _ = NET.try_with(|n| n.set(n.get() - l.size() as isize));
+            // SAFETY: the caller's contract.
+            unsafe { std::alloc::System.dealloc(p, l) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
 }

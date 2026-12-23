@@ -930,7 +930,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
         check_for_interrupts()?;
 
         if service {
-            if let Some(qc) = service_text::run_unlock_all(mcx, stmt, explicit_block)? {
+            if let Some(qc) = service_text::run_unlock_all(mcx, stmt, explicit_block, &parsetree_list[idx + 1..], dest)? {
                 end_parsetree(stmt, is_last, use_implicit_block)?;
                 tcop_dest::EndCommand(&qc, dest, false)?;
                 continue;

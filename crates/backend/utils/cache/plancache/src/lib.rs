@@ -36,7 +36,7 @@ pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanLives, CachedPlanNotes, CachedPlanSharedSelect,
     CachedPlanSlotBound, CachedPlanSlotGeneric, CachedPlanStands, InlinedBodyReadsSession, LinkSharedExpression,
     LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedRowTypes, NoteInlinedSessionLiteral, NoteSharedStatement,
-    PlanNote, PlanNotes, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan,
+    KeptNote, PlanNote, PlanNotes, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan,
     ShareFunctionSource, SharedEvent,
     SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
     SharedStatementStats, UnlinkSharedFunction, WithCachedPlanQueryList,

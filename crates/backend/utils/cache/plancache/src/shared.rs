@@ -585,38 +585,60 @@ struct SourcePart {
 }
 
 /// What the executor's side worked out about a published plan, kept with the
-/// plan for the next backend that reads it in place. Filled only: a note is
-/// never taken back or replaced, so a reader's reference is good while the
-/// reader's plan is.
+/// plan for the next backend that reads it in place.
 #[derive(Default)]
-pub struct PlanNotes(OnceLock<Box<[OnceLock<PlanNote>; PLAN_NOTES]>>);
+pub struct PlanNotes(OnceLock<Box<Mutex<Vec<PlanNote>>>>);
 
-pub type PlanNote = Box<dyn core::any::Any + Send + Sync>;
+pub type PlanNote = Arc<dyn core::any::Any + Send + Sync>;
 
 // One per way sessions of one environment admit a plan, and a few made anew
 // after a catalog change the entry outlives.
 const PLAN_NOTES: usize = 4;
 
+/// A reader's hold on a note, which may be replaced meanwhile. What it says of
+/// the plan's nodes is good while the reader's reference to the plan is.
+pub struct KeptNote(core::mem::ManuallyDrop<PlanNote>);
+
+impl KeptNote {
+    pub fn get<T: core::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl Drop for KeptNote {
+    fn drop(&mut self) {
+        // the last hold on a replaced note frees it: on the store's account
+        let _home = home().enter();
+        // SAFETY: dropped once, here.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
 impl PlanNotes {
-    pub fn iter(&self) -> impl Iterator<Item = &(dyn core::any::Any + Send + Sync)> {
-        self.0.get().into_iter().flat_map(|places| places.iter()).map_while(OnceLock::get).map(|n| &**n)
+    /// The notes kept now, the oldest first.
+    pub fn all(&self) -> [Option<KeptNote>; PLAN_NOTES] {
+        let Some(kept) = self.0.get() else { return Default::default() };
+        let kept = lock(kept);
+        core::array::from_fn(|i| kept.get(i).map(|n| KeptNote(core::mem::ManuallyDrop::new(n.clone()))))
     }
 
-    /// Keep the note `make` builds, on the store's account. False when there
-    /// is no room, or another backend took the last place meanwhile.
-    pub fn add(&self, make: impl FnOnce() -> PlanNote) -> bool {
+    /// Keep the note `make` builds, on the store's account: in the place of
+    /// `spent`, a note that serves nobody any more, else, when there is no
+    /// free one, of the oldest. Whether it took another's.
+    pub fn keep(&self, spent: Option<&KeptNote>, make: impl FnOnce() -> PlanNote) -> bool {
         let _home = home().enter();
-        let places = self.0.get_or_init(Default::default);
-        let Some(first) = places.iter().position(|n| n.get().is_none()) else { return false };
-        let mut note = make();
-        for place in &places[first..] {
-            match place.set(note) {
-                Ok(()) => return true,
-                Err(back) => note = back,
-            }
-        }
-        false
+        let note = make();
+        let mut kept = lock(self.0.get_or_init(Default::default));
+        let gone = spent.and_then(|s| kept.iter().position(|n| Arc::ptr_eq(n, &s.0))).or((kept.len() >= PLAN_NOTES).then_some(0));
+        let gone = gone.map(|i| kept.remove(i));
+        kept.push(note);
+        drop(kept);
+        gone.is_some()
     }
+}
+
+fn lock(kept: &Mutex<Vec<PlanNote>>) -> std::sync::MutexGuard<'_, Vec<PlanNote>> {
+    kept.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct Entry {
