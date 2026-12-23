@@ -984,8 +984,9 @@ pub fn nest_scan(gx: &Gx<'_, '_>, k: usize, m: &RowMark) -> Option<usize> {
     // scan)): or, for an UPDATE / DELETE `dml_form` admits, a LEFT or ANTI hash probe (nest_write.rs G6: its build reruns
     // over its relation's refetched row, or none) or a LEFT nest (G2: its inner re-opened over the refetched row, or
     // none) in its own pipeline: each hands on one row per substituted row
+    // or a lock's nest over a Memoize (`memo` below), its key looked up once per row
     let left_write = |o: &Op<'_>| q == k && (left_joins(o) || matches!(o, Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_ANTI, .. }))) && write();
-    let before = |o: &Op<'_>| one_row(o) || q == k && (nest_const(o) || nest_left_joins(o)) && lock() || left_write(o);
+    let before = |o: &Op<'_>| one_row(o) || lock() && (nest_memo_joins(o) || q == k && (nest_const(o) || nest_left_joins(o))) || left_write(o);
     // D3291: or a row lock's nest whose inner holds one Memoize (`nest_memo_joins`), in its own pipeline or a producer the
     // recheck reruns (`recheck_on` empties every memo of the program); D3688: or, in its own pipeline, an
     // UPDATE's / DELETE's nest_ref.rs `chain` admits

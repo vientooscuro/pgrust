@@ -62,9 +62,11 @@ step ex2      { SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND EXISTS
 step ni       { SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND j.own NOT IN (SELECT own FROM lim_bad) ORDER BY j.prio FOR UPDATE; }
 step ni2      { SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND j.own NOT IN (SELECT own FROM lim_bad) ORDER BY j.prio LIMIT 2 FOR UPDATE; }
 step ni2off   { SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND j.own NOT IN (SELECT own FROM lim_bad) ORDER BY j.prio LIMIT 2 OFFSET 1 FOR UPDATE SKIP LOCKED; }
-step memo     { SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; }
+step memo     { SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; SET join_collapse_limit = 1; }
 step xm2      { EXPLAIN (COSTS OFF) SELECT m.id, m.prio, o.name FROM lim_many m JOIN lim_own o ON o.id = m.own WHERE m.st = 'new' ORDER BY m.prio, m.id LIMIT 2 FOR UPDATE; }
 step qm2      { SELECT m.id, m.prio, o.name FROM lim_many m JOIN lim_own o ON o.id = m.own WHERE m.st = 'new' ORDER BY m.prio, m.id LIMIT 2 FOR UPDATE; }
+step xthree   { EXPLAIN (COSTS OFF) SELECT m.id, o.name, j.prio FROM lim_many m JOIN lim_own o ON o.id = m.own JOIN lim_job j ON j.id = m.id WHERE m.st = 'new' ORDER BY m.id LIMIT 2 FOR UPDATE; }
+step qthree   { SELECT m.id, o.name, j.prio FROM lim_many m JOIN lim_own o ON o.id = m.own JOIN lim_job j ON j.id = m.id WHERE m.st = 'new' ORDER BY m.id LIMIT 2 FOR UPDATE; }
 step qm3off   { SELECT m.id, m.prio, o.name FROM lim_many m JOIN lim_own o ON o.id = m.own WHERE m.st = 'new' ORDER BY m.prio, m.id LIMIT 3 OFFSET 1 FOR UPDATE; }
 step c2       { COMMIT; }
 
@@ -116,6 +118,12 @@ permutation memo xm2 b1 touchm1 b2 qm2 c1 freem c2
 permutation memo b1 donem1 b2 qm2 c1 freem c2
 permutation memo b1 movedm1 b2 qm2 c1 freem c2
 permutation memo b1 own1 b2 qm3off c1 freem c2
+# another nested loop above it, no Sort
+permutation memo xthree b1 touchm1 b2 qthree c1 freem c2
+permutation memo b1 donem1 b2 qthree c1 freem c2
+permutation memo b1 movedm1 b2 qthree c1 freem c2
+permutation memo b1 touch1 b2 qthree c1 free c2
+permutation memo b1 own1 b2 qthree c1 freem c2
 # a transaction snapshot never rechecks
 permutation b1 touch1 rr2 q2 c1 c2
 permutation b1 touch1 ser2 q2 c1 c2

@@ -704,7 +704,7 @@ step c1: COMMIT;
 step c2: COMMIT;
 
 starting permutation: memo xm2 b1 touchm1 b2 qm2 c1 freem c2
-step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off;
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; SET join_collapse_limit = 1;
 step xm2: EXPLAIN (COSTS OFF) SELECT m.id, m.prio, o.name FROM lim_many m JOIN lim_own o ON o.id = m.own WHERE m.st = 'new' ORDER BY m.prio, m.id LIMIT 2 FOR UPDATE;
 QUERY PLAN                                                              
 ------------------------------------------------------------------------
@@ -753,7 +753,7 @@ id
 step c2: COMMIT;
 
 starting permutation: memo b1 donem1 b2 qm2 c1 freem c2
-step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off;
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; SET join_collapse_limit = 1;
 step b1: BEGIN;
 step donem1: UPDATE lim_many SET st = 'done' WHERE id = 1;
 step b2: BEGIN;
@@ -783,7 +783,7 @@ id
 step c2: COMMIT;
 
 starting permutation: memo b1 movedm1 b2 qm2 c1 freem c2
-step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off;
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; SET join_collapse_limit = 1;
 step b1: BEGIN;
 step movedm1: UPDATE lim_many SET own = 3 WHERE id = 1;
 step b2: BEGIN;
@@ -813,7 +813,7 @@ id
 step c2: COMMIT;
 
 starting permutation: memo b1 own1 b2 qm3off c1 freem c2
-step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off;
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; SET join_collapse_limit = 1;
 step b1: BEGIN;
 step own1: UPDATE lim_own SET name = 'renamed' WHERE id = 1;
 step b2: BEGIN;
@@ -839,6 +839,171 @@ id
 11
 12
 (8 rows)
+
+step c2: COMMIT;
+
+starting permutation: memo xthree b1 touchm1 b2 qthree c1 freem c2
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; SET join_collapse_limit = 1;
+step xthree: EXPLAIN (COSTS OFF) SELECT m.id, o.name, j.prio FROM lim_many m JOIN lim_own o ON o.id = m.own JOIN lim_job j ON j.id = m.id WHERE m.st = 'new' ORDER BY m.id LIMIT 2 FOR UPDATE;
+QUERY PLAN                                                              
+------------------------------------------------------------------------
+Limit                                                                   
+  ->  LockRows                                                          
+        ->  Nested Loop                                                 
+              ->  Nested Loop                                           
+                    ->  Index Scan using lim_many_pkey on lim_many m    
+                          Filter: (st = 'new'::text)                    
+                    ->  Memoize                                         
+                          Cache Key: m.own                              
+                          Cache Mode: logical                           
+                          ->  Index Scan using lim_own_pkey on lim_own o
+                                Index Cond: (id = m.own)                
+              ->  Index Scan using lim_job_pkey on lim_job j            
+                    Index Cond: (id = m.id)                             
+(13 rows)
+
+step b1: BEGIN;
+step touchm1: UPDATE lim_many SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step qthree: SELECT m.id, o.name, j.prio FROM lim_many m JOIN lim_own o ON o.id = m.own JOIN lim_job j ON j.id = m.id WHERE m.st = 'new' ORDER BY m.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step qthree: <... completed>
+id|name|prio
+--+----+----
+ 1|o1  |  10
+ 2|o2  |  20
+(2 rows)
+
+step freem: SELECT id FROM lim_many ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+ 7
+ 8
+ 9
+10
+11
+12
+(10 rows)
+
+step c2: COMMIT;
+
+starting permutation: memo b1 donem1 b2 qthree c1 freem c2
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; SET join_collapse_limit = 1;
+step b1: BEGIN;
+step donem1: UPDATE lim_many SET st = 'done' WHERE id = 1;
+step b2: BEGIN;
+step qthree: SELECT m.id, o.name, j.prio FROM lim_many m JOIN lim_own o ON o.id = m.own JOIN lim_job j ON j.id = m.id WHERE m.st = 'new' ORDER BY m.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step qthree: <... completed>
+id|name|prio
+--+----+----
+ 2|o2  |  20
+ 3|o1  |  30
+(2 rows)
+
+step freem: SELECT id FROM lim_many ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+ 7
+ 8
+ 9
+10
+11
+12
+(9 rows)
+
+step c2: COMMIT;
+
+starting permutation: memo b1 movedm1 b2 qthree c1 freem c2
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; SET join_collapse_limit = 1;
+step b1: BEGIN;
+step movedm1: UPDATE lim_many SET own = 3 WHERE id = 1;
+step b2: BEGIN;
+step qthree: SELECT m.id, o.name, j.prio FROM lim_many m JOIN lim_own o ON o.id = m.own JOIN lim_job j ON j.id = m.id WHERE m.st = 'new' ORDER BY m.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step qthree: <... completed>
+id|name|prio
+--+----+----
+ 2|o2  |  20
+ 3|o1  |  30
+(2 rows)
+
+step freem: SELECT id FROM lim_many ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+ 7
+ 8
+ 9
+10
+11
+12
+(9 rows)
+
+step c2: COMMIT;
+
+starting permutation: memo b1 touch1 b2 qthree c1 free c2
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; SET join_collapse_limit = 1;
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step qthree: SELECT m.id, o.name, j.prio FROM lim_many m JOIN lim_own o ON o.id = m.own JOIN lim_job j ON j.id = m.id WHERE m.st = 'new' ORDER BY m.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step qthree: <... completed>
+id|name|prio
+--+----+----
+ 1|o1  |  10
+ 2|o2  |  20
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: memo b1 own1 b2 qthree c1 freem c2
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off; SET join_collapse_limit = 1;
+step b1: BEGIN;
+step own1: UPDATE lim_own SET name = 'renamed' WHERE id = 1;
+step b2: BEGIN;
+step qthree: SELECT m.id, o.name, j.prio FROM lim_many m JOIN lim_own o ON o.id = m.own JOIN lim_job j ON j.id = m.id WHERE m.st = 'new' ORDER BY m.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step qthree: <... completed>
+id|name   |prio
+--+-------+----
+ 1|renamed|  10
+ 2|o2     |  20
+(2 rows)
+
+step freem: SELECT id FROM lim_many ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+ 7
+ 8
+ 9
+10
+11
+12
+(10 rows)
 
 step c2: COMMIT;
 
