@@ -1104,12 +1104,14 @@ fn unnamed_execute(sql: &str, value: &[u8]) -> Vec<u8> {
 #[test]
 fn an_execute_is_published_after_its_reply() {
     install_fixtures();
-    let pair = [unnamed_execute("select $1", b"43"), unnamed_execute("select $1 ", b"44")].concat();
-    run_session([unnamed_execute("select $1", b"42"), sync_msg(), pair, sync_msg()].concat());
+    // Texts of its own: what another test of the process published first is not offered again.
+    let (sql, other) = ("select $1 as published", "select $1 as published_too");
+    let pair = [unnamed_execute(sql, b"43"), unnamed_execute(other, b"44")].concat();
+    run_session([unnamed_execute(sql, b"42"), sync_msg(), pair, sync_msg()].concat());
     let made = PUBLICATIONS.with(RefCell::take);
     let of = |sql: &str, sent: &str| (sql.to_owned(), sent.to_owned());
     // the pipeline's first reply waits in the send buffer for the Sync
-    assert_eq!(made, [of("select $1", "Z12DCZ"), of("select $1", "Z12DCZ"), of("select $1 ", "Z12DCZ12DC12DCZ")]);
+    assert_eq!(made, [of(sql, "Z12DCZ"), of(sql, "Z12DCZ"), of(other, "Z12DCZ12DC12DCZ")]);
 }
 
 // An error raised while the copies are made, after the ReadyForQuery, is no reply of the server's: the next statement's
@@ -1128,7 +1130,7 @@ fn an_error_of_the_publication_never_reaches_the_client() {
 #[test]
 fn an_execute_that_rejects_a_value_is_published_too() {
     install_generate_series_fixture();
-    let sql = "SELECT * FROM generate_series(1, $1, 0)";
+    let sql = "SELECT * FROM generate_series(1, $1, 0) AS rejected";
     let all = frames(&run_session([unnamed_execute(sql, b"1"), sync_msg()].concat()));
     let err = all.iter().find(|(t, _)| *t == b'E').expect("a zero step is an error");
     assert_eq!(error_field(&err.1, b'C').as_deref(), Some("22023"));
