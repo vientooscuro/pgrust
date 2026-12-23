@@ -395,11 +395,13 @@ fn compact_query_arena(h: CachedPlanSourceHandle) -> PgResult<()> {
 }
 
 fn ctx_ref<'a>(ctx: *mut MemoryContext) -> &'a MemoryContext {
+    assert!(!ctx.is_null(), "plancache: a source that reads its shared entry has no arena");
     // SAFETY: leak_ctx provenance (see ctx_mcx).
     unsafe { &*ctx }
 }
 
 fn ctx_mcx(ctx: *mut MemoryContext) -> Mcx<'static> {
+    assert!(!ctx.is_null(), "plancache: a source that reads its shared entry has no arena");
     // SAFETY: ctx came from leak_ctx and is reclaimed only after its owning
     // registry slot (the only path to it) is removed.
     unsafe { (*ctx).mcx() }

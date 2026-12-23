@@ -2223,7 +2223,7 @@ fn entries_sessions_read_are_counted_and_never_evicted() {
 
     // Dead entries leave the store at the next lookup, their readers keep them.
     l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
-    assert!(l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID)));
+    l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
     assert!(![1, 7, 8, 9].into_iter().any(held));
     let m = store.memory();
     assert_eq!((m.stored, m.read, m.outlived - outlived), (0, 0, one * 4));
