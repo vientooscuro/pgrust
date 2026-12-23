@@ -16,7 +16,7 @@ use ::types_portal::{
     FETCH_ALL,
 };
 
-use crate::{check_for_interrupts, loc, set_xact_started, xact_started, ResetUsage, ShowUsage};
+use crate::{check_for_interrupts, loc, service_text, set_xact_started, xact_started, ResetUsage, ShowUsage};
 
 fn log_parser_stats() -> bool {
     guc_tables::backing::log_parser_stats()
@@ -879,8 +879,19 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
     crate::extended_query::park_unnamed_stmt();
 
 
-    let parsetree_list = pg_parse_query(mcx, query_string)?;
+    let kept = if log_parser_stats() { None } else { service_text::parsed(mcx, query_string)? };
+    // every statement is a driver's own command, none of which reads a table
+    let service = kept.is_some();
+    let parsetree_list = match kept {
+        Some(list) => list,
+        None => {
+            let list = pg_parse_query(mcx, query_string)?;
+            service_text::keep(query_string, &list);
+            list
+        }
+    };
     crate::stmt_trace::probe("q.parse");
+    let mut explicit_block = xact::IsTransactionBlock();
 
     if check_log_statement(&parsetree_list)? {
         log_statement_line(&parsetree_list, query_string)?;
@@ -917,6 +928,15 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
         }
 
         check_for_interrupts()?;
+
+        if service {
+            if let Some(qc) = service_text::run_unlock_all(mcx, stmt, explicit_block)? {
+                end_parsetree(stmt, is_last, use_implicit_block)?;
+                tcop_dest::EndCommand(&qc, dest, false)?;
+                continue;
+            }
+            explicit_block |= stmt.node_tag() == NodeTag::T_TransactionStmt;
+        }
 
         if analyze_seams::analyze_requires_snapshot::call(parsetree) {
             let snap = snapmgr::GetTransactionSnapshot()?;
@@ -968,7 +988,10 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
             // --single's (DestDebug, the browser's postgres.wasm) too, so a
             // statement there is the server's uncounted simple-query run, not a
             // portal pull Gravity must assume may count its rows.
-            if plantree_list.len() == 1 && matches!(dest, CommandDest::Remote | CommandDest::Debug) {
+            // A utility statement is none of Gravity's: the portal path at once.
+            if plantree_list.len() == 1 && plantree_list[0].commandType != CmdType::CMD_UTILITY
+                && matches!(dest, CommandDest::Remote | CommandDest::Debug)
+            {
                 let mut greceiver = tcop_dest::CreateDestReceiver(dest);
                 // D3550: the statement holds the unnamed portal's place while
                 // Gravity runs it (an unnamed portal left by the extended

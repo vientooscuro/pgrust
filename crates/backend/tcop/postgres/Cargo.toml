@@ -135,6 +135,11 @@ types_guc = { path = "../../../_support/types/types_guc" }
 
 event_trigger_seams = { path = "../../commands/event_trigger_seams" }
 logical_worker_seams = { path = "../../replication/logical_worker_seams" }
+catalog_namespace = { path = "../../catalog/catalog_namespace" }
+aclchk_seams = { path = "../../catalog/aclchk_seams" }
+queryjumble = { path = "../../nodes/queryjumble" }
+copyfuncs = { path = "../../nodes/copyfuncs" }
+execmain_seams = { path = "../../executor/execmain_seams" }
 
 [dev-dependencies]
 fmgr_core = { path = "../../utils/fmgr/fmgr_core" }

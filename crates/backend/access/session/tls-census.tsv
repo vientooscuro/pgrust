@@ -824,6 +824,7 @@ backend/tcop/postgres/src/lib.rs	USE_SEMI_NEWLINE_NEWLINE	non-session
 backend/tcop/postgres/src/lib.rs	XACT_STARTED	non-session
 backend/tcop/postgres/src/passivate.rs	RELEASE_STAGE	non-session
 backend/tcop/postgres/src/passivate.rs	TAIL_REST	non-session
+backend/tcop/postgres/src/service_text.rs	CLEARED	non-session	keyed by the thread's view count, the role and the search path's generation
 backend/tcop/postgres/src/session_tests.rs	CURRENT_RESOWNER	non-session
 backend/tcop/postgres/src/session_tests.rs	INPUT	non-session
 backend/tcop/postgres/src/session_tests.rs	INPUT_POS	non-session
