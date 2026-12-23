@@ -55,7 +55,7 @@ pub(crate) fn make_end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMe
     // D1933B: or the target's scan the inner of one nested loop (write/nest_write.rs `dml`: its view index)
     let nest = crate::ops::modifytable::nest_write::dml(gx, k, w, node);
     // or the drained build rows of the target's own scan (hashjoin/drain/lower.rs `drained_build_target`: a RIGHT ANTI drain)
-    let drained = gx.drained_build_target(k).is_some();
+    let drained = gx.drained_build_target(k).is_some() || gx.right_built(k).is_some();
     // producerchain cluster A: or a COPY-marked row's own ops below its entry (merge/admit.rs `own_entry`)
     // D3501: or a LEFT hash probe whose build no target's scan feeds (update_built.rs `left_built`)
     let entry = crate::ops::modifytable::merge::admit::own_entry(gx, k, w);

@@ -1,5 +1,6 @@
-//! A spooled drain's rows in PostgreSQL's order, where an INSERT reads it: `ON CONFLICT` stores the first row of a key
-//! (rerun/spool/upsert.rs `order_free` says when no order matters), a LIMIT below the write the first rows. The drain
+//! A spooled drain's rows in PostgreSQL's order, where a write reads it: `ON CONFLICT` stores the first row of a key
+//! (rerun/spool/upsert.rs `order_free` says when no order matters), a LIMIT below the write the first rows, an UPDATE or
+//! DELETE writes a target row from the first row that reaches it (lower.rs `first_row_writes`). The drain
 //! hands its build's records on in record order; here the probe spools each joined row with its clauses' hash values, the
 //! reader (spool.rs) then puts every drained row there with its record's index too, and the host sorts them all as
 //! ExecHashJoin returns them: batch by batch, each batch's joined rows in the probe's order, then its unmatched rows as
@@ -47,7 +48,8 @@ impl<'g, 'p> Gx<'g, 'p> {
         !self.graph.drain_orders.is_empty() && !ps.inners().iter().any(|(_, p)| drains(&p.ops)) && (0..ps.len()).all(|d| !drains(&ps[d].ops) || self.drain_place(d).is_some())
     }
 
-    /// Graph drain `d`'s build and order when an INSERT over it reads its rows' order: its own, or the root's.
+    /// Graph drain `d`'s build and order when a write over it reads its rows' order: an INSERT's ON CONFLICT or LIMIT, an
+    /// UPDATE or DELETE that takes a target row's first source row; its own write, or the root's.
     pub(crate) fn sorted_drain(&self, d: usize) -> Option<(usize, &'g DrainOrder<'p>)> {
         let ps = self.pipelines();
         if d >= ps.len() || self.graph.drain_orders.is_empty() {
@@ -57,6 +59,7 @@ impl<'g, 'p> Gx<'g, 'p> {
             let ops = &ps[q].ops[..];
             ops.iter().enumerate().any(|(j, o)| match o {
                 Op::Write(w) if w.cmd == Cmd::Insert => crate::rerun::spool::upsert::order_free(self, ops, j, w).is_err() || crate::frame::iface::holds_limit(&ops[..j]),
+                Op::Write(w) if matches!(w.cmd, Cmd::Update | Cmd::Delete) => self.first_row_writes(q),
                 _ => false,
             })
         };

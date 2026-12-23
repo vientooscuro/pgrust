@@ -244,7 +244,8 @@ impl<'g> Gx<'g, '_> {
         // its ops: quiet ones, then the Build op its Hash adds last (decompose join.rs `map_hash_join`); D3373: under a RIGHT
         // drain also an inner-unique INNER probe (each target row meets at most one row of a REFERENCE-marked relation's
         // build, so it is at most one build record: `right_once`'s first half)
-        let one = |o: &Op<'_>| jt == JoinType::JOIN_RIGHT && matches!(o, Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER, unique: true, catalog: false, .. }));
+        // or under a RIGHT ANTI one; several records of a target row come in PostgreSQL's order (`first_row_writes`)
+        let one = |o: &Op<'_>| matches!(jt, JoinType::JOIN_RIGHT | JoinType::JOIN_RIGHT_ANTI) && matches!(o, Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER, unique, catalog: false, .. }) if *unique || self.drains_placed());
         // D3825 (Hibernate's DeleteWithSubqueryTest: `DELETE FROM panel WHERE clientid IN (SELECT clientid FROM trtpanel) AND
         // deltastamp NOT IN (SELECT deltastamp FROM trtpanel)`, PostgreSQL 18.6's Hash Right Semi Join whose build, the
         // target's scan, filters by the hashed NOT IN): or a hashed SubPlan step at the row in the build (`hashed_row`): the
@@ -274,9 +275,10 @@ impl<'g> Gx<'g, '_> {
         // RIGHT SEMI drain, the probe pipeline a RIGHT drain reads of REFERENCE-marked relations' scans (`fed_right`), its
         // Drain op first: the right join's joined rows, then its drained records, probe the target's hash
         let fed = |i: usize, o: &Op<'_>| jt == JoinType::JOIN_RIGHT_SEMI && i == 0 && matches!(o, Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT, .. })) && fed_right(self, k, w);
-        let probe = matches!(last, Op::Join(JoinDesc::Probe { jointype, catalog: false, .. }) if *jointype == jt) && before.iter().enumerate().all(|(i, o)| i < entry || quiet(o) || joined(o) || fed(i, o));
+        let probe = matches!(last, Op::Join(JoinDesc::Probe { jointype, catalog: false, .. }) if *jointype == jt) && before.iter().enumerate().all(|(i, o)| i < entry || quiet(o) || joined(o) || fed(i, o)) || self.probed_by_arms(k, jt);
         // D3373: a RIGHT drain hands a build row on with every probe row it meets, then each one it met none of
-        let once = jt != JoinType::JOIN_RIGHT || right_once(self, k);
+        // or the rows come in PostgreSQL's order, whose first the write takes (pg_order.rs)
+        let once = jt != JoinType::JOIN_RIGHT || self.drained_arms(k).is_none() && right_once(self, k) || self.drains_placed();
         (own && build && probe && once).then_some(b)
     }
 
@@ -396,15 +398,16 @@ impl<'g> Gx<'g, '_> {
             Op::Join(JoinDesc::Probe { jointype, catalog: false, .. }) => merge && matches!(jointype, JoinType::JOIN_RIGHT | JoinType::JOIN_FULL) || dml && *jointype == jt,
             _ => false,
         };
-        let probes = joins && before.iter().enumerate().all(|(i, o)| i < entry || quiet(o));
-        let once = merge || jt != JoinType::JOIN_RIGHT || right_once(self, k);
+        let probes = joins && before.iter().enumerate().all(|(i, o)| i < entry || quiet(o)) || self.probed_by_arms(k, jt);
+        let once = merge || jt != JoinType::JOIN_RIGHT || self.drained_arms(k).is_none() && right_once(self, k) || self.drains_placed();
         (reads && built && probes && once && self.end_kind(b) == EndKind::Breaker(BreakerKind::HashBuild)).then_some(b)
     }
 
     /// drain (regress updatable_views#865, D2132 narrowed): the arms `first..=last` of a streamed probe union (`drained_arms`)
     /// fill drain `d`'s one spool in arm order (spool.rs, writesubplan's several-arms fill: the first arm declares it, each
-    /// later arm appends) when `d` ends in no write but a plain INSERT, which reads no position (`table_insert`; another
-    /// write's arms are `merge_drained_arms`'), and its tail holds no Append op, and each arm runs only filters, gates,
+    /// later arm appends) when `d` ends in no write but a plain INSERT, which reads no position (`table_insert`), or
+    /// a write of the drained build rows (`probed_by_arms`; a MERGE of the arms' relations: `merge_drained_arms`), and its
+    /// tail holds no Append op, and each arm runs only filters, gates,
     /// projections and its one bare arm marker before its probe, its last op. The marker prunes nothing, or under an INSERT
     /// (never re-run: no recheck, and N3 keeps a rerun set out) by initial steps alone: a pruned arm fills nothing.
     /// PostgreSQL's Append under the hash join runs the arms one after the other, each probe's joined
@@ -422,7 +425,8 @@ impl<'g> Gx<'g, '_> {
                 matches!(op, Op::Join(JoinDesc::Probe { catalog: false, .. })) && before.iter().all(|o| quiet(o) || marker(o)) && before.iter().filter(|o| marker(o)).count() == 1
             })
         };
-        write.is_none_or(table_insert) && !ps[d].ops[jd + 1..].iter().any(|o| matches!(o, Op::Append(_))) && first <= last && last < d && (first..=last).all(arm)
+        let drained = || self.drained_build_target(d).is_some() || self.hashed_union_build(d).is_some();
+        (write.is_none_or(table_insert) || drained()) && !ps[d].ops[jd + 1..].iter().any(|o| matches!(o, Op::Append(_))) && first <= last && last < d && (first..=last).all(arm)
     }
 
     /// INNER-SPOOL: probe `k`'s RIGHT / FULL drain `(d, jd)` when the drain is a nest's embedded inner (`inner_drain_of`) and
@@ -465,6 +469,55 @@ impl<'g> Gx<'g, '_> {
         d >= self.pipelines().len() && spooled_probe(self, d).is_some()
     }
 
+    /// The probe of a write's drained build is a partitioned or inherited relation's streamed arms, `k` the last
+    /// (`drained_arms`): each runs filters, gates, projections and its one bare marker up to its probe of join type `jt`. A
+    /// recheck reruns every arm: the one whose child holds the stored row reads it, the others none (a RIGHT ANTI join's
+    /// row was null-extended: all none).
+    fn probed_by_arms(&self, k: usize, jt: JoinType) -> bool {
+        let marker = |o: &Op<'_>| matches!(o, Op::Append(AppendDesc::Arm { prune: None, .. }));
+        let arm = |q: usize| {
+            self.pipelines()[q].ops.split_last().is_some_and(|(l, before)| {
+                matches!(l, Op::Join(JoinDesc::Probe { jointype, catalog: false, .. }) if *jointype == jt)
+                    && before.iter().all(|o| marker(o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_)))
+                    && before.iter().filter(|o| marker(o)).count() == 1
+            })
+        };
+        self.drained_arms(k).is_some_and(|(f, l)| (f..=l).all(arm))
+    }
+
+    /// The op index of drain `d`'s UPDATE / DELETE of heap relations hashed past its RIGHT Drain op (`UPDATE t .. FROM a LEFT
+    /// JOIN x .. WHERE a.k = t.k`, PostgreSQL's Hash Join of a Hash Right Join's rows with the target hashed): the right
+    /// join's sides scans of REFERENCE-marked relations (`fed_right`), then only filters, gates, projections and INNER
+    /// probes up to the write. Several rows may reach one target row, and ModifyTable writes it from the first, so the
+    /// drain hands them on in PostgreSQL's order (pg_order.rs). A recheck reruns both scans over their stored rows, the
+    /// target's at its newest version, then the drain pipeline (merge/admit.rs `built_target`).
+    pub(crate) fn right_built(&self, d: usize) -> Option<usize> {
+        let ops = &self.pipelines()[d].ops;
+        let (j, w) = ops.iter().enumerate().find_map(|(j, o)| if let Op::Write(w) = o { Some((j, w)) } else { None })?;
+        let plain = matches!(w.cmd, Cmd::Update | Cmd::Delete) && w.merge.is_none() && w.on_conflict.is_none() && w.targets.iter().all(|t| t.kind == TargetKind::Heap);
+        let free = w.mark_descs.iter().all(|m| m.lock == LockKind::None) && !ops.iter().any(|o| matches!(o, Op::Lock(_)));
+        let tail = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER, catalog: false, marks: false, .. }));
+        let served = plain && free && !self.cte_write(d) && ops[..j].iter().skip(1).all(tail) && fed_right(self, d, w) && self.drains_placed();
+        if !served {
+            return None;
+        }
+        // a partitioned or inherited target: the build over its relations' union (merge/route.rs `joined_union`)
+        let built = if w.targets.len() == 1 { crate::ops::modifytable::merge::admit::built_target(self, d, w).is_some() } else { crate::ops::modifytable::merge::route::union_targets(self, d, w).is_some() };
+        built.then_some(j)
+    }
+
+    /// Drain `d`'s UPDATE / DELETE writes a target row from the first of several rows that reach it: a target past the drain
+    /// (`right_built`), or the target's own rows hashed (`drained_build_target`, `hashed_union_build`) where a RIGHT drain's
+    /// probe may meet one more than once (`right_once`) or an inner probe of the build may repeat one.
+    pub(crate) fn first_row_writes(&self, d: usize) -> bool {
+        let repeats = |b: usize| {
+            let Some((m, jt)) = self.pipelines()[d].ops.iter().find_map(|o| if let Op::Join(JoinDesc::Drain { matches, jointype }) = o { Some((*matches, *jointype)) } else { None }) else { return false };
+            let once = || self.life_of(d, m).map(|l| l.0 as usize).is_some_and(|k| self.drained_arms(k).is_none() && right_once(self, k));
+            jt == JoinType::JOIN_RIGHT && !once() || self.pipelines()[b].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Probe { unique: false, .. })))
+        };
+        self.right_built(d).is_some() || self.drained_build_target(d).or_else(|| self.hashed_union_build(d)).is_some_and(repeats)
+    }
+
     /// Row A2a (W2-DRAIN-A2-NOPARTIAL design r3 (1), review r1 F2): the op index of drain `d`'s write when it is an INSTEAD
     /// OF view UPDATE / DELETE: one view target with its INSTEAD OF row trigger for the command, no MERGE, ON CONFLICT, route,
     /// locking mark or row lock. PostgreSQL hands each row to ExecIR{Update,Delete}Triggers: no position, no recheck, no
@@ -475,6 +528,9 @@ impl<'g> Gx<'g, '_> {
     /// (rerun/spool/upsert.rs `order_free`) or is PostgreSQL's (pg_order.rs). So is an INSERT routed through a partitioned root (`root_insert`): the route
     /// only picks the leaf each new row goes to. Any other write keeps its position through the join and has no partial form.
     pub(crate) fn a2a_write(&self, d: usize) -> Option<usize> {
+        if let Some(j) = self.right_built(d) {
+            return Some(j);
+        }
         // A4-MATEND: a MERGE whose MATCHED rows read their position from the probe's own target scan
         if self.merge_drained_target(d).is_some() || self.drained_build_target(d).is_some() || self.merge_drained_arms(d).is_some() || self.hashed_union_build(d).is_some() {
             return self.pipelines()[d].ops.iter().position(|o| matches!(o, Op::Write(_)));
@@ -529,7 +585,7 @@ fn copy_entry(gx: &Gx<'_, '_>, k: usize) -> usize {
 /// a REFERENCE-marked relation's heap (of write `w`, not its target) under filters, gates and projections, the build
 /// ending in its Build op, the probe in its RIGHT probe: a recheck reruns both over their relations' refetched rows (the
 /// probe's none when the row came null-extended: marks.rs `sites_in`) into a fresh spool, then `k`.
-fn fed_right(gx: &Gx<'_, '_>, k: usize, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>) -> bool {
+pub(crate) fn fed_right(gx: &Gx<'_, '_>, k: usize, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>) -> bool {
     use gravity_decompose::{Am, Source};
     use types_nodes::plannodes::RowMarkType;
     let pk = &gx.pipelines()[k];
@@ -618,7 +674,7 @@ fn a2a_refusal(gx: &Gx<'_, '_>, d: usize) -> Option<&'static str> {
     let item = |c: i16| proj.is_some_and(|l| l.iter().any(|n| n.as_target_entry().is_some_and(|t| t.resno == c)));
     // an UPDATE of the drained build rows (`drained_build_target`) carries its old row from the target's own scan, the
     // build whose records the drain hands on (carry.rs reads them from the projection as over a plain hash join)
-    let carried = !w.old_cols.is_empty() && gx.drained_build_target(d).is_none() && gx.hashed_union_build(d).is_none();
+    let carried = !w.old_cols.is_empty() && gx.drained_build_target(d).is_none() && gx.hashed_union_build(d).is_none() && gx.right_built(d).is_none();
     if carried || w.mark_descs.iter().any(|m| m.ctid_col != 0 && !item(m.ctid_col)) {
         return Some(A2END);
     }
@@ -1143,6 +1199,11 @@ mod tests {
         MergeHeap(bool),
         /// An UPDATE of the heap table the build scans under a RIGHT ANTI drain (`bool`: or another one)
         DrainedTarget(bool),
+        /// `DrainedTarget(true)` with a partitioned table's two arms probing (`right`: under a RIGHT drain; `placed`: in a
+        /// statement that notes its build's order)
+        DrainedArms { right: bool, placed: bool },
+        /// An UPDATE of a heap table hashed past a RIGHT drain of two marked relations' scans (`bool`: the order noted)
+        RightBuilt(bool),
         /// The same under a RIGHT SEMI drain (gen mt-0076 group)
         DrainedSemi(bool),
         /// D3664: `DrainedSemi(true)` with the write routed through a partitioned root pruned to its one leaf (the row may move)
@@ -1218,7 +1279,7 @@ mod tests {
             W::NoTrigger => write(Cmd::Update, TargetKind::View, InsteadOf { update: false, ..both }),
             W::MergeView => write(Cmd::Merge, TargetKind::View, InsteadOf { insert: true, ..both }),
             W::MergeHeap(_) => write(Cmd::Merge, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
-            W::DrainedTarget(_) | W::DrainedSemi(_) | W::DrainedRouted => write(Cmd::Update, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
+            W::DrainedTarget(_) | W::DrainedArms { .. } | W::RightBuilt(_) | W::DrainedSemi(_) | W::DrainedRouted => write(Cmd::Update, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
             W::RootWrite(true) => write(Cmd::Update, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
             _ => write(Cmd::Update, TargetKind::View, both),
         };
@@ -1239,22 +1300,28 @@ mod tests {
             W::LockMark => w.mark_descs = &*Box::leak(vec![mark(LockKind::Exclusive, 0)].into_boxed_slice()),
             W::OldCols => w.old_cols = &[(2, 2)],
             W::MarkJunk => w.mark_descs = &*Box::leak(vec![mark(LockKind::None, 4)].into_boxed_slice()),
+            W::RightBuilt(_) => w.mark_descs = &*Box::leak(vec![mark(LockKind::None, 5)].into_boxed_slice()),
             _ => w.mark_descs = &*Box::leak(vec![mark(LockKind::None, 0)].into_boxed_slice()),
         }
         let mut g = PipelineGraph::new(a);
-        if matches!(v, W::PlacedUpsert(_) | W::PlacedLimit | W::PlacedArmsLimit) {
+        if matches!(v, W::PlacedUpsert(_) | W::PlacedLimit | W::PlacedArmsLimit | W::DrainedArms { placed: true, .. } | W::RightBuilt(true)) {
             g.drain_orders.push(gravity_decompose::graph::DrainOrder { hash_node: 1, keys: nil, width: 12, skew: false, charge: 44 });
         }
         let mut b = PipelineNode::new(a, 1, scan(Am::Heap), into(BreakerKind::HashBuild, 0));
-        if v == W::DrainedTarget(true) || v == W::DrainedSemi(true) || v == W::DrainedRouted {
+        let marked = || Source::Range { site: SiteDesc::none_in(a), am: Am::Heap, scanrelid: 2, relid: 16384 };
+        if matches!(v, W::RightBuilt(_)) {
+            b.source = marked();
+        }
+        if matches!(v, W::DrainedTarget(true) | W::DrainedArms { .. } | W::DrainedSemi(true) | W::DrainedRouted) {
             b.source = Source::Range { site: SiteDesc::none_in(a), am: Am::Heap, scanrelid: 1, relid: 16390 };
         }
-        if matches!(v, W::DrainedTarget(_) | W::DrainedSemi(_) | W::DrainedRouted) {
+        if matches!(v, W::DrainedTarget(_) | W::DrainedArms { .. } | W::RightBuilt(_) | W::DrainedSemi(_) | W::DrainedRouted) {
             b.push(Op::Join(JoinDesc::Build { keys: nil, decls: ArenaVec::new_in(a), pg_tuple: u32::MAX }));
         }
         g.pipelines.push(b);
         let jt = match v {
-            W::DrainedTarget(_) | W::ArmsRootInsert | W::ArmsPruned(_) | W::ArmsInsert | W::ArmsUpdate | W::PlacedUpsert(_) | W::PlacedLimit | W::PlacedArmsLimit | W::InsertLimit => JoinType::JOIN_RIGHT_ANTI,
+            W::DrainedArms { right: true, .. } => JoinType::JOIN_RIGHT,
+            W::DrainedTarget(_) | W::DrainedArms { .. } | W::ArmsRootInsert | W::ArmsPruned(_) | W::ArmsInsert | W::ArmsUpdate | W::PlacedUpsert(_) | W::PlacedLimit | W::PlacedArmsLimit | W::InsertLimit => JoinType::JOIN_RIGHT_ANTI,
             W::DrainedSemi(_) | W::DrainedRouted => JoinType::JOIN_RIGHT_SEMI,
             W::AggEnd(jt) => jt,
             _ => JoinType::JOIN_RIGHT,
@@ -1264,7 +1331,7 @@ mod tests {
             _ => None,
         };
         let arm_op = |i| Op::Append(AppendDesc::Arm { i, n: 2, ordered: false, prune });
-        let arms = matches!(v, W::ArmsRootInsert | W::ArmsPruned(_) | W::ArmsInsert | W::ArmsUpdate | W::PlacedArmsLimit);
+        let arms = matches!(v, W::ArmsRootInsert | W::ArmsPruned(_) | W::ArmsInsert | W::ArmsUpdate | W::PlacedArmsLimit | W::DrainedArms { .. });
         let probe = || Op::Join(JoinDesc::Probe { slot: 0, jointype: jt, clauses: nil, keys: nil, qual: nil, unique: false, marks: true, decls: ArenaVec::new_in(a), inner_node: 1, outer_first: false, catalog: false });
         if arms {
             let mut arm = PipelineNode::new(a, 2, scan(Am::Heap), into(BreakerKind::Materialize, 1));
@@ -1275,6 +1342,9 @@ mod tests {
         let mut k = PipelineNode::new(a, 2, scan(if v == W::Rc2Probe { Am::Pgrcolumnar } else { Am::Heap }), into(BreakerKind::Materialize, 1));
         if arms {
             k.push(arm_op(1));
+        }
+        if matches!(v, W::RightBuilt(_)) {
+            k.source = marked();
         }
         if v == W::MergeHeap(true) {
             k.source = Source::Range { site: SiteDesc::none_in(a), am: Am::Heap, scanrelid: 1, relid: 16390 };
@@ -1288,6 +1358,9 @@ mod tests {
         };
         let mut d = PipelineNode::new(a, 2, Source::Breaker { slot: 0 }, end);
         d.push(Op::Join(JoinDesc::Drain { matches: 1, jointype: jt }));
+        if matches!(v, W::RightBuilt(_)) {
+            d.push(Op::Join(JoinDesc::Probe { slot: 2, jointype: JoinType::JOIN_INNER, clauses: nil, keys: nil, qual: nil, unique: false, marks: false, decls: ArenaVec::new_in(a), inner_node: 5, outer_first: false, catalog: false }));
+        }
         if let W::Nest(am) = v {
             let facts = NestFacts { node: 77, invariant: true, volatility: Volatility::Immutable, raise_free: true, eq: None };
             let inner = ArenaBox::new_in(PipelineNode::new(a, 9, scan(am), sink()), a);
@@ -1303,6 +1376,11 @@ mod tests {
         }
         g.pipelines.push(d);
         let mut three = PipelineNode::new(a, 5, scan(Am::Heap), into(BreakerKind::Materialize, 2));
+        if matches!(v, W::RightBuilt(_)) {
+            let target = Source::Range { site: SiteDesc::none_in(a), am: Am::Heap, scanrelid: 1, relid: 16390 };
+            three = PipelineNode::new(a, 5, target, into(BreakerKind::HashBuild, 2));
+            three.push(Op::Join(JoinDesc::Build { keys: nil, decls: ArenaVec::new_in(a), pg_tuple: u32::MAX }));
+        }
         if v == W::OtherWrite {
             three.push(Op::Write(write(Cmd::Insert, TargetKind::Heap, both)));
         }
@@ -1374,6 +1452,25 @@ mod tests {
     /// gen mt-0076 group: the same under a RIGHT SEMI drain (`WHERE .. IN (..)` with the target hashed), whose probe then
     /// hands its first matches into the spool (`semi_hands`); a RIGHT ANTI drain's probe never does, nor a RIGHT SEMI one
     /// over another relation's build.
+    /// The arms rerun as one probe; a RIGHT drain may hand one target row on several times, so its order must be known.
+    #[test]
+    fn an_update_of_drained_rows_a_partitioned_tables_arms_probe_takes_the_spooled_form() {
+        for (right, placed) in [(false, false), (false, true), (true, true)] {
+            let v = W::DrainedArms { right, placed };
+            assert_eq!(with(v, |gx| (gx.drained_build_target(3), gx.a2a_write(3))), (Some(0), Some(2)), "{v:?}");
+            assert_eq!(with(v, |gx| (gx.first_row_writes(3), gx.sorted_drain(3).is_some())), (right, right), "{v:?}");
+        }
+        let v = W::DrainedArms { right: true, placed: false };
+        assert_eq!(with(v, |gx| (gx.drained_build_target(3), gx.a2a_write(3))), (None, None));
+    }
+
+    #[test]
+    fn an_update_of_a_target_hashed_past_a_right_drain_takes_the_order_of_its_rows() {
+        let seen = |v| with(v, |gx| (gx.right_built(2), gx.a2a_write(2), gx.first_row_writes(2), gx.sorted_drain(2).is_some()));
+        assert_eq!(seen(W::RightBuilt(true)), (Some(3), Some(3), true, true));
+        assert_eq!(seen(W::RightBuilt(false)), (None, None, false, false));
+    }
+
     #[test]
     fn an_update_of_a_right_semi_drains_first_matches_takes_the_spooled_form() {
         assert_eq!(verdict(W::DrainedSemi(true)), (Some(2), Some((2, 0)), None, None));
