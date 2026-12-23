@@ -219,8 +219,8 @@ fn drained(gx: &Gx<'_, '_>, k: usize) -> bool {
 }
 
 /// `hashed_union` beside other joins, an UPDATE's or DELETE's: its pipeline `k` runs the joins a recheck takes
-/// (marks.rs `write_joins`), one INNER probe's build the one over the result relations' union, or it reads a RIGHT drain
-/// first (hashjoin/drain/lower.rs `right_built`: `UPDATE p .. FROM a LEFT JOIN x .. WHERE a.k = p.k`, `p` partitioned).
+/// (marks.rs `write_joins`), one INNER probe's build the one over the result relations' union, or it reads a RIGHT or
+/// RIGHT ANTI drain first, that probe past it or in its build (hashjoin/drain/lower.rs `right_built`: `UPDATE p .. FROM a LEFT JOIN x .. WHERE a.k = p.k`, `p` partitioned).
 fn joined_union(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Option<usize> {
     if w.merge.is_some() || w.targets.len() < 2 {
         return None;
@@ -228,8 +228,9 @@ fn joined_union(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Option<usize> {
     let ps = gx.pipelines();
     let pre = || ps[k].ops.iter().take_while(|o| !matches!(o, Op::Write(_)));
     let fed = drained(gx, k);
-    let plain = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Join(JoinDesc::Probe { .. })) && (!matches!(o, Op::Join(_)) || crate::rerun::epq::marks::write_joins(o));
-    if !pre().skip(usize::from(fed)).all(plain) || fed && !(gx.drains_placed() && crate::ops::hashjoin::drain::lower::fed_right(gx, k, w)) {
+    let plain = |o: &Op<'_>| crate::graph::is_arm(o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Join(JoinDesc::Probe { .. })) && (!matches!(o, Op::Join(_)) || crate::rerun::epq::marks::write_joins(o));
+    let under = if fed { crate::ops::hashjoin::drain::lower::outer_fed(gx, k, w).filter(|_| gx.drains_placed()) } else { None };
+    if !pre().skip(usize::from(fed)).all(plain) || fed && under.is_none() {
         return None;
     }
     let build = |slot: u8| {
@@ -238,7 +239,7 @@ fn joined_union(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Option<usize> {
         let simple = body.iter().skip(1).all(|o| matches!(o, Op::Filter(_) | Op::Project(_)));
         (matches!(last, Op::Join(JoinDesc::Build { .. })) && simple && crate::rerun::union_arms::target_feeds(gx, b, w).is_some()).then_some(b)
     };
-    pre().find_map(|o| if let Op::Join(JoinDesc::Probe { slot, jointype: JoinType::JOIN_INNER, .. }) = o { build(*slot) } else { None })
+    pre().chain(under.iter().flat_map(|&b| ps[b].ops.iter())).find_map(|o| if let Op::Join(JoinDesc::Probe { slot, jointype: JoinType::JOIN_INNER, .. }) = o { build(*slot) } else { None })
 }
 
 /// SORT-UNION (merge#364 group): PostgreSQL 18.6 plans a MERGE of several result relations with a NOT MATCHED

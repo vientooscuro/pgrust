@@ -236,8 +236,8 @@ fn action_subs(p: &gravity_decompose::PipelineNode<'_>, w: &WriteDesc<'_>) -> bo
 /// A4-MATEND (D2371): or the emit is a spooled drain whose probe pipeline scans the target's own heap (hashjoin/drain/lower.rs
 /// `merge_drained_target`), that probe pipeline the target's producer: the recheck reruns it at the host's newest version.
 /// Or an UPDATE / DELETE whose rows are a RIGHT ANTI drain's build rows of the target's own scan (`drained_build_target`):
-/// that build the target's producer. Or the emit reads a RIGHT drain of two REFERENCE-marked relations' scans (`fed_right`,
-/// `right_built`): the recheck reruns both, then the target's producer.
+/// that build the target's producer. Or an UPDATE's or DELETE's emit reads a RIGHT or RIGHT ANTI drain of REFERENCE-marked relations' scans
+/// (`outer_fed`, `right_built`), the target hashed past it or in its build: the recheck reruns both, then the target's producer.
 pub(crate) fn built_target(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Option<usize> {
     if let Some(q) = gx.merge_drained_target(k).or_else(|| gx.drained_build_target(k)) {
         return Some(q);
@@ -273,7 +273,7 @@ pub(crate) fn built_target(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Opti
     // entering it or a group that de-duplicates them (rowop_epq.rs `built_held`: its recheck in the IR)
     let j = ps[k].ops.iter().position(|o| matches!(o, Op::Write(_)));
     let held = || j.and_then(|j| crate::ops::modifytable::rowop_epq::built_held(gx, k, j, w)).is_some_and(|(_, f)| f.build.0 == q);
-    (target.next().is_none() && (reference(k) || copied || settled || one || fed && merged || grouped || reference_union(gx, k, w) || crate::ops::hashjoin::drain::lower::fed_right(gx, k, w) || held())).then_some(q)
+    (target.next().is_none() && (reference(k) || copied || settled || one || fed && merged || grouped || reference_union(gx, k, w) || w.merge.is_none() && crate::ops::hashjoin::drain::lower::outer_fed(gx, k, w).is_some() || held())).then_some(q)
 }
 
 /// D3403 REFUNION (D3379 isolation umbrella): emit `k` reads a settled union first (its Union op, unpruned) whose every
