@@ -78,7 +78,7 @@ fn every_worker_probe_names_its_pipelines() {
         if !plan.contains("NESTLOOP") {
             continue;
         }
-        let Ok(Ok(l)) = common::lower_fixture(&plan) else { continue };
+        let Some(Ok(l)) = common::lower_fixture(&plan) else { continue };
         for d in l.descs.sites.iter().filter(|d| d.worker_probe()) {
             let by: Vec<usize> = (0..l.descs.pipelines.len()).filter(|&k| d.probed_by.may(k)).collect();
             assert!(!by.is_empty() && !d.probed_by.may(l.descs.pipelines.len()), "{}: {by:?} of {}", e.display(), l.descs.pipelines.len());
