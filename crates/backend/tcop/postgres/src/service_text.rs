@@ -74,13 +74,15 @@ impl Kept {
 
     // The text the newcomer takes the place of: the next one not sent since the hand was there before.
     fn place(&mut self) -> usize {
-        loop {
+        // a turn of the hand clears them all: the first is free by then
+        for _ in 0..=self.texts.len() {
             let i = self.hand;
             self.hand = (i + 1) % self.texts.len();
             if !self.texts[i].used.swap(false, Ordering::Relaxed) {
                 return i;
             }
         }
+        self.hand
     }
 }
 

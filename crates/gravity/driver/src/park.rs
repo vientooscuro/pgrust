@@ -253,8 +253,12 @@ impl Park {
             self.remove(victim);
             self.evictions += 1;
         }
-        while !mempolicy::keep::session_nodes_keep(self.live, self.total as u64) {
-            let victim = self.lru_victim();
+        // each turn takes one out, so there are no more of them than Nodes
+        for _ in 0..self.live {
+            if mempolicy::keep::session_nodes_keep(self.live, self.total as u64) {
+                break;
+            }
+            let Some(victim) = self.oldest() else { break };
             self.remove(victim);
             self.evictions += 1;
         }

@@ -633,7 +633,11 @@ impl Backend {
 
     #[inline(never)]
     fn trim_past(&mut self, filed: usize) {
-        while !mempolicy::keep::session_plans_keep(self.weight) {
+        // each turn evicts one, so there are no more of them than slots
+        for _ in 0..self.owner_end {
+            if mempolicy::keep::session_plans_keep(self.weight) {
+                return;
+            }
             let (mut n, mut oldest) = (0, None);
             for i in 0..self.owner_end {
                 if i != filed && self.plans[i].is_some() && !self.pinned(i) {

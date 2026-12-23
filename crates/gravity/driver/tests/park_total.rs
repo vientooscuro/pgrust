@@ -124,6 +124,40 @@ fn many_small_nodes_stay_within_a_sessions_bytes() {
     assert!(park.take(key(4), content).is_none() && park.take(key(5), content).is_some());
 }
 
+/// Past a session's bytes in a park with empty slots (Nodes taken for runs not over yet): the oldest parked go, never an
+/// empty slot over and over. In a thread of its own, so that a loop without an end is a failure and not a hang.
+#[test]
+fn a_park_with_empty_slots_gets_under_a_sessions_bytes() {
+    use mempolicy::consts::{get, K};
+    let was = gravity_driver::park::park_index();
+    for index in [false, true] {
+        gravity_driver::park::set_park_index(index, false);
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let big = || Box::new(Node::build(Arc::new(p_rows(64 << 10)), &mut FakeDerive::ranges(RangeTable::new(24, 10))));
+            let (b, large) = (node().0.bytes(), big().bytes());
+            let limit = get(K::SessionNodesBytes) as usize;
+            assert!(large > 4 * b && large < limit, "{b} and {large} of {limit}");
+            let fit = limit / b;
+            let mut park = Park::with_bytes(fit + 8, usize::MAX);
+            let content = Arc::new(p_rows(64)).key;
+            for k in 0..fit {
+                park.put(key(k as u64), node().0);
+            }
+            // The two last ones run: their slots are empty while the large one parks over the bytes they left.
+            let running = [fit - 1, fit - 2].map(|k| park.take(key(k as u64), content).expect("parked"));
+            park.put(key(100_000), big());
+            let kept = (limit - large) / b;
+            assert_eq!((park.len(), park.bytes()), (kept + 1, large + kept * b));
+            assert!(park.take(key(0), content).is_none() && park.take(key((fit - 3) as u64), content).is_some());
+            drop(running);
+            done.send(()).unwrap();
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|e| panic!("index {index}: {e}"));
+    }
+    gravity_driver::park::set_park_index(was, false);
+}
+
 #[test]
 fn the_byte_cap_evicts_older_entries_and_keeps_the_one_just_parked() {
     let (probe, _) = node();
