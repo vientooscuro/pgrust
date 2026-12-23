@@ -114,6 +114,15 @@ impl Facts for RelcacheFacts<'_> {
         true
     }
 
+    /// `Facts::row_exprs`: the relcache's expressions as the executor compiles them; an index another session holds locked
+    /// now answers false.
+    fn row_exprs(&self, relid: u32, f: &mut dyn for<'n> FnMut(types_nodes::Node<'n>)) -> bool {
+        let Ok(r) = table::table_open(self.mcx, relid as Oid, NoLock) else { return false };
+        let ok = self.row_exprs_of(&r, f);
+        let _ = r.close(NoLock);
+        ok
+    }
+
     /// C `get_range_subtype` (InvalidOid for a type that is no range: none).
     fn range_subtype(&self, typid: u32) -> Option<u32> {
         lsyscache::get_range_subtype(typid as Oid).ok().filter(|&t| t != 0).map(|t| t as u32)
@@ -1154,6 +1163,38 @@ impl<'m> RelcacheFacts<'m> {
     /// backend then already holds (the conditional lock is granted and its release leaves the planner's); so admission
     /// never waits on an index lock PostgreSQL would take later, nor keeps one it would not hold. `None` when the lock is
     /// not free now (the facts unknown: a write refuses and falls through, where the executor takes its own lock).
+    fn row_exprs_of(&self, r: &types_rel::Relation<'m>, f: &mut dyn for<'n> FnMut(types_nodes::Node<'n>)) -> bool {
+        if nodemodifytable::row_expressions(self.mcx, r, f).is_err() {
+            return false;
+        }
+        if r.rd_hastriggers {
+            let Ok(desc) = relcache_seams::relation_get_trigger_desc::call(r.rd_id) else { return false };
+            for t in desc.iter().flat_map(|d| d.triggers.iter()).filter(|t| types_trigger::TRIGGER_FOR_ROW(t.tgtype) && types_trigger::TRIGGER_FOR_INSERT(t.tgtype)) {
+                if let Some(q) = t.tgqual.as_ref() {
+                    let Ok(n) = nodemodifytable::planned_expression(self.mcx, q.as_str()) else { return false };
+                    f(n);
+                }
+            }
+        }
+        if !r.rd_rel.relhasindex {
+            return true;
+        }
+        let Ok(list) = relcache_seams::relation_get_index_list::call(self.mcx, r.rd_id) else { return false };
+        for &oid in list.iter() {
+            let Some((i, _held)) = self.open_index(oid) else { return false };
+            let own = i.rd_index.as_ref().is_some_and(|x| x.has_indpred || x.indexprs_src.is_some());
+            let read = !own || {
+                let mut each = |l: PgResult<types_nodes::list::NodeList<'m>>| l.map(|l| l.iter().for_each(&mut *f)).is_ok();
+                each(execindexing::RelationGetIndexExpressions(self.mcx, &i)) && each(execindexing::RelationGetIndexPredicate(self.mcx, &i))
+            };
+            let _ = i.close(NoLock);
+            if !read {
+                return false;
+            }
+        }
+        true
+    }
+
     fn open_index(&self, indexid: u32) -> Option<(types_rel::Relation<'m>, Held)> {
         let held = Held::take(indexid as Oid)?;
         let r = indexam::index_open(self.mcx, indexid as Oid, NoLock).ok()?;

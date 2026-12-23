@@ -6,6 +6,8 @@ pub mod trigger;
 pub mod trigger_before;
 pub mod trigger_stmt;
 pub mod write;
+/// The rows of a batched INSERT (`WritePlan.batch`), a sub-file of write.rs.
+pub(crate) mod write_batch;
 pub mod write_check;
 pub mod write_constraints;
 pub mod write_generated;

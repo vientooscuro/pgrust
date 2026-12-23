@@ -743,7 +743,15 @@ impl Entry {
     }
 
     pub fn run_pipeline(&mut self, exec: &mut Exec, binding: &mut Binding<'_>, call: Call) -> Result<Step> {
-        self.run_pipeline_at(exec, binding, call).map_err(|e| pool_refused(exec.reservation(), e))
+        let mut r = self.run_pipeline_at(exec, binding, call);
+        // a pipeline run inside another's call (a rerun set's member per outer row) leaves the outer one's rows held
+        if exec.nest_owner == NO_OWNER {
+            if let Err(e) = exec.node.settle_writers(r.as_ref().err()) {
+                exec.state = ExecState::Failed;
+                r = Err(e);
+            }
+        }
+        r.map_err(|e| pool_refused(exec.reservation(), e))
     }
 
     fn run_pipeline_at(&mut self, exec: &mut Exec, binding: &mut Binding<'_>, call: Call) -> Result<Step> {

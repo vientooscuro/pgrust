@@ -1,0 +1,240 @@
+Parsed test spec with 2 sessions
+
+starting permutation: ab ains b1 ac bcnt
+step ab: BEGIN;
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g;
+step b1: INSERT INTO ib VALUES (150, 'b'); <waiting ...>
+step ac: COMMIT;
+step b1: <... completed>
+ERROR:  duplicate key value violates unique constraint "ib_pkey"
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count|  sum|min|max
+-----+-----+---+---
+  302|47151|a  |p  
+(1 row)
+
+
+starting permutation: ab ains b1 ar bcnt
+step ab: BEGIN;
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g;
+step b1: INSERT INTO ib VALUES (150, 'b'); <waiting ...>
+step ar: ROLLBACK;
+step b1: <... completed>
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    3|2151|b  |p  
+(1 row)
+
+
+starting permutation: ab ains bmany ac bcnt
+step ab: BEGIN;
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g;
+step bmany: INSERT INTO ib SELECT g + 140, 'b' FROM ib_src; <waiting ...>
+step ac: COMMIT;
+step bmany: <... completed>
+ERROR:  duplicate key value violates unique constraint "ib_pkey"
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count|  sum|min|max
+-----+-----+---+---
+  302|47151|a  |p  
+(1 row)
+
+
+starting permutation: ab ains bmany ar bcnt
+step ab: BEGIN;
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g;
+step bmany: INSERT INTO ib SELECT g + 140, 'b' FROM ib_src; <waiting ...>
+step ar: ROLLBACK;
+step bmany: <... completed>
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count|  sum|min|max
+-----+-----+---+---
+  302|89151|b  |p  
+(1 row)
+
+
+starting permutation: bb b1 ains bc acnt
+step bb: BEGIN;
+step b1: INSERT INTO ib VALUES (150, 'b');
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g; <waiting ...>
+step bc: COMMIT;
+step ains: <... completed>
+ERROR:  duplicate key value violates unique constraint "ib_pkey"
+step acnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    3|2151|b  |p  
+(1 row)
+
+
+starting permutation: bb b1 ains br acnt
+step bb: BEGIN;
+step b1: INSERT INTO ib VALUES (150, 'b');
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g; <waiting ...>
+step br: ROLLBACK;
+step ains: <... completed>
+step acnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count|  sum|min|max
+-----+-----+---+---
+  302|47151|a  |p  
+(1 row)
+
+
+starting permutation: bb b1 ab ains bc ac acnt
+step bb: BEGIN;
+step b1: INSERT INTO ib VALUES (150, 'b');
+step ab: BEGIN;
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g; <waiting ...>
+step bc: COMMIT;
+step ains: <... completed>
+ERROR:  duplicate key value violates unique constraint "ib_pkey"
+step ac: COMMIT;
+step acnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    3|2151|b  |p  
+(1 row)
+
+
+starting permutation: ab ains bcnt ac bcnt
+step ab: BEGIN;
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g;
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    2|2001|p  |p  
+(1 row)
+
+step ac: COMMIT;
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count|  sum|min|max
+-----+-----+---+---
+  302|47151|a  |p  
+(1 row)
+
+
+starting permutation: bb bdel afk bc acnt
+step bb: BEGIN;
+step bdel: DELETE FROM ib WHERE k = 1001;
+step afk: INSERT INTO ib_child SELECT g, 1000 + g % 2 FROM ib_src; <waiting ...>
+step bc: COMMIT;
+step afk: <... completed>
+ERROR:  insert or update on table "ib_child" violates foreign key constraint "ib_child_k_fkey"
+step acnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    1|1000|p  |p  
+(1 row)
+
+
+starting permutation: bb bdel afk br acnt
+step bb: BEGIN;
+step bdel: DELETE FROM ib WHERE k = 1001;
+step afk: INSERT INTO ib_child SELECT g, 1000 + g % 2 FROM ib_src; <waiting ...>
+step br: ROLLBACK;
+step afk: <... completed>
+step acnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    2|2001|p  |p  
+(1 row)
+
+
+starting permutation: ab afk bdel ac bcnt
+step ab: BEGIN;
+step afk: INSERT INTO ib_child SELECT g, 1000 + g % 2 FROM ib_src;
+step bdel: DELETE FROM ib WHERE k = 1001; <waiting ...>
+step ac: COMMIT;
+step bdel: <... completed>
+ERROR:  update or delete on table "ib" violates foreign key constraint "ib_child_k_fkey" on table "ib_child"
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    2|2001|p  |p  
+(1 row)
+
+
+starting permutation: abs bbs acnt bcnt ains bfar ac bc
+step abs: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step bbs: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step acnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    2|2001|p  |p  
+(1 row)
+
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    2|2001|p  |p  
+(1 row)
+
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g;
+step bfar: INSERT INTO ib SELECT g + 5000, 'b' FROM ib_src;
+step ac: COMMIT;
+step bc: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: abs bbs acnt ains bcnt bfar ac bc
+step abs: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step bbs: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step acnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    2|2001|p  |p  
+(1 row)
+
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g;
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    2|2001|p  |p  
+(1 row)
+
+step bfar: INSERT INTO ib SELECT g + 5000, 'b' FROM ib_src;
+step ac: COMMIT;
+step bc: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: abs bbs ains bfar acnt bcnt ac bc
+step abs: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step bbs: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g;
+step bfar: INSERT INTO ib SELECT g + 5000, 'b' FROM ib_src;
+step acnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count|  sum|min|max
+-----+-----+---+---
+  302|47151|a  |p  
+(1 row)
+
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count|    sum|min|max
+-----+-------+---+---
+  302|1547151|b  |p  
+(1 row)
+
+step ac: COMMIT;
+step bc: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: abs bbs acnt bcnt ains ac bfar bc
+step abs: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step bbs: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step acnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    2|2001|p  |p  
+(1 row)
+
+step bcnt: SELECT count(*), sum(k), min(v), max(v) FROM ib;
+count| sum|min|max
+-----+----+---+---
+    2|2001|p  |p  
+(1 row)
+
+step ains: INSERT INTO ib SELECT g, 'a' FROM ib_src ORDER BY g;
+step ac: COMMIT;
+step bfar: INSERT INTO ib SELECT g + 5000, 'b' FROM ib_src;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step bc: COMMIT;

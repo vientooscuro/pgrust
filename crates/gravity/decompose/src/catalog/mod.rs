@@ -870,6 +870,12 @@ pub trait Facts {
     fn domain_checks(&self, _typid: u32, _f: &mut dyn for<'n> FnMut(Option<Node<'n>>)) -> bool {
         false
     }
+    /// The expressions a row inserted into relation `relid` runs outside the statement's plan, each handed to `f` planned:
+    /// the enforced CHECKs, the generated columns, the indexes' expression keys and predicates, the WHEN of its AFTER ROW
+    /// INSERT triggers. False when the facts cannot read them all (the default).
+    fn row_exprs(&self, _relid: u32, _f: &mut dyn for<'n> FnMut(Node<'n>)) -> bool {
+        false
+    }
     /// A range type's subtype (`pg_range.rngsubtype`, C `get_range_subtype`): none for a type that is no range, or a
     /// source without the catalog (the default: fixtures carry none).
     fn range_subtype(&self, _typid: u32) -> Option<u32> {

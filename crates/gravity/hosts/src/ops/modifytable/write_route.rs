@@ -93,13 +93,20 @@ pub struct RouteHost {
     scratch: NodeScratch,
     /// PGRCSERVE M1: the plan's `defer`, which each leaf host's bind narrows by the leaf's row triggers.
     defer: bool,
+    /// The plan's `batch`: a run of rows into one leaf is held back by that leaf's host from its `RUN`th row on and goes in
+    /// before the next leaf's first row, so the rows, their index entries and their events keep the statement's order.
+    batch: bool,
+    run: Option<(usize, u32)>,
 }
+
+/// The rows of a run that go in one by one first: rows spread over the leaves never fill a batch.
+const RUN: u32 = 4;
 
 impl RouteHost {
     pub fn new(plan: &WritePlan) -> RouteHost {
         let scratch = NodeScratch::new("GravityRouteHost");
         let sm = scratch.mcx();
-        RouteHost { root: plan.route.as_ref().map_or(plan.target_rel, |r| r.root), cmd: plan.cmd, merge: MergeOps::NONE, conflict: plan.conflict, arbiters: plan.arbiters.to_vec(), conflict_leaf: None, last_leaf: None, sys: (plan.sys, plan.sys_header), ins: false, old: plan.old, sys_old: plan.sys_old, modified: None, checks: None, checks_of: plan.checks_of, routing: None, own: None, stmt: None, hosts: Vec::new(), cid: 0, snapshot: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, conv_values: mcx::PgVec::new_in(sm), conv_nulls: mcx::PgVec::new_in(sm), scratch, defer: plan.defer } // alloc: Node
+        RouteHost { root: plan.route.as_ref().map_or(plan.target_rel, |r| r.root), cmd: plan.cmd, merge: MergeOps::NONE, conflict: plan.conflict, arbiters: plan.arbiters.to_vec(), conflict_leaf: None, last_leaf: None, sys: (plan.sys, plan.sys_header), ins: false, old: plan.old, sys_old: plan.sys_old, modified: None, checks: None, checks_of: plan.checks_of, routing: None, own: None, stmt: None, hosts: Vec::new(), cid: 0, snapshot: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, conv_values: mcx::PgVec::new_in(sm), conv_nulls: mcx::PgVec::new_in(sm), scratch, defer: plan.defer, batch: plan.batch, run: None } // alloc: Node
     }
 
     pub fn with_modified(mut self, cols: Option<ModifiedCols>) -> RouteHost {
@@ -194,6 +201,7 @@ impl RouteHost {
             drop(h);
         }
         self.stmt = None;
+        self.run = None;
         if let Some(r) = self.routing.take() {
             drop(r.router);
             drop(r.slot);
@@ -215,7 +223,7 @@ impl RouteHost {
         if self.own.is_some() {
             return self.write_own(op, pos, values, isnull);
         }
-        let RouteHost { routing, hosts, modified, checks, checks_of, cid, snapshot, words, conv_values, conv_nulls, arbiters, conflict, conflict_leaf, last_leaf, stmt, sys, old, sys_old, defer, .. } = self;
+        let RouteHost { routing, hosts, modified, checks, checks_of, cid, snapshot, words, conv_values, conv_nulls, arbiters, conflict, conflict_leaf, last_leaf, stmt, sys, old, sys_old, defer, batch, run, .. } = self;
         let r = routing.as_mut().expect("gravity: write on an unbound route host");
         *last_leaf = None;
         if op != WriteOp::Insert {
@@ -263,7 +271,7 @@ impl RouteHost {
             fires::fire("route.lazy_leaf");
             let leaf = r.router.leaf_rel(idx);
             let recipes = revalidate(mcx, leaf)?;
-            let recipe = WriteRecipe { heap: leaf.rd_id, cmd: Cmd::Insert, conflict: *conflict, arbiters: leaf_arbiters(mcx, leaf, arbiters)?, defer: *defer }; // alloc: Node
+            let recipe = WriteRecipe { heap: leaf.rd_id, cmd: Cmd::Insert, conflict: *conflict, arbiters: leaf_arbiters(mcx, leaf, arbiters)?, defer: *defer, apart: *batch, batch: *batch }; // alloc: Node
             // the mapped quals live in the statement's context (reset at unbind, where the leaf hosts drop). G2(d): with
             // `checks_of` set, the leaf host maps the first result relation's list onto the leaf at its bind (WriteHost
             // `checks_onto`, as for an INSERT into an inheritance root)
@@ -277,6 +285,20 @@ impl RouteHost {
                 return Err(changed(leaf, "the leaf write host refused it"));
             }
             hosts[idx] = Some(host);
+        }
+        if *batch {
+            let len = match *run {
+                Some((leaf, len)) if leaf == idx => len.saturating_add(1),
+                Some((leaf, _)) => {
+                    let last = hosts[leaf].as_mut().expect("its run's host");
+                    last.settle_pg()?;
+                    last.run_batched(false);
+                    1
+                }
+                None => 1,
+            };
+            *run = Some((idx, len));
+            hosts[idx].as_mut().expect("just built").run_batched(len > RUN);
         }
         let host = hosts[idx].as_mut().expect("just built");
         *last_leaf = Some(idx);
@@ -305,7 +327,7 @@ impl RouteHost {
         }
         if hosts[0].is_none() {
             let recipes = revalidate(mcx, root)?;
-            let recipe = WriteRecipe { heap: root.rd_id, cmd: Cmd::Insert, conflict: Conflict::None, arbiters: Vec::new(), defer: false }; // alloc: Node
+            let recipe = WriteRecipe { heap: root.rd_id, cmd: Cmd::Insert, conflict: Conflict::None, arbiters: Vec::new(), defer: false, apart: false, batch: false }; // alloc: Node
             let (wco, of) = match *checks_of {
                 0 => (leaf_checks(exec, checks, root, root)?, 0),
                 first => (first_list(checks), first),
@@ -641,6 +663,14 @@ impl Writer for RouteHost {
         true
     }
 
+    /// The one leaf that may hold rows is the last run's.
+    fn settle(&mut self, failed: Option<&gravity_driver::Error>) -> Result<()> {
+        match self.run.and_then(|(leaf, _)| self.hosts.get_mut(leaf)).and_then(|h| h.as_mut()) {
+            Some(h) => h.settle(failed),
+            None => Ok(()),
+        }
+    }
+
     fn unbind(&mut self) {
         self.unbind_pg().expect("gravity: route host unbind");
     }
@@ -909,7 +939,7 @@ impl MultiTargetHost {
                 }
                 false => Vec::new(), // alloc: Node
             };
-            let recipe = WriteRecipe { heap: admitted.relid, cmd: self.cmd, conflict: Conflict::None, arbiters: Vec::new(), defer: false }; // alloc: Node
+            let recipe = WriteRecipe { heap: admitted.relid, cmd: self.cmd, conflict: Conflict::None, arbiters: Vec::new(), defer: false, apart: false, batch: false }; // alloc: Node
             let wco = self.target_checks(idx);
             let mut host = WriteHost::for_leaf(recipe, indexes, alias, self.stmt.clone()).with_merge(self.merge).with_modified(self.modified).with_mover(self.mover.clone()).with_checks(wco).with_sys(self.sys.0, self.sys.1).with_old(self.old).with_sys_old(self.sys_old); // alloc: Node
             if !host.bind_leaf(self.cid, self.snapshot.clone(), self.words)? {

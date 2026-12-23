@@ -529,6 +529,37 @@ fn exec_constraints_impl<'mcx, const ROW: bool>(
     Ok(())
 }
 
+/// A stored expression as ExecPrepareExpr plans it.
+pub fn planned_expression<'mcx>(mcx: mcx::Mcx<'mcx>, src: &str) -> PgResult<types_nodes::Node<'mcx>> {
+    let node = clauses::eval_const_expressions(mcx, readfuncs::stringToNode(mcx, src)?)?;
+    nodes_core::fix_opfuncids(node)?;
+    Ok(node)
+}
+
+/// Each expression ExecComputeStoredGenerated and ExecConstraints run over a new row of `rel`, planned: its enforced
+/// CHECKs, its generated columns (a virtual one's stands in the CHECKs and NOT NULLs that read it).
+pub fn row_expressions<'mcx>(
+    mcx: mcx::Mcx<'mcx>,
+    rel: &Relation<'mcx>,
+    f: &mut dyn for<'n> FnMut(types_nodes::Node<'n>),
+) -> PgResult<()> {
+    let Some(constr) = rel.rd_att.constr.as_deref() else {
+        return Ok(());
+    };
+    for c in constr.check.iter().filter(|c| c.ccenforced) {
+        f(planned_expression(mcx, c.ccbin.as_ref().expect("ccbin").as_str())?);
+    }
+    for d in constr.defval.iter() {
+        if rel.rd_att.attr(d.adnum as usize - 1).attgenerated == 0 {
+            continue;
+        }
+        if let Some(src) = d.adbin.as_ref() {
+            f(planned_expression(mcx, src.as_str())?);
+        }
+    }
+    Ok(())
+}
+
 // ExecRelCheck (execMain.c): compile once into check_exprs, evaluate with the
 // slot as the scan tuple; ExecCheck semantics (NULL result passes). Returns
 // the failing constraint's index.
