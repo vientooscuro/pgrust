@@ -1753,7 +1753,9 @@ fn source_is_published_without_a_plan_and_adopted_for_any_arguments() {
     }
     let all = store.candidates(&probe, sql, &[INT4OID]);
     assert_eq!(all.len(), 3, "the source and two bindings");
-    assert!(store.bytes() < alone + entry_bytes(&all[1]), "{} bytes over {alone}", store.bytes());
+    // Each entry counts the source part: a second copy of it anywhere would take more than `alone` spares.
+    let counted: usize = all.iter().map(entry_bytes).sum();
+    assert!(store.bytes() + alone < counted, "{} bytes of {counted}, the source {alone}", store.bytes());
     assert_eq!(store.publish_source(h, &probe, &[INT4OID]), SharedEvent::Duplicate);
     drop(all);
 
