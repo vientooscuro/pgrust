@@ -500,7 +500,7 @@ fn heap_insert_internal(
     inval::invalidate::CacheInvalidateHeapTuple(relation, heaptup, None)?;
 
     if relation.pgstat_enabled.get() {
-        pgstat::relation::pgstat_count_heap_insert(relation.rd_id, relation.rd_rel.relisshared, 1);
+        pgstat::relation::pgstat_count_rows_inserted(relation, 1);
     }
 
     let heaptup_self = heaptup.t_self;
@@ -1044,11 +1044,7 @@ fn multi_insert_prepared(
     }
 
     if relation.pgstat_enabled.get() {
-        pgstat::relation::pgstat_count_heap_insert(
-            relation.rd_id,
-            relation.rd_rel.relisshared,
-            ntuples as i64,
-        );
+        pgstat::relation::pgstat_count_rows_inserted(relation, ntuples as i64);
     }
     Ok(())
 }
@@ -1972,7 +1968,7 @@ fn heap_delete_internal(
     }
 
     if relation.pgstat_enabled.get() {
-        pgstat::relation::pgstat_count_heap_delete(relation.rd_id, relation.rd_rel.relisshared);
+        pgstat::relation::pgstat_count_row_deleted(relation);
     }
     Ok(TM_Result::TM_Ok)
 }
@@ -2678,7 +2674,7 @@ fn heap_abort_speculative_internal(relation: &RelationData<'_>, tid: &ItemPointe
     inval::invalidate::CacheInvalidateHeapTuple(relation, &tp, None)?;
 
     if relation.pgstat_enabled.get() {
-        pgstat::relation::pgstat_count_heap_delete(relation.rd_id, relation.rd_rel.relisshared);
+        pgstat::relation::pgstat_count_row_deleted(relation);
     }
 
     pin.release();
@@ -3624,12 +3620,7 @@ fn heap_update_internal(
     }
 
     if relation.pgstat_enabled.get() {
-        pgstat::relation::pgstat_count_heap_update(
-            relation.rd_id,
-            relation.rd_rel.relisshared,
-            use_hot_update,
-            new_page_stat,
-        );
+        pgstat::relation::pgstat_count_row_updated(relation, use_hot_update, new_page_stat);
     }
 
     *update_indexes = if use_hot_update {
