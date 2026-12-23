@@ -1,7 +1,7 @@
 //! EPQ (docs/gravity/exec.md): PostgreSQL's read-committed recheck, run as a
 
 use gravity_abi::ScanPos;
-use gravity_driver::{Binding, BorrowedBatch, Entry, Exec, Recheck, Rerun, Reservation, RowBuf};
+use gravity_driver::{Binding, BorrowedBatch, Entry, Exec, LimitCount, Recheck, Rerun, Reservation, RowBuf};
 use gravity_parallel::Plan;
 use gravity_hosts::HostRegistry;
 use gravity_program::{Cmd, LockKind, PlanKey, Program};
@@ -17,6 +17,19 @@ pub fn must_serialize() -> bool {
 
 pub fn serialization_failure() -> Box<PgError> {
     Box::new(PgError::error("could not serialize access due to concurrent update".to_string()).with_sqlstate(ERRCODE_T_R_SERIALIZATION_FAILURE)) // alloc: Cold
+}
+
+/// lock.limit names the words the runner counts a rechecked row in (`Exec::limit_count`); nothing to lay.
+pub struct LockLimit;
+
+impl crate::ops::Protocol for LockLimit {
+    fn kind(&self) -> gravity_program::protos::ProtoKind {
+        gravity_program::protos::ProtoKind::LockLimit
+    }
+
+    fn prepare(&self, _p: &gravity_program::protos::Proto, _cx: &mut crate::ops::Prepare<'_>) -> PgResult<Option<Box<dyn crate::ops::Live>>> {
+        Ok(None)
+    }
 }
 
 /// D1478: the sites a recheck leaves unsubstituted. PostgreSQL's EvalPlanQual substitutes the rows of the relations its
@@ -76,15 +89,19 @@ fn fresh_spools(program: &Program) -> Vec<&gravity_program::protos::Proto> {
 
 /// EvalPlanQual on the newest version at `pos` (docs/gravity/exec.md): same snapshot, second node, `site` substituted, the others held fixed.
 /// `positions`: the sites' positions the failing node settled (`Node::positions`), copied before it was released.
-pub fn recheck(entry: &mut Entry, a: &mut Admitted, key: Option<PlanKey>, binding: &mut Binding<'_>, positions: &[ScanPos], site: usize, pos: ScanPos) -> PgResult<u64> {
-    recheck_with(entry, a, key, binding, positions, site, pos, None)
+/// `limit`: the stopped node's counts of the LIMIT / OFFSET above its lock (`Exec::limit_count`), which take the row; the
+/// caller puts them back (`Exec::keep_limit`) before it resumes.
+#[allow(clippy::too_many_arguments)]
+pub fn recheck(entry: &mut Entry, a: &mut Admitted, key: Option<PlanKey>, binding: &mut Binding<'_>, positions: &[ScanPos], site: usize, pos: ScanPos, limit: Option<&mut LimitCount>) -> PgResult<u64> {
+    recheck_with(entry, a, key, binding, positions, site, pos, None, limit)
 }
 
 /// `recheck` for a program of several pipelines (the entry seam's pull, D655): the producers before the stopped
 /// pipeline are rerun by `plan` under the statement's admission `lease` (`Entry::recheck`).
-pub fn recheck_with(entry: &mut Entry, a: &mut Admitted, key: Option<PlanKey>, binding: &mut Binding<'_>, positions: &[ScanPos], site: usize, pos: ScanPos, plan: Option<(&dyn Plan, std::rc::Rc<Reservation>)>) -> PgResult<u64> {
+#[allow(clippy::too_many_arguments)]
+pub fn recheck_with(entry: &mut Entry, a: &mut Admitted, key: Option<PlanKey>, binding: &mut Binding<'_>, positions: &[ScanPos], site: usize, pos: ScanPos, plan: Option<(&dyn Plan, std::rc::Rc<Reservation>)>, limit: Option<&mut LimitCount>) -> PgResult<u64> {
     let program = a.program.clone();
-    recheck_on(entry, &program, &mut a.registry, a.out_natts, a.cmd, key, binding, positions, site, pos, plan)
+    recheck_on(entry, &program, &mut a.registry, a.out_natts, a.cmd, key, binding, positions, site, pos, plan, limit)
 }
 
 /// D610: EvalPlanQual for a stop in a pipeline of a program of several (gravity_parallel's emit arm, the pull adapter's
@@ -97,6 +114,7 @@ pub fn recheck_leader(entry: &mut Entry, exec: &mut Exec, binding: &mut Binding<
     // the stop's positions first: a forced InitPlan's run below is another call on this node, whose settle lays the
     // positions again (a nest inner's RowOf mark as that call's own take: D3271, the locked row lost)
     let (pos, positions) = (exec.recheck_pos(), exec.node().positions().to_vec()); // alloc: Cold
+    let stopped = entry.stopped_pipeline();
     // D2112 phase B: the pending InitPlans the recheck plan reads run first, in this execution (`forced`)
     let cells = forced(&program, binding.parts.params);
     if !cells.is_empty() {
@@ -104,7 +122,9 @@ pub fn recheck_leader(entry: &mut Entry, exec: &mut Exec, binding: &mut Binding<
     }
     let cmd = if program.write.lock != LockKind::None { Cmd::Select } else { program.write.cmd };
     let plan = plan.map(|p| (p, exec.lease()));
-    let rows = recheck_on(entry, &program, registry, program.out.len(), cmd, key, binding, &positions, site as usize, pos, plan).map_err(gravity_hosts::stash)?;
+    let mut limit = exec.limit_count(stopped);
+    let rows = recheck_on(entry, &program, registry, program.out.len(), cmd, key, binding, &positions, site as usize, pos, plan, limit.as_mut()).map_err(gravity_hosts::stash)?;
+    limit.iter().for_each(|l| exec.keep_limit(l));
     binding.rows_processed += rows;
     Ok(raw::resumes(exec.node().ctx()))
 }
@@ -144,7 +164,7 @@ fn fresh_inits(program: &Program, words: &[u64]) -> Vec<crate::ops::subplan::ini
 }
 
 #[allow(clippy::too_many_arguments)]
-fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &mut HostRegistry, natts: usize, cmd: Cmd, key: Option<PlanKey>, binding: &mut Binding<'_>, positions: &[ScanPos], site: usize, pos: ScanPos, plan: Option<(&dyn Plan, std::rc::Rc<Reservation>)>) -> PgResult<u64> {
+fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &mut HostRegistry, natts: usize, cmd: Cmd, key: Option<PlanKey>, binding: &mut Binding<'_>, positions: &[ScanPos], site: usize, pos: ScanPos, plan: Option<(&dyn Plan, std::rc::Rc<Reservation>)>, limit: Option<&mut LimitCount>) -> PgResult<u64> {
     if must_serialize() {
         return Err(serialization_failure());
     }
@@ -208,7 +228,12 @@ fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &m
         positions,
     );
     armed.into_iter().for_each(crate::ops::subplan::initplan::raw::epq_back);
-    match r.map_err(crate::glue::pg_error)? {
+    let r = r.map_err(crate::glue::pg_error)?;
+    // the surviving row at the LIMIT / OFFSET above its lock: skipped by the OFFSET, or counted
+    if matches!(r, (Recheck::Pass, _)) && limit.is_some_and(|l| !l.takes()) {
+        return Ok(0);
+    }
+    match r {
         (Recheck::Skip, _) => Ok(0),
         (Recheck::Pass, rows) => {
             // the surviving row out: a lock's, or a RETURNING write's (its out columns)

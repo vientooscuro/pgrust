@@ -341,8 +341,10 @@ fn bounded_step(entry: &mut gravity_driver::Entry, a: &mut Admitted, slot: &mut 
                 total += run.take_partial();
                 let pos = run.recheck_pos();
                 let positions: Vec<gravity_abi::ScanPos> = run.positions().to_vec(); // alloc: Cold
+                let mut limit = run.exec().and_then(|x| x.limit_count(entry.stopped_pipeline()));
                 let binding = run.binding_mut().expect("open");
-                let more = crate::rerun::epq::recheck(entry, a, Some(slot.key), binding, &positions, site as usize, pos)?;
+                let more = crate::rerun::epq::recheck(entry, a, Some(slot.key), binding, &positions, site as usize, pos, limit.as_mut())?;
+                run.exec().zip(limit.as_ref()).into_iter().for_each(|(x, l)| x.keep_limit(l));
                 if cmd == Cmd::Select {
                     if run.exec().is_some_and(resumes) {
                         continue; // a multirow lock (write.rs): the rechecked row is buffered in order, the scan goes on

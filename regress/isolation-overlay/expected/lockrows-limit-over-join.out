@@ -1,0 +1,902 @@
+Parsed test spec with 3 sessions
+
+starting permutation: b1 touch1 b2 q2 c1 free c2
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+id|prio|name
+--+----+----
+ 1|  10|o1  
+ 2|  20|o2  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch1 b2 q1 c1 free c2
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step q1: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q1: <... completed>
+id|prio|name
+--+----+----
+ 1|  10|o1  
+(1 row)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 2
+ 3
+ 4
+ 5
+ 6
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch12 b2 q2 c1 free c2
+step b1: BEGIN;
+step touch12: UPDATE lim_job SET st = 'new' WHERE id IN (1, 2);
+step b2: BEGIN;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+id|prio|name
+--+----+----
+ 1|  10|o1  
+ 2|  20|o2  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 done1 b2 q2 c1 free c2
+step b1: BEGIN;
+step done1: UPDATE lim_job SET st = 'done' WHERE id = 1;
+step b2: BEGIN;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+id|prio|name
+--+----+----
+ 2|  20|o2  
+ 3|  30|o3  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 done12 b2 q2 c1 free c2
+step b1: BEGIN;
+step done12: UPDATE lim_job SET st = 'done' WHERE id IN (1, 2);
+step b2: BEGIN;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+id|prio|name
+--+----+----
+ 3|  30|o3  
+ 4|  40|o4  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 5
+ 6
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 late1 b2 q2 c1 free c2
+step b1: BEGIN;
+step late1: UPDATE lim_job SET prio = 100 WHERE id = 1;
+step b2: BEGIN;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+id|prio|name
+--+----+----
+ 1| 100|o1  
+ 2|  20|o2  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 own1 b2 q2 c1 free c2
+step b1: BEGIN;
+step own1: UPDATE lim_own SET name = 'renamed' WHERE id = 1;
+step b2: BEGIN;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+id|prio|name   
+--+----+-------
+ 1|  10|renamed
+ 2|  20|o2     
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 moved1 b2 q2 c1 free c2
+step b1: BEGIN;
+step moved1: UPDATE lim_job SET own = 6 WHERE id = 1;
+step b2: BEGIN;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+id|prio|name
+--+----+----
+ 2|  20|o2  
+ 3|  30|o3  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch1 b2 q2off c1 free c2
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step q2off: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 OFFSET 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2off: <... completed>
+id|prio|name
+--+----+----
+ 2|  20|o2  
+ 3|  30|o3  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch12 b2 q2off c1 free c2
+step b1: BEGIN;
+step touch12: UPDATE lim_job SET st = 'new' WHERE id IN (1, 2);
+step b2: BEGIN;
+step q2off: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 OFFSET 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2off: <... completed>
+id|prio|name
+--+----+----
+ 2|  20|o2  
+ 3|  30|o3  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 done1 b2 q2off c1 free c2
+step b1: BEGIN;
+step done1: UPDATE lim_job SET st = 'done' WHERE id = 1;
+step b2: BEGIN;
+step q2off: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 OFFSET 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2off: <... completed>
+id|prio|name
+--+----+----
+ 3|  30|o3  
+ 4|  40|o4  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 5
+ 6
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch12 b2 qoff c1 free c2
+step b1: BEGIN;
+step touch12: UPDATE lim_job SET st = 'new' WHERE id IN (1, 2);
+step b2: BEGIN;
+step qoff: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id OFFSET 4 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step qoff: <... completed>
+id|prio|name
+--+----+----
+ 5|  50|o5  
+ 6|  60|o6  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 lock1 b2 q2skip free c1 c2
+step b1: BEGIN;
+step lock1: SELECT id FROM lim_job WHERE id = 1 FOR UPDATE;
+id
+--
+ 1
+(1 row)
+
+step b2: BEGIN;
+step q2skip: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE SKIP LOCKED;
+id|prio|name
+--+----+----
+ 2|  20|o2  
+ 3|  30|o3  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+(3 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: b1 lock1 b2 q2nowait c2 c1
+step b1: BEGIN;
+step lock1: SELECT id FROM lim_job WHERE id = 1 FOR UPDATE;
+id
+--
+ 1
+(1 row)
+
+step b2: BEGIN;
+step q2nowait: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "lim_job"
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: b1 touch1 b2 q2share c1 free c2
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step q2share: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR SHARE; <waiting ...>
+step c1: COMMIT;
+step q2share: <... completed>
+id|prio|name
+--+----+----
+ 1|  10|o1  
+ 2|  20|o2  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: prep b1 touch12 b2 ex21 c1 free c2 dealloc
+step prep: PREPARE lim (int, int) AS SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT $1 OFFSET $2 FOR UPDATE;
+step b1: BEGIN;
+step touch12: UPDATE lim_job SET st = 'new' WHERE id IN (1, 2);
+step b2: BEGIN;
+step ex21: EXECUTE lim (2, 1); <waiting ...>
+step c1: COMMIT;
+step ex21: <... completed>
+id|prio|name
+--+----+----
+ 2|  20|o2  
+ 3|  30|o3  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+(3 rows)
+
+step c2: COMMIT;
+step dealloc: DEALLOCATE lim;
+
+starting permutation: prep b1 touch1 b2 exnull c1 free c2 dealloc
+step prep: PREPARE lim (int, int) AS SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT $1 OFFSET $2 FOR UPDATE;
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step exnull: EXECUTE lim (NULL, 4); <waiting ...>
+step c1: COMMIT;
+step exnull: <... completed>
+id|prio|name
+--+----+----
+ 5|  50|o5  
+ 6|  60|o6  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+(0 rows)
+
+step c2: COMMIT;
+step dealloc: DEALLOCATE lim;
+
+starting permutation: prep b1 touch1 b2 ex0 free c1 c2 dealloc
+step prep: PREPARE lim (int, int) AS SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT $1 OFFSET $2 FOR UPDATE;
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step ex0: EXECUTE lim (0, 0);
+id|prio|name
+--+----+----
+(0 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 2
+ 3
+ 4
+ 5
+ 6
+(5 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+step dealloc: DEALLOCATE lim;
+
+starting permutation: b1 touch12 b2 cur f1 c1 free f5 f5 c2
+step b1: BEGIN;
+step touch12: UPDATE lim_job SET st = 'new' WHERE id IN (1, 2);
+step b2: BEGIN;
+step cur: DECLARE c CURSOR FOR SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE;
+step f1: FETCH 1 FROM c; <waiting ...>
+step c1: COMMIT;
+step f1: <... completed>
+id|prio|name
+--+----+----
+ 1|  10|o1  
+(1 row)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 2
+ 3
+ 4
+ 5
+ 6
+(5 rows)
+
+step f5: FETCH 5 FROM c;
+id|prio|name
+--+----+----
+ 2|  20|o2  
+(1 row)
+
+step f5: FETCH 5 FROM c;
+id|prio|name
+--+----+----
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 done1 b2 cur f5 c1 free c2
+step b1: BEGIN;
+step done1: UPDATE lim_job SET st = 'done' WHERE id = 1;
+step b2: BEGIN;
+step cur: DECLARE c CURSOR FOR SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE;
+step f5: FETCH 5 FROM c; <waiting ...>
+step c1: COMMIT;
+step f5: <... completed>
+id|prio|name
+--+----+----
+ 2|  20|o2  
+ 3|  30|o3  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch1 b2 ex2 c1 free c2
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step ex2: SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND EXISTS (SELECT 1 FROM lim_own o WHERE o.id = j.own AND o.name <> 'o6') ORDER BY j.prio LIMIT 2 FOR UPDATE OF j; <waiting ...>
+step c1: COMMIT;
+step ex2: <... completed>
+id|prio
+--+----
+ 1|  10
+ 2|  20
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 done1 b2 ex2 c1 free c2
+step b1: BEGIN;
+step done1: UPDATE lim_job SET st = 'done' WHERE id = 1;
+step b2: BEGIN;
+step ex2: SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND EXISTS (SELECT 1 FROM lim_own o WHERE o.id = j.own AND o.name <> 'o6') ORDER BY j.prio LIMIT 2 FOR UPDATE OF j; <waiting ...>
+step c1: COMMIT;
+step ex2: <... completed>
+id|prio
+--+----
+ 2|  20
+ 3|  30
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch1 b2 ni c1 c2
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step ni: SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND j.own NOT IN (SELECT own FROM lim_bad) ORDER BY j.prio FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step ni: <... completed>
+id|prio
+--+----
+ 1|  10
+ 2|  20
+ 3|  30
+ 4|  40
+ 5|  50
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 moved1 b2 ni c1 c2
+step b1: BEGIN;
+step moved1: UPDATE lim_job SET own = 6 WHERE id = 1;
+step b2: BEGIN;
+step ni: SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND j.own NOT IN (SELECT own FROM lim_bad) ORDER BY j.prio FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step ni: <... completed>
+id|prio
+--+----
+ 2|  20
+ 3|  30
+ 4|  40
+ 5|  50
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch1 b2 ni2 c1 free c2
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step ni2: SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND j.own NOT IN (SELECT own FROM lim_bad) ORDER BY j.prio LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step ni2: <... completed>
+id|prio
+--+----
+ 1|  10
+ 2|  20
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 moved1 b2 ni2 c1 free c2
+step b1: BEGIN;
+step moved1: UPDATE lim_job SET own = 6 WHERE id = 1;
+step b2: BEGIN;
+step ni2: SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND j.own NOT IN (SELECT own FROM lim_bad) ORDER BY j.prio LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step ni2: <... completed>
+id|prio
+--+----
+ 2|  20
+ 3|  30
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 lock1 b2 ni2off free c1 c2
+step b1: BEGIN;
+step lock1: SELECT id FROM lim_job WHERE id = 1 FOR UPDATE;
+id
+--
+ 1
+(1 row)
+
+step b2: BEGIN;
+step ni2off: SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND j.own NOT IN (SELECT own FROM lim_bad) ORDER BY j.prio LIMIT 2 OFFSET 1 FOR UPDATE SKIP LOCKED;
+id|prio
+--+----
+ 3|  30
+ 4|  40
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 5
+ 6
+(2 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: nest b1 touch1 b2 q2 c1 free c2
+step nest: SET enable_nestloop = on; SET enable_hashjoin = off;
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+id|prio|name
+--+----+----
+ 1|  10|o1  
+ 2|  20|o2  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: nest b1 done1 b2 q2off c1 free c2
+step nest: SET enable_nestloop = on; SET enable_hashjoin = off;
+step b1: BEGIN;
+step done1: UPDATE lim_job SET st = 'done' WHERE id = 1;
+step b2: BEGIN;
+step q2off: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 OFFSET 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2off: <... completed>
+id|prio|name
+--+----+----
+ 3|  30|o3  
+ 4|  40|o4  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 5
+ 6
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nest b1 lock1 b2 q2skip free c1 c2
+step nest: SET enable_nestloop = on; SET enable_hashjoin = off;
+step b1: BEGIN;
+step lock1: SELECT id FROM lim_job WHERE id = 1 FOR UPDATE;
+id
+--
+ 1
+(1 row)
+
+step b2: BEGIN;
+step q2skip: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE SKIP LOCKED;
+id|prio|name
+--+----+----
+ 2|  20|o2  
+ 3|  30|o3  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+(3 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: memo xm2 b1 touchm1 b2 qm2 c1 freem c2
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off;
+step xm2: EXPLAIN (COSTS OFF) SELECT m.id, m.prio, o.name FROM lim_many m JOIN lim_own o ON o.id = m.own WHERE m.st = 'new' ORDER BY m.prio, m.id LIMIT 2 FOR UPDATE;
+QUERY PLAN                                                              
+------------------------------------------------------------------------
+Limit                                                                   
+  ->  LockRows                                                          
+        ->  Sort                                                        
+              Sort Key: m.prio, m.id                                    
+              ->  Nested Loop                                           
+                    ->  Seq Scan on lim_many m                          
+                          Disabled: true                                
+                          Filter: (st = 'new'::text)                    
+                    ->  Memoize                                         
+                          Cache Key: m.own                              
+                          Cache Mode: logical                           
+                          ->  Index Scan using lim_own_pkey on lim_own o
+                                Index Cond: (id = m.own)                
+(13 rows)
+
+step b1: BEGIN;
+step touchm1: UPDATE lim_many SET st = 'new' WHERE id = 1;
+step b2: BEGIN;
+step qm2: SELECT m.id, m.prio, o.name FROM lim_many m JOIN lim_own o ON o.id = m.own WHERE m.st = 'new' ORDER BY m.prio, m.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step qm2: <... completed>
+id|prio|name
+--+----+----
+ 1|  10|o1  
+ 2|  20|o2  
+(2 rows)
+
+step freem: SELECT id FROM lim_many ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+ 7
+ 8
+ 9
+10
+11
+12
+(10 rows)
+
+step c2: COMMIT;
+
+starting permutation: memo b1 donem1 b2 qm2 c1 freem c2
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off;
+step b1: BEGIN;
+step donem1: UPDATE lim_many SET st = 'done' WHERE id = 1;
+step b2: BEGIN;
+step qm2: SELECT m.id, m.prio, o.name FROM lim_many m JOIN lim_own o ON o.id = m.own WHERE m.st = 'new' ORDER BY m.prio, m.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step qm2: <... completed>
+id|prio|name
+--+----+----
+ 2|  20|o2  
+ 3|  30|o1  
+(2 rows)
+
+step freem: SELECT id FROM lim_many ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+ 7
+ 8
+ 9
+10
+11
+12
+(9 rows)
+
+step c2: COMMIT;
+
+starting permutation: memo b1 movedm1 b2 qm2 c1 freem c2
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off;
+step b1: BEGIN;
+step movedm1: UPDATE lim_many SET own = 3 WHERE id = 1;
+step b2: BEGIN;
+step qm2: SELECT m.id, m.prio, o.name FROM lim_many m JOIN lim_own o ON o.id = m.own WHERE m.st = 'new' ORDER BY m.prio, m.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step qm2: <... completed>
+id|prio|name
+--+----+----
+ 2|  20|o2  
+ 3|  30|o1  
+(2 rows)
+
+step freem: SELECT id FROM lim_many ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 4
+ 5
+ 6
+ 7
+ 8
+ 9
+10
+11
+12
+(9 rows)
+
+step c2: COMMIT;
+
+starting permutation: memo b1 own1 b2 qm3off c1 freem c2
+step memo: SET enable_nestloop = on; SET enable_hashjoin = off; SET enable_seqscan = off; SET enable_material = off;
+step b1: BEGIN;
+step own1: UPDATE lim_own SET name = 'renamed' WHERE id = 1;
+step b2: BEGIN;
+step qm3off: SELECT m.id, m.prio, o.name FROM lim_many m JOIN lim_own o ON o.id = m.own WHERE m.st = 'new' ORDER BY m.prio, m.id LIMIT 3 OFFSET 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step qm3off: <... completed>
+id|prio|name   
+--+----+-------
+ 2|  20|o2     
+ 3|  30|renamed
+ 4|  40|o2     
+(3 rows)
+
+step freem: SELECT id FROM lim_many ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 5
+ 6
+ 7
+ 8
+ 9
+10
+11
+12
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch1 rr2 q2 c1 c2
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step rr2: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;
+
+starting permutation: b1 touch1 ser2 q2 c1 c2
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step ser2: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;
+
+starting permutation: b1 lock1 ser2 q2 c1 free c2
+step b1: BEGIN;
+step lock1: SELECT id FROM lim_job WHERE id = 1 FOR UPDATE;
+id
+--
+ 1
+(1 row)
+
+step ser2: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step q2: SELECT j.id, j.prio, o.name FROM lim_job j JOIN lim_own o ON o.id = j.own WHERE j.st = 'new' ORDER BY j.prio, j.id LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step q2: <... completed>
+id|prio|name
+--+----+----
+ 1|  10|o1  
+ 2|  20|o2  
+(2 rows)
+
+step free: SELECT id FROM lim_job ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 3
+ 4
+ 5
+ 6
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch1 ser2 ni2 c1 c2
+step b1: BEGIN;
+step touch1: UPDATE lim_job SET st = 'new' WHERE id = 1;
+step ser2: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step ni2: SELECT j.id, j.prio FROM lim_job j WHERE j.st = 'new' AND j.own NOT IN (SELECT own FROM lim_bad) ORDER BY j.prio LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step ni2: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;

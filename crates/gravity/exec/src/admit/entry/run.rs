@@ -866,6 +866,7 @@ impl Serve {
     fn recheck_run(&mut self, entry: &mut gravity_driver::Entry, site: u8) -> PgResult<u64> {
         let pos = self.run.recheck_pos();
         let positions: Vec<gravity_abi::ScanPos> = self.run.positions().to_vec(); // alloc: Cold
+        let mut limit = self.run.exec().and_then(|x| x.limit_count(entry.stopped_pipeline()));
         // D2112 phase B: the pending InitPlans the recheck plan reads run first, in this execution, under the producers'
         // frame (epq.rs `forced`: PostgreSQL's EvalPlanQualStart forces them before the recheck)
         if let Some(p) = self.producers.as_deref() {
@@ -885,17 +886,19 @@ impl Serve {
         if self.producers.is_some() && on_demand_protos(&self.a.program) {
             let _ = self.run.with_open(|x, b| Ok::<(), ()>(open = Some((x as *mut gravity_driver::Exec, b as *mut gravity_driver::Binding<'_>))));
         }
-        match (self.producers.as_deref(), open) {
+        let more = match (self.producers.as_deref(), open) {
             (Some(p), Some((x, b))) => {
                 let (a, run) = (&mut self.a, &mut self.run);
                 let registry: *mut _ = &mut a.registry;
-                p.with_frame(entry, x, b, registry, |entry| crate::rerun::epq::recheck_with(entry, a, None, run.binding_mut().expect("open"), &positions, site as usize, pos, plan))
+                p.with_frame(entry, x, b, registry, |entry| crate::rerun::epq::recheck_with(entry, a, None, run.binding_mut().expect("open"), &positions, site as usize, pos, plan, limit.as_mut()))
             }
             _ => {
                 let binding = self.run.binding_mut().expect("open");
-                crate::rerun::epq::recheck_with(entry, &mut self.a, None, binding, &positions, site as usize, pos, plan)
+                crate::rerun::epq::recheck_with(entry, &mut self.a, None, binding, &positions, site as usize, pos, plan, limit.as_mut())
             }
-        }
+        }?;
+        self.run.exec().zip(limit.as_ref()).into_iter().for_each(|(x, l)| x.keep_limit(l));
+        Ok(more)
     }
 
     fn snapshot_sites(&mut self) {

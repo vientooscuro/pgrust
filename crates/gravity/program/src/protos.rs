@@ -221,6 +221,41 @@ kinds! {
     /// (kernels table/emit.rs `RUNS_*`), laid zeroed per execution behind handle word `words.base`: each claim's top files
     /// its sorted run at the entry of the slice the claim started at; the top's drain merges them (`agg_merge_runs`).
     EmitRuns = 3, "runs.emit_runs";
+    /// lock.limit: the LIMIT / OFFSET above the row lock of `pipeline`, whose EvalPlanQual the runner makes on a node of its
+    /// own: `arg` names the frame words it counts in (`LimitWords`), where the runner counts the rechecked row.
+    LockLimit = 4, "lock.limit";
+}
+
+/// `ProtoKind::LockLimit`'s frame words: the rows its Limit let through, and under an OFFSET the rows it skipped, the
+/// OFFSET as this execution bound it, and the word that lets every row past the OFFSET (`OFFSET_PASSED`: the recheck
+/// node's, whose own count of skipped rows starts at 0). `arg`: 16 bits each from bit 0, each index + 1, 0 for none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LimitWords {
+    pub emitted: u16,
+    pub offset: Option<OffsetWords>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OffsetWords {
+    pub skipped: u16,
+    pub value: u16,
+    pub pass: u16,
+}
+
+/// What `OffsetWords::pass` holds to pass every row: added to the rows skipped, past any OFFSET.
+pub const OFFSET_PASSED: u64 = 1 << 62;
+
+impl LimitWords {
+    pub fn arg(self) -> u64 {
+        let at = |w: u16, i: u32| (u64::from(w) + 1) << (16 * i);
+        at(self.emitted, 0) | self.offset.map_or(0, |o| at(o.skipped, 1) | at(o.value, 2) | at(o.pass, 3))
+    }
+
+    fn of(arg: u64) -> LimitWords {
+        let at = |i: u32| ((arg >> (16 * i)) as u16).checked_sub(1);
+        let offset = at(1).zip(at(2)).zip(at(3)).map(|((skipped, value), pass)| OffsetWords { skipped, value, pass });
+        LimitWords { emitted: at(0).unwrap_or(0), offset }
+    }
 }
 
 /// `ProtoKind::Verdicts`'s enables (`Proto::arg`): the host verdicts a scan site takes.
@@ -559,6 +594,11 @@ impl Proto {
     pub const fn reading(mut self, i: usize, f: RegionFn) -> Proto {
         self.read[i] = Some(f);
         self
+    }
+
+    /// A `LockLimit` proto's words.
+    pub fn limit_words(&self) -> Option<LimitWords> {
+        (self.kind == ProtoKind::LockLimit).then(|| LimitWords::of(self.arg))
     }
 
     /// D2674: a `BUILDSIDE_EPQ_FIRST` BuildSide proto's frame word (`BUILDSIDE_EPQ_WORD_SHIFT`).

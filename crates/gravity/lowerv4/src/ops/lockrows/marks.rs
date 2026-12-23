@@ -282,7 +282,9 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, node: i32, d: &L
             // runs once over one row a side, as PostgreSQL's EvalPlanQual reruns the Merge Join over its test tuples; an
             // inner PG may not run must be quiet (rerun.rs RERUN_FIRST), and a stop at the recheck's push re-enters the
             // merge's pair (D3289)
-            Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_INNER, .. }) => {}
+            // a LEFT one too: FOR UPDATE never reaches its nullable side, whose REFERENCE row a null-extended row holds
+            // none of (`null_empty`), so the merge null-extends again
+            Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT, .. }) => {}
             // D3287 PULLNEST (a FOR UPDATE cursor's fast-start plan: LockRows -> Nested Loop, the inner a Materialize over
             // the other relation's scan): or each locked relation the lock pipeline's own scan or, over a family's settled
             // union (`fam`), one of its children's feeds, the recheck substituting its newest version there (gated on the
@@ -312,12 +314,15 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, node: i32, d: &L
     if heap_scan(&p.source).is_none() && !matches!(p.source, Source::Breaker { .. }) && !values && !sample && !tablefunc || !locking.iter().all(|m| scanned(m)) {
         shape(node, NOT_OWN);
     }
-    for o in p.ops[j + 1..].iter() {
-        if limit_bounds(o).is_some() {
-            shape(node, LIMIT_ABOVE);
-        }
-        if !matches!(o, Op::Project(_)) {
-            shape(node, OP_ABOVE);
+    for (i, o) in p.ops[j + 1..].iter().enumerate() {
+        match o {
+            Op::Project(_) => {}
+            o if limit_bounds(o).is_some() => {
+                if !crate::ops::lockrows::plan::carry(px, k, j, j + 1 + i) {
+                    shape(node, LIMIT_ABOVE);
+                }
+            }
+            _ => shape(node, OP_ABOVE),
         }
     }
     // lockrows D2604: a family's InitPlan refusals first (lock_init.rs, as L2 asks them), then a pair's second write plan

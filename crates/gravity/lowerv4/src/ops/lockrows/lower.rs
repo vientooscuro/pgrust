@@ -1131,8 +1131,9 @@ fn sort_sub_claim<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, (q, jq):
 /// pipeline is one arm of a family's Append (L2).
 /// `product` (V4R-512): the rechecked row goes on through every step above into the product, as any row: no op above refuses.
 /// `subs` (D652-S1's lock half): the recheck is the IR's over the SubPlan steps, so a LIMIT / OFFSET above counts its row.
-fn admit(px: &Px<'_, '_>, k: usize, j: usize, d: &LockDesc<'_>, node: i32, product: bool, subs: bool) -> (u32, bool, bool) {
-    let p = &px.gx.pipelines()[k];
+fn admit(px: &mut Px<'_, '_>, k: usize, j: usize, d: &LockDesc<'_>, node: i32, product: bool, subs: bool) -> (u32, bool, bool) {
+    let gx = px.gx;
+    let p = &gx.pipelines()[k];
     if d.plan.lock == LockKind::None {
         crate::refuse!(node, Reason::Bug { payload: "a LockRows whose plan takes no lock" });
     }
@@ -1172,21 +1173,30 @@ fn admit(px: &Px<'_, '_>, k: usize, j: usize, d: &LockDesc<'_>, node: i32, produ
     // D3287 (b): or a LEFT hash probe / LEFT nest whose inner is a REFERENCE relation (FOR UPDATE never reaches a nullable
     // side): a row the join null-extended holds that mark's ctid NULL, which gives the recheck no inner row (marks.rs
     // `sites_in` / `nest_scan`: null_empty, D2048), so the recheck null-extends again, as EvalPlanQualFetchRowMark's no-row does
-    let left = |o: &Op<'_>| crate::rerun::epq::marks::left_joins(o) || super::marks::spool_left_nest(px.gx, k, o);
+    let left = |o: &Op<'_>| crate::rerun::epq::marks::left_joins(o) || super::marks::spool_left_nest(gx, k, o);
     // D3287 (b): or an INNER nest whose inner is a VALUES list's scan: its COPY row is stored per row and the recheck's
     // re-open of the inner yields it alone (rerun/epq/marks.rs `lock_values_nest`); or one whose inner is a constant
     // Result (no mark; the recheck re-opens it: `nest_const`)
     // D3291: or an INNER nest whose inner holds one Memoize over a REFERENCE relation's scan (`nest_memo_joins`)
     // D3656: or an INNER nest whose inner reads the quiet fill of a COPY-marked VALUES list (`lock_values_spool`)
-    let join = |o: &Op<'_>| crate::rerun::epq::marks::joins(o) || crate::rerun::epq::marks::nest_joins(o) || crate::rerun::epq::marks::nest_memo_joins(o) || left(o) || crate::rerun::epq::marks::lock_values_nest(px.gx, k, o, &d.marks) || crate::rerun::epq::marks::lock_values_spool(px.gx, k, o, &d.marks) || crate::rerun::epq::marks::nest_const(o);
+    // or an INNER or LEFT merge join whose outer is the locked relation's own scan: its inner's sorted run is a producer the
+    // recheck reruns over the substituted row (none where the join null-extended), as marks.rs's form reruns both sides
+    let merge = |o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT, .. }));
+    let join = |o: &Op<'_>| crate::rerun::epq::marks::joins(o) || crate::rerun::epq::marks::nest_joins(o) || crate::rerun::epq::marks::nest_memo_joins(o) || left(o) || crate::rerun::epq::marks::lock_values_nest(gx, k, o, &d.marks) || crate::rerun::epq::marks::lock_values_spool(gx, k, o, &d.marks) || crate::rerun::epq::marks::nest_const(o) || merge(o);
     let below = p.ops[..j].iter().all(|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_)) || arm(o) || join(o));
     if am != Am::Heap || only || src != mark.relid || scanrelid != mark.rti || !below {
         shape(node, NOT_OWN);
     }
     let mut limit = false;
-    for o in p.ops[j + 1..].iter() {
+    for (i, o) in p.ops[j + 1..].iter().enumerate() {
         match o {
             Op::Project(_) => {}
+            // the runner's recheck, its row counted in the Limit's words
+            o if limit_op(o) && !product && !subs && p.ops[..j].iter().any(|o| join(o) || matches!(o, Op::SubPlan(_))) => {
+                if !crate::ops::lockrows::plan::carry(px, k, j, j + 1 + i) {
+                    shape(node, if p.ops[..j].iter().any(join) { LIMIT_ABOVE } else { SUBPLAN_EPQ });
+                }
+            }
             o if limit_op(o) && p.ops[..j].iter().any(join) => shape(node, LIMIT_ABOVE),
             o if limit_op(o) && !subs && p.ops[..j].iter().any(|o| matches!(o, Op::SubPlan(_))) => shape(node, SUBPLAN_EPQ),
             o if limit_op(o) => limit = true,

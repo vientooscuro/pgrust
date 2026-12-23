@@ -65,6 +65,10 @@ pub(crate) struct Limit<'g> {
     /// D1755: the checks of the nodes above the Limit in its own pipeline (`Above`), made before a bound
     /// that may raise is read.
     above: Above<'g>,
+    /// Over a row lock the runner rechecks (lockrows plan.rs `carry`) under an OFFSET: the words of the OFFSET as bound,
+    /// which the runner's count reads, and of what the recheck node adds to its rows skipped (`OFFSET_PASSED`: every row
+    /// passes, the runner counts it).
+    rechecked: Option<[i32; 2]>,
     mcx: Mcx<'g>,
 }
 
@@ -148,12 +152,23 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
         (c, _) => c,
     };
     let shared = tops.map(|t| t.is_some());
+    // the words the runner counts a rechecked row in; free here, `carry` having ruled out ties and computed bounds
+    let carried = px.lock_plan.limit == Some((k, j));
+    let rechecked = (carried && !matches!(offset, Lim::All | Lim::Const(0))).then(|| {
+        [3, 4].map(|i| px.frame_word(WordKey::Open { face: Face::Step, k, j: crate::frame::px::key_j(j), i }) as i32 * 8)
+    });
+    if carried {
+        use gravity_program::protos::{LimitWords, OffsetWords, Proto, ProtoKind};
+        let at = |off: i32| (off / 8) as u16;
+        let words = LimitWords { emitted: at(emitted), offset: rechecked.map(|[value, pass]| OffsetWords { skipped: at(skipped), value: at(value), pass: at(pass) }) };
+        px.declare_proto(Proto::new(ProtoKind::LockLimit, k as u16).arg(words.arg()));
+    }
     // the counters' open scope, the lifetime home's: once per run of the union past whose arm marker they count (D2121)
     let scope = match union {
         Some((union, _)) => crate::lifetime::OpenAt::Union { flag: px.frame_word(WordKey::UnionFlag { union }) },
         None => crate::lifetime::OpenAt::Open,
     };
-    mcx::pg_box_dyn!(mcx, Limit { count, offset, shared, skipped, emitted, tied, ties, scope, node, reopen, bounds: Cell::new(None), above, mcx } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(mcx, Limit { count, offset, shared, skipped, emitted, tied, ties, scope, node, reopen, bounds: Cell::new(None), above, rechecked, mcx } => dyn StepMech + 'g)
 }
 
 impl<'g> Limit<'g> {
@@ -218,6 +233,34 @@ impl<'g> Limit<'g> {
         Some((Self::bound(b, env, self.count, 1), offset))
     }
 
+    /// The bounds read at the call's prologue (`bounds`).
+    fn bounds_at_open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) {
+        let raises = [self.offset, self.count].iter().any(|l| matches!(l, Lim::Word(_)) || matches!(l, Lim::Const(n) if *n < 0));
+        let Some(stop) = raises.then(|| self.above.stop(b, env)).flatten() else {
+            let offset = Self::bound(b, env, self.offset, 0);
+            let count = Self::bound(b, env, self.count, 1);
+            self.bounds.set(Some((count, offset)));
+            return;
+        };
+        // D1755: PG makes the checks above first (a gate's quals, a Limit's bounds: the feeder's or this pipeline's) and
+        // below a stopped node never reaches this Limit, so its bounds are read (a negative one raising) only past them;
+        // stopped, they read 0 and the call closes
+        let n = [self.offset, self.count].iter().filter(|l| !matches!(l, Lim::All)).count();
+        let (l_read, l_join) = (b.create_block(&[]), b.create_block(&mcx::pg_vec![in self.mcx; Type::I64; n][..]));
+        let zeros = mcx::pg_vec![in self.mcx; env.zero; n];
+        b.cond_br(stop, (l_join, &zeros[..]), (l_read, &[]));
+        b.switch_to(l_read);
+        let offset = Self::bound(b, env, self.offset, 0);
+        let count = Self::bound(b, env, self.count, 1);
+        let read: PgVec<'_, Value> = [offset, count].into_iter().flatten().collect_in(self.mcx);
+        b.br(l_join, &read[..]);
+        b.switch_to(l_join);
+        let mut joined = b.block_params(l_join).iter().copied();
+        let offset = offset.and_then(|_| joined.next());
+        let count = count.and_then(|_| joined.next());
+        self.bounds.set(Some((count, offset)));
+    }
+
     /// The row's tie-key images and null flags: `(words, null)` per key; a key whose image is not exact refuses.
     fn keys(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals) -> PgVec<'g, ([Option<Value>; 2], Value)> {
         let mut cx = env.lx(b, self.node);
@@ -256,30 +299,10 @@ impl<'g> StepMech for Limit<'g> {
 
     fn prologue(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, _x: &Exits) {
         if self.is_late() { return } // `late`: after the owner writes the parameters, at each re-open
-        let raises = [self.offset, self.count].iter().any(|l| matches!(l, Lim::Word(_)) || matches!(l, Lim::Const(n) if *n < 0));
-        let Some(stop) = raises.then(|| self.above.stop(b, env)).flatten() else {
-            let offset = Self::bound(b, env, self.offset, 0);
-            let count = Self::bound(b, env, self.count, 1);
-            self.bounds.set(Some((count, offset)));
-            return;
-        };
-        // D1755: PG makes the checks above first (a gate's quals, a Limit's bounds: the feeder's or this pipeline's) and
-        // below a stopped node never reaches this Limit, so its bounds are read (a negative one raising) only past them;
-        // stopped, they read 0 and the call closes
-        let n = [self.offset, self.count].iter().filter(|l| !matches!(l, Lim::All)).count();
-        let (l_read, l_join) = (b.create_block(&[]), b.create_block(&mcx::pg_vec![in self.mcx; Type::I64; n][..]));
-        let zeros = mcx::pg_vec![in self.mcx; env.zero; n];
-        b.cond_br(stop, (l_join, &zeros[..]), (l_read, &[]));
-        b.switch_to(l_read);
-        let offset = Self::bound(b, env, self.offset, 0);
-        let count = Self::bound(b, env, self.count, 1);
-        let read: PgVec<'_, Value> = [offset, count].into_iter().flatten().collect_in(self.mcx);
-        b.br(l_join, &read[..]);
-        b.switch_to(l_join);
-        let mut joined = b.block_params(l_join).iter().copied();
-        let offset = offset.and_then(|_| joined.next());
-        let count = count.and_then(|_| joined.next());
-        self.bounds.set(Some((count, offset)));
+        self.bounds_at_open(b, env);
+        if let (Some([value, _]), Some((_, Some(offset)))) = (self.rechecked, self.bounds.get()) {
+            env.store_word(b, value, offset);
+        }
     }
 
     fn reopen(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) -> Option<Value> {
@@ -345,7 +368,14 @@ impl<'g> StepMech for Limit<'g> {
         let l_cont = b.create_block(&types[..]);
         if let Some(off) = offset {
             let sk = b.load(Type::I64, st, self.skipped);
-            let skip = b.icmp(IntCond::Slt, sk, off);
+            let past = match self.rechecked {
+                Some([_, pass]) => {
+                    let pass = b.load(Type::I64, st, pass);
+                    b.int_bin(IntBinOp::Add, sk, pass)
+                }
+                None => sk,
+            };
+            let skip = b.icmp(IntCond::Slt, past, off);
             let (l_skip, l_keep) = (b.create_block(&[]), b.create_block(&[]));
             b.cond_br(skip, (l_skip, &[]), (l_keep, &[]));
             b.switch_to(l_skip);

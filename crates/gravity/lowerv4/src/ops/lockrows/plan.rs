@@ -359,6 +359,24 @@ impl<'g> Census<'_, 'g, '_> {
 #[derive(Default)]
 pub(crate) struct PlanState {
     multi: Option<(i32, bool, bool)>,
+    /// The LIMIT / OFFSET (pipeline, op) above a lock the runner rechecks, whose words count the rechecked row (`carry`).
+    pub(crate) limit: Option<(usize, usize)>,
+}
+
+/// Whether the LIMIT / OFFSET `jl` above lock op `j` of pipeline `k` counts the row the runner's recheck hands on
+/// (ops/limit/lower.rs declares its words, exec rerun/epq.rs counts in them): PostgreSQL's ExecLimit counts the row
+/// ExecLockRows returns after EvalPlanQual like any other. The one bound above the lock, its count and OFFSET constants or
+/// bind-time words, no WITH TIES, in no union's arm.
+pub(crate) fn carry(px: &mut Px<'_, '_>, k: usize, j: usize, jl: usize) -> bool {
+    let gx = px.gx;
+    let p = &gx.pipelines()[k];
+    let Some(d) = crate::frame::iface::demand(&p.ops[jl]).filter(|d| !d.ties) else { return false };
+    let bound = |b: &gravity_decompose::graph::Bound<'_>| !crate::lifetime::bound::rebinds(gx, k, b) && !crate::rerun::params_bound::computed(b);
+    let ok = p.ops[j + 1..].iter().filter(|o| super::lower::limit_op(o)).count() == 1 && bound(d.count) && bound(d.offset) && px.union_of(k, jl).is_none() && crate::rerun::union_arms::cap_union(gx, k, jl).is_none();
+    if ok {
+        px.lock_plan.limit = Some((k, jl));
+    }
+    ok
 }
 
 /// D4154 INITMULTI: whether the lock at plan node `node` is the M4 pair's B that `Plan::role` laid for marks.rs's runner.
