@@ -2760,3 +2760,53 @@ fn racing_first_publications_share_one_source_part() {
         DropCachedPlan(h);
     }
 }
+
+// One statement of a PL/pgSQL function: its plan without arguments, or its analysis alone while custom plans run.
+#[test]
+fn plpgsql_statement_is_adopted_with_its_plan_or_its_analysis() {
+    let _serial = shared_setup();
+    let expression = |h: CachedPlanSourceHandle, probe: &SharedProbe| {
+        with_source(h, |s| s.post_rewrite = None);
+        LinkSharedExpression(h, probe);
+    };
+    let (sql, scope): (_, &[u8]) = ("select plpgsql statement", b"pl statement 0");
+    std::thread::spawn(move || {
+        install();
+        InitPlanCache().unwrap();
+        push_snapshot();
+        let probe = function_probe(scope);
+        let h = function_source(sql, &[INT4OID], &probe);
+        assert_eq!(CachedPlanSlotGeneric(h), None);
+        assert_eq!(ShareFunctionSource(h, &probe, 0), SharedEvent::SourcePublished);
+        assert_eq!(ShareFunctionSource(h, &probe, 0), SharedEvent::Duplicate);
+        DropCachedPlan(h);
+    })
+    .join()
+    .unwrap();
+
+    let before = calls();
+    let (h, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    expression(h, &function_probe(scope));
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(calls(), (before.0, before.1 + 1), "the analysis is the other backend's, the plan is built here");
+    assert_eq!(CachedPlanSlotGeneric(h), Some(plan));
+    assert_eq!(ShareFunctionPlan(h, plan, &function_probe(scope), 0), SharedEvent::FunctionPublished);
+    ReleaseCachedPlan(plan);
+    let (next, _) = adopt_function(&function_probe(scope), sql, &[INT4OID]);
+    expression(next, &function_probe(scope));
+    let plan = GetCachedPlan(next, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(calls(), (before.0, before.1 + 1), "both are");
+    ReleaseCachedPlan(plan);
+
+    // Only the owner knows what its records are by now: the source does not take the published analysis by itself.
+    DiscardPlans();
+    ReleaseCachedPlan(GetCachedPlan(next, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap());
+    assert_eq!(calls().0, before.0 + 1);
+    // Analyzed under other variables than the key names: the published plan is not its plan.
+    UnlinkSharedFunction(next);
+    DiscardPlans();
+    ReleaseCachedPlan(GetCachedPlan(next, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap());
+    assert_eq!(calls(), (before.0 + 2, before.1 + 2));
+    DropCachedPlan(next);
+    DropCachedPlan(h);
+}

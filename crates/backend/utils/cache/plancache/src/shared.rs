@@ -14,7 +14,10 @@
 //! key that also names its function (`SharedFunctionProbe`), with the plan
 //! bound to its call's arguments or the plan built without arguments. A
 //! reader's source keeps its owner's hooks; wherever it would build a plan,
-//! it first looks for the published one (`published_plan`).
+//! it first looks for the published one (`published_plan`). A statement or an
+//! expression of a PL/pgSQL function is one more such statement: its
+//! arguments never key a plan, so only its plan without them is published,
+//! or, while custom plans run, its analysis alone (`ShareFunctionSource`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -310,10 +313,10 @@ pub fn SharedStatementProbe(mcx: Mcx<'_>) -> PgResult<Option<SharedProbe>> {
     probe_in(mcx, &[])
 }
 
-/// The probe for one statement of an SQL function's body. `scope` is not
-/// empty and names everything the statement's analysis reads from its
-/// function: the pg_proc row version, the statement's index, the parameters'
-/// collation and the result type.
+/// The probe for one statement of a function's body. `scope` is not empty and
+/// names everything the statement's analysis reads from its function: the
+/// pg_proc row version, the statement's index, the parameters' collation and
+/// the result type; for PL/pgSQL what its variables are at the moment.
 pub fn SharedFunctionProbe(mcx: Mcx<'_>, scope: &[u8]) -> PgResult<Option<SharedProbe>> {
     debug_assert!(!scope.is_empty());
     if !functions_on() {
@@ -1447,6 +1450,14 @@ pub fn CachedPlanSlotBound(h: CachedPlanSourceHandle, cplan: CachedPlanHandle) -
     })
 }
 
+/// The plan without arguments in the source's slot, if the source has run one.
+pub fn CachedPlanSlotGeneric(h: CachedPlanSourceHandle) -> Option<CachedPlanHandle> {
+    with_cache(|pc| {
+        let src = source_opt(pc, h)?;
+        src.gplan.filter(|_| !src.dead && src.is_valid && src.binding.is_none() && src.num_generic_plans > 0)
+    })
+}
+
 /// Publish one statement of an SQL function's body with the plan `cplan` in
 /// its source's slot: the plan bound to its arguments, or the plan built
 /// without them. `probe` is the `SharedFunctionProbe` taken before the
@@ -1471,17 +1482,52 @@ pub fn ShareFunctionPlan(
     outcome
 }
 
+/// `ShareFunctionPlan` for a statement that ran a plan of its own arguments
+/// which no key names: the analysis alone, once per statement.
+/// `SourcePublished`, or why not: `Duplicate` when the statement has an entry.
+pub fn ShareFunctionSource(h: CachedPlanSourceHandle, probe: &SharedProbe, word: u32) -> SharedEvent {
+    let Some(store) = store() else {
+        note(SharedEvent::Off);
+        return SharedEvent::Off;
+    };
+    let outcome = match snapshot(store, h, None, probe, &[], Some(word)) {
+        Ok(entry) => store.insert_function(h, entry),
+        Err(why) => why,
+    };
+    let outcome = if outcome == SharedEvent::Published { SharedEvent::SourcePublished } else { outcome };
+    note(outcome);
+    outcome
+}
+
 /// The source is one statement of the function body `probe` names: when it
 /// needs a plan, it may copy the published one instead of building it, and
 /// when it must be analyzed anew, the published analysis (`readopt`). `word`
 /// as for `ShareFunctionPlan`.
 pub fn LinkSharedFunction(h: CachedPlanSourceHandle, probe: &SharedProbe, word: u32) {
+    link(h, probe, word, true);
+}
+
+/// `LinkSharedFunction` for a source whose scope holds what may change between
+/// two analyses (the types of PL/pgSQL records): only its owner can say
+/// whether the published analysis is still the one it needs.
+pub fn LinkSharedExpression(h: CachedPlanSourceHandle, probe: &SharedProbe) {
+    link(h, probe, 0, false);
+}
+
+fn link(h: CachedPlanSourceHandle, probe: &SharedProbe, word: u32, readopts: bool) {
     debug_assert!(probe.env.of_function());
     let link = Box::new(probe.env.clone());
     drop(with_source(h, |src| {
         src.share_word = word;
+        src.share_readopts = readopts;
         src.share.replace(link)
     }));
+}
+
+/// The source was analyzed anew under other variables than its link names: it
+/// is this backend's own from here on.
+pub fn UnlinkSharedFunction(h: CachedPlanSourceHandle) {
+    drop(with_source(h, |src| (src.share.take(), src.choice.take())));
 }
 
 // A new Parse must re-evaluate input functions such as 'now'::timestamp
@@ -1513,7 +1559,7 @@ impl<'a> nodes_core::NodeWalker<'a> for SessionLiteral {
                 UNKNOWNOID | TEXTARRAYOID => self.body,
                 // Not a time of day: its zone is found with today's date.
                 DATEOID | TIMESTAMPOID | TIMESTAMPTZOID => self.body && self.clock_free,
-                _ => false,
+                _ => self.body && !c.constisnull && is_empty_array(c)?,
             };
             return Ok(!c.constisnull && !fixed);
         }
@@ -1523,6 +1569,19 @@ impl<'a> nodes_core::NodeWalker<'a> for SessionLiteral {
     fn visit_query_ref(&mut self, q: &'a Query<'a>) -> PgResult<bool> {
         nodes_core::query_tree_walker(q, self, 0)
     }
+}
+
+// '{}' of any array type: its input called no element's input.
+fn is_empty_array(c: &types_nodes::primnodes::Const) -> PgResult<bool> {
+    let ptr = c.constvalue.as_usize() as *const u8;
+    if c.constbyval || c.constlen != -1 || ptr.is_null() || !cfg!(target_endian = "little") {
+        return Ok(false);
+    }
+    // SAFETY: a non-null varlena constant of a live tree; only an ordinary 4B-U image is read past its first byte.
+    let empty = unsafe {
+        *ptr & 3 == 0 && matches!(datum::VarlenaRef::from_ptr(ptr).as_bytes(), image if image.len() == 16 && image[4..8] == [0; 4])
+    };
+    Ok(empty && lsyscache::typ::get_element_type(c.consttype)? != InvalidOid)
 }
 
 /// The query holds a constant whose input may read the session.
@@ -1736,7 +1795,7 @@ fn lock_adopted(h: CachedPlanSourceHandle) -> PgResult<bool> {
 pub(super) fn readopt(h: CachedPlanSourceHandle) -> PgResult<bool> {
     let linked = with_source(h, |src| {
         let env = src.share.as_deref()?;
-        (src.is_saved && !src.dead && !src.is_oneshot && !src.fixed_result).then(|| {
+        (src.share_readopts && src.is_saved && !src.dead && !src.is_oneshot && !src.fixed_result).then(|| {
             (env.scope.clone(), src.query_string, src.param_types, src.cursor_options, src.share_word, src.result_desc.clone())
         })
     });
@@ -1868,6 +1927,7 @@ pub fn AdoptCachedPlan(
         lazy: Some(shared.clone()),
         share: None,
         share_word: 0,
+        share_readopts: false,
         lookup_refused: false,
         choice: e.env.of_function().then(|| e.source.choice.clone()),
         untold: (0, 0.0),

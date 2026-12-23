@@ -34,10 +34,10 @@ mod shared;
 mod unnamed;
 pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, CachedPlanSlotBound,
-    CachedPlanStands,
-    InlinedBodyReadsSession, LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedSessionLiteral, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan, SharedEvent,
+    CachedPlanSlotGeneric, CachedPlanStands,
+    InlinedBodyReadsSession, LinkSharedExpression, LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedSessionLiteral, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan, ShareFunctionSource, SharedEvent,
     SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
-    SharedStatementStats, WithCachedPlanQueryList,
+    SharedStatementStats, UnlinkSharedFunction, WithCachedPlanQueryList,
 };
 pub use unnamed::{GetBoundPlan, GetFunctionPlan};
 
@@ -121,6 +121,8 @@ struct CachedPlanSource {
     share: Option<Box<shared::Env>>,
     // The publisher's word such a statement was adopted or linked with (`SharedStatement::word`).
     share_word: u32,
+    // Invalid, it may take the published analysis in place (`shared::readopt`).
+    share_readopts: bool,
     // `unnamed::try_lookup` refused its trial plan here: another would be planned in full for the same answer.
     lookup_refused: bool,
     // What the custom and generic plans of that statement cost the process so far.
@@ -628,6 +630,7 @@ fn create_cached_plan_flags(
         lazy: None,
         share: None,
         share_word: 0,
+        share_readopts: false,
         lookup_refused: false,
         choice: None,
         untold: (0, 0.0),

@@ -475,10 +475,8 @@ struct PlanEntry {
     // sources, fixed for the entry's lifetime; a re-prepare rebuilds the
     // entry and recomputes.
     mod_stmt: bool,
-    // The parser-hook tables of the last (re-)analysis: plancache
-    // revalidation outside this statement's own SPI call analyzes under them;
-    // inside it, under the running execution's (reanalyze_plpgsql_expr).
-    hooks: std::rc::Rc<HookSnapshot>,
+    // Not offered to the other backends yet (`offer_plan`). None: offered, or never to be.
+    share: Option<Box<Share>>,
     // C PLpgSQL_expr's expr_simple_* fields (pl_exec.c): the compiled
     // simple-expression fast path, FUNCTION lifetime like C's (C stores it
     // in the function's AST; the side table keeps the shared AST immutable).
@@ -487,25 +485,106 @@ struct PlanEntry {
     simple: SimpleState,
 }
 
-struct HookSnapshot {
+// A statement's standing with the statements the backends of the process share (plancache `shared`).
+struct Share {
+    // Taken before the statement's analysis.
+    probe: plancache::SharedProbe,
+    // Its analysis was offered while custom plans run.
+    source_offered: bool,
+}
+
+// After the statement or the expression ran to its end: offer the plan without arguments it ran, or, while it runs
+// custom plans, its analysis, to the other backends.
+fn offer_plan(expr_id: u32) {
+    use plancache::SharedEvent;
+    let taken = EXPR_PLANS.with(|t| {
+        let mut t = t.borrow_mut();
+        let e = t.get_mut(&expr_id)?;
+        let share = e.share.take()?;
+        Some((e.plan, spi::SPI_plan_single_source(e.plan)?.0, share))
+    });
+    let Some((plan, psrc, mut share)) = taken else { return };
+    // What was analyzed before the view moved is never published; a source still reading the published trees took
+    // everything it ran from there.
+    if !share.probe.current() || plancache::CachedPlanSharedSelect(psrc) {
+        return;
+    }
+    let open = match plancache::CachedPlanSlotGeneric(psrc) {
+        Some(cplan) => matches!(
+            plancache::ShareFunctionPlan(psrc, cplan, &share.probe, 0),
+            SharedEvent::Transaction | SharedEvent::Private
+        ),
+        None => {
+            if !share.source_offered {
+                share.source_offered = true;
+                plancache::ShareFunctionSource(psrc, &share.probe, 0);
+            }
+            true
+        }
+    };
+    if open {
+        EXPR_PLANS.with(|t| {
+            if let Some(e) = t.borrow_mut().get_mut(&expr_id).filter(|e| e.plan == plan) {
+                e.share = Some(share);
+            }
+        });
+    }
+}
+
+// The names an analysis resolves, beside the datums' types (`hook_params`).
+struct HookNames {
     names: Vec<(String, Dno, Oid, i32, Oid)>,
-    params_by_dno: Vec<Option<(Oid, i32, Oid)>>,
-    arg_dnos: Vec<Dno>,
     recs: Vec<(String, String)>,
     valueless: Vec<(usize, String)>,
     recfields: Vec<String>,
-    resolve_option: parser_small1::PlpgsqlResolveOption,
+}
+
+impl HookNames {
+    // Runs `f` under the parser hooks these tables make; with its result, the datums the analysis referenced.
+    fn resolve<R>(
+        &self,
+        func: &PlFunction,
+        params_by_dno: &[Option<(Oid, i32, Oid)>],
+        resolve_option: parser_small1::PlpgsqlResolveOption,
+        f: impl FnOnce(&parser_small1::PlpgsqlHookState<'_>) -> R,
+    ) -> (R, Vec<Dno>) {
+        let used = core::cell::RefCell::new(Vec::new());
+        let names: Vec<parser_small1::PlpgsqlNameEntry> = self
+            .names
+            .iter()
+            .map(|(key, dno, t, m, c)| parser_small1::PlpgsqlNameEntry {
+                key,
+                dno: *dno,
+                typoid: *t,
+                typmod: *m,
+                collation: *c,
+            })
+            .collect();
+        let recs: Vec<(&str, &str)> = self.recs.iter().map(|(key, name)| (key.as_str(), name.as_str())).collect();
+        let valueless: Vec<(usize, &str)> = self.valueless.iter().map(|(r, s)| (*r, s.as_str())).collect();
+        let recfields: Vec<&str> = self.recfields.iter().map(String::as_str).collect();
+        let r = f(&parser_small1::PlpgsqlHookState {
+            names: &names,
+            params_by_dno,
+            arg_dnos: &func.fn_argvarnos,
+            recs: &recs,
+            valueless_recs: &valueless,
+            recfields: &recfields,
+            resolve_option,
+            used: &used,
+        });
+        (r, used.into_inner())
+    }
 }
 
 // RevalidateCachedQuery's re-analysis arm for a plpgsql expression source
 // (C: plpgsql_parser_setup with parserSetupArg = expr): names and types
-// resolve against the running execution (C expr->func->cur_estate) when the
-// statement is the one it is executing, else against the tables the plan
-// was prepared with. The datums the analysis references become the entry's
-// parameter list for later executions (C resolve_column_ref adds them to
-// expr->paramnos).
+// resolve against the execution that is getting the statement's plan (C
+// expr->func->cur_estate). The datums the analysis references become the
+// entry's parameter list for later executions (C resolve_column_ref adds
+// them to expr->paramnos).
 fn reanalyze_plpgsql_expr(
-    _h: plancache::CachedPlanSourceHandle,
+    h: plancache::CachedPlanSourceHandle,
     qmcx: Mcx<'static>,
     raw: &'static types_nodes::rawnodes::RawStmt<'static>,
     query_string: &'static str,
@@ -514,54 +593,25 @@ fn reanalyze_plpgsql_expr(
     arg: i32,
 ) -> PgResult<mcx::PgVec<'static, types_nodes::parsenodes::Query<'static>>> {
     let expr_id = arg as u32;
-    let live = LIVE_SPI_EXPR.get();
-    let live = (live.0 != 0 && {
-        // SAFETY: set by LiveSpiExpr for the duration of the SPI call that
-        // runs this statement; the expression is the function's AST node.
-        unsafe { &*(live.1 as *const PlExpr) }.expr_id == expr_id
-    })
-    .then_some(live);
-    let snap = match live {
-        Some((estate, expr)) => {
-            // SAFETY: the estate running the SPI call that revalidates (the
-            // spi_param_fetch contract: nothing else uses it while SPI runs).
-            let estate = unsafe { &mut *(estate as *mut Estate<'_>) };
-            // SAFETY: as above.
-            std::rc::Rc::new(estate.hook_snapshot(unsafe { &*(expr as *const PlExpr) })?)
-        }
-        None => EXPR_PLANS
-            .with(|t| t.borrow().get(&expr_id).map(|e| std::rc::Rc::clone(&e.hooks)))
-            .expect("reanalyze_plpgsql_expr: plan entry lives while its source does"),
+    let (estate, expr) = LIVE_SPI_EXPR.get();
+    // SAFETY: set by LiveSpiExpr for the duration of the call that gets this
+    // statement's plan; the expression is the function's AST node.
+    let expr = (estate != 0).then(|| unsafe { &*(expr as *const PlExpr) }).filter(|e| e.expr_id == expr_id);
+    let Some(expr) = expr else {
+        return Err(exec_err(
+            types_error::ERRCODE_INTERNAL_ERROR,
+            "PL/pgSQL statement re-analysis: no execution of the statement is running".to_string(),
+        ));
     };
-    let used = core::cell::RefCell::new(Vec::new());
-    let name_entries: Vec<parser_small1::PlpgsqlNameEntry> = snap
-        .names
-        .iter()
-        .map(|(key, dno, t, m, c)| parser_small1::PlpgsqlNameEntry {
-            key,
-            dno: *dno,
-            typoid: *t,
-            typmod: *m,
-            collation: *c,
-        })
-        .collect();
-    let rec_names: Vec<(&str, &str)> = snap.recs.iter()
-        .map(|(key, name)| (key.as_str(), name.as_str())).collect();
-    let valueless_names: Vec<(usize, &str)> =
-        snap.valueless.iter().map(|(r, s)| (*r, s.as_str())).collect();
-    let recfield_keys: Vec<&str> = snap.recfields.iter().map(String::as_str).collect();
-    let hooks = parser_small1::PlpgsqlHookState {
-        names: &name_entries,
-        params_by_dno: &snap.params_by_dno,
-        arg_dnos: &snap.arg_dnos,
-        recs: &rec_names,
-        valueless_recs: &valueless_names,
-        recfields: &recfield_keys,
-        resolve_option: snap.resolve_option,
-        used: &used,
-    };
-    let query =
-        analyze_seams::parse_analyze_plpgsql::call(qmcx, raw, query_string, &hooks, query_env)?;
+    // SAFETY: the estate making that call (the spi_param_fetch contract:
+    // nothing else uses it while SPI and the plan cache run).
+    let estate = unsafe { &mut *(estate as *mut Estate<'_>) };
+    let params_by_dno = estate.hook_params(expr)?;
+    let names = estate.hook_names(expr)?;
+    let (query, mut paramnos) = names.resolve(estate.func, &params_by_dno, estate.resolve_option(), |hooks| {
+        analyze_seams::parse_analyze_plpgsql::call(qmcx, raw, query_string, hooks, query_env)
+    });
+    let query = query?;
     let queries = if query.commandType == types_nodes::nodes_enums::CmdType::CMD_UTILITY {
         let mut v = mcx::PgVec::new_in(qmcx);
         v.try_reserve_exact(1).map_err(|_| qmcx.oom(1))?;
@@ -570,24 +620,18 @@ fn reanalyze_plpgsql_expr(
     } else {
         rewrite_handler_seams::query_rewrite::call(qmcx, query)?
     };
-    let mut paramnos = used.into_inner();
-    if let Some((_, expr)) = live {
-        // SAFETY: as above.
-        let expr = unsafe { &*(expr as *const PlExpr) };
-        if is_assign_mode(expr.parse_mode) {
-            drop_unread_assign_target(&mut paramnos, &queries)?;
-        }
+    if is_assign_mode(expr.parse_mode) {
+        drop_unread_assign_target(&mut paramnos, &queries)?;
     }
     paramnos.sort_unstable();
     EXPR_PLANS.with(|t| {
         if let Some(e) = t.borrow_mut().get_mut(&expr_id) {
             e.paramnos = paramnos.into();
-            if live.is_some() {
-                e.argtypes = argtypes_of(&snap.params_by_dno);
-                e.hooks = snap;
-            }
+            e.argtypes = argtypes_of(&params_by_dno);
+            e.share = None;
         }
     });
+    plancache::UnlinkSharedFunction(h);
     Ok(queries)
 }
 
@@ -607,7 +651,7 @@ fn argtypes_of(params_by_dno: &[Option<(Oid, i32, Oid)>]) -> std::rc::Rc<[Oid]> 
         .collect()
 }
 
-// Marks a statement's SPI call as running for the scope; restores on exit.
+// Marks a call that gets a statement's plan as running for the scope; restores on exit.
 struct LiveSpiExpr((usize, usize));
 
 impl LiveSpiExpr {
@@ -792,6 +836,8 @@ struct SimpleExpr {
     // expressions containing mutable functions need the CCI + fresh-snapshot
     // ceremony per evaluation (pl_exec.c:6198-6204).
     mutable: bool,
+    // Its first evaluation is to offer its plan (`offer_plan`).
+    offer: bool,
     // The top-level FuncExpr whose array result the assignment target adopts
     // (0 = none): a PL/pgSQL callee returns its array R/W to it.
     adopt_call: usize,
@@ -1665,6 +1711,11 @@ fn referenced_param_dnos<'mcx>(
     Ok(w.0)
 }
 
+// The same datums, in any order and however often (the lists are a few long).
+fn same_dnos(a: &[Dno], b: &[Dno]) -> bool {
+    a.iter().all(|d| b.contains(d)) && b.iter().all(|d| a.contains(d))
+}
+
 // transformPLAssignStmt (analyze.c) hook-resolves the assignment target
 // first (so it heads the hook-resolved list) and drops its Param unless
 // indirection reads it. C fetches a paramnos member only when a Param
@@ -2126,77 +2177,68 @@ impl<'a> Estate<'a> {
         relex: Option<LexSettings>,
     ) -> PgResult<()> {
         let lex = relex.unwrap_or_else(LexSettings::current);
-        let (hooks_names, params_by_dno, recs, valueless, recfields) = self
-            .build_hook_tables(expr)
-            .map_err(|e| spi_ctx_err(e, &expr.query, expr.parse_mode))?;
-        let used = core::cell::RefCell::new(Vec::new());
-        let name_entries: Vec<parser_small1::PlpgsqlNameEntry> = hooks_names
-            .iter()
-            .map(|(key, dno, t, m, c)| parser_small1::PlpgsqlNameEntry {
-                key,
-                dno: *dno,
-                typoid: *t,
-                typmod: *m,
-                collation: *c,
-            })
-            .collect();
-        let rec_names: Vec<(&str, &str)> = recs.iter()
-            .map(|(key, name)| (key.as_str(), name.as_str())).collect();
-        let valueless_names: Vec<(usize, &str)> =
-            valueless.iter().map(|(r, s)| (*r, s.as_str())).collect();
-        let recfield_keys: Vec<&str> = recfields.iter().map(String::as_str).collect();
-        let resolve_option = self.resolve_option();
-        let hooks = parser_small1::PlpgsqlHookState {
-            names: &name_entries,
-            params_by_dno: &params_by_dno,
-            arg_dnos: &self.func.fn_argvarnos,
-            recs: &rec_names,
-            valueless_recs: &valueless_names,
-            recfields: &recfield_keys,
-            resolve_option,
-            used: &used,
-        };
+        let params_by_dno =
+            self.hook_params(expr).map_err(|e| spi_ctx_err(e, &expr.query, expr.parse_mode))?;
+        let argtypes = argtypes_of(&params_by_dno);
         // Warnings emitted during parse/analysis (scanner escape warnings)
         // internalize their cursor onto the expression text, as under C's
         // _SPI_error_callback during SPI_prepare_extended.
         spi_frame!(prep_frame, &expr.query, expr.parse_mode);
-        let outer = relex.map(|l| LexSettings { escape_string_warning: false, ..l }.install());
-        let plan = spi::SPI_prepare_plpgsql(&expr.query, expr.parse_mode, &hooks, cursor_options);
-        if let Some(prev) = outer {
-            prev.install();
-        }
-        let plan = plan.map_err(|e| spi_ctx_err(e, &expr.query, expr.parse_mode))?;
+        // Another backend of this process may have prepared this statement of this function already.
+        let scope = self.share_scope(expr, cursor_options, lex, &params_by_dno);
+        let (adopted, mut probe) = match &scope {
+            Some((scope, _)) => spi::SPI_adopt_plpgsql(&expr.query, expr.parse_mode, &argtypes, cursor_options, scope)
+                .map_err(|e| spi_ctx_err(e, &expr.query, expr.parse_mode))?,
+            None => (None, None),
+        };
+        let (plan, mut paramnos) = if let Some(plan) = adopted {
+            let (psrc, _) = spi::SPI_plan_single_source(plan).expect("adopted over one source");
+            (plan, plancache::WithCachedPlanQueryList(psrc, |queries| referenced_param_dnos(queries))?)
+        } else {
+            let names = self.hook_names(expr).map_err(|e| spi_ctx_err(e, &expr.query, expr.parse_mode))?;
+            let outer = relex.map(|l| LexSettings { escape_string_warning: false, ..l }.install());
+            let (plan, used) = names.resolve(self.func, &params_by_dno, self.resolve_option(), |hooks| {
+                spi::SPI_prepare_plpgsql(&expr.query, expr.parse_mode, hooks, cursor_options)
+            });
+            if let Some(prev) = outer {
+                prev.install();
+            }
+            let plan = plan.map_err(|e| spi_ctx_err(e, &expr.query, expr.parse_mode))?;
+            if spi::SPI_keepplan(plan) != 0 {
+                panic!("plpgsql exec_prepare_plan: SPI_keepplan failed");
+            }
+            (plan, used)
+        };
         drop(prep_frame);
-        if spi::SPI_keepplan(plan) != 0 {
-            panic!("plpgsql exec_prepare_plan: SPI_keepplan failed");
-        }
         if let Some((psrc, _)) = spi::SPI_plan_single_source(plan) {
             plancache::SetCachedPlanReanalyze(psrc, reanalyze_plpgsql_expr, expr.expr_id as i32);
-        }
-        let mut paramnos = used.into_inner();
-        if is_assign_mode(expr.parse_mode) {
-            if let Some((psrc, _)) = spi::SPI_plan_single_source(plan) {
-                drop_unread_assign_target(&mut paramnos, plancache::SourceQueryList(psrc)?)?;
+            if adopted.is_none() {
+                let queries = plancache::SourceQueryList(psrc)?;
+                if is_assign_mode(expr.parse_mode) {
+                    drop_unread_assign_target(&mut paramnos, queries)?;
+                }
+                // A reader finds its parameters in the query, so it must name every one the analysis did.
+                let private = scope.as_ref().map_or(&[][..], |(_, private)| private);
+                if probe.is_some()
+                    && (paramnos.iter().any(|d| private.contains(d)) || !same_dnos(&paramnos, &referenced_param_dnos(queries)?))
+                {
+                    probe = None;
+                }
+                if let Some(probe) = &probe {
+                    plancache::LinkSharedExpression(psrc, probe);
+                }
             }
+        } else {
+            probe = None;
         }
         paramnos.sort_unstable();
         let paramnos: std::rc::Rc<[Dno]> = paramnos.into();
-        let argtypes = argtypes_of(&params_by_dno);
         // C exec_stmt_execsql's one-time mod_stmt derivation (mod_stmt_set).
         let mod_stmt = spi::SPI_plan_command_tags(plan).iter().any(|&tag| {
             tag == types_portal::CMDTAG_INSERT
                 || tag == types_portal::CMDTAG_UPDATE
                 || tag == types_portal::CMDTAG_DELETE
                 || tag == types_portal::CMDTAG_MERGE
-        });
-        let hooks = std::rc::Rc::new(HookSnapshot {
-            names: hooks_names,
-            params_by_dno,
-            arg_dnos: self.func.fn_argvarnos.clone(),
-            recs,
-            valueless,
-            recfields,
-            resolve_option,
         });
         let simple = match SIMPLE_CARRY.with(|t| t.borrow_mut().remove(&expr.expr_id)) {
             None | Some(SimpleCarry::Redetermine) => SimpleState::Unknown,
@@ -2207,7 +2249,15 @@ impl<'a> Estate<'a> {
         let old = EXPR_PLANS.with(|t| {
             t.borrow_mut().insert(
                 expr.expr_id,
-                PlanEntry { plan, lex, paramnos, argtypes, mod_stmt, hooks, simple },
+                PlanEntry {
+                    plan,
+                    lex,
+                    paramnos,
+                    argtypes,
+                    mod_stmt,
+                    share: probe.map(|probe| Box::new(Share { probe, source_offered: false })),
+                    simple,
+                },
             )
         });
         debug_assert!(old.is_none(), "ensure_plan: stale path removed the old entry");
@@ -2236,6 +2286,58 @@ impl<'a> Estate<'a> {
         Ok(())
     }
 
+    // What the statement's analysis reads from its function (plancache `SharedFunctionProbe`), beside its text: the
+    // function's version and the statement's place in its namespace, which fix the names in scope, the settings its
+    // raw parse runs under and what each datum is now. With it, the datums the key does not describe, their type yet
+    // unknown or its typmod a number of this session's record registry: a statement that reads one is this backend's
+    // own. None: so is the statement.
+    fn share_scope(
+        &self,
+        expr: &PlExpr,
+        cursor_options: i32,
+        lex: LexSettings,
+        params_by_dno: &[Option<(Oid, i32, Oid)>],
+    ) -> Option<(Vec<u8>, Vec<Dno>)> {
+        let func = self.func;
+        // Under the old string syntax the parser warns, which a copy would not.
+        if !OidIsValid(func.fn_oid) || !lex.standard_conforming_strings {
+            return None;
+        }
+        let mut k = Vec::with_capacity(48 + 14 * params_by_dno.len());
+        for word in [
+            func.fn_oid,
+            func.fn_xmin,
+            func.fn_tid.0,
+            u32::from(func.fn_tid.1),
+            func.fn_input_collation,
+            func.resolve_option as u32,
+            expr.ns as u32,
+            expr.target_param as u32,
+            cursor_options as u32,
+            lex.backslash_quote as u32,
+        ] {
+            k.extend_from_slice(&word.to_ne_bytes());
+        }
+        k.push(expr.parse_mode as u8);
+        let mut private = Vec::new();
+        for (dno, slot) in params_by_dno.iter().enumerate() {
+            let Some((t, m, c)) = *slot else {
+                private.push(dno as Dno);
+                k.push(0);
+                continue;
+            };
+            let registered = matches!(t, RECORDOID | types_core::RECORDARRAYOID) && m >= 0;
+            if registered {
+                private.push(dno as Dno);
+            }
+            k.push(1 + u8::from(registered) + 2 * u8::from(matches!(&self.datums[dno], DatumVal::Rec(None))));
+            for word in [t, if registered { 0 } else { m as u32 }, c] {
+                k.extend_from_slice(&word.to_ne_bytes());
+            }
+        }
+        Some((k, private))
+    }
+
     fn resolve_option(&self) -> parser_small1::PlpgsqlResolveOption {
         match self.func.resolve_option {
             crate::comp::PLPGSQL_RESOLVE_VARIABLE => parser_small1::PlpgsqlResolveOption::Variable,
@@ -2244,33 +2346,58 @@ impl<'a> Estate<'a> {
         }
     }
 
-    fn hook_snapshot(&mut self, expr: &PlExpr) -> PgResult<HookSnapshot> {
-        let (names, params_by_dno, recs, valueless, recfields) = self.build_hook_tables(expr)?;
-        Ok(HookSnapshot {
-            names,
-            params_by_dno,
-            arg_dnos: self.func.fn_argvarnos.clone(),
-            recs,
-            valueless,
-            recfields,
-            resolve_option: self.resolve_option(),
-        })
+    // The `rec.field` references the query's text can hold, for a function that
+    // has record fields. C instantiates a NULL named-composite record only when
+    // resolve_column_ref finds one of its fields in the query (pl_comp.c:1263
+    // -> pl_exec.c:5575); a query whose text never spells `rec.field` cannot,
+    // so its rowtype is left unresolved (an ALTER of the underlying table
+    // inside the function must not find the record already instantiated over
+    // the old descriptor).
+    fn dotted_words<'e>(&self, expr: &'e PlExpr) -> PgResult<&'e [(String, String)]> {
+        if !self.func.datums.iter().any(|d| matches!(d, PlDatum::RecField(_))) {
+            return Ok(&[]);
+        }
+        if let Some(pairs) = expr.dotted.get() {
+            return Ok(pairs);
+        }
+        let pairs = crate::scanner::PlScanner::dotted_word_pairs(&expr.query)?.into_boxed_slice();
+        Ok(expr.dotted.get_or_init(|| pairs))
+    }
+
+    // What each datum is to the analysis of `expr` now (C
+    // plpgsql_exec_get_datum_type_info): type, typmod, collation.
+    fn hook_params(&mut self, expr: &PlExpr) -> PgResult<Vec<Option<(Oid, i32, Oid)>>> {
+        let func = self.func;
+        let pairs = self.dotted_words(expr)?;
+        let mut params_by_dno = Vec::with_capacity(func.datums.len());
+        for d in &func.datums {
+            params_by_dno.push(match d {
+                PlDatum::Var(v) => {
+                    let t = self.var_type(v.dno);
+                    Some((t.typoid, t.atttypmod, t.collation))
+                }
+                PlDatum::RecField(f) => {
+                    let refname = &self.rec_meta(f.recparentno).refname;
+                    if pairs.iter().any(|(r, field)| r == refname && *field == f.fieldname) {
+                        self.recfield_type(f)?
+                    } else {
+                        self.recfield_type_no_instantiate(f)
+                    }
+                }
+                PlDatum::Rec(r) => {
+                    let (t, m) = self.rec_param_type_mod(r.dno)?;
+                    Some((t, m, types_core::InvalidOid))
+                }
+                _ => None,
+            });
+        }
+        Ok(params_by_dno)
     }
 
     // plpgsql_parser_setup's resolution tables, flattened from the expr's
     // namespace chain (most-local binding wins; label-qualified aliases per
     // level; rec fields resolve against the rec's CURRENT tupdesc).
-    #[allow(clippy::type_complexity)]
-    fn build_hook_tables(
-        &mut self,
-        expr: &PlExpr,
-    ) -> PgResult<(
-        Vec<(String, Dno, Oid, i32, Oid)>,
-        Vec<Option<(Oid, i32, Oid)>>,
-        Vec<(String, String)>,
-        Vec<(usize, String)>,
-        Vec<String>,
-    )> {
+    fn hook_names(&mut self, expr: &PlExpr) -> PgResult<HookNames> {
         let func = self.func;
         let mut names: Vec<(String, Dno, Oid, i32, Oid)> = Vec::new();
         let mut recs: Vec<(String, String)> = Vec::new();
@@ -2290,42 +2417,9 @@ impl<'a> Estate<'a> {
         }
         let mut recfields: Vec<String> = Vec::new();
         let mut pending_recfields: Vec<String> = Vec::new();
-
-        // C instantiates a NULL named-composite record only when
-        // resolve_column_ref finds one of its fields in the query
-        // (pl_comp.c:1263 -> pl_exec.c:5575); a query whose text never
-        // spells `rec.field` cannot, so its rowtype is left unresolved
-        // (an ALTER of the underlying table inside the function must not
-        // find the record already instantiated over the old descriptor).
-        let pairs = if func.datums.iter().any(|d| matches!(d, PlDatum::RecField(_))) {
-            crate::scanner::PlScanner::dotted_word_pairs(&expr.query)?
-        } else {
-            Vec::new()
-        };
-        let mentioned = |refname: &str, field: &str| -> bool {
-            pairs.iter().any(|(r, f)| r == refname && f == field)
-        };
-        let mut params_by_dno: Vec<Option<(Oid, i32, Oid)>> = Vec::new();
-        for d in &func.datums {
-            params_by_dno.push(match d {
-                PlDatum::Var(v) => {
-                    let t = self.var_type(v.dno);
-                    Some((t.typoid, t.atttypmod, t.collation))
-                }
-                PlDatum::RecField(f) => {
-                    if mentioned(&self.rec_meta(f.recparentno).refname, &f.fieldname) {
-                        self.recfield_type(f)?
-                    } else {
-                        self.recfield_type_no_instantiate(f)
-                    }
-                }
-                PlDatum::Rec(r) => {
-                    let (t, m) = self.rec_param_type_mod(r.dno)?;
-                    Some((t, m, types_core::InvalidOid))
-                }
-                _ => None,
-            });
-        }
+        let pairs = self.dotted_words(expr)?;
+        let mentioned =
+            |refname: &str, field: &str| -> bool { pairs.iter().any(|(r, f)| r == refname && f == field) };
 
         let mut cur = expr.ns;
         let mut pending: Vec<(String, Dno, Oid, i32, Oid)> = Vec::new();
@@ -2447,7 +2541,7 @@ impl<'a> Estate<'a> {
             }
             cur = item.prev;
         }
-        Ok((names, params_by_dno, recs, valueless, recfields))
+        Ok(HookNames { names, recs, valueless, recfields })
     }
 
     // exec_get_datum_type_info REC arm: the declared rectypeid, typmod -1.
@@ -3189,11 +3283,8 @@ impl<'a> Estate<'a> {
         // querytree before any generic plan is requested — an embedded
         // SubPlan (hasSubLinks) survives the bare-Result test below, and C
         // routes every such query through SPI, planned with its parameters.
-        {
-            let queries = plancache::SourceQueryList(psrc)?;
-            if queries.len() != 1 || !exec_is_simple_query(&queries[0]) {
-                return Ok(SimpleBuild::NotSimple);
-            }
+        if !plancache::WithCachedPlanQueryList(psrc, |queries| matches!(queries, [q] if exec_is_simple_query(q))) {
+            return Ok(SimpleBuild::NotSimple);
         }
         // Planning reports (const-fold errors and warnings) carry the
         // parse-mode context line: C wraps GetCachedPlan in
@@ -3205,12 +3296,14 @@ impl<'a> Estate<'a> {
             }))
         };
         spi_frame!(frame, &expr.query, expr.parse_mode);
+        let live = LiveSpiExpr::set((self as *mut Estate<'a>).cast(), expr);
         let cplan = plancache::GetCachedPlan(
             psrc,
             types_portal::ParamListHandle::NULL,
             None,
             types_portal::QueryEnvHandle::NULL,
         );
+        drop(live);
         drop(frame);
         elog::pop_emit_context_callback(emit_cb);
         let cplan = match cplan {
@@ -3300,6 +3393,7 @@ impl<'a> Estate<'a> {
                 lxid: current_lxid(),
                 rettypmod: plan_expr.2,
                 mutable,
+                offer: EXPR_PLANS.with(|t| t.borrow().get(&expr.expr_id).is_some_and(|e| e.share.is_some())),
                 adopt_call,
                 bare_rec,
                 ctx,
@@ -3338,7 +3432,11 @@ impl<'a> Estate<'a> {
         let plan = se.plan;
         match result {
             Ok(r) => {
+                let offer = core::mem::take(&mut se.offer);
                 put_simple(expr.expr_id, plan, SimpleState::Ready(se));
+                if offer {
+                    offer_plan(expr.expr_id);
+                }
                 Ok(r)
             }
             Err(e) => {
@@ -3449,6 +3547,7 @@ impl<'a> Estate<'a> {
             dest,
         )
         .map_err(|e| spi_ctx_err(e, &expr.query, expr.parse_mode))?;
+        offer_plan(expr.expr_id);
         self.eval_processed = spi::SPI_processed();
         if let Some(t) = self.eval_tuptable.take() {
             let _ = spi::SPI_freetuptable(t);
@@ -5054,6 +5153,7 @@ impl<'a> Estate<'a> {
         match result {
             Ok(rc) => {
                 SPI_cursor_close(cursor)?;
+                offer_plan(query.expr_id);
                 Ok(rc)
             }
             Err(e) => Err(e),
@@ -6068,6 +6168,7 @@ impl<'a> Estate<'a> {
         drop(live);
         // spi.c:2825 pops _SPI_error_callback before the INTO assignment runs.
         drop(frame);
+        offer_plan(expr.expr_id);
 
         match rc {
             spi::SPI_OK_SELECT
@@ -6299,12 +6400,14 @@ impl<'a> Estate<'a> {
         let Some((psrc, _)) = spi::SPI_plan_single_source(plan) else {
             return Err(not_call_stmt());
         };
+        let live = LiveSpiExpr::set((self as *mut Estate<'a>).cast(), expr);
         let cplan = plancache::GetCachedPlan(
             psrc,
             types_portal::ParamListHandle::NULL,
             None,
             types_portal::QueryEnvHandle::NULL,
         )?;
+        drop(live);
         let built = (|| -> PgResult<Vec<Dno>> {
             let stmts = plancache::CachedPlanStmtList(cplan);
             if stmts.len() != 1 {
@@ -6951,6 +7054,7 @@ impl<'a> Estate<'a> {
         let _live = LiveSpiExpr::set((self as *mut Estate<'a>).cast(), query);
         let cursor = spi::SPI_cursor_open_with_paramlist(curname, plan, &params, self.readonly_func)?;
         drop(frame);
+        offer_plan(query.expr_id);
         if curname.is_none() {
             // Verify assignability before storing the portal name
             // (pl_exec.c:4803-4807 -> exec_check_assignable).
@@ -7168,8 +7272,10 @@ impl<'a> Estate<'a> {
         });
         let params = self.setup_param_list_under_spi(cq, &paramnos, &argtypes, false)?;
         spi_frame!(frame, &cq.query, cq.parse_mode);
+        let live = LiveSpiExpr::set((self as *mut Estate<'a>).cast(), cq);
         let cursor =
             spi::SPI_cursor_open_with_paramlist(curname.as_deref(), plan, &params, self.readonly_func)?;
+        drop(live);
         drop(frame);
         if curname.is_none() {
             let name = cursor.portal.borrow().name.as_str().to_string();
@@ -7183,6 +7289,7 @@ impl<'a> Estate<'a> {
         let rc = match result {
             Ok(rc) => {
                 spi::SPI_cursor_close(cursor)?;
+                offer_plan(cq.expr_id);
                 rc
             }
             Err(e) => return Err(e),
@@ -7823,6 +7930,94 @@ pub(crate) mod cfi_tests {
         }
     }
 
+    // The key a statement is shared under moves with everything its analysis reads from the function, but not with the
+    // number an anonymous row got in this session's registry: that datum makes the statement private instead.
+    #[test]
+    fn share_scope_names_what_the_analysis_reads() {
+        install_type_seams();
+        const INT4OID: Oid = 23;
+        let function = |fn_xmin| {
+            let mut func = tiny_function();
+            (func.fn_oid, func.fn_xmin) = (20_000, fn_xmin);
+            func.datums.push(PlDatum::Rec(PlRec {
+                dno: 0,
+                refname: "r".into(),
+                lineno: 1,
+                rectypeid: RECORDOID,
+                datatype: None,
+                isconst: false,
+                notnull: false,
+                default_val: None,
+            }));
+            func
+        };
+        let (func, replaced) = (function(0), function(7));
+        let expr = |query: &str| PlExpr {
+            query: query.into(),
+            parse_mode: parser_seams::RawParseMode::RAW_PARSE_PLPGSQL_EXPR,
+            ns: 3,
+            expr_id: 1,
+            target_param: -1,
+            target_is_local: false,
+            dotted: Default::default(),
+        };
+        let lex = LexSettings { backslash_quote: 2, standard_conforming_strings: true, escape_string_warning: true };
+        let row = |typmod: i32| [Some((RECORDOID, typmod, types_core::InvalidOid))];
+        let valueless = Estate::new(&func, false, true).unwrap();
+        let scope = |estate: &Estate<'_>, e: &PlExpr, options, lex, params: &[Option<(Oid, i32, Oid)>]| {
+            estate.share_scope(e, options, lex, params)
+        };
+        let e = expr("r");
+        let base = scope(&valueless, &e, 0, lex, &row(-1)).unwrap();
+        assert!(base.1.is_empty());
+        assert_eq!(scope(&valueless, &e, 0, lex, &row(-1)).unwrap(), base);
+        let quiet = LexSettings { escape_string_warning: false, ..lex };
+        assert_eq!(scope(&valueless, &e, 0, quiet, &row(-1)).unwrap(), base, "a re-prepare parses under the same key");
+
+        let mut with_row = Estate::new(&func, false, true).unwrap();
+        let mcx = with_row.datum_mcx();
+        let mut td = tupdesc::CreateTemplateTupleDesc(mcx, 1).unwrap();
+        tupdesc::TupleDescInitEntry(&mut td, 1, Some("f"), INT4OID, -1, 0).unwrap();
+        with_row.datums[0] = DatumVal::Rec(Some(RecValue {
+            desc: RecDesc::from_tupdesc(&td).unwrap(),
+            values: vec![Datum::from_i32(7)],
+            nulls: vec![false],
+            owned: vec![false],
+            src_desc: Some(std::rc::Rc::new(tupdesc::CreateTupleDescCopy(mcx, &td).unwrap())),
+            empty: false,
+            fvalue_valid: false,
+            sys: None,
+        }));
+        let registered = scope(&with_row, &e, 0, lex, &row(5)).unwrap();
+        assert_eq!(registered.1, [0], "whoever reads the row keeps its statement");
+        assert_eq!(scope(&with_row, &e, 0, lex, &row(9)).unwrap(), registered, "another session's number");
+
+        let other_place = PlExpr { ns: 4, ..expr("r") };
+        let other_mode = PlExpr { parse_mode: parser_seams::RawParseMode::RAW_PARSE_DEFAULT, ..expr("r") };
+        let other_quote = LexSettings { backslash_quote: 0, ..lex };
+        let mut keys = vec![
+            base.0,
+            registered.0,
+            scope(&with_row, &e, 0, lex, &row(-1)).unwrap().0,
+            scope(&valueless, &e, 0, lex, &[Some((INT4OID, -1, types_core::InvalidOid))]).unwrap().0,
+            scope(&valueless, &e, 0, lex, &[None]).map(|(k, private)| (private == [0]).then_some(k)).unwrap().unwrap(),
+            scope(&valueless, &e, CURSOR_OPT_PARALLEL_OK, lex, &row(-1)).unwrap().0,
+            scope(&valueless, &e, 0, other_quote, &row(-1)).unwrap().0,
+            scope(&valueless, &other_place, 0, lex, &row(-1)).unwrap().0,
+            scope(&valueless, &other_mode, 0, lex, &row(-1)).unwrap().0,
+        ];
+        keys.push(scope(&Estate::new(&replaced, false, true).unwrap(), &e, 0, lex, &row(-1)).unwrap().0);
+        let n = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
+
+        let old_strings = LexSettings { standard_conforming_strings: false, ..lex };
+        assert!(scope(&Estate::new(&replaced, false, true).unwrap(), &e, 0, old_strings, &row(-1)).is_none());
+        let block = tiny_function();
+        assert!(Estate::new(&block, false, true).unwrap().share_scope(&e, 0, lex, &[]).is_none(), "a DO block");
+    }
+
     // Whole-record assignment between recs carries the source tuple's system
     // columns while it is valid; r := r is a no-op; a field assignment stops
     // copies, not direct reads (pre-fix the copy read (4294967295,0)).
@@ -8193,6 +8388,7 @@ pub(crate) mod cfi_tests {
             expr_id: crate::comp::alloc_expr_id(),
             target_param: -1,
             target_is_local: false,
+            dotted: Default::default(),
         };
         EXPR_PLANS.with(|t| {
             t.borrow_mut().insert(
@@ -8203,15 +8399,7 @@ pub(crate) mod cfi_tests {
                     paramnos: std::rc::Rc::from(Vec::<Dno>::new()),
                     argtypes: std::rc::Rc::from(Vec::<Oid>::new()),
                     mod_stmt: false,
-                    hooks: std::rc::Rc::new(HookSnapshot {
-                        names: Vec::new(),
-                        params_by_dno: Vec::new(),
-                        arg_dnos: Vec::new(),
-                        recs: Vec::new(),
-                        valueless: Vec::new(),
-                        recfields: Vec::new(),
-                        resolve_option: parser_small1::PlpgsqlResolveOption::Error,
-                    }),
+                    share: None,
                     simple: SimpleState::Unknown,
                 },
             );
@@ -8386,6 +8574,7 @@ mod param_fetch_tests {
             expr_id: 0,
             target_param: -1,
             target_is_local: false,
+            dotted: Default::default(),
         };
         let argtypes = [types_core::InvalidOid, 23];
         let err = estate.setup_param_list_under_spi(&expr, &[1], &argtypes, false).unwrap_err();

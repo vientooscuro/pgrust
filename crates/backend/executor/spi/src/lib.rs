@@ -37,7 +37,7 @@ pub use cursor::{
 pub use plan::{
     SPI_freeplan, SPI_getargcount, SPI_getargtypeid, SPI_keepplan, SPI_plan_command_tags,
     SPI_plan_is_valid, SPI_plan_single_source, SPI_prepare, SPI_prepare_cursor,
-    SPI_prepare_plpgsql, SpiPlanPtr,
+    SPI_adopt_plpgsql, SPI_prepare_plpgsql, SpiPlanPtr,
 };
 pub use tuptable::{tuptable_with, SPI_freetuptable, TuptabData, TuptabHandle};
 
