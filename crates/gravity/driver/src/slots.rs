@@ -782,6 +782,7 @@ impl SlotDepot {
                 self.evictions.fetch_add(1, Ordering::Relaxed);
             }
             let cap = depot_bytes();
+            // bounded("other: each turn takes one parked slot out, down to the one just put")
             while e.len() > 1 && e.iter().map(|p| p.bytes).sum::<usize>() > cap {
                 let victim = (0..e.len()).filter(|&i| e[i].stamp != stamp).max_by_key(|&i| e[i].bytes).expect("an older entry");
                 Parked::evict_at(&mut e, victim, &mut evicted);

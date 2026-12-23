@@ -248,6 +248,7 @@ impl Park {
         self.total += bytes;
         self.live += 1;
         self.hint = idx;
+        // bounded("other: each turn takes one parked Node out, down to the one just parked")
         while self.live > 1 && self.total > self.cap_bytes {
             let victim = (0..self.slots.len()).filter(|&i| i != idx && self.slots[i].is_some()).max_by_key(|&i| self.slots[i].as_ref().map_or(0, |e| e.bytes)).expect("an older entry");
             self.remove(victim);
@@ -626,6 +627,7 @@ impl RegionDepot {
         let Some(mut classes) = memledger::ladder_pass::lock_or_skip(&self.classes) else { return 0 };
         let mut freed = 0;
         let mut doomed = Vec::new(); // alloc: Cold
+        // bounded("other: each turn pops one parked region, or ends the loop when none is left")
         while self.bytes.load(Ordering::Relaxed) > keep {
             let Some(k) = classes.oldest() else { break };
             let (_, victim) = classes.q[k].pop_front().expect("a front");
@@ -785,6 +787,7 @@ impl RegionDepot {
                 return;
             }
             let mut lru = 0u64;
+            // bounded("other: each turn pops one parked region, or ends the loop when none is left")
             while over() {
                 let Some(k) = classes.oldest() else { break };
                 let (_, victim) = classes.q[k].pop_front().expect("a front");
@@ -810,6 +813,7 @@ impl RegionDepot {
         // `buf` is the newest region: `oldest` reaches its class's front only when it is the one region left
         let mut bytes = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
         let cap = region_depot_bytes();
+        // bounded("other: each turn pops one parked region, down to the one just put")
         while bytes > cap && classes.entries() > 1 {
             let Some(k) = classes.oldest() else { break };
             let freed = classes.q[k].pop_front().map_or(0, |e| e.1.len());

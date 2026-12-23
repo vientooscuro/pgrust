@@ -424,6 +424,10 @@ name = "pool_build_buffers"
 path = "tests/pool_build_buffers.rs"
 
 [[test]]
+name = "prime_dropped_load"
+path = "tests/prime_dropped_load.rs"
+
+[[test]]
 name = "scan_device_probe"
 path = "tests/scan_device_probe.rs"
 
