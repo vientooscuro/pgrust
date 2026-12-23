@@ -55,6 +55,11 @@ impl<'g, 'p> Gx<'g, 'p> {
         if d >= ps.len() || self.graph.drain_orders.is_empty() {
             return None;
         }
+        // asked for each op and record of a build and a drain
+        let (key, orders) = (crate::memo::key_of(&self.graph.pipelines), &self.graph.drain_orders);
+        if let Some(Some(known)) = crate::memo::read(key, |m| m.sorted.get(d).copied().flatten()) {
+            return known.map(|(b, i)| (b, &orders[i]));
+        }
         let reads = |q: usize| {
             let ops = &ps[q].ops[..];
             ops.iter().enumerate().any(|(j, o)| match o {
@@ -63,7 +68,12 @@ impl<'g, 'p> Gx<'g, 'p> {
                 _ => false,
             })
         };
-        (reads(d) || reads(self.graph.root as usize)).then(|| self.drain_place(d)).flatten()
+        let sorted = (reads(d) || reads(self.graph.root as usize)).then(|| self.drain_place(d)).flatten();
+        crate::memo::write(key, |m| {
+            m.sorted.resize(ps.len(), None);
+            m.sorted[d] = Some(sorted.map(|(b, o)| (b, orders.iter().position(|x| core::ptr::eq(x, o)).unwrap_or(0))));
+        });
+        sorted
     }
 
     /// Whether a drain of build `b` is sorted (`sorted_drain`): the build then keeps its input's order.
