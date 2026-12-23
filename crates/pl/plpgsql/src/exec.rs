@@ -29,7 +29,7 @@ type FxHashSet<K> = std::collections::HashSet<K, rustc_hash::FxBuildHasher>;
 use datum::{Datum, NullableDatum};
 use mcx::{Mcx, MemoryContext};
 use spi::{
-    SPI_cursor_close, SPI_cursor_fetch, SPI_cursor_open, SPI_cursor_open_with_paramlist,
+    SPI_cursor_close, SPI_cursor_fetch, SPI_cursor_open_with_paramlist,
     SpiCursor, SpiPlanPtr, TuptabHandle,
 };
 use types_core::{Oid, OidIsValid};
@@ -8042,6 +8042,50 @@ pub(crate) mod cfi_tests {
         assert!(scope(&Estate::new(&replaced, false, true).unwrap(), &e, 0, old_strings, &row(-1)).is_none());
         let block = tiny_function();
         assert!(Estate::new(&block, false, true).unwrap().share_scope(&e, 0, lex, &[]).is_none(), "a DO block");
+    }
+
+    // The statement replay prepares nothing whose analysis locks a table as a writer does.
+    #[test]
+    fn warm_up_prepares_only_what_reads() {
+        parser_seams::raw_parser::set(parser_driver::raw_parser);
+        use parser_seams::RawParseMode::{RAW_PARSE_DEFAULT, RAW_PARSE_PLPGSQL_ASSIGN1, RAW_PARSE_PLPGSQL_EXPR};
+        let reads = |query: &str, parse_mode| {
+            let expr = PlExpr {
+                query: query.into(),
+                parse_mode,
+                ns: 0,
+                expr_id: 1,
+                target_param: -1,
+                target_is_local: false,
+                dotted: Default::default(),
+            };
+            warm::reads(&expr).unwrap()
+        };
+        for query in [
+            "select a, (select b from u) from t where c = x",
+            "/* insert */ with q as (select 1) select * from q union all values (2) order by 1",
+            "table t",
+        ] {
+            assert!(reads(query, RAW_PARSE_DEFAULT), "{query}");
+        }
+        for query in [
+            "insert into t values (1)",
+            "with x as (insert into t values (1) returning a) select * from x",
+            "with x as (select 1), y as (update t set a = 1 returning a) select * from x, y",
+            "select * from (with x as (delete from t returning a) select * from x) s",
+            "select a from t for update",
+            "select a from t for key share of t nowait",
+            "select * from (select a from t for share) s",
+            "select 1 where exists (select 1 from t for no key update)",
+            "select 1 union all (select a from t for update)",
+            "create table w(a int)",
+        ] {
+            assert!(!reads(query, RAW_PARSE_DEFAULT), "{query}");
+        }
+        assert!(reads("a + (select b from t limit 1)", RAW_PARSE_PLPGSQL_EXPR));
+        assert!(!reads("(select b from t limit 1 for update)", RAW_PARSE_PLPGSQL_EXPR));
+        assert!(reads("v := (select b from t)", RAW_PARSE_PLPGSQL_ASSIGN1));
+        assert!(!reads("v := (select b from t for update)", RAW_PARSE_PLPGSQL_ASSIGN1));
     }
 
     // Whole-record assignment between recs carries the source tuple's system

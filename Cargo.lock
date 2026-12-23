@@ -16107,6 +16107,7 @@ dependencies = [
  "namespace_seams",
  "nodes_core",
  "parse_utilcmd",
+ "parser_driver",
  "parser_seams",
  "parser_small1",
  "pg_proc",

@@ -15,9 +15,30 @@ pub(crate) fn warm_function(func: &PlFunction, admit: Admit<'_>) -> PgResult<()>
     estate.warm_block(&func.action, admit)
 }
 
-fn reads(sql: &str) -> bool {
-    let word = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
-    ["select", "with", "values", "table"].iter().any(|w| word.eq_ignore_ascii_case(w))
+// A statement inside that writes or locks rows: parse analysis takes its tables' locks as a writer.
+struct Writes;
+
+impl<'a> nodes_core::NodeWalker<'a> for Writes {
+    fn visit(&mut self, node: types_nodes::Node<'a>) -> PgResult<bool> {
+        use types_nodes::NodeTag::*;
+        match node.node_tag() {
+            T_InsertStmt | T_UpdateStmt | T_DeleteStmt | T_MergeStmt | T_LockingClause => Ok(true),
+            _ => nodes_core::raw_expression_tree_walker(node, self),
+        }
+    }
+}
+
+// The expression is a query that reads only: no other is ever shared. False also for one the walk does not know all of.
+pub(super) fn reads(expr: &PlExpr) -> PgResult<bool> {
+    use types_nodes::NodeTag::*;
+    let scratch = ::mcx::MemoryContext::new("plpgsql warm");
+    let raw = parser_seams::raw_parser::call(scratch.mcx(), &expr.query, expr.parse_mode)?;
+    Ok(raw.iter().all(|r| {
+        r.stmt.is_some_and(|stmt| {
+            matches!(stmt.node_tag(), T_SelectStmt | T_PLAssignStmt)
+                && matches!(nodes_core::NodeWalker::visit(&mut Writes, stmt), Ok(false))
+        })
+    }))
 }
 
 impl<'a> Estate<'a> {
@@ -28,6 +49,9 @@ impl<'a> Estate<'a> {
         admit: Admit<'_>,
     ) -> PgResult<Option<plancache::CachedPlanSourceHandle>> {
         check_for_interrupts()?;
+        if !reads(expr)? {
+            return Ok(None);
+        }
         self.ensure_plan(expr, cursor_options)?;
         let (plan, simple, open) = EXPR_PLANS.with(|t| {
             let t = t.borrow();
@@ -131,8 +155,6 @@ impl<'a> Estate<'a> {
                     self.warm_exprs([expr], admit)?;
                     self.warm_stmts(body, admit)?;
                 }
-                // Only a query is ever shared, and a writing statement would lock its table as a writer here.
-                PlStmt::ExecSql { sqlstmt, .. } if !reads(&sqlstmt.query) => {}
                 PlStmt::ExecSql { sqlstmt, into, target, .. } => {
                     let psrc = self.warm_expr(sqlstmt, CURSOR_OPT_PARALLEL_OK, admit)?;
                     if *into {
