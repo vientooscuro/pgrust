@@ -232,8 +232,9 @@ pub(crate) fn admits(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> bool {
     // ExecUpdate's EvalPlanQual, then ExecGetUpdateNewTuple over its result and the update again (in place or a move); the
     // host's move answers Recheck on that leg (hosts write.rs `move_row`), the redo runs over the newest version and the op
     // runs again through the root (write_move.rs); a row another session moved is the lock's 40001, as PostgreSQL's
+    // or the one leaf a partitioned root is pruned to, its row staying there (rowop_epq.rs `pruned_leaf`)
     let several = w.targets.len() > 1;
-    if !matches!(w.cmd, Cmd::Update | Cmd::Delete) || !(several || w.targets.len() == 1 && w.route.is_none()) || w.members.has(Member::TargetView) {
+    if !matches!(w.cmd, Cmd::Update | Cmd::Delete) || !(several || w.targets.len() == 1 && (w.route.is_none() || super::rowop_epq::pruned_leaf(w))) || w.members.has(Member::TargetView) {
         return false;
     }
     // D3681: only filters, gates, projections (and the arm's marker) before the write: no nest, so no LEFT one and no
