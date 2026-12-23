@@ -381,6 +381,15 @@ class Scan:
                         self.markers.append((p, mk[0], cat, callee, why))
                     continue
                 self._add(p, _owner(fns, m.start()), "loop", ln)
+        else:
+            # outside RQ's hosts the marker is RW's (rw_bounds.py): here only that it stands on a loop and names a category
+            for m in _LOOP.finditer(code):
+                mk = marker(s, _line(code, m.start()))
+                if mk and mk[0] not in used:
+                    used.add(mk[0])
+                    cat, _, why = parse_marker(mk[1])
+                    if cat is None:
+                        self.fails.append((p, mk[0], why))
         for k in sorted(set(marks) - used):
             self.fails.append((p, k, "a bounded marker on no loop (it goes on the loop's line or the line above)"))
 

@@ -120,9 +120,11 @@ fn enqueue(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, key: crate
 }
 
 fn worker() {
+    // bounded("other: the compile thread's service loop, which nobody's statement runs")
     loop {
         let job = {
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            // bounded("other: the compile thread's sleep between jobs: a queued job or `stop` wakes it")
             loop {
                 if q.stopped {
                     q.threads -= 1;
