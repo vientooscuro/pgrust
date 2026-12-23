@@ -38,6 +38,7 @@ crate::consts::knobs! {
     TrancheK => "tranche_k", 4, "decide (C3): a statement's credit T = clamp(F / (this x holders), tranche_min, tranche_max): the statements together grow at most F / this between checks. CHOSEN, not measured";
     TrancheMin => "tranche_min", MIB, "decide (C3): the least credit between a statement's checks (bytes; one ledger fold)";
     TrancheMax => "tranche_max", 256 * MIB, "decide (C3): the most credit between a statement's checks (bytes). CHOSEN, not measured";
+    ReapWaitMs => "reap_wait_ms", 10_000, "reap: the longest a trim waits for the reaper thread's own batch before it goes on without that room, with a warning (ms). A last resort: a dead thread's jobs the waiter takes itself. CHOSEN, not measured";
     CancelLandingMs => "cancel_landing_ms", 2_750, "decide (C3): a cancel's p90 landing, its ERROR to its bytes leaving R (ms; box 40's stress smokes: lowest within 5 s at p50 1.4 s, p90 2.75 s); F*'s and the projection's horizon";
     ThrottleMaxMs => "throttle_max_ms", 2_000, "decide (C3): the longest a start waits for F >= F* before it goes on (ms). CHOSEN: bytes_wait_ms, today's longest short wait";
     PriorPerSPct => "prior_per_s_pct", 5, "decide (C3): rise99's cold-start prior past h = 1 s, percent of B more per second of h (box 40's stress smokes: per 5 s window p99 0.37-0.55 B)";

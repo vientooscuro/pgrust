@@ -196,33 +196,101 @@ pub(crate) fn defer(at: *mut u8, reserve: usize, rw: usize, held: &mut crate::me
     true
 }
 
-/// The thread: each batch of handed reservations unmapped, then their pool bytes released.
+/// One reservation unmapped, then its pool bytes released.
+fn reap(j: Job) {
+    #[cfg(test)]
+    poisoned();
+    crate::mem::resident::unregister(j.res);
+    crate::mem::region::unmap(j.at as *mut u8, j.reserve);
+    credit_close(j.credit);
+    drop(j.charge);
+    crate::mem::grant::give_back(j.pool, j.kept);
+    REAPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The jobs off the queue, held by whoever gives them back. A panic on the way (one job's: its reservation and its pool
+/// bytes stay taken) leaves the rest to the queue, nobody busy and, on the reaper's thread, no thread: the next hand-off
+/// starts another, and until then a waiter does the work (`await_idle`).
+struct Duty {
+    batch: Vec<Job>,
+    thread: bool,
+}
+
+impl Duty {
+    fn run(&mut self) {
+        while let Some(j) = self.batch.pop() {
+            reap(j);
+        }
+    }
+}
+
+impl Drop for Duty {
+    fn drop(&mut self) {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.jobs.append(&mut self.batch);
+        q.busy = held_busy();
+        if self.thread {
+            q.thread = false;
+            eprintln!("WARNING:  gravity: the reaper thread ended, {} reservations left to its waiters", q.jobs.len()); // alloc: Cold
+        }
+        drop(q);
+        IDLE.notify_all();
+    }
+}
+
+/// Whether a test holds the queue busy (`hold_busy`): its hold outlasts the batches other tests hand over.
+fn held_busy() -> bool {
+    #[cfg(test)]
+    return HOLD.load(Ordering::Acquire);
+    #[cfg(not(test))]
+    false
+}
+
+/// The thread: each batch of handed reservations given back.
 fn reaper() {
-    let mut batch: Vec<Job> = Vec::with_capacity(QUEUE_MAX); // alloc: Cold
+    let mut duty = Duty { batch: Vec::with_capacity(QUEUE_MAX), thread: true }; // alloc: Cold
     loop {
         {
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            q.busy = false;
-            #[cfg(test)]
-            {
-                // a test's hold (`hold_busy`) outlasts the batches other tests hand it
-                q.busy = HOLD.load(Ordering::Acquire);
-            }
+            q.busy = held_busy();
             IDLE.notify_all();
+            // bounded("other: the service thread's sleep between hand-offs, which nobody waits for: a hand-off wakes it")
             while q.jobs.is_empty() {
                 q = WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
             }
             q.busy = true;
-            core::mem::swap(&mut q.jobs, &mut batch);
+            core::mem::swap(&mut q.jobs, &mut duty.batch);
         }
-        for j in batch.drain(..) {
-            crate::mem::resident::unregister(j.res);
-            crate::mem::region::unmap(j.at as *mut u8, j.reserve);
-            credit_close(j.credit);
-            drop(j.charge);
-            crate::mem::grant::give_back(j.pool, j.kept);
-            REAPED.fetch_add(1, Ordering::Relaxed);
+        duty.run();
+    }
+}
+
+/// Until the queue is empty and nobody busy, or `stop` or the backend's own pending cancel says so (asked every 2 ms: a
+/// step outside a kernel call never stops). Jobs no thread is there for are done here.
+/// Past `ReapWaitMs` of a live thread's batch it gives up with a warning: the caller goes on without that room.
+fn await_idle(mut stop: impl FnMut() -> bool) {
+    let limit = mempolicy::consts::get(mempolicy::consts::K::ReapWaitMs);
+    let t0 = credit_ms();
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    // bounded("other: each turn ends the wait, empties the queue here, or sleeps 2 ms of at most `reap_wait_ms`")
+    while q.busy || !q.jobs.is_empty() {
+        if !q.thread && !q.busy {
+            q.busy = true;
+            let mut duty = Duty { batch: core::mem::take(&mut q.jobs), thread: false };
+            drop(q);
+            duty.run();
+            drop(duty);
+            q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
         }
+        if stop() || cancelpoll::interrupts::pending_abort() {
+            return;
+        }
+        if credit_ms().saturating_sub(t0) >= limit {
+            eprintln!("WARNING:  gravity: gave up waiting for the reaper after {limit} ms ({} reservations queued)", q.jobs.len()); // alloc: Cold
+            return;
+        }
+        q = IDLE.wait_timeout(q, core::time::Duration::from_millis(2)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -245,20 +313,8 @@ fn drain_jobs(jobs: bool) {
     if memledger::ladder_pass::in_pass() {
         return;
     }
-    // ladder step 1.1: the wait ticks a step, so the running kernel call's cancel ends it (`drain_polled`)
-    if mempolicy::admit::gate_now() {
-        let _ = drain_polled_jobs(&mut cancelpoll::step("reap drain"), jobs);
-        return;
-    }
-    // H3 step (4): the give-back service's jobs hold pool bytes too (`mem::giveback`): no wait for them (the ladder's
-    // landing credit), given back here first past the cancel line
-    if jobs {
-        crate::mem::giveback::drain_here(true);
-    }
-    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    while q.busy || !q.jobs.is_empty() {
-        q = IDLE.wait(q).unwrap_or_else(|e| e.into_inner());
-    }
+    // the wait ticks a step, so the running statement's cancel ends it (`drain_polled`)
+    let _ = drain_polled_jobs(&mut cancelpoll::step("reap drain"), jobs);
 }
 
 /// Ladder step 1.1 (`gate_now`): `drain` in 2 ms steps that ends early once `stop` says so (an admission's interrupt probe
@@ -268,13 +324,7 @@ pub fn drain_until(stop: &mut dyn FnMut() -> bool) {
         return;
     }
     crate::mem::giveback::drain_here(true);
-    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    while q.busy || !q.jobs.is_empty() {
-        if stop() {
-            return;
-        }
-        q = IDLE.wait_timeout(q, core::time::Duration::from_millis(2)).unwrap_or_else(|e| e.into_inner()).0;
-    }
+    await_idle(stop);
 }
 
 /// D4098: `drain` for a draw inside a kernel call (`GrantPool::take_wait`): it wakes every 2 ms (the draw's own pause) to
@@ -288,15 +338,36 @@ fn drain_polled_jobs(step: &mut cancelpoll::Step, jobs: bool) -> Result<(), canc
     if memledger::ladder_pass::in_pass() {
         return Ok(()); // D4404, as `drain`
     }
+    // H3 step (4): the give-back service's jobs hold pool bytes too (`mem::giveback`): no wait for them (the ladder's
+    // landing credit), given back here first past the cancel line
     if jobs {
         crate::mem::giveback::drain_here(true);
     }
-    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    while q.busy || !q.jobs.is_empty() {
-        q = IDLE.wait_timeout(q, core::time::Duration::from_millis(2)).unwrap_or_else(|e| e.into_inner()).0;
-        step.tick()?;
+    let mut canceled = Ok(());
+    await_idle(|| {
+        canceled = step.tick();
+        canceled.is_err()
+    });
+    canceled
+}
+
+/// A test's: the reaper's thread panics at its next job once `HANDED` reached this (0 = off), the jobs handed meanwhile
+/// left on the queue.
+#[cfg(test)]
+static POISON: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn poisoned() {
+    let at = POISON.load(Ordering::Acquire);
+    if at == 0 || std::thread::current().name() != Some("gravity-reap") {
+        return;
     }
-    Ok(())
+    let t0 = credit_ms();
+    while HANDED.load(Ordering::Relaxed) < at && credit_ms() < t0 + 10_000 {
+        std::thread::sleep(core::time::Duration::from_millis(1));
+    }
+    POISON.store(0, Ordering::Release);
+    panic!("a test's poisoned job");
 }
 
 /// D4098's test: the reaper held mid-batch (its queue busy) until the guard drops, which wakes `drain`'s waiters.
@@ -330,6 +401,33 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    /// A job that panics takes the reaper's thread with it: what it left is given back by who waits, and the next hand-off
+    /// has a thread again. On a thread of its own, and the process ends if it hangs: every other test's drain would too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dead_reaper_leaves_its_batch_to_the_waiter() {
+        use std::io::Write;
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for round in 0..2u64 {
+                let region = |i: u64| crate::mem::region::reserved_region(REAP_MIN, 80 * MIB + (round * 4 + i) * (1 << 16), None, None, true);
+                let regions: Vec<_> = (0..4).map(|i| region(i).expect("a reservation")).collect();
+                let (handed, reaped) = (HANDED.load(Ordering::Relaxed), REAPED.load(Ordering::Relaxed));
+                POISON.store(handed + 4, Ordering::Release);
+                drop(regions);
+                assert!(HANDED.load(Ordering::Relaxed) >= handed + 4, "round {round}: a thread took the hand-offs");
+                drain();
+                assert_eq!(POISON.load(Ordering::Acquire), 0, "round {round}: the reaper's thread panicked");
+                assert!(REAPED.load(Ordering::Relaxed) >= reaped + 3, "round {round}: the other three are given back");
+            }
+            done.send(()).unwrap();
+        });
+        if let Err(e) = wait.recv_timeout(core::time::Duration::from_secs(60)) {
+            let _ = writeln!(std::io::stderr(), "a_dead_reaper_leaves_its_batch_to_the_waiter: {e}");
+            std::process::exit(101);
+        }
+    }
 
     /// D4404 (i): a handed reservation's credit counts as landing for `cancel_landing_ms` after its hand-off and no
     /// longer (the reaper held past it: the bytes count as present and the ladder's pass climbs), and ends at its unmap.
