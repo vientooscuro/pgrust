@@ -58,6 +58,7 @@ resowner = { path = "../../backend/utils/resowner/resowner" }
 scan_fgram = { path = "../../backend/parser/scan_fgram" }
 snapmgr = { path = "../../backend/utils/time/snapmgr" }
 spi = { path = "../../backend/executor/spi" }
+sql_functions_seams = { path = "../../backend/executor/sql_functions_seams" }
 tcop_dest = { path = "../../backend/tcop/dest" }
 types_dest = { path = "../../_support/types/types_dest" }
 types_core = { path = "../../_support/types/types_core" }
@@ -82,6 +83,7 @@ inval = { path = "../../backend/utils/cache/inval" }
 copyfuncs = { path = "../../backend/nodes/copyfuncs" }
 
 [dev-dependencies]
+parser_driver = { path = "../../backend/parser/parser_driver" }
 xact_seams = { path = "../../backend/access/transam/xact_seams" }
 scalar_seams = { path = "../../backend/utils/adt/scalar_seams" }
 dbcommands_seams = { path = "../../backend/commands/dbcommands_seams" }

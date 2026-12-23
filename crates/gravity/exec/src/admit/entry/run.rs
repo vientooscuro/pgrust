@@ -23,6 +23,16 @@ const PL_LEFT: &str = "user code's raise left SPI, GUC or subtransaction state b
 
 /// One served statement's execution state, boxed in the QueryDesc (address-stable for the adapter's borrows).
 pub struct Serve {
+    // Fields drop as declared: a run's parts before the admission they read (a bitmap's recheck qual lives in the
+    // context `a.keep` holds), the context of everything here last.
+    pub run: PullAdapter<'static>,
+    /// M8 (L0-k): the late-word images of the emits this execution pulled (`Producers::emit_image`), kept until the adapter closes.
+    images: Vec<crate::runner::EmitImage>,
+    producers: Option<Box<crate::runner::Producers>>,
+    /// D264: the granule relations of a pull no producers resolved (`resolve_pull`), kept while the adapter runs.
+    pulled: Option<Box<dyn core::any::Any + Send + Sync>>,
+    /// D280: that pull's v4 protocols and the words they leave for its binding (`pull_words`), kept while it runs.
+    serial: Option<Box<crate::runner::SerialWords>>,
     /// D1509: the rows this execution sent its receiver, counted at the step's sink (an error keeps the count)
     pub(crate) sent: u64,
     /// D2355: this executor_run call started its receiver (a fall-back rerun would start it again)
@@ -31,7 +41,6 @@ pub struct Serve {
     pub a: Box<Admitted>,
     pub cmd: Cmd,
     pub shape: &'static str,
-    pub run: PullAdapter<'static>,
     /// D1216: the key words, sized to the admission's words (`runner::key_words`: a graph admission's `nkparams`, a shape
     /// table's key slots). Inline arrays made the Serve 6.3 KB, copied twice per execution (a nested SPI statement's ~0.34 us).
     kparams: Vec<u64>,
@@ -43,8 +52,6 @@ pub struct Serve {
     snap: *const Rc<types_snapshot::SnapshotData<'static>>,
     cid: u32,
     pub tupdesc: Option<Rc<TupleDescData<'static>>>,
-    /// Boxed: an `Mcx` points into the context object, which must not move (as `PortalData` boxes its own).
-    ctx: Root,
     /// Rows this ExecutorRun handed to the receiver (C's `es_processed`).
     pub es_processed: u64,
     /// Rows over the statement (the completion tag's count; writes count the host's rows).
@@ -94,11 +101,6 @@ pub struct Serve {
     // Only the hint survives shelving. A grant site belongs to one start.
     pub(super) direct_scalar: bool,
     pub(super) scalar_site: Option<(std::sync::Arc<gravity_program::Program>, u16)>,
-    producers: Option<Box<crate::runner::Producers>>,
-    /// D264: the granule relations of a pull no producers resolved (`resolve_pull`), kept while the adapter runs.
-    pulled: Option<Box<dyn core::any::Any + Send + Sync>>,
-    /// D280: that pull's v4 protocols and the words they leave for its binding (`pull_words`), kept while it runs.
-    serial: Option<Box<crate::runner::SerialWords>>,
     /// The last pull stopped at the caller's count with the pipeline suspended (SPI's tcount): the run is served at its close.
     limited: bool,
     /// D682: the rows EvalPlanQual recheck nodes wrote in this execution (a write resumes past each rechecked row); a write's
@@ -127,8 +129,6 @@ pub struct Serve {
     /// cursor's, or the protocol's unnamed one), so a run under a row count may be resumed later, and each run computes only
     /// the rows it owes (`bind_runs`' owed cap). Set at every start.
     pub(crate) fetch_portal: bool,
-    /// M8 (L0-k): the late-word images of the emits this execution pulled (`Producers::emit_image`), kept until the adapter closes.
-    images: Vec<crate::runner::EmitImage>,
     /// D761: the relations the plan's ExecutorStart opens (`hold`), held to the QueryDesc's end; last, so they close last.
     held: crate::runner::held::Held,
     /// D2647: the InitPlan values the last run computed, kept from its close to a rewind's reopen (`keep_inits`).
@@ -137,6 +137,8 @@ pub struct Serve {
     soft: bool,
     /// D3881: the deep level the statement is homed at stays while this serve lives (reentry `Pin`).
     pub(crate) pin: crate::admit::reentry::Pin,
+    /// Boxed: an `Mcx` points into the context object, which must not move (as `PortalData` boxes its own).
+    ctx: Root,
 }
 
 /// D2798: the publishing mark (`admit::publishing`) over an identity cursor's admission whose plan calls user code,
@@ -301,9 +303,27 @@ impl Serve {
         super::raw::serve_mcx(&self.ctx)
     }
 
+    /// The open. One that fails takes back what it had built: the statement's error frees the admission before the serve.
+    fn open(&mut self, entry: &mut gravity_driver::Entry, snapshot: &Rc<types_snapshot::SnapshotData<'static>>, params: types_portal::ParamListHandle, amcx: Mcx<'static>) -> PgResult<()> {
+        let opened = self.open_parts(entry, snapshot, params, amcx);
+        if opened.is_err() {
+            self.run.close(entry, false);
+            self.drop_parts();
+        }
+        opened
+    }
+
+    /// What `open_parts` builds beside the adapter's run, which is closed before.
+    fn drop_parts(&mut self) {
+        self.images.clear();
+        self.producers = None;
+        self.pulled = None;
+        self.serial = None;
+    }
+
     // D3620: out of line, so `run_step`'s frame (on every nested statement's stack path) does not hold its locals
     #[inline(never)]
-    fn open(&mut self, entry: &mut gravity_driver::Entry, snapshot: &Rc<types_snapshot::SnapshotData<'static>>, params: types_portal::ParamListHandle, amcx: Mcx<'static>) -> PgResult<()> {
+    fn open_parts(&mut self, entry: &mut gravity_driver::Entry, snapshot: &Rc<types_snapshot::SnapshotData<'static>>, params: types_portal::ParamListHandle, amcx: Mcx<'static>) -> PgResult<()> {
         let cid = self.cid;
         let nk = self.a.nkparams;
         if !self.keys_done {
@@ -359,11 +379,7 @@ impl Serve {
             // program with a bitmap morsel site, whose late step builds the bitmap an emit's claims walk (D3051)
             let morsel = (0..self.a.program.sites.len()).any(|i| self.a.registry.bitmap_morsel(i).is_some());
             self.run.set_stepwise(init_protos(&self.a.program) || morsel);
-            if let Err(e) = self.run_producers(entry) {
-                self.run.close(entry, false);
-                self.images.clear();
-                return Err(e);
-            }
+            self.run_producers(entry)?;
         }
         Ok(())
     }
@@ -642,10 +658,7 @@ impl Serve {
             Ok(()) => self.serial.as_deref().map_or(Ok(()), |w| w.end()).and_then(|()| self.producers.as_deref().map_or(Ok(()), |p| p.end())),
         };
         self.run.close(entry, ended.is_ok() && ok);
-        self.images.clear();
-        self.producers = None;
-        self.pulled = None;
-        self.serial = None;
+        self.drop_parts();
         // D622: a grant no site took (an arm pruned at the run) goes back with the run (a rewind keeps the producers' own);
         // D726: the emptied set goes too, so a rerun is handed only what a rewind or a rewindable completion kept
         self.scalar_site = None;
@@ -1173,7 +1186,7 @@ pub fn close(qd: &mut QueryDesc, ok: bool) -> PgResult<()> {
         });
     }
     serve.limited = false;
-    serve.producers = None;
+    serve.drop_parts(); // an unwinding's: an open that returned its error left none
     serve.done = true;
     serve.held = Default::default(); // D761: ExecutorEnd's ExecCloseRangeTableRelations
     ended
@@ -1271,7 +1284,7 @@ mod d1506 {
     unsafe impl Send for Lists {}
     static LISTS: Mutex<Option<Lists>> = Mutex::new(None);
 
-    fn sink(p: SessionCleanupPhase, f: Cleanup) {
+    pub(super) fn sink(p: SessionCleanupPhase, f: Cleanup) {
         let mut l = pgsync::lock(&LISTS);
         l.get_or_insert_with(|| Lists(HashMap::new())).0.entry(std::thread::current().id()).or_default().push((p, f)); // alloc: Cold
     }
@@ -1332,5 +1345,77 @@ mod d1506 {
         // the context was left allocated: the held desc stays readable and its drop returns its bytes to it
         assert_eq!(td.natts, 3);
         drop(td);
+    }
+}
+
+/// A run's parts read the admission, and the admission may be the last to hold the context they lie in (`Admitted::keep`,
+/// a freed deep level's): whichever way a serve goes, they go first.
+#[cfg(test)]
+mod parts_go_before_the_admission {
+    use super::*;
+    use crate::d1789_slot_owners::{admitted, program};
+    use gravity_hosts::ops::scan::index_source::SiteRecipe;
+    use gravity_hosts_rig as rig;
+    use std::cell::Cell;
+    use types_nodes::NodeList;
+    use types_rel::Relation;
+
+    /// A recheck qual as `shapes::compile_filter_fused` makes one, its state in the admission's context; `late`: it went
+    /// after that context.
+    struct Qual {
+        state: mcx::PgVec<'static, u64>,
+        home: std::rc::Weak<Root>,
+        late: Rc<Cell<bool>>,
+    }
+
+    impl Drop for Qual {
+        fn drop(&mut self) {
+            self.late.set(self.home.strong_count() == 0);
+        }
+    }
+
+    fn serve(late: &Rc<Cell<bool>>) -> Box<Serve> {
+        static SETTINGS: std::sync::Once = std::sync::Once::new();
+        SETTINGS.call_once(init_small::init_seams);
+        let home = Rc::new(Root::new("kept admission"));
+        let mut state = mcx::PgVec::new_in(super::super::raw::serve_mcx(&home));
+        state.push(1);
+        let qual = Qual { state, home: Rc::downgrade(&home), late: late.clone() };
+        let ctx = mcx::MemoryContext::new("failed open");
+        let heap = Relation::open(rig::heap_relation_data(ctx.mcx()), None);
+        let index = Relation::open(rig::index_relation_data(ctx.mcx(), true), None);
+        let recipe = SiteRecipe::from_plan(&heap, &index, &NodeList::nil(), &NodeList::nil(), types_storage::lock::NoLock, &[1]).unwrap();
+        let mut a = admitted(&program());
+        a.registry.push_bitmap(recipe, Some(Rc::new(move |_| Ok(!qual.state.is_empty()))));
+        a.keep = Some(home);
+        mcx::set_session_cleanup_sink(super::d1506::sink);
+        Serve::new(a, Root::new("a serve")).unwrap()
+    }
+
+    #[test]
+    fn after_an_open_that_failed() {
+        let late = Rc::new(Cell::new(false));
+        let mut b = crate::Backend::new_for_test();
+        let snap = rig::static_mvcc_snapshot();
+        {
+            let mut s = serve(&late);
+            s.inits = crate::ops::subplan::initplan::init::Carried::stray();
+            let amcx = b.admit_mcx();
+            let e = s.open(&mut b.entry, &snap, types_portal::ParamListHandle::NULL, amcx).unwrap_err();
+            assert!(e.message().contains("D2647"), "past its parts: {}", e.message());
+            drop(s.a); // the statement's error: `keyed::forsake`, then the rest of the serve
+        }
+        assert!(!late.get(), "the recheck qual went after the context it lies in");
+    }
+
+    #[test]
+    fn in_a_serve_dropped_whole() {
+        let late = Rc::new(Cell::new(false));
+        let snap = rig::static_mvcc_snapshot();
+        let mut s = serve(&late);
+        s.pulled = crate::runner::resolve_pull(s.mcx(), &s.a.registry, &snap).unwrap();
+        assert!(s.pulled.is_some());
+        drop(s);
+        assert!(!late.get(), "the recheck qual went after the context it lies in");
     }
 }

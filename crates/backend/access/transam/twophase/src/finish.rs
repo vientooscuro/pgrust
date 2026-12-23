@@ -143,6 +143,7 @@ pub fn FinishPreparedTransaction(gid: &str, is_commit: bool) -> PgResult<()> {
         // every domain they touch first (inval eoxact l2_bump_for_messages);
         // the prepared-transaction sender must follow the same rule or the
         // process-global image store serves the pre-commit catalog forever.
+        let sending = l2cache::sending();
         for msg in &invalmsgs {
             match *msg {
                 SharedInvalidationMessage::Catcache(m) => {
@@ -171,6 +172,7 @@ pub fn FinishPreparedTransaction(gid: &str, is_commit: bool) -> PgResult<()> {
             }
         }
         sinval::SendSharedInvalidMessages(&invalmsgs)?;
+        drop(sending);
         if hdr.initfileinval {
             relcache_seams::relation_cache_init_file_post_invalidate::call()?;
         }

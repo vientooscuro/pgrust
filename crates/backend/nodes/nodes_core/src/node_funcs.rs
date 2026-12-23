@@ -15,7 +15,12 @@ fn deferred(what: &str, tag: NodeTag) -> ! {
 }
 
 pub fn expr_type(node: Node<'_>) -> Oid {
-    match node.node_tag() {
+    expr_type_opt(node).unwrap_or_else(|| deferred("exprType", node.node_tag()))
+}
+
+/// `expr_type`, None for a node that is no expression: for a walk that meets every node of a query.
+pub fn expr_type_opt(node: Node<'_>) -> Option<Oid> {
+    Some(match node.node_tag() {
         NodeTag::T_Const => node.as_const().unwrap().consttype,
         NodeTag::T_Var => node.as_var().unwrap().vartype,
         NodeTag::T_Param => node.as_param().unwrap().paramtype,
@@ -110,8 +115,8 @@ pub fn expr_type(node: Node<'_>) -> Oid {
         NodeTag::T_InferenceElem => expr_type(
             node.as_inference_elem().unwrap().expr.expect("InferenceElem has an expr"),
         ),
-        other => deferred("exprType", other),
-    }
+        _ => return None,
+    })
 }
 
 // C ereport 42704; expr_type is infallible so this is panic_any(PgError).

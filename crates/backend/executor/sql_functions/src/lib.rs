@@ -51,6 +51,7 @@ pub use retval::check_sql_stmt_retval;
 pub(crate) const ANUM_PG_PROC_PRONAME: i32 = 2;
 pub(crate) const ANUM_PG_PROC_PROLANG: i32 = 5;
 pub(crate) const ANUM_PG_PROC_PROKIND: i32 = 10;
+pub(crate) const ANUM_PG_PROC_PROSECDEF: i32 = 11;
 pub(crate) const ANUM_PG_PROC_PROISSTRICT: i32 = 13;
 pub(crate) const ANUM_PG_PROC_PRORETSET: i32 = 14;
 pub(crate) const ANUM_PG_PROC_PROVOLATILE: i32 = 15;
@@ -60,6 +61,7 @@ pub(crate) const ANUM_PG_PROC_PROARGMODES: i32 = 22;
 pub(crate) const ANUM_PG_PROC_PROARGNAMES: i32 = 23;
 pub(crate) const ANUM_PG_PROC_PROSRC: i32 = 26;
 pub(crate) const ANUM_PG_PROC_PROSQLBODY: i32 = 28;
+pub(crate) const ANUM_PG_PROC_PROCONFIG: i32 = 29;
 
 pub fn init_seams() {
     fmgr_core::register_sql_language_handler(fmgr_sql);
@@ -570,10 +572,9 @@ pub fn fmgr_sql(
     let result_mcx = fcinfo.result_mcx();
     let guard = flinfo.fn_extra_mut::<SqlFcacheGuard>().expect("set above");
     let frame = guard.0.with(|s| s.frame.clone());
-    let _errctx = {
-        let frame = frame.clone();
-        ContextFrame::push(move |e| exec_error_callback(e, &frame))
-    };
+    let mut on_report = |e: &mut PgError| exec_error_callback(e, &frame);
+    // SAFETY: the guard is declared after the closure it names and dropped before it, on every path.
+    let _errctx = ContextFrame(unsafe { elog::push_context_frame_borrowed(&mut on_report, true) });
     let run = guard.0.with_mut_mcx(|mcx, state| {
         state.active = true;
         state.random_access = random_access;
@@ -1264,10 +1265,7 @@ fn start_replanned(state: &mut SqlFcacheState<'_>, i: usize, eflags: i32, origin
         return Err(original);
     }
     let params = state.params_h;
-    let found = plancache::GetAdmittedPlan(source, params, QueryEnvHandle::NULL, state.cplan, &mut |plan, stmt| match admit_nested::call(plan, stmt, params) {
-        Err(e) if e.message().starts_with("gravity: refused (") => Ok(false),
-        r => r,
-    })?;
+    let found = plancache::GetAdmittedPlan(source, params, QueryEnvHandle::NULL, state.cplan, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params))?;
     let Some(new) = found else { return Err(original) };
     let old = std::mem::replace(&mut state.cplan, new);
     plancache::ReleaseCachedPlan(old);
@@ -1302,10 +1300,15 @@ fn start_alternative(
     let generic = plancache::CachedPlanIsSourceGeneric(state.cplan).then_some(state.cplan);
     let (replaces, disabled) = match strategy {
         Replan::Avoid(methods) => (generic, methods),
-        Replan::BindParameters if generic.is_some() && !state.params_h.is_null() => (None, &[][..]),
+        Replan::BindParameters if generic.is_some() && !state.params_h.is_null() => {
+            plancache::RefuseGenericPlan(source);
+            (None, &[][..])
+        }
         _ => return Err(original),
     };
-    let candidate = plancache::GetAlternativePlan(source, state.params_h, replaces, disabled)?;
+    let Some(candidate) = plancache::GetAlternativePlan(source, state.cplan, state.params_h, replaces, disabled)? else {
+        return Err(original);
+    };
     let list = plancache::CachedPlanStmtList(candidate.handle);
     if !matches!(list, [s] if plancache::plain_read(s)) {
         plancache::ReleaseCachedPlan(candidate.handle);

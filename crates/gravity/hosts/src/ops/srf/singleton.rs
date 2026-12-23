@@ -1,14 +1,15 @@
-//! Short whole-row arrays with simple built-in sort keys. Run predicates
-//! in input order, falling back on any tie or unsupported comparison.
+//! Short whole-row arrays with simple built-in sort keys, or the sum of
+//! one of their integer columns. Run predicates in input order, falling
+//! back on any tie or unsupported comparison.
 use datum::Datum;
 use mcx::Mcx;
 use types_core::{
-    catalog::{INT4OID, INT8OID, TIMESTAMPTZOID},
+    catalog::{INT2OID, INT4OID, INT8OID, TIMESTAMPTZOID},
     Oid,
 };
 use types_error::PgResult;
 use types_nodes::plannodes::{FunctionScan, Sort};
-use types_nodes::primnodes::ParamKind;
+use types_nodes::primnodes::{Aggref, ParamKind};
 use types_nodes::NodeTag;
 use types_portal::{params, ParamListHandle};
 
@@ -77,7 +78,8 @@ fn predicate(
     Some(keep)
 }
 
-const MAX_ROWS: usize = 8;
+const MAX_ROWS: usize = 32;
+const MAX_SUMMED: usize = 64;
 const MAX_KEYS: usize = 3;
 
 #[derive(Clone, Copy, Default)]
@@ -137,7 +139,7 @@ fn select_rows(
     let mut order = [[0i64; MAX_KEYS]; MAX_ROWS];
     let mut kept = 0;
     let width = desc.natts as usize;
-    // At most eight rows, with three by-value keys each. The work stays
+    // At most MAX_ROWS rows, with three by-value keys each. The work stays
     // bounded even for a deeply nested SPI call.
     for i in 0..rows.len() {
         let item = rows[i];
@@ -172,13 +174,13 @@ fn select_rows(
     Some(kept)
 }
 
-pub(super) fn sorted(mcx: Mcx<'_>, scan: &FunctionScan<'_>, sort: &Sort<'_>, params: ParamListHandle, elem: Oid, a: Datum) -> PgResult<Option<Datum>> {
+/// The array's elements into `items` and their row type, when each is a whole row of a plain composite type.
+fn elements(elem: Oid, a: Datum, items: &mut [Datum]) -> PgResult<Option<(usize, std::rc::Rc<types_tuple::TupleDescData<'static>>)>> {
     let entry = typcache::lookup_type_cache(elem, typcache::TYPECACHE_TUPDESC)?;
     if entry.typtype() != b'c' as i8 || entry.typlen() != -1 || entry.typbyval() || entry.typalign() != b'd' as i8 {
         return Ok(None);
     }
-    let mut items = [Datum::null(); MAX_ROWS];
-    let Some(count) = super::raw::composites(a, elem, &mut items) else {
+    let Some(count) = super::raw::composites(a, elem, items) else {
         return Ok(None);
     };
     let Some(desc) = entry.tupdesc() else {
@@ -188,6 +190,65 @@ pub(super) fn sorted(mcx: Mcx<'_>, scan: &FunctionScan<'_>, sort: &Sort<'_>, par
     if n > MAX_COLS || n as i32 != desc.natts || desc.tdtypeid != elem || desc.attrs.iter().any(|a| a.attisdropped) {
         return Ok(None);
     }
+    Ok(Some((count, desc)))
+}
+
+pub(super) enum Total {
+    Value(Datum),
+    /// No row passed, or the column is NULL in every one that did.
+    Null,
+}
+
+/// sum(int2), sum(int4) or sum(int8) (`resolve`) of a column over the rows the scan's quals keep, in `mcx` when it is a
+/// numeric. No sum of so few elements overflows its state.
+pub(super) fn total(mcx: Mcx<'_>, scan: &FunctionScan<'_>, sum: &Aggref<'_>, params: ParamListHandle, elem: Oid, a: Datum) -> PgResult<Option<Total>> {
+    let mut items = [Datum::null(); MAX_SUMMED];
+    let Some((count, desc)) = elements(elem, a, &mut items)? else { return Ok(None) };
+    let field = (|| {
+        let arg = sum.args.nth(0).as_target_entry()?.expr.as_var()?;
+        if arg.varno != types_nodes::primnodes::OUTER_VAR || arg.varlevelsup != 0 {
+            return None;
+        }
+        let target = scan.scan.plan.targetlist.iter().nth(usize::try_from(arg.varattno).ok()?.checked_sub(1)?)?.as_target_entry()?;
+        let v = target.expr.as_var()?;
+        let field = usize::try_from(v.varattno).ok()?.checked_sub(1)?;
+        let typed = matches!((sum.aggfnoid, v.vartype), (2107, INT8OID) | (2108, INT4OID) | (2109, INT2OID));
+        (typed && v.varno == scan.scan.scanrelid as i32 && v.varlevelsup == 0 && arg.vartype == v.vartype
+            && desc.attrs.get(field)?.atttypid == v.vartype)
+            .then_some(field)
+    })();
+    let Some(field) = field else { return Ok(None) };
+    let width = desc.natts as usize;
+    let (mut acc, mut any) = (0i128, false);
+    for &item in &items[..count] {
+        let mut values = [Datum::null(); MAX_COLS];
+        let mut nulls = [true; MAX_COLS];
+        if !super::raw::read_composite(item, &desc, &mut values[..width], &mut nulls[..width]) {
+            return Ok(None);
+        }
+        let Some(keep) = predicate(scan, params, &desc, &values, &nulls) else { return Ok(None) };
+        if keep && !nulls[field] {
+            any = true;
+            acc += i128::from(match sum.aggfnoid {
+                2107 => values[field].as_i64(),
+                2108 => i64::from(values[field].as_i32()),
+                _ => i64::from(values[field].as_i16()),
+            });
+        }
+    }
+    if !any {
+        return Ok(Some(Total::Null));
+    }
+    if sum.aggfnoid != 2107 {
+        return Ok(Some(Total::Value(Datum::from_i64(acc as i64))));
+    }
+    let image = adt_numeric::fixed_scale::fixed_scale_unpack_i128(acc, 0)?;
+    Ok(Some(Total::Value(Datum::from_u64(super::raw::copy(mcx, image.as_bytes().as_ptr(), -1)?))))
+}
+
+pub(super) fn sorted(mcx: Mcx<'_>, scan: &FunctionScan<'_>, sort: &Sort<'_>, params: ParamListHandle, elem: Oid, a: Datum) -> PgResult<Option<Datum>> {
+    let mut items = [Datum::null(); MAX_ROWS];
+    let Some((count, desc)) = elements(elem, a, &mut items)? else { return Ok(None) };
     let Some(len) = select_rows(scan, sort, params, &desc, &mut items[..count]) else {
         return Ok(None);
     };

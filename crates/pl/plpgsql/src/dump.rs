@@ -705,6 +705,7 @@ mod tests {
             expr_id: 0,
             target_param,
             target_is_local: target_param >= 0,
+            dotted: Default::default(),
         }
     }
 

@@ -722,6 +722,9 @@ fn user_calls_bar_covers_user_functions_while_held() {
     let inner = UserCallsBarred::enter();
     drop(inner);
     assert!(user_call_barred(user), "the outer guard still holds");
+    let withheld = withheld_folds();
+    note_withheld_fold();
     drop(outer);
     assert!(!user_call_barred(user));
+    assert_eq!(withheld_folds(), withheld.wrapping_add(1), "the count outlives the guard");
 }

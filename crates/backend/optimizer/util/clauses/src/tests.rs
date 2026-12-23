@@ -36,6 +36,8 @@ const F_FAKE_SQL_REC: u32 = 9996;
 const F_FAKE_TEXTOUT: u32 = 9980;
 const F_FAKE_STABLE_IN: u32 = 9981;
 const F_FAKE_IMM_IN: u32 = 9982;
+const F_USER_IMMUTABLE: u32 = 20001;
+const F_USER_STABLE: u32 = 20002;
 const TEXTOID: u32 = 25;
 const CSTRINGOID: u32 = 2275;
 const T_FAKE_STABLE: u32 = 9801;
@@ -77,6 +79,11 @@ fn install_fixtures() {
                 F_BOOLEQ => Some(shape(b'i', b's', true, 16)),
                 F_INT4EQ => Some(shape(b'i', b's', true, 16)),
                 F_NEXTVAL => Some(shape(b'v', b'u', true, 20)),
+                F_USER_IMMUTABLE | F_USER_STABLE => {
+                    let mut sh = shape(if funcid == F_USER_IMMUTABLE { b'i' } else { b's' }, b's', true, 23);
+                    sh.pronargs = 1;
+                    Some(sh)
+                }
                 F_FAKE_VOLATILE => Some(shape(b'v', b's', true, 23)),
                 F_FAKE_RESTRICTED => Some(shape(b'i', b'r', true, 23)),
                 F_TEXTEQ_GATED => {
@@ -192,6 +199,7 @@ fn install_fixtures() {
                 Some(F_FAKE_IMM_IN) => {
                     Node::mk_const(mcx, T_FAKE_IMM, -1, 0, 8, Datum::from_i32(42), false, true)
                 }
+                Some(F_USER_IMMUTABLE | F_USER_STABLE) => Ok(int4_const(mcx, Some(7))),
                 _ => panic!(
                     "seam not installed: clauses_seams::evaluate_expr (fixture declines funcid)"
                 ),
@@ -1415,4 +1423,32 @@ fn find_nonnullable_saop_below_top_level_requires_nonempty_array() {
     let not_one = bool_expr(mcx, types_nodes::BoolExprType::NOT_EXPR, &[one]);
     assert!(find_nonnullable_rels(mcx, Some(not_one)).unwrap().is_member(3));
     assert!(mbms_is_member(3, ATT1_KEY, &find_nonnullable_vars(mcx, Some(not_one)).unwrap()));
+}
+
+// The plan is told of a user-made function whose answer it holds: not of a builtin's, nor of a value only an estimate saw.
+#[test]
+fn a_folded_user_function_is_noted_for_the_plan() {
+    let ctx = cx();
+    let mcx = ctx.mcx();
+    let one = int4_const(mcx, Some(1));
+    let user = |f| func_expr(mcx, f, &[one]);
+    let mark = || fmgr_core::replace_user_fold(false);
+    mark();
+
+    assert!(crate::eval_const_expressions(mcx, user(F_USER_IMMUTABLE)).unwrap().as_const().is_some());
+    assert!(mark());
+    let var = Node::mk_var(mcx, 1, 1, 23, -1, 0, 0).unwrap();
+    crate::eval_const_expressions(mcx, func_expr(mcx, F_USER_IMMUTABLE, &[var])).unwrap();
+    crate::eval_const_expressions(mcx, func_expr(mcx, F_USER_IMMUTABLE, &[int4_const(mcx, None)])).unwrap();
+    crate::eval_const_expressions(mcx, user(F_USER_STABLE)).unwrap();
+    assert!(!mark(), "none of these ran");
+    for f in [F_USER_IMMUTABLE, F_USER_STABLE] {
+        assert!(crate::fold::estimate_expression_value(mcx, user(f)).unwrap().as_const().is_some());
+        assert!(!mark(), "{f}: the estimate's alone");
+    }
+    // An array coercion runs its element's functions as one expression.
+    crate::classify::note_folds(op_expr(mcx, 551, F_INT4PL, 23, &[one, one])).unwrap();
+    assert!(!mark());
+    crate::classify::note_folds(op_expr(mcx, 551, F_INT4PL, 23, &[user(F_USER_IMMUTABLE), one])).unwrap();
+    assert!(mark());
 }

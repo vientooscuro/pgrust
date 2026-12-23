@@ -52,6 +52,8 @@ init_small = { path = "../../init/init_small" }
 memledger = { path = "../../../../_support/memledger" }
 # The journal's and the replay's counts, printed with the store's.
 warm_statements = { path = "../warm_statements" }
+# The folds the statement replay withholds from a plan (`UserCallsBarred`).
+fmgr_core = { path = "../../fmgr/fmgr_core" }
 # A transaction with an XID shares no function body.
 xact_seams = { path = "../../../access/transam/xact_seams" }
 

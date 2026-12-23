@@ -34,9 +34,19 @@ seam_core::seam!(
 
 seam_core::seam!(
     /// The statement replay: `pstmt` of `cplan`, a SQL-language body's statement bound to the call's `params`, admitted
-    /// as that call's start inside a served statement admits it, and nothing more. `true`: admitted.
-    pub fn admit_nested<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<bool>
+    /// as that call's start inside a served statement admits it, and nothing more. `Bound(true)`: admitted.
+    pub fn admit_nested<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<BindOutcome>
 );
+
+/// Whether Gravity admits `pstmt` as it stands. A refusal is the answer no, with or without a plan to try instead.
+pub fn admits<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<bool> {
+    match admit_nested::call(cplan, pstmt, params) {
+        Ok(BindOutcome::Bound(admitted)) => Ok(admitted),
+        Ok(BindOutcome::Alternative { .. }) => Ok(false),
+        Err(e) if e.message().starts_with("gravity: refused (") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 
 seam_core::seam!(
     pub fn start_bound(h: types_portal::QueryDescHandle, eflags: i32) -> PgResult<BindOutcome>
@@ -95,6 +105,6 @@ seam_core::seam!(
 
 seam_core::seam!(
     /// Another plan for a refused write: the statement at `location`, `len` bytes long (0: to the end), of a simple Query
-    /// message's text as a plan source of its own, not saved (plancache's `CachedPlanSourceHandle` word).
+    /// message's text as a plan source of its own, not saved (plancache's `CachedPlanSourceHandle` word); 0 when it may be another query by now.
     pub fn replan_source<'s>(text: &'s str, location: i32, len: i32) -> PgResult<u64>
 );

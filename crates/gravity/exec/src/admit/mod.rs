@@ -2161,8 +2161,9 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
         };
     }
     // C3 S3: published when every dependency the lowering and its plan hold still has the generation read (an
-    // invalidation while it lowered retires it here, as it would at the next hit)
-    if let Some(sk) = shared.filter(|_| shareable(&h) && gravity_hosts::ops::scan::pgrc::residency::shared_tier(true) && h.1.deps.current()) {
+    // invalidation while it lowered retires it here, as it would at the next hit), none of them ahead of the messages
+    // this backend has processed (gravity_deps `settle`)
+    if let Some(sk) = shared.filter(|_| shareable(&h) && gravity_hosts::ops::scan::pgrc::residency::shared_tier(true) && h.1.deps.committed_stamp().is_some() && h.1.deps.current()) {
         t.tier = if t.salted { "published:list" } else { "published" };
         sweep_superseded();
         let bytes = h.0.cache_bytes() + h.0.arena_used() + h.0.hosted.as_deref().map_or(0, gravity_lowerv4::hir::template_bytes);
@@ -2624,6 +2625,7 @@ fn plan_objects(pstmt: &PlannedStmt<'_>, graph: &PipelineGraph<'_>, mut each: im
 fn plan_deps(pstmt: &PlannedStmt<'_>, graph: &PipelineGraph<'_>) -> gravity_deps::Deps {
     let mut d = gravity_deps::Deps::default();
     plan_objects(pstmt, graph, |o| d.add(o));
+    d.settle(l2cache::view_moves());
     d
 }
 

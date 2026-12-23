@@ -275,10 +275,7 @@ pub fn admitted_plan(
     if !admit_nested::is_installed() {
         return Ok(None);
     }
-    plancache::GetAdmittedPlan(source, params, query_env, refused, &mut |plan, stmt| match admit_nested::call(plan, stmt, params) {
-        Err(e) if e.message().starts_with("gravity: refused (") => Ok(false),
-        r => r,
-    })
+    plancache::GetAdmittedPlan(source, params, query_env, refused, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params))
 }
 
 /// A write refused at its start run under another plan, or its refusal `error`.
@@ -311,6 +308,9 @@ fn run_replanned(
         plancache::CachedPlanSourceOf(cplan)
     } else if gravity_entry_seams::replan_source::is_installed() && params == ParamListHandle::NULL && query_env == QueryEnvHandle::NULL {
         let s = plancache::CachedPlanSourceHandle(gravity_entry_seams::replan_source::call(source_text, plan.stmt_location, plan.stmt_len)?);
+        if s.0 == 0 {
+            return Err(error);
+        }
         held.1 = Some(s);
         s
     } else {

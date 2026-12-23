@@ -687,7 +687,8 @@ fn bind_alternative(
             }
         }
         check_for_interrupts()?;
-        let candidate = plancache::GetAlternativePlan(source, params, generic, &disabled)?;
+        let refused = portal.borrow().cplan;
+        let Some(candidate) = plancache::GetAlternativePlan(source, refused, params, generic, &disabled)? else { break };
         let plan = candidate.handle;
         let list = plancache::CachedPlanStmtList(plan);
         if !matches!(list, [s] if plancache::plain_read(s)) {
@@ -1039,37 +1040,13 @@ fn bind_recorded(
     Ok((plan, served, nested))
 }
 
-/// The SQL-language bodies `stmt` calls with arguments its plan holds, planned and admitted ahead of their first call
-/// (`sql_functions_seams::warm_calls`), in a subtransaction: a body that does not prepare or plan costs only its own
-/// warm, never the statement's replay. A cancel or worse is the statement's. The statements admitted.
+/// The SQL-language bodies `stmt` calls, planned and admitted ahead of their first call (`sql_functions_seams::warm_calls`).
+/// The statements admitted.
 fn warm_bodies<'s>(stmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<u32> {
-    use init_small::globals as g;
     if !sql_functions_seams::warm_calls::is_installed() {
         return Ok(0);
     }
-    let held = (g::InterruptHoldoffCount(), g::QueryCancelHoldoffCount(), g::CritSectionCount());
-    xact::BeginInternalSubTransaction(None)?;
-    let r = (|| -> PgResult<u32> {
-        let snap = snapmgr::GetTransactionSnapshot()?;
-        snapmgr::PushActiveSnapshot(&snap)?;
-        let n = sql_functions_seams::warm_calls::call(stmt, params)?;
-        snapmgr::PopActiveSnapshot()?;
-        Ok(n)
-    })();
-    let out = match r {
-        Ok(n) => xact::ReleaseCurrentSubTransaction().map(|()| n),
-        Err(e) => {
-            if e.level <= ERROR {
-                ::elog::panic_on_crit_section_escape(&e);
-                g::SetInterruptHoldoffCount(held.0);
-                g::SetQueryCancelHoldoffCount(held.1);
-                g::SetCritSectionCount(held.2);
-            }
-            xact::RollbackAndReleaseCurrentSubTransaction()?;
-            return if e.level > ERROR || e.sqlstate == ::types_error::ERRCODE_QUERY_CANCELED { Err(e) } else { Ok(0) };
-        }
-    };
-    out
+    sql_functions_seams::warm_calls::call(stmt, params)
 }
 
 pub fn exec_bind_message<'mcx>(

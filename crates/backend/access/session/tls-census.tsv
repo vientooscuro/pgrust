@@ -835,6 +835,7 @@ backend/tcop/postgres/src/session_tests.rs	SNAPSHOT_REFS	non-session
 backend/tcop/postgres/src/session_tests.rs	THREAD_UP	non-session
 backend/tcop/postgres/src/session_tests.rs	WIRE	non-session
 backend/tcop/postgres/src/sim_net.rs	SENT_LOG	non-session
+backend/tcop/postgres/src/simple_query.rs	ANALYZED_UNDER	non-session	set anew before each statement's analysis
 backend/tcop/postgres/src/simple_query.rs	HOG_CTX	non-session
 backend/tcop/postgres/src/stack_mem.rs	RELEASED	non-session
 backend/tcop/postgres/src/stmt_trace.rs	BUF	non-session
@@ -1006,6 +1007,7 @@ backend/utils/cache/inval/src/tests.rs	NEST_LEVEL	non-session
 backend/utils/cache/inval/src/tests.rs	PENDING	non-session
 backend/utils/cache/inval/src/tests.rs	REENTERED	non-session
 backend/utils/cache/inval/src/tests.rs	SENT	non-session
+backend/utils/cache/inval/src/tests.rs	UNANNOUNCED	non-session
 backend/utils/cache/l2cache/src/lib.rs	CAT_VIEW	non-session
 backend/utils/cache/l2cache/src/lib.rs	REL_VIEW	non-session
 backend/utils/cache/l2cache/src/lib.rs	VIEW_INIT	non-session
@@ -1019,7 +1021,7 @@ backend/utils/cache/plancache/src/lib.rs	DISCARDED_AT	session
 backend/utils/cache/plancache/src/lib.rs	DISCARD_BUMPS	session
 backend/utils/cache/plancache/src/lib.rs	INVAL_COUNTER	session
 backend/utils/cache/plancache/src/lib.rs	PLAN_CACHE_MODE	session
-backend/utils/cache/plancache/src/shared.rs	INLINED_LITERAL	non-session	one planning's scratch flag, reset by begin_plan
+backend/utils/cache/plancache/src/shared.rs	INLINED	non-session	one planning's notes on the bodies it inlined, reset by begin_plan
 backend/utils/cache/plancache/src/shared.rs	OWN_BYTES	non-session	this thread's publish counters, drained at backend exit (log_at_exit)
 backend/utils/cache/plancache/src/shared.rs	OWN_COUNTS	non-session	this thread's shared-statement counters, drained at backend exit (log_at_exit)
 backend/utils/cache/plancache/src/shared.rs	OWN_LAZY	non-session	this thread's lazy-adoption counters, drained at backend exit (log_at_exit)
@@ -1030,12 +1032,17 @@ backend/utils/cache/plancache/src/tests.rs	PLANNER_CALLS	non-session
 backend/utils/cache/plancache/src/tests.rs	PLANNER_COST	non-session
 backend/utils/cache/plancache/src/tests.rs	PLANNER_DECLINES	non-session	test probe
 backend/utils/cache/plancache/src/tests.rs	PLANNER_DEPENDS_ON_ROLE	non-session
+backend/utils/cache/plancache/src/tests.rs	PLANNER_FOLDS	non-session
 backend/utils/cache/plancache/src/tests.rs	PLANNER_INLINES	non-session	test probe
+backend/utils/cache/plancache/src/tests.rs	PLANNER_WITHHOLDS	non-session	test probe
 backend/utils/cache/plancache/src/tests.rs	PLAN_CACHE_MODE_VAR	non-session
 backend/utils/cache/plancache/src/tests.rs	POST_REWRITE_CALLS	non-session
 backend/utils/cache/plancache/src/tests.rs	REANALYZE_CALLS	non-session
 backend/utils/cache/plancache/src/tests.rs	REWRITE_LOCK_CALLS	non-session
 backend/utils/cache/plancache/src/tests.rs	USAGE_TITLES	non-session
+backend/utils/cache/plancache/src/tests.rs	MESSAGE_PENDING	non-session
+backend/utils/cache/plancache/src/tests.rs	PLANNER_INLINES_ROW	non-session
+backend/utils/cache/plancache/src/tests.rs	PLANNER_RUNG	non-session
 backend/utils/cache/relcache/src/l2core.rs	TD_CLEANUP_ARMED	non-session
 backend/utils/cache/relcache/src/l2core.rs	TD_MIRRORS	non-session
 backend/utils/cache/relcache/src/l2core.rs	TD_NEXT_PRUNE	non-session
@@ -1101,7 +1108,8 @@ backend/utils/error/elog/src/stack.rs	STACK	session
 backend/utils/error/elog/src/stack.rs	STATEMENT_SUPPRESSED	session
 backend/utils/fmgr/dfmgr/src/lib.rs	FILE_LIST	non-session
 backend/utils/fmgr/fmgr_core/src/lib.rs	CFUNC_HASH	non-session
-backend/utils/fmgr/fmgr_core/src/lib.rs	USER_CALLS_BARRED	non-session	a scoped guard count (UserCallsBarred), zero outside the replay's planning
+backend/utils/fmgr/fmgr_core/src/lib.rs	USER_CALLS_BARRED	non-session	a scoped guard count (UserCallsBarred), zero outside the replay's planning, and a running count of the folds it withheld
+backend/utils/fmgr/fmgr_core/src/lib.rs	USER_FOLD	non-session	one planning's mark that a user function was folded, reset by plancache begin_plan
 backend/utils/hash/dynahash/src/lib.rs	SEQ_SCANS	non-session
 backend/utils/init/init_small/src/globals.rs	$cell	session
 backend/utils/init/init_small/src/globals.rs	ABORT_PENDING	session

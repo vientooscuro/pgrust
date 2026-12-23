@@ -64,6 +64,35 @@ fn order_free(stmt: &PlannedStmt<'_>) -> bool {
     stmt.utilityStmt.is_none() && !stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).any(ordered)
 }
 
+/// A plan of the very query `refused` was built from. Bind may be long past: since then the source may have been rewritten for
+/// another role, row_security or search_path, or invalidated, and a plan of that query would write other rows. `None` then.
+pub(crate) fn build_instead(
+    h: CachedPlanSourceHandle,
+    refused: CachedPlanHandle,
+    params: ParamListHandle,
+    queryEnv: QueryEnvHandle,
+) -> PgResult<Option<CachedPlanHandle>> {
+    let rewrites = with_source(h, |src| src.rewrites);
+    let role = miscinit::GetUserId();
+    // A function body the planner inlines is rewritten for the role planning.
+    let same = refused.is_null()
+        || with_cache(|pc| {
+            let p = plan_mut(pc, refused);
+            p.source == h && p.rewrites == rewrites && (!p.depends_on_role || p.plan_role_id == role)
+        });
+    if !same || CachedPlanSourceRequiresReanalysis(h)? {
+        return Ok(None);
+    }
+    let plan = BuildCachedPlan(h, params, queryEnv)?;
+    // Invalidated in between, the source was analyzed again for this plan.
+    if with_cache(|pc| plan_mut(pc, plan).rewrites) == rewrites {
+        return Ok(Some(plan));
+    }
+    with_cache(|pc| plan_mut(pc, plan).refcount += 1);
+    ReleaseCachedPlan(plan);
+    Ok(None)
+}
+
 /// The cheapest plan of `h`'s one statement, built for `params` as the refused plan was, that `admit` takes; `None` when it
 /// takes none. The caller's pin on it is its own; a refused generic plan gives up its slot to it.
 pub fn GetAdmittedPlan(
@@ -80,7 +109,8 @@ pub fn GetAdmittedPlan(
     let mut search = || -> PgResult<Option<usize>> {
         for rung in 0..RUNGS.len() {
             with_source(h, |src| src.rung = Some(rung as u8));
-            let plan = BuildCachedPlan(h, bound, queryEnv)?;
+            // The rungs built so far are still plans of the refused one's query.
+            let Some(plan) = build_instead(h, refused, bound, queryEnv)? else { break };
             with_cache(|pc| {
                 let saved = source_mut(pc, h).is_saved;
                 let p = plan_mut(pc, plan);

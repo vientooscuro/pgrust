@@ -47,7 +47,9 @@ pub fn init_seams() {
 }
 
 std::thread_local! {
-    static USER_CALLS_BARRED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    // The guards held, and the folds they withheld (`withheld_folds`).
+    static USER_CALLS_BARRED: core::cell::Cell<(u32, u32)> = const { core::cell::Cell::new((0, 0)) };
+    static USER_FOLD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// While one is held, this thread runs no user-made function: the planner folds none (`user_call_barred`) and the SQL
@@ -56,21 +58,48 @@ pub struct UserCallsBarred(());
 
 impl UserCallsBarred {
     pub fn enter() -> UserCallsBarred {
-        USER_CALLS_BARRED.with(|c| c.set(c.get() + 1));
+        USER_CALLS_BARRED.with(|c| c.set((c.get().0 + 1, c.get().1)));
         UserCallsBarred(())
     }
 }
 
 impl Drop for UserCallsBarred {
     fn drop(&mut self) {
-        USER_CALLS_BARRED.with(|c| c.set(c.get() - 1));
+        USER_CALLS_BARRED.with(|c| c.set((c.get().0 - 1, c.get().1)));
     }
 }
 
 /// A `UserCallsBarred` is held on this thread, and `oid` is a user-made function's.
 #[inline]
 pub fn user_call_barred(oid: Oid) -> bool {
-    oid >= ::types_core::catalog::FirstNormalObjectId && USER_CALLS_BARRED.with(|c| c.get() > 0)
+    oid >= ::types_core::catalog::FirstNormalObjectId && USER_CALLS_BARRED.with(|c| c.get().0 > 0)
+}
+
+/// The planner left a call unfolded only because of a held `UserCallsBarred`.
+#[cold]
+pub fn note_withheld_fold() {
+    USER_CALLS_BARRED.with(|c| c.set((c.get().0, c.get().1.wrapping_add(1))));
+}
+
+/// Moves with each fold withheld on this thread: a plan built while it stood still is the one any session would build.
+pub fn withheld_folds() -> u32 {
+    USER_CALLS_BARRED.with(|c| c.get().1)
+}
+
+/// The planner evaluates a call of `oid` and puts the answer into the plan it is building. A builtin's answer is as good
+/// as the catalogs it read; a user-made function can be marked immutable and still answer otherwise next time, which
+/// PostgreSQL finds out at the next planning.
+#[inline]
+pub fn note_fold(oid: Oid) {
+    if oid >= ::types_core::catalog::FirstNormalObjectId {
+        USER_FOLD.set(true);
+    }
+}
+
+/// Whether a user-made function was folded (`note_fold`) since the mark was last set; it is `seen` from here on. Around
+/// one planning: a function the planner runs plans its own statements in between.
+pub fn replace_user_fold(seen: bool) -> bool {
+    USER_FOLD.replace(seen)
 }
 
 #[cold]

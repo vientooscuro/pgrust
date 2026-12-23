@@ -617,6 +617,9 @@ fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option
                     .is_some_and(|e| e.node_tag() != NodeTag::T_CoerceToDomain)
                 && !crate::classify::contain_mutable_functions(elemexpr.unwrap())?
             {
+                if !cx.estimate {
+                    crate::classify::note_folds(elemexpr.unwrap())?;
+                }
                 return clauses_seams::evaluate_expr::call(
                     cx.mcx,
                     new,
@@ -1788,15 +1791,21 @@ fn recheck_cast_function_args<'mcx>(
     )
 }
 
-// ece_function_is_safe (clauses.c).
+// ece_function_is_safe (clauses.c). Asked of a node whose arguments are all
+// constants: a safe one is evaluated.
 fn ece_function_is_safe(cx: &EceContext<'_>, funcid: Oid) -> PgResult<bool> {
-    if fmgr_core::user_call_barred(funcid) {
-        return Ok(false);
-    }
     let shape = syscache_seams::lookup_pg_proc_shape::call(funcid)?
         .ok_or_else(|| func_lookup_failed(funcid))?;
-    Ok(shape.provolatile == PROVOLATILE_IMMUTABLE
-        || (cx.estimate && shape.provolatile == PROVOLATILE_STABLE))
+    let safe = shape.provolatile == PROVOLATILE_IMMUTABLE
+        || (cx.estimate && shape.provolatile == PROVOLATILE_STABLE);
+    if safe && fmgr_core::user_call_barred(funcid) {
+        fmgr_core::note_withheld_fold();
+        return Ok(false);
+    }
+    if safe && !cx.estimate {
+        fmgr_core::note_fold(funcid);
+    }
+    Ok(safe)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1830,8 +1839,16 @@ fn evaluate_function<'mcx>(
     }
     let volatility_ok = shape.provolatile == PROVOLATILE_IMMUTABLE
         || (cx.estimate && shape.provolatile == PROVOLATILE_STABLE);
-    if !volatility_ok || fmgr_core::user_call_barred(funcid) {
+    if !volatility_ok {
         return Ok(None);
+    }
+    if fmgr_core::user_call_barred(funcid) {
+        fmgr_core::note_withheld_fold();
+        return Ok(None);
+    }
+    // An estimate's value stays out of the plan.
+    if !cx.estimate {
+        fmgr_core::note_fold(funcid);
     }
     // C hands evaluate_expr a fresh FuncExpr sharing the args List pointer;
     // list headers are by-value here, so the cells are copied (small, cold).

@@ -153,6 +153,7 @@ fn inline_srf_body<'a, 'mcx>(
     substitute_actual_srf_parameters(mcx, &mut querytree, fexpr.args.len(), &fexpr.args)?;
 
     plancache::NoteInlinedSessionLiteral(reads_session);
+    plancache::NoteInlinedRowTypes(&querytree)?;
     Ok(Some(mcx::leak_in(mcx::alloc_in(mcx, querytree)?)))
 }
 

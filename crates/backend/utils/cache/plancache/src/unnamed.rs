@@ -11,52 +11,121 @@ use types_core::{
 };
 use types_portal::params;
 
-pub(super) fn binding(params: ParamListHandle) -> Option<Vec<u8>> {
+// The key of a list of plain values, handed to `put` piece by piece until it answers false. False also for a list that
+// has no key.
+fn encode(params: ParamListHandle, mut put: impl FnMut(&[u8]) -> bool) -> bool {
     if params.is_null() || params::is_fetch_hooked(params) || params::num_params(params) > 64 {
-        return None;
+        return false;
     }
     params::with(params, |values| {
-        let mut key = Vec::with_capacity(values.len() * 13);
-        for p in values {
-            if p.pflags != params::PARAM_FLAG_CONST {
-                return None;
+        let mut len = 0;
+        values.iter().all(|p| {
+            if p.pflags != params::PARAM_FLAG_CONST || !put(&p.ptype.to_ne_bytes()) || !put(&[p.isnull as u8]) {
+                return false;
             }
-            key.extend_from_slice(&p.ptype.to_ne_bytes());
-            key.push(p.isnull as u8);
+            len += 5;
             if p.isnull {
-                continue;
+                return true;
             }
-            match p.ptype {
+            let (word, width) = (p.value.as_u64(), match p.ptype {
                 // Only the type's own width: the datum word's upper bytes are not defined for a narrower value, and two
                 // equal arguments differed there (57 of 265 application statements missed their plan across backends).
-                BOOLOID | CHAROID => key.push(p.value.as_u64() as u8),
-                INT2OID => key.extend_from_slice(&(p.value.as_u64() as u16).to_ne_bytes()),
-                INT4OID | OIDOID | FLOAT4OID | DATEOID => key.extend_from_slice(&(p.value.as_u64() as u32).to_ne_bytes()),
-                INT8OID | FLOAT8OID | TIMEOID | TIMESTAMPOID | TIMESTAMPTZOID => {
-                    key.extend_from_slice(&p.value.as_u64().to_ne_bytes());
-                }
+                BOOLOID | CHAROID => 1,
+                INT2OID => 2,
+                INT4OID | OIDOID | FLOAT4OID | DATEOID => 4,
+                INT8OID | FLOAT8OID | TIMEOID | TIMESTAMPOID | TIMESTAMPTZOID => 8,
                 TEXTOID | VARCHAROID | BYTEAOID | TEXTARRAYOID | NUMERICOID => {
                     let ptr = p.value.as_usize() as *const u8;
                     // SAFETY: The caller owns these non-null datums
                     // through this call. Only read ordinary 4B-U images.
                     let data = unsafe {
                         if ptr.is_null() || !cfg!(target_endian = "little") || *ptr & 3 != 0 {
-                            return None;
+                            return false;
                         }
                         datum::VarlenaRef::from_ptr(ptr).as_bytes()
                     };
-                    if key.len() + data.len() > 4096 {
-                        return None;
-                    }
+                    len += data.len();
                     // Retain the length and complete flat image, including
                     // array dimensions, bounds, null bitmap and numeric scale.
-                    key.extend_from_slice(data);
+                    return len <= 4096 && put(data);
                 }
-                _ => return None,
+                _ => return false,
+            });
+            len += width;
+            match width {
+                1 => put(&(word as u8).to_ne_bytes()),
+                2 => put(&(word as u16).to_ne_bytes()),
+                4 => put(&(word as u32).to_ne_bytes()),
+                _ => put(&word.to_ne_bytes()),
             }
-        }
-        Some(key)
+        })
     })
+}
+
+pub(super) fn binding(params: ParamListHandle) -> Option<Vec<u8>> {
+    let mut key = Vec::with_capacity(params::num_params(params) * 13);
+    encode(params, |piece| {
+        key.extend_from_slice(piece);
+        true
+    })
+    .then_some(key)
+}
+
+/// `binding(params)` is `key`, without building it: what a repeated call asks.
+fn is_binding(params: ParamListHandle, key: &[u8]) -> bool {
+    let mut rest = key;
+    encode(params, |piece| match rest.strip_prefix(piece) {
+        Some(tail) => {
+            rest = tail;
+            true
+        }
+        None => false,
+    }) && rest.is_empty()
+}
+
+#[cfg(test)]
+#[test]
+fn a_key_is_recognized_without_being_built() {
+    let text = |s: &str| {
+        let mut img = datum::set_varsize_4b(4 + s.len()).to_vec();
+        img.extend_from_slice(s.as_bytes());
+        // Word-aligned, as a palloc'd image is.
+        let mut words = vec![0u64; img.len().div_ceil(8)];
+        // SAFETY: the words hold at least the image's bytes.
+        unsafe { core::ptr::copy_nonoverlapping(img.as_ptr(), words.as_mut_ptr().cast(), img.len()) };
+        words
+    };
+    let (short, long, huge) = (text("ab"), text("abc"), text(&"x".repeat(5000)));
+    let at = |w: &[u64]| Datum::from_usize(w.as_ptr() as usize);
+    let list = |value: Datum, ptype: Oid, isnull: bool| {
+        [
+            params::ParamExternData { value: Datum::from_i32(7), isnull: false, pflags: params::PARAM_FLAG_CONST, ptype: INT4OID },
+            params::ParamExternData { value, isnull, pflags: params::PARAM_FLAG_CONST, ptype },
+        ]
+    };
+    let lists = [
+        list(at(&short), TEXTOID, false),
+        list(at(&long), TEXTOID, false),
+        list(Datum::null(), TEXTOID, true),
+        list(Datum::null(), INT8OID, true),
+        list(Datum::from_i32(7), INT4OID, false),
+        list(Datum::from_i32(7), INT8OID, false),
+    ];
+    // SAFETY: the lists and their images outlive the handles.
+    let handles: Vec<_> = lists.iter().map(|l| unsafe { params::register_pl_owned(l) }).collect();
+    let keys: Vec<_> = handles.iter().map(|&h| binding(h).expect("plain values")).collect();
+    for (i, &h) in handles.iter().enumerate() {
+        for (j, key) in keys.iter().enumerate() {
+            assert_eq!(is_binding(h, key), i == j, "{i} {j}");
+        }
+        assert!(!is_binding(h, &keys[i][..keys[i].len() - 1]));
+        params::free(h);
+    }
+    let over = list(at(&huge), TEXTOID, false);
+    // SAFETY: as above.
+    let h = unsafe { params::register_pl_owned(&over) };
+    assert!(binding(h).is_none() && !is_binding(h, &keys[0]));
+    params::free(h);
 }
 
 /// Only the access path is retained across planning, never a node, datum
@@ -182,7 +251,7 @@ fn verified(h: CachedPlanSourceHandle) -> Option<CachedPlanHandle> {
 fn previous_lookup(h: CachedPlanSourceHandle) -> Option<Lookup> {
     with_cache(|pc| {
         let s = source_mut(pc, h);
-        if s.binding.is_none() || !can_probe(s) { return None; }
+        if s.binding.is_none() || s.lookup_refused || !can_probe(s) { return None; }
         let id = s.gplan?;
         let p = plan_mut(pc, id);
         if !p.is_saved || p.unnest_mode != guc_tables::backing::pgrust_gravity_unnest() {
@@ -202,14 +271,16 @@ fn try_lookup(h: CachedPlanSourceHandle, previous: Lookup) -> PgResult<Option<Ca
         let p = plan_mut(pc, trial);
         p.refcount += 1; // The caller's pin, released below on rejection.
         let shape = lookup(p, false);
-        // An inlined body's literal is read again by each plan PostgreSQL builds for these calls.
-        let same = !p.inlined_literal && shape.is_some_and(|q| q.path == previous.path && q.rows == previous.rows);
+        // Such a constant is computed again by each plan PostgreSQL builds for these calls.
+        let same = !p.own_constant && shape.is_some_and(|q| q.path == previous.path && q.rows == previous.rows);
         let cost = cached_plan_cost(p.stmt_list, false);
+        let generic = shared::Generic::of(p);
         let s = source_mut(pc, h);
         let cheap = cost >= 0.0 && cost < s.total_custom_cost;
         if !same || !cheap || !can_probe(s) || s.gplan.is_some() { return false; }
         s.gplan = Some(trial);
         s.generic_cost = cost;
+        shared::tell_generic(s, generic);
         s.num_generic_plans += 1;
         let p = plan_mut(pc, trial);
         p.refcount += 1; // The source owns the second pin.
@@ -223,6 +294,7 @@ fn try_lookup(h: CachedPlanSourceHandle, previous: Lookup) -> PgResult<Option<Ca
         // The discarded sample cannot affect the five-plan estimator.
         // The normal bound path below keeps the second key and its cost.
         ReleaseCachedPlan(trial);
+        with_source(h, |s| s.lookup_refused = true);
         Ok(None)
     }
 }
@@ -234,10 +306,14 @@ pub fn GetFunctionPlan(
     h: CachedPlanSourceHandle,
     params: ParamListHandle,
 ) -> PgResult<CachedPlanHandle> {
+    // Before the choice of a path: a source DISCARD ALL reset takes the other backends' plans again.
+    if !params.is_null() && with_source(h, |s| s.is_saved && !s.is_valid) {
+        RevalidateCachedQuery(h, QueryEnvHandle::NULL, true)?;
+    }
     if !params.is_null()
         && guc_tables::vars::plan_cache_mode.read() == guc_tables::consts::PLAN_CACHE_MODE_AUTO
         && with_source(h, |s| {
-            s.is_saved && s.is_valid && (s.num_custom_plans < 5 || s.binding.is_some())
+            s.is_saved && s.is_valid && (s.num_custom_plans < CUSTOM_PLANS || s.binding.is_some())
                 && matches!(shared::peek(s), [q] if q.commandType == CmdType::CMD_SELECT && q.canSetTag
                     && q.utilityStmt.is_none() && !q.hasModifyingCTE && !q.hasForUpdate
                     && q.rowMarks.is_nil() && !q.hasRowSecurity)
@@ -262,8 +338,7 @@ pub(super) fn matching_plan(
     h: CachedPlanSourceHandle,
     params: ParamListHandle,
 ) -> Option<CachedPlanHandle> {
-    let key = binding(params)?;
-    with_source(h, |s| s.gplan.filter(|_| s.binding.as_ref() == Some(&key)))
+    with_source(h, |s| s.gplan.filter(|_| s.binding.as_ref().is_some_and(|key| is_binding(params, key))))
 }
 
 /// For a saved read-only SELECT. Retain the same planner and executor
@@ -286,11 +361,21 @@ fn bound_plan(
     // specialization or pay to serialize values for a generic plan.
     let custom = choose_custom_plan(h, params, false);
     if !custom && with_source(h, |s| s.binding.is_none()) {
+        // Another backend's plan for these very arguments is ready too, and at least as good as the one without them.
+        if function && with_source(h, |s| s.gplan.is_none()) {
+            if let Some(key) = binding(params) {
+                RevalidateCachedQuery(h, QueryEnvHandle::NULL, true)?;
+                if let Some(plan) = shared::published_plan(h, Some(&key))? {
+                    keep_bound(h, plan, key, false);
+                    return Ok((plan, false));
+                }
+            }
+        }
         return normal_plan();
     }
-    let Some(key) = binding(params) else { return normal_plan() };
-    let matched = with_source(h, |s| s.binding.as_ref() == Some(&key));
-    if !custom && !matched {
+    let matched = with_source(h, |s| s.binding.as_ref().is_some_and(|key| is_binding(params, key)));
+    let key = if matched { None } else { binding(params) };
+    if !matched && (!custom || key.is_none()) {
         return normal_plan();
     }
     RevalidateCachedQuery(h, QueryEnvHandle::NULL, true)?;
@@ -306,29 +391,42 @@ fn bound_plan(
             }
         }
     }
+    let Some(key) = key.or_else(|| binding(params)) else { return normal_plan() };
     ReleaseGenericPlan(h);
     // A statement of a function body: another backend's plan for these very arguments.
-    let plan = match shared::published_plan(h, Some(&key))? {
-        Some(plan) => plan,
-        None => BuildCachedPlan(h, params, QueryEnvHandle::NULL)?,
+    let (plan, built) = match shared::published_plan(h, Some(&key))? {
+        Some(plan) => (plan, false),
+        None => (BuildCachedPlan(h, params, QueryEnvHandle::NULL)?, true),
     };
+    keep_bound(h, plan, key, built);
+    Ok((plan, false))
+}
+
+// The caller's pin on a plan for the arguments of `key`, and the source's own when the slot may keep it.
+fn keep_bound(h: CachedPlanSourceHandle, plan: CachedPlanHandle, key: Vec<u8>, built: bool) {
     with_cache(|pc| {
         let p = plan_mut(pc, plan);
-        // A plan holding what an inlined body's literal read from the session
-        // now is not the plan of a later call with the same arguments: it is
-        // this call's custom plan and stays out of the slot.
-        let kept = !p.inlined_literal;
+        // A plan holding a constant of its own planning is not the plan of a
+        // later call with the same arguments: it is this call's custom plan
+        // and stays out of the slot.
+        let kept = !p.own_constant;
         p.refcount += 1 + i32::from(kept); // One for the new portal and one for the source.
         p.is_saved = true;
         let cost = cached_plan_cost(p.stmt_list, true);
+        let told = built && !p.withheld;
         let src = source_mut(pc, h);
         debug_assert!(src.is_saved);
         if kept {
             src.binding = Some(key);
             src.gplan = Some(plan);
         }
-        src.total_custom_cost += cost;
-        src.num_custom_plans += 1;
+        // A copied plan cost no planning, so it says nothing for a generic one. The first counts: the lookup trial needs it.
+        if built || src.num_custom_plans == 0 {
+            src.total_custom_cost += cost;
+            src.num_custom_plans += 1;
+        }
+        if told {
+            shared::tell_custom(src, cost);
+        }
     });
-    Ok((plan, false))
 }
