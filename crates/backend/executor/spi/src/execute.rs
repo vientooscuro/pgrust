@@ -3,7 +3,7 @@ use elog::ereport;
 use snapmgr::Snapshot;
 use tcop_dest::{CreateDestReceiver, DestReceiver};
 use types_dest::CommandDest;
-use types_error::{PgResult, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_SYNTAX_ERROR, ERROR};
+use types_error::{PgError, PgResult, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_SYNTAX_ERROR, ERROR};
 use types_nodes::nodes_enums::CmdType;
 use types_nodes::plannodes::PlannedStmt;
 use types_nodes::NodeTag;
@@ -558,9 +558,13 @@ fn _SPI_execute_plan(
                     )?;
                     let tcount = if can_set_tag { options.tcount } else { 0 };
                     let mut qd_owner = pquery::QueryDescOwner(qd);
-                    let r = _SPI_pquery(qd, stmt, dest, fire_triggers, tcount)?;
+                    let mut refused = None;
+                    let mut r = _SPI_pquery(qd, stmt, dest, fire_triggers, tcount, &mut refused)?;
                     qd_owner.disarm();
                     execmain_seams::free_query_desc::call(qd);
+                    if let Some(error) = refused {
+                        r = run_replanned(psrc, cplan, error, query_string, crosscheck_snapshot.clone(), options.params, dest, fire_triggers, tcount)?;
+                    }
                     r
                 } else {
                     let context = if allow_nonatomic {
@@ -700,12 +704,52 @@ pub(crate) fn _SPI_checktuples() -> bool {
     .unwrap_or(true)
 }
 
+/// A write Gravity refused at its start (`error`) run under another plan of `psrc` (pquery `admitted_plan`).
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn run_replanned(
+    psrc: plancache::CachedPlanSourceHandle,
+    cplan: types_portal::CachedPlanHandle,
+    error: Box<PgError>,
+    query_string: &str,
+    crosscheck: Option<Snapshot>,
+    params: ParamListHandle,
+    dest: &mut DestReceiver<'_>,
+    fire_triggers: bool,
+    tcount: u64,
+) -> PgResult<i32> {
+    struct Pin(types_portal::CachedPlanHandle);
+    impl Drop for Pin {
+        fn drop(&mut self) {
+            plancache::ReleaseCachedPlan(self.0);
+        }
+    }
+    let Some(new) = pquery::admitted_plan(psrc, params, crate::current_query_env(), cplan)? else { return Err(error) };
+    let new = Pin(new);
+    let [stmt] = plancache::CachedPlanStmtList(new.0) else { return Err(error) };
+    if execmain_seams::note_cplan_for_query_desc::is_installed() {
+        execmain_seams::note_cplan_for_query_desc::call(new.0);
+    }
+    let snap = snapmgr::ActiveSnapshotSet().then(snapmgr::GetActiveSnapshot);
+    let qd = execmain_seams::create_query_desc::call(stmt, query_string, snap, crosscheck, dest.mydest(), params, crate::current_query_env(), 0)?;
+    let mut owner = pquery::QueryDescOwner(qd);
+    let mut refused = None;
+    let r = _SPI_pquery(qd, stmt, dest, fire_triggers, tcount, &mut refused)?;
+    owner.disarm();
+    execmain_seams::free_query_desc::call(qd);
+    match refused {
+        Some(_) => Err(error),
+        None => Ok(r),
+    }
+}
+
 fn _SPI_pquery(
     qd: QueryDescHandle,
     stmt: &PlannedStmt<'_>,
     dest: &mut DestReceiver<'_>,
     fire_triggers: bool,
     tcount: u64,
+    refused: &mut Option<Box<PgError>>,
 ) -> PgResult<i32> {
     let res = match stmt.commandType {
         CmdType::CMD_SELECT => {
@@ -748,7 +792,10 @@ fn _SPI_pquery(
 
     let eflags = if fire_triggers { 0 } else { EXEC_FLAG_SKIP_TRIGGERS };
     let _p8 = execmain_seams::p8ctx::spi_scope();
-    execmain_seams::executor_start::call(qd, eflags)?;
+    if let Some(error) = pquery::start_write(stmt, qd, eflags)? {
+        *refused = Some(error);
+        return Ok(res);
+    }
     execmain_seams::executor_run::call(qd, ForwardScanDirection, tcount, dest)?;
     with_current(|c| c.processed = execmain_seams::query_desc_es_processed::call(qd));
 

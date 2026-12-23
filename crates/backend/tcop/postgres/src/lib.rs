@@ -48,6 +48,7 @@ pub use simple_query::{
 
 pub fn init_seams() {
     postgres_seams::postgres_main::set(postgres_main_seam);
+    gravity_entry_seams::replan_source::set(simple_query::replan_source);
     postgres_seams::postgres_single_user_main::set(PostgresSingleUserMain);
     postgres_seams::postgres_stdio_wire_main::set(PostgresStdioWireMain);
     #[cfg(pgrust_sim)]

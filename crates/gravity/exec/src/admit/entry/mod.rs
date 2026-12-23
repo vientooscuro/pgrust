@@ -933,6 +933,12 @@ fn serving(h: QueryDescHandle, marked: bool) -> bool {
     })
 }
 
+/// A write's refusal, whatever its reason, lets the caller look for another plan (plancache `GetAdmittedPlan`).
+fn another_plan(pstmt: &PlannedStmt<'_>, e: &types_error::PgError) -> Option<gravity_entry_seams::Replan> {
+    let write = pstmt.commandType != types_nodes::nodes_enums::CmdType::CMD_SELECT || pstmt.hasModifyingCTE;
+    (write && crate::runner::refusal_of(e).is_some()).then_some(gravity_entry_seams::Replan::BindParameters)
+}
+
 /// Parameter-specific plans enter through a QueryDesc instead of the
 /// generic-plan memo. Only the first admission can suggest a replacement.
 fn start_bound(h: QueryDescHandle, eflags: i32) -> PgResult<gravity_entry_seams::BindOutcome> {
@@ -1305,12 +1311,18 @@ fn start_ours(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
             None => return Err(crate::glue::internal("gravity_entry: no backend level for the statement")),
             Some(Err(e)) => {
                 if !analyze && !plan_order && !identity && !qd.started && qd.state == State::Created {
-                    *alternative = crate::runner::alternative_for(&e);
+                    *alternative = crate::runner::alternative_for(&e).or_else(|| another_plan(pstmt, &e));
                 }
                 return Err(e);
             }
             Some(Ok(Err(_))) if counted_declines(pstmt, None) => return Ok(()),
-            Some(Ok(Err(why))) => return Err(crate::runner::refused(&why)),
+            Some(Ok(Err(why))) => {
+                let e = crate::runner::refused(&why);
+                if !analyze && !plan_order && !identity && !qd.started && qd.state == State::Created {
+                    *alternative = another_plan(pstmt, &e);
+                }
+                return Err(e);
+            }
             Some(Ok(Ok(a))) => a,
         };
         // D3865 L5: an identity admission holds its copy's context (`Admitted::ident`), filed or shelved with it; every

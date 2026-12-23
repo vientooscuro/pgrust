@@ -679,6 +679,34 @@ fn replan_eligible(p: &PlannedStmt<'_>) -> bool {
         && gravity_entry_seams::simple_refused_at_admission::is_installed()
 }
 
+/// A refused write of a simple Query message as a plan source, for pquery to plan it again (`gravity_entry_seams`).
+pub(crate) fn replan_source(text: &str, location: i32, len: i32) -> PgResult<u64> {
+    let from = location.max(0) as usize;
+    let text = match len {
+        n if n > 0 => text.get(from..from + n as usize),
+        _ => text.get(from..),
+    };
+    let text = text.ok_or_else(|| ereport(ERROR).errmsg_internal("a statement outside its message").into_error())?;
+    let scratch = ::mcx::MemoryContext::new("replan parse");
+    let list = pg_parse_query(scratch.mcx(), text)?;
+    let raw = list.first().ok_or_else(|| ereport(ERROR).errmsg_internal("no statement to plan again").into_error())?;
+    let tag = utility_seams::create_command_tag::call(raw.stmt.expect("RawStmt has a stmt"));
+    let source = plancache::CreateCachedPlan(Some(raw), text, tag)?;
+    let filled = (|| {
+        let qmcx = plancache::SourceQueryMcx(source);
+        let tree = plancache::CachedPlanRawParseTreeCopy(qmcx, source)?.expect("created with a raw tree");
+        let queries = pg_analyze_and_rewrite_fixedparams(qmcx, tree, text, &[], QueryEnvHandle::NULL)?;
+        plancache::CompleteCachedPlan(source, queries, &[], CURSOR_OPT_PARALLEL_OK, false)
+    })();
+    match filled {
+        Ok(()) => Ok(source.0),
+        Err(e) => {
+            plancache::DropCachedPlan(source);
+            Err(e)
+        }
+    }
+}
+
 /// Only an admission refusal is retryable. Try a known alternative
 /// first for a plain, plan-independent SELECT. The broader search over
 /// planner settings remains limited to a single aggregate row.
@@ -981,6 +1009,14 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
                 let served = match gravity_entry_seams::simple::call(&plantree_list[0], &mut greceiver) {
                     Err(e) if replan && gravity_entry_seams::simple_refused_at_admission::call() => {
                         replan_refused(smcx, query_string, idx, &mut greceiver, e)
+                    }
+                    // the portal's start refuses it again and plans it anew (pquery `replanned`)
+                    Err(_)
+                        if plancache::replannable_write(&plantree_list[0])
+                            && gravity_entry_seams::simple_refused_at_admission::is_installed()
+                            && gravity_entry_seams::simple_refused_at_admission::call() =>
+                    {
+                        Ok(None)
                     }
                     r => {
                         if replan {
