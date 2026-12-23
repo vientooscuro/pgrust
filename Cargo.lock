@@ -11448,6 +11448,7 @@ dependencies = [
 name = "lwlock"
 version = "0.0.0"
 dependencies = [
+ "elog",
  "init_small",
  "lmgr_proc_seams",
  "s_lock_seams",
@@ -20204,6 +20205,7 @@ dependencies = [
  "lmgr",
  "lock_seams",
  "lsyscache",
+ "lwlock",
  "mcx",
  "nbtree",
  "pg_prng",

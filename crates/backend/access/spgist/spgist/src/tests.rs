@@ -348,6 +348,46 @@ fn add_leaf_tuple_wal_failure_escapes_inside_the_critical_section() {
     );
 }
 
+// The same failure through the index AM boundary (indexam runs every call in
+// LWLockScoped): a PANIC there, before the caller's cleanup, which would wait
+// on the leaf the failed insert left locked.
+#[test]
+fn add_leaf_tuple_wal_failure_is_a_panic_before_the_cleanup() {
+    let _serial = lock();
+    install();
+    let buffer = push_page();
+    init_leaf_buffer(buffer);
+    let ctx = MemoryContext::new("t");
+    let mcx = ctx.mcx();
+    let index = index_rel(mcx);
+    let mut state = spg_state(mcx);
+    let mut leaf = leaf_tuple(ItemPointerData::new(10, 1));
+    let mut current = SPPageDesc { blkno: 4, buffer, offnum: InvalidOffsetNumber, node: 0 };
+    let parent = SPPageDesc {
+        blkno: InvalidBlockNumber,
+        buffer: InvalidBuffer,
+        offnum: InvalidOffsetNumber,
+        node: 0,
+    };
+
+    init_small::globals::SetCritSectionCount(0);
+    set_wal_fail(true);
+    let mut cleaned_up = false;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let inserted = lwlock::LWLockScoped(|| {
+            addLeafTuple(&index, &mut state, &mut leaf, &mut current, &parent, false, false)
+        });
+        cleaned_up = true;
+        inserted.map(|_| ())
+    }));
+    let count = take_crit_section_count();
+    assert!(unwound
+        .expect_err("an error inside the critical section must be a PANIC")
+        .is::<::types_error::PanicExitThread>());
+    assert!(!cleaned_up);
+    assert!(count > 0, "the section was closed before the PANIC");
+}
+
 // The Ok path leaves the section balanced (spgdoinsert.c:319 END_CRIT_SECTION)
 // and the leaf tuple on the page.
 #[test]
