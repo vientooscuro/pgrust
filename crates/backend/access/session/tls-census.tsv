@@ -1006,6 +1006,7 @@ backend/utils/cache/inval/src/tests.rs	NEST_LEVEL	non-session
 backend/utils/cache/inval/src/tests.rs	PENDING	non-session
 backend/utils/cache/inval/src/tests.rs	REENTERED	non-session
 backend/utils/cache/inval/src/tests.rs	SENT	non-session
+backend/utils/cache/inval/src/tests.rs	UNANNOUNCED	non-session
 backend/utils/cache/l2cache/src/lib.rs	CAT_VIEW	non-session
 backend/utils/cache/l2cache/src/lib.rs	REL_VIEW	non-session
 backend/utils/cache/l2cache/src/lib.rs	VIEW_INIT	non-session
@@ -1037,6 +1038,8 @@ backend/utils/cache/plancache/src/tests.rs	POST_REWRITE_CALLS	non-session
 backend/utils/cache/plancache/src/tests.rs	REANALYZE_CALLS	non-session
 backend/utils/cache/plancache/src/tests.rs	REWRITE_LOCK_CALLS	non-session
 backend/utils/cache/plancache/src/tests.rs	USAGE_TITLES	non-session
+backend/utils/cache/plancache/src/tests.rs	MESSAGE_PENDING	non-session
+backend/utils/cache/plancache/src/tests.rs	PLANNER_INLINES_ROW	non-session
 backend/utils/cache/relcache/src/l2core.rs	TD_CLEANUP_ARMED	non-session
 backend/utils/cache/relcache/src/l2core.rs	TD_MIRRORS	non-session
 backend/utils/cache/relcache/src/l2core.rs	TD_NEXT_PRUNE	non-session
