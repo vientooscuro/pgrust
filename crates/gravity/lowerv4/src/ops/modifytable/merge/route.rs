@@ -178,7 +178,8 @@ pub(crate) fn union_targets<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) ->
         (Some(b), _) => b,
         // (a MERGE whose source is a breaker's rows, a sorted DISTINCT ON's, or an UPDATE's or DELETE's that reads a RIGHT
         // drain, probes the hashed union with them)
-        (None, Source::Breaker { .. }) if reads(k) || !copied() && (if w.merge.is_some() { hashed_union(gx, k).is_none() } else { !drained(gx, k) || joined_union(gx, k, w).is_none() }) => k,
+        // (a settled union of the source's own relations heads it too)
+        (None, Source::Breaker { .. }) if reads(k) && (w.merge.is_some() || crate::rerun::union_arms::target_feeds(gx, k, w).is_some()) || !reads(k) && !copied() && (if w.merge.is_some() { hashed_union(gx, k).is_none() } else { !drained(gx, k) || joined_union(gx, k, w).is_none() }) => k,
         _ => hashed_union(gx, k).or_else(|| joined_union(gx, k, w))?,
     };
     crate::rerun::union_arms::target_feeds(gx, k, w)
@@ -228,9 +229,13 @@ fn joined_union(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Option<usize> {
     let ps = gx.pipelines();
     let pre = || ps[k].ops.iter().take_while(|o| !matches!(o, Op::Write(_)));
     let fed = drained(gx, k);
-    let plain = |o: &Op<'_>| crate::graph::is_arm(o) || crate::ops::modifytable::update_built::left_built(gx, k, w, o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Join(JoinDesc::Probe { .. })) && (!matches!(o, Op::Join(_)) || crate::rerun::epq::marks::write_joins(o));
+    let headed = ps[k].ops.first().is_some_and(|o| crate::graph::step_kind(o) == KindId::SrcAppend && !crate::graph::is_arm(o));
+    let plain = |o: &Op<'_>| crate::ops::modifytable::update_built::left_built(gx, k, w, o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Join(JoinDesc::Probe { .. })) && (!matches!(o, Op::Join(_)) || crate::rerun::epq::marks::write_joins(o));
     let under = if fed { crate::ops::hashjoin::drain::lower::outer_fed(gx, k, w).filter(|_| gx.drains_placed()) } else { None };
-    if !pre().skip(usize::from(fed)).all(plain) || fed && under.is_none() {
+    if headed && !crate::ops::modifytable::merge::admit::reference_union(gx, k, w) {
+        return None;
+    }
+    if !pre().skip(usize::from(fed || headed)).all(plain) || fed && under.is_none() {
         return None;
     }
     let build = |slot: u8| {

@@ -610,7 +610,8 @@ fn fed_right(gx: &Gx<'_, '_>, k: usize, w: &gravity_decompose::ops::shared::modi
 }
 
 /// The build pipeline of the RIGHT or RIGHT ANTI drain pipeline `k` reads, its Drain op first, when a recheck can rerun
-/// both sides as `fed_right`'s (`right_built`): the build a REFERENCE-marked relation's heap scan under filters, gates,
+/// both sides as `fed_right`'s (`right_built`): the build a REFERENCE-marked relation's heap scan
+/// (or its children's settled union, merge/admit.rs `reference_union`) under filters, gates,
 /// projections and INNER probes, the probe another's scan or a partitioned or inherited relation's streamed arms
 /// (`probed_by_arms`). What the INNER probes read is marks.rs's to check, as a write's other hash joins'.
 pub(crate) fn outer_fed(gx: &Gx<'_, '_>, k: usize, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>) -> Option<usize> {
@@ -631,10 +632,12 @@ pub(crate) fn outer_fed(gx: &Gx<'_, '_>, k: usize, w: &gravity_decompose::ops::s
     let (b, q) = (gx.life_of(k, slot)?.0 as usize, gx.life_of(k, *matches)?.0 as usize);
     let (pb, pq) = (&gx.pipelines()[b], &gx.pipelines()[q]);
     let (last, before) = pb.ops.split_last()?;
-    let built = matches!(last, Op::Join(JoinDesc::Build { .. })) && before.iter().all(|o| quiet(o) || inner(o)) && gx.end_kind(b) == EndKind::Breaker(BreakerKind::HashBuild);
+    // the build's source: such a scan, or a partitioned or inherited relation's settled children, its Union op first
+    let union = crate::ops::modifytable::merge::admit::reference_union(gx, b, w);
+    let built = matches!(last, Op::Join(JoinDesc::Build { .. })) && before.iter().skip(usize::from(union)).all(|o| quiet(o) || inner(o)) && gx.end_kind(b) == EndKind::Breaker(BreakerKind::HashBuild);
     let lone = || pq.ops.split_last().is_some_and(|(l, before)| matches!(l, Op::Join(JoinDesc::Probe { jointype, catalog: false, .. }) if jointype == jt) && before.iter().all(quiet)) && marked(&pq.source);
     let arms = || gx.probed_by_arms(q, *jt) && gx.drained_arms(q).is_some_and(|(f, l)| (f..=l).all(|a| marked(&gx.pipelines()[a].source)));
-    (built && marked(&pb.source) && (lone() || arms())).then_some(b)
+    (built && (union || marked(&pb.source)) && (lone() || arms())).then_some(b)
 }
 
 /// D3738 (spool_admit.rs `free_write`'s L5 SEMI-PROBE-DRAIN): the probe pipeline of write pipeline `q`'s RIGHT SEMI
