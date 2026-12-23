@@ -341,6 +341,8 @@ pub struct SiteDesc {
     /// graph never shares this site's recipe. `None`: a sequential scan's counts. D3581: on the bitmap morsel form of an
     /// order-free Index Scan (closure.rs `index_morsel`), the index its heap fetches count on (`idx_tup_fetch`).
     pub walk: Option<(u32, bool)>,
+    /// The pipeline whose nest step a worker probes this site from (`SiteKind::IndexSource { worker }`); -1: none.
+    pub probed_by: i16,
     /// D3585: a heap range over a relation set (`pgrust.gravity_relset`): the twin partition scans of one Append read as
     /// one site, `set[0]` the site's `relation`, every relation of the same physical layout and read by the same clauses;
     /// the claims tile the relations' blocks in this order, a claim never crossing a relation (exec runner plan.rs
@@ -407,7 +409,7 @@ impl core::fmt::Debug for MergeAttnos {
 /// The derived form's clone, by hand: each list clones (in its own arena), every other field is a copy.
 impl Clone for SiteDesc {
     fn clone(&self) -> SiteDesc {
-        let SiteDesc { kind, relation, index, key_attnos, param_slots, out_attnos, lanes, driving_lanes, zone, zone_any, zone_any_ends, filter_lanes, answer_lanes, sparse_dicts, dict_renders, head_prefault, raw_pages, rows_via_am, entries, entries_filtered, entries_nulls, entries_desc, tables, table_bytes, shreds, walk, set, set_prune, merge } = self;
+        let SiteDesc { kind, relation, index, key_attnos, param_slots, out_attnos, lanes, driving_lanes, zone, zone_any, zone_any_ends, filter_lanes, answer_lanes, sparse_dicts, dict_renders, head_prefault, raw_pages, rows_via_am, entries, entries_filtered, entries_nulls, entries_desc, tables, table_bytes, shreds, walk, probed_by, set, set_prune, merge } = self;
         SiteDesc {
             kind: *kind,
             relation: *relation,
@@ -435,6 +437,7 @@ impl Clone for SiteDesc {
             table_bytes: table_bytes.clone(),
             shreds: shreds.clone(),
             walk: *walk,
+            probed_by: *probed_by,
             set: set.clone(),
             set_prune: *set_prune,
             merge: *merge,
@@ -448,7 +451,7 @@ impl Clone for SiteDesc {
 /// field added to the descriptor is a compile error here until it is printed and hashed; `rows_via_am` only when set).
 impl core::fmt::Debug for SiteDesc {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let SiteDesc { kind, relation, index, key_attnos, param_slots, out_attnos, lanes, driving_lanes, zone, zone_any, zone_any_ends, filter_lanes, answer_lanes, sparse_dicts, dict_renders, head_prefault, raw_pages, rows_via_am, entries, entries_filtered, entries_nulls, entries_desc, tables, table_bytes, shreds, walk, set, set_prune, merge } = self;
+        let SiteDesc { kind, relation, index, key_attnos, param_slots, out_attnos, lanes, driving_lanes, zone, zone_any, zone_any_ends, filter_lanes, answer_lanes, sparse_dicts, dict_renders, head_prefault, raw_pages, rows_via_am, entries, entries_filtered, entries_nulls, entries_desc, tables, table_bytes, shreds, walk, probed_by, set, set_prune, merge } = self;
         let mut d = f.debug_struct("SiteDesc");
         d
             .field("kind", kind)
@@ -488,16 +491,22 @@ impl core::fmt::Debug for SiteDesc {
         if !merge.is_empty() {
             d.field("merge", merge);
         }
+        if *probed_by >= 0 {
+            d.field("probed_by", probed_by);
+        }
         d.finish()
     }
 }
 
 impl core::hash::Hash for SiteDesc {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        let SiteDesc { kind, relation, index, key_attnos, param_slots, out_attnos, lanes, driving_lanes, zone, zone_any, zone_any_ends, filter_lanes, answer_lanes, sparse_dicts, dict_renders, head_prefault, raw_pages, rows_via_am, entries, entries_filtered, entries_nulls, entries_desc, tables, table_bytes, shreds, walk, set, set_prune, merge } = self;
+        let SiteDesc { kind, relation, index, key_attnos, param_slots, out_attnos, lanes, driving_lanes, zone, zone_any, zone_any_ends, filter_lanes, answer_lanes, sparse_dicts, dict_renders, head_prefault, raw_pages, rows_via_am, entries, entries_filtered, entries_nulls, entries_desc, tables, table_bytes, shreds, walk, probed_by, set, set_prune, merge } = self;
         kind.hash(state);
         relation.hash(state);
         index.hash(state);
+        if *probed_by >= 0 {
+            probed_by.hash(state);
+        }
         key_attnos.hash(state);
         param_slots.hash(state);
         out_attnos.hash(state);
@@ -551,12 +560,12 @@ impl SiteDesc {
     pub const ENTRIES_EVERY: u8 = u8::MAX;
 
     pub const fn none_in(a: ArenaRef) -> SiteDesc {
-        SiteDesc { kind: SiteKind::None, relation: 0, index: 0, key_attnos: ArenaVec::new_in(a), param_slots: ArenaVec::new_in(a), out_attnos: ArenaVec::new_in(a), lanes: ArenaVec::new_in(a), driving_lanes: LaneSet::new_in(a), zone: ArenaVec::new_in(a), zone_any: ArenaVec::new_in(a), zone_any_ends: ArenaVec::new_in(a), filter_lanes: LaneSet::new_in(a), answer_lanes: LaneSet::new_in(a), sparse_dicts: false, dict_renders: 0, head_prefault: false, raw_pages: false, rows_via_am: false, entries: None, entries_filtered: false, entries_nulls: false, entries_desc: false, tables: ArenaVec::new_in(a), table_bytes: ArenaVec::new_in(a), shreds: ArenaVec::new_in(a), walk: None, set: ArenaVec::new_in(a), set_prune: None, merge: MergeAttnos::NONE }
+        SiteDesc { kind: SiteKind::None, relation: 0, index: 0, probed_by: -1, key_attnos: ArenaVec::new_in(a), param_slots: ArenaVec::new_in(a), out_attnos: ArenaVec::new_in(a), lanes: ArenaVec::new_in(a), driving_lanes: LaneSet::new_in(a), zone: ArenaVec::new_in(a), zone_any: ArenaVec::new_in(a), zone_any_ends: ArenaVec::new_in(a), filter_lanes: LaneSet::new_in(a), answer_lanes: LaneSet::new_in(a), sparse_dicts: false, dict_renders: 0, head_prefault: false, raw_pages: false, rows_via_am: false, entries: None, entries_filtered: false, entries_nulls: false, entries_desc: false, tables: ArenaVec::new_in(a), table_bytes: ArenaVec::new_in(a), shreds: ArenaVec::new_in(a), walk: None, set: ArenaVec::new_in(a), set_prune: None, merge: MergeAttnos::NONE }
     }
 
     /// The descriptor with its lists in arena `a` (the program's, at build).
     pub fn copy_in(&self, a: ArenaRef) -> SiteDesc {
-        SiteDesc { kind: self.kind, relation: self.relation, index: self.index, key_attnos: copy_vec(&self.key_attnos, a), param_slots: copy_vec(&self.param_slots, a), out_attnos: copy_vec(&self.out_attnos, a), lanes: copy_vec(&self.lanes, a), driving_lanes: self.driving_lanes.copy_in(a), zone: copy_vec(&self.zone, a), zone_any: copy_vec(&self.zone_any, a), zone_any_ends: copy_vec(&self.zone_any_ends, a), filter_lanes: self.filter_lanes.copy_in(a), answer_lanes: self.answer_lanes.copy_in(a), sparse_dicts: self.sparse_dicts, dict_renders: self.dict_renders, head_prefault: self.head_prefault, raw_pages: self.raw_pages, rows_via_am: self.rows_via_am, entries: self.entries, entries_filtered: self.entries_filtered, entries_nulls: self.entries_nulls, entries_desc: self.entries_desc, tables: copy_vec(&self.tables, a), table_bytes: copy_vec(&self.table_bytes, a), shreds: copy_vec(&self.shreds, a), walk: self.walk, set: copy_vec(&self.set, a), set_prune: self.set_prune, merge: self.merge }
+        SiteDesc { kind: self.kind, relation: self.relation, index: self.index, key_attnos: copy_vec(&self.key_attnos, a), param_slots: copy_vec(&self.param_slots, a), out_attnos: copy_vec(&self.out_attnos, a), lanes: copy_vec(&self.lanes, a), driving_lanes: self.driving_lanes.copy_in(a), zone: copy_vec(&self.zone, a), zone_any: copy_vec(&self.zone_any, a), zone_any_ends: copy_vec(&self.zone_any_ends, a), filter_lanes: self.filter_lanes.copy_in(a), answer_lanes: self.answer_lanes.copy_in(a), sparse_dicts: self.sparse_dicts, dict_renders: self.dict_renders, head_prefault: self.head_prefault, raw_pages: self.raw_pages, rows_via_am: self.rows_via_am, entries: self.entries, entries_filtered: self.entries_filtered, entries_nulls: self.entries_nulls, entries_desc: self.entries_desc, tables: copy_vec(&self.tables, a), table_bytes: copy_vec(&self.table_bytes, a), shreds: copy_vec(&self.shreds, a), walk: self.walk, probed_by: self.probed_by, set: copy_vec(&self.set, a), set_prune: self.set_prune, merge: self.merge }
     }
 
     pub fn arena_bytes(&self) -> usize {
@@ -843,7 +852,7 @@ impl SiteDesc {
 
     pub const fn write(relation: u32, natts: u16) -> SiteDesc {
         let a = ArenaRef::EMPTY;
-        SiteDesc { kind: SiteKind::Write { natts }, relation, index: 0, key_attnos: ArenaVec::new_in(a), param_slots: ArenaVec::new_in(a), out_attnos: ArenaVec::new_in(a), lanes: ArenaVec::new_in(a), driving_lanes: LaneSet::new_in(a), zone: ArenaVec::new_in(a), zone_any: ArenaVec::new_in(a), zone_any_ends: ArenaVec::new_in(a), filter_lanes: LaneSet::new_in(a), answer_lanes: LaneSet::new_in(a), sparse_dicts: false, dict_renders: 0, head_prefault: false, raw_pages: false, rows_via_am: false, entries: None, entries_filtered: false, entries_nulls: false, entries_desc: false, tables: ArenaVec::new_in(a), table_bytes: ArenaVec::new_in(a), shreds: ArenaVec::new_in(a), walk: None, set: ArenaVec::new_in(a), set_prune: None, merge: MergeAttnos::NONE }
+        SiteDesc { kind: SiteKind::Write { natts }, relation, index: 0, probed_by: -1, key_attnos: ArenaVec::new_in(a), param_slots: ArenaVec::new_in(a), out_attnos: ArenaVec::new_in(a), lanes: ArenaVec::new_in(a), driving_lanes: LaneSet::new_in(a), zone: ArenaVec::new_in(a), zone_any: ArenaVec::new_in(a), zone_any_ends: ArenaVec::new_in(a), filter_lanes: LaneSet::new_in(a), answer_lanes: LaneSet::new_in(a), sparse_dicts: false, dict_renders: 0, head_prefault: false, raw_pages: false, rows_via_am: false, entries: None, entries_filtered: false, entries_nulls: false, entries_desc: false, tables: ArenaVec::new_in(a), table_bytes: ArenaVec::new_in(a), shreds: ArenaVec::new_in(a), walk: None, set: ArenaVec::new_in(a), set_prune: None, merge: MergeAttnos::NONE }
     }
 
     pub fn words(a: ArenaRef, n: u16) -> SiteDesc {

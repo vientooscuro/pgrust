@@ -56,6 +56,7 @@ pub(super) fn mark(px: &mut Px<'_, '_>, k: usize, j: usize, inner: &Inner<'_>, l
     }
     let SiteKind::IndexSource { nkeys, natts, leaves: false, ranges: false, .. } = px.sites[s].kind else { return false };
     px.sites[s].kind = SiteKind::IndexSource { nkeys, natts, worker: true, leaves: false, ranges: false };
+    px.sites[s].probed_by = k as i16;
     if inner.memoized() {
         fires::fire("nest.probe.memo"); // D3014 M2: a widened nest whose inner keeps its Memoize
     }

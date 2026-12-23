@@ -252,18 +252,29 @@ fn serializable_serial(a: &Admitted) -> bool {
     xact::IsolationIsSerializable() && (0..a.program.sites.len()).any(|i| a.registry.granule_recipe(i).is_some() || a.registry.fetch_recipe(i).is_some())
 }
 
-/// Whether a SERIALIZABLE statement may lock whole what its workers probe: a serial probe locks the leaves and rows it
-/// reads one by one, so a writer elsewhere in the table conflicts only with the wide form. It may where PostgreSQL would
-/// end with the relation's lock too: a scan of this statement takes it, or more rows probe than it locks one by one.
-fn probes_locked(a: &Admitted, widths: &[u16]) -> bool {
+/// A SERIALIZABLE statement's wide pipelines whose workers would probe a site stay on the leader where that would cost a
+/// writer conflicts PostgreSQL's plan does not: the wide form locks the probed index and its heap whole, a serial probe
+/// the leaves and rows it reads. They run wide where PostgreSQL would end with the relation's lock too: a scan of this
+/// statement takes it, or more rows probe than it locks one by one.
+fn keep_probes_fine(a: &Admitted, widths: &mut [u16]) {
     if !xact::IsolationIsSerializable() {
-        return true;
+        return;
     }
+    let limit = gravity_hosts::ops::scan::index_probe::locks_before_relation();
     let sites = || 0..a.program.sites.len();
     let scanned = |heap| sites().filter_map(|i| a.registry.range_recipe(i)).any(|r| r.set.as_deref().map_or(r.heap == heap, |s| s.contains(&heap)));
-    let outer = a.program.pipelines.iter().zip(widths).filter(|(_, &w)| w >= 2).map(|(p, _)| p.predicted_rows).max().unwrap_or(0);
-    outer > gravity_hosts::ops::scan::index_probe::locks_before_relation()
-        || sites().filter(|&i| a.program.sites[i].worker_probe()).all(|i| a.registry.worker_probe(i).is_some_and(|p| scanned(p.range.heap)))
+    for (i, k) in sites().filter_map(|i| probed_wide(&a.program.sites[i], widths).map(|k| (i, k))).collect::<Vec<_>>() { // alloc: Exec
+        if a.program.pipelines[k].predicted_rows <= limit && !a.registry.worker_probe(i).is_some_and(|p| scanned(p.range.heap)) {
+            widths[k] = 0;
+            fires::fire("nest.probe.fine"); // shapecheck fire signal: a serializable nest kept on the leader for its fine predicate locks
+        }
+    }
+}
+
+/// The wide pipeline whose workers probe site `d`: none when the leader alone runs the nest, on its own index source.
+fn probed_wide(d: &gravity_program::SiteDesc, widths: &[u16]) -> Option<usize> {
+    let k = usize::try_from(d.probed_by).ok().filter(|_| d.worker_probe())?;
+    widths.get(k).is_some_and(|&w| w >= 2).then_some(k)
 }
 
 /// D3014O: every site a worker probes (`SiteDesc::worker_probe`) reads this execution's frozen image of its index, captured
@@ -272,10 +283,11 @@ fn probes_locked(a: &Admitted, widths: &[u16]) -> bool {
 /// one does not hold (not imageable, a function not pool-hosted, or a recipe without its worker form): P3,
 /// the execution runs its pipelines on the leader, whose own index source serves the site, so no worker meets a probe
 /// without its image. The count filed is `filed`.
-fn capture_probes(mcx: Mcx<'_>, a: &Admitted, snap: &SnapshotData<'static>, resolved: &mut granule_source::Resolved, filed: &mut u32) -> PgResult<bool> {
+fn capture_probes(mcx: Mcx<'_>, a: &Admitted, snap: &SnapshotData<'static>, widths: &[u16], resolved: &mut granule_source::Resolved, filed: &mut u32) -> PgResult<bool> {
     let mut held = true;
     for (site, d) in a.program.sites.iter().enumerate() {
-        if !d.worker_probe() {
+        // under SERIALIZABLE the capture locks the index whole: only for a pipeline that runs wide
+        if !d.worker_probe() || xact::IsolationIsSerializable() && probed_wide(d, widths).is_none() {
             continue;
         }
         // the worker's heap read publishes the attribute lanes and a last RowId lane (hosts index_probe.rs)
@@ -732,11 +744,14 @@ impl RunnerPlan {
         let mut filed = 0u32;
         // Even a wide grant may have only leader runs after nesting and claim sizing.
         // The protocols below can narrow those widths but cannot start a new section.
+        if width >= 2 {
+            keep_probes_fine(a, &mut widths);
+        }
         let may_run_workers = width >= 2 && has_section(&program, &widths);
         if may_run_workers && serializable_serial(a) {
             widths.iter_mut().for_each(|w| *w = 0);
             fires::fire("exec.serializable.serial"); // shapecheck fire signal: a serializable statement kept on the leader for a columnar site
-        } else if may_run_workers && (!probes_locked(a, &widths) || !capture_probes(mcx, a, snap, &mut resolved, &mut filed)?) {
+        } else if may_run_workers && !capture_probes(mcx, a, snap, &widths, &mut resolved, &mut filed)? {
             widths.iter_mut().for_each(|w| *w = 0);
             fires::fire("nest.probe.serial");
         } else if filed > 0 {

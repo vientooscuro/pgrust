@@ -26,6 +26,12 @@ fn a_nest_inner_btree_probe_under_an_order_free_end_is_marked() {
     let sites = index_sites("tpch-003.plan");
     assert!(!sites.is_empty(), "tpch-003 has an index site");
     assert!(sites.iter().all(|s| s.1), "tpch-003's nest inner probe is a worker probe: {sites:?}");
+    // the exec weighs and captures a probe by the pipeline whose workers make it
+    let l = common::lower_fixture(&text("tpch-003.plan")).expect("decomposes").expect("lowers");
+    for d in l.descs.sites.iter().filter(|d| d.worker_probe()) {
+        let k = usize::try_from(d.probed_by).expect("a probed site names its pipeline");
+        assert!(l.descs.pipelines[k].is_eligible(), "pipeline {k} probes site {} on workers", d.index);
+    }
 }
 
 /// bench-018: a range over the primary key read by an index scan that drives its pipeline (no nest): never marked.
