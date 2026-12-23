@@ -2184,6 +2184,52 @@ fn an_adopted_source_has_no_arena_until_it_leaves_its_entry() {
     DropCachedPlan(h3);
 }
 
+/// Each reason a source has to stop reading its entry goes through `materialize`: the entry is let go, and the statement
+/// answers from what the source has of its own.
+#[test]
+fn every_reason_to_leave_the_entry_lets_it_go() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let zero = || datum::Datum::from_oid(types_core::InvalidOid);
+    let run = |h, key| {
+        let (plan, _) = bound(h, key);
+        ReleaseCachedPlan(plan);
+    };
+    type Reason<'r> = (&'r str, bool, &'r dyn Fn(CachedPlanSourceHandle));
+    let reasons: [Reason<'_>; 7] = [
+        ("its relation changed", false, &|h| { PlanCacheRelCallback(zero(), TEST_RELID); run(h, 7) }),
+        ("every relation may have", false, &|h| { PlanCacheRelCallback(zero(), types_core::InvalidOid); run(h, 7) }),
+        ("a catalog row all statements watch changed", false, &|h| { PlanCacheSysCallback(zero(), 0, 0); run(h, 7) }),
+        ("the plan cache was reset", false, &|h| { ResetPlanCache(); run(h, 7) }),
+        ("the entry is out of date, no callback run", false, &|h| {
+            l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+            assert!(CachedPlanQueryList(h).unwrap().is_empty());
+            run(h, 7)
+        }),
+        ("another binding is planned", true, &|h| run(h, 9)),
+        ("its raw tree is read", true, &|h| assert!(CachedPlanRawParseTree(h).unwrap().is_some())),
+    ];
+    for (i, (why, own_copy, leave)) in reasons.into_iter().enumerate() {
+        let sql = format!("SELECT shared leaves {i}");
+        l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+        let (h, plan, found) = published(&store, &sql);
+        let keep = found[0].clone();
+        let taker = adopt_saved(&found);
+        drop(found);
+        let refs = entry_plan(&keep).1;
+        leave(taker);
+        assert_eq!(entry_plan(&keep).1, refs - 1, "{why}");
+        assert!(with_source(taker, |s| {
+            s.lazy.is_none() && s.is_valid && s.raw_parse_tree.is_some() && !s.source_ctx.is_null() && !s.query_ctx.is_null()
+                && s.query_list.len() == 1 && (s.relation_oids == [TEST_RELID]) == own_copy
+        }), "{why}");
+        assert_eq!(CachedPlanQueryString(taker), sql, "{why}");
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+        DropCachedPlan(taker);
+    }
+}
+
 /// An entry a session reads is counted, stays in a store past its budget, and once a catalog change takes it out counts
 /// as outlived until its last reader is done.
 #[test]
