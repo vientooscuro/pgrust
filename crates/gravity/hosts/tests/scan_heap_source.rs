@@ -571,3 +571,41 @@ fn a_serializable_scan_without_its_relation_is_refused_on_its_own_thread() {
     src.unbind();
     quiesced();
 }
+
+/// A worker slot's source for a site its execution never probes binds without the heap's predicate lock: the lock would
+/// cost writers conflicts for rows nobody read. One that may read takes it.
+#[test]
+fn a_source_that_cannot_read_takes_no_predicate_lock() {
+    use gravity_hosts::ops::scan::heap_source::SampleFilter;
+    struct Probe(bool);
+    impl SampleFilter for Probe {
+        fn start(&mut self, _keys: &[u64], _keys_null: &[u8]) -> types_error::PgResult<()> {
+            Ok(())
+        }
+        fn next_block(&mut self, _nblocks: types_core::BlockNumber) -> types_error::PgResult<Option<types_core::BlockNumber>> {
+            Ok(None)
+        }
+        fn keep(&mut self, _blk: types_core::BlockNumber, _maxoff: u16, vis: &mut [u16]) -> usize {
+            vis.len()
+        }
+        fn reads(&self) -> bool {
+            self.0
+        }
+    }
+    let _g = serial();
+    install();
+    reset_fixture();
+    let ctx: &'static MemoryContext = Box::leak(Box::new(MemoryContext::new("heap-source-unread")));
+    let mcx = ctx.mcx();
+    load_rows(mcx, &[1, 2, 3]);
+    let snap = static_mvcc_snapshot();
+    for reads in [false, true] {
+        *ON_PREDICATE_LOCK.lock().unwrap() = Some(Box::new(|_| ()));
+        let mut src = HeapRangeSource::with_sample(recipe(mcx), Probe(reads));
+        src.bind(&binding_ref(&snap)).unwrap();
+        src.unbind();
+        let locked = ON_PREDICATE_LOCK.lock().unwrap().take().is_none();
+        assert_eq!(locked, reads);
+    }
+    quiesced();
+}

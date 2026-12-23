@@ -360,6 +360,10 @@ pub trait SampleFilter {
     fn bind(&mut self, _b: &BindingRef<'_>) -> PgResult<()> {
         Ok(())
     }
+    /// Whether this bind's source may read a page (asked after `bind`): one that cannot takes no predicate lock.
+    fn reads(&self) -> bool {
+        true
+    }
     /// The source's unbind (the bind thread): a filter's own counts land here.
     fn unbind(&mut self) {}
     /// CONVERT wave 2: the owner the source's bytes are charged to, named at each window (`HeldCharge::owner_of`): a
@@ -805,7 +809,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         // the leader's registered snapshot, alive from bind to unbind (`snapshot_ptr`); null on a claimless bind;
         // read before the relation is sized (`predicate_lock`)
         let ssi = match raw::snapshot_opt(snapshot) {
-            Some(s) if predicate_seams::check_for_serializable_conflict_out_needed::is_installed() => serializable_read(&heap, s),
+            Some(s) if predicate_seams::check_for_serializable_conflict_out_needed::is_installed() && self.sample.reads() => serializable_read(&heap, s),
             _ => Ok(false),
         };
         self.ssi = match ssi {

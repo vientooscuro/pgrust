@@ -201,6 +201,12 @@ impl SampleFilter for ProbeFilter {
         self.pages.keep_page(page, vis)
     }
 
+    /// A worker slot binds every site a worker might probe; one this execution filed no image for has no probe to run
+    /// (`view` refuses), so its heap keeps the locks of the leader's own index source.
+    fn reads(&self) -> bool {
+        self.filed.is_some()
+    }
+
     /// The execution's image from its `Resolved` (the binding's): the one its leader captured for this registry entry,
     /// never a recipe's (another statement's or session's, D3117).
     fn bind(&mut self, b: &gravity_driver::BindingRef<'_>) -> PgResult<()> {
