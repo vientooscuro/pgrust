@@ -82,7 +82,7 @@ pub struct IndexImage {
     pub(crate) skip: Vec<((Oid, Oid), Option<SkipSupportData>)>,
     /// The capturing transaction holds a predicate lock on the whole index
     /// (`capture_locked`), so a scan of the image needs none of its own.
-    pub(crate) predicate_locked: bool,
+    pub(crate) locked_whole: bool,
 }
 
 const _: fn() = || {
@@ -103,7 +103,7 @@ impl IndexImage {
         if ::predicate_seams::predicate_lock_relation::is_installed() {
             ::predicate_seams::predicate_lock_relation::call(rel, snapshot)?;
         }
-        Ok(IndexImage::capture(rel)?.map(|img| IndexImage { predicate_locked: true, ..img }))
+        Ok(IndexImage::capture(rel)?.map(|img| IndexImage { locked_whole: true, ..img }))
     }
 
     /// Freezes `rel`. `Ok(None)`: not imageable (not a btree index, an index
@@ -212,7 +212,7 @@ impl IndexImage {
         }
 
         Ok(Some(IndexImage {
-            predicate_locked: false,
+            locked_whole: false,
             oid: rel.rd_id,
             name: rel.name().to_owned(),
             indnatts: natts,

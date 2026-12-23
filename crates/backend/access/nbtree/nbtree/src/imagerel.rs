@@ -253,8 +253,8 @@ impl BtReadRel for ImageRel<'_, '_> {
         self.read_buffer(blkno)
     }
 
-    fn predicate_locked(&self) -> bool {
-        self.img.predicate_locked
+    fn locked_whole(&self) -> bool {
+        self.img.locked_whole
     }
 
     fn predicate_lock_page(&self, _blkno: BlockNumber, _snapshot: &SnapshotData<'_>) -> PgResult<()> {
@@ -357,7 +357,7 @@ impl BtReadRel for ImageRel<'_, '_> {
 fn serializable_refusal(img: &IndexImage) -> PgResult<()> {
     let active = ::predicate_seams::serializable_read_active::is_installed()
         && ::predicate_seams::serializable_read_active::call();
-    if !img.predicate_locked && (active || ::xact::IsolationIsSerializable()) {
+    if !img.locked_whole && (active || ::xact::IsolationIsSerializable()) {
         return Err(image_error(
             img,
             "index image: scan under SERIALIZABLE isolation without the index's predicate lock",

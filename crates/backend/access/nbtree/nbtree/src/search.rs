@@ -1044,7 +1044,7 @@ fn bt_seek<R: BtReadRel + ?Sized>(
 
     if leaf.is_none() {
         debug_assert!(!ctx.so.needPrimScan);
-        if xact::IsolationIsSerializable() && !rel.predicate_locked() {
+        if xact::IsolationIsSerializable() && !rel.locked_whole() {
             let snap = ctx.snapshot.expect("serializable scan has a snapshot");
             rel.predicate_lock_relation(snap)?;
             leaf = bt_search(rel, inskey, &mut ctx.frame)?;
@@ -2020,7 +2020,7 @@ fn bt_endpoint<R: BtReadRel + ?Sized>(
         // upstream d560e730e813 (18.5): Fix another empty nbtree index SSI race.
         // Empty index: lock the whole relation, the way bt_first does at the
         // same point, and look again for a key that landed meanwhile.
-        if xact::IsolationIsSerializable() && !rel.predicate_locked() {
+        if xact::IsolationIsSerializable() && !rel.locked_whole() {
             let snap = ctx.snapshot.expect("serializable scan has a snapshot");
             rel.predicate_lock_relation(snap)?;
             endpoint = bt_get_endpoint(rel, 0, ScanDirectionIsBackward(dir))?;

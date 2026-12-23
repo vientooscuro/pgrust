@@ -46,7 +46,7 @@ pub trait BtReadRel {
     /// ReleaseAndReadBuffer: drop `old` (if valid) and pin `blkno`.
     fn release_and_read_buffer(&self, old: Buffer, blkno: BlockNumber) -> PgResult<Buffer>;
     /// The scan's transaction already holds PredicateLockRelation's lock.
-    fn predicate_locked(&self) -> bool {
+    fn locked_whole(&self) -> bool {
         false
     }
     /// PredicateLockPage.
