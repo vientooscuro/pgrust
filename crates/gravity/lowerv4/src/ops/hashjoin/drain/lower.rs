@@ -851,7 +851,7 @@ fn end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
         crate::refuse!(node, Reason::Shape { why: ShapeWhy(USER_KEY) });
     }
     // the first arm may be a FunctionScan PG fetches before it builds (arms.rs `fetched_arm`)
-    if run.is_some_and(|(f, l)| !gx.quiet_drain_arms(f, l) && !(gx.fetched_arm(f) && gx.quiet_drain_arms(f + 1, l))) {
+    if run.is_some_and(|(f, l)| !gx.drain_arms_run(f, l) && !(gx.fetched_arm(f) && gx.drain_arms_run(f + 1, l))) {
         crate::refuse!(node, Reason::Shape { why: ShapeWhy(LOUD_ARM) });
     }
     let Some((d, jd)) = drain_of(gx, run.map_or(k, |r| r.1), m.slot) else {
