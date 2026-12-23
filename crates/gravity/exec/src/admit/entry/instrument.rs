@@ -733,84 +733,8 @@ fn hash_instrument(qd: &QueryDesc, id: i32) -> Option<HashInstrumentation> {
     let (types, _) = gravity_decompose::explain::input_row(cx.mcx(), qd.plannedstmt(), id)?;
     // ExecHashTableInsert's charge per row: HJTUPLE_OVERHEAD and the minimal tuple's t_len
     let charge = 16 + tuple_len(&types, width)?;
-    Some(hash_sizes(rows as u64, est, width, skew, crate::inputs::hash_mem::hash_memory_limit() as f64, charge))
-}
-
-/// PostgreSQL's hash table sizes for a build of `n` rows (the run's count) planned at `est` rows of `width` bytes under
-/// `mem` bytes of hash_mem (nodeHash.c ExecChooseHashTableSize, non-parallel: the planned buckets and batches, then
-/// PostgreSQL 18's balance of batch files against table memory), then its build's growth as ExecHashTableInsert takes
-/// it: in one batch the optimal buckets double while the rows outnumber them; the batches double while the batch in
-/// memory and its bucket array outgrow the space allowed (ExecHashIncreaseNumBatches, which doubles the space instead
-/// while the batch files' buffers would cost more; rows spread evenly over the batches); one batch's buckets end at the
-/// optimal count (ExecHashIncreaseNumBuckets). The sizing plans a row at `width` (MAXALIGNed, its header's); the build
-/// charges each row `charge` bytes (HJTUPLE_OVERHEAD and the row's own t_len).
-fn hash_sizes(n: u64, est: f64, width: i32, skew: bool, mem: f64, charge: u64) -> HashInstrumentation {
-    const PTR: u64 = 8; // sizeof(HashJoinTuple)
-    const BLCKSZ: u64 = 8192;
-    const MAX_ALLOC: u64 = 0x3fff_ffff;
-    let tup = 16 + 16 + maxalign(width.max(0) as u64); // HJTUPLE_OVERHEAD + SizeofMinimalTupleHeader + the data
-    let mut table = mem.min((usize::MAX / 2) as f64) as u64;
-    let mut allowed = table;
-    if skew {
-        let per_mcv = tup + 8 * PTR + 4 + 16; // + SKEW_BUCKET_OVERHEAD
-        let mcvs = ((table / per_mcv) * 2 / 100).min(i32::MAX as u64); // SKEW_HASH_MEM_PERCENT
-        table -= mcvs * per_mcv;
-    }
-    let est = if est <= 0.0 { 1000.0 } else { est };
-    let prev2 = |x: u64| if x == 0 { 1 } else { 1u64 << (63 - x.leading_zeros()) };
-    let max_pointers = prev2((table / PTR).min(MAX_ALLOC / PTR)).min(i32::MAX as u64 / 2 + 1);
-    let mut buckets = ((est.ceil().min(max_pointers as f64)) as u64).max(1024).next_power_of_two();
-    let inner = est * tup as f64;
-    let mut batch = 1u64;
-    if inner + (PTR * buckets) as f64 > table as f64 {
-        let bucket = tup + PTR;
-        let sb = if table <= bucket { 1 } else { (table / bucket).next_power_of_two() };
-        buckets = sb.min(max_pointers).next_power_of_two();
-        let dbatch = (inner / table.saturating_sub(PTR * buckets).max(1) as f64).ceil().min(max_pointers as f64);
-        batch = (dbatch as u64).max(2).next_power_of_two();
-    }
-    while batch > 1 && buckets <= MAX_ALLOC / PTR / 2 && allowed <= u64::MAX / 2 && batch >= allowed / BLCKSZ {
-        buckets *= 2;
-        allowed *= 2;
-        batch /= 2;
-    }
-    let (first_buckets, first_batch) = (buckets, batch);
-    // the build, one batch in memory at a time
-    if batch == 1 {
-        // the optimal buckets double as row `k` passes them; the first `k` whose rows and buckets overflow ends the
-        // single batch (hash_mem is at least 64kB, past the two batch files' buffers, so the batches double)
-        let can_double = |o: u64| o <= i32::MAX as u64 / 2 && o * 2 <= MAX_ALLOC / PTR;
-        let (mut o, mut lo) = (buckets, 1u64);
-        let overflow = loop {
-            let hi = if can_double(o) { o.min(n) } else { n };
-            let t = if PTR * o >= allowed { lo } else { (allowed - PTR * o) / charge + 1 };
-            if t.max(lo) <= hi {
-                break true;
-            }
-            if hi >= n {
-                break false;
-            }
-            lo = o + 1;
-            o *= 2;
-        };
-        buckets = o;
-        if overflow {
-            batch = 2;
-        }
-    }
-    while batch > 1 && batch < (1 << 29) {
-        let here = n.div_ceil(batch);
-        if here * charge + PTR * buckets <= allowed {
-            break;
-        }
-        if allowed <= batch * 2 * BLCKSZ {
-            allowed *= 2;
-        } else {
-            batch *= 2;
-        }
-    }
-    let here = n.div_ceil(batch);
-    HashInstrumentation { nbuckets: buckets as i32, nbuckets_original: first_buckets as i32, nbatch: batch as i32, nbatch_original: first_batch as i32, space_peak: here * charge + PTR * buckets }
+    let s = gravity_program::cost::pg_hash::hash_sizes(rows as u64, est, width, skew, crate::inputs::hash_mem::hash_memory_limit() as f64, charge);
+    Some(HashInstrumentation { nbuckets: s.buckets as i32, nbuckets_original: s.first_buckets as i32, nbatch: s.batches as i32, nbatch_original: s.first_batches as i32, space_peak: s.space })
 }
 
 pub(crate) fn query_desc_tuplestore_instrument(h: QueryDescHandle, id: i32) -> Option<TuplestoreInstrumentation> {

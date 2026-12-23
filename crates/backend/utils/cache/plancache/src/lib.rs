@@ -29,9 +29,11 @@ use types_tuple::TupleDescData;
 
 const REGCLASSOID: Oid = 2205;
 
+mod ladder;
 mod pl_fixed;
 mod shared;
 mod unnamed;
+pub use ladder::{replannable_write, GetAdmittedPlan};
 pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, CachedPlanSlotBound,
     CachedPlanSlotGeneric, CachedPlanStands,
@@ -96,6 +98,8 @@ struct CachedPlanSource {
     search_path: Option<SearchPathMatcher<'static>>,
     result_desc: Option<Rc<TupleDescData<'static>>>,
     gplan: Option<CachedPlanHandle>,
+    // The switches its plans are built under after a refused write (`ladder`).
+    rung: Option<u8>,
     // Some only when the invalidation slot holds a value-specific plan.
     binding: Option<Vec<u8>>,
     depends_on_rls: bool,
@@ -600,6 +604,7 @@ fn create_cached_plan_flags(
     };
 
     Ok(register_source(CachedPlanSource {
+        rung: None,
         handle_gen: 0,
         query_string,
         commandTag,
@@ -931,6 +936,10 @@ pub fn IncrCachedPlan(cplan: CachedPlanHandle) {
 }
 
 // Caller must hold a refcount on cplan.
+pub fn CachedPlanSourceOf(cplan: CachedPlanHandle) -> CachedPlanSourceHandle {
+    with_plan(cplan, |plan| plan.source)
+}
+
 pub fn CachedPlanIsSourceGeneric(cplan: CachedPlanHandle) -> bool {
     with_cache(|pc| {
         let src = plan_mut(pc, cplan).source;
@@ -1355,6 +1364,7 @@ fn RevalidateCachedQuery(
         let pinned = source_mut(pc, h).live_plans > 0;
         let src = source_mut(pc, h);
         src.is_valid = false;
+        src.rung = None;
         src.query_list = &[];
         src.planner_locks = None;
         src.relation_oids = &[];
@@ -1641,9 +1651,9 @@ fn BuildCachedPlan(
     if !with_source(h, |src| src.is_valid) {
         RevalidateCachedQuery(h, queryEnv, false)?;
     }
-    let (query_list, query_string, cursor_options, requires_snapshot, hint) = with_source(h, |src| {
+    let (query_list, query_string, cursor_options, requires_snapshot, hint, rung) = with_source(h, |src| {
         let hint = if src.query_ctx.is_null() { usize::MAX } else { ctx_ref(src.query_ctx).subtree_used() };
-        (src.query_list, src.query_string, src.cursor_options, src.requires_snapshot, hint)
+        (src.query_list, src.query_string, src.cursor_options, src.requires_snapshot, hint, src.rung)
     });
 
     let plan_ctx = copy_context("CachedPlan", hint);
@@ -1651,14 +1661,9 @@ fn BuildCachedPlan(
     let settings = guc::store::plan_settings_fingerprint();
     let outer = shared::begin_plan();
     let folds = fmgr_core::withheld_folds();
-    let result = build_stmt_list(
-        ctx_mcx(plan_ctx),
-        query_list,
-        query_string,
-        cursor_options,
-        requires_snapshot,
-        boundParams,
-    );
+    let result = ladder::under(rung, || {
+        build_stmt_list(ctx_mcx(plan_ctx), query_list, query_string, cursor_options, requires_snapshot, boundParams)
+    });
     let inlined = shared::end_plan(outer);
     let withheld = fmgr_core::withheld_folds() != folds;
     let stmt_list = match result {

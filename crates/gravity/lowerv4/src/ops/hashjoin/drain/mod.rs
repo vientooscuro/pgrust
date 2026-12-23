@@ -2,6 +2,7 @@
 pub(crate) mod arms;
 pub(crate) mod lower;
 pub(crate) mod part;
+pub(crate) mod pg_order;
 pub(crate) mod probe_full;
 pub(crate) mod probe_right;
 pub(crate) mod raw;

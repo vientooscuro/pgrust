@@ -1241,12 +1241,49 @@ fn postquel_start<'mcx>(
             {
                 start_alternative(state, eflags, strategy, error)?;
             }
+        } else if stmt_list.len() == 1 && stmt.commandType != CmdType::CMD_SELECT && gravity_entry_seams::start_bound::is_installed() {
+            if let gravity_entry_seams::BindOutcome::Alternative { error, .. } = gravity_entry_seams::start_bound::call(qd, eflags)? {
+                if !plancache::replannable_write(stmt) {
+                    return Err(error);
+                }
+                start_replanned(state, i, eflags, error)?;
+            }
         } else {
             execmain_seams::executor_start::call(qd, eflags)?;
         }
     }
     state.eslist[i].status = ExecStatus::Run;
     Ok(())
+}
+
+// A write was refused at admission: the cheapest other plan Gravity admits (plancache GetAdmittedPlan) starts in its place.
+#[cold]
+fn start_replanned(state: &mut SqlFcacheState<'_>, i: usize, eflags: i32, original: Box<PgError>) -> PgResult<()> {
+    use gravity_entry_seams::admit_nested;
+    let source = plancache::CachedPlanSourceOf(state.cplan);
+    if !admit_nested::is_installed() || !plancache::CachedPlanSourceIsValid(source) {
+        return Err(original);
+    }
+    let params = state.params_h;
+    let found = plancache::GetAdmittedPlan(source, params, QueryEnvHandle::NULL, state.cplan, &mut |plan, stmt| match admit_nested::call(plan, stmt, params) {
+        Err(e) if e.message().starts_with("gravity: refused (") => Ok(false),
+        r => r,
+    })?;
+    let Some(new) = found else { return Err(original) };
+    let old = std::mem::replace(&mut state.cplan, new);
+    plancache::ReleaseCachedPlan(old);
+    let es = &mut state.eslist[i];
+    execmain_seams::release_query_desc::call(es.qd);
+    es.qd = QueryDescHandle::NULL;
+    let [stmt] = plancache::CachedPlanStmtList(new) else { return Err(original) };
+    if execmain_seams::note_cplan_for_query_desc::is_installed() {
+        execmain_seams::note_cplan_for_query_desc::call(new);
+    }
+    es.qd = execmain_seams::create_query_desc::call(
+        stmt, plancache::CachedPlanQueryString(source), es.snapshot.clone(), None,
+        es.dest.as_ref().expect("function receiver").mydest(), params, QueryEnvHandle::NULL, 0,
+    )?;
+    execmain_seams::executor_start::call(es.qd, eflags)
 }
 
 // A single read-only statement was refused at admission. Keep the function's

@@ -55,9 +55,10 @@ const STREAM: u64 = 1 << 33;
 impl Gx<'_, '_> {
     /// Whether spooled drain `d` (its Drain op `jd`) of probe `k` streams its joined phase: see the file's head. D1922
     /// (D3377): or, under a partial reader, a probe N1 does not find quiet (F6's exception: spool_admit.rs
-    /// `drain_exact`), which the reader pulls a joined row at a time (`pull`).
+    /// `drain_exact`), which the reader pulls a joined row at a time (`pull`). A sorted drain (pg_order.rs) never does: its
+    /// rows are put in the spool whole, and a streamed write under a parked pull would re-read them.
     pub(crate) fn drain_streams(&self, k: usize, d: usize, jd: usize) -> bool {
-        (self.spool_quiet(k) && self.stream_shape(k, d, jd)) || self.drain_exact(k, d, jd)
+        self.sorted_drain(d).is_none() && ((self.spool_quiet(k) && self.stream_shape(k, d, jd)) || self.drain_exact(k, d, jd))
     }
 
     /// (1), (2) and (3) of the file's head, F6 aside.

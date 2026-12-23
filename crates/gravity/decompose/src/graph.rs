@@ -757,6 +757,9 @@ pub struct PipelineGraph<'p> {
     /// D2849 (join.rs `KeyRaise`): the hash join key nodes, both sides', whose hash PostgreSQL raises 42P22 on (lowerv4
     /// effects `raise_free` reads each as one that may raise).
     pub raising_keys: ArenaVec<Node<'p>>,
+    /// The right-family hash joins of an INSERT whose rows' order may show (ON CONFLICT, a LIMIT): what places their build
+    /// rows as PostgreSQL's table does (join.rs `drain_order`).
+    pub drain_orders: ArenaVec<DrainOrder<'p>>,
     /// D4449: each VALUES list's coded rows and cells by the list's address (`values_coded`), counted once by the walk that
     /// scans its rows for SubPlans (subplan `attach_values`).
     pub values: ArenaVec<(usize, ValuesCoded)>,
@@ -868,6 +871,20 @@ pub fn slot_unset(s: &mut SlotSet, slot: u8) {
     s[slot as usize / 64] &= !(1 << (slot % 64));
 }
 
+/// A hash join's build as PostgreSQL's table holds it (`PipelineGraph::drain_orders`; program cost `pg_hash`).
+#[derive(Clone, Copy)]
+pub struct DrainOrder<'p> {
+    /// The Hash node (`JoinDesc::Probe`'s `inner_node`).
+    pub hash_node: i32,
+    /// Each hash clause's hash function over its build side (INNER_VAR), in clause order; empty when one is not known, the
+    /// rows then in one chain.
+    pub keys: &'p NodeList<'p>,
+    /// The Hash's input width, whether it plans a skew table, and the bytes a row is charged (HJTUPLE_OVERHEAD and t_len).
+    pub width: i32,
+    pub skew: bool,
+    pub charge: u32,
+}
+
 impl<'p> PipelineGraph<'p> {
     /// v5 errorhold: a decompose-side departure (a family's mapping choice) runs under `l`; a recheck licence marks the
     /// statement for the plan-order re-run (`recheck`). Ask `l` with the statement's acting set joined (`acts`).
@@ -883,7 +900,7 @@ impl<'p> PipelineGraph<'p> {
     }
 
     pub fn new(arena: ArenaRef) -> PipelineGraph<'p> {
-        PipelineGraph { stmt: None, pipelines: ArenaVec::new_in(arena), breakers: ArenaVec::new_in(arena), groups: ArenaVec::new_in(arena), streams: ArenaVec::new_in(arena), init_plans: ArenaVec::new_in(arena), shared_sets: ArenaVec::new_in(arena), reruns: ArenaVec::new_in(arena), held: ArenaVec::new_in(arena), kept: ArenaVec::new_in(arena), kept_by: ArenaVec::new_in(arena), refills: ArenaVec::new_in(arena), stale_reads: ArenaVec::new_in(arena), params: ArenaVec::new_in(arena), root: 0, mapped: 0, reads: [0; 256], scan_lanes: ArenaVec::new_in(arena), qual_only: ArenaVec::new_in(arena), outs: ArenaVec::new_in(arena), unions: ArenaVec::new_in(arena), record_rows: ArenaVec::new_in(arena), fault: None, cur_node: None, term_from: None, first_cte: None, spool_runs: ArenaVec::new_in(arena), cascades: ArenaVec::new_in(arena), user_hashes: ArenaVec::new_in(arena), acts: false, acts_read: None, recheck: false, licensed_nodes: ArenaVec::new_in(arena), exact: ArenaVec::new_in(arena), stops: ArenaVec::new_in(arena), srf_lits: ArenaVec::new_in(arena), arm_subs: ArenaVec::new_in(arena), in_order: ArenaVec::new_in(arena), held_incs: ArenaVec::new_in(arena), whole: ArenaVec::new_in(arena), cte_reads: ArenaVec::new_in(arena), recheck_inits: ArenaVec::new_in(arena), epq_fresh: ArenaVec::new_in(arena), recheck_node: -1, recheck_above: ArenaVec::new_in(arena), partial: false, init_costs: ArenaVec::new_in(arena), scan_costs: ArenaVec::new_in(arena), copy_unions: ArenaVec::new_in(arena), copy_one: ArenaVec::new_in(arena), copy_union_cols: ArenaVec::new_in(arena), raising_keys: ArenaVec::new_in(arena), values: ArenaVec::new_in(arena), union_nests: ArenaVec::new_in(arena) }
+        PipelineGraph { stmt: None, pipelines: ArenaVec::new_in(arena), breakers: ArenaVec::new_in(arena), groups: ArenaVec::new_in(arena), streams: ArenaVec::new_in(arena), init_plans: ArenaVec::new_in(arena), shared_sets: ArenaVec::new_in(arena), reruns: ArenaVec::new_in(arena), held: ArenaVec::new_in(arena), kept: ArenaVec::new_in(arena), kept_by: ArenaVec::new_in(arena), refills: ArenaVec::new_in(arena), stale_reads: ArenaVec::new_in(arena), params: ArenaVec::new_in(arena), root: 0, mapped: 0, reads: [0; 256], scan_lanes: ArenaVec::new_in(arena), qual_only: ArenaVec::new_in(arena), outs: ArenaVec::new_in(arena), unions: ArenaVec::new_in(arena), record_rows: ArenaVec::new_in(arena), fault: None, cur_node: None, term_from: None, first_cte: None, spool_runs: ArenaVec::new_in(arena), cascades: ArenaVec::new_in(arena), user_hashes: ArenaVec::new_in(arena), acts: false, acts_read: None, recheck: false, licensed_nodes: ArenaVec::new_in(arena), exact: ArenaVec::new_in(arena), stops: ArenaVec::new_in(arena), srf_lits: ArenaVec::new_in(arena), arm_subs: ArenaVec::new_in(arena), in_order: ArenaVec::new_in(arena), held_incs: ArenaVec::new_in(arena), whole: ArenaVec::new_in(arena), cte_reads: ArenaVec::new_in(arena), recheck_inits: ArenaVec::new_in(arena), epq_fresh: ArenaVec::new_in(arena), recheck_node: -1, recheck_above: ArenaVec::new_in(arena), partial: false, init_costs: ArenaVec::new_in(arena), scan_costs: ArenaVec::new_in(arena), copy_unions: ArenaVec::new_in(arena), copy_one: ArenaVec::new_in(arena), copy_union_cols: ArenaVec::new_in(arena), raising_keys: ArenaVec::new_in(arena), drain_orders: ArenaVec::new_in(arena), values: ArenaVec::new_in(arena), union_nests: ArenaVec::new_in(arena) }
     }
 
     pub fn note(&mut self, k: Kind) {

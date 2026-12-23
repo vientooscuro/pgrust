@@ -12,6 +12,7 @@
 //! helper file (no rows). Owner M7-DRAIN.
 use gravity_decompose::join::JoinDesc;
 use gravity_decompose::catalog::typefacts::{facts_of, TypeFacts};
+use gravity_decompose::graph::Source;
 use gravity_decompose::Op;
 use gravity_ir::builder::{FunctionBuilder, ProgramBuilder};
 use gravity_ir::{Block, IntBinOp, IntCond, Type, Value};
@@ -23,6 +24,8 @@ use types_nodes::jointype::JoinType;
 use types_nodes::primnodes::{INNER_VAR, OUTER_VAR};
 use types_nodes::{Node, NodeTag};
 
+use crate::ops::hashjoin::drain::pg_order::{int8_cell, Hashes, Sort, INT8};
+use crate::rep::CellRef;
 use crate::rerun::spool::child::fill;
 use crate::rerun::spool::rec::Rec;
 use crate::face::end::EndMech;
@@ -96,6 +99,11 @@ fn types<'g>(gx: &Gx<'g, '_>, node: i32, cols: &[(Col, u32)]) -> PgVec<'g, TypeF
     cols.iter().map(|&(_, t)| facts_of(gx.facts, t).unwrap_or_else(|| shape(node, "a spooled column whose type the catalog does not know"))).collect_in(gx.mcx)
 }
 
+/// The type facts of a sorted drain's `n` added columns.
+fn sort_types<'g>(gx: &Gx<'g, '_>, node: i32, n: usize) -> PgVec<'g, TypeFacts> {
+    (0..n).map(|_| facts_of(gx.facts, INT8).unwrap_or_else(|| shape(node, "a spooled column whose type the catalog does not know"))).collect_in(gx.mcx)
+}
+
 /// The probe's end: each joined row's spooled columns appended (its pipeline serial: the spool's one filler).
 struct DrainFill<'g> {
     mcx: Mcx<'g>,
@@ -113,6 +121,8 @@ struct DrainFill<'g> {
     rewind: bool,
     /// D4569 (road drain.spool.wide, strategies/drain_wide.rs): the spool owned, filled at the probe's width.
     wide: bool,
+    /// A sorted drain's columns past the row's (pg_order.rs).
+    sort: Option<Hashes<'g>>,
 }
 
 impl<'g> EndMech for DrainFill<'g> {
@@ -141,7 +151,10 @@ impl<'g> EndMech for DrainFill<'g> {
     }
 
     fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, _x: &Exits) -> Carry<'e> {
-        let cells: PgVec<'_, _> = self.cols.iter().map(|&(inner, a)| if inner { row.inner_col(env, a) } else { row.col(a) }).collect_in(self.mcx);
+        let int8 = int8_cell();
+        let added = self.sort.as_ref().map(|s| s.cells(b, env, row, None));
+        let mut cells: PgVec<'_, _> = self.cols.iter().map(|&(inner, a)| if inner { row.inner_col(env, a) } else { row.col(a) }).collect_in(self.mcx);
+        cells.extend_in(added.iter().flatten().map(|&(val, null)| Some(CellRef { cell: &int8, val, null })));
         self.rec.store(b, env, &cells[..], true);
         if let Some(x) = self.pull {
             crate::ops::hashjoin::drain::spool_stream::fill_stop(b, env, row, x);
@@ -178,6 +191,9 @@ struct DrainReader<'g> {
     /// D1922 (D3377): the streamed probe is one N1 does not find quiet, pulled a joined row at a time (spool_stream.rs
     /// `pull`, spool_admit.rs `drain_exact`).
     exact: bool,
+    /// The drained rows put in the spool all at once and the whole of it sorted before the first row is read (pg_order.rs),
+    /// over the build at this place of the pipeline's slots.
+    sort: Option<(Sort<'g>, usize)>,
 }
 
 impl<'g> Px<'g, '_> {
@@ -189,7 +205,10 @@ impl<'g> Px<'g, '_> {
         if self.pass_after.contains(&k) {
             crate::refuse!(node, Reason::Bug { payload: "a spill pair after a spooled drain's probe (build_spill.rs declines it)" })
         }
-        let tfs = types(self.gx, node, &cols);
+        let mut tfs = types(self.gx, node, &cols);
+        tfs.extend_in(sort_types(self.gx, node, Hashes::columns(self.gx, d)));
+        let at = (k, self.gx.pipelines()[k].ops.len().saturating_sub(1));
+        let sort = Hashes::of(self, d, at);
         // INNER-SPOOL (drain/lower.rs `inner_spooled`): a nest's embedded inner reads the spool unstreamed; the nest's set run
         // (or, with no set, the inner's slots, which its owner consumes) orders the fill before the read
         let inner = d >= self.gx.pipelines().len();
@@ -210,7 +229,7 @@ impl<'g> Px<'g, '_> {
                     let ident = self.ident(k);
                     self.declare_proto(Proto::new(ProtoKind::Follows, d as u16).peer(ident as u16));
                 }
-                return mcx::pg_box_dyn!(mcx, DrainFill { mcx, rec, cols: cols.into_iter().map(|c| c.0).collect_in(mcx), pull: None, start: None, rewind: false, wide: false } => dyn EndMech + 'g);
+                return mcx::pg_box_dyn!(mcx, DrainFill { mcx, rec, cols: cols.into_iter().map(|c| c.0).collect_in(mcx), pull: None, start: None, rewind: false, wide: false, sort } => dyn EndMech + 'g);
             }
         }
         // A4-MATEND (D2371): unstreamed, four extra words: the fill's start (`DrainFill::start`), then the drain's state
@@ -240,7 +259,7 @@ impl<'g> Px<'g, '_> {
         }
         // D3724: a rerun set's member probe (its drain a member too: spool_admit.rs `set_refused`) empties it at each run
         let member = self.gx.graph.reruns.iter().any(|r| r.pipelines.iter().any(|&p| p as usize == k));
-        mcx::pg_box_dyn!(mcx, DrainFill { mcx, rec, cols: cols.into_iter().map(|c| c.0).collect_in(mcx), pull: stream.then_some(x), start: (!stream && !wide).then_some((x, x + 3)), rewind: inner || member, wide } => dyn EndMech + 'g)
+        mcx::pg_box_dyn!(mcx, DrainFill { mcx, rec, cols: cols.into_iter().map(|c| c.0).collect_in(mcx), pull: stream.then_some(x), start: (!stream && !wide).then_some((x, x + 3)), rewind: inner || member, wide, sort } => dyn EndMech + 'g)
     }
 
     /// Drain `d`'s source in the spooled form over probe `k`'s spool (`d`'s Drain op `jd`).
@@ -254,7 +273,9 @@ impl<'g> Px<'g, '_> {
         let Some(cols) = gx.spool_columns(d, jd) else { shape(node, OUTER_COLS) };
         // writesubplan (merge#368 group): the drained arms' spool is the first arm's (`spool_drain_end`)
         let k = gx.drained_arms(k).map_or(k, |r| r.0);
-        let rec = Rec::find_tfs(self, k, node, types(gx, node, &cols));
+        let mut tfs = types(gx, node, &cols);
+        tfs.extend_in(sort_types(gx, node, Hashes::columns(gx, d)));
+        let rec = Rec::find_tfs(self, k, node, tfs);
         // D4569 (road drain.spool.wide): an owned spool's drained rows go to the reader's put spool (`Rec::with_put`)
         let rec = match rec.is_owned() {
             true => rec.with_put(self, d),
@@ -295,13 +316,66 @@ impl<'g> Px<'g, '_> {
         }
         let semi_hands = matches!(p.ops.get(jd), Some(Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI, .. }))) && gx.semi_hands(d);
         let exact = pull.is_some() && !gx.spool_quiet(k);
-        mcx::pg_box_dyn!(mcx, DrainReader { mcx, drain, words, at, rec, cols, st, w_j, outer, inner, m, life, node, pull, start, semi_hands, exact } => dyn SourceMech + 'g)
+        let sort = match Sort::of(self, d, jd) {
+            None => None,
+            Some(s) => {
+                let build = if let Source::Breaker { slot } = p.source { self.consumed(d, slot) } else { None };
+                let Some(build) = build.filter(|_| pull.is_none()) else { crate::refuse!(node, Reason::Bug { payload: "a sorted drain streamed, or over no build" }) };
+                Some((s, build))
+            }
+        };
+        mcx::pg_box_dyn!(mcx, DrainReader { mcx, drain, words, at, rec, cols, st, w_j, outer, inner, m, life, node, pull, start, semi_hands, exact, sort } => dyn SourceMech + 'g)
     }
 }
 
 impl DrainReader<'_> {
     fn word(&self, b: &mut FunctionBuilder<'_>, env: &Env, i: u16) -> Value {
         b.load(Type::I64, env.params, (self.st + i) as i32 * 8)
+    }
+
+    /// The window of a sorted drain: the spool from the reader's position to its count, `l_eof` past it. At the first one the
+    /// drain is read to its end, every row put in the spool past the joined ones, and the whole of it sorted.
+    fn sorted(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, (sort, build): (&Sort<'_>, usize), (l_eof, l_ready): (Block, Block)) {
+        let (l_first, l_sort, l_read) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));
+        let ended = self.word(b, env, 0);
+        let first = b.icmp(IntCond::Eq, ended, env.zero);
+        b.cond_br(first, (l_first, &[]), (l_read, &[]));
+        b.switch_to(l_first);
+        if self.semi_hands {
+            b.store(env.params, self.st as i32 * 8, env.one);
+            b.br(l_sort, &[]);
+        } else {
+            let (l_done, l_put) = (b.create_block(&[Type::I64]), b.create_block(&[]));
+            let int8 = int8_cell();
+            // a row stored is one the read goes on past (its out 0), so `l_put` is never taken
+            fill(b, env, (&*self.drain, &[], &self.words), Ok(self.at), (self.st, self.node), (l_done, l_put), &mut |b, env, r| {
+                let added = sort.hashes.cells(b, env, r, Some(r.at));
+                let mut cells: PgVec<'_, _> = self.cols.iter().map(|&(inner, a)| if inner { r.inner_col(env, a) } else { r.col(a) }).collect_in(self.mcx);
+                cells.extend_in(added.iter().map(|&(val, null)| Some(CellRef { cell: &int8, val, null })));
+                self.rec.store(b, env, &cells[..], true);
+                Carry::new(env.zero, env.mcx)
+            });
+            b.switch_to(l_put);
+            b.br(l_read, &[]);
+            b.switch_to(l_done);
+            let st = b.block_params(l_done)[0];
+            let bad = b.icmp(IntCond::Slt, st, env.zero);
+            b.cond_br(bad, (l_eof, &[st]), (l_sort, &[]));
+        }
+        b.switch_to(l_sort);
+        let (from, to) = (env.load_word(b, self.w_j), self.rec.count(b, env));
+        // no row: an outer-first join may never have built
+        let (l_some, some) = (b.create_block(&[]), b.icmp(IntCond::Slt, from, to));
+        b.cond_br(some, (l_some, &[]), (l_read, &[]));
+        b.switch_to(l_some);
+        let r = crate::ops::hashjoin::build::region(b, env, Some(build));
+        let total = b.load(Type::I64, r, crate::ops::hashjoin::build::N as i32);
+        sort.sort(b, env, &self.rec, (from, to, total));
+        b.br(l_read, &[]);
+        b.switch_to(l_read);
+        let (j, n) = (env.load_word(b, self.w_j), self.rec.count(b, env));
+        let more = b.icmp(IntCond::Slt, j, n);
+        b.cond_br(more, (l_ready, &[j, n]), (l_eof, &[env.zero]));
     }
 }
 
@@ -349,6 +423,12 @@ impl SourceMech for DrainReader<'_> {
     /// to its next wanted record, put at the count: `[count, count + 1)`; the drain's end is the input's.
     fn next_window(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, l_eof: Block) -> Win {
         let l_ready = b.create_block(&[Type::I64, Type::I64]);
+        if let Some((sort, build)) = &self.sort {
+            self.sorted(b, env, (sort, *build), (l_eof, l_ready));
+            b.switch_to(l_ready);
+            let v = b.block_params(l_ready);
+            return Win { cursor: v[0], end: v[1], facts: WinConds::default() };
+        }
         let (l_more, l_at, l_pull, l_fill, l_put) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));
         let j = env.load_word(b, self.w_j);
         let n = self.rec.count(b, env);

@@ -29,6 +29,8 @@ gravity_kernels = { path = "../kernels" }
 gravity_lower = { path = "../lower" }
 gravity_program = { path = "../program" }
 guc_seams = { path = "../../backend/utils/misc/guc_seams" }
+# the drain's order: PostgreSQL's get_hash_memory_limit(), read when the drain runs
+guc_tables = { path = "../../backend/utils/misc/guc_tables" }
 # planprod P4: the hosted owner's product root is owned by construction (set_owner / set_owner_tree: mcx's std API, on in
 # every server build already through init_small) and adopted by its holder (memledger owners)
 mcx = { path = "../../_support/mcx", features = ["std"] }

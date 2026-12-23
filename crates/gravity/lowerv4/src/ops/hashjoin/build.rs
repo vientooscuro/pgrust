@@ -106,6 +106,9 @@ pub(crate) const F_DEDUP: u8 = 64;
 pub(crate) const F_KEYS: u8 = 128;
 pub(crate) const A_DENSE: u8 = 1;
 pub(crate) const A_TAGS: u8 = 2;
+/// A drain sorts this build's rows into PostgreSQL's order (drain/pg_order.rs): the records keep their input's order, the
+/// NULL-key ones past the keyed ones too, the build serial.
+pub(crate) const A_ORDER: u8 = 4;
 /// join.mult: the probe reads each key's count, so equal keys collapse into one record (multiplicity.rs).
 pub(crate) const A_MULT: u8 = 8;
 /// L0-d: the probe fills the inner (RIGHT / FULL / RIGHT ANTI), so NULL-key rows are kept; the probe marks its matches.
@@ -215,6 +218,9 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
     // the probe reads) owns the shape, the empty-build reading (D276) and the rtfilter. D4054: of a pair run, `P'`'s copy
     let role = run_of(px, k, br.slot);
     let sh = shape(px, br.slot, role.last(k));
+    if sh.allow & A_ORDER != 0 && !px.serial.contains(&k) {
+        px.serial.push(k); // alloc: Program
+    }
     let (run, cont, foreign) = (role != Run::Lone, role.continues(), matches!(role, Run::Foreign { .. }));
     // D276: arg bits 8..47 the pipelines an empty build lets the runner skip (HOSTS' BuildSideLive, read[0] its reading)
     let (mut proto, mut defer) = (Proto::new(ProtoKind::BuildSide, k as u16).slot(br.slot).reading(0, rows), false);

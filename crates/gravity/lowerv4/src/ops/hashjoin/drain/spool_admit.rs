@@ -358,7 +358,9 @@ impl Gx<'_, '_> {
         // only, and a streamed write under a parked pull re-reads (D2179's class: lower.rs `a2a_row_op_end_is_never_streamed`).
         // A sink a cursor may stop, or a CTE store whose readers may stop, keeps it too: those reads may run past the
         // reader's stop, not only in another order.
-        let acts = tail.iter().any(|o| matches!(o, Op::Write(_) | Op::Lock(_)));
+        // An INSERT over a sorted drain (pg_order.rs: never streamed) writes the rows PostgreSQL's LIMIT lets through.
+        let sorted = self.sorted_drain(d).is_some() && self.a2a_write(d).is_some();
+        let acts = !sorted && tail.iter().any(|o| matches!(o, Op::Write(_) | Op::Lock(_)));
         let stops = (crate::frame::iface::holds_limit(tail) && acts) || (self.end_kind(d) == EndKind::Sink && !sink_whole);
         let stops = stops || (under && !whole);
         (stops && !tail.iter().all(|o| op_raise_free(self, o, Some(&subs[..])))).then_some(TAILSTOP)
