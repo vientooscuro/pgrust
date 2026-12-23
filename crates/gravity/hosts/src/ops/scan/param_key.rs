@@ -70,6 +70,11 @@ pub struct ParamKey {
 }
 
 impl Source for ParamKey {
+    fn rest(&mut self) {
+        self.inner.rest();
+        self.scratch.rest();
+    }
+
     fn context_bytes(&self) -> usize {
         self.inner.context_bytes() + self.scratch.held_bytes()
     }

@@ -334,7 +334,9 @@ pub trait Source {
     }
     fn park(&mut self) {}
     fn unpark(&mut self) {}
-    /// The bytes of its contexts' blocks: fixed while its Node is parked.
+    /// Its Node parks, the keep-warm switch or not: its contexts give their blocks back (`Root::rest`).
+    fn rest(&mut self) {}
+    /// The bytes of its contexts' blocks, which `rest` left: fixed while its Node is parked.
     fn context_bytes(&self) -> usize {
         0
     }

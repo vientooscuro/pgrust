@@ -1583,6 +1583,10 @@ fn serializable_read(heap: &RelationData<'_>, snapshot: &SnapshotData<'_>) -> Pg
 }
 
 impl<S: SampleFilter> Source for HeapRangeSource<S> {
+    fn rest(&mut self) {
+        self.scratch.rest();
+    }
+
     fn context_bytes(&self) -> usize {
         self.scratch.held_bytes()
     }

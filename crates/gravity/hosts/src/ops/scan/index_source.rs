@@ -1344,6 +1344,10 @@ fn row_passes(members: &mut [ScanKeyData], heap_attnos: &[i16], strategy: Strate
 }
 
 impl Source for IndexSource {
+    fn rest(&mut self) {
+        self.scratch.rest();
+    }
+
     fn context_bytes(&self) -> usize {
         self.scratch.held_bytes()
     }

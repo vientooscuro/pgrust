@@ -2334,6 +2334,24 @@ impl MemoryContext {
         acct.free_chunks.set(0);
     }
 
+    /// Every block back while the context holds nothing: fresh, or reset and not allocated from since. A first block goes to
+    /// the thread's pool, where the context's next allocation finds one. For a context kept between uses that needs its
+    /// memory during them alone, or never.
+    pub fn rest(&mut self) {
+        if *self.is_reset.get_mut() && self.arena_mem() != 0 {
+            self.release_arena();
+        }
+    }
+
+    // The blocks held, charged or not yet (a keeper no allocation claimed).
+    fn arena_mem(&mut self) -> usize {
+        match &mut self.backend {
+            Backend::Aset(a) => a.get_mut().footprint(),
+            Backend::Bump(a) | Backend::BumpDrop(a, _) | Backend::BumpForget(a) => a.get_mut().footprint(),
+            _ => 0,
+        }
+    }
+
     /// For a retired session root it converts a use-after-teardown into a deterministic panic in debug builds.
     #[inline(always)]
     fn check_live(&self) {
@@ -2471,7 +2489,7 @@ impl MemoryContext {
         self.acct.limit.get()
     }
 
-    /// The bytes of its blocks, those of no allocation yet left out.
+    /// The bytes of its blocks, those of no allocation yet left out (`rest`).
     pub fn held_bytes(&self) -> usize {
         self.acct.arena_footprint.get()
     }

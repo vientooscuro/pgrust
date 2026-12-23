@@ -72,7 +72,7 @@ impl BumpArena {
         Self::from_blocks(take_recycled_blocks(), max_block_size)
     }
 
-    // Session-root retirement: the keeper goes too; the next alloc grows one.
+    // Session-root retirement, and a context at rest: the keeper goes too (to the thread's pool); the next alloc grows one.
     pub(crate) fn release_keeper(&mut self) {
         let fast_limit = self.fast_limit;
         *self = Self::from_blocks(alloc::vec::Vec::new(), self.max_block_size);
@@ -216,6 +216,13 @@ impl BumpArena {
         csize: usize,
         acct: &Acct,
     ) -> Result<NonNull<[u8]>, AllocError> {
+        // An arena at rest (`MemoryContext::rest`), its first allocation since: the thread's pool of keepers before malloc.
+        if self.blocks.is_empty() && self.retain_cap == 0 && self.keeper_size as usize == INIT_BLOCK_SIZE && csize <= INIT_BLOCK_SIZE {
+            self.blocks = take_recycled_blocks();
+            let taken = self.blocks.iter().map(|b| b.size).sum::<usize>();
+            self.mem_allocated += taken;
+            crate::global_footprint::add(taken);
+        }
         // Retained keeper (fresh arena or post-reset): claim and charge it now.
         if self.cur_ptr.is_null() {
             if let Some(k) = self.blocks.first() {
@@ -229,7 +236,7 @@ impl BumpArena {
                         self.cur_end = base.add(k.size);
                     }
                     acct.window_tail.set(k.size - csize);
-                    self.keeper_base = base;
+                    self.keeper_base = if self.oversize.is_empty() { base } else { core::ptr::null_mut() };
                     return Ok(NonNull::slice_from_raw_parts(k.ptr, csize));
                 }
             }
@@ -578,6 +585,21 @@ mod tests {
         let p = a.alloc(l, &acct).unwrap().cast::<u8>().as_ptr();
         assert_eq!(p, keeper_base, "first post-reset chunk starts the keeper");
         assert_eq!(acct.self_used.get(), charged, "no re-charge on the fast path");
+    }
+
+    /// A dedicated chunk before the first block, in an arena whose keeper went: the reset frees it all the same.
+    #[test]
+    fn an_oversize_chunk_before_the_keeper_goes_at_the_reset() {
+        let a = acct();
+        let mut b = BumpArena::new();
+        b.release_keeper();
+        assert_eq!(b.footprint(), 0);
+        b.alloc(Layout::from_size_align(1 << 20, 8).unwrap(), &a).unwrap();
+        b.alloc(Layout::from_size_align(16, 8).unwrap(), &a).unwrap();
+        assert!(!b.rewind_keeper());
+        b.reset();
+        assert_eq!(b.footprint(), INIT_BLOCK_SIZE);
+        assert!(b.rewind_keeper());
     }
 
     #[test]

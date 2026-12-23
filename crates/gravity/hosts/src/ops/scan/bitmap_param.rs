@@ -137,6 +137,13 @@ impl ParamBitmap {
 }
 
 impl Source for ParamBitmap {
+    fn rest(&mut self) {
+        self.inner.rest();
+        if let Some(s) = self.scratch.as_mut() {
+            s.rest();
+        }
+    }
+
     fn context_bytes(&self) -> usize {
         self.inner.context_bytes() + self.scratch.as_ref().map_or(0, NodeScratch::held_bytes)
     }

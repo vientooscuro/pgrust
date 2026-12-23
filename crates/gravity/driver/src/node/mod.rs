@@ -2059,8 +2059,14 @@ impl Node {
         // back (`shed_regions`). Writers and lockers park as before.
         let warm = mempolicy::keep::keep_warm();
         let park = |h: HostRef<'_>| {
-            if !(warm && matches!(h, HostRef::Source(_))) {
-                h.park();
+            match h {
+                HostRef::Source(s) => {
+                    if !warm {
+                        s.park();
+                    }
+                    s.rest();
+                }
+                h => h.park(),
             }
         };
         self.for_each_host(park);

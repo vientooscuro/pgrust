@@ -274,6 +274,10 @@ impl TidSource {
 }
 
 impl Source for TidSource {
+    fn rest(&mut self) {
+        self.scratch.rest();
+    }
+
     fn context_bytes(&self) -> usize {
         self.scratch.held_bytes()
     }
