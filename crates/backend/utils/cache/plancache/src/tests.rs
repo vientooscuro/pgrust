@@ -346,6 +346,12 @@ fn an_order_picked_write_keeps_its_refusal() {
     assert!(!replannable_write(&write(0, append)), "a LIMIT in a UNION ALL's arm");
     let read = PlannedStmt { commandType: CmdType::CMD_SELECT, planTree: Some(leaf()), ..PlannedStmt::default() };
     assert!(!replannable_write(&read));
+    assert!(!replannable(&read), "a plain read keeps its own road");
+    // a SELECT .. FOR UPDATE: its rows and locks are any plan's, but for a LIMIT's
+    let marks = || types_nodes::NodeList::make1(m, Node::mk(m, types_nodes::plannodes::PlanRowMark::default()).unwrap()).unwrap();
+    let lock = |tree| PlannedStmt { commandType: CmdType::CMD_SELECT, planTree: Some(tree), rowMarks: marks(), ..PlannedStmt::default() };
+    assert!(replannable(&lock(leaf())));
+    assert!(!replannable(&lock(limit())), "LIMIT .. FOR UPDATE");
 }
 
 #[test]

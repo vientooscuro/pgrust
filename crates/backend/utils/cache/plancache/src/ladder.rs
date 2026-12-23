@@ -1,4 +1,4 @@
-//! Another plan for a write Gravity refuses at its admission. The planner's switches steer it away from the join and scan
+//! Another plan for a write, or for a SELECT that locks rows, Gravity refuses at its admission. The planner's switches steer it away from the join and scan
 //! methods whose write forms the lowering may not take (`RUNGS`); each rung's plan is built, and the cheapest one admitted
 //! is run. The refusal comes before the executor takes anything (exec admit/entry), so nothing is undone. The rung is kept
 //! on the source: its later plans, generic or custom, are built under it, until the statement is analyzed again.
@@ -33,9 +33,25 @@ const METHODS: &[&str] = &[
     "enable_hashjoin",
 ];
 
+/// A refused `stmt` may run under another plan (`GetAdmittedPlan`).
+pub fn replannable(stmt: &PlannedStmt<'_>) -> bool {
+    replannable_write(stmt) || replannable_lock(stmt)
+}
+
+/// `stmt` is a SELECT that locks rows, and which rows it returns and locks is no plan's choice: no LIMIT. Their order is
+/// the plan's where no ORDER BY sets it, as in PostgreSQL.
+pub fn replannable_lock(stmt: &PlannedStmt<'_>) -> bool {
+    stmt.commandType == CmdType::CMD_SELECT && !stmt.rowMarks.is_nil() && !stmt.hasModifyingCTE && order_free(stmt)
+}
+
 /// `stmt` writes, and no part of what it writes is picked by its rows' order, which is the plan's: no ON CONFLICT (the
 /// first row of a key) and no LIMIT.
 pub fn replannable_write(stmt: &PlannedStmt<'_>) -> bool {
+    let write = matches!(stmt.commandType, CmdType::CMD_INSERT | CmdType::CMD_UPDATE | CmdType::CMD_DELETE | CmdType::CMD_MERGE);
+    (write || stmt.hasModifyingCTE) && order_free(stmt)
+}
+
+fn order_free(stmt: &PlannedStmt<'_>) -> bool {
     fn ordered(n: Node<'_>) -> bool {
         if n.as_limit().is_some() || n.as_modify_table().is_some_and(|m| m.onConflictAction != 0) {
             return true;
@@ -45,8 +61,7 @@ pub fn replannable_write(stmt: &PlannedStmt<'_>) -> bool {
             || n.as_subquery_scan().and_then(|s| s.subplan).is_some_and(ordered)
             || n.as_plan().is_some_and(|p| p.lefttree.is_some_and(ordered) || p.righttree.is_some_and(ordered))
     }
-    let write = matches!(stmt.commandType, CmdType::CMD_INSERT | CmdType::CMD_UPDATE | CmdType::CMD_DELETE | CmdType::CMD_MERGE);
-    (write || stmt.hasModifyingCTE) && stmt.utilityStmt.is_none() && !stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).any(ordered)
+    stmt.utilityStmt.is_none() && !stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).any(ordered)
 }
 
 /// The cheapest plan of `h`'s one statement, built for `params` as the refused plan was, that `admit` takes; `None` when it

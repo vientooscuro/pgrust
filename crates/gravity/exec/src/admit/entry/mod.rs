@@ -933,10 +933,11 @@ fn serving(h: QueryDescHandle, marked: bool) -> bool {
     })
 }
 
-/// A write's refusal, whatever its reason, lets the caller look for another plan (plancache `GetAdmittedPlan`).
+/// A write's or a row-locking SELECT's refusal, whatever its reason, lets the caller look for another plan (plancache
+/// `GetAdmittedPlan`).
 fn another_plan(pstmt: &PlannedStmt<'_>, e: &types_error::PgError) -> Option<gravity_entry_seams::Replan> {
-    let write = pstmt.commandType != types_nodes::nodes_enums::CmdType::CMD_SELECT || pstmt.hasModifyingCTE;
-    (write && crate::runner::refusal_of(e).is_some()).then_some(gravity_entry_seams::Replan::BindParameters)
+    let changes = pstmt.commandType != types_nodes::nodes_enums::CmdType::CMD_SELECT || pstmt.hasModifyingCTE || !pstmt.rowMarks.is_nil();
+    (changes && crate::runner::refusal_of(e).is_some()).then_some(gravity_entry_seams::Replan::BindParameters)
 }
 
 /// Parameter-specific plans enter through a QueryDesc instead of the
@@ -964,6 +965,8 @@ fn admit_nested(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamL
     if refusal(pstmt.commandType, 0, true, false).is_some() || !matches!(current_of::cursor(pstmt), current_of::Cursor::Plain) {
         return Ok(false);
     }
+    // another plan of a named cursor being started (pquery `start_other_plan`): its FETCHes stop early (`WHOLE_READ`)
+    let cursor = pquery::ActivePortal().is_some_and(|p| p.borrow().status == types_portal::PORTAL_DEFINED && !p.borrow().name.is_empty());
     let _nested = Nesting::enter(true);
     let got = crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
         let stack0 = stack_depth_core::exceeded_count();
@@ -972,7 +975,7 @@ fn admit_nested(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamL
             false => crate::admit::unfiled(|| crate::runner::admit_unkeyed(b, pstmt, params, false, false)),
         };
         stack_met(stack0, admitted.as_ref().is_ok_and(|a| a.is_some()))?;
-        admitted.map(|a| a.is_some())
+        admitted.map(|a| a.is_some_and(|a| !(cursor && crate::runner::whole_read(&a))))
     });
     match got {
         Ok(Some(r)) => r,
@@ -1344,7 +1347,11 @@ fn start_ours(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
             if counted_gives_up(pstmt) {
                 return Ok(());
             }
-            return Err(removed(Road::Cursor, why));
+            let e = removed(Road::Cursor, why);
+            if why == WHOLE_READ && !analyze && !plan_order && !identity && !qd.started && qd.state == State::Created {
+                *alternative = another_plan(pstmt, &e);
+            }
+            return Err(e);
         }
         // D622 (A): a nested statement's sites are reserved now, none waited for (a caller holding a grant never waits on its
         // own callee); one that does not fit beside its caller's, or whose floor is past the pool's capacity, takes its

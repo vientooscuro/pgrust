@@ -1240,9 +1240,9 @@ fn postquel_start<'mcx>(
             {
                 start_alternative(state, eflags, strategy, error)?;
             }
-        } else if stmt_list.len() == 1 && stmt.commandType != CmdType::CMD_SELECT && gravity_entry_seams::start_bound::is_installed() {
+        } else if stmt_list.len() == 1 && (stmt.commandType != CmdType::CMD_SELECT || !stmt.rowMarks.is_nil()) && gravity_entry_seams::start_bound::is_installed() {
             if let gravity_entry_seams::BindOutcome::Alternative { error, .. } = gravity_entry_seams::start_bound::call(qd, eflags)? {
-                if !plancache::replannable_write(stmt) {
+                if !plancache::replannable(stmt) {
                     return Err(error);
                 }
                 start_replanned(state, i, eflags, error)?;

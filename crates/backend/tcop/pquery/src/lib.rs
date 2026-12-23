@@ -249,13 +249,14 @@ fn ProcessQuery(
     Ok(())
 }
 
-/// ExecutorStart of `plan`; the error of a write Gravity refused at its admission, whose caller may run another plan of it.
+/// ExecutorStart of `plan`; the error of a write or a row-locking SELECT Gravity refused at its admission, whose caller may
+/// run another plan of it.
 pub fn start_write(plan: &PlannedStmt<'_>, query_desc: QueryDescHandle, eflags: i32) -> PgResult<Option<Box<types_error::PgError>>> {
     use gravity_entry_seams::{start_bound, BindOutcome};
-    if start_bound::is_installed() && (plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE) {
+    if start_bound::is_installed() && (plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE || !plan.rowMarks.is_nil()) {
         return match start_bound::call(query_desc, eflags)? {
             BindOutcome::Bound(_) => Ok(None),
-            BindOutcome::Alternative { error, .. } if plancache::replannable_write(plan) => Ok(Some(error)),
+            BindOutcome::Alternative { error, .. } if plancache::replannable(plan) => Ok(Some(error)),
             BindOutcome::Alternative { error, .. } => Err(error),
         };
     }
@@ -475,6 +476,57 @@ pub fn PortalStart(
     eflags: i32,
     snapshot: Option<Snapshot>,
 ) -> PgResult<()> {
+    let stmts = portal.borrow().stmts;
+    let locks = !stmts.is_null() && matches!(stmt_list::resolve(stmts), [s] if plancache::replannable_lock(s));
+    match portal_start(portal, params, eflags, snapshot.clone(), locks)? {
+        gravity_entry_seams::BindOutcome::Alternative { error, .. } => start_other_plan(portal, params, eflags, snapshot, error),
+        gravity_entry_seams::BindOutcome::Bound(_) => Ok(()),
+    }
+}
+
+/// A portal's row-locking SELECT Gravity refused at its admission (`error`), started under another plan of it, which takes
+/// the refused one's place in the portal.
+#[cold]
+fn start_other_plan(
+    portal: &Portal<'static>,
+    params: ParamListHandle,
+    eflags: i32,
+    snapshot: Option<Snapshot>,
+    error: Box<types_error::PgError>,
+) -> PgResult<()> {
+    let found = run_protected(portal, false, || {
+        let (stmts, cplan, query_env, text) = {
+            let p = portal.borrow();
+            (p.stmts, p.cplan, p.queryEnv, p.sourceText.unwrap_or(""))
+        };
+        let mut own = None;
+        let source = if !cplan.is_null() {
+            plancache::CachedPlanSourceOf(cplan)
+        } else if gravity_entry_seams::replan_source::is_installed() && params == ParamListHandle::NULL && query_env == QueryEnvHandle::NULL {
+            let s = &stmt_list::resolve(stmts)[0];
+            let s = plancache::CachedPlanSourceHandle(gravity_entry_seams::replan_source::call(text, s.stmt_location, s.stmt_len)?);
+            own = Some(s);
+            s
+        } else {
+            return Err(error);
+        };
+        // DECLARE CURSOR's text is a statement of its own around the SELECT
+        let select = plancache::CachedPlanRawParseTree(source)?.and_then(|r| r.stmt).is_some_and(|n| n.as_select_stmt().is_some());
+        let found = if select { admitted_plan(source, params, query_env, cplan) } else { Ok(None) };
+        // a pinned plan outlives its dropped source (plancache `DropCachedPlan`)
+        own.into_iter().for_each(plancache::DropCachedPlan);
+        found?.ok_or(error)
+    })?;
+    // SAFETY: the plan is pinned until this portal releases it.
+    let stmts = unsafe { stmt_list::register(plancache::CachedPlanStmtList(found)) };
+    let (old_stmts, old_plan) = {
+        let mut p = portal.borrow_mut();
+        (std::mem::replace(&mut p.stmts, stmts), std::mem::replace(&mut p.cplan, found))
+    };
+    stmt_list::free(old_stmts);
+    if !old_plan.is_null() {
+        plancache::ReleaseCachedPlan(old_plan);
+    }
     portal_start(portal, params, eflags, snapshot, false).map(|_| ())
 }
 
@@ -563,9 +615,11 @@ fn portal_start(
                         gravity_entry_seams::start_bound::call(query_desc, myeflags)?
                     {
                         // The descriptor never acquired a running executor.
-                        // Release its snapshots under this owner and leave
+                        // Free it, its snapshot under this owner (the error
+                        // path's release leaves that to an abort), and leave
                         // the portal defined until its new plan is pinned.
-                        drop(qd_owner);
+                        qd_owner.disarm();
+                        FreeQueryDesc(query_desc);
                         snapmgr::PopActiveSnapshot()?;
                         retry = Some(alt);
                         return Ok(());

@@ -1012,7 +1012,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
                     }
                     // the portal's start refuses it again and plans it anew (pquery `replanned`)
                     Err(_)
-                        if plancache::replannable_write(&plantree_list[0])
+                        if plancache::replannable(&plantree_list[0])
                             && gravity_entry_seams::simple_refused_at_admission::is_installed()
                             && gravity_entry_seams::simple_refused_at_admission::call() =>
                     {

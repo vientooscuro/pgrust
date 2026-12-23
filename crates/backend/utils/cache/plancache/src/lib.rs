@@ -33,7 +33,7 @@ mod ladder;
 mod pl_fixed;
 mod shared;
 mod unnamed;
-pub use ladder::{replannable_write, GetAdmittedPlan};
+pub use ladder::{replannable, replannable_lock, replannable_write, GetAdmittedPlan};
 pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, CachedPlanSlotBound,
     CachedPlanStands,
