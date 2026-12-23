@@ -40,7 +40,7 @@ pub(crate) fn optimize_window_clauses<'mcx>(
         for (i, wfunc_node) in wflists.window_funcs[winref].iter().enumerate() {
             let wfunc = wfunc_node.as_window_func().expect("WindowFunc");
             let prosupport = lsyscache::get_func_support(wfunc.winfnoid)?;
-            if prosupport == 0 {
+            if prosupport == 0 || !fmgr_core::planner_may_call(prosupport) {
                 all_agree = false;
                 break;
             }

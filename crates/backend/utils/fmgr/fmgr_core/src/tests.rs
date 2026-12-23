@@ -722,9 +722,13 @@ fn user_calls_bar_covers_user_functions_while_held() {
     let inner = UserCallsBarred::enter();
     drop(inner);
     assert!(user_call_barred(user), "the outer guard still holds");
-    let withheld = withheld_folds();
-    note_withheld_fold();
+    let (withheld, refused) = (withheld_folds(), refused_user_calls());
+    assert!(planner_may_call(user - 1));
+    assert_eq!(withheld_folds(), withheld, "a builtin is no user code");
+    assert!(!planner_may_call(user));
+    let _ = user_call_barred_err(user);
     drop(outer);
-    assert!(!user_call_barred(user));
+    assert!(!user_call_barred(user) && planner_may_call(user));
     assert_eq!(withheld_folds(), withheld.wrapping_add(1), "the count outlives the guard");
+    assert_eq!(refused_user_calls(), refused.wrapping_add(1));
 }

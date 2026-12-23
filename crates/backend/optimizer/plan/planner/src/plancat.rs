@@ -1484,6 +1484,7 @@ pub fn function_selectivity<'mcx>(
     };
     let ptype = match prosupport {
         0 => return Ok(0.3333333),
+        p if !fmgr_core::planner_may_call(p) => return Ok(0.3333333),
         1023 => PatternType::Like,
         1025 => PatternType::LikeIc,
         1364 => PatternType::Regex,
@@ -1536,7 +1537,7 @@ pub fn add_function_cost(funcid: Oid, cost: &mut types_pathnodes::QualCost) -> P
     let Some(shape) = syscache_seams::pg_proc_cost_shape::call(funcid)? else {
         return Err(crate::cache_lookup_failed("function", funcid));
     };
-    if shape.prosupport != 0 {
+    if shape.prosupport != 0 && fmgr_core::planner_may_call(shape.prosupport) {
         let mut req = types_nodes::supportnodes::SupportRequestCost::new(funcid, None);
         let addr = core::ptr::from_mut(&mut req) as usize;
         let call_cx = mcx::MemoryContext::new_bump("prosupport");
@@ -1568,7 +1569,7 @@ pub fn get_function_rows(
     let Some(shape) = syscache_seams::pg_proc_cost_shape::call(funcid)? else {
         return Err(crate::cache_lookup_failed("function", funcid));
     };
-    if shape.prosupport != 0 {
+    if shape.prosupport != 0 && fmgr_core::planner_may_call(shape.prosupport) {
         let mut req = types_nodes::supportnodes::SupportRequestRows::new(funcid, node)
             .with_bound_params_raw(bound_params.0);
         let addr = core::ptr::from_mut(&mut req) as usize;

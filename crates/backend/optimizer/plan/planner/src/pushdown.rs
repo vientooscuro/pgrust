@@ -777,7 +777,7 @@ fn find_window_run_conditions<'mcx>(
         return Ok(false);
     }
     let prosupport = lsyscache::get_func_support(wfunc.winfnoid)?;
-    if prosupport == 0 {
+    if prosupport == 0 || !fmgr_core::planner_may_call(prosupport) {
         return Ok(false);
     }
     let otherexpr = opexpr.args.nth(if wfunc_left { 1 } else { 0 });

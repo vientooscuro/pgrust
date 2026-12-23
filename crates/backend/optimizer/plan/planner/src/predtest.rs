@@ -874,12 +874,16 @@ fn operator_predicate_proof<'mcx>(
     if test_op == InvalidOid {
         return Ok(false);
     }
+    let test_proc = lsyscache::get_opcode(test_op)?;
+    if !fmgr_core::planner_may_call(test_proc) {
+        return Ok(false);
+    }
 
     let test_expr = Node::mk(
         mcx,
         OpExpr {
             opno: test_op,
-            opfuncid: lsyscache::get_opcode(test_op)?,
+            opfuncid: test_proc,
             opresulttype: BOOLOID,
             opretset: false,
             opcollid: InvalidOid,
@@ -892,7 +896,7 @@ fn operator_predicate_proof<'mcx>(
             location: -1,
         },
     )?;
-    fmgr_core::note_fold(test_expr.as_op_expr().expect("made above").opfuncid);
+    fmgr_core::note_fold(test_proc);
     let result = execexpr::evaluate_expr(mcx, test_expr, BOOLOID, -1, InvalidOid)?;
     let result = result.as_const().expect("evaluate_expr yields a Const");
     if result.constisnull {

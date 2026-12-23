@@ -1459,6 +1459,7 @@ fn get_index_clause_from_support<'mcx>(
         // (rangetypes.c) handle only SupportRequestSimplify: an
         // index-condition request returns NULL.
         6345 | 6346 => return Ok(None),
+        prosupport if !fmgr_core::planner_may_call(prosupport) => return Ok(None),
         prosupport => {
             let mut req = types_nodes::supportnodes::SupportRequestIndexCondition::new(
                 funcid,

@@ -932,7 +932,7 @@ fn equal_image(mcx: Mcx<'_>, ty: Oid, coll: Oid) -> PgResult<bool> {
         return Ok(false);
     }
     let proc = lsyscache::get_opfamily_proc(opf, opcintype, opcintype, BTEQUALIMAGE_PROC)?;
-    if proc == 0 {
+    if proc == 0 || !fmgr_core::planner_may_call(proc) {
         return Ok(false);
     }
     Ok(fmgr_core::oid_function_call1_coll_in(proc, coll, mcx, datum::Datum::from_oid(opcintype))?.as_bool())

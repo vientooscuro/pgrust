@@ -49,11 +49,13 @@ pub fn init_seams() {
 std::thread_local! {
     // The guards held, and the folds they withheld (`withheld_folds`).
     static USER_CALLS_BARRED: core::cell::Cell<(u32, u32)> = const { core::cell::Cell::new((0, 0)) };
+    static REFUSED_CALLS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
     static USER_FOLD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-/// While one is held, this thread runs no user-made function: the planner folds none (`user_call_barred`) and the SQL
-/// and PL/pgSQL handlers raise `user_call_barred_err` for one. The statement replay plans SQL-language bodies under it.
+/// While one is held, this thread runs no user-made function: the planner asks none for a constant or an estimate
+/// (`planner_may_call`) and the SQL and PL/pgSQL handlers raise `user_call_barred_err` for one. The statement replay runs
+/// under it whole.
 pub struct UserCallsBarred(());
 
 impl UserCallsBarred {
@@ -81,7 +83,20 @@ pub fn note_withheld_fold() {
     USER_CALLS_BARRED.with(|c| c.set((c.get().0, c.get().1.wrapping_add(1))));
 }
 
-/// Moves with each fold withheld on this thread: a plan built while it stood still is the one any session would build.
+/// Whether the planner may call `oid` for a constant of the plan, an estimate or a rewrite. Not a user-made function
+/// under a held `UserCallsBarred`: the planner goes on without its answer, as where it has none, and the plan is counted
+/// as one no session would build (`withheld_folds`).
+#[inline]
+pub fn planner_may_call(oid: Oid) -> bool {
+    let barred = user_call_barred(oid);
+    if barred {
+        note_withheld_fold();
+    }
+    !barred
+}
+
+/// Moves with each call withheld from the planner on this thread: a plan built while it stood still is the one any
+/// session would build.
 pub fn withheld_folds() -> u32 {
     USER_CALLS_BARRED.with(|c| c.get().1)
 }
@@ -102,9 +117,15 @@ pub fn replace_user_fold(seen: bool) -> bool {
     USER_FOLD.replace(seen)
 }
 
+/// Moves with each call a handler refused (`user_call_barred_err`).
+pub fn refused_user_calls() -> u32 {
+    REFUSED_CALLS.get()
+}
+
 #[cold]
 #[inline(never)]
 pub fn user_call_barred_err(oid: Oid) -> Box<::types_error::PgError> {
+    REFUSED_CALLS.set(REFUSED_CALLS.get().wrapping_add(1));
     Box::new(
         ::types_error::PgError::error(format!("function {oid} is not run while the statement replay plans"))
             .with_sqlstate(::types_error::ERRCODE_FEATURE_NOT_SUPPORTED),

@@ -376,10 +376,16 @@ impl Drop for Dropping {
     }
 }
 
-/// Binding `source`'s parameters or planning the statement for bound values could call user code: a parameter of a
-/// user-made type (its input function, a domain's checks) or a query `references_user_code`.
+/// Binding `source`'s parameters could call user code: one is of a user-made type (its input function, a domain's
+/// checks), and there is no value without it.
+fn binds_user_types(source: CachedPlanSourceHandle) -> bool {
+    plancache::CachedPlanParamTypes(source).iter().any(|&t| t >= types_core::catalog::FirstNormalObjectId)
+}
+
+/// Binding `source`'s parameters or planning the statement for bound values could call user code
+/// (`binds_user_types`, `references_user_code`).
 pub(super) fn runs_user_code(source: CachedPlanSourceHandle) -> PgResult<bool> {
-    if plancache::CachedPlanParamTypes(source).iter().any(|&t| t >= types_core::catalog::FirstNormalObjectId) {
+    if binds_user_types(source) {
         return Ok(true);
     }
     for q in plancache::CachedPlanQueryList(source)? {
@@ -404,7 +410,11 @@ pub(super) fn runs_user_code(source: CachedPlanSourceHandle) -> PgResult<bool> {
 /// built-in functions, built-in selectivity estimates). Gravity only admits
 /// the plan: no key expression is evaluated, no executor started. A statement
 /// whose binding or planning could call user code (`runs_user_code`) gets
-/// its source alone. `None` for the second value: no bind was made.
+/// its source alone. Asked for (`args_all`), it is bound too, unless the
+/// binding itself needs user code; the planner does without any
+/// (`fmgr_core::UserCallsBarred`, the caller's), and a plan that lacks an
+/// answer for it is not published. `None` for the second value: no bind was
+/// made.
 pub fn warm_bound(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], args: &[u8]) -> PgResult<(Warmed, Option<Bound>)> {
     // Recorded text values are in the database's encoding (`keep_args`).
     if mbutils::pg_get_client_encoding() != mbutils::GetDatabaseEncoding() {
@@ -423,8 +433,8 @@ pub fn warm_bound(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], args: &[u8]) -
             if !super::repeat::shareable(source) || !transaction_shares() {
                 return Ok(Some((Warmed::Ineligible, None)));
             }
-            // The source alone when binding or planning the values could call user code, unless asked for (`args_all`).
-            let bound = match !warm_statements::args_all() && runs_user_code(source)? {
+            let alone = if warm_statements::args_all() { binds_user_types(source) } else { runs_user_code(source)? };
+            let bound = match alone {
                 true => {
                     warm_statements::note(warm_statements::Warm::UserCode);
                     None

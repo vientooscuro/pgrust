@@ -281,7 +281,7 @@ fn compatible_internal<'mcx>(
         };
         match lsyscache::get_oprrest(op.opno)? {
             F_EQSEL | F_NEQSEL | F_SCALARLTSEL | F_SCALARLESEL | F_SCALARGTSEL
-            | F_SCALARGESEL => {}
+            | F_SCALARGESEL if fmgr_core::planner_may_call(op.opfuncid) => {}
             _ => return Ok(false),
         }
         if *leakproof {
@@ -307,7 +307,7 @@ fn compatible_internal<'mcx>(
         }
         match lsyscache::get_oprrest(saop.opno)? {
             F_EQSEL | F_NEQSEL | F_SCALARLTSEL | F_SCALARLESEL | F_SCALARGTSEL
-            | F_SCALARGESEL => {}
+            | F_SCALARGESEL if fmgr_core::planner_may_call(saop.opfuncid) => {}
             _ => return Ok(false),
         }
         if *leakproof {

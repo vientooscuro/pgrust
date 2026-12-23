@@ -9896,6 +9896,17 @@ fn statistic_proc_security_check_logs_non_leakproof_at_debug2() {
     // acl_ok: no lookup, no log.
     let ok = crate::selfuncs::VariableStatData { acl_ok: true, ..vardata };
     assert!(crate::selfuncs::statistic_proc_security_check(&ok, 177).unwrap());
+    // The statement replay reads no statistics through a user-made function, whoever may read the column.
+    let user = types_core::catalog::FirstNormalObjectId;
+    assert!(crate::selfuncs::statistic_proc_security_check(&ok, user).unwrap());
+    {
+        let _barred = fmgr_core::UserCallsBarred::enter();
+        let withheld = fmgr_core::withheld_folds();
+        assert!(crate::selfuncs::statistic_proc_security_check(&ok, 177).unwrap());
+        assert_eq!(fmgr_core::withheld_folds(), withheld);
+        assert!(!crate::selfuncs::statistic_proc_security_check(&ok, user).unwrap());
+        assert_ne!(fmgr_core::withheld_folds(), withheld);
+    }
     // InvalidOid: refused silently (selfuncs.c:6259).
     let before = logged().lock().unwrap_or_else(|e| e.into_inner()).len();
     assert!(!crate::selfuncs::statistic_proc_security_check(&vardata, 0).unwrap());

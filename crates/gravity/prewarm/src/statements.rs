@@ -11,11 +11,13 @@
 //! Every statement runs in its own read-only transaction under a time limit, and a text or a set of arguments that no
 //! longer prepares leaves the journal.
 //!
-//! What runs: parse analysis (as before any bind: a literal's type input function, a user-made one too), and for a
-//! bind, the parameter types' input functions and the planner over the values (folding immutable functions,
-//! selectivity estimates). A statement whose binding or planning could call user code (a user-made function, operator or
-//! operator family, type, or a partitioned table) is never bound: its source alone is published. Gravity only
-//! admits: no key expression is evaluated, no executor started, nothing of the statement executed.
+//! What runs: parse analysis (a literal's type input function, an extension's too), and for a bind, the parameter types'
+//! input functions and the planner over the values (folding immutable functions, selectivity estimates). No SQL or
+//! PL/pgSQL function of a user runs in any mode, and the planner calls no function but PostgreSQL's own
+//! (`fmgr_core::UserCallsBarred`, held over the whole replay): a statement whose binding or planning could call some (a
+//! user-made function, operator or operator family, type, or a partitioned table) is not bound, its source alone is
+//! published; with `PGRUST_WARM_STATEMENTS_ARGS=all` it is planned without the answers (`warm_statements::args_all`).
+//! Gravity only admits: no key expression is evaluated, no executor started, nothing of the statement executed.
 //!
 //! What a record holds is never more than an input: the text is parsed and analyzed, the argument bytes are read by
 //! their types' input functions and the plan is built under the current catalog with the locks, invalidation checks
@@ -259,6 +261,7 @@ fn prepare(sql: &str, declared: &[Oid], args: Option<&[u8]>) -> PgResult<Prepare
 }
 
 fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
+    let _barred = fmgr_core::UserCallsBarred::enter();
     bgworker::BackgroundWorkerInitializeConnectionByOid(db, role, 0)?;
     OWED.with(|o| o.set(Some((arg, true))));
     let records = warm_statements::load(data_dir, db, role);
@@ -296,9 +299,14 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
             _ => None,
         };
         let filed = gravity_exec::admit::front_tier::filed();
-        let prepared = in_transaction(|| prepare(&st.sql, &st.declared, args))?;
+        let refused = fmgr_core::refused_user_calls();
+        let mut prepared = in_transaction(|| prepare(&st.sql, &st.declared, args))?;
         if let (Some(_), Some(m)) = (args, mark.as_mut()) {
             m.clear();
+        }
+        // The planner had no way around the user code (an operator class's own support function): the source alone.
+        if args.is_some() && prepared.is_err() && fmgr_core::refused_user_calls() != refused {
+            prepared = in_transaction(|| prepare(&st.sql, &st.declared, None))?;
         }
         let filed = gravity_exec::admit::front_tier::filed() - filed;
         c.front += filed;
@@ -340,8 +348,8 @@ fn replay(data_dir: &str, db: u32, role: u32, arg: u64) -> PgResult<Counts> {
                     // Not the message: it may quote a recorded argument.
                     let _ = elog::elog(LOG, format!("warm statements: database {db} role {role}: failed {:?}", e.sqlstate())); // alloc: Cold
                 }
-                // A cancel or the time limit says nothing about the statement.
-                if e.sqlstate() != types_error::ERRCODE_QUERY_CANCELED {
+                // A cancel, the time limit or a user function not run here says nothing about the statement.
+                if e.sqlstate() != types_error::ERRCODE_QUERY_CANCELED && fmgr_core::refused_user_calls() == refused {
                     gone.push(st.key()); // alloc: Cold
                 }
             }

@@ -616,6 +616,7 @@ fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option
                 && elemexpr
                     .is_some_and(|e| e.node_tag() != NodeTag::T_CoerceToDomain)
                 && !crate::classify::contain_mutable_functions(elemexpr.unwrap())?
+                && crate::classify::planner_may_evaluate(elemexpr.unwrap())?
             {
                 if !cx.estimate {
                     crate::classify::note_folds(elemexpr.unwrap())?;
@@ -1438,7 +1439,11 @@ fn simplify_function<'mcx>(
         &shape,
     )?;
 
-    if newexpr.is_none() && allow_non_const && shape.prosupport != InvalidOid {
+    if newexpr.is_none()
+        && allow_non_const
+        && shape.prosupport != InvalidOid
+        && fmgr_core::planner_may_call(shape.prosupport)
+    {
         let fcall = Node::mk(
             cx.mcx,
             FuncExpr {
@@ -1798,8 +1803,7 @@ fn ece_function_is_safe(cx: &EceContext<'_>, funcid: Oid) -> PgResult<bool> {
         .ok_or_else(|| func_lookup_failed(funcid))?;
     let safe = shape.provolatile == PROVOLATILE_IMMUTABLE
         || (cx.estimate && shape.provolatile == PROVOLATILE_STABLE);
-    if safe && fmgr_core::user_call_barred(funcid) {
-        fmgr_core::note_withheld_fold();
+    if safe && !fmgr_core::planner_may_call(funcid) {
         return Ok(false);
     }
     if safe && !cx.estimate {
@@ -1842,8 +1846,7 @@ fn evaluate_function<'mcx>(
     if !volatility_ok {
         return Ok(None);
     }
-    if fmgr_core::user_call_barred(funcid) {
-        fmgr_core::note_withheld_fold();
+    if !fmgr_core::planner_may_call(funcid) {
         return Ok(None);
     }
     // An estimate's value stays out of the plan.

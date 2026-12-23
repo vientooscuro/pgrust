@@ -31,6 +31,7 @@ types_rel = { path = "../../_support/types/rel" }
 init_small = { path = "../../backend/utils/init/init_small" }
 mcx = { path = "../../_support/mcx" }
 elog = { path = "../../backend/utils/error/elog" }
+fmgr_core = { path = "../../backend/utils/fmgr/fmgr_core" }
 pgsync = { path = "../../_support/pgsync" }
 pg_clock = { path = "../../port/pg_clock" }
 waiter = { path = "../../backend/storage/ipc/waiter" }
