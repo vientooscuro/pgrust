@@ -34,8 +34,8 @@ seam_core::seam!(
 
 seam_core::seam!(
     /// The statement replay: `pstmt` of `cplan`, a SQL-language body's statement bound to the call's `params`, admitted
-    /// as that call's start inside a served statement admits it, and nothing more. `true`: admitted.
-    pub fn admit_nested<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<bool>
+    /// as that call's start inside a served statement admits it, and nothing more. `Bound(true)`: admitted.
+    pub fn admit_nested<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<BindOutcome>
 );
 
 seam_core::seam!(

@@ -76,6 +76,8 @@ pub struct PlExpr {
     /// C target_is_local: declared inside the nearest enclosing exception
     /// block, so its value need not survive a failing assignment.
     pub target_is_local: bool,
+    /// The `word.word` pairs of `query` (`PlScanner::dotted_word_pairs`), scanned once.
+    pub dotted: core::cell::OnceCell<Box<[(String, String)]>>,
 }
 
 pub const PROMISE_NONE: i32 = 0;

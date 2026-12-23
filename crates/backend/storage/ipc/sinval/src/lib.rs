@@ -562,6 +562,18 @@ pub fn ReceiveSharedInvalidMessages(
     })
 }
 
+/// A message queued for this backend is not processed yet. A thread attached
+/// to no queue cannot tell.
+pub fn SharedInvalidMessagesPending() -> bool {
+    LOCAL.with(|st| {
+        let procno = st.my_procno.get();
+        st.nextmsg.get() < st.nummsgs.get()
+            || procno < 0
+            // SeqCst: read after `l2cache::sends_in_flight`, whose sender set it first.
+            || st.seg.get().is_none_or(|seg| seg.proc_states()[procno as usize].hasMessages.load(SeqCst))
+    })
+}
+
 #[cold]
 #[inline(never)]
 fn not_attached() -> Box<PgError> {
@@ -751,6 +763,7 @@ pub fn init_seams() {
     sinval_seams::receive_shared_invalid_messages::set(ReceiveSharedInvalidMessages);
     sinval_seams::handle_catchup_interrupt::set(HandleCatchupInterrupt);
     sinval_seams::shared_invalid_message_counter::set(SharedInvalidMessageCounter);
+    sinval_seams::shared_invalid_messages_pending::set(SharedInvalidMessagesPending);
 }
 
 #[cfg(test)]

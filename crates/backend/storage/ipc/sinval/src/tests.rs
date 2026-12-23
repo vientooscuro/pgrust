@@ -205,6 +205,29 @@ fn send_receive_roundtrip_preserves_order_and_payload() {
 }
 
 #[test]
+fn messages_are_pending_until_the_last_one_is_processed() {
+    let _s = serial();
+    setup();
+    let mark = backend_init(0, 9000, false);
+    receive_all();
+    assert!(!SharedInvalidMessagesPending());
+    SendSharedInvalidMessages(&[relcache_msg(51), relcache_msg(52), relcache_msg(53)]).unwrap();
+    assert!(SharedInvalidMessagesPending());
+
+    let mut waiting = Vec::new();
+    let mut process = |_: &SharedInvalidationMessage| {
+        waiting.push(SharedInvalidMessagesPending());
+        Ok(())
+    };
+    ReceiveSharedInvalidMessages(&mut process, &mut || Ok(())).unwrap();
+    assert_eq!(waiting, [true, true, false], "taken from the queue, the others still wait");
+    assert!(!SharedInvalidMessagesPending());
+    assert!(std::thread::spawn(SharedInvalidMessagesPending).join().unwrap(), "attached to no queue: nobody can tell");
+
+    backend_exit(0, 9000, mark);
+}
+
+#[test]
 fn receive_drains_batches_larger_than_local_buffer() {
     let _s = serial();
     setup();

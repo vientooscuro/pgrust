@@ -44,6 +44,22 @@ fn encode(idx: usize) -> SpiPlanPtr {
     SpiPlanPtr(idx as u64 + 1)
 }
 
+fn register_plan(state: SpiPlanState) -> SpiPlanPtr {
+    PLANS.with(|p| {
+        let mut plans = p.borrow_mut();
+        match plans.iter().position(Option::is_none) {
+            Some(i) => {
+                plans[i] = Some(state);
+                encode(i)
+            }
+            None => {
+                plans.push(Some(state));
+                encode(plans.len() - 1)
+            }
+        }
+    })
+}
+
 fn with_plan<R>(ptr: SpiPlanPtr, f: impl FnOnce(&mut SpiPlanState) -> R) -> Option<R> {
     if ptr.is_null() {
         return None;
@@ -331,19 +347,7 @@ pub fn SPI_prepare_cursor(src: &str, argtypes: &[Oid], cursor_options: i32) -> P
         parse_mode: RawParseMode::RAW_PARSE_DEFAULT,
     };
 
-    let ptr = PLANS.with(|p| {
-        let mut plans = p.borrow_mut();
-        match plans.iter().position(Option::is_none) {
-            Some(i) => {
-                plans[i] = Some(state);
-                encode(i)
-            }
-            None => {
-                plans.push(Some(state));
-                encode(plans.len() - 1)
-            }
-        }
-    });
+    let ptr = register_plan(state);
     // C parents the unsaved plan under procCxt; the connection's plan list is
     // that parentage (freed at SPI_finish unless kept).
     with_current(|conn| conn.plans.push(ptr));
@@ -431,24 +435,51 @@ pub fn SPI_prepare_plpgsql(
         parse_mode,
     };
 
-    let ptr = PLANS.with(|p| {
-        let mut plans = p.borrow_mut();
-        match plans.iter().position(Option::is_none) {
-            Some(i) => {
-                plans[i] = Some(state);
-                encode(i)
-            }
-            None => {
-                plans.push(Some(state));
-                encode(plans.len() - 1)
-            }
-        }
-    });
+    let ptr = register_plan(state);
     with_current(|conn| conn.plans.push(ptr));
 
     _SPI_end_call(true);
     set_spi_result(0);
     Ok(ptr)
+}
+
+/// `SPI_prepare_plpgsql` + `SPI_keepplan` without the parser and the analyzer, when another backend published this
+/// statement for this `scope` (plancache `SharedFunctionProbe`): the kept plan over a copy of its source. With it, or
+/// with no plan, the probe the statement's own analysis and publication go under, unless it must stay this backend's.
+pub fn SPI_adopt_plpgsql(
+    src: &str,
+    parse_mode: RawParseMode,
+    argtypes: &[Oid],
+    cursor_options: i32,
+    scope: &[u8],
+) -> PgResult<(Option<SpiPlanPtr>, Option<plancache::SharedProbe>)> {
+    // A trigger's transition tables are names no key holds.
+    if !crate::current_query_env().is_null() {
+        return Ok((None, None));
+    }
+    let scratch = mcx::MemoryContext::new("SPI share");
+    let Some(probe) = plancache::SharedFunctionProbe(scratch.mcx(), scope)? else { return Ok((None, None)) };
+    let adopted = match plancache::SharedStatementCandidates(&probe, src, argtypes).first() {
+        Some(first) => plancache::AdoptCachedPlan(first, probe.moves())?,
+        None => None,
+    };
+    let Some(psrc) = adopted else {
+        // A refused copy moved the view: such a probe cannot vouch for what is analyzed next.
+        let probe = if probe.current() { Some(probe) } else { plancache::SharedFunctionProbe(scratch.mcx(), scope)? };
+        return Ok((None, probe));
+    };
+    plancache::LinkSharedExpression(psrc, &probe);
+    let saved = ::mcx::std_vec_from_slice("SPI_plan", argtypes).and_then(|argtypes| {
+        plancache::SaveCachedPlan(psrc)?;
+        Ok(register_plan(SpiPlanState { sources: vec![(psrc, 0)], oneshot: false, saved: true, cursor_options, argtypes, parse_mode }))
+    });
+    match saved {
+        Ok(ptr) => Ok((Some(ptr), Some(probe))),
+        Err(e) => {
+            plancache::DropCachedPlan(psrc);
+            Err(e)
+        }
+    }
 }
 
 /// SPI_plan_get_cached_plan's single-source precondition (SPI_is_cursor_plan

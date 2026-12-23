@@ -34,6 +34,7 @@ fn bound_cursor(comp: &mut crate::comp::CompState, argrow: Dno) {
             expr_id: 0,
             target_param: -1,
             target_is_local: false,
+            dotted: Default::default(),
         });
         v.cursor_explicit_argrow = argrow;
     }

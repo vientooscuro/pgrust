@@ -173,6 +173,16 @@ pub fn AcceptInvalidationMessages() -> PgResult<()> {
     accept()
 }
 
+/// This backend's caches are of the generations its views name: no sender stands between its bumps and the queue
+/// (`l2cache::Sending`), and nothing queued waits for this backend. What was read since `l2cache::view_moves` last moved
+/// is then of these generations too, and may be published as such.
+pub fn InvalidationsSettled() -> bool {
+    // The senders first: one that is gone by now has queued its messages.
+    !l2cache::sends_in_flight()
+        && !(sinval_seams::shared_invalid_messages_pending::is_installed()
+            && sinval_seams::shared_invalid_messages_pending::call())
+}
+
 /// The recursion depth `accept` raised for its extended invalidation, put back on any exit (an unwind too).
 struct DepthBack(i32);
 

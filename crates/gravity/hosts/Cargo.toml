@@ -89,6 +89,7 @@ lsyscache = { path = "../../backend/utils/cache/lsyscache" }
 typcache = { path = "../../backend/utils/cache/typcache" }
 funcapi = { path = "../../backend/utils/fmgr/funcapi" }
 arrayfuncs = { path = "../../backend/utils/adt/arrayfuncs" }
+adt_numeric = { path = "../../backend/utils/adt/numeric" }
 detoast_seams = { path = "../../backend/access/common/detoast_seams" }
 syscache_seams = { path = "../../backend/utils/cache/syscache_seams" }
 fmgr_core = { path = "../../backend/utils/fmgr/fmgr_core" }
@@ -164,7 +165,6 @@ gravity_hosts_rig = { path = "../hosts_rig" }
 funcapi = { path = "../../backend/utils/fmgr/funcapi" }
 detoast = { path = "../../backend/access/common/detoast" }
 pgrc_qa = { path = "../../backend/access/pgrcolumnar/pgrc_qa" }
-adt_numeric = { path = "../../backend/utils/adt/numeric" }
 adt_like = { path = "../../backend/utils/adt/like" }
 pgtz = { path = "../../backend/timezone/pgtz" }
 regex_core = { path = "../../backend/regex/regex_core" }

@@ -16,6 +16,8 @@ thread_local! {
     static SENT: RefCell<Vec<Vec<SharedInvalidationMessage>>> = const { RefCell::new(Vec::new()) };
     static PENDING: RefCell<Vec<SharedInvalidationMessage>> = const { RefCell::new(Vec::new()) };
     static NEST_LEVEL: Cell<i32> = const { Cell::new(1) };
+    // Batches queued by a sender that did not say it moved their generations.
+    static UNANNOUNCED: Cell<u32> = const { Cell::new(0) };
 }
 
 fn log(event: String) {
@@ -98,6 +100,7 @@ fn install() {
         });
         sinval_seams::send_shared_invalid_messages::set(|msgs| {
             SENT.with(|s| s.borrow_mut().push(msgs.to_vec()));
+            UNANNOUNCED.set(UNANNOUNCED.get() + u32::from(!l2cache::sends_in_flight()));
             Ok(())
         });
         sinval_seams::receive_shared_invalid_messages::set(|inval_fn, _reset_fn| {
@@ -140,6 +143,18 @@ fn commit_sends_catalog_message_after_local_processing() {
         }
         other => panic!("unexpected message {other:?}"),
     }
+}
+
+// Between a batch's bumps and its queueing every other backend can learn that the generations it adopts may be of
+// messages it has not seen (`InvalidationsSettled`).
+#[test]
+fn every_sender_stands_announced_until_its_batch_is_queued() {
+    install();
+    CacheInvalidateCatalog(1259).unwrap();
+    CacheInvalidateRelcacheByRelid(100).unwrap();
+    AtEOXact_Inval(true).unwrap();
+    ProcessCommittedInvalidationMessages(&sent_flat(), false, 5, 1663).unwrap();
+    assert_eq!((sent().len(), UNANNOUNCED.get()), (3, 0));
 }
 
 #[test]

@@ -6,8 +6,8 @@
 //! recorded with the arguments of its latest execution (`warm_statements::args_enabled`) is bound to them instead, as a
 //! client's Bind binds them, in a portal dropped before any Execute: its plan for those arguments is published with the
 //! source, and Gravity admits that plan (the process-wide front and program tiers and the code cache are filed), and the
-//! statements of the SQL-language bodies it calls with arguments the plan holds (sql_functions `warm`: planned with no
-//! user function run, admitted as a nested start, never offered as plans).
+//! statements of the SQL-language bodies it calls (sql_functions `warm`: planned without arguments, and with the ones the
+//! plan holds, no user function run, admitted as a nested start, and published).
 //! Every statement runs in its own read-only transaction under a time limit, and a text or a set of arguments that no
 //! longer prepares leaves the journal.
 //!

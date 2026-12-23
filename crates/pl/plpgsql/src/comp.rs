@@ -912,6 +912,7 @@ mod local_target_tests {
                 expr_id: 0,
                 target_param: varno,
                 target_is_local: true,
+                dotted: Default::default(),
             },
         }
     }
