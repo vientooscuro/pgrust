@@ -291,6 +291,103 @@ def changes_by_this_transaction(admin):
     other.close()
 
 
+def leaving_the_shared_statement(admin):
+    """A prepared statement taken from another session, and each thing that parts it from what that session left: the next
+    execution and the one after answer for the state of now, in the transaction that changed it and past its rollback."""
+    count = "select count(*) from ad where v >= $1"
+    everyone = [("9",)]
+
+    class Taker(Session):
+        """Its statement runs once before the change, taken from a session that prepared the same text and left."""
+        def __init__(self, query=count, setup=()):
+            first = Session("set search_path = sp", *setup)
+            first.pg.prepare(b"s", query.encode(), [23])
+            for _ in range(3):
+                first.pg.exec_prepared(b"s", [b"1"])
+            super().__init__("set search_path = sp", *setup)
+            self.query = query
+            self.pg.prepare(b"s", query.encode(), [23])
+            assert self.run() == everyone
+            first.close()
+            assert self.run() == everyone
+
+        def run(self, v=1):
+            return self.result(self.pg.exec_prepared(b"s", [str(v).encode()]))
+
+        def check(self, want, v=1):
+            for _ in range(2):
+                if isinstance(want, type):
+                    try:
+                        self.run(v)
+                    except want:
+                        continue
+                    raise AssertionError(want)
+                assert self.run(v) == want, (want, self.run(v))
+            assert self.rows("select statement from pg_prepared_statements where name = 's'") == [(self.query,)]
+
+    def fresh():
+        admin.sql("drop table if exists sp.ad, sp_a.ad", "create table sp.ad as select g as id, g as v, "
+                  "case when g % 3 = 0 then 'sp_reader' else 'sp_other' end as who from generate_series(1, 9) g",
+                  "grant select on sp.ad to sp_reader", "analyze sp.ad")
+
+    # another argument, and the plan cache emptied
+    fresh()
+    s = Taker()
+    s.check([("4",)], 6)
+    s.sql("discard plans")
+    s.check(everyone)
+    s.close()
+    # DDL and rows of other sessions, then of this one, kept and rolled back
+    for change, want in (("create index on sp.ad(v)", everyone), ("alter table sp.ad add column c int default 1", everyone),
+                         ("alter table sp.ad alter column v type bigint", everyone), ("delete from sp.ad where v > 5", [("5",)]),
+                         ("drop table sp.ad", errors.UndefinedTable)):
+        fresh()
+        s = Taker()
+        if not isinstance(want, type):
+            s.sql("begin", change)
+            s.check(want)
+            s.sql("rollback")
+            s.check(everyone)
+        admin.sql(change)
+        s.check(want)
+        s.close()
+    # the name found in another schema, a schema or a temporary table in front, and back
+    fresh()
+    admin.sql("create table sp_a.ad as select g as id, g as v from generate_series(1, 2) g")
+    s = Taker()
+    for path, want in (("sp_a", [("2",)]), ("sp", everyone), ("sp_a, sp", [("2",)]), ("sp_b, sp", everyone)):
+        s.sql(f"set search_path = {path}")
+        s.check(want)
+    s.sql("create temporary table ad(v int)")
+    s.check([("0",)])
+    s.sql("drop table pg_temp.ad")
+    s.check(everyone)
+    s.close()
+    # the role, its right taken away and given back
+    fresh()
+    s = Taker()
+    s.sql("set role sp_reader")
+    s.check(everyone)
+    admin.sql("revoke select on sp.ad from sp_reader")
+    s.check(errors.InsufficientPrivilege)
+    s.sql("reset role")
+    s.check(everyone)
+    s.sql("set role sp_reader")
+    admin.sql("grant select on sp.ad to sp_reader")
+    s.check(everyone)
+    # row security turned on under it, for the role and past it, and row_security off
+    admin.sql("alter table sp.ad enable row level security", "create policy p on sp.ad using (who = current_user)")
+    s.check([("3",)])
+    s.sql("set row_security = off")
+    s.check(errors.InsufficientPrivilege)
+    s.sql("reset role")
+    s.check(everyone)
+    s.sql("reset row_security", "set role sp_reader")
+    s.check([("3",)])
+    s.close()
+    admin.sql("drop table sp.ad")
+
+
 def files(admin):
     """A table that changes its file or its size under a held plan, in every way it can."""
     query = "select count(*), count(distinct a.v) from sp.grown a join sp.t b on b.id = a.v where a.id >= $1"
@@ -375,7 +472,7 @@ def main():
     admin = Session()
     admin.sql(SETUP)
     for check in (many_statements, failing_midway, failing_binds, roles, row_security, search_paths, settings, parameters,
-                  changes_by_others, changes_by_this_transaction, files):
+                  changes_by_others, changes_by_this_transaction, leaving_the_shared_statement, files):
         check(admin)
         print(check.__name__, "ok")
     admin.close()
