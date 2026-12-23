@@ -2898,3 +2898,21 @@ fn a_field_of_a_field_depends_on_the_row_type_between() {
         DropCachedPlan(h);
     }
 }
+
+// What analysis and planning read beside the plancache callbacks' caches: a name of these catalogs can mean another
+// object, or the object something else, with the statement's text and relations as they were.
+#[test]
+fn a_statement_depends_on_every_catalog_its_analysis_reads() {
+    let _serial = shared_setup();
+    let sql = "SELECT every catalog";
+    let store = TestStore::new(64 << 20);
+    let h = shared_source(sql);
+    let (plan, _) = bound(h, 1);
+    for cache in [CASTSOURCETARGET, COLLOID, CLAOID, AMPROCNUM, TSCONFIGOID, TSCONFIGMAP, TSDICTOID, ENUMOID] {
+        assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Published, "after cache {cache}'s");
+        l2cache::bump(l2cache::Domain::Cat(cache));
+        assert!(store.candidates(&open_probe(), sql, &[INT4OID]).is_empty(), "cache {cache}");
+    }
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}

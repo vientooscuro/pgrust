@@ -32,7 +32,37 @@ analyze pls.t; analyze pls_a.p; analyze pls_b.p;
 -- What a statement means beyond the relations it names.
 create type pls.inside as (g int, h int);
 create type pls.around as (f pls.inside);
+create type pls.rev as (v int);
+create collation pls.coll (provider = libc, locale = 'C');
+create text search configuration pls.conf (copy = simple);
 create function pls.nested(p pls.around) returns int language plpgsql stable as $$ begin return ((p).f).g; end $$;
+create function pls.collated(a text) returns bool language plpgsql stable as $$ begin return a < 'B' collate pls.coll; end $$;
+create function pls.words(a text) returns tsvector language plpgsql stable as $$ begin return to_tsvector('pls.conf', a); end $$;
+create function pls.tsv(a text) returns tsvector language plpgsql immutable as $$ begin return to_tsvector('pls.conf', a); end $$;
+create function pls.std() returns text language sql stable return to_tsvector('pls.conf', 'running dogs')::text;
+create function pls.folded() returns text language plpgsql stable as $$ begin return pls.tsv('running dogs')::text || pls.std(); end $$;
+create type pls.grade as enum ('b', 'c');
+create function pls.rank(a text) returns int language plpgsql immutable as $$
+begin return array_position(enum_range(null::pls.grade), a::pls.grade); end $$;
+create function pls.ranked() returns int language plpgsql stable as $$ begin return pls.rank('b'); end $$;
+create view pls.vw as select 1 as x;
+create function pls.viewed() returns int language plpgsql stable as $$ declare r int; begin select x into r from pls.vw; return r; end $$;
+create operator pls.<+> (function = int4pl, leftarg = int, rightarg = int);
+create function pls.combined(x int) returns int language plpgsql stable as $$ begin return x operator(pls.<+>) 3; end $$;
+create function pls.ordered(x int) returns text language plpgsql stable as $$
+declare r text; begin
+  select string_agg((e).v::text, ',' order by e) into r from (select row(i)::pls.rev as e from generate_series(1, x) i) s; return r;
+end $$;
+create function pls.rev_lt(pls.rev, pls.rev) returns bool language sql immutable as $$ select ($1).v > ($2).v $$;
+create function pls.rev_gt(pls.rev, pls.rev) returns bool language sql immutable as $$ select ($1).v < ($2).v $$;
+create function pls.rev_eq(pls.rev, pls.rev) returns bool language sql immutable as $$ select ($1).v = ($2).v $$;
+create function pls.rev_cmp(pls.rev, pls.rev) returns int language sql immutable as $$ select ($2).v - ($1).v $$;
+create operator pls.<<< (function = pls.rev_lt, leftarg = pls.rev, rightarg = pls.rev);
+create operator pls.>>> (function = pls.rev_gt, leftarg = pls.rev, rightarg = pls.rev);
+create operator pls.=== (function = pls.rev_eq, leftarg = pls.rev, rightarg = pls.rev);
+create operator family pls.rev_ops using btree;
+alter operator family pls.rev_ops using btree add operator 1 pls.<<< (pls.rev, pls.rev), operator 3 pls.=== (pls.rev, pls.rev),
+  operator 5 pls.>>> (pls.rev, pls.rev);
 
 create function pls.expr(n int) returns text language plpgsql stable as $$
 declare a int := 0; b int := 1; t int; r text := '';
@@ -361,6 +391,20 @@ CALLS = [
     ("trigger-other", "insert into pls.tt2 values ('y', $1::bigint) returning *", [1]),
     ("nested", "select pls.nested($1::pls.around)", ['("(1,2)")']),
     ("nested-top", "select (($1::pls.around).f).g", ['("(1,2)")']),
+    ("collated", "select pls.collated($1::text)", ["a"]),
+    ("collated-top", "select $1::text < 'B' collate pls.coll", ["a"]),
+    ("words", "select pls.words($1::text)", ["running dogs"]),
+    ("words-top", "select to_tsvector($1::regconfig, 'running dogs')", ["pls.conf"]),
+    ("words-folded", "select pls.folded() || $1::text", [""]),
+    ("words-folded-top", "select pls.tsv('running dogs')::text || pls.std() || $1::text", [""]),
+    ("ranked", "select pls.ranked() + $1::int", [0]),
+    ("ranked-top", "select pls.rank('b') + $1::int", [0]),
+    ("viewed", "select pls.viewed() + $1::int", [0]),
+    ("viewed-top", "select x + $1::int from pls.vw", [0]),
+    ("combined", "select pls.combined($1::int)", [5]),
+    ("combined-top", "select $1::int operator(pls.<+>) 3", [5]),
+    ("ordered", "select pls.ordered($1::int)", [3]),
+    ("ordered-top", "select string_agg((e).v::text, ',' order by e) from (select row(i)::pls.rev as e from generate_series(1, $1::int) i) s", [3]),
     ("kinds", """select j.a, array(select i from generate_series(1, 2) i), ((select row(j.a, 2)::pls.inside)).h, grouping(j.a),
         json_object('a': j.a returning jsonb), json_value('{"a": 1}'::jsonb, '$.a' returning int), coalesce(j.a, 0), greatest(j.a, 1),
         nullif(j.a, 3), j.a is distinct from 3, current_user = session_user, case j.a when 2 then 'two' end, xmlforest(j.a as x)::text
@@ -598,6 +642,14 @@ def transcript(conninfo, isolation):
 
     meaning("attributes swapped", {"nested", "nested-top"},
             "alter type pls.inside rename attribute g to x", "alter type pls.inside rename attribute h to g")
+    meaning("collation made anew", {"collated", "collated-top"}, "drop collation pls.coll", "create collation pls.coll (provider = icu, locale = 'en')")
+    meaning("label added", {"ranked", "ranked-top"}, "alter type pls.grade add value 'a' before 'b'")
+    meaning("words mapped", {"words", "words-top", "words-folded", "words-folded-top"}, "alter text search configuration pls.conf alter mapping for asciiword with english_stem")
+    meaning("view replaced", {"viewed", "viewed-top"}, "create or replace view pls.vw as select 2 as x")
+    meaning("operator made anew", {"combined", "combined-top"},
+            "drop operator pls.<+> (int, int)", "create operator pls.<+> (function = int4mul, leftarg = int, rightarg = int)")
+    meaning("order made default", {"ordered", "ordered-top"},
+            "create operator class pls.rev_ops default for type pls.rev using btree family pls.rev_ops as function 1 pls.rev_cmp(pls.rev, pls.rev)")
 
     # The relation, its columns' types and its statistics.
     s.Q("alter table pls.t add column extra int default 5")

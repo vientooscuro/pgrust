@@ -37,10 +37,12 @@ const GENERIC: [u8; 1] = [0xff];
 // The key of an entry with no plan at all: the analyzed statement alone.
 const SOURCE: [u8; 1] = [0xfe];
 
-// The syscaches the plancache callbacks listen to (InitPlanCache), and the casts: a session analyzes its first
-// statement under those of now, whatever a published analysis was made under.
-const WATCHED: [i32; 11] = [
-    CASTSOURCETARGET,
+// The syscaches the plancache callbacks listen to (InitPlanCache), then what else parse analysis and the planner read:
+// casts, collations, a type's default ordering and its support, and what an immutable function folded into the plan
+// reads (text search, the labels of enums). A session analyzes its first statement under those of now, whatever a
+// published analysis was made under. The other catalogs reach a statement through these or through its relations, whose
+// relcache messages stand for their rules, policies, triggers, constraints, indexes and extended statistics.
+const WATCHED: [i32; 18] = [
     PROCOID,
     TYPEOID,
     NAMESPACEOID,
@@ -51,6 +53,14 @@ const WATCHED: [i32; 11] = [
     AUTHMEMROLEMEM,
     AUTHOID,
     DATABASEOID,
+    CASTSOURCETARGET,
+    COLLOID,
+    CLAOID,
+    AMPROCNUM,
+    TSCONFIGOID,
+    TSCONFIGMAP,
+    TSDICTOID,
+    ENUMOID,
 ];
 
 const OWNER: memledger::Owner =
