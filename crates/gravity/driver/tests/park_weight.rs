@@ -105,7 +105,7 @@ impl Derive for ScratchDerive {
 
 /// Statement `k`: its program's rows (the arena's weight) and what its source keeps differ from its neighbours'.
 fn build(k: u64) -> Box<Node> {
-    let rows = 64usize << (2 * (k % 5));
+    let rows = 64u32 << (2 * (k % 5));
     let kept = [0, 200, 9_000, 0, 40_000, 1_500, 120_000][(k % 7) as usize];
     Box::new(Node::build(Arc::new(p_rows(rows)), &mut ScratchDerive { kept }))
 }
@@ -116,7 +116,7 @@ fn key(k: u64) -> PlanKey {
 
 /// One run of statement `k`: its Node taken or built, its source given a run's bytes.
 fn start(park: &mut Park, k: u64) -> Box<Node> {
-    let rows = 64usize << (2 * (k % 5));
+    let rows = 64u32 << (2 * (k % 5));
     let mut n = park.take(key(k), p_rows(rows).key).unwrap_or_else(|| build(k));
     let run = 100 + 7_000 * (k % 4);
     n.source_mut(0).expect("a source").seek(&[run as Datum], &[0]).unwrap();
