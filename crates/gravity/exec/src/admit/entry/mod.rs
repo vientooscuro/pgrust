@@ -1870,16 +1870,27 @@ fn rearm(qd: &mut QueryDesc, snapshot: Option<Snapshot>, params: ParamListHandle
     Ok(true)
 }
 
+/// A retained execution ended clean at its park, so its program goes back to the plan memo with the portal, unless the pool
+/// trimmed since (memory pressure) or the session is ending: the plan cache, asked for the plan's key, is gone by then.
+fn parked_program_stays(parked_trims: u64) -> bool {
+    parked_trims == pool_trims() && !elog::config::proc_exit_inprogress()
+}
+
 fn release_query_desc(h: QueryDescHandle) {
     if !is_ours(h) {
         foreign(h);
     }
     let mut qd = remove(h);
-    drop(run::close(&mut qd, false));
-    // D2190: the failed execution's admission is dropped here, never filed back; the Node close parked under its key was
-    // built over it
+    let closed = run::close(&mut qd, false);
+    let clean = qd.parked && closed.is_ok() && parked_program_stays(qd.parked_trims);
+    drop(closed);
     if let Some(serve) = qd.serve.take() {
-        keyed::forsake(serve.home, serve.key, serve.a);
+        match clean {
+            true => keyed::unpark(serve.home, serve.key, qd.cplan, qd.plannedstmt(), serve.a),
+            // D2190: the failed execution's admission is dropped here, never filed back; the Node close parked under its
+            // key was built over it
+            false => keyed::forsake(serve.home, serve.key, serve.a),
+        }
     }
     // S2: a top-level statement's end drops the serves its nested calls kept (shelf.rs)
     if !in_statement() {
@@ -2116,5 +2127,17 @@ mod removed_tests {
             assert!(e.hint().is_some_and(|h| !h.is_empty()), "{road:?}");
             assert_eq!(crate::runner::refusal_of(&e), Some(&msg["gravity: refused (".len()..msg.len() - 1]));
         }
+    }
+
+    /// A portal parked at the session's end goes after the plan cache did: its program must not ask for the plan's key.
+    #[test]
+    fn a_parked_program_stays_until_the_pool_trims_or_the_session_ends() {
+        let trims = super::pool_trims();
+        assert!(super::parked_program_stays(trims));
+        assert!(!super::parked_program_stays(trims.wrapping_add(1)));
+        elog::config::set_proc_exit_inprogress(true);
+        let ending = super::parked_program_stays(trims);
+        elog::config::set_proc_exit_inprogress(false);
+        assert!(!ending);
     }
 }

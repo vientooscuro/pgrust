@@ -47,6 +47,20 @@ pub fn key_of(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>) -> Option<PlanKe
     entry_key(cplan, pstmt)
 }
 
+/// The admission of a retained execution whose parked portal goes (evicted, or its rearm declined): it ran clean, so it
+/// goes back into the memo slot it was lent from, as a named portal's (`Backend::give_back_away`); a replanned
+/// statement's retires.
+pub fn unpark(home: usize, key: Option<PlanKey>, cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, a: Box<Admitted>) {
+    let Some(key) = key else { return };
+    let mut a = Some(a);
+    if entry_key(cplan, pstmt) == Some(key) {
+        let _ = crate::admit::reentry::at_idle(home, |b| b.give_back_away(key, a.take().expect("once")));
+    }
+    if let Some(a) = a {
+        crate::admit::reentry::retire(home, key, a);
+    }
+}
+
 /// D2190: a keyed execution's admission dropped, not filed back (a failed run's desc released): the key's parked Nodes
 /// go with it (`Backend::drop_admission`).
 pub fn forsake(home: usize, key: Option<PlanKey>, a: Box<Admitted>) {

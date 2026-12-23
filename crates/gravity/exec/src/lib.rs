@@ -464,6 +464,7 @@ impl Backend {
     }
 
     pub fn remember_refusal(&mut self, key: PlanKey) {
+        self.unlend(key); // the refusal takes the place of the verdict that names a lent slot
         let displaced = self.memo.insert(key, Verdict::Refused);
         self.release(displaced);
     }
@@ -540,7 +541,7 @@ impl Backend {
         };
         // D2190: the plan replaced in the key's own slot drops after the Nodes parked under its key
         if let Some(old) = self.plans[idx].take() {
-            self.drop_admission(old.key, old.served);
+            self.drop_parked(old.key, old.served);
         }
         self.file(idx, key, served);
         self.owners[idx] = Some(key);
@@ -557,7 +558,6 @@ impl Backend {
         // D2663: its catalog reads moved: dropped with the Nodes parked under its key, as a failed run's admission, its
         // slot freed
         if Backend::catalog_stale(&served) {
-            self.unlend(key);
             return self.drop_admission(key, served);
         }
         match self.lookup(key) {
@@ -580,10 +580,7 @@ impl Backend {
     pub fn give_back_away(&mut self, key: PlanKey, served: Box<Admitted>) {
         match self.lookup(key) {
             Some(Verdict::Served(i)) if self.lent(i as usize, key) && !Backend::catalog_stale(&served) => self.file(i as usize, key, served),
-            _ => {
-                self.unlend(key);
-                self.drop_admission(key, served)
-            }
+            _ => self.drop_admission(key, served),
         }
     }
 
@@ -599,8 +596,8 @@ impl Backend {
         self.plans[i] = Some(Served { key, served });
     }
 
-    /// C3 S4c: `key`'s slot, lent to the execution giving back a plan the memo no longer takes (its catalog reads moved),
-    /// freed with its verdict; nothing when the slot is not lent for `key`.
+    /// `key`'s slot, lent to the execution whose plan does not come back, freed with its verdict; nothing when the slot is
+    /// not lent for `key`.
     fn unlend(&mut self, key: PlanKey) {
         if let Some(Verdict::Served(i)) = self.memo.probe(key) {
             if self.lent(i as usize, key) {
@@ -612,8 +609,14 @@ impl Backend {
 
     /// D2190: an execution's admission dropped rather than filed back (its run failed, or another execution of the key
     /// filed first). A Node parked under the key may have been built over it (a recipe reading its parameter copy), so
-    /// the key's parked Nodes drop too: the next execution builds its Node over its own admission.
+    /// the key's parked Nodes drop too: the next execution builds its Node over its own admission. The slot it was lent
+    /// from is freed: left owned and empty, `MAX_PLANS` such keys left every Bind without a slot.
     pub fn drop_admission(&mut self, key: PlanKey, served: Box<Admitted>) {
+        self.unlend(key);
+        self.drop_parked(key, served);
+    }
+
+    fn drop_parked(&mut self, key: PlanKey, served: Box<Admitted>) {
         self.entry.park().drop_for(key.handle);
         drop(served);
     }
@@ -1001,6 +1004,57 @@ mod d1789_slot_owners {
         assert!(b.remember_served(key(2), admitted(&p)).is_some_and(|j| j != i), "the memo has room for another key");
         b.drop_plans(None);
         assert_eq!(Arc::strong_count(&p), 1, "no plan leaked");
+    }
+
+    /// An execution whose plan does not come back (it failed, its statement was replanned) frees the slot it was lent
+    /// from: more keys than the memo has slots go through one after another and none is refused a slot.
+    #[test]
+    fn a_dropped_admission_frees_the_slot_it_was_lent_from() {
+        let mut b = Backend::new_for_test();
+        let p = program();
+        for h in 0..=MAX_PLANS as u64 {
+            let i = b.remember_served(key(h), admitted(&p)).unwrap_or_else(|| panic!("key {h}: no slot"));
+            let out = b.plans[i].take().expect("filed").served; // checked out, as `take_served`
+            b.drop_admission(key(h), out);
+            assert_eq!((b.lookup(key(h)), b.owners[i]), (None, None), "key {h}: verdict and slot freed");
+        }
+        assert_eq!(Arc::strong_count(&p), 1);
+        // an execution of the key that did come back keeps its plan
+        let i = b.remember_served(key(1), admitted(&p)).expect("filed");
+        b.drop_admission(key(1), admitted(&p));
+        assert!(b.plans[i].is_some() && b.owners[i] == Some(key(1)) && b.lookup(key(1)) == Some(Verdict::Served(i as u16)));
+        // a refusal over a lent slot's verdict frees the slot too: the plan out finds the refusal and is dropped
+        let out = b.plans[i].take().expect("filed").served;
+        b.remember_refusal(key(1));
+        assert_eq!(b.owners[i], None);
+        b.file_back(key(1), out);
+        assert_eq!((b.lookup(key(1)), Arc::strong_count(&p)), (Some(Verdict::Refused), 1));
+    }
+
+    /// More statements than the memo has slots, each retained by a parked portal that the next ones evict
+    /// (`keyed::unpark`): each plan goes back to its slot, so every later turn finds it filed or takes an evictable slot.
+    #[test]
+    fn evicted_portals_give_their_plans_back() {
+        let mut b = Backend::new_for_test();
+        let p = program();
+        let mut parked = std::collections::VecDeque::new(); // alloc: Cold
+        let (mut admitted_now, turns) = (0, 3 * MAX_PLANS as u64);
+        for h in (0..turns).map(|t| t % (MAX_PLANS as u64 / 2)) {
+            let i = match b.lookup(key(h)) {
+                Some(Verdict::Served(i)) if b.admitted(i as usize, key(h)).is_some() => i as usize,
+                _ => {
+                    admitted_now += 1;
+                    b.remember_served(key(h), admitted(&p)).expect("a slot")
+                }
+            };
+            parked.push_back((key(h), b.plans[i].take().expect("filed").served)); // alloc: Cold
+            if parked.len() > 8 {
+                let (k, a) = parked.pop_front().expect("parked");
+                b.give_back_away(k, a);
+            }
+        }
+        assert_eq!(admitted_now, MAX_PLANS / 2, "each statement admitted once");
+        assert_eq!(b.owners.iter().flatten().count(), MAX_PLANS / 2);
     }
 
     /// W8-EQUIVCLASS-SORTOP (code review r1 S1): an admission holding the no-order-proc raise is never filed (no verdict,
