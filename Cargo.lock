@@ -19371,6 +19371,7 @@ dependencies = [
  "lmgr",
  "lmgr_proc",
  "lsyscache",
+ "lwlock",
  "mbutils",
  "mcx",
  "miscinit",
