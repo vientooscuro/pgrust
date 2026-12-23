@@ -808,12 +808,10 @@ enum SimpleState {
 // Lifetime: FUNCTION-scoped, revalidated per evaluation. C re-pins the plan
 // per transaction (expr_simple_plan_lxid + the resowner arm of
 // CachedPlanIsSimplyValid, pl_exec.c:6060-6070) because its pins live in a
-// transaction-lifetime resowner, and rebuilds the ExprState per transaction
-// (expr_simple_lxid, pl_exec.c:6172) because its memory home — the shared
-// simple_eval_estate — dies at transaction end (plpgsql_xact_cb,
-// pl_exec.c:8701). Neither constraint exists here: the plan pin is a manual
-// refcount and the program owns its memory (`ctx`), so both survive until
-// CachedPlanIsSimplyValid fails. That check runs before EVERY evaluation
+// transaction-lifetime resowner; the pin here is a manual refcount and lasts
+// until CachedPlanIsSimplyValid fails. The program is compiled anew in each
+// transaction, as C's ExprState is (expr_simple_lxid, pl_exec.c:6172), from
+// the same plan (`recompile`). The validity check runs before EVERY evaluation
 // (pl_exec.c:6060) and covers everything the compile bakes in: source and
 // plan validity reflect relcache invals plus PROCOID/TYPEOID invalItems
 // (inlined-function redefinition, ALTER DOMAIN constraint changes — see
@@ -838,6 +836,10 @@ struct SimpleExpr {
     mutable: bool,
     // Its first evaluation is to offer its plan (`offer_plan`).
     offer: bool,
+    // What the program was compiled from, for the next transaction's (`recompile`): it holds while the plan does.
+    node: types_nodes::Node<'static>,
+    rw: Option<(*const (), types_portal::params::ParamCallbackFn)>,
+    ro_params: Box<[*const ()]>,
     // The top-level FuncExpr whose array result the assignment target adopts
     // (0 = none): a PL/pgSQL callee returns its array R/W to it.
     adopt_call: usize,
@@ -852,6 +854,39 @@ struct SimpleExpr {
     // after `state` (C: the state dies with simple_eval_estate's context).
     #[allow(dead_code)] // never read: held for ownership + drop order only
     ctx: Ctx,
+}
+
+impl SimpleExpr {
+    // ExecInitExprWithParams for a new transaction (pl_exec.c:6172): the EXECUTE checks and the functions' state are
+    // of that transaction, the plan and what was found out about it are not. On an error the old program is gone too.
+    fn recompile(&mut self) -> PgResult<()> {
+        let (ctx, state) = compile_simple(self.node, self.rw, &self.ro_params)?;
+        // The old program goes before the memory it lives in.
+        self.state = state;
+        self.ctx = ctx;
+        self.lxid = current_lxid();
+        Ok(())
+    }
+}
+
+// Function-lifetime memory home for the compiled program (C compiles into simple_eval_estate->es_query_cxt), and the
+// program: datum references are callback steps, as C's plpgsql_param_compile makes them (pl_exec.c:6465-6488).
+fn compile_simple(
+    node: types_nodes::Node<'static>,
+    rw: Option<(*const (), types_portal::params::ParamCallbackFn)>,
+    ro_params: &[*const ()],
+) -> PgResult<(Ctx, mcx::PgBox<'static, execexpr::ExprState<'static>>)> {
+    let ctx = Ctx::new_start_small("PLpgSQL simple expression");
+    let ro_params = ::mcx::slice_in(ctx.mcx(), ro_params)?.leak();
+    let bind = types_portal::params::ParamBind {
+        param_callback: Some(simple_param_eval),
+        param_expanded: Some(simple_param_expanded),
+        param_rw: rw,
+        param_ro_expanded: Some((ro_params, simple_param_eval_ro as types_portal::params::ParamCallbackFn)),
+        ..types_portal::params::ParamBind::NONE
+    };
+    let state = execexpr::exec_init_expr(ctx.mcx(), Some(node), bind)?.expect("an expression compiles to a program");
+    Ok((ctx, state))
 }
 
 impl Drop for SimpleExpr {
@@ -3075,18 +3110,18 @@ impl<'a> Estate<'a> {
             SimpleTake::Ready(se) => se,
             SimpleTake::Skip | SimpleTake::Build { .. } => return Ok(None),
         };
-        let se = simple_expr_portal_snapshot(expr.expr_id, se)?;
-        // Within its transaction the compiled state keeps the EXECUTE ACL
-        // verdicts it was built with, whatever the current user (C).
-        if se.lxid != current_lxid() {
-            let plan = se.plan;
-            drop(se);
-            put_simple(expr.expr_id, plan, SimpleState::Unknown);
-            return Ok(None);
-        }
+        let mut se = simple_expr_portal_snapshot(expr.expr_id, se)?;
         // Every exit below must restore the InUse slot (an error leaving it
         // InUse would silently demote this expression to SPI forever).
-        match plancache::CachedPlanIsSimplyValid(se.psrc, se.cplan) {
+        let valid = plancache::CachedPlanIsSimplyValid(se.psrc, se.cplan).and_then(|valid| {
+            // Within its transaction the compiled state keeps the EXECUTE ACL
+            // verdicts it was built with, whatever the current user (C).
+            if valid && se.lxid != current_lxid() {
+                se.recompile()?;
+            }
+            Ok(valid)
+        });
+        match valid {
             Ok(true) => self.eval_simple_taken(expr, se).map(Some),
             // C's replan arm resets to "not simple" and rebuilds in place
             // (pl_exec.c:6072-6142); here the slow path redetermines after
@@ -3345,27 +3380,8 @@ impl<'a> Estate<'a> {
                 };
                 (p, fetch)
             });
-            let ro_params = self.expanded_reader_params(plan_expr.0, rw.map(|r| r.0))?;
-            // Function-lifetime memory home for the compiled program (C
-            // compiles into simple_eval_estate->es_query_cxt and rebuilds
-            // per transaction, pl_exec.c:6172-6180; see SimpleExpr's
-            // lifetime note for why no rebuild is needed here).
-            let ctx = Ctx::new_start_small("PLpgSQL simple expression");
-            let ro_params = ::mcx::slice_in(ctx.mcx(), &ro_params)?.leak();
-            let bind = types_portal::params::ParamBind {
-                param_callback: Some(simple_param_eval),
-                param_expanded: Some(simple_param_expanded),
-                param_rw: rw,
-                param_ro_expanded: Some((
-                    ro_params,
-                    simple_param_eval_ro as types_portal::params::ParamCallbackFn,
-                )),
-                ..types_portal::params::ParamBind::NONE
-            };
-            let Some(state) = execexpr::exec_init_expr(ctx.mcx(), Some(plan_expr.0), bind)?
-            else {
-                return Ok(SimpleBuild::NotSimple);
-            };
+            let ro_params = self.expanded_reader_params(plan_expr.0, rw.map(|r| r.0))?.into_boxed_slice();
+            let (ctx, state) = compile_simple(plan_expr.0, rw, &ro_params)?;
             // C exec_save_simple_expr (pl_exec.c:8349): immutable
             // expressions skip the per-eval CCI + snapshot ceremony.
             let mutable = clauses::contain_mutable_functions(plan_expr.0)?;
@@ -3394,6 +3410,9 @@ impl<'a> Estate<'a> {
                 rettypmod: plan_expr.2,
                 mutable,
                 offer: EXPR_PLANS.with(|t| t.borrow().get(&expr.expr_id).is_some_and(|e| e.share.is_some())),
+                node: plan_expr.0,
+                rw,
+                ro_params,
                 adopt_call,
                 bare_rec,
                 ctx,
