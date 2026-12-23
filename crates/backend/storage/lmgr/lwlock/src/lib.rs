@@ -1200,7 +1200,11 @@ pub fn LWLockReleaseAbove(mark: usize) {
 pub fn LWLockScoped<T>(f: impl FnOnce() -> PgResult<T>) -> PgResult<T> {
     let mark = LWLocksHeldCount();
     let result = f();
-    if result.is_err() {
+    if let Err(err) = &result {
+        // errstart already made an ereport in a critical section a PANIC; an
+        // error built by hand gets here as an ERROR and must not reach the
+        // caller's cleanup, which could wait on the page it left locked.
+        elog::panic_on_crit_section_escape(err);
         LWLockReleaseAbove(mark);
     }
     result

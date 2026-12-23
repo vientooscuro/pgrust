@@ -47,3 +47,4 @@ snapmgr_seams = { path = "../../../utils/time/snapmgr_seams" }
 
 [dev-dependencies]
 lock_seams = { path = "../../../storage/lmgr/lock_seams" }
+lwlock = { path = "../../../storage/lmgr/lwlock" }
