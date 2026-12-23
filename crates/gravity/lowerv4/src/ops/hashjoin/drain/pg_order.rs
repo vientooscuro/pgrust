@@ -8,7 +8,9 @@
 //! listed). The build runs serial and keeps its records in input order (`A_ORDER`). NULL-keyed rows come last, in input
 //! order, as PostgreSQL 19 returns the tuplestore it keeps them in. A RIGHT SEMI drain's probe hands each build row on at
 //! its first match (`semi_hands`), so its rows are all joined ones. One probe row's matches come in the chain's order of a
-//! table that did not grow, as in every served hash join. A helper file (no rows). Owner M7-DRAIN.
+//! table that did not grow, as in every served hash join. What is not placed: the order inside another hash join the drain's
+//! rows pass (its build may run parallel, chain_order.rs), and the first of several source rows where the target's own scan
+//! probes the source's hash with no drain. A helper file (no rows). Owner M7-DRAIN.
 use gravity_decompose::graph::DrainOrder;
 use gravity_decompose::join::JoinDesc;
 use gravity_decompose::Op;
