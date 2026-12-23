@@ -1395,6 +1395,13 @@ pub fn fold() {
     })
 }
 
+/// The current account's bytes now, the calling thread's pending ones in: the difference of two readings is what the
+/// thread kept between them.
+pub fn net_now() -> i64 {
+    fold();
+    account_net(current())
+}
+
 /// Door 2: `bytes` of a direct mapping committed (made writable, mapped) on the current account.
 #[cfg(test)]
 #[inline]

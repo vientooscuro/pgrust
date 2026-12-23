@@ -1583,6 +1583,14 @@ fn serializable_read(heap: &RelationData<'_>, snapshot: &SnapshotData<'_>) -> Pg
 }
 
 impl<S: SampleFilter> Source for HeapRangeSource<S> {
+    fn rest(&mut self) {
+        self.scratch.rest();
+    }
+
+    fn context_bytes(&self) -> usize {
+        self.scratch.held_bytes()
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         self.scratch.home_statement();
         self.bind_pg(b).map_err(crate::stash)?;

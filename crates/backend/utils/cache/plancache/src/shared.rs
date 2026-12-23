@@ -589,6 +589,63 @@ struct SourcePart {
     root: Option<SendRoot>,
 }
 
+/// What the executor's side worked out about a published plan, kept with the
+/// plan for the next backend that reads it in place.
+#[derive(Default)]
+pub struct PlanNotes(OnceLock<Box<Mutex<Vec<PlanNote>>>>);
+
+pub type PlanNote = Arc<dyn core::any::Any + Send + Sync>;
+
+// One per way sessions of one environment admit a plan, and a few made anew
+// after a catalog change the entry outlives.
+const PLAN_NOTES: usize = 4;
+
+/// A reader's hold on a note, which may be replaced meanwhile. What it says of
+/// the plan's nodes is good while the reader's reference to the plan is.
+pub struct KeptNote(core::mem::ManuallyDrop<PlanNote>);
+
+impl KeptNote {
+    pub fn get<T: core::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl Drop for KeptNote {
+    fn drop(&mut self) {
+        // the last hold on a replaced note frees it: on the store's account
+        let _home = home().enter();
+        // SAFETY: dropped once, here.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
+impl PlanNotes {
+    /// The notes kept now, the oldest first.
+    pub fn all(&self) -> [Option<KeptNote>; PLAN_NOTES] {
+        let Some(kept) = self.0.get() else { return Default::default() };
+        let kept = lock(kept);
+        core::array::from_fn(|i| kept.get(i).map(|n| KeptNote(core::mem::ManuallyDrop::new(n.clone()))))
+    }
+
+    /// Keep the note `make` builds, on the store's account: in the place of
+    /// `spent`, a note that serves nobody any more, else, when there is no
+    /// free one, of the oldest. Whether it took another's.
+    pub fn keep(&self, spent: Option<&KeptNote>, make: impl FnOnce() -> PlanNote) -> bool {
+        let _home = home().enter();
+        let note = make();
+        let mut kept = lock(self.0.get_or_init(Default::default));
+        let gone = spent.and_then(|s| kept.iter().position(|n| Arc::ptr_eq(n, &s.0))).or((kept.len() >= PLAN_NOTES).then_some(0));
+        let gone = gone.map(|i| kept.remove(i));
+        kept.push(note);
+        drop(kept);
+        gone.is_some()
+    }
+}
+
+fn lock(kept: &Mutex<Vec<PlanNote>>) -> std::sync::MutexGuard<'_, Vec<PlanNote>> {
+    kept.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Entry {
     hash: u64,
     env: Env,
@@ -607,6 +664,7 @@ struct Entry {
     // Copied by some backend at least once: evicted after those never copied.
     adopted: AtomicBool,
     stmts: &'static [PlannedStmt<'static>],
+    notes: PlanNotes,
     // Holds the plan. Taken only by the drop.
     root: Option<SendRoot>,
 }
@@ -618,7 +676,7 @@ struct Entry {
 unsafe impl Send for SourcePart {}
 // SAFETY: as `Send`: shared references only read.
 unsafe impl Sync for SourcePart {}
-// SAFETY: as `SourcePart`, for the plan and its root.
+// SAFETY: as `SourcePart`, for the plan and its root; the notes are Send and Sync.
 unsafe impl Send for Entry {}
 // SAFETY: as `Send`: shared references only read.
 unsafe impl Sync for Entry {}
@@ -1015,6 +1073,23 @@ pub(super) fn plan_opt(pc: &mut PlanCache, h: CachedPlanHandle) -> Option<&mut C
     }
     let (idx, generation) = decode(h.0);
     pc.plans.get_mut(idx).and_then(Option::as_mut).filter(|p| p.handle_gen == generation)
+}
+
+/// Whether the handle still names a plan. Every other reader of a plan's
+/// handle asserts it.
+pub fn CachedPlanLives(h: CachedPlanHandle) -> bool {
+    with_cache(|pc| plan_opt(pc, h).is_some())
+}
+
+/// The notes kept with the plan when it is a published one this backend reads
+/// in place. As the plan's statements, they are good while the caller's
+/// reference to the plan is.
+pub fn CachedPlanNotes(h: CachedPlanHandle) -> Option<&'static PlanNotes> {
+    with_cache(|pc| {
+        let notes: *const PlanNotes = &plan_opt(pc, h)?.shared.as_ref()?.0.notes;
+        // SAFETY: the plan holds its entry until its last reference is gone, and an entry never moves in its Arc.
+        Some(unsafe { &*notes })
+    })
 }
 
 /// The generation of the bound plan in the source's slot. None for a source
@@ -1420,6 +1495,7 @@ fn snapshot(
         last_use: AtomicU64::new(0),
         adopted: AtomicBool::new(false),
         stmts,
+        notes: PlanNotes::default(),
         root,
     })
 }

@@ -670,7 +670,7 @@ fn simple_at(pstmt: &PlannedStmt<'_>, dest: &mut DestReceiver<'_>, mut kept_snap
         // D4454: the admission is written once into this frame's slot and read there (never moved through the layers)
         let mut slot = None;
         DEFER_REFUSAL_LINE.with(|c| c.set(armed && kept_snap.is_none()));
-        let admitted = crate::admit::unfiled(|| admit_any(b, mcx, pstmt_s, ParamListHandle::NULL, false, false, WORDS, &mut slot));
+        let admitted = crate::admit::unfiled(|| admit_any(b, mcx, pstmt_s, ParamListHandle::NULL, None, false, false, WORDS, &mut slot));
         DEFER_REFUSAL_LINE.with(|c| c.set(false));
         if admitted.as_ref().is_err_and(|e| refusal_of(e).is_some()) && kept_snap.is_none() {
             ADMISSION_REFUSED.with(|c| c.set(true));

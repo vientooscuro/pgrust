@@ -1800,7 +1800,9 @@ fn source_is_published_without_a_plan_and_adopted_for_any_arguments() {
     }
     let all = store.candidates(&probe, sql, &[INT4OID]);
     assert_eq!(all.len(), 3, "the source and two bindings");
-    assert!(store.bytes() < alone + entry_bytes(&all[1]), "{} bytes over {alone}", store.bytes());
+    // Each entry counts the source part: a second copy of it anywhere would take more than `alone` spares.
+    let counted: usize = all.iter().map(entry_bytes).sum();
+    assert!(store.bytes() + alone < counted, "{} bytes of {counted}, the source {alone}", store.bytes());
     assert_eq!(store.publish_source(h, &probe, &[INT4OID]), SharedEvent::Duplicate);
     drop(all);
 
@@ -2002,6 +2004,56 @@ fn adopted_bound_plan_reads_the_entry_in_place_and_pins_it() {
     assert_eq!(plan_text(with_source(h2, |s| s.gplan).unwrap()), plan_text(plan));
     DropCachedPlan(h2);
     assert_eq!(entry_plan(&keep).1, 1, "the dropped source let go of its plan and its trees");
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+/// What one backend notes beside a published plan the next one finds, on the plan's own handle: never on a plan of its
+/// own, one note a place, and gone with the entry.
+#[test]
+fn a_published_plans_notes_are_every_readers_until_it_goes() {
+    struct Note(u32, std::sync::Arc<()>);
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let (h, plan, found) = published(&store, "SELECT shared noted");
+    assert!(CachedPlanNotes(plan).is_none(), "the publisher runs the plan it built, not the entry's copy");
+    let bound = |h2| {
+        with_int_param(7, |params| {
+            assert!(AdoptBoundPlan(h2, &found, params).unwrap());
+            GetBoundPlan(h2, params).unwrap().0
+        })
+    };
+    let seen = |notes: &PlanNotes| notes.all().iter().flatten().map(|n| n.get::<Note>().expect("a note").0).collect::<Vec<_>>();
+    let alive = std::sync::Arc::new(());
+    let first = adopt_saved(&found);
+    let read = bound(first);
+    let notes = CachedPlanNotes(read).expect("a plan read in place");
+    assert!(seen(notes).is_empty());
+    for i in 1..=4 {
+        assert!(!notes.keep(None, || std::sync::Arc::new(Note(i, alive.clone()))), "a free place");
+    }
+    // Full: a note its reader found spent goes first, else the oldest; a reader keeps what it holds.
+    let held = notes.all();
+    assert!(notes.keep(held[2].as_ref(), || std::sync::Arc::new(Note(5, alive.clone()))));
+    assert_eq!(seen(notes), [1, 2, 4, 5]);
+    assert!(notes.keep(held[2].as_ref(), || std::sync::Arc::new(Note(6, alive.clone()))));
+    assert_eq!(seen(notes), [2, 4, 5, 6]);
+    assert_eq!(held[0].as_ref().and_then(|n| n.get::<Note>()).map(|n| n.0), Some(1));
+    drop(held);
+    ReleaseCachedPlan(read);
+    DropCachedPlan(first);
+
+    let second = adopt_saved(&found);
+    let read = bound(second);
+    assert_eq!(seen(CachedPlanNotes(read).unwrap()), [2, 4, 5, 6]);
+    drop(found);
+    drop(store);
+    assert_eq!(std::sync::Arc::strong_count(&alive), 5, "the plan keeps its entry, and the entry its notes");
+    assert!(CachedPlanLives(read));
+    ReleaseCachedPlan(read);
+    DropCachedPlan(second);
+    assert!(!CachedPlanLives(read) && !CachedPlanLives(CachedPlanHandle::NULL));
+    assert_eq!(std::sync::Arc::strong_count(&alive), 1);
     ReleaseCachedPlan(plan);
     DropCachedPlan(h);
 }

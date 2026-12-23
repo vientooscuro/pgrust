@@ -192,6 +192,22 @@ pub fn nested_kept_keeps(held: u64, more: u64) -> bool {
     held.saturating_add(more) <= crate::consts::get(crate::consts::K::NestedKeptBytes)
 }
 
+/// The most recent executions of a statement level whose Nodes and admissions stay whatever they hold: a session of a few
+/// heavy statements is not what the two bounds below are for.
+pub const SESSION_NEWEST: usize = 8;
+
+/// A level's parked Nodes, `n` holding `held` bytes, all stay.
+#[inline]
+pub fn session_nodes_keep(n: usize, held: u64) -> bool {
+    n <= SESSION_NEWEST || held <= crate::consts::get(crate::consts::K::SessionNodesBytes)
+}
+
+/// A level's filed admissions of `held` bytes all stay (past `SESSION_NEWEST` of them).
+#[inline]
+pub fn session_plans_keep(held: u64) -> bool {
+    held <= crate::consts::get(crate::consts::K::SessionPlansBytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +243,15 @@ mod tests {
         set(K::NestedKeptBytes, 0);
         assert!(!nested_kept_keeps(0, 1));
         crate::consts::reset();
+    }
+
+    #[test]
+    fn a_level_keeps_its_newest_and_no_more_than_its_bytes() {
+        use crate::consts::{get, K};
+        let (nodes, plans) = (get(K::SessionNodesBytes), get(K::SessionPlansBytes));
+        assert!(session_nodes_keep(SESSION_NEWEST + 1, nodes) && !session_nodes_keep(SESSION_NEWEST + 1, nodes + 1));
+        assert!(session_nodes_keep(SESSION_NEWEST, u64::MAX), "a few heavy ones stay");
+        assert!(session_plans_keep(plans) && !session_plans_keep(plans + 1));
     }
 
     #[test]

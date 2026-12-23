@@ -75,6 +75,20 @@ impl Root {
         self.0.reset();
     }
 
+    /// `MemoryContext::rest`: no block while nothing is in it.
+    pub fn rest(&mut self) {
+        self.0.rest();
+    }
+
+    pub fn rested(mut self) -> Root {
+        self.rest();
+        self
+    }
+
+    pub fn held_bytes(&self) -> usize {
+        self.0.held_bytes()
+    }
+
     /// Bytes the context holds now.
     pub fn used(&self) -> usize {
         self.0.used()

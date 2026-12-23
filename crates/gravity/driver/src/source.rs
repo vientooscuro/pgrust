@@ -334,6 +334,12 @@ pub trait Source {
     }
     fn park(&mut self) {}
     fn unpark(&mut self) {}
+    /// Its Node parks, the keep-warm switch or not: its contexts give their blocks back (`Root::rest`).
+    fn rest(&mut self) {}
+    /// The bytes of its contexts' blocks, which `rest` left: fixed while its Node is parked.
+    fn context_bytes(&self) -> usize {
+        0
+    }
     /// D4554: the bytes `park` would give back now: a warm worker set's buffers in the slot depot (the keep-warm switch
     /// leaves them with the set), which the depot's reclaim parks under pressure. Default: none.
     fn park_bytes(&self) -> usize {

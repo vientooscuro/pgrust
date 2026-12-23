@@ -44,6 +44,14 @@ pub(super) fn tpl_list<T>(root: &mut mcx::SendRoot) -> super::TplVec<T> {
     allocator_api2::vec::Vec::new_in(unsafe { root.handle() })
 }
 
+// SAFETY (`plan_note::Note`): its nodes and its scans' quals point into the plan it was noted for, a published plan's
+// tree: built once, read only since, in an arena any thread may read and free (plancache `Entry`). The note is kept by
+// that very entry, so it is read only while a backend's plan pins the tree, and its drop (after the tree's) reads no
+// node. The rest is plain data and a weak hold on a `Wide`, which is Send + Sync.
+unsafe impl Send for super::plan_note::Note {}
+// SAFETY: as `Send`: nothing in it is written after it is built.
+unsafe impl Sync for super::plan_note::Note {}
+
 /// memsig E-prog (C): the handle a recipe set's rungs build their kept lists with (`AdmitCx::lists`), on the set's root.
 pub(super) fn tpl_lists(root: &mut mcx::SendRoot) -> super::TplLists {
     // SAFETY: `SendRoot::handle`'s contract, as `tpl_list`'s: `registry` declares the root before the handle and every

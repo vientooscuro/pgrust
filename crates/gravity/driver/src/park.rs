@@ -253,6 +253,15 @@ impl Park {
             self.remove(victim);
             self.evictions += 1;
         }
+        // each turn takes one out, so there are no more of them than Nodes
+        for _ in 0..self.live {
+            if mempolicy::keep::session_nodes_keep(self.live, self.total as u64) {
+                break;
+            }
+            let Some(victim) = self.oldest() else { break };
+            self.remove(victim);
+            self.evictions += 1;
+        }
         // under a rail (the pool gated) a parked Node keeps its image, never its regions: another
         // backend's park is out of admission's reach, and the depot the regions go to is trimmable;
         // ungated, only over the park budget — largest first, the one just parked included

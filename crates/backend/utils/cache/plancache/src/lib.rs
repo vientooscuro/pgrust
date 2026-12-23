@@ -35,9 +35,11 @@ mod shared;
 mod unnamed;
 pub use ladder::{replannable_write, GetAdmittedPlan};
 pub use shared::{
-    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, CachedPlanSlotBound,
-    CachedPlanSlotGeneric, CachedPlanStands,
-    InlinedBodyReadsSession, LinkSharedExpression, LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedRowTypes, NoteInlinedSessionLiteral, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan, ShareFunctionSource, SharedEvent,
+    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanLives, CachedPlanNotes, CachedPlanSharedSelect,
+    CachedPlanSlotBound, CachedPlanSlotGeneric, CachedPlanStands, InlinedBodyReadsSession, LinkSharedExpression,
+    LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedRowTypes, NoteInlinedSessionLiteral, NoteSharedStatement,
+    KeptNote, PlanNote, PlanNotes, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan,
+    ShareFunctionSource, SharedEvent,
     SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
     SharedStatementStats, UnlinkSharedFunction, WithCachedPlanQueryList,
 };

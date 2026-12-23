@@ -186,6 +186,14 @@ impl HeapFetchSource {
 }
 
 impl Source for HeapFetchSource {
+    fn rest(&mut self) {
+        self.scratch.rest();
+    }
+
+    fn context_bytes(&self) -> usize {
+        self.scratch.held_bytes()
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         if b.ordinal.is_some() {
             return Ok(());
