@@ -340,7 +340,8 @@ mod tests {
             let (mut net, mut read, mut lost) = (0, 0, 0);
             while !DONE.load(Ordering::Relaxed) || read == 0 || lost == 0 {
                 let scratch = mcx::MemoryContext::new("service text read");
-                match parsed(scratch.mcx(), victim).unwrap() {
+                let kept = parsed(scratch.mcx(), victim).unwrap();
+                match kept {
                     Some(got) => {
                         read += 1;
                         assert_eq!(format!("{:?}", got.iter().map(|r| r.stmt).collect::<Vec<_>>()), want);
