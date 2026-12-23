@@ -48,6 +48,8 @@ pub(super) struct RunnerPlan {
     /// groups fit the owner rule's leader bytes (`emit_on_leader`), and `width_of` then runs the emit's width-1 arm over
     /// the same slices (the leader's runs, merged as a section's) instead of a section that would wake the pool for them.
     sorted_emits: bool,
+    /// Whether a pipeline is a `plain_emit`, kept on the leader by the same bits.
+    plain_emits: bool,
     emit_leader: [Cell<u64>; 4],
     /// D3024 (b): whether a pipeline's claims are `ClaimKind::BuildRecords` (a build drain's), and per build slot (a bit
     /// of 256) whether the drain of that slot's build still to run stays on the leader: `after_pipeline` sets the bit
@@ -860,8 +862,9 @@ impl RunnerPlan {
             }
         }
         let sorted_emits = program.v4.as_deref().is_some_and(|d| d.protos.iter().any(|q| q.kind == gravity_program::protos::ProtoKind::EmitRuns));
+        let plain_emits = program.pipelines.iter().enumerate().any(|(k, p)| widths[k] >= 2 && plain_emit(p)) && !sorted_emits;
         let spare = Spare { dense_of, rows_of, cosplit, owners };
-        Ok(RunnerPlan { bitmaps, leaves, ranges, snap: snap.clone(), pulled: Default::default(), late, late_exprs, late_mcx: mcx, v4, toast, program, widths, claims, partitions, sorted_emits, emit_leader: Default::default(), drains, drain_leader: Default::default(), text_groups, hash_build, hash_aggs, two_pass, pass1, pass2_idx, two: two.map(|(_, d)| d), pass2: pgsync::OnceLock::new(), pass2_rel, pass2_site, admitted: Cell::new((0, 0)), exported: Cell::new(0), top_k, walk, topk_lanes, sections: Cell::new(0), params: words, nulls: word_nulls, nparams, dense, resolved, key: key.filter(|_| !two_pass && desc.is_some()), rerun_sections, spare })
+        Ok(RunnerPlan { bitmaps, leaves, ranges, snap: snap.clone(), pulled: Default::default(), late, late_exprs, late_mcx: mcx, v4, toast, program, widths, claims, partitions, sorted_emits, plain_emits, emit_leader: Default::default(), drains, drain_leader: Default::default(), text_groups, hash_build, hash_aggs, two_pass, pass1, pass2_idx, two: two.map(|(_, d)| d), pass2: pgsync::OnceLock::new(), pass2_rel, pass2_site, admitted: Cell::new((0, 0)), exported: Cell::new(0), top_k, walk, topk_lanes, sections: Cell::new(0), params: words, nulls: word_nulls, nparams, dense, resolved, key: key.filter(|_| !two_pass && desc.is_some()), rerun_sections, spare })
     }
 
     /// The plan's vectors back to `s` for the level's next plan, the rest of it dropped.
@@ -915,6 +918,25 @@ fn owner_run_slices(w: u16) -> gravity_parallel::PartitionRange {
 fn emit_on_leader(exec: &Exec, program: &Program, q: &gravity_program::protos::Proto) -> bool {
     let Some(slot) = program.pipelines.get(q.peer as usize).and_then(|p| p.produces()) else { return false };
     gravity_abi::breaker::Owned::counts(exec.node().slot_region(slot)).is_some_and(|(records, groups)| groups.unwrap_or(records).saturating_mul(q.arg) <= gravity_parallel::leader_owns_bytes())
+}
+
+/// The same rule for a wide group emit into the client's sink or a hash build, which declares no `EmitRuns`: the groups
+/// its producer's owners hold in one of the slots it consumes, each a record of the producer's layout. A cascaded emit
+/// folds onward and is sized by its parents, never here.
+fn plain_emit(p: &gravity_program::Pipeline) -> bool {
+    p.claims == gravity_program::ClaimKind::OwnerRuns && !p.cascade && match p.ends_in {
+        End::Sink => true,
+        End::Breaker(b) => b.kind == BreakerKind::HashBuild,
+    }
+}
+
+fn plain_emit_on_leader(exec: &Exec, program: &Program, k: usize) -> bool {
+    let held = |slot: u8| {
+        let layout = program.pipelines[..k].iter().rev().find(|p| p.produces() == Some(slot)).and_then(|p| p.owner).map(|o| o.layout)?;
+        let (records, groups) = gravity_abi::breaker::Owned::counts(exec.node().slot_region(slot))?;
+        Some(groups.unwrap_or(records).saturating_mul(layout.size() as u64))
+    };
+    program.pipelines[k].consumes.iter().find_map(|&s| held(s)).is_some_and(|bytes| bytes <= gravity_parallel::leader_owns_bytes())
 }
 
 /// D3024 (b), the owner rule C8 read at run time (no constant of its own): a drain whose build in `slot` spilled
@@ -1163,9 +1185,9 @@ impl Plan for RunnerPlan {
         // M7-SPILL: a partition phase whose producer wrote no partition runs its width-1 arm, never a section with no claim
         if no_partition(&self.claims[pipeline]) && self.v4.claims_for(pipeline).is_none() { return 0; }
         // D3024 (b), sorted: an emit the owner rule keeps on the leader (`emit_on_leader`) runs its width-1 arm over its slices
-        if self.sorted_emits && pipeline < 256 && self.emit_leader[pipeline >> 6].get() & (1u64 << (pipeline & 63)) != 0 {
+        if (self.sorted_emits || self.plain_emits) && pipeline < 256 && self.emit_leader[pipeline >> 6].get() & (1u64 << (pipeline & 63)) != 0 {
             if self.widths[pipeline] >= 2 {
-                fires::fire("exec.emit.leader"); // shapecheck fire signal (D3024 (b)): the owner rule kept a sorted wide emit on the leader
+                fires::fire("exec.emit.leader"); // shapecheck fire signal (D3024 (b)): the owner rule kept a wide emit on the leader
             }
             return 0;
         }
@@ -1328,6 +1350,10 @@ impl Plan for RunnerPlan {
                 let (word, bit) = (&self.emit_leader[k >> 6], 1u64 << (k & 63));
                 word.set(if emit_on_leader(exec, &self.program, q) { word.get() | bit } else { word.get() & !bit });
             }
+        }
+        for k in (pipeline + 1..self.program.pipelines.len().min(256)).filter(|&k| self.plain_emits && self.widths[k] >= 2 && plain_emit(&self.program.pipelines[k])) {
+            let (word, bit) = (&self.emit_leader[k >> 6], 1u64 << (k & 63));
+            word.set(if plain_emit_on_leader(exec, &self.program, k) { word.get() | bit } else { word.get() & !bit });
         }
         // D3024 (b): each drain still to run reads its build's size as the producers before it end (the last before it
         // decides: its slot then holds its own build); a slot holding no laid-out build opens a section
