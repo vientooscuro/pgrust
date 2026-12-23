@@ -431,6 +431,102 @@ pub fn BuildSpeculativeIndexInfo(index: &Relation<'_>, ii: &mut IndexInfo) -> Pg
 pub struct ResultRelIndexState<'mcx> {
     pub descs: PgVec<'mcx, Relation<'mcx>>,
     pub infos: PgVec<'mcx, IndexInfo<'mcx>>,
+    /// ExecCheckIndexConstraints' probe of each btree arbiter, by index position, kept from row to row.
+    probes: Vec<Option<ConstraintProbe<'mcx>>>,
+}
+
+/// What check_exclusion_or_unique_constraint makes to walk one index: the existing row's slot, the dirty snapshot, the
+/// scan keys (their arguments set per row) and the scan. Allocated in the probe context, freed by its drops.
+struct ConstraintProbe<'mcx> {
+    slot: SlotData<'mcx>,
+    dirty: std::rc::Rc<::types_snapshot::SnapshotData<'mcx>>,
+    keys: PgVec<'mcx, ::types_scan::scankey::ScanKeyData>,
+    scan: Option<::types_relscan::IndexScanDescData<'mcx>>,
+    /// The scan outlives the check, without a pin between two (`index_unpinscan`: a btree's alone).
+    kept: bool,
+}
+
+impl<'mcx> ConstraintProbe<'mcx> {
+    fn new(
+        heap_relation: &Relation<'mcx>,
+        index_relation: &Relation<'mcx>,
+        index_info: &IndexInfo<'mcx>,
+        kept: bool,
+    ) -> PgResult<ConstraintProbe<'mcx>> {
+        let pmcx: Mcx<'mcx> = probe_mcx();
+        let (procs, strats) = constraint_ops(index_info);
+        let mut keys = PgVec::new_in(pmcx);
+        for i in 0..index_info.ii_NumIndexKeyAttrs as usize {
+            let mut key = ::types_scan::scankey::ScanKeyData::empty();
+            key.sk_attno = (i + 1) as AttrNumber;
+            key.sk_strategy = strats[i];
+            key.sk_subtype = 0;
+            key.sk_collation = index_relation.rd_indcollation[i];
+            fmgr_core::fmgr_info_into(procs[i], &mut key.sk_func)?;
+            keys.push(key);
+        }
+        Ok(ConstraintProbe {
+            slot: exectuples::make_tuple_table_slot(
+                pmcx,
+                ::types_slot::TupleSlotKind::BufferHeapTuple,
+                Some(heap_relation.rd_att.clone()),
+            ),
+            dirty: std::rc::Rc::new(::types_snapshot::SnapshotData::sentinel(
+                pmcx,
+                ::types_snapshot::SnapshotType::SNAPSHOT_DIRTY,
+            )),
+            keys,
+            scan: None,
+            kept,
+        })
+    }
+
+    fn set_keys(&mut self, values: &[Datum], isnull: &[bool]) {
+        for (i, key) in self.keys.iter_mut().enumerate() {
+            key.sk_flags = if isnull[i] {
+                ::types_scan::scankey::SK_ISNULL | ::types_scan::scankey::SK_SEARCHNULL
+            } else {
+                0
+            };
+            key.sk_argument = values[i];
+        }
+    }
+
+    fn start(&mut self, heap_relation: &Relation<'mcx>, index_relation: &Relation<'mcx>) -> PgResult<()> {
+        if self.scan.is_none() {
+            self.scan = Some(indexam::index_beginscan(
+                probe_mcx(),
+                heap_relation,
+                index_relation,
+                self.dirty.clone(),
+                self.keys.len() as i32,
+                0,
+            )?);
+        }
+        let scan = self.scan.as_mut().expect("just begun");
+        indexam::index_rescan(scan, Some(&self.keys), None)
+    }
+
+    /// The walk is over (or waits): nothing of it stays pinned.
+    fn stop(&mut self) -> PgResult<()> {
+        match self.scan.as_mut() {
+            Some(scan) if self.kept => indexam::index_unpinscan(scan),
+            _ => self.end(),
+        }
+    }
+
+    fn end(&mut self) -> PgResult<()> {
+        self.scan.take().map_or(Ok(()), indexam::index_endscan)
+    }
+}
+
+/// The operators an exclusion constraint's or a unique index's probe compares with.
+fn constraint_ops<'a>(index_info: &'a IndexInfo<'_>) -> (&'a [Oid], &'a [u16]) {
+    if index_info.ii_HasExclusion {
+        (&index_info.ii_ExclusionProcs, &index_info.ii_ExclusionStrats)
+    } else {
+        (&index_info.ii_UniqueProcs, &index_info.ii_UniqueStrats)
+    }
 }
 
 impl ResultRelIndexState<'_> {
@@ -449,6 +545,7 @@ pub fn ExecOpenIndices<'mcx>(
     let mut state = ResultRelIndexState {
         descs: PgVec::new_in(mcx),
         infos: PgVec::new_in(mcx),
+        probes: Vec::new(),
     };
 
     if !result_relation.rd_rel.relhasindex {
@@ -480,6 +577,9 @@ pub fn ExecOpenIndices<'mcx>(
 
 /// ExecCloseIndices.
 pub fn ExecCloseIndices(mut state: ResultRelIndexState<'_>) -> PgResult<()> {
+    for probe in state.probes.iter_mut().flatten() {
+        probe.end()?;
+    }
     for (i, indexDesc) in state.descs.iter().enumerate() {
         indexam::index_insert_cleanup(indexDesc, &mut state.infos[i].ii_AmCache)?;
     }
@@ -842,7 +942,19 @@ pub fn ExecCheckIndexConstraints<'mcx>(
 
         FormIndexDatum(mcx, eval_mcx, indexInfo, slot, &mut values, &mut isnull)?;
 
-        if !check_exclusion_or_unique_constraint(
+        if state.probes.len() <= i {
+            state.probes.resize_with(state.descs.len(), || None);
+        }
+        let probe = &mut state.probes[i];
+        if probe.is_none() {
+            let kept = matches!(
+                ::types_relscan::IndexAmKind::from_relam(indexRelation.rd_rel.relam),
+                ::types_relscan::IndexAmKind::Btree
+            );
+            *probe = Some(ConstraintProbe::new(heap_relation, indexRelation, indexInfo, kept)?);
+        }
+        if !check_constraint_with(
+            probe.as_mut().expect("just made"),
             mcx,
             eval_mcx,
             heap_relation,
@@ -890,15 +1002,44 @@ pub fn check_exclusion_or_unique_constraint<'mcx>(
     new_index: bool,
     wait_mode: CeoucWaitMode,
     violation_ok: bool,
+    conflict_tid: Option<&mut ItemPointerData>,
+) -> PgResult<bool> {
+    let mut probe = ConstraintProbe::new(heap_relation, index_relation, index_info, false)?;
+    check_constraint_with(
+        &mut probe,
+        mcx,
+        eval_mcx,
+        heap_relation,
+        index_relation,
+        index_info,
+        tupleid,
+        values,
+        isnull,
+        new_index,
+        wait_mode,
+        violation_ok,
+        conflict_tid,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_constraint_with<'mcx>(
+    probe: &mut ConstraintProbe<'mcx>,
+    mcx: Mcx<'mcx>,
+    eval_mcx: Mcx<'_>,
+    heap_relation: &Relation<'mcx>,
+    index_relation: &Relation<'mcx>,
+    index_info: &mut IndexInfo<'mcx>,
+    tupleid: &ItemPointerData,
+    values: &[Datum],
+    isnull: &[bool],
+    new_index: bool,
+    wait_mode: CeoucWaitMode,
+    violation_ok: bool,
     mut conflict_tid: Option<&mut ItemPointerData>,
 ) -> PgResult<bool> {
     let indnkeyatts = index_info.ii_NumIndexKeyAttrs as usize;
     let exclusion = index_info.ii_HasExclusion;
-    let (constr_procs, constr_strats) = if exclusion {
-        (index_info.ii_ExclusionProcs, index_info.ii_ExclusionStrats)
-    } else {
-        (index_info.ii_UniqueProcs, index_info.ii_UniqueStrats)
-    };
 
     // C: WITHOUT OVERLAPS also forbids empty ranges/multiranges, before the
     // NULL check (a UNIQUE constraint could otherwise insert an empty range
@@ -924,36 +1065,7 @@ pub fn check_exclusion_or_unique_constraint<'mcx>(
         }
     }
 
-    // execIndexing.c:783-952: the slot, keys and scan are per-call scratch,
-    // freed on return (the aset probe context frees on drop).
-    let pmcx: Mcx<'mcx> = probe_mcx();
-    let mut existing_slot = exectuples::make_tuple_table_slot(
-        pmcx,
-        ::types_slot::TupleSlotKind::BufferHeapTuple,
-        Some(heap_relation.rd_att.clone()),
-    );
-    let existing_slot = &mut existing_slot;
-    let dirty = std::rc::Rc::new(::types_snapshot::SnapshotData::sentinel(
-        pmcx,
-        ::types_snapshot::SnapshotType::SNAPSHOT_DIRTY,
-    ));
-
-    let mut scankeys: PgVec<'mcx, ::types_scan::scankey::ScanKeyData> = PgVec::new_in(pmcx);
-    for i in 0..indnkeyatts {
-        let mut key = ::types_scan::scankey::ScanKeyData::empty();
-        key.sk_flags = if isnull[i] {
-            ::types_scan::scankey::SK_ISNULL | ::types_scan::scankey::SK_SEARCHNULL
-        } else {
-            0
-        };
-        key.sk_attno = (i + 1) as AttrNumber;
-        key.sk_strategy = constr_strats[i];
-        key.sk_subtype = 0;
-        key.sk_collation = index_relation.rd_indcollation[i];
-        fmgr_core::fmgr_info_into(constr_procs[i], &mut key.sk_func)?;
-        key.sk_argument = values[i];
-        scankeys.push(key);
-    }
+    probe.set_keys(values, isnull);
 
     let mut existing_values = [Datum::null(); INDEX_MAX_KEYS as usize];
     let mut existing_isnull = [false; INDEX_MAX_KEYS as usize];
@@ -961,22 +1073,15 @@ pub fn check_exclusion_or_unique_constraint<'mcx>(
     'retry: loop {
         let mut conflict = false;
         let mut found_self = false;
-        let mut scan = indexam::index_beginscan(
-            pmcx,
-            heap_relation,
-            index_relation,
-            dirty.clone(),
-            indnkeyatts as i32,
-            0,
-        )?;
-        indexam::index_rescan(&mut scan, Some(&scankeys), None)?;
+        probe.start(heap_relation, index_relation)?;
 
         while indexam::index_getnext_slot(
-            pmcx,
-            &mut scan,
+            probe_mcx(),
+            probe.scan.as_mut().expect("started"),
             ::types_scan::ScanDirection::ForwardScanDirection,
-            existing_slot,
+            &mut probe.slot,
         )? {
+            let existing_slot = &mut probe.slot;
             let existing_tid = existing_slot.base().tts_tid;
             if ItemPointerIsValid(tupleid) && ItemPointerEquals(tupleid, &existing_tid) {
                 if found_self {
@@ -1000,11 +1105,11 @@ pub fn check_exclusion_or_unique_constraint<'mcx>(
                 &mut existing_isnull,
             )?;
 
-            if scan.xs_recheck
+            if probe.scan.as_ref().expect("started").xs_recheck
                 && !index_recheck_constraint(
                     mcx,
                     index_relation,
-                    &constr_procs,
+                    constraint_ops(index_info).0,
                     &existing_values,
                     &existing_isnull,
                     values,
@@ -1015,9 +1120,9 @@ pub fn check_exclusion_or_unique_constraint<'mcx>(
             }
 
             let (dirty_xmin, dirty_xmax, dirty_token) = (
-                dirty.dirty_xmin.get(),
-                dirty.dirty_xmax.get(),
-                dirty.dirty_speculative_token.get(),
+                probe.dirty.dirty_xmin.get(),
+                probe.dirty.dirty_xmax.get(),
+                probe.dirty.dirty_speculative_token.get(),
             );
             let xwait = if dirty_xmin != 0 { dirty_xmin } else { dirty_xmax };
             if xwait != 0
@@ -1029,7 +1134,7 @@ pub fn check_exclusion_or_unique_constraint<'mcx>(
                             xwait,
                         )))
             {
-                indexam::index_endscan(scan)?;
+                probe.stop()?;
                 if dirty_token != 0 {
                     lmgr::SpeculativeInsertionWait(dirty_xmin, dirty_token)?;
                 } else {
@@ -1067,8 +1172,8 @@ pub fn check_exclusion_or_unique_constraint<'mcx>(
             ));
         }
 
-        indexam::index_endscan(scan)?;
-        exectuples::exec_clear_tuple(existing_slot, mcx);
+        probe.stop()?;
+        exectuples::exec_clear_tuple(&mut probe.slot, probe_mcx());
         return Ok(!conflict);
     }
 }
