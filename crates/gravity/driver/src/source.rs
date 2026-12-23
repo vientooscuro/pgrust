@@ -461,6 +461,11 @@ pub trait Writer {
     fn resume(&mut self, _op: WriteOp, _pos: ScanPos, _values: &[Datum], _isnull: &[u8]) -> Result<Outcome> {
         Err(Error::host("gravity: a SubPlan resume on a writer that parks none"))
     }
+    /// An INSERT's row when this execution's every row is written as its cells stand, with nothing to hand back after it (no
+    /// `written`, `sys` or `Recheck`): written now. None: the row op is `write`'s.
+    fn insert_plain(&mut self, _values: &[Datum], _isnull: &[u8]) -> Option<Result<()>> {
+        None
+    }
     /// The run's call returned (`Entry::run_pipeline`): the rows this writer holds back go in now, before its caller goes on.
     /// `failed`: the error the call ended in, at a row after those; an error of theirs came first, and is the run's.
     fn settle(&mut self, _failed: Option<&Error>) -> Result<()> {

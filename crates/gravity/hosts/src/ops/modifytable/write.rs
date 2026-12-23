@@ -163,6 +163,8 @@ pub struct WriteHost {
     batching: bool,
     /// A routed leaf's answer (`run_batched`), asked at the first run of rows long enough.
     leaf_batches: Option<bool>,
+    /// This execution's rows take the short road (`plain_rows`).
+    plain: bool,
     oc_scratch: NodeScratch,
     scratch: NodeScratch,
     defer: bool,
@@ -278,7 +280,7 @@ fn tm_error(what: &'static str, r: TM_Result, tmfd: &TM_FailureData, cid: Comman
 
 impl WriteHost {
     pub fn new(plan: &WritePlan) -> WriteHost {
-        WriteHost { recipe: WriteRecipe::from_plan(plan), heap: None, parked: None, maint: IndexMaint::new(plan.indexes()), slot: None, cid: 0, recheck_pos: ScanPos::NONE, values: Vec::new(), nulls: Vec::new(), constraints: WriteConstraints::new(), generated: crate::ops::modifytable::write_generated::StoredGenerated::new(), partition: PartitionCheck::new(), modified: None, cols_owned: false, triggers: None, view: None, view_rows: None, view_del: None, merge: MergeOps::NONE, checks: None, checks_of: plan.checks_of, wco: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, bound: false, routed: false, root: None, root_stmt: None, under_root: plan.route.as_ref().filter(|_| plan.cmd != Cmd::Insert).map(|r| r.root), scratch: NodeScratch::new("GravityWriteHost"), oc: None, existing: None, snapshot: None, crosscheck: None, lockmode: None, deleted: None, deleted_filled: false, epq: None, epq_ready: false, mover: None, mover_owned: false, moved: false, moved_in: false, inserted: ItemPointerData::default(), old: plan.old, old_filled: false, sys: crate::ops::modifytable::write_sys::SysCols::new(plan), park: Park::None, move_fk: None, batch: None, batching: false, leaf_batches: None, oc_scratch: NodeScratch::new("GravityWriteConflict"), defer: false, refetch: false }.with_plan_mover(plan) // alloc: Node
+        WriteHost { recipe: WriteRecipe::from_plan(plan), heap: None, parked: None, maint: IndexMaint::new(plan.indexes()), slot: None, cid: 0, recheck_pos: ScanPos::NONE, values: Vec::new(), nulls: Vec::new(), constraints: WriteConstraints::new(), generated: crate::ops::modifytable::write_generated::StoredGenerated::new(), partition: PartitionCheck::new(), modified: None, cols_owned: false, triggers: None, view: None, view_rows: None, view_del: None, merge: MergeOps::NONE, checks: None, checks_of: plan.checks_of, wco: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, bound: false, routed: false, root: None, root_stmt: None, under_root: plan.route.as_ref().filter(|_| plan.cmd != Cmd::Insert).map(|r| r.root), scratch: NodeScratch::new("GravityWriteHost"), oc: None, existing: None, snapshot: None, crosscheck: None, lockmode: None, deleted: None, deleted_filled: false, epq: None, epq_ready: false, mover: None, mover_owned: false, moved: false, moved_in: false, inserted: ItemPointerData::default(), old: plan.old, old_filled: false, sys: crate::ops::modifytable::write_sys::SysCols::new(plan), park: Park::None, move_fk: None, batch: None, batching: false, leaf_batches: None, plain: false, oc_scratch: NodeScratch::new("GravityWriteConflict"), defer: false, refetch: false }.with_plan_mover(plan) // alloc: Node
     }
 
     /// H-f: THIS statement's MERGE subcommands (`fireBSTriggers`' set; a view's per-action INSTEAD OF hosts).
@@ -555,6 +557,7 @@ impl WriteHost {
             self.existing = Some(tableam::table_slot_create(mcx, &heap)?);
         }
         self.batching = !self.routed && self.batch_rows(&heap);
+        self.plain = self.plain_rows(&heap);
         self.cid = cid;
         self.crosscheck = crosscheck_now();
         if matches!(self.recipe.cmd, Cmd::Update | Cmd::Delete) && heap.rd_rel.relkind == RELKIND_RELATION && !heap_rel(&heap) {
@@ -576,6 +579,19 @@ impl WriteHost {
     /// ROW trigger, check option or conflict arm looks at one by one.
     fn batch_rows(&self, heap: &Relation<'_>) -> bool {
         self.recipe.batch && self.recipe.cmd == Cmd::Insert && self.recipe.conflict == Conflict::None && writable_target(heap) && heap.rd_id >= types_core::catalog::FirstNormalObjectId && !self.moved_in && self.wco.is_none() && !self.triggers.as_ref().is_some_and(|t| t.before.is_some())
+    }
+
+    /// An INSERT whose row is the plan's cells and nothing else: no view, conflict arm, check option, BEFORE ROW trigger, stored
+    /// generated column, partition bound or system column of RETURNING. Its rows skip the general row op (`insert_plain`).
+    fn plain_rows(&self, heap: &Relation<'_>) -> bool {
+        self.recipe.cmd == Cmd::Insert
+            && self.recipe.conflict == Conflict::None
+            && writable_target(heap)
+            && !heap.rd_rel.relispartition
+            && !heap.rd_att.constr.as_deref().is_some_and(|c| c.has_generated_stored)
+            && !(self.routed || self.moved_in || self.sys.on)
+            && self.wco.is_none()
+            && !self.triggers.as_ref().is_some_and(|t| t.before.is_some())
     }
 
     /// The rows held back go in (write_batch.rs).
@@ -681,6 +697,7 @@ impl WriteHost {
         self.batch = None;
         self.batching = false;
         self.leaf_batches = None;
+        self.plain = false;
         if std::mem::replace(&mut self.refetch, false) {
             tableam::table_modify_refetch_end();
         }
@@ -1078,6 +1095,18 @@ impl WriteHost {
             }
         }
         Ok(())
+    }
+
+    /// `insert_plain`'s row: its cells, its constraints, the row in.
+    fn plain_row(&mut self, heap: &Relation<'static>, values: &[Word], isnull: &[u8]) -> PgResult<()> {
+        let (mcx, n) = (self.scratch.exec_mcx(), values.len());
+        // bounded("key-columns: one cell per column of the row, at most MaxTupleAttributeNumber (1664) columns")
+        for k in 0..n {
+            self.values[k] = Datum::from_u64(values[k]);
+            self.nulls[k] = isnull[k] != 0;
+        }
+        self.constraints.check(self.oc_scratch.exec_mcx(), mcx, heap, &self.values[..n], &self.nulls[..n], self.modified, self.root.as_ref())?;
+        self.insert_row(mcx, heap, values, isnull, n)
     }
 
     fn write_op(&mut self, heap: &Relation<'static>, op: WriteOp, pos: ScanPos, values: &[Word], isnull: &[u8], n: usize, tmfd: &mut TM_FailureData) -> PgResult<Outcome> {
@@ -1580,6 +1609,26 @@ impl Writer for WriteHost {
             self.unpark();
         }
         self.row_op(op, pos, values, isnull)
+    }
+
+    fn insert_plain(&mut self, values: &[Word], isnull: &[u8]) -> Option<Result<()>> {
+        if !self.plain {
+            return None;
+        }
+        let r = match self.open_indexes(WriteOp::Insert) {
+            Ok(true) => {
+                let heap = self.heap.take().expect("gravity: write on an unbound writer");
+                let r = self.plain_row(&heap, values, isnull);
+                self.heap = Some(heap);
+                r.map_err(crate::stash)
+            }
+            Ok(false) => Err(crate::unsupported()),
+            Err(e) => Err(crate::stash(e)),
+        };
+        self.scratch.reset_exec();
+        #[cfg(debug_assertions)]
+        clobber_row_context(&mut self.scratch);
+        Some(r)
     }
 
     fn sub_call(&mut self) -> Result<*mut u64> {
