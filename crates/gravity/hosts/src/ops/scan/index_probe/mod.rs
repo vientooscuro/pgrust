@@ -159,6 +159,10 @@ impl SampleFilter for ProbeFilter {
     const BITMAP: bool = true;
     const RING: bool = false;
 
+    fn listed(&self, out: &mut crate::ops::scan::heap_source::PageBits) -> bool {
+        self.pages.listed(out)
+    }
+
     fn home(&mut self, owner: crate::ops::scan::heap_source::HeldOwner) {
         self.pages.set_owner(owner);
     }

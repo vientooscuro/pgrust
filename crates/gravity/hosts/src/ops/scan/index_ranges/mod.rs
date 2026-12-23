@@ -249,6 +249,10 @@ impl SampleFilter for RangeTids {
     const BITMAP: bool = true;
     const RING: bool = false;
 
+    fn listed(&self, out: &mut crate::ops::scan::heap_source::PageBits) -> bool {
+        self.pages.listed(out)
+    }
+
     fn start(&mut self, _keys: &[Word], _keys_null: &[u8]) -> PgResult<()> {
         Ok(())
     }

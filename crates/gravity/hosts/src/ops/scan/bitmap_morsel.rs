@@ -153,6 +153,13 @@ impl SampleFilter for BitmapFilter {
         vis.len()
     }
 
+    fn listed(&self, out: &mut crate::ops::scan::heap_source::PageBits) -> bool {
+        let Some(words) = self.words else { return false };
+        const { assert!(types_nodes::BITS_PER_BITMAPWORD == 64) };
+        *out = core::array::from_fn(|i| words.get(i).copied().unwrap_or(0) as u64);
+        true
+    }
+
     fn page_flags(&self) -> u16 {
         if self.recheck { gravity_abi::site::site::PAGE_RECHECK } else { 0 }
     }

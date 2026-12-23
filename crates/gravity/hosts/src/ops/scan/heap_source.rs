@@ -360,6 +360,11 @@ pub trait SampleFilter {
     fn bind(&mut self, _b: &BindingRef<'_>) -> PgResult<()> {
         Ok(())
     }
+    /// The staged page's listed line pointers, bit `off - 1` each, into `out`; false: the filter reads every tuple of it (a
+    /// sample's page, a lossy bitmap's).
+    fn listed(&self, _out: &mut PageBits) -> bool {
+        false
+    }
     /// Whether this bind's source may read a page (asked after `bind`): one that cannot takes no predicate lock.
     fn reads(&self) -> bool {
         true
@@ -373,6 +378,9 @@ pub trait SampleFilter {
     /// at its take): a filter that keeps contexts of its own moves them to `to`.
     fn transfer_held(&mut self, _to: memledger::Owner, _release: memledger::Release) {}
 }
+
+/// A bit per line pointer of a heap page.
+pub type PageBits = [u64; MaxHeapTuplesPerPage.div_ceil(64)];
 
 pub struct NoSample;
 
@@ -1263,7 +1271,16 @@ impl<S: SampleFilter> HeapRangeSource<S> {
                 }
             };
             lock_buffer::call(buf, BUFFER_LOCK_SHARE)?;
-            let walked = collect_visible(buf, blk, self.recipe.heap, self.recipe.want, snapshot, &mut self.vis, ssi);
+            let mut listed: PageBits = [0; MaxHeapTuplesPerPage.div_ceil(64)];
+            let chains = !matches!(ssi, Ssi::Off) && self.sample.listed(&mut listed);
+            let mut walked = collect_visible(buf, blk, self.recipe.heap, self.recipe.want, snapshot, &mut self.vis, if chains { Ssi::Off } else { ssi });
+            // `direct`: an all-visible page, for which the check finds nothing (`collect_visible`)
+            if let (true, Ok((nvis, _, false))) = (chains, &walked) {
+                let n = *nvis;
+                if let Err(e) = raw::chain_conflicts(buf, blk, self.recipe.heap, &listed, &self.vis[..n], snapshot, ssi) {
+                    walked = Err(e);
+                }
+            }
             // A bitmap keeps by the page's HOT chains, read under the same share lock
             let kept = match &walked {
                 Ok((nvis, _, _)) if S::PAGE => Some(self.sample.keep_page(blk, raw::pinned_page(buf), &mut self.vis[..*nvis])),

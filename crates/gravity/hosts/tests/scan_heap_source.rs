@@ -609,3 +609,52 @@ fn a_source_that_cannot_read_takes_no_predicate_lock() {
     }
     quiesced();
 }
+
+/// An index-driven read (a bitmap's exact page, a probe) checks the listed tuples for conflicts alone, as PostgreSQL's
+/// heap_hot_search_buffer: a concurrent write of another row on the page is no conflict of its. A read of the whole page
+/// (a lossy bitmap page, a sample) checks every tuple.
+#[test]
+fn an_index_driven_read_checks_its_listed_tuples_alone() {
+    use gravity_hosts::ops::scan::heap_source::{PageBits, SampleFilter};
+    struct Listed(Option<PageBits>, bool);
+    impl SampleFilter for Listed {
+        const SPARSE: bool = true;
+        const PAGE: bool = true;
+        fn start(&mut self, _keys: &[u64], _keys_null: &[u8]) -> types_error::PgResult<()> {
+            self.1 = false;
+            Ok(())
+        }
+        fn next_block(&mut self, _nblocks: types_core::BlockNumber) -> types_error::PgResult<Option<types_core::BlockNumber>> {
+            Ok((!core::mem::replace(&mut self.1, true)).then_some(0))
+        }
+        fn keep(&mut self, _blk: types_core::BlockNumber, _maxoff: u16, vis: &mut [u16]) -> usize {
+            vis.len()
+        }
+        fn listed(&self, out: &mut PageBits) -> bool {
+            self.0.map(|w| *out = w).is_some()
+        }
+    }
+    let _g = serial();
+    install();
+    reset_fixture();
+    let ctx: &'static MemoryContext = Box::leak(Box::new(MemoryContext::new("heap-source-listed")));
+    let mcx = ctx.mcx();
+    load_rows(mcx, &(0..40).collect::<Vec<i32>>());
+    let snap = static_mvcc_snapshot();
+    let mut two: PageBits = Default::default();
+    two[0] = 1 << 2 | 1 << 9;
+    for (listed, checked) in [(Some(two), 2), (None, 40)] {
+        let mut src = HeapRangeSource::with_sample(recipe(mcx), Listed(listed, false));
+        SERIALIZABLE.store(true, Relaxed);
+        src.bind(&binding_ref(&snap)).unwrap();
+        src.seek(&[0, 1], &[0, 0]).unwrap();
+        CONFLICT_CHECKS.store(0, Relaxed);
+        let row = src.next(&mut [0u64; 1], &mut [0u8; 1]);
+        SERIALIZABLE.store(false, Relaxed);
+        assert!(row.unwrap());
+        assert_eq!(CONFLICT_CHECKS.load(Relaxed), 1 + checked, "the page's question, then one a tuple");
+        src.release();
+        src.unbind();
+    }
+    quiesced();
+}
