@@ -209,6 +209,14 @@ pub fn nblocks(mcx: mcx::Mcx<'_>, heap: Oid) -> PgResult<u64> {
     Ok(n? as u64)
 }
 
+/// The rows `blocks` blocks of the relation hold by its last VACUUM's or ANALYZE's density; `None` before any.
+pub fn rows_by_density(mcx: mcx::Mcx<'_>, heap: Oid, blocks: u64) -> PgResult<Option<f64>> {
+    let rel = table::table_open(mcx, heap, types_storage::lock::NoLock)?;
+    let (rows, pages) = (rel.rd_rel.reltuples as f64, rel.rd_rel.relpages as f64);
+    rel.close(types_storage::lock::NoLock)?;
+    Ok((rows >= 0.0 && pages > 0.0).then(|| rows / pages * blocks as f64))
+}
+
 /// D3867: the line pointers of the relation's main fork while it holds at most `max_blocks` blocks (each page read pinned and
 /// share-locked, as a scan reads it), `None` past that. Every tuple a heap scan can return has a line pointer, so the count
 /// bounds the rows a scan of the relation reads now; tier 0's gate reads it for a relation no ANALYZE has counted.

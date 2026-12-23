@@ -580,6 +580,8 @@ impl RunnerPlan {
             }
         }
         let zone_slots = crate::ops::scan::pgrc::verdicts::ZoneSlots::new(&program);
+        // SERIALIZABLE alone (READ COMMITTED keeps `heap_width`'s rule); a probed site's rows cost more than their scan
+        let priced = xact::IsolationIsSerializable() && !program.sites.iter().any(|d| d.worker_probe());
         for (p, pipe) in program.pipelines.iter().enumerate() {
             let width = if nested.get(p).copied().unwrap_or(false) {
                 if pipe.is_eligible() && pipe.driving_site >= 0 {
@@ -690,7 +692,7 @@ impl RunnerPlan {
             let zone = zone_slots.site_zone(&program, site, params, nulls);
             // sortmerge: a merged site reads its parts in key order itself (hosts `MergedRangeSource`): no zone walk
             let walk = a.walk.or(declared_walk(pipe).filter(|w| w.attno > 0)).filter(|_| !program.sites[site].is_merged());
-            let (c, d, w, r) = claims_of(mcx, &a.registry, site, &program.sites[site], zone.as_deref(), snap, width, walk, (wants_dense || p == 0 && matches!(pipe.ends_in, End::Breaker(Breaker { kind: BreakerKind::HashAgg, .. }))).then(|| pipe.owner.map_or(0, |o| o.dense_attno)), p == 0 && text_groups, has_word_zone(&zone_slots, site), resolved.site_pruned(site), &mut resolved)?;
+            let (c, d, w, r) = claims_of(mcx, &a.registry, site, &program.sites[site], zone.as_deref(), snap, width, walk, (wants_dense || p == 0 && matches!(pipe.ends_in, End::Breaker(Breaker { kind: BreakerKind::HashAgg, .. }))).then(|| pipe.owner.map_or(0, |o| o.dense_attno)), p == 0 && text_groups, has_word_zone(&zone_slots, site), resolved.site_pruned(site), priced, &mut resolved)?;
             claims[p] = c;
             dense_of[p] = d;
             rows_of[p] = r;
@@ -979,7 +981,8 @@ fn zone_spread(mins: &[i64], desc: &[i64]) -> f64 {
 /// `zone`: the site's zone predicates as this execution binds them (`verdicts::site_zone`; `None`: it takes none).
 /// `pruned`: no pipeline this execution runs reads the site (`Initial::pruned_sites`): a heap relation is sized as one
 /// of no blocks, not opened (D3586), as its source binds (hosts heap_source.rs `bind_pruned`).
-fn claims_of(mcx: Mcx<'static>, registry: &HostRegistry, site: usize, desc: &gravity_program::SiteDesc, zone: Option<&[gravity_program::ZonePred]>, snap: &Rc<SnapshotData<'static>>, granted: u16, walk: Option<Walk>, group_key: Option<i16>, code_groups: bool, word_zone: bool, pruned: bool, resolved: &mut granule_source::Resolved) -> PgResult<(Claims, Option<(i64, i64)>, u16, Option<u64>)> {
+/// `priced`: a heap whose scan alone is not worth a section (`cost::scan_pays`) runs on the leader.
+fn claims_of(mcx: Mcx<'static>, registry: &HostRegistry, site: usize, desc: &gravity_program::SiteDesc, zone: Option<&[gravity_program::ZonePred]>, snap: &Rc<SnapshotData<'static>>, granted: u16, walk: Option<Walk>, group_key: Option<i16>, code_groups: bool, word_zone: bool, pruned: bool, priced: bool, resolved: &mut granule_source::Resolved) -> PgResult<(Claims, Option<(i64, i64)>, u16, Option<u64>)> {
     if let Some(r) = registry.range_recipe(site) {
         if walk.is_some() {
             return Err(glue::internal("gravity: a zone walk over a heap relation"));
@@ -1006,7 +1009,10 @@ fn claims_of(mcx: Mcx<'static>, registry: &HostRegistry, site: usize, desc: &gra
         let width = match blocks {
             0 => 1,
             _ if granted < 2 || forced_width().is_some() => granted,
-            _ => gravity_program::heap_width(blocks, granted),
+            _ => match gravity_program::heap_width(blocks, granted) {
+                w if w >= 2 && priced && set.is_none() && heap_source::rows_by_density(mcx, r.heap, blocks)?.is_some_and(|rows| !gravity_program::cost::scan_pays(blocks, rows)) => 0,
+                w => w,
+            },
         };
         let size = ClaimSize::Adaptive { startup_c0: startup_c0(blocks, granted, BLOCK_C0, blocks) };
         if let Some(s) = set {

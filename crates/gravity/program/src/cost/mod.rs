@@ -265,6 +265,32 @@ pub const TWOPASS_SHARED_KEYS_MAX: u64 = 1 << 16;
 /// until timing cells measure the cut's cost (one descent per range) against the skew it absorbs.
 pub const INDEX_RANGES_PER_WORKER: usize = 8;
 
+/// A serial heap scan's price on the leader, ns a block and ns a row: exec inputs/knobs/width.rs's break-even sweep of
+/// `BLOCK_C0` read as a line (12 / 32 / 74 / 153 rows a block break even at 290 / 170 / 90 / 48 blocks a worker, ~90 us of
+/// scan each).
+const SCAN_BLOCK_NS: f64 = 200.0;
+const SCAN_ROW_NS: f64 = 11.0;
+/// The scan a section must take off the leader, ns. MEASURED (Docker on an 18-core Mac and a 6-core server, 390 blocks of 27
+/// rows, W4): the open, the wakes and the close cost 240-400 us against 130-190 us of scan.
+const SECTION_PAYS_NS: f64 = 400_000.0;
+
+/// Whether a scan of `blocks` heap blocks holding `rows` rows is worth a section when nothing but its rows is known to cost.
+pub fn scan_pays(blocks: u64, rows: f64) -> bool {
+    blocks as f64 * SCAN_BLOCK_NS + rows.max(0.0) * SCAN_ROW_NS >= SECTION_PAYS_NS
+}
+
+#[cfg(test)]
+mod scan_pays_tests {
+    #[test]
+    fn a_short_scan_stays_on_the_leader() {
+        assert!(!super::scan_pays(390, 10_730.0), "0.2 ms of scan");
+        assert!(!super::scan_pays(128, 0.0));
+        assert!(super::scan_pays(1096, 23_047.0));
+        assert!(super::scan_pays(1394, 158_439.0));
+        assert!(super::scan_pays(390, 60_000.0), "a dense short heap");
+    }
+}
+
 /// Pass 2's admission probe in the having split's choice, per input row in units of one scan read. Fitted, MEASURED as
 /// `HAVING_COUNT`.
 pub const HAVING_PROBE: f64 = 0.25;
