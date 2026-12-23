@@ -245,18 +245,32 @@ fn has_section(program: &Program, widths: &[u16]) -> bool {
 }
 
 /// Whether a SERIALIZABLE statement runs on the leader alone: a heap claim checks its reads against the leader's
-/// transaction (hosts heap_source.rs `Ssi::Claim`), a columnar one does not. The index forms refuse at their captures.
+/// transaction (hosts heap_source.rs `Ssi::Claim`), a columnar one does not.
 fn serializable_serial(a: &Admitted) -> bool {
     xact::IsolationIsSerializable() && (0..a.program.sites.len()).any(|i| a.registry.granule_recipe(i).is_some() || a.registry.fetch_recipe(i).is_some())
+}
+
+/// Whether a SERIALIZABLE statement may lock whole what its workers probe: a serial probe locks the leaves and rows it
+/// reads one by one, so a writer elsewhere in the table conflicts only with the wide form. It may where PostgreSQL would
+/// end with the relation's lock too: a scan of this statement takes it, or more rows probe than it locks one by one.
+fn probes_locked(a: &Admitted, widths: &[u16]) -> bool {
+    if !xact::IsolationIsSerializable() {
+        return true;
+    }
+    let sites = || 0..a.program.sites.len();
+    let scanned = |heap| sites().filter_map(|i| a.registry.range_recipe(i)).any(|r| r.set.as_deref().map_or(r.heap == heap, |s| s.contains(&heap)));
+    let outer = a.program.pipelines.iter().zip(widths).filter(|(_, &w)| w >= 2).map(|(p, _)| p.predicted_rows).max().unwrap_or(0);
+    outer > gravity_hosts::ops::scan::index_probe::locks_before_relation()
+        || sites().filter(|&i| a.program.sites[i].worker_probe()).all(|i| a.registry.worker_probe(i).is_some_and(|p| scanned(p.range.heap)))
 }
 
 /// D3014O: every site a worker probes (`SiteDesc::worker_probe`) reads this execution's frozen image of its index, captured
 /// here on the leader (`WorkerProbe::capture`) and filed in this execution's `Resolved` by registry entry, where each
 /// worker's filter binds it (D3117: never in the cached recipe, which other statements' executions share); `false` when
-/// one does not hold (not imageable, a function not pool-hosted, SERIALIZABLE, or a recipe without its worker form): P3,
+/// one does not hold (not imageable, a function not pool-hosted, or a recipe without its worker form): P3,
 /// the execution runs its pipelines on the leader, whose own index source serves the site, so no worker meets a probe
 /// without its image. The count filed is `filed`.
-fn capture_probes(mcx: Mcx<'_>, a: &Admitted, resolved: &mut granule_source::Resolved, filed: &mut u32) -> PgResult<bool> {
+fn capture_probes(mcx: Mcx<'_>, a: &Admitted, snap: &SnapshotData<'static>, resolved: &mut granule_source::Resolved, filed: &mut u32) -> PgResult<bool> {
     let mut held = true;
     for (site, d) in a.program.sites.iter().enumerate() {
         if !d.worker_probe() {
@@ -269,7 +283,7 @@ fn capture_probes(mcx: Mcx<'_>, a: &Admitted, resolved: &mut granule_source::Res
             continue;
         };
         let index = indexam::index_open(mcx, p.index, types_storage::lock::NoLock)?;
-        let got = p.capture(&index, xact::TransactionStartedDuringRecovery());
+        let got = p.capture(&index, snap, xact::TransactionStartedDuringRecovery());
         index.close(types_storage::lock::NoLock)?;
         match got? {
             Some(f) => {
@@ -393,8 +407,8 @@ impl RunnerPlan {
 
     /// Pipeline `p`'s leaf walk for this run, captured from the statement's words with `late` (its runtime keys) bound:
     /// put in the site's slot, where every participant's source joins it at its claim's seek. Each run captures its own
-    /// (a rerun's shared scan starts over). When the capture does not hold (not imageable, a function not pool-hosted,
-    /// SERIALIZABLE) or a key is NULL, the slot stays empty and the run is the leader's serial walk (width 0).
+    /// (a rerun's shared scan starts over). When the capture does not hold (not imageable, a function not pool-hosted)
+    /// or a key is NULL, the slot stays empty and the run is the leader's serial walk (width 0).
     fn build_leaves(&self, p: usize, late: &[(usize, u64, u8)]) -> PgResult<()> {
         let Some(l) = self.leaves.iter().find(|l| l.pipeline == p) else { return Ok(()) };
         let word = |w: usize| late.iter().rev().find(|x| x.0 == w).map(|x| (x.1, x.2)).unwrap_or_else(|| (self.params.get(w).copied().unwrap_or(0), self.nulls.get(w).copied().unwrap_or(1)));
@@ -434,7 +448,7 @@ impl RunnerPlan {
     /// Pipeline `p`'s key ranges for this run, cut from the statement's words with `late` (its runtime keys) bound
     /// (`INDEX_RANGES_PER_WORKER` per participant): put in the site's slot, where every participant's source reads its
     /// claim's ranges, a claim a range. Each run cuts its own. When the cut does not hold (not imageable, a function not
-    /// pool-hosted, SERIALIZABLE, a single range) or a key is NULL, the slot stays empty and the run is the leader's
+    /// pool-hosted, a single range) or a key is NULL, the slot stays empty and the run is the leader's
     /// serial walk (width 0, one claim).
     fn build_ranges(&self, p: usize, late: &[(usize, u64, u8)]) -> PgResult<()> {
         let Some(g) = self.ranges.iter().find(|g| g.pipeline == p) else { return Ok(()) };
@@ -449,7 +463,7 @@ impl RunnerPlan {
                 let heap = table::table_open(mcx, g.recipe.heap, types_storage::lock::NoLock);
                 let got = match heap {
                     Ok(heap) => {
-                        let got = r.capture(&index, &heap, &bound, xact::TransactionStartedDuringRecovery(), parts);
+                        let got = r.capture(&index, &heap, &bound, &self.snap, xact::TransactionStartedDuringRecovery(), parts);
                         heap.close(types_storage::lock::NoLock)?;
                         got
                     }
@@ -621,8 +635,7 @@ impl RunnerPlan {
             // An index-only site the pool reads by leaf pages: every claim joins the run's shared walk (a claim after its
             // end gets no row), so one per participant and one spare; the walk is captured when a run starts
             // (`late_words`). Under two leaf workers, without the recipe's leaf form, or in an instrumented execution
-            // (EXPLAIN ANALYZE: the serial walk's Heap Fetches are PostgreSQL's), the leader walks it alone; so it does under
-            // SERIALIZABLE, where the capture refuses (the walk's page locks are the backend's), as for the ranges below.
+            // (EXPLAIN ANALYZE: the serial walk's Heap Fetches are PostgreSQL's), the leader walks it alone.
             // An ordered index site the pool reads in key ranges: a claim is a range in index order (the emit hands the
             // claims' rows on in claim order), cut when a run starts (`late_words`); one claim until then. Under two
             // workers (the leaf walk's rule), without the recipe's ranges form, or in an instrumented execution, the
@@ -719,7 +732,7 @@ impl RunnerPlan {
         if may_run_workers && serializable_serial(a) {
             widths.iter_mut().for_each(|w| *w = 0);
             fires::fire("exec.serializable.serial"); // shapecheck fire signal: a serializable statement kept on the leader for a columnar site
-        } else if may_run_workers && !capture_probes(mcx, a, &mut resolved, &mut filed)? {
+        } else if may_run_workers && (!probes_locked(a, &widths) || !capture_probes(mcx, a, snap, &mut resolved, &mut filed)?) {
             widths.iter_mut().for_each(|w| *w = 0);
             fires::fire("nest.probe.serial");
         } else if filed > 0 {

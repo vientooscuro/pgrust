@@ -2283,6 +2283,38 @@ fn serializable_qualless_scan_rechecks_empty_index_after_relation_lock() {
     assert_eq!(PINS.with(Cell::get), 0, "no pins leaked");
 }
 
+// An image scan takes no predicate lock, so a serializable transaction's comes
+// from capture_locked: the relation lock first, then the freeze. A key that
+// lands in an empty index just before the lock conflicts with nothing and must
+// be found; an image without the lock is refused.
+#[test]
+fn a_serializable_image_probe_sees_what_landed_before_its_index_lock() {
+    let _serial = install();
+    build_empty_index(true);
+    let cx = MemoryContext::new("t");
+    let rel = index_rel(cx.mcx());
+    let snap = ::types_snapshot::SnapshotData::sentinel(
+        cx.mcx(),
+        ::types_snapshot::SnapshotType::SNAPSHOT_MVCC,
+    );
+    let saved_iso = ::xact::XactIsoLevel();
+    ::xact::SetXactIsoLevel(::types_core::xact::XACT_SERIALIZABLE);
+    PRED_LOCK_RELATION_CALLS.with(|c| c.set(0));
+    INSERT_ON_PRED_LOCK.with(|c| c.set(Some(42)));
+
+    let img = crate::IndexImage::capture_locked(&rel, &snap).unwrap().expect("imageable");
+    let locks = PRED_LOCK_RELATION_CALLS.with(Cell::get);
+    let got = image_probes(&img, &[42, 7]);
+    let bare = crate::IndexImage::capture(&rel).unwrap().expect("imageable");
+    let refused = crate::ImageRel::new(&bare, cx.mcx()).is_err();
+    ::xact::SetXactIsoLevel(saved_iso);
+
+    assert_eq!(locks, 1);
+    assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 0]);
+    assert!(refused, "an image without the index's lock");
+    assert!(crate::ImageRel::new(&bare, cx.mcx()).is_ok(), "outside SERIALIZABLE");
+}
+
 // ---------------------------------------------------------------------------
 // Audit 18.6 remediation, batch b002-backend-access-nbtree-1 witnesses.
 // Each test pins a C-18.6 behaviour the audit found diverging; the C site is

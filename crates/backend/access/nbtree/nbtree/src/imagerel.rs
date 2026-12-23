@@ -20,10 +20,9 @@ use crate::readrel::BtReadRel;
 
 /// A thread's view of an `IndexImage`. Not `Send`: build one per thread.
 ///
-/// Serializable transactions are out of scope: the predicate-lock methods
-/// fail when the calling thread's isolation level is serializable and are
-/// no-ops otherwise, so a caller must not run an image scan under
-/// SERIALIZABLE.
+/// It takes no predicate lock: a serializable transaction's image comes from
+/// `IndexImage::capture_locked`, and a view of any other is refused under one,
+/// on the backend's thread and in its pool claims alike.
 pub struct ImageRel<'img, 'mcx> {
     img: &'img IndexImage,
     tupdesc: Rc<TupleDescData<'mcx>>,
@@ -38,6 +37,7 @@ impl<'img, 'mcx> ImageRel<'img, 'mcx> {
         if img.local_buffers {
             return Err(image_error(img, "index image: backend-local buffers"));
         }
+        serializable_refusal(img)?;
         let mut compact = ::mcx::vec_with_capacity_in(mcx, img.compact.len())?;
         for a in &img.compact {
             compact.push(a.thaw());
@@ -253,6 +253,10 @@ impl BtReadRel for ImageRel<'_, '_> {
         self.read_buffer(blkno)
     }
 
+    fn predicate_locked(&self) -> bool {
+        self.img.predicate_locked
+    }
+
     fn predicate_lock_page(&self, _blkno: BlockNumber, _snapshot: &SnapshotData<'_>) -> PgResult<()> {
         serializable_refusal(self.img)
     }
@@ -351,8 +355,13 @@ impl BtReadRel for ImageRel<'_, '_> {
 }
 
 fn serializable_refusal(img: &IndexImage) -> PgResult<()> {
-    if ::xact::IsolationIsSerializable() {
-        return Err(image_error(img, "index image: scan under SERIALIZABLE isolation"));
+    let active = ::predicate_seams::serializable_read_active::is_installed()
+        && ::predicate_seams::serializable_read_active::call();
+    if !img.predicate_locked && (active || ::xact::IsolationIsSerializable()) {
+        return Err(image_error(
+            img,
+            "index image: scan under SERIALIZABLE isolation without the index's predicate lock",
+        ));
     }
     Ok(())
 }

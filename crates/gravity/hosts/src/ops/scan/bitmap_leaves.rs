@@ -76,7 +76,7 @@ impl Drop for AbortOnExit<'_> {
 
 /// This thread's share of the walk: leaves seized from `shared` (whose btree state is `bt`) until the scan is done, keys
 /// `images` rebuilt here, a bitmap of `maxbytes`. No snapshot on the scan: it reads index pages only, takes no predicate
-/// lock (SERIALIZABLE keeps the leader walk) and drops no pin early (a bitmap scan never does); the heap pass judges
+/// lock (a SERIALIZABLE leader locked the whole index) and drops no pin early (a bitmap scan never does); the heap pass judges
 /// visibility. An error or an unwind ends the shared scan for all (`AbortOnExit`). `fault` (testing,
 /// PGRUST_GRAVITY_LEAF_FAULT): raise once the scan is started, as a failure mid-walk would.
 #[allow(clippy::too_many_arguments)]

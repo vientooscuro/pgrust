@@ -9,7 +9,7 @@
 //!   root is a probed TID (PostgreSQL's heap_hot_search_buffer from the index's TID). A step marked wide has an order-free
 //!   end (widen.rs), so the block order is never seen.
 //! The image is captured once per execution on the leader (exec runner plan.rs, `capture`), with bitmap_image.rs's gates
-//! (a btree, not backend-local, every function it or the keys call pool-hosted, not SERIALIZABLE); when it does not hold,
+//! (a btree, not backend-local, every function it or the keys call pool-hosted); when it does not hold,
 //! the execution runs the pipeline on the leader alone (D3014O P3), so a worker's probe never runs without one.
 //! pgstat: the index's scans (one per probe, `idx_scan`), the TIDs it returned (`idx_tup_read`) and its block reads land at
 //! the unbind (the leader's thread), as the heap's fetched tuples do (`SampleFilter::BITMAP`).
@@ -49,6 +49,15 @@ pub struct WorkerProbe {
     pub keys: Vec<ScanKeyData>,
 }
 
+/// The page and tuple locks a serializable read may hold on a relation before PostgreSQL promotes them to one on the
+/// relation (`MaxPredicateChildLocks`).
+pub fn locks_before_relation() -> u64 {
+    match predicate_seams::predicate_locks_per_relation::is_installed() {
+        true => predicate_seams::predicate_locks_per_relation::call().max(0) as u64,
+        false => 0,
+    }
+}
+
 impl WorkerProbe {
     /// `None` when the recipe's walk is not a plain point probe a worker serves: every key a bound `column op value` key
     /// word in key order (no search array, row comparison, null test or ORDER BY), a forward heap walk (not index-only),
@@ -65,15 +74,13 @@ impl WorkerProbe {
     }
 
     /// The execution's image of `index` (the site's), for the workers (exec runner plan.rs files it in the execution's
-    /// `Resolved`): `None` when it does not hold: not imageable, a function it or a key calls not pool-hosted, or a
-    /// SERIALIZABLE transaction (the image takes no predicate lock). The leader's thread, once per execution; it goes with
+    /// `Resolved`): `None` when it does not hold: not imageable, a function it or a key calls not pool-hosted. A
+    /// SERIALIZABLE read under `snapshot` locks the whole index first (`capture_locked`): the exec's `probes_locked` weighs
+    /// that before it asks. The leader's thread, once per execution; it goes with
     /// the execution's `Resolved` (a REINDEX moves the locator; the next execution captures its own).
     /// `in_recovery` is the leader's `TransactionStartedDuringRecovery`.
-    pub fn capture(&self, index: &Relation<'_>, in_recovery: bool) -> PgResult<Option<Arc<Filed>>> {
-        if xact_seams::isolation_is_serializable::is_installed() && xact_seams::isolation_is_serializable::call() {
-            return Ok(None);
-        }
-        let Some(img) = nbtree::IndexImage::capture(index)? else { return Ok(None) };
+    pub fn capture(&self, index: &Relation<'_>, snapshot: &types_snapshot::SnapshotData<'_>, in_recovery: bool) -> PgResult<Option<Arc<Filed>>> {
+        let Some(img) = nbtree::IndexImage::capture_locked(index, snapshot)? else { return Ok(None) };
         if !img.proc_oids().all(gravity_fn::session::pool_hosted) || !self.keys.iter().all(|k| gravity_fn::session::pool_hosted(k.sk_func.fn_oid)) {
             return Ok(None);
         }

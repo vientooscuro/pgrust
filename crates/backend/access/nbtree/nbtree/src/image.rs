@@ -80,6 +80,9 @@ pub struct IndexImage {
     pub(crate) opcode: HashMap<Oid, Oid>,
     pub(crate) types: HashMap<Oid, (i16, bool, i8)>,
     pub(crate) skip: Vec<((Oid, Oid), Option<SkipSupportData>)>,
+    /// The capturing transaction holds a predicate lock on the whole index
+    /// (`capture_locked`), so a scan of the image needs none of its own.
+    pub(crate) predicate_locked: bool,
 }
 
 const _: fn() = || {
@@ -88,6 +91,21 @@ const _: fn() = || {
 };
 
 impl IndexImage {
+    /// `capture` for scans under `snapshot` on any thread: a serializable
+    /// transaction predicate-locks the whole index first, as index_beginscan
+    /// does for an AM without predicate locks of its own. That covers the
+    /// keys found and the gaps, an empty index's too. The caller holds the
+    /// heap's relation lock as well.
+    pub fn capture_locked(
+        rel: &Relation<'_>,
+        snapshot: &::types_snapshot::SnapshotData<'_>,
+    ) -> PgResult<Option<IndexImage>> {
+        if ::predicate_seams::predicate_lock_relation::is_installed() {
+            ::predicate_seams::predicate_lock_relation::call(rel, snapshot)?;
+        }
+        Ok(IndexImage::capture(rel)?.map(|img| IndexImage { predicate_locked: true, ..img }))
+    }
+
     /// Freezes `rel`. `Ok(None)`: not imageable (not a btree index, an index
     /// in backend-local buffers, inconsistent opclass arrays, an operator
     /// family with ambiguous catalog rows, or skip support that cannot be
@@ -194,6 +212,7 @@ impl IndexImage {
         }
 
         Ok(Some(IndexImage {
+            predicate_locked: false,
             oid: rel.rd_id,
             name: rel.name().to_owned(),
             indnatts: natts,

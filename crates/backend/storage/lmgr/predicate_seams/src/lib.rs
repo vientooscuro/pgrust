@@ -170,6 +170,18 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
+    // A read on this thread concerns SSI: its transaction's or its claim's
+    // leader's.
+    pub fn serializable_read_active() -> bool
+);
+
+seam_core::seam!(
+    // The page and tuple predicate locks one transaction may hold on a relation
+    // before they are promoted to a lock on the relation.
+    pub fn predicate_locks_per_relation() -> i32
+);
+
+seam_core::seam!(
     // Makes `shared` this thread's (None: no claim); returns what it replaced.
     pub fn enter_shared_read(shared: Option<SharedRead>) -> Option<SharedRead>
 );

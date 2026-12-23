@@ -1,8 +1,8 @@
 //! A btree bitmap probe through a frozen index image (nbtree `IndexImage` / `ImageRel`): the morsel leader's bitmap
 //! build reads the index by storage locator with catalog answers from the image's tables, the read path a pool thread
 //! runs, instead of through the relcache entry. Taken only when the image holds (a btree, not backend-local, every
-//! function it can call pool-hosted) and the transaction is not SERIALIZABLE (the image takes no predicate locks); else
-//! the caller keeps the relation path. The image is captured per call and never kept: a REINDEX moves the locator.
+//! function it can call pool-hosted) and the transaction is not SERIALIZABLE (the relation path locks
+//! page by page; `getbitmap_wide` locks the whole index instead); else the caller keeps the relation path. The image is captured per call and never kept: a REINDEX moves the locator.
 //! The pgstat counts are the relation path's: idx_scan (bt_first per primitive scan), idx_tup_read (the TIDs reported,
 //! index_getbitmap's) and the index's blocks fetched / hit, landed on the index's entry here.
 //! Fire record (PGRUST_GRAVITY_REPORT): `index.image` when the build went through the image, `index.image.refused` when a
@@ -90,14 +90,11 @@ pub fn getbitmap_wide(index: &Relation<'_>, snapshot: &Rc<SnapshotData<'static>>
     if width < 2 || index.rd_rel.relam != BTREE_AM_OID {
         return Ok(None);
     }
-    if xact_seams::isolation_is_serializable::is_installed() && xact_seams::isolation_is_serializable::call() {
-        return Ok(None);
-    }
     let Some(images) = keys.iter().map(SharedScanKey::of).collect::<Option<Vec<SharedScanKey>>>() else { return Ok(None) }; // alloc: Cold
     if !images.iter().all(|k| k.func == 0 || gravity_fn::session::pool_hosted(k.func)) {
         return Ok(None);
     }
-    let Some(img) = nbtree::IndexImage::capture(index)? else { return Ok(None) };
+    let Some(img) = nbtree::IndexImage::capture_locked(index, snapshot)? else { return Ok(None) };
     if !img.proc_oids().all(gravity_fn::session::pool_hosted) {
         return Ok(None);
     }
