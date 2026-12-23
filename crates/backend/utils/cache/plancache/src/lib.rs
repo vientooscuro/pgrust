@@ -135,6 +135,8 @@ struct CachedPlanSource {
     choice: Option<shared::Choice>,
     // Custom plans to count there once the statement is published: how many, and their costs' sum.
     untold: (u64, f64),
+    // Moves whenever the query list is written anew: by analysis, or by adopting a published entry.
+    rewrites: u64,
     generation: i32,
     generic_cost: f64,
     total_custom_cost: f64,
@@ -174,6 +176,8 @@ struct CachedPlan {
     unnest_mode: i32,
     saved_xmin: TransactionId,
     refcount: i32,
+    // The source's `rewrites` the plan was built from.
+    rewrites: u64,
     generation: i32,
     is_saved: bool,
     is_valid: bool,
@@ -645,6 +649,7 @@ fn create_cached_plan_flags(
         lookup_refused: false,
         choice: None,
         untold: (0, 0.0),
+        rewrites: 0,
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
@@ -722,6 +727,7 @@ pub fn CompleteCachedPlan(
     let rewrite_row_security = guc_tables::backing::row_security();
     with_source(h, |src| {
         src.query_list = query_list;
+        src.rewrites += 1;
         src.planner_locks = None;
         src.depends_on_rls = depends_on_rls;
         src.rewrite_role_id = rewrite_role_id;
@@ -1200,10 +1206,11 @@ pub struct AlternativePlan {
 
 pub fn GetAlternativePlan(
     h: CachedPlanSourceHandle,
+    refused: CachedPlanHandle,
     params: ParamListHandle,
     replaces: Option<CachedPlanHandle>,
     disabled: &[&str],
-) -> PgResult<AlternativePlan> {
+) -> PgResult<Option<AlternativePlan>> {
     let bound = if replaces.is_some() { ParamListHandle::NULL } else { params };
     // A bound plan refused at admission should not be built and refused
     // again on every call. Never put it into an unbound source slot.
@@ -1218,10 +1225,10 @@ pub fn GetAlternativePlan(
                 guc::GUC_ACTION_SAVE, true, ERROR, false,
             )?;
         }
-        BuildCachedPlan(h, bound, QueryEnvHandle::NULL)
+        ladder::build_instead(h, refused, bound, QueryEnvHandle::NULL)
     })();
     guc::AtEOXact_GUC(false, nest);
-    let handle = planned?;
+    let Some(handle) = planned? else { return Ok(None) };
     with_cache(|pc| {
         let saved = source_mut(pc, h).is_saved;
         let p = plan_mut(pc, handle);
@@ -1230,7 +1237,7 @@ pub fn GetAlternativePlan(
         // What a session under these settings runs in the refused plan's place, so another one may copy it.
         p.settings = asked_under;
     });
-    Ok(AlternativePlan { handle, replaces })
+    Ok(Some(AlternativePlan { handle, replaces }))
 }
 
 /// No program takes the source's plan without arguments for this call's values, which may be all there is to it
@@ -1367,6 +1374,7 @@ fn RevalidateCachedQuery(
         let src = source_mut(pc, h);
         src.is_valid = false;
         src.rung = None;
+        src.rewrites += 1;
         src.query_list = &[];
         src.planner_locks = None;
         src.relation_oids = &[];
@@ -1653,9 +1661,9 @@ fn BuildCachedPlan(
     if !with_source(h, |src| src.is_valid) {
         RevalidateCachedQuery(h, queryEnv, false)?;
     }
-    let (query_list, query_string, cursor_options, requires_snapshot, hint, rung) = with_source(h, |src| {
+    let (query_list, rewrites, query_string, cursor_options, requires_snapshot, hint, rung) = with_source(h, |src| {
         let hint = if src.query_ctx.is_null() { usize::MAX } else { ctx_ref(src.query_ctx).subtree_used() };
-        (src.query_list, src.query_string, src.cursor_options, src.requires_snapshot, hint, src.rung)
+        (src.query_list, src.rewrites, src.query_string, src.cursor_options, src.requires_snapshot, hint, src.rung)
     });
 
     let plan_ctx = copy_context("CachedPlan", hint);
@@ -1720,6 +1728,7 @@ fn BuildCachedPlan(
         src.live_plans += 1;
         let generation = src.generation;
         let plan = CachedPlan {
+            rewrites,
             handle_gen: pc.handle_gen,
             source: h,
             admitting_for: None,

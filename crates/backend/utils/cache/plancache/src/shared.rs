@@ -1946,6 +1946,7 @@ pub(super) fn readopt(h: CachedPlanSourceHandle) -> PgResult<bool> {
         let mut old_ctx = core::mem::replace(&mut src.query_ctx, query_ctx);
         // Dropped before its arena is.
         src.search_path = Some(facts.search_path);
+        src.rewrites += 1;
         src.query_list = &[];
         src.planner_locks = Some(facts.planner_locks);
         src.relation_oids = facts.relation_oids;
@@ -2047,6 +2048,7 @@ pub fn AdoptCachedPlan(
         lookup_refused: false,
         choice: e.env.of_function().then(|| e.source.choice.clone()),
         untold: (0, 0.0),
+        rewrites: 0,
         generation: 0,
         live_plans: 0,
         saved_pos: 0,
@@ -2166,6 +2168,7 @@ fn register_plan(
         src.generation += 1;
         src.live_plans += 1;
         let plan = CachedPlan {
+            rewrites: src.rewrites,
             handle_gen,
             source: h,
             admitting_for: None,

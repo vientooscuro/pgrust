@@ -687,7 +687,8 @@ fn bind_alternative(
             }
         }
         check_for_interrupts()?;
-        let candidate = plancache::GetAlternativePlan(source, params, generic, &disabled)?;
+        let refused = portal.borrow().cplan;
+        let Some(candidate) = plancache::GetAlternativePlan(source, refused, params, generic, &disabled)? else { break };
         let plan = candidate.handle;
         let list = plancache::CachedPlanStmtList(plan);
         if !matches!(list, [s] if plancache::plain_read(s)) {

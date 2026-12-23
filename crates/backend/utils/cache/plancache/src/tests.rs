@@ -1181,6 +1181,50 @@ fn make_role_source(rls: bool, role_plan: bool) -> CachedPlanSourceHandle {
     h
 }
 
+// Between Bind and Execute the statement may be rewritten for another role: a refused plan is then planned again from
+// neither that query nor one rewritten on the way.
+#[test]
+fn a_refused_plan_is_not_replaced_by_one_of_another_query() {
+    install();
+    push_snapshot();
+    let get = |h| GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    let role = |r| miscinit::SetUserIdAndSecContext(r, 0);
+    let instead = |h, refused| {
+        let null = ParamListHandle::NULL;
+        let ladder = GetAdmittedPlan(h, null, QueryEnvHandle::NULL, refused, &mut |_, _| Ok(true)).unwrap();
+        let other = GetAlternativePlan(h, refused, null, None, &[]).unwrap().map(|a| a.handle);
+        for p in ladder.into_iter().chain(other) {
+            ReleaseCachedPlan(p);
+        }
+        (ladder.is_some(), other.is_some())
+    };
+    for (rls, role_plan) in [(true, false), (false, true)] {
+        let h = make_role_source(rls, role_plan);
+        let refused = get(h);
+        assert_eq!(instead(h, refused), (true, true), "nothing changed");
+        role(11);
+        assert_eq!(instead(h, refused), (false, false), "another role, rls {rls}");
+        let theirs = get(h);
+        role(10);
+        ReleaseCachedPlan(theirs);
+        if rls {
+            assert_eq!(instead(h, refused), (false, false), "rewritten for another role");
+            let mine = get(h);
+            assert_eq!(instead(h, refused), (false, false), "rewritten since, for this one again");
+            assert_eq!(instead(h, mine), (true, true));
+            ReleaseCachedPlan(mine);
+        } else {
+            assert_eq!(instead(h, refused), (true, true), "the same query, planned for another role in between");
+        }
+        let last = get(h);
+        invalidate_source(h);
+        assert_eq!(instead(h, last), (false, false), "invalidated");
+        ReleaseCachedPlan(last);
+        ReleaseCachedPlan(refused);
+        DropCachedPlan(h);
+    }
+}
+
 fn generic_plan_valid(h: CachedPlanSourceHandle) -> bool {
     with_cache(|pc| {
         let gplan = source_mut(pc, h).gplan.expect("saved source keeps its generic plan");
@@ -2670,7 +2714,7 @@ fn alternative_of_a_refused_generic_plan_is_published() {
         let probe = function_probe(scope);
         let h = function_source(sql, &[INT4OID], &probe);
         let refused = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
-        let candidate = GetAlternativePlan(h, ParamListHandle::NULL, Some(refused), &[]).unwrap();
+        let candidate = GetAlternativePlan(h, refused, ParamListHandle::NULL, Some(refused), &[]).unwrap().unwrap();
         let plan = candidate.handle;
         if !own {
             with_plan(plan, |p| p.settings ^= 1);
