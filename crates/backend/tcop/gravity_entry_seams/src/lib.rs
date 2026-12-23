@@ -105,6 +105,6 @@ seam_core::seam!(
 
 seam_core::seam!(
     /// Another plan for a refused write: the statement at `location`, `len` bytes long (0: to the end), of a simple Query
-    /// message's text as a plan source of its own, not saved (plancache's `CachedPlanSourceHandle` word).
+    /// message's text as a plan source of its own, not saved (plancache's `CachedPlanSourceHandle` word); 0 when it may be another query by now.
     pub fn replan_source<'s>(text: &'s str, location: i32, len: i32) -> PgResult<u64>
 );

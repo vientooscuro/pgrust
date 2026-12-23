@@ -307,6 +307,9 @@ fn run_replanned(
         plancache::CachedPlanSourceOf(cplan)
     } else if gravity_entry_seams::replan_source::is_installed() && params == ParamListHandle::NULL && query_env == QueryEnvHandle::NULL {
         let s = plancache::CachedPlanSourceHandle(gravity_entry_seams::replan_source::call(source_text, plan.stmt_location, plan.stmt_len)?);
+        if s.0 == 0 {
+            return Err(error);
+        }
         held.1 = Some(s);
         s
     } else {
