@@ -715,7 +715,13 @@ fn hashed_sets<'g>(gx: &Gx<'g, '_>, k: usize, made: &[usize], skip: &[usize]) ->
     }
     // a product only those builds read (a join inside the set's subquery)
     let only = |out: &[usize], q: usize| ps[q].desc.produces().is_some_and(|s| {
-        let mut readers = (0..ps.len()).filter(|&r| ps[r].desc.consumes.contains(&s)).peekable();
+        // (a slot is taken again after its life: another arm's subquery may read it)
+        let fed = |r: usize| match crate::rerun::union_arms::union_of(&ps[r]) {
+            Some((u, _)) if u == s => crate::rerun::union_join_arms::feeds(gx, r, s).contains(&q),
+            // the last producer before `r`, and the arms beside it
+            _ => (0..r).rev().find(|&m| ps[m].desc.produces() == Some(s)).is_some_and(|m| m == q || q < m && (q..=m).filter(|&a| ps[a].desc.produces() == Some(s)).all(|a| ps[a].ops.iter().any(crate::graph::is_arm))),
+        };
+        let mut readers = (0..ps.len()).filter(|&r| ps[r].desc.consumes.contains(&s) && fed(r)).peekable();
         readers.peek().is_some() && readers.all(|r| out.contains(&r))
     });
     while let Some(q) = (0..ps.len()).find(|&q| q != k && !out.contains(&q) && only(&out[..], q)) {
