@@ -877,12 +877,15 @@ pub mod reuse {
             p.bufs.push(Kept { buf, held }); // alloc: Cold charged OWNER (Pool::charge, refit below)
             let cap = pool_bytes();
             // bounded("other: frees the oldest kept buffers until the pool is under its cap (build_pool_cap); a kept buffer is at least DICT_POOL_MIN_WORDS words, so the cap over that bounds the passes")
-            while p.words * 8 > cap {
+            while p.words * 8 > cap && !p.bufs.is_empty() {
                 let old = p.bufs.remove(0);
                 let w = old.buf.len();
                 p.words -= w;
                 ghost_mark(&mut p, w);
                 freed.push(leave(old)); // alloc: Exec
+            }
+            if p.bufs.is_empty() {
+                p.words = 0;
             }
             refit(&mut p);
         }
@@ -1099,6 +1102,19 @@ pub mod reuse {
         }
         drop(freed);
         n
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// A count over the cap that no kept buffer explains: the buffers go, the count starts again, and the give returns.
+        #[test]
+        fn a_give_past_the_cap_ends_at_an_empty_pool() {
+            let lock = || super::POOL.lock().unwrap_or_else(|e| e.into_inner());
+            lock().words += super::pool_bytes() / 8 + 1;
+            super::give(vec![0u64; super::MIN_WORDS]);
+            let p = lock();
+            assert_eq!(p.words, p.bufs.iter().map(|k| k.buf.len()).sum::<usize>());
+        }
     }
 }
 
