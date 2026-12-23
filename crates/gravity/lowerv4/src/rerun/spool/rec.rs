@@ -126,6 +126,11 @@ impl<'g> Rec<'g> {
         (self.h, self.n)
     }
 
+    /// The record's columns.
+    pub(crate) fn columns(&self) -> usize {
+        self.tfs.len()
+    }
+
     /// Whether `o` lays its records as this one does (each cell's length and by-value form).
     pub(crate) fn same(&self, o: &Rec<'_>) -> bool {
         self.tfs.len() == o.tfs.len() && self.tfs.iter().zip(o.tfs.iter()).all(|(a, b)| (a.typlen, a.byval) == (b.typlen, b.byval))
@@ -327,7 +332,7 @@ fn shape(node: i32, why: &'static str) -> ! {
 }
 
 /// A host status below zero leaves by the raise exit with the host's stashed error.
-fn raise_below_zero(b: &mut FunctionBuilder<'_>, env: &Env, st: Value) {
+pub(crate) fn raise_below_zero(b: &mut FunctionBuilder<'_>, env: &Env, st: Value) {
     let bad = b.icmp(IntCond::Slt, st, env.zero);
     let (l_bad, l_ok) = (b.create_block(&[]), b.create_block(&[]));
     b.mark_cold(l_bad);

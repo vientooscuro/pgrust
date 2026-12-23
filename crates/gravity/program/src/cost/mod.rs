@@ -25,6 +25,7 @@ pub mod num_pair;
 pub mod octet;
 pub mod owner;
 pub mod payload_plain;
+pub mod pg_hash;
 pub mod pgrc;
 pub mod runtime;
 pub use cost_profile::{anchor, census, fit, hash, machine, scan, walk};

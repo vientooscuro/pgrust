@@ -289,11 +289,12 @@ impl<'g> Gx<'g, '_> {
     /// lock's junk among them; in a plain SELECT a key column whose equality is not one image, D3510's residual): the marks
     /// form would hand the drained build row on with that column NULL, where PostgreSQL's row carries its first match's.
     /// Decompose keeps an UPDATE's or a MERGE's projection whole (modifytable/carry.rs carries the target's columns
-    /// through the plan's own targetlist), so the probe row comes from here.
+    /// through the plan's own targetlist), so the probe row comes from here. Or under an INSERT that reads its rows' order
+    /// (pg_order.rs `sorted_drain`): the first matches are PostgreSQL's order.
     pub(crate) fn semi_hands(&self, d: usize) -> bool {
         let Some(jd) = self.pipelines().get(d).and_then(|p| p.ops.iter().position(|o| matches!(o, Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI, .. })))) else { return false };
         let probe_col = || self.spool_columns(d, jd).is_some_and(|c| c.iter().any(|&((inner, _), _)| !inner));
-        self.free_lock(d, d).is_some() || self.drained_build_target(d).is_some() || self.hashed_union_build(d).is_some() || self.semi_exact(d) || probe_col()
+        self.free_lock(d, d).is_some() || self.drained_build_target(d).is_some() || self.hashed_union_build(d).is_some() || self.semi_exact(d) || self.sorted_drain(d).is_some() || probe_col()
     }
 
     /// D1922 (D3377): drain `d`'s spooled RIGHT SEMI probe is one N1 does not find quiet, pulled a joined row at a time
@@ -471,7 +472,7 @@ impl<'g> Gx<'g, '_> {
     /// INSERT into one heap table is the same (a new row has no position, an INSERT never rechecks; the calls it makes per
     /// row run once each whatever the order, DECISIONS 6b), as is a MERGE into one view whose INSTEAD OF row triggers take
     /// each of its actions. D3752: so is such an INSERT's ON CONFLICT when the order its rows come in picks no stored row
-    /// (rerun/spool/upsert.rs `order_free`). So is an INSERT routed through a partitioned root (`root_insert`): the route
+    /// (rerun/spool/upsert.rs `order_free`) or is PostgreSQL's (pg_order.rs). So is an INSERT routed through a partitioned root (`root_insert`): the route
     /// only picks the leaf each new row goes to. Any other write keeps its position through the join and has no partial form.
     pub(crate) fn a2a_write(&self, d: usize) -> Option<usize> {
         // A4-MATEND: a MERGE whose MATCHED rows read their position from the probe's own target scan
@@ -481,8 +482,9 @@ impl<'g> Gx<'g, '_> {
         let ops = &self.pipelines()[d].ops;
         let (j, w) = ops.iter().enumerate().find_map(|(j, o)| if let Op::Write(w) = o { Some((j, w)) } else { None })?;
         let t = w.targets.first()?;
-        // D3752: a table INSERT's ON CONFLICT whose stored rows are PostgreSQL's in any order
-        let conflict = w.on_conflict.is_none() || table_insert(w) && crate::rerun::spool::upsert::order_free(self, ops, j, w).is_ok();
+        // D3752: a table INSERT's ON CONFLICT whose stored rows are PostgreSQL's in any order, or whose rows come in
+        // PostgreSQL's (pg_order.rs)
+        let conflict = w.on_conflict.is_none() || table_insert(w) && (crate::rerun::spool::upsert::order_free(self, ops, j, w).is_ok() || self.drains_placed());
         let free = conflict && (w.route.is_none() || root_insert(w)) && w.mark_descs.iter().all(|m| m.lock == LockKind::None);
         let lone = w.targets.len() == 1 && free && !ops.iter().any(|o| matches!(o, Op::Lock(_)));
         if w.cmd == Cmd::Merge {
@@ -838,7 +840,8 @@ fn end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
     let pd = &gx.pipelines()[d];
     // V4R-533: a tail's LIMIT counts in the drain's union, which the arms' copies do not find past their own marker
     let tail_limit = holds_limit(&pd.ops[jd + 1..]);
-    if run.is_some() && tail_limit {
+    // (a sorted drain's tail is made once, over the arms' one spool)
+    if run.is_some() && tail_limit && gx.sorted_drain(d).is_none() {
         crate::refuse!(node, Reason::Shape { why: ShapeWhy(LIMIT_ARMS) });
     }
     // D1922 (D3377): or a RIGHT SEMI drain `spooled_drain` spools under a partial reader (its `semi_cursor`)
@@ -1147,6 +1150,13 @@ mod tests {
         Conflict,
         /// D3752: a heap INSERT .. ON CONFLICT (`bool`: DO UPDATE, else DO NOTHING)
         Upsert(bool),
+        /// The same, and an INSERT under a LIMIT over a lone probe or a partitioned table's arms, in a statement that notes its
+        /// build's order (`drain_orders`)
+        PlacedUpsert(bool),
+        PlacedLimit,
+        PlacedArmsLimit,
+        /// `PlacedLimit` with no order noted
+        InsertLimit,
         Route,
         /// A plain INSERT routed through a partitioned root (`bool`: with ON CONFLICT DO NOTHING)
         RootInsert(bool),
@@ -1202,7 +1212,7 @@ mod tests {
         let mut w = match v {
             W::Delete => write(Cmd::Delete, TargetKind::View, both),
             W::RootInsert(_) | W::ArmsRootInsert | W::ArmsPruned(_) => write(Cmd::Insert, TargetKind::Partitioned, InsteadOf::NONE),
-            W::Insert | W::Upsert(_) | W::ArmsInsert => write(Cmd::Insert, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
+            W::Insert | W::Upsert(_) | W::ArmsInsert | W::PlacedUpsert(_) | W::PlacedLimit | W::PlacedArmsLimit | W::InsertLimit => write(Cmd::Insert, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
             W::Cmd(c) => write(c, TargetKind::View, InsteadOf { insert: true, ..both }),
             W::Kind(k) => write(Cmd::Update, k, both),
             W::NoTrigger => write(Cmd::Update, TargetKind::View, InsteadOf { update: false, ..both }),
@@ -1216,7 +1226,7 @@ mod tests {
         match v {
             W::Merge | W::MergeView | W::MergeHeap(_) => w.merge = Some(MergeDesc { join_cond: None, actions: ArenaVec::new_in(a), rowid_col: 0, target_cols: ArenaVec::new_in(a), returning_action: false }),
             W::Conflict => w.on_conflict = Some(OnConflict { update: true, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3 }),
-            W::Upsert(update) => w.on_conflict = Some(OnConflict { update, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3 }),
+            W::Upsert(update) | W::PlacedUpsert(update) => w.on_conflict = Some(OnConflict { update, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3 }),
             W::RootInsert(true) => {
                 w.route = Some(RouteDesc { root_rti: 1, root_relid: 16390, root_natts: 3, cross_partition: false });
                 w.on_conflict = Some(OnConflict { update: false, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3 });
@@ -1232,6 +1242,9 @@ mod tests {
             _ => w.mark_descs = &*Box::leak(vec![mark(LockKind::None, 0)].into_boxed_slice()),
         }
         let mut g = PipelineGraph::new(a);
+        if matches!(v, W::PlacedUpsert(_) | W::PlacedLimit | W::PlacedArmsLimit) {
+            g.drain_orders.push(gravity_decompose::graph::DrainOrder { hash_node: 1, keys: nil, width: 12, skew: false, charge: 44 });
+        }
         let mut b = PipelineNode::new(a, 1, scan(Am::Heap), into(BreakerKind::HashBuild, 0));
         if v == W::DrainedTarget(true) || v == W::DrainedSemi(true) || v == W::DrainedRouted {
             b.source = Source::Range { site: SiteDesc::none_in(a), am: Am::Heap, scanrelid: 1, relid: 16390 };
@@ -1241,7 +1254,7 @@ mod tests {
         }
         g.pipelines.push(b);
         let jt = match v {
-            W::DrainedTarget(_) | W::ArmsRootInsert | W::ArmsPruned(_) | W::ArmsInsert | W::ArmsUpdate => JoinType::JOIN_RIGHT_ANTI,
+            W::DrainedTarget(_) | W::ArmsRootInsert | W::ArmsPruned(_) | W::ArmsInsert | W::ArmsUpdate | W::PlacedUpsert(_) | W::PlacedLimit | W::PlacedArmsLimit | W::InsertLimit => JoinType::JOIN_RIGHT_ANTI,
             W::DrainedSemi(_) | W::DrainedRouted => JoinType::JOIN_RIGHT_SEMI,
             W::AggEnd(jt) => jt,
             _ => JoinType::JOIN_RIGHT,
@@ -1251,7 +1264,7 @@ mod tests {
             _ => None,
         };
         let arm_op = |i| Op::Append(AppendDesc::Arm { i, n: 2, ordered: false, prune });
-        let arms = matches!(v, W::ArmsRootInsert | W::ArmsPruned(_) | W::ArmsInsert | W::ArmsUpdate);
+        let arms = matches!(v, W::ArmsRootInsert | W::ArmsPruned(_) | W::ArmsInsert | W::ArmsUpdate | W::PlacedArmsLimit);
         let probe = || Op::Join(JoinDesc::Probe { slot: 0, jointype: jt, clauses: nil, keys: nil, qual: nil, unique: false, marks: true, decls: ArenaVec::new_in(a), inner_node: 1, outer_first: false, catalog: false });
         if arms {
             let mut arm = PipelineNode::new(a, 2, scan(Am::Heap), into(BreakerKind::Materialize, 1));
@@ -1280,7 +1293,7 @@ mod tests {
             let inner = ArenaBox::new_in(PipelineNode::new(a, 9, scan(am), sink()), a);
             d.push(Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_INNER, params: nil, inner, qual: nil, unique: false, inner_node: 9, facts }));
         }
-        if v == W::Limit {
+        if matches!(v, W::Limit | W::PlacedLimit | W::PlacedArmsLimit | W::InsertLimit) {
             d.push(Op::Limit { count: Bound::Const(1), offset: Bound::All, ties: None });
         }
         d.push(Op::Project(nil));
@@ -1435,6 +1448,20 @@ mod tests {
         }
         assert_eq!(with(W::Conflict, |gx| conflict_refusal(gx, 2)), None, "an UPDATE carrying ON CONFLICT");
         assert_eq!(with(W::Insert, |gx| conflict_refusal(gx, 2)), None, "a plain INSERT");
+    }
+
+    /// An INSERT .. ON CONFLICT whose rows' order picks the stored row takes the spooled form where its drain sorts them into
+    /// PostgreSQL's (pg_order.rs), as does an INSERT under a LIMIT, its probe a lone one or a partitioned table's arms; the
+    /// drain is never streamed.
+    #[test]
+    fn an_insert_that_reads_its_rows_order_takes_the_sorted_drain() {
+        for v in [W::PlacedUpsert(false), W::PlacedUpsert(true), W::PlacedLimit, W::PlacedArmsLimit] {
+            let d = if v == W::PlacedArmsLimit { 3 } else { 2 };
+            let got = with(v, |gx| (gx.sorted_drain(d).map(|s| s.0), gx.sorted_build(0), gx.spooled_drain(1), gx.spool_refusal(1, d, 0), gx.drain_streams(1, d, 0)));
+            assert_eq!(got, (Some(0), true, Some((d, 0)), None, false), "{v:?}");
+        }
+        assert_eq!(with(W::Insert, |gx| (gx.sorted_drain(2).is_some(), gx.sorted_build(0))), (false, false), "no order read");
+        assert_eq!(verdict(W::InsertLimit).3, Some(TAILSTOP), "no order noted");
     }
 
     /// Condition (2), both ways: the write reads only the projection before it; a column carried from a target scan or a
