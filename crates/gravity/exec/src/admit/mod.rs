@@ -134,6 +134,7 @@ pub mod kept;
 pub mod lean;
 pub mod memo;
 pub mod plan;
+mod plan_note;
 mod raw;
 pub mod reentry;
 mod site_tpl;
@@ -1031,22 +1032,22 @@ fn registry_from(recipes: &[RecipeTpl], graph: Option<&PipelineGraph<'static>>, 
     // memsig E-pub t4: what the registry grows at bind (the sample seeds) on the binding statement's session (charge_to)
     reg.charge_to(cx.owner);
     for r in recipes {
-        let mut done = false;
-        for f in RUNGS.iter().flat_map(|r| r.1.iter()) {
-            match f(r, &mut reg, &cx, exprs)? {
-                Ok(true) => {
-                    done = true;
-                    break;
-                }
-                Ok(false) => {}
-                Err(e) => return Ok(Err(e)),
-            }
-        }
-        if !done {
-            return Ok(refuse("hosts", "a recipe no rung binds"));
+        if let Err(e) = bind_recipe(r, &mut reg, &cx, exprs)? {
+            return Ok(Err(e));
         }
     }
     Ok(Ok(reg))
+}
+
+fn bind_recipe(r: &RecipeTpl, reg: &mut HostRegistry, cx: &BindCx<'_>, exprs: &mut KeyExprs) -> PgResult<Result<(), Refused>> {
+    for f in RUNGS.iter().flat_map(|r| r.1.iter()) {
+        match f(r, reg, cx, exprs)? {
+            Ok(true) => return Ok(Ok(())),
+            Ok(false) => {}
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    Ok(refuse("hosts", "a recipe no rung binds"))
 }
 
 /// A worker's non-range site traps (`driver::bind::sites`), so a pipeline an index site drives runs on the leader
@@ -1433,7 +1434,7 @@ fn shape_as_filed<'p>(pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mcx<'p>, 
 /// D4600 (`lean`): `unsalted`, the admission's scopes hold no extern fact, deferred slot or re-estimated row, so its key
 /// salt (`gravity_decompose::admit::externs_salt`, a fold over those three) is 0 and is not computed.
 #[allow(clippy::too_many_arguments)]
-fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, unsalted: bool, out: &mut Option<Admitted>) -> PgResult<Result<Timing, Refused>> {
+fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, unsalted: bool, noting: Option<&plan_note::Noting<'_>>, out: &mut Option<Admitted>) -> PgResult<Result<Timing, Refused>> {
     levers();
     // the front key (front.rs): a filed shape's program and words without decompose_in or key_and_nodes (no timer of its
     // own: the report line's total is the walk, the lookup and the bind)
@@ -1474,7 +1475,10 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
                     let deps = front.as_ref().and_then(crate::inputs::front::filed_deps);
                     front_check(pcx, arena, mcx, pstmt, (key, &h.1.guards), &nodes, front.as_ref().and_then(crate::inputs::front::filed_ir), (&synth, &derived), deps.as_ref())?;
                 }
-                return bind(mcx, pstmt, params, key, &nodes, h, None, est, Timing { decompose: 0, key: 0, lower: 0, backend: 0, hit: true, front: true, ir: None, shared: false, tier: if wide { "front" } else { "-" }, unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false, wide }, out);
+                if let (Some(n), Some(f), None) = (noting, front.as_ref(), &shift) {
+                    n.note(f, key, &nodes, est.as_deref(), &h)?;
+                }
+                return bind(mcx, pstmt, params, key, &nodes, h.into(), None, est, Timing { decompose: 0, key: 0, lower: 0, backend: 0, hit: true, front: true, ir: None, shared: false, tier: if wide { "front" } else { "-" }, unfiled: None, plan: (0, 0), ir_bytes: 0, salted: false, wide }, out);
             }
             // a licensed form of this very shape that a lowering refused: `or_plan_order` asks for the plan-order one
             // now, which has a front variant of its own. Its key is no program's, so a statement whose literals pass the
@@ -1687,7 +1691,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
         };
         b.report_line(&line);
     }
-    bind(mcx, pstmt, params, key, &nodes, (program, tpl, recipes, owner), Some(&graph), est, t, out)
+    bind(mcx, pstmt, params, key, &nodes, (program, tpl, recipes, owner).into(), Some(&graph), est, t, out)
 }
 
 /// KEY-PREDICTED-ROWS road (b): the program filed under content key `key` whose estimate decisions `graph`'s estimates
@@ -1723,6 +1727,26 @@ pub(crate) fn rels_hold(guards: &[gravity_lower::inputs::key::EstGuard]) -> bool
     }
     let ctx = gravity_driver::mem::root::Root::new("GravityRelGuards");
     gravity_lower::inputs::key::rels_hold(guards, &RelcacheFacts::new(ctx.mcx()))
+}
+
+/// What a `bind` binds: a program with its template, its recipes and this backend's host state for one filed without it.
+struct Bound<'a> {
+    program: Arc<Program>,
+    tpl: Arc<GraphTpl>,
+    recipes: Recipes<'a>,
+    owner: Option<std::rc::Rc<dyn core::any::Any>>,
+}
+
+enum Recipes<'a> {
+    Filed(Arc<RecipeSet>),
+    /// A published plan's note (`plan_note`), whose reads the caller has replayed.
+    Published(&'a front_tier::Portable),
+}
+
+impl From<Filed> for Bound<'_> {
+    fn from((program, tpl, recipes, owner): Filed) -> Self {
+        Bound { program, tpl, recipes: Recipes::Filed(recipes), owner }
+    }
 }
 
 /// KEY-PREDICTED-ROWS road (b): `graph`'s planner estimates of `program`'s pipelines (each pipeline's `rows_of` / `build_of` /
@@ -1775,9 +1799,12 @@ pub(crate) fn bound_all(a: &Admitted) -> std::borrow::Cow<'_, [gravity_program::
 /// An admission's binding from its filed template, the front key's hit and today's path alike: the words, the InitPlan
 /// and arm registries, initial pruning, the registry (`graph` for a recipe's plan quals; none on a front hit) and checks.
 #[allow(clippy::too_many_arguments)]
-fn bind(mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, key: ContentKey, nodes: &[Node<'static>], (program, tpl, recipes, owner): Filed, graph: Option<&PipelineGraph<'static>>, est: Option<Box<[PipeEst]>>, t: Timing, out: &mut Option<Admitted>) -> PgResult<Result<Timing, Refused>> {
+fn bind(mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, key: ContentKey, nodes: &[Node<'static>], bound: Bound<'_>, graph: Option<&PipelineGraph<'static>>, est: Option<Box<[PipeEst]>>, t: Timing, out: &mut Option<Admitted>) -> PgResult<Result<Timing, Refused>> {
+    let Bound { program, tpl, recipes, owner } = bound;
     // C3 S4c: the admission's recording holds its program's reads too (a hit lowered nothing to record them)
-    gravity_deps::replay(&tpl.deps);
+    if matches!(recipes, Recipes::Filed(_)) {
+        gravity_deps::replay(&tpl.deps);
+    }
     let nparams = if params.is_null() { 0 } else { types_portal::params::num_params(params) };
     let mut exprs = shapes::key_exprs_for(nparams);
     if nparams > 0 {
@@ -1833,7 +1860,14 @@ fn bind(mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamLi
     let set_prune = |p: &Arc<Program>| p.sites.iter().any(|d| d.set_prune.is_some());
     let sets = set_prune(&program) || words.arms.iter().any(|x| set_prune(&x.program)) || words.inits.iter().any(|x| set_prune(&x.program));
     words.prune = v4_prune_handle(program.v4.as_deref(), sets, words.prune, params);
-    let mut registry = match registry_from(&recipes, graph, graph.is_none().then_some(pstmt), Some(pstmt), mcx, &mut exprs)? {
+    let registry = match recipes {
+        Recipes::Filed(set) => registry_from(&set, graph, graph.is_none().then_some(pstmt), Some(pstmt), mcx, &mut exprs)?,
+        Recipes::Published(p) => {
+            let cx = BindCx { graph: None, mcx, front: Some(pstmt), plan: Some(pstmt), owner: gravity_driver::stmt_context().map(|(o, _)| (o, memledger::Kind::Region)) };
+            front_tier::bind_recipes(p, &cx, &mut exprs)?.unwrap_or_else(|| refuse("hosts", "a published recipe that is another backend's alone"))
+        }
+    };
+    let mut registry = match registry {
         Ok(r) => r,
         Err(r) => return Ok(Err(r)),
     };
@@ -2243,6 +2277,14 @@ fn file_here(b: &mut Backend, key: ContentKey, h: &Filed) {
     }
     b.graph_words.insert(key, (h.1.clone(), core::cell::Cell::new(gravity_deps::UNCHECKED))); // alloc: Program
     b.graph_registry.insert(key, (h.2.clone(), h.3.clone())); // alloc: Program
+}
+
+/// `adopt_hosted` for the host state `o` of an admission that files nothing (`plan_note`): the plan memo keeps it.
+fn adopt_owner(o: &dyn core::any::Any) {
+    let acct = memledger::current();
+    if acct.is_backend() {
+        gravity_lowerv4::hir::adopt(o, memledger::Owner::Session(acct));
+    }
 }
 
 /// planprod P4: the backend's caches hold what `h` files from here, so its hosted owners (the program's, its InitPlans' and
@@ -2818,7 +2860,8 @@ leader_tls::leader_tls! {
 /// (by value, each `?` and closure return between `bind` and the server copied its kilobytes, 2.1-2.9k instructions per
 /// statement). Its one caller empties `out` on a refusal or an error (runner admission.rs `admit_either`), the admission
 /// dropped there as the by-value one was here.
-pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, out: &mut Option<Admitted>) -> PgResult<Result<(), Refused>> {
+/// `notes`: the plan's, when it is a published one read in place (`plan_note`).
+pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, notes: Option<&'static plancache::PlanNotes>, out: &mut Option<Admitted>) -> PgResult<Result<(), Refused>> {
     let stack0 = stack_depth_core::exceeded_count();
     gravity_hosts::ops::scan::pgrc::residency::ensure_registered()?;
     // C3 S4c: what the admission reads from the catalog, from its first read (decompose, the key walks, the lowering; a hit
@@ -2833,6 +2876,19 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
     let _in_graph = lean.then(|| InGraphEnd(prev & IN_GRAPH));
     let top = lean && prev & IN_GRAPH == 0;
     let recording = (prev & UNFILED_MARK == 0).then(gravity_deps::Recording::start);
+    // D3585: an Append's runs of twin heap scans read as relation sets (`pgrust.gravity_relset`); an instrumented or a
+    // publishing lowering keeps every arm (each arm's node counts its own rows)
+    let relsets = crate::inputs::knobs::lowerer::relset_on() && !is_instrumented() && !is_publishing();
+    let notes = notes.filter(|_| top && plan_note::applies(pstmt, params));
+    if let Some(n) = notes.filter(|_| !crate::inputs::front::check_on()) {
+        let at = gravity_deps::Opaque::now();
+        if plan_note::admit(b, mcx, pstmt, params, n, relsets, &mut *out)? {
+            if let (Some(r), Some(g)) = (recording, out.as_mut().and_then(|a| a.graph.as_mut())) {
+                g.reads = gravity_deps::Held::since(at, r.finish());
+            }
+            return Ok(Ok(()));
+        }
+    }
     // PGRCSERVE G5: the statement's road answers, asked at each admission under its snapshot: decompose maps by them (hosts
     // facts.rs), the front key keys them, and the admission keeps them (`Admitted::roads`, asked again at each reuse)
     let roads = gravity_hosts::ops::scan::am_rows::Roads::choose(mcx, pstmt)?;
@@ -2884,15 +2940,14 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
     // D2834: the slots a PL list leaves to evaluation time are fetched where the program evaluates them (the key's salt
     // reads them: such a program is filed apart)
     let deferred = if bare { Vec::new() } else { deferred_ids(params) }; // alloc: Program
-    // D3585: an Append's runs of twin heap scans read as relation sets (`pgrust.gravity_relset`); an instrumented or a
-    // publishing lowering keeps every arm (each arm's node counts its own rows)
-    let relsets = crate::inputs::knobs::lowerer::relset_on() && !is_instrumented() && !is_publishing();
     // D4569: a SELECT's quiet union nest copied into the arms (road append.nest)
     let union_nests = gravity_lowerv4::ops::append::strategies::nest::on();
     // D4600 (`lean`): at the outermost admission (`top`) a scope whose value is its default is not entered (the value it
     // would set is the one it holds); a nested admission enters each, as before
     // D4600 (`lean`): nothing in the key's salt (`admit_in`)
     let unsalted = lean && facts.is_empty() && rows.is_empty() && deferred.is_empty();
+    let noting = notes.filter(|_| roads.is_empty() && rows.is_empty()).map(|notes| plan_note::Noting { notes, relsets, facts: &texts, genp: (!params.is_null()).then_some(&gp.sites[..]) });
+    let noting = noting.as_ref();
     let mut inner = || {
         // C3's recursive check: under the harness's front check, every held memo hit this admission takes fills again
         // (gravity_deps `Held::check`, raised below)
@@ -2901,9 +2956,9 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
         // a native pgrc shape refusal naming a relation is decided at compile: lower again with it on the rows road
         // (`am_rows::shape_rows`), one relation per pass
         let (r, p) = gravity_expr::catalog::domains_pinned(|| {
-            let mut r = admit_in(b, &pcx, arena, mcx, pstmt, params, unsalted, &mut *out);
+            let mut r = admit_in(b, &pcx, arena, mcx, pstmt, params, unsalted, noting, &mut *out);
             while matches!(r, Ok(Err(_))) && gravity_hosts::ops::scan::am_rows::take_reshaped() {
-                r = admit_in(b, &pcx, arena, mcx, pstmt, params, unsalted, &mut *out);
+                r = admit_in(b, &pcx, arena, mcx, pstmt, params, unsalted, noting, &mut *out);
             }
             r
         });
@@ -2987,14 +3042,14 @@ pub fn graph(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'st
 }
 
 // Keep PHASES numeric. The full report also includes the query text. `front=2`: a front hit from the process-wide
-// front tier (`Timing::wide`).
+// front tier (`Timing::wide`), `front=3` from a published plan's note.
 #[cold]
 #[inline(never)]
 fn admission_phases(t: &Timing, total: u64) {
     eprintln!(
         "{} us: decompose={} lookup={} lower={} backend={} total={} hit={} front={} shared={} ir_bytes={}",
         crate::phases::admit_head(),
-        t.decompose, t.key, t.lower, t.backend, total, u8::from(t.hit), u8::from(t.front) + u8::from(t.wide), u8::from(t.shared), t.ir_bytes
+        t.decompose, t.key, t.lower, t.backend, total, u8::from(t.hit), u8::from(t.front) + u8::from(t.wide) + u8::from(t.tier == plan_note::TIER), u8::from(t.shared), t.ir_bytes
     );
 }
 

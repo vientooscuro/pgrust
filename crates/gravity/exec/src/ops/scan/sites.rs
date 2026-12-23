@@ -214,10 +214,16 @@ fn bind(t: &RecipeTpl, reg: &mut HostRegistry, cx: &BindCx<'_>, exprs: &mut shap
         // D1536: an EXPLAIN ANALYZE execution's recipe counts the rows its zone verdicts skip (Rows Removed by Filter)
         // planprod P6-c2: the walk's recipe out of its set's root (`GranuleTpl::bind_copy`, `SiteTpl::bind_copy`)
         RecipeTpl::Granule(r) => reg.push_granule(r.bind_copy().with_verdict_cell().with_skipped_rows(crate::admit::is_instrumented())),
-        RecipeTpl::Index(r) => reg.push(prefilter(r.bind_copy(), cx, exprs, reg)?),
+        RecipeTpl::Index(r) => bind_index(r.bind_copy(), reg, cx, exprs)?,
         _ => return Ok(Ok(false)),
     }
     Ok(Ok(true))
+}
+
+/// An index walk's recipe `r`, this execution's own copy, into its registry.
+pub(crate) fn bind_index(r: SiteRecipe, reg: &mut HostRegistry, cx: &BindCx<'_>, exprs: &mut shapes::KeyExprs) -> types_error::PgResult<()> {
+    reg.push(prefilter(r, cx, exprs, reg)?);
+    Ok(())
 }
 
 /// An index walk's qual pre-check (hosts `SiteRecipe::filter`): this execution's IndexScan qual, compiled over its extern

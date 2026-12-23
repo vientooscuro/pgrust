@@ -403,6 +403,41 @@ struct SourcePart {
     root: Option<SendRoot>,
 }
 
+/// What the executor's side worked out about a published plan, kept with the
+/// plan for the next backend that reads it in place. Filled only: a note is
+/// never taken back or replaced, so a reader's reference is good while the
+/// reader's plan is.
+#[derive(Default)]
+pub struct PlanNotes(OnceLock<Box<[OnceLock<PlanNote>; PLAN_NOTES]>>);
+
+pub type PlanNote = Box<dyn core::any::Any + Send + Sync>;
+
+// One per way sessions of one environment admit a plan, and a few made anew
+// after a catalog change the entry outlives.
+const PLAN_NOTES: usize = 4;
+
+impl PlanNotes {
+    pub fn iter(&self) -> impl Iterator<Item = &(dyn core::any::Any + Send + Sync)> {
+        self.0.get().into_iter().flat_map(|places| places.iter()).map_while(OnceLock::get).map(|n| &**n)
+    }
+
+    /// Keep the note `make` builds, on the store's account. False when there
+    /// is no room, or another backend took the last place meanwhile.
+    pub fn add(&self, make: impl FnOnce() -> PlanNote) -> bool {
+        let _home = home().enter();
+        let places = self.0.get_or_init(Default::default);
+        let Some(first) = places.iter().position(|n| n.get().is_none()) else { return false };
+        let mut note = make();
+        for place in &places[first..] {
+            match place.set(note) {
+                Ok(()) => return true,
+                Err(back) => note = back,
+            }
+        }
+        false
+    }
+}
+
 struct Entry {
     hash: u64,
     env: Env,
@@ -421,6 +456,7 @@ struct Entry {
     // Copied by some backend at least once: evicted after those never copied.
     adopted: AtomicBool,
     stmts: &'static [PlannedStmt<'static>],
+    notes: PlanNotes,
     // Holds the plan. Taken only by the drop.
     root: Option<SendRoot>,
 }
@@ -432,7 +468,7 @@ struct Entry {
 unsafe impl Send for SourcePart {}
 // SAFETY: as `Send`: shared references only read.
 unsafe impl Sync for SourcePart {}
-// SAFETY: as `SourcePart`, for the plan and its root.
+// SAFETY: as `SourcePart`, for the plan and its root; the notes are Send and Sync.
 unsafe impl Send for Entry {}
 // SAFETY: as `Send`: shared references only read.
 unsafe impl Sync for Entry {}
@@ -797,6 +833,17 @@ fn plan_opt(pc: &mut PlanCache, h: CachedPlanHandle) -> Option<&mut CachedPlan> 
     pc.plans.get_mut(idx).and_then(Option::as_mut).filter(|p| p.handle_gen == generation)
 }
 
+/// The notes kept with the plan when it is a published one this backend reads
+/// in place. As the plan's statements, they are good while the caller's
+/// reference to the plan is.
+pub fn CachedPlanNotes(h: CachedPlanHandle) -> Option<&'static PlanNotes> {
+    with_cache(|pc| {
+        let notes: *const PlanNotes = &plan_opt(pc, h)?.shared.as_ref()?.0.notes;
+        // SAFETY: the plan holds its entry until its last reference is gone, and an entry never moves in its Arc.
+        Some(unsafe { &*notes })
+    })
+}
+
 /// The generation of the bound plan in the source's slot. None for a source
 /// that is gone or holds no such plan. The handle may be stale.
 pub fn CachedPlanBoundGeneration(h: CachedPlanSourceHandle) -> Option<i32> {
@@ -1140,6 +1187,7 @@ fn snapshot(
         last_use: AtomicU64::new(0),
         adopted: AtomicBool::new(false),
         stmts,
+        notes: PlanNotes::default(),
         root,
     })
 }

@@ -1878,6 +1878,47 @@ fn adopted_bound_plan_reads_the_entry_in_place_and_pins_it() {
     DropCachedPlan(h);
 }
 
+/// What one backend notes beside a published plan the next one finds, on the plan's own handle: never on a plan of its
+/// own, one note a place, and gone with the entry.
+#[test]
+fn a_published_plans_notes_are_every_readers_until_it_goes() {
+    struct Note(u32, std::sync::Arc<()>);
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let (h, plan, found) = published(&store, "SELECT shared noted");
+    assert!(CachedPlanNotes(plan).is_none(), "the publisher runs the plan it built, not the entry's copy");
+    let bound = |h2| {
+        with_int_param(7, |params| {
+            assert!(AdoptBoundPlan(h2, &found, params).unwrap());
+            GetBoundPlan(h2, params).unwrap().0
+        })
+    };
+    let seen = |notes: &PlanNotes| notes.iter().map(|n| n.downcast_ref::<Note>().expect("a note").0).collect::<Vec<_>>();
+    let alive = std::sync::Arc::new(());
+    let first = adopt_saved(&found);
+    let read = bound(first);
+    let notes = CachedPlanNotes(read).expect("a plan read in place");
+    assert!(seen(notes).is_empty());
+    for i in 1..=4 {
+        assert!(notes.add(|| Box::new(Note(i, alive.clone()))));
+    }
+    assert!(!notes.add(|| unreachable!("no place is left")));
+    ReleaseCachedPlan(read);
+    DropCachedPlan(first);
+
+    let second = adopt_saved(&found);
+    let read = bound(second);
+    assert_eq!(seen(CachedPlanNotes(read).unwrap()), [1, 2, 3, 4]);
+    drop(found);
+    drop(store);
+    assert_eq!(std::sync::Arc::strong_count(&alive), 5, "the plan keeps its entry, and the entry its notes");
+    ReleaseCachedPlan(read);
+    DropCachedPlan(second);
+    assert_eq!(std::sync::Arc::strong_count(&alive), 1);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
 #[test]
 fn lazy_source_copies_its_trees_for_a_new_binding_and_only_once() {
     let _serial = shared_setup();

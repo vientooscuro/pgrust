@@ -488,6 +488,13 @@ impl Held {
         Held { deps, mark: Cell::new(UNCHECKED) }
     }
 
+    /// Reads recorded elsewhere since this thread's view count was `at`, over an entry found current there: as `fill`
+    /// holds them, but for a read under a lagging view, which is checked as `of`'s.
+    pub fn since(at: Opaque, deps: Deps) -> Held {
+        let mark = if deps.lagged { UNCHECKED } else { at.0 };
+        Held { deps, mark: Cell::new(mark) }
+    }
+
     /// The reads stand (`Deps::current_since`); replayed into the asker's recording when they do.
     #[inline]
     pub fn holds(&self) -> bool {
@@ -796,6 +803,19 @@ mod tests {
 
     fn path_now(key: u32) -> Option<u64> {
         (key == SETTING_SEARCH_PATH).then(|| PATH_NOW.load(Relaxed)).filter(|&v| v != u64::MAX)
+    }
+
+    /// Reads made since a view count need no check at it; past it they are checked, and a lagging one at once.
+    #[test]
+    fn reads_since_a_view_count_are_checked_at_its_next_move() {
+        let at = Opaque::now();
+        let ((), d) = recording(|| note_rel(0xFFFF_E6A1));
+        let held = Held::since(at, d.clone());
+        assert!(held.stands());
+        invalidate_rel_for_test(0xFFFF_E6A1);
+        assert!(!held.stands());
+        let lagged = Deps { lagged: true, ..d };
+        assert!(!Held::since(Opaque::now(), lagged).stands());
     }
 
     /// D4010: a read under the search path holds while the path resolves as it did, with no view move in between (a SET

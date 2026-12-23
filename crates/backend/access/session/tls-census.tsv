@@ -1396,6 +1396,7 @@ gravity/exec/src/inputs/front.rs	CHECK	non-session
 gravity/exec/src/inputs/front.rs	CHECK_SLOT	non-session
 gravity/exec/src/inputs/front.rs	FILED	non-session
 gravity/exec/src/inputs/front.rs	MEMO	non-session
+gravity/exec/src/inputs/front.rs	ZONE_ASKED	non-session	set by a walk that asks the session's zone; cleared at each walk's start
 gravity/exec/src/inputs/knobs/grant.rs	HANDED	non-session
 gravity/exec/src/inputs/knobs/grant.rs	KNOB_SNAPSHOT	non-session
 gravity/exec/src/inputs/knobs/grant.rs	OVERDRAW_LOGGED	non-session
@@ -1520,7 +1521,6 @@ gravity/kernels/src/dict/strategies/percode.rs	PINS	non-session
 gravity/kernels/src/ops/agg/trans/entries/raw.rs	CANON	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	BIG	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	CMP_ERR	non-session
-gravity/kernels/src/ops/sort/rowsort.rs	HEAPS	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	HEAPS_SWEPT	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	SAVED	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	STASH	non-session
@@ -1744,3 +1744,6 @@ gravity/exec/src/runner/execute.rs	ADMISSION_REFUSED	non-session	re-plan and ret
 gravity/exec/src/runner/execute.rs	REPLAN_ARMED	non-session	re-plan and retry: one simple-protocol statement's admission refusal state, cleared per statement
 gravity/exec/src/runner/execute.rs	DEFER_REFUSAL_LINE	non-session	re-plan and retry: one simple-protocol statement's admission refusal state, cleared per statement
 gravity/exec/src/runner/execute.rs	PENDING_REFUSAL_LINE	non-session	re-plan and retry: one simple-protocol statement's admission refusal state, cleared per statement
+gravity/exec/src/admit/plan_note.rs	OWN_DDL	non-session	test
+gravity/exec/src/admit/plan_note.rs	PATH	non-session	test
+gravity/exec/src/admit/plan_note.rs	ROLE	non-session	test

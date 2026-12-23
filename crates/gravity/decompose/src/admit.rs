@@ -199,9 +199,15 @@ pub(crate) const fn text_like(t: Oid) -> bool {
 /// D2834: and the extern parameters the execution leaves to evaluation time (gravity_program::externs `deferring`), which
 /// its program fetches where it evaluates them (a program over their words would read them ahead).
 pub fn externs_salt() -> u64 {
-    let texts = gravity_program::externs::all(|vals| vals.iter().filter(|x| x.1 < QUIET_FACT + 4 && x.1 != QUIET_FACT + QUIET_BIT).fold(0u64, |h, x| (h ^ (x.0 as u64 + 0x51) ^ ((x.1 - QUIET_FACT) as u64) << 32).wrapping_mul(0x0000_0100_0000_01b3))).unwrap_or(0);
+    let texts = gravity_program::externs::all(texts_salt).unwrap_or(0);
     let rows = ROWS.with(|r| r.borrow().iter().fold(texts, |h, x| (h ^ (x.0 as u64 + 0x6e) ^ x.1.to_bits().rotate_left(17)).wrapping_mul(0x0000_0100_0000_01b3)));
     gravity_program::externs::deferred_ids().iter().fold(rows, |h, &id| (h ^ (id as u64 + 0x2834) ^ 0x6465_6600_0000_0000).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// `externs_salt`'s part of the parameters' facts `vals` (`binding_externs`' list), the whole of it for an execution that
+/// moves no scan's rows and leaves no parameter to evaluation time.
+pub fn texts_salt(vals: &[(i32, i64)]) -> u64 {
+    vals.iter().filter(|x| x.1 < QUIET_FACT + 4 && x.1 != QUIET_FACT + QUIET_BIT).fold(0u64, |h, x| (h ^ (x.0 as u64 + 0x51) ^ ((x.1 - QUIET_FACT) as u64) << 32).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 /// The integer functions a LIMIT / OFFSET count over extern parameters may apply (RUNS-16 / B3-02: `LIMIT $1 + 1`,

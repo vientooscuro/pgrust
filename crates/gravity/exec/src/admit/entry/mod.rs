@@ -1266,7 +1266,7 @@ fn start_ours(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
                 }
                 // C3 S4c: a plan without a plan key is filed nowhere, served or refused: its admission records no reads
                 let admitted = if keyed::key_of(cplan, pstmt).is_some() {
-                    crate::runner::admit_unkeyed(b, pstmt, params, completion, false)
+                    crate::runner::admit_keyed(b, cplan, pstmt, params, completion)
                 } else {
                     crate::admit::unfiled(|| crate::runner::admit_unkeyed(b, pstmt, params, completion, false))
                 };

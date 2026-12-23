@@ -23,6 +23,7 @@ use gravity_program::cost::runtime::{GENP_CACHE_MAX as CACHE_MAX, GENP_MIN_SCAN_
 
 /// One re-estimated scan: its node, relation, range-table index and quals, the plan's rows, and the nodes above it that
 /// hand every row on (`(node, plan rows)`).
+#[derive(Clone)]
 pub struct Site {
     pub node: i32,
     pub relid: Oid,

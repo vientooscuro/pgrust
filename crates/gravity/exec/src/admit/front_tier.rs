@@ -25,10 +25,13 @@
 use std::sync::Arc;
 
 use gravity_program::cache::{SharedCache, SHARDS};
+use gravity_hosts::HostRegistry;
 use gravity_program::{ContentKey, Program};
+use types_error::PgResult;
 
-use super::{raw, tpl_push, tpl_room, AdmitTpl, Filed, GraphTpl, RecipeSet, RecipeTpl, SharedTpl, TplVec, PROGRAM_CACHES, RECIPE_ROOT};
+use super::{raw, tpl_push, tpl_room, AdmitTpl, BindCx, Filed, GraphTpl, RecipeSet, RecipeTpl, Refused, SharedTpl, TplVec, PROGRAM_CACHES, RECIPE_ROOT};
 use crate::inputs::front::{self, Front, Shape, FRONT_VARIANTS};
+use crate::shapes::KeyExprs;
 use crate::Backend;
 
 /// The tier's bounds (front keys, and the bytes of what their variants hold: shape, recipes, program and template),
@@ -45,17 +48,17 @@ pub(super) struct Wide {
     /// thread. Declared first: its drop gives the bytes to the dropping thread before the frees land there.
     _charge: memledger::Charge,
     shape: Shape,
-    deps: gravity_deps::Deps,
+    pub(super) deps: gravity_deps::Deps,
     /// `None`: the shape's key names a refusal (`super::SharedRefusal`).
-    body: Option<Body>,
+    pub(super) body: Option<Body>,
     db: types_core::Oid,
     bytes: usize,
 }
 
 pub(super) struct Body {
-    program: Arc<Program>,
-    tpl: SharedTpl,
-    recipes: Portable,
+    pub(super) program: Arc<Program>,
+    pub(super) tpl: SharedTpl,
+    pub(super) recipes: Portable,
 }
 
 /// A recipe set as another backend may copy it: each recipe as its rung admitted it, with cells of its own
@@ -235,24 +238,51 @@ fn recipes(p: &Portable) -> Option<Arc<RecipeSet>> {
     let mut reg: TplVec<RecipeTpl> = raw::tpl_list(&mut root);
     tpl_room(&mut reg, p.0.len(), true, RECIPE_ROOT);
     for t in p.0.iter() {
-        let t: AdmitTpl = match t {
-            RecipeTpl::Index(s) => RecipeTpl::Index(s.detached()?),
-            RecipeTpl::Bitmap(s, relid, indexid, node, heap, words) => RecipeTpl::Bitmap(s.detached()?, *relid, *indexid, *node, *heap, words.clone()),
-            RecipeTpl::Range(r) => RecipeTpl::Range(r.clone()),
-            RecipeTpl::HeapFetch(r) => RecipeTpl::HeapFetch(r.clone()),
-            RecipeTpl::Rung(r) => RecipeTpl::Rung(rung_portable(r)?),
-            RecipeTpl::Granule(_) | RecipeTpl::Fetch(_) => return None,
-        };
-        let t = t.file(&mut root);
+        let t = own(t)?.file(&mut root);
         tpl_push(&mut reg, t, RECIPE_ROOT);
     }
     Some(RecipeSet::shared(reg, root, owner))
 }
 
+/// This backend's copy of a published recipe, each index walk with cells of its own.
+fn own(t: &AdmitTpl) -> Option<AdmitTpl> {
+    Some(match t {
+        RecipeTpl::Index(s) => RecipeTpl::Index(s.detached()?),
+        RecipeTpl::Bitmap(s, relid, indexid, node, heap, words) => RecipeTpl::Bitmap(s.detached()?, *relid, *indexid, *node, *heap, words.clone()),
+        RecipeTpl::Range(r) => RecipeTpl::Range(r.clone()),
+        RecipeTpl::HeapFetch(r) => RecipeTpl::HeapFetch(r.clone()),
+        RecipeTpl::Rung(r) => RecipeTpl::Rung(rung_portable(r)?),
+        RecipeTpl::Granule(_) | RecipeTpl::Fetch(_) => return None,
+    })
+}
+
+/// `registry_from` over a published set, for an admission that files no recipe set of its own (`super::plan_note`): each
+/// recipe is copied once, into the execution. `None`: a recipe that is another backend's alone.
+pub(super) fn bind_recipes(p: &Portable, cx: &BindCx<'_>, exprs: &mut KeyExprs) -> PgResult<Option<Result<HostRegistry, Refused>>> {
+    let mut reg = crate::shapes::empty_registry();
+    reg.charge_to(cx.owner);
+    // declared before the recipe filed in it
+    let mut root = None;
+    for t in p.0.iter() {
+        let t = match own(t) {
+            Some(RecipeTpl::Index(r)) => {
+                crate::ops::scan::sites::bind_index(r, &mut reg, cx, exprs)?;
+                continue;
+            }
+            Some(t) => t.file(root.get_or_insert_with(|| mcx::SendRoot::new_owned_small(RECIPE_ROOT, memledger::charge::statement_owner()))),
+            None => return Ok(None),
+        };
+        if let Err(r) = super::bind_recipe(&t, &mut reg, cx, exprs)? {
+            return Ok(Some(Err(r)));
+        }
+    }
+    Ok(Some(Ok(reg)))
+}
+
 /// Whether this admission may read (`publish` false) or publish the tier: it is on, the program tier is for this
 /// session (`shared_key`: its GUC, the L2 switch) and this thread does not build privately (uncommitted DDL, a parallel
 /// worker, a historic snapshot: stricter than the program tier's read, which serves under the backend's own DDL).
-fn open(publish: bool) -> bool {
+pub(super) fn open(publish: bool) -> bool {
     on() && !l2cache::private_build_mode() && super::shared_key(ContentKey(0), publish).is_some()
 }
 
@@ -376,6 +406,21 @@ pub(super) fn adopt(b: &mut Backend, f: &Front<'_>) -> bool {
     true
 }
 
+/// The published variant a hit of `f` under `key` takes, while it holds this very program and template: what a note of
+/// the plan names (`super::plan_note`).
+pub(super) fn holding(f: &Front<'_>, key: ContentKey, program: &Arc<Program>, tpl: &Arc<GraphTpl>) -> Option<Arc<Wide>> {
+    let v = tier().0.peek(f.main)?;
+    v.iter()
+        .find(|w| w.shape.key() == key && w.body.as_ref().is_some_and(|b| Arc::ptr_eq(&b.program, program) && Arc::ptr_eq(&b.tpl.0, tpl)) && w.deps.settings_hold() && front::pick(core::iter::once(&w.shape), f).is_some())
+        .cloned()
+}
+
+/// A note served a variant under front key `main` without asking the tier: the key is as used as by a look, so the tier
+/// does not let a program go that every new session runs.
+pub(super) fn used(main: u128) {
+    let _ = tier().variants(main);
+}
+
 /// D4579, as the program tier's sweep: the keys whose variants can never be served again go (their programs' modules
 /// are the caller's `evict_doomed`).
 pub(super) fn sweep_superseded() {
@@ -424,7 +469,7 @@ pub(super) mod tests {
     }
 
     /// A variant under content key `key` whose baked image is `image`, with `deps` its reads.
-    fn wide(key: u128, image: u8, deps: gravity_deps::Deps) -> Arc<Wide> {
+    pub(in crate::admit) fn wide(key: u128, image: u8, deps: gravity_deps::Deps) -> Arc<Wide> {
         let body = Body { program: program(), tpl: tpl(deps.clone()), recipes: Portable(Box::new([])) };
         Wide::new(front::shape_for_test(ContentKey(key), image), deps, 0, Some(body))
     }

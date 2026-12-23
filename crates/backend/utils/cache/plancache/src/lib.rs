@@ -33,8 +33,8 @@ mod pl_fixed;
 mod shared;
 mod unnamed;
 pub use shared::{
-    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, CachedPlanSlotBound,
-    CachedPlanStands,
+    AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanNotes, CachedPlanSharedSelect, CachedPlanSlotBound,
+    CachedPlanStands, PlanNote, PlanNotes,
     InlinedBodyReadsSession, LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedSessionLiteral, NoteSharedStatement, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan, SharedEvent,
     SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
     SharedStatementStats, WithCachedPlanQueryList,

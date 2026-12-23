@@ -85,6 +85,9 @@ pub struct Front<'p> {
     /// D3104: each index morsel site's plan node id and estimate (decompose closure.rs `index_morsel`), in walk order,
     /// outside the key (which holds the form's bit): a hit of a variant filed with `Sites` binds this statement's.
     pub morsel: ArenaVec<(i32, u64)>,
+    /// The key holds what neither the plan nor `admit::plan_note::Session` names: a LIMIT's parameter value, the session's
+    /// time zone, a domain's constraints (whose nodes are this backend's). Such a walk is never noted with the plan.
+    pub varies: bool,
 }
 
 impl Front<'_> {
@@ -224,8 +227,16 @@ const ZONE: gravity_decompose::normalize::Zone = gravity_decompose::normalize::Z
     spread: zone_spread,
     stamp: || pgtz::with_session_timezone(|z| z.map_or(0, |z| std::ptr::from_ref(z) as usize)),
     // B2-31: never for a reader whose rows come over several runs (a named cursor's portal, a counted or zone restart's start)
-    active: || !crate::admit::entry::zone_off() && pquery::ActivePortal().is_none_or(|p| p.borrow().name.is_empty()),
+    active: || {
+        ZONE_ASKED.set(true);
+        !crate::admit::entry::zone_off() && pquery::ActivePortal().is_none_or(|p| p.borrow().name.is_empty())
+    },
 };
+
+thread_local! {
+    /// The zone was asked since a walk began (`run`): every reading of it starts with `Zone::active`.
+    static ZONE_ASKED: Cell<bool> = const { Cell::new(false) };
+}
 
 /// SRC-07 (normalize `implied`): the least and greatest UTC offset (microseconds) the session zone takes at any instant
 /// within `IMPLIED_WINDOW` of timestamptz `t`: the offset in effect at the window's start and each side of every DST
@@ -272,15 +283,17 @@ fn run<'p>(arena: ArenaRef, stmt: &'p PlannedStmt<'p>, trace: Option<Trace<'_, '
     gravity_decompose::normalize::set_zone(ZONE);
     let scopes = (gravity_expr::bake::Scope::open(), gravity_decompose::bake::Scope::open());
     // the walk's nodes start at a short statement's count: one block in place of a growth per doubling
-    let f = Front { main: 0, tl: 0, zone: 0, nodes: ArenaVec::with_capacity_in(NODES_AT_START, arena), arena, byref: ArenaVec::new_in(arena), indexes: ArenaVec::new_in(arena), zones: ArenaVec::new_in(arena), orderby: false, scopes, scans: ArenaVec::new_in(arena), inits: ArenaVec::new_in(arena), morsel: ArenaVec::new_in(arena), tables: gravity_lower::inputs::key::Runs::NONE };
+    let f = Front { main: 0, tl: 0, zone: 0, nodes: ArenaVec::with_capacity_in(NODES_AT_START, arena), arena, byref: ArenaVec::new_in(arena), indexes: ArenaVec::new_in(arena), zones: ArenaVec::new_in(arena), orderby: false, scopes, scans: ArenaVec::new_in(arena), inits: ArenaVec::new_in(arena), morsel: ArenaVec::new_in(arena), varies: false, tables: gravity_lower::inputs::key::Runs::NONE };
     let site = Site { plan: NodeTag::T_Invalid, field: "", parent: NodeTag::T_Invalid };
     // D3047: the session's serial class (`Facts::serial`, read by decompose's grouping-sets form pick)
     let serial = gravity_hosts::inputs::serial_session();
+    ZONE_ASKED.set(false);
     let mut w = W { h: Lane::new(0), tl: Lane::new(1), zone: Lane::new(2), f, site, trace, pins: ArenaVec::new_in(arena), why: None, stmt, serial };
     if w.stmt(stmt).is_none() {
         // a node of an unexpected type where the walk expects another (a cast failed): named by the site the walk was at
         return Err(w.why.unwrap_or((w.site.plan, w.site.field)));
     }
+    w.f.varies |= ZONE_ASKED.get();
     alias(w.f.arena, &w.f.nodes, w.f.tables.as_slice(), &mut w.h);
     let width = gravity_hosts::inputs::parallel_width();
     // C3 S4d: no catalog epoch: a variant serves while what its admission read stands (`Entry::deps`); the database and
@@ -815,6 +828,7 @@ impl<'p> W<'_, 'p> {
                 // D3005: a count over an extern parameter is this execution's constant (decompose `ops::bound`), which the
                 // content key holds: so does this key
                 let (c, o) = gravity_decompose::admit::limit_externs(l.limitCount, l.limitOffset);
+                self.f.varies |= [l.limitCount, l.limitOffset].into_iter().flatten().any(gravity_decompose::params::reads_extern);
                 for v in [o, c].into_iter().flatten() {
                     (0xD3u8, v).hash(&mut self.h);
                 }
@@ -1310,6 +1324,7 @@ impl<'p> W<'_, 'p> {
                 self.put((x.resulttype, x.resulttypmod, x.resultcollid, x.coercionformat as u32));
                 self.expr(x.arg, c, tag)?;
                 // D3551: the names its errors carry, as the content key keys them
+                self.f.varies = true;
                 self.put(gravity_expr::nodes::cast::domain_key_names(x.resulttype));
                 let facts = gravity_expr::catalog::domain_facts(x.resulttype).ok();
                 let cons = facts.as_ref().map_or(&[][..], |f| &f.constraints[..]);
