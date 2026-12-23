@@ -176,8 +176,9 @@ pub(crate) fn union_targets<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) ->
     // D3483 / D3673: or the union a drained write's hash build reads (hashjoin/drain/lower.rs `hashed_union_build`)
     let k = match (gx.hashed_union_build(k), &ps.get(k)?.source) {
         (Some(b), _) => b,
-        // (an UPDATE or DELETE that reads a RIGHT drain probes the hashed union with its rows)
-        (None, Source::Breaker { .. }) if reads(k) || !copied() && (!drained(gx, k) || joined_union(gx, k, w).is_none()) => k,
+        // (a MERGE whose source is a breaker's rows, a sorted DISTINCT ON's, or an UPDATE's or DELETE's that reads a RIGHT
+        // drain, probes the hashed union with them)
+        (None, Source::Breaker { .. }) if reads(k) || !copied() && (if w.merge.is_some() { hashed_union(gx, k).is_none() } else { !drained(gx, k) || joined_union(gx, k, w).is_none() }) => k,
         _ => hashed_union(gx, k).or_else(|| joined_union(gx, k, w))?,
     };
     crate::rerun::union_arms::target_feeds(gx, k, w)
@@ -198,9 +199,12 @@ fn hashed_union(gx: &Gx<'_, '_>, k: usize) -> Option<usize> {
     if pre().any(|o| matches!(o, Op::Join(JoinDesc::Nest { .. } | JoinDesc::Merge { .. } | JoinDesc::Drain { .. }))) {
         return None;
     }
-    let mut probes = pre().filter_map(|o| match o { Op::Join(JoinDesc::Probe { slot, jointype: JoinType::JOIN_INNER, .. }) => Some(*slot), _ => None });
+    // a MERGE with a NOT MATCHED action keeps the source rows no target row meets (a LEFT join): no tableoid, no position
+    let merge = ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if w.merge.is_some()));
+    let kept = |jt: JoinType| jt == JoinType::JOIN_INNER || merge && jt == JoinType::JOIN_LEFT;
+    let mut probes = pre().filter_map(|o| match o { Op::Join(JoinDesc::Probe { slot, jointype, .. }) if kept(*jointype) => Some(*slot), _ => None });
     let (Some(slot), None) = (probes.next(), probes.next()) else { return None };
-    if pre().any(|o| matches!(o, Op::Join(JoinDesc::Probe { jointype, .. }) if *jointype != JoinType::JOIN_INNER)) {
+    if pre().any(|o| matches!(o, Op::Join(JoinDesc::Probe { jointype, .. }) if !kept(*jointype))) {
         return None;
     }
     let b = (0..ps.len()).find(|&q| q != k && ps[q].desc.produces() == Some(slot))?;
@@ -306,7 +310,7 @@ pub(crate) fn insert_beside(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Opt
     // writesubplan (merge#368 group): or the drained arms' union form (`union_targets`), as SORT-UNION's; writesubplan
     // D2015 NEST-ARMS: or the arms of a union a nest's inner embeds (merge/nest_arms.rs)
     // D3483: or the drained form over the result relations' hashed union (`hashed_union_build`)
-    let arms = gx.merge_drained_arms(k).is_some() || crate::ops::modifytable::merge::nest_arms::arms(gx, k, w).is_some() || gx.hashed_union_build(k).is_some();
+    let arms = gx.merge_drained_arms(k).is_some() || crate::ops::modifytable::merge::nest_arms::arms(gx, k, w).is_some() || gx.hashed_union_build(k).is_some() || w.targets.len() > 1 && hashed_union(gx, k).is_some() && union_targets(gx, k, w).is_some();
     (sorted_arms(gx, k, w).is_some() || one || arms).then_some(()).filter(|_| inserts).map(|_| (r.root_relid, r.root_natts as usize))
 }
 
@@ -474,13 +478,13 @@ fn cells_of<'g, S: AsRef<[i16]>>(sets: &[S], root: &dyn Fn(i16) -> i16, generate
 }
 
 /// INHERIT-ROOT (merge.sql's 'MERGE into inheritance root table'): an INSERT-only MERGE (`insert_only`)
-/// through an inheritance root (`rootRelation` a plain heap table: decompose's member Targets) with one result relation.
+/// through an inheritance root (`rootRelation` a plain heap table: decompose's member Targets).
 /// PostgreSQL 18.6 inserts into the root itself (ExecInitMerge's rootRelInfo: no tuple routing, the root's own
-/// constraints, a NO INHERIT one too), the result relation's rows only telling a matched source row from a not-matched
+/// constraints, a NO INHERIT one too), the result relations' rows only telling a matched source row from a not-matched
 /// one (its ctid's NULL, as V4R-498's form reads it). `(root relid, root natts)`, or `None` for every other MERGE; a root
 /// with indexes (or facts not readable now), triggers or a view's check options refuses by name.
 fn inherit_root(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, m: &MergeDesc<'_>, node: i32) -> Option<(u32, usize)> {
-    let r = w.route.as_ref().filter(|r| insert_only(m) && !r.cross_partition && w.targets.len() == 1 && w.members.has(Member::Targets) && !w.members.has(Member::Route) && !w.members.has(Member::CrossPartition))?;
+    let r = w.route.as_ref().filter(|r| insert_only(m) && !r.cross_partition && !w.targets.is_empty() && w.members.has(Member::Targets) && !w.members.has(Member::Route) && !w.members.has(Member::CrossPartition))?;
     gx.facts.rel(r.root_relid).filter(|f| f.relkind == b'r' && f.am == Am::Heap)?;
     let mut n = 0usize;
     if !gx.facts.indexes_all(r.root_relid, &mut |_| n += 1) || n > 0 {
@@ -489,7 +493,7 @@ fn inherit_root(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, m: &MergeDesc<'_>, node: i32
     // the root's (its INSERT's row and statement triggers) and the result relation's (write.transition plans over it)
     // (their trigger lists: pg_class.relhastriggers outlives a dropped trigger, as merge.sql's does here)
     let any = |relid: u32| fires(gx.facts.trig_ext(relid));
-    if any(r.root_relid) || any(w.targets[0].relid) {
+    if any(r.root_relid) || w.targets.iter().any(|t| any(t.relid)) {
         shape(node, INHERIT_TRIGGERS);
     }
     // its RLS checks (write.checks' kinds, one target) are the first result relation's list mapped onto the root's attnos
