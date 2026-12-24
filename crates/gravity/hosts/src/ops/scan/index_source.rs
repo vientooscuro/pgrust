@@ -1352,6 +1352,11 @@ impl Source for IndexSource {
         self.scratch.held_bytes()
     }
 
+    fn kept_bytes(&self) -> usize {
+        use gravity_driver::vec_bytes as v;
+        self.batch.as_ref().map_or(0, |b| b.kept_bytes()) + v(&self.row) + v(&self.row_valid) + v(&self.vbuf) + v(&self.nbuf) + v(&self.name_bufs)
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         // D4464: the scratch and the walk's per-row context on the binding statement
         if let Some((o, _)) = gravity_driver::stmt_context() {

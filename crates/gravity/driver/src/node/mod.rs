@@ -716,10 +716,10 @@ impl Node {
         self.arena.handle().used()
     }
 
-    /// The Node's capacity in bytes (the arena, the slot regions, the chunk pool, its sources' kept buffers, the workers it
+    /// The Node's bytes (the arena's block, a pool's whole runs, the slot regions, the chunk pool, its sources' kept buffers, the workers it
     /// holds): the park's cap counts it.
     pub fn bytes(&self) -> usize {
-        self.arena.handle().capacity() + self.slots.iter().map(|s| s.buf.len()).sum::<usize>() + self.inner.chunks.iter().map(|c| c.len()).sum::<usize>() + self.inner.kept_bytes() + self.workers.iter().map(WorkerSlot::bytes).sum::<usize>()
+        self.arena.ledger_bytes().0 as usize + self.slots.iter().map(|s| s.buf.len()).sum::<usize>() + self.inner.chunks.iter().map(|c| c.len()).sum::<usize>() + self.inner.kept_bytes() + self.workers.iter().map(WorkerSlot::bytes).sum::<usize>()
     }
 
     pub fn exec_arena(&self) -> ArenaRef {

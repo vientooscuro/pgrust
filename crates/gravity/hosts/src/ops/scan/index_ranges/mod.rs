@@ -485,6 +485,18 @@ impl RangeSource {
 }
 
 impl Source for RangeSource {
+    fn kept_bytes(&self) -> usize {
+        self.batch.as_ref().map_or(0, |b| b.kept_bytes()) + gravity_driver::vec_bytes(&self.name_bufs) + self.heap.kept_bytes()
+    }
+
+    fn rest(&mut self) {
+        self.heap.rest();
+    }
+
+    fn context_bytes(&self) -> usize {
+        self.heap.context_bytes()
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         let resolved = b.resolved.and_then(|r| r.downcast_ref::<crate::ops::scan::pgrc::granule_source::Resolved>());
         self.cell = resolved.and_then(|r| r.range_cell(self.site)).cloned();
@@ -647,6 +659,19 @@ impl IndexRanges {
 }
 
 impl Source for IndexRanges {
+    fn kept_bytes(&self) -> usize {
+        self.serial.kept_bytes() + self.ranges.kept_bytes()
+    }
+
+    fn rest(&mut self) {
+        self.serial.rest();
+        self.ranges.rest();
+    }
+
+    fn context_bytes(&self) -> usize {
+        self.serial.context_bytes() + self.ranges.context_bytes()
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         self.ranges_mode = false;
         self.serial.bind(b)?;

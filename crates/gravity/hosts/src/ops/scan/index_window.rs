@@ -140,6 +140,12 @@ impl IosBatch {
         IosBatch { sizes: Sizes::new(budget), run, byref, lanes: vec![0; n * IOS_MAX_ROWS], valid: vec![0; n * WORDS], has_null: vec![false; n], tids: vec![0; IOS_MAX_ROWS], bytes: Vec::new(), vals: vec![0; n], nulls: vec![0; n], attnos: attnos.to_vec() } // alloc: Node
     }
 
+    /// The window's buffers, kept between statements (`Source::kept_bytes`).
+    pub(crate) fn kept_bytes(&self) -> usize {
+        use gravity_driver::vec_bytes as v;
+        v(&self.byref) + v(&self.lanes) + v(&self.valid) + v(&self.has_null) + v(&self.tids) + v(&self.bytes) + v(&self.vals) + v(&self.nulls) + v(&self.attnos)
+    }
+
     /// A seek: the next window starts at one row again.
     pub fn rewind(&mut self) {
         self.sizes = Sizes::new(self.sizes.budget);

@@ -497,6 +497,18 @@ fn mark_leaf(filed: &Filed, leaf: BlockNumber, lsn: XLogRecPtr, items: &[(u16, I
 }
 
 impl Source for LeafSource {
+    fn kept_bytes(&self) -> usize {
+        self.batch.as_ref().map_or(0, |b| b.kept_bytes()) + gravity_driver::vec_bytes(&self.name_bufs) + self.heap.kept_bytes()
+    }
+
+    fn rest(&mut self) {
+        self.heap.rest();
+    }
+
+    fn context_bytes(&self) -> usize {
+        self.heap.context_bytes()
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         let resolved = b.resolved.and_then(|r| r.downcast_ref::<crate::ops::scan::pgrc::granule_source::Resolved>());
         self.cell = resolved.and_then(|r| r.leaf_cell(self.site)).cloned();
@@ -668,6 +680,19 @@ impl IndexLeaves {
 }
 
 impl Source for IndexLeaves {
+    fn kept_bytes(&self) -> usize {
+        self.serial.kept_bytes() + self.leaf.kept_bytes()
+    }
+
+    fn rest(&mut self) {
+        self.serial.rest();
+        self.leaf.rest();
+    }
+
+    fn context_bytes(&self) -> usize {
+        self.serial.context_bytes() + self.leaf.context_bytes()
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         self.leaf_mode = false;
         self.serial.bind(b)?;
