@@ -137,7 +137,7 @@ def the_function(admin):
     finally:
         admin.run("grant execute on function pg_catalog.pg_advisory_unlock_all() to public")
     assert s.run(plain) == [UNLOCKED]
-    s.run("reset role")
+    s.run("reset role; set session authorization sr_user")
     # a schema named asks for USAGE on it, the search path's pg_catalog does not
     admin.run("revoke usage on schema pg_catalog from public")
     try:
