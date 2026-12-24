@@ -8,6 +8,7 @@
 #![cfg(target_os = "linux")]
 
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 
 use gravity_driver::TempMap;
 
@@ -26,13 +27,13 @@ fn d4439_a_temp_maps_pages_out_of_memory_are_not_resident_on_its_account() {
     // a sparse file: none of its pages is in the page cache
     f.set_len(len as u64).expect("the file's length");
     let m = TempMap::shared(f.as_raw_fd(), len).expect("a temp map");
-    drop(f);
     assert_eq!(memledger::account_row(a).mapped_bytes - mapped, len as i64, "charged at its length on door 2");
     assert!(gravity_driver::mem::resident::pass_all());
     let fresh = nr() - before;
     assert!(fresh >= (len - 2 * MIB) as i64, "a temp map's pages not in memory are not resident on its account ({} of {} MiB)", fresh >> 20, len >> 20);
-    // SAFETY: the map's `len` bytes are readable and writable (`TempMap::shared`)
-    unsafe { core::ptr::write_bytes(m.as_mut_ptr(), 0x5a, 8 * MIB) };
+    // through the file: a fault on the map also brings in what the device reads ahead (8 MiB on some hosts)
+    f.write_all_at(&vec![0x5a; 8 * MIB], 0).expect("the first 8 MiB");
+    drop(f);
     assert!(gravity_driver::mem::resident::pass_all());
     let written = nr() - before;
     assert!(((len - 10 * MIB) as i64..=(len - 8 * MIB) as i64).contains(&written), "its written pages are resident ({} MiB not resident)", written >> 20);

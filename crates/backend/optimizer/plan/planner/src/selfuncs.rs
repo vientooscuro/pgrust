@@ -1972,6 +1972,10 @@ pub(crate) fn statistic_proc_security_check(
     vardata: &VariableStatData<'_>,
     func_oid: Oid,
 ) -> PgResult<bool> {
+    // Not of PostgreSQL's: the statement replay has the estimate of a column without statistics.
+    if !fmgr_core::planner_may_call(func_oid) {
+        return Ok(false);
+    }
     if vardata.acl_ok {
         return Ok(true); // have SELECT privs and no securityQuals
     }

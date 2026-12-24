@@ -161,8 +161,8 @@ pub fn args_enabled() -> bool {
 }
 
 /// PGRUST_WARM_STATEMENTS_ARGS=all: `args_enabled`, and the replay also binds and plans statements that reference
-/// user-made functions, operators and types. Their input functions, and whatever the planner folds or estimates with,
-/// then run at server start under the recording role in a read-only transaction; nothing is executed past planning.
+/// user-made functions, operators and types. None of those runs at server start: the planner takes the estimate it has
+/// without one and folds nothing with one, and a plan made so is not published (`fmgr_core::planner_may_call`).
 pub fn args_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| enabled() && std::env::var("PGRUST_WARM_STATEMENTS_ARGS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all")))

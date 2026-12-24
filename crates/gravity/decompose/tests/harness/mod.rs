@@ -197,6 +197,18 @@ impl Stats {
     }
 }
 
+/// `script arg` under python3; None, and a line saying so, where the machine has no python3 (the build images).
+pub fn python3(script: &Path, arg: &str) -> Option<std::process::Output> {
+    match std::process::Command::new("python3").arg(script).arg(arg).output() {
+        Ok(out) => Some(out),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("skipped: no python3 on this machine for {} {arg}", script.display());
+            None
+        }
+        Err(e) => panic!("python3 {} {arg}: {e}", script.display()),
+    }
+}
+
 /// D793-b: the checkout under test, read at run time (cargo sets CARGO_MANIFEST_DIR for every test process), never
 /// env!()'s path baked in at compile time: a test binary reused from another checkout would read that checkout's files.
 fn manifest_dir() -> &'static std::path::Path {

@@ -438,7 +438,7 @@ fn the_facts_hold_their_invariants_over_every_fixture() {
 /// reference catalog on its own and must print what every golden says.
 #[test]
 fn the_census_mirror_agrees_with_every_golden() {
-    let out = std::process::Command::new("python3").arg(root().join("crates/gravity/decompose/testdata/gravity/lowerv4/tools/graphprops_facts.py")).arg("--check").output().expect("python3 runs graphprops_facts.py");
+    let Some(out) = harness::python3(&root().join("crates/gravity/decompose/testdata/gravity/lowerv4/tools/graphprops_facts.py"), "--check") else { return };
     let err = String::from_utf8_lossy(&out.stderr);
     let text = String::from_utf8_lossy(&out.stdout);
     println!("{text}");
@@ -451,7 +451,7 @@ fn the_census_mirror_agrees_with_every_golden() {
 fn procfacts_is_the_generators_output() {
     let gen = root().join("crates/gravity/decompose/gen/procfacts.py");
     for arg in ["--check", "--selftest"] {
-        let out = std::process::Command::new("python3").arg(&gen).arg(arg).output().expect("python3 runs the generator");
+        let Some(out) = harness::python3(&gen, arg) else { return };
         assert!(out.status.success(), "procfacts.py {arg}: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
