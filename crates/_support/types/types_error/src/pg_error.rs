@@ -687,6 +687,23 @@ pub fn ereturn<T>(
     }
 }
 
+/// `ereturn` with the error made only for who reads it: a context that wants no details takes the mark alone, as C's
+/// errsave_start returns false.
+#[cold]
+pub fn ereturn_with<T>(
+    escontext: Option<&mut SoftErrorContext>,
+    errorval: T,
+    error: impl FnOnce() -> PgError,
+) -> PgResult<T> {
+    match escontext {
+        Some(context) if !context.details_wanted() => {
+            context.mark_error_occurred();
+            Ok(errorval)
+        }
+        context => ereturn(context, errorval, error()),
+    }
+}
+
 impl fmt::Display for PgError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
