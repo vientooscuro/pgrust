@@ -45,6 +45,10 @@ ENDLESS = {
     "endless, distinct, every row filtered out": "with recursive r(n) as (select 1 union select n + 1 from r), s(n) as (select n from r where n < 0 union all select r.n from s join r on r.n = s.n) select n from s",
     "endless, wide rows": "with recursive r(n, w) as (select 1, repeat('x', 4000) union all select n + 1, repeat('y', 4000 + n % 7) from r), s(n, w) as (select n, w from r union all select r.n, r.w from s join r on r.n = s.n where s.n < 0) select n, length(w) from s",
     "endless, distinct, wide rows": "with recursive r(n, w) as (select 1, repeat('x', 4000) union select n + 1, repeat('y', 4000 + n % 7) from r), s(n, w) as (select n, w from r union all select r.n, r.w from s join r on r.n = s.n where s.n < 0) select n, length(w) from s",
+    # no term of these can raise an error, so nothing but their memory stands in the way of reading them ahead
+    "endless, no error": "with recursive r(n, w) as (select 1, repeat('x', 4000) union all select n, w from r), s(n, w) as (select n, w from r union all select r.n, r.w from s join r on r.n = s.n where s.n < 0) select n, length(w) from s",
+    "endless, no error, distinct": "with recursive r(a, b, c) as (select id, id, id from t union select r.c, x.id, y.id from r, t x, t y), s(n) as (select a from r union all select r.a from s join r on r.a = s.n where s.n < 0) select n from s where n > 0",
+    "endless, no error, every row filtered out": "with recursive r(n, w) as (select 1, repeat('x', 4000) union all select n, w from r), s(n) as (select n from r where n < 0 union all select r.n from s join r on r.n = s.n) select n from s",
     "endless, a wide generation": "with recursive r(n) as (select id from t union select r.n + 100000 + t.id from r join t on t.id <= 100)" + THROUGH,
 }
 TRACED = {
@@ -109,7 +113,7 @@ def main():
     for how in (), PARALLEL:
         for n, q in ENDLESS.items():
             t = time.time()
-            run(n + (", parallel" if how else ""), *how, "set statement_timeout = '20s'", "begin", f"declare c cursor for {q}", "fetch 10 from c", "rollback", "select 1", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
+            run(n + (", parallel" if how else ""), *how, "set statement_timeout = '10s'", "begin", f"declare c cursor for {q}", "fetch 10 from c", "rollback", "select 1", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
             print(f"{n}: {time.time() - t:.1f} s, {(resident(con) - before) >> 10} MB over the start", file=sys.stderr)
     # the refused runs gave their memory back: what they left does not grow with their number
     print("memory back:", resident(con) - before < 256 << 10)

@@ -1,7 +1,7 @@
 //! The bound on what a run reads ahead of a reader that may stop early (exec admit/entry `QueryDesc::ahead`): a statement
 //! that never ends would fill a store nobody asked for, out of the pool all sessions share. While a run's `Scope` is held,
 //! what its statement takes past its grant is counted on the `Run` (`take`): the leader's draws, its workers' (their
-//! thread's account is the leader's) and the overdrafts no road refuses. At the limit a draw that may be refused is
+//! thread's account is the leader's), the overdrafts no road refuses and the temp files mapped in a refused draw's place. At the limit a draw that may be refused is
 //! (`fits`): a breaker that spills goes on, a store that cannot fails; `met` ends a recursive union at its next generation
 //! and a seen set at its next growth.
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
