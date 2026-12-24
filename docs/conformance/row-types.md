@@ -21,6 +21,9 @@ Differences, both deliberate:
   join that hands a column up unread runs on PostgreSQL 19: it answers in the
   old type, or crashes the server when the bytes are no value of it (`numeric`
   to `int`). pgrust raises 42804.
+- So is the key of an index scan. PostgreSQL compares it by the plan's operator
+  unchecked: a `name` key over a column that is `text` now finds no row that is
+  there. pgrust raises 42804.
 
 `EXPLAIN` without `ANALYZE` prints such a plan, as PostgreSQL's does. No program
 is made for it.

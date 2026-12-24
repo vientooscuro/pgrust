@@ -106,6 +106,46 @@ def run(column, change, query, before=None):
         return "rows", ""
 
 
+# An index's key no one sends, read by the plan's operator. PostgreSQL compares it unchecked, for a wrong answer.
+KEYS = {
+    "name to text": ("nm", TEXT + ", attcollation = 950", "'n7'::name"), "int to bigint": ("m", INT8, "7"),
+    "nothing, a name": ("nm", None, "'n7'::name"), "nothing, an int": ("m", None, "7"),
+}
+KEYED = {
+    "a row": "select v from sc_kw where {c} = {x} limit 5",
+    "a left join it drives": "select w.v, d.v from sc_kw w left join sc_kd d on d.id = w.did where w.{c} = {x} limit 5",
+    "a join it drives": "select w.v, d.v from sc_kw w join sc_kd d on d.id = w.did where w.{c} = {x} limit 5",
+    "an update": "update sc_kw set v = 'x' where {c} = {x}",
+    "a delete": "delete from sc_kw where {c} = {x}",
+    "an index alone": "select {c} from sc_kw where {c} >= {x} order by {c} limit 3",
+    "a bitmap": "select /* bitmap */ v from sc_kw where {c} = {x}",
+}
+
+
+def keyed(column, change, query, value):
+    """As `run`, by a key: its rows and its index are made after the change, so only the plan is of the old type."""
+    with psycopg.connect(autocommit=True) as c:
+        c.execute("drop table if exists sc_k cascade; drop table if exists sc_kd")
+        c.execute("create table sc_k(id int, nm name, m int, did int, v text); create view sc_kw as select * from sc_k")
+        c.execute("create table sc_kd(id int primary key, v text); insert into sc_kd select g, 'd' || g from generate_series(1, 50) g")
+        if change:
+            c.execute(f"update pg_attribute set {change} where attrelid = 'sc_k'::regclass and attname = '{column}'")
+        c.execute("insert into sc_k select g, 'n' || g, g, g % 50 + 1, 'v' || g from generate_series(1, 3000) g")
+        c.execute(f"create unique index on sc_k({column}); analyze sc_k; analyze sc_kd")
+        # The join as an index's rows and a probe for each: the road of its own.
+        c.execute("set enable_hashjoin = off; set enable_mergejoin = off; set enable_seqscan = off")
+        if "bitmap" in query:
+            c.execute("set enable_indexscan = off")
+        c.pgconn.prepare(b"p", query.format(c=column, x=value).encode())
+        for _ in range(8):
+            res = c.pgconn.exec_prepared(b"p", [])
+            if c.pgconn.status != pq.ConnStatus.OK:
+                return None
+            if res.status == pq.ExecStatus.FATAL_ERROR:
+                return (res.error_field(pq.DiagnosticField.SQLSTATE) or b"").decode(), (res.error_field(pq.DiagnosticField.MESSAGE_PRIMARY) or b"").decode()
+        return "rows", ""
+
+
 def journaled(phase):
     """The statements run on the table as it was, then its column changes and the server starts again: it prepares them by itself."""
     column, change = CHANGES["numeric to int"]
@@ -151,8 +191,18 @@ def main():
                     break
                 except psycopg.Error:
                     time.sleep(0.5)
+    for what, (column, change, value) in KEYS.items():
+        for name, query in KEYED.items():
+            case = f"a key, {what}: {name}"
+            if sys.argv[1:] and not any(a in case for a in sys.argv[1:]):
+                continue
+            got = keyed(column, change, query, value)
+            ok = got is not None and (got[0] in ERRORS if change else got[0] == "rows")
+            bad += not ok
+            print(case, "ok" if ok else "WRONG:", "the server went" if got is None else " ".join(got), flush=True)
     if not bad:
         with psycopg.connect(autocommit=True) as c:
+            c.execute("drop table if exists sc_k cascade; drop table if exists sc_kd")
             c.execute("drop table if exists sc_t cascade; drop table if exists sc_j, sc_into; drop sequence if exists sc_ids cascade")
     sys.exit(bad != 0)
 
