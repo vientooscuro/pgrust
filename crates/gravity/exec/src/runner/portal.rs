@@ -308,7 +308,10 @@ fn mem_wait_end() {
 /// session that has gone quiet (H0: 5.6 GB of 14.7 GB held idle).
 fn idle_shed() {
     let _ = crate::with_existing_backend(|b| b.entry.park().shed_all());
-    crate::admit::reentry::for_each_idle(|b| b.plan_scratch.drain());
+    crate::admit::reentry::for_each_idle(|b| {
+        b.entry.park().trim_idle();
+        b.plan_scratch.drain();
+    });
     // D4550: S5's plan memo (a per-backend cache) trims at idle too: dropped whole
     super::point::idle_release();
 }

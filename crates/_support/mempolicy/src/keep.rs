@@ -199,10 +199,18 @@ pub fn nested_kept_keeps(held: u64, more: u64) -> bool {
 /// heavy statements is not what the two bounds below are for.
 pub const SESSION_NEWEST: usize = 8;
 
-/// A level's parked Nodes, `n` holding `held` bytes, all stay.
+/// A level's parked Nodes, `n` holding `held` bytes, all stay while the process's parks hold `all` (these in).
 #[inline]
-pub fn session_nodes_keep(n: usize, held: u64) -> bool {
-    n <= SESSION_NEWEST || held <= crate::consts::get(crate::consts::K::SessionNodesBytes)
+pub fn session_nodes_keep(n: usize, held: u64, all: u64) -> bool {
+    use crate::consts::{get, K};
+    n <= SESSION_NEWEST || held <= get(K::SessionNodesBytes) || (held <= get(K::SessionNodesMost) && all <= get(K::NodesBudget))
+}
+
+/// An idle session goes down to its least share: the process's parks hold more than half their budget. It is asked once in
+/// an idle spell, so not only when the budget is gone.
+#[inline]
+pub fn idle_nodes_go(all: u64) -> bool {
+    all > crate::consts::get(crate::consts::K::NodesBudget) / 2
 }
 
 /// A level's filed admissions of `held` bytes all stay (past `SESSION_NEWEST` of them).
@@ -253,8 +261,11 @@ mod tests {
         use crate::consts::{get, K};
         let _one = pgsync::lock(&crate::consts::TEST_LOCK);
         let (nodes, plans) = (get(K::SessionNodesBytes), get(K::SessionPlansBytes));
-        assert!(session_nodes_keep(SESSION_NEWEST + 1, nodes) && !session_nodes_keep(SESSION_NEWEST + 1, nodes + 1));
-        assert!(session_nodes_keep(SESSION_NEWEST, u64::MAX), "a few heavy ones stay");
+        let (most, budget, n) = (get(K::SessionNodesMost), get(K::NodesBudget), SESSION_NEWEST + 1);
+        assert!(session_nodes_keep(n, most, budget) && !session_nodes_keep(n, most + 1, budget), "room for all: up to the most");
+        assert!(session_nodes_keep(n, nodes, budget + 1) && !session_nodes_keep(n, nodes + 1, budget + 1), "none: the least");
+        assert!(!idle_nodes_go(budget / 2) && idle_nodes_go(budget / 2 + 1));
+        assert!(session_nodes_keep(SESSION_NEWEST, u64::MAX, u64::MAX), "a few heavy ones stay");
         assert!(session_plans_keep(plans) && !session_plans_keep(plans + 1));
     }
 

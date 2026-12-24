@@ -614,10 +614,31 @@ impl Backend {
             let bytes = admit::kept::own_bytes(&served, &[]).max(served.memo.kept.get() as u64).min(u32::MAX as u64) as u32;
             self.weights[i].bytes = bytes;
             self.weight += bytes as u64;
+            self.drop_older(key);
         }
         self.touch(i);
         self.plans[i] = Some(Served { key, served });
         self.trim(i);
+    }
+
+    /// A plan of `key`'s source filed for the first time: a source holds one plan, so the admissions of the ones before it
+    /// go, each after its own parked Nodes (D2190), but for one a live portal runs.
+    #[inline(never)]
+    fn drop_older(&mut self, key: PlanKey) {
+        // the statement's place in the plan's list aside (glue `plan_key`'s high bits)
+        let plan = |k: PlanKey| k.generation.0 & (PlanKey::IDENTITY - 1);
+        for i in 0..self.owner_end {
+            let Some(old) = self.plans[i].as_ref().map(|s| s.key) else { continue };
+            if old.handle != key.handle || plan(old) == plan(key) || self.pinned(i) {
+                continue;
+            }
+            if self.memo.peek(old) == Some(Verdict::Served(i as u16)) {
+                self.memo.remove(old);
+            }
+            self.entry.park().drop_key(old);
+            self.plans[i] = None;
+            self.free(i);
+        }
     }
 
     #[inline]

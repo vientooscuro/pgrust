@@ -499,7 +499,7 @@ pub fn drop_handle(h: gravity_program::Handle) {
 }
 
 /// D656: at the end of a thread whose levels were never torn down (a crash / kill-class exit), each built level's admission
-/// arena and its pool hold go (`Backend::release_graph_arena`); the levels stay `ManuallyDrop`. A thread-local destructor
+/// arena and its pool hold go (`Backend::release_graph_arena`), and its park's share of the process's count; the levels stay `ManuallyDrop`. A thread-local destructor
 /// calls it (lib.rs `ArenaExit`): `LEVELS` has no destructor of its own, so it is still there; a level still borrowed is skipped.
 pub fn release_thread_mappings() {
     let _ = LEVELS.try_with(|levels| {
@@ -507,6 +507,7 @@ pub fn release_thread_mappings() {
             if let Ok(mut g) = level.try_borrow_mut() {
                 if let Some(b) = g.as_mut() {
                     b.release_graph_arena();
+                    b.entry.park().untell();
                 }
             }
         }
@@ -516,6 +517,7 @@ pub fn release_thread_mappings() {
             if let Ok(mut g) = x.level.try_borrow_mut() {
                 if let Some(b) = g.as_mut() {
                     b.release_graph_arena();
+                    b.entry.park().untell();
                 }
             }
         }

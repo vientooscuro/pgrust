@@ -406,6 +406,10 @@ name = "park_weight"
 path = "tests/park_weight.rs"
 
 [[test]]
+name = "park_budget"
+path = "tests/park_budget.rs"
+
+[[test]]
 name = "past_grant_keeps_parked"
 path = "tests/past_grant_keeps_parked.rs"
 

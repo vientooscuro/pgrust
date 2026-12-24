@@ -152,7 +152,7 @@ fn start(park: &mut Park, programs: &[Arc<Program>], k: u64) -> Box<Node> {
 fn the_parks_count_is_what_the_account_gives_back() {
     std::thread::spawn(|| {
         memledger::bind_backend(3990, 9990);
-        let limit = get(K::SessionNodesBytes) as usize;
+        let limit = get(K::SessionNodesMost) as usize;
         let programs = programs();
         let heaviest = (0..35).map(|k| { let n = build(&programs, k); let b = n.bytes(); n.teardown(); b }).max().unwrap();
         // the first round fills the pools of blocks and regions kept for reuse; the second leaves nothing more

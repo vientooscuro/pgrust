@@ -104,7 +104,7 @@ fn a_take_after_two_puts_of_one_key_gets_the_newer_then_the_older() {
     assert_eq!(park.len(), 1);
 }
 
-/// A session of many small statements: past its newest few the park holds no more than `session_nodes_bytes`, the least
+/// A session of many small statements: past its newest few the park holds no more than `session_nodes_most_bytes`, the least
 /// recently parked gone first.
 #[test]
 fn many_small_nodes_stay_within_a_sessions_bytes() {
@@ -112,7 +112,7 @@ fn many_small_nodes_stay_within_a_sessions_bytes() {
     let (probe, _) = node();
     let b = probe.bytes();
     probe.teardown();
-    let fit = (get(K::SessionNodesBytes) as usize / b).max(mempolicy::keep::SESSION_NEWEST);
+    let fit = (get(K::SessionNodesMost) as usize / b).max(mempolicy::keep::SESSION_NEWEST);
     let puts = fit + 5;
     let mut park = Park::with_bytes(puts, usize::MAX);
     let content = Arc::new(p_rows(64)).key;
@@ -136,7 +136,7 @@ fn a_park_with_empty_slots_gets_under_a_sessions_bytes() {
         std::thread::spawn(move || {
             let big = || Box::new(Node::build(Arc::new(p_rows(64 << 10)), &mut FakeDerive::ranges(RangeTable::new(24, 10))));
             let (b, large) = (node().0.bytes(), big().bytes());
-            let limit = get(K::SessionNodesBytes) as usize;
+            let limit = get(K::SessionNodesMost) as usize;
             assert!(large > 4 * b && large < limit, "{b} and {large} of {limit}");
             let fit = limit / b;
             let mut park = Park::with_bytes(fit + 8, usize::MAX);
