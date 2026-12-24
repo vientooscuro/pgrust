@@ -675,6 +675,15 @@ fn whole_start(pstmt: &PlannedStmt<'_>) -> bool {
     ahead_start(pstmt) == Some(Ahead::Whole)
 }
 
+/// `a` is served only to a reader that takes every row, and `pstmt`'s start is not made for what holds it (`Ahead`).
+fn whole_only(a: &crate::Admitted, pstmt: &PlannedStmt<'_>) -> bool {
+    match ahead_start(pstmt) {
+        None => crate::runner::whole_read(a),
+        Some(Ahead::Union) => crate::runner::whole_read_but_union(a),
+        Some(Ahead::Whole) => false,
+    }
+}
+
 /// `WHOLE_START` for one start, put back on every way out of it.
 struct WholeScope((usize, Ahead));
 
@@ -842,7 +851,7 @@ pub(crate) fn counted_start(pstmt: &PlannedStmt<'_>) -> bool {
 /// refusal; a program served only to a reader that takes every row, or one not lowered partial): true when it declines,
 /// and `run_counted` is told so.
 fn counted_declines(pstmt: &'static PlannedStmt<'static>, a: Option<&crate::Admitted>) -> bool {
-    counted_start(pstmt) && a.is_none_or(|a| crate::runner::whole_read(a) || !a.graph.as_ref().is_some_and(|g| g.partial)) && counted_gives_up(pstmt)
+    counted_start(pstmt) && a.is_none_or(|a| whole_only(a, pstmt) || !whole_start(pstmt) && !a.graph.as_ref().is_some_and(|g| g.partial)) && counted_gives_up(pstmt)
 }
 
 /// D2926: a refusal `start_ours` would raise for the partial reader's program (D2044's, D1922's, a grant, a gate):
@@ -912,7 +921,7 @@ fn portal_refusal(a: &crate::Admitted, pstmt: &'static PlannedStmt<'static>, des
             return Some(why);
         }
     }
-    let (whole, rewind) = (crate::runner::whole_read(a) && !whole_start(pstmt), rewind_reruns(a));
+    let (whole, rewind) = (whole_only(a, pstmt), rewind_reruns(a));
     if !whole && !rewind {
         return None;
     }
@@ -1025,6 +1034,7 @@ fn run_counted(h: QueryDescHandle, eflags: i32, direction: ScanDirection, count:
         scope.declined()
     };
     if declined {
+        with_desc(h, |qd| (qd.ahead, qd.ahead_how, qd.ahead_raises, qd.ahead_of) = (false, None, false, None));
         executor_start(h, eflags)?;
     }
     run_entry(h, direction, count, dest)
@@ -1176,7 +1186,7 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
         };
         stack_met(stack0, admitted.as_ref().is_ok_and(|a| a.is_some()))?;
         // no program the cursor's own start would refuse (`portal_refusal`)
-        let loud = |a: &crate::Admitted| cursor && (crate::runner::whole_read(a) && (traced || raises) || ahead_start(pstmt).is_some() && crate::runner::loud_pull(a).is_some());
+        let loud = |a: &crate::Admitted| cursor && (whole_only(a, pstmt) && (traced || raises) || ahead_start(pstmt).is_some() && crate::runner::loud_pull(a).is_some());
         admitted.map(|a| a.is_some_and(|a| !loud(&a)))
     });
     let mut got = admit();
@@ -1626,6 +1636,8 @@ fn start_ours(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
                 }
                 return Err(e);
             }
+            // a recursive union alone stands in the count's way: `start_impl` finds how to read it ahead
+            Some(Ok(Err(why))) if counting && !ahead && crate::runner::counted_pull_refused(&why) => return Err(crate::runner::refused(&why)),
             Some(Ok(Err(_))) if counted_declines(pstmt, None) => return Ok(()),
             Some(Ok(Err(why))) => {
                 let e = crate::runner::refused(&why);
@@ -1888,8 +1900,9 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
                     if !pl.kept() {
                         return Err(refusal);
                     }
+                    let was = qd.counted;
                     let eflags = release_for_counted(qd)?;
-                    probe = Some((eflags, want, e, refusal));
+                    probe = Some((eflags, was, want, e, refusal));
                     return Ok(());
                 }
                 if !pl.kept() {
@@ -1930,8 +1943,8 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
     if let (Ok(()), Some(eflags)) = (&r, zoned) {
         return zone_restart(h, eflags, direction, count, dest);
     }
-    if let (Ok(()), Some((eflags, want, e, refusal))) = (&r, probe) {
-        return Err(reached(h, eflags, want, e, refusal));
+    if let (Ok(()), Some((eflags, counted, want, e, refusal))) = (&r, probe) {
+        return Err(reached(h, eflags, counted, want, e, refusal));
     }
     let Some((eflags, first)) = again else { return r };
     rerun_in_plan_order(h, direction, count, dest, eflags, first)
@@ -1940,11 +1953,15 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
 /// Error `e` met ahead of a reader that asked for `want` rows in all: `e` where PostgreSQL's reader comes to it, else the
 /// cursor's refusal. The statement runs again with the union that raised ending at that error (driver `mem::ahead`
 /// `Run::probe`), into no receiver: PostgreSQL's executor does the same up to the error, so if it returned `want` rows
-/// before it, so does this run; fewer mean the reader comes to the error.
+/// before it, so does this run; fewer mean the reader comes to the error. `counted`: `run_counted` started the run that raised.
 #[cold]
 #[inline(never)]
-fn reached(h: QueryDescHandle, eflags: i32, want: u64, e: Box<types_error::PgError>, refusal: Box<types_error::PgError>) -> Box<types_error::PgError> {
-    let ran = executor_start(h, eflags).and_then(|()| {
+fn reached(h: QueryDescHandle, eflags: i32, counted: bool, want: u64, e: Box<types_error::PgError>, refusal: Box<types_error::PgError>) -> Box<types_error::PgError> {
+    let started = {
+        let _counted = counted.then(|| CountedScope::enter(with_desc(h, |qd| qd.plannedstmt() as *const PlannedStmt<'static> as usize)));
+        executor_start(h, eflags)
+    };
+    let ran = started.and_then(|()| {
         let _nested = Nesting::enter(nested_now());
         with_desc(h, |qd| {
             let run = gravity_driver::mem::ahead::Run::probe(AHEAD_BYTES.max(crate::inputs::hash_mem::work_mem_bytes()));
@@ -2468,6 +2485,28 @@ mod d2926_tests {
             assert!(zone_off() && !zone_start(&p));
         }
         assert!(!zone_off());
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::{ahead_start, start_counts, ways, whole_start, Ahead, WholeScope};
+    use types_nodes::plannodes::PlannedStmt;
+
+    /// A statement that may raise is read ahead only past the refusal of a recursive union run whole.
+    #[test]
+    fn a_raising_statement_is_read_ahead_for_a_union_alone() {
+        let pull = crate::runner::counted_pull_error();
+        let pull = crate::runner::refusal_of(&pull).unwrap();
+        assert!(ways(pull, true) == [Ahead::Union] && ways(pull, false) == [Ahead::Union, Ahead::Whole]);
+        assert!(ways(super::WHOLE_READ, true).is_empty() && ways(super::WHOLE_READ, false) == [Ahead::Whole]);
+    }
+
+    #[test]
+    fn a_union_start_keeps_the_partial_reader() {
+        let p: &'static PlannedStmt<'static> = Box::leak(Box::default());
+        let _scope = WholeScope::enter(p, Ahead::Union);
+        assert!(ahead_start(p) == Some(Ahead::Union) && !whole_start(p) && !start_counts(p));
     }
 }
 
