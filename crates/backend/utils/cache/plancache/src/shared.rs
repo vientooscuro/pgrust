@@ -83,10 +83,11 @@ pub(super) const BY_ROW: usize = 6;
 
 // Statistics make a plan good, not right: an ANALYZE that moves a relation's own row retires its plans, as PostgreSQL's
 // do, a new pg_statistic row alone does not.
+// The settings read, the user and the resolved search path, are in the key.
 fn matters(d: Dep) -> bool {
     use cache_syscache::cacheinfo::{STATEXTDATASTXOID, STATRELATTINH};
     let statistics = |cache: i16| [STATRELATTINH, STATEXTDATASTXOID].contains(&i32::from(cache));
-    !matches!(d, Dep::Stats(_)) && !matches!(d, Dep::Cat { cache, .. } | Dep::CatList(cache) if statistics(cache))
+    !matches!(d, Dep::Stats(_) | Dep::Setting(_)) && !matches!(d, Dep::Cat { cache, .. } | Dep::CatList(cache) if statistics(cache))
 }
 
 // Recorded reads as an entry holds them. None: they may not be shared.
@@ -760,6 +761,9 @@ struct Entry {
     by_row: bool,
     // What the planner read of the catalog.
     reads: Option<Deps>,
+    // `l2cache::catalog_moves` when its generations were last found standing, plus one: no session looks again before
+    // the count moves.
+    stood: AtomicU64,
     // Without the source part, which the store charges once per statement.
     bytes: usize,
     last_use: AtomicU64,
@@ -818,25 +822,35 @@ enum Standing {
 
 impl Entry {
     fn standing(&self) -> Standing {
-        let mut standing = Standing::Current;
-        for &(domain, recorded) in self.deps.iter() {
-            if l2cache::current_gen(domain) != recorded {
-                return Standing::Dead;
-            }
-            if l2cache::view_gen(domain) != recorded {
-                standing = Standing::OtherView;
-            }
+        if !self.stands() {
+            return Standing::Dead;
         }
-        // The rows of its own database: a session of another may ask, to make room.
-        for reads in self.reads.iter().chain(&self.source.head.reads) {
-            if reads.superseded_in(self.env.database) {
-                return Standing::Dead;
-            }
-            if !reads.current() {
-                standing = Standing::OtherView;
-            }
+        // A session that lags behind nothing sees the generations that stand.
+        let reads = || self.reads.iter().chain(&self.source.head.reads);
+        let level = l2cache::views_level();
+        if level && reads().all(Deps::current_when_level)
+            || !level && self.deps.iter().all(|&(d, recorded)| l2cache::view_gen(d) == recorded) && reads().all(Deps::current)
+        {
+            Standing::Current
+        } else {
+            Standing::OtherView
         }
-        standing
+    }
+
+    // The committed generations are those it was made under, whatever this session has taken in.
+    fn stands(&self) -> bool {
+        // Before the look: a change made meanwhile is counted past it.
+        let at = l2cache::catalog_moves() + 1;
+        if self.stood.load(Ordering::Acquire) == at {
+            return true;
+        }
+        let stands = self.deps.iter().all(|&(d, recorded)| l2cache::current_gen(d) == recorded)
+            // The rows of its own database: a session of another may ask, to make room.
+            && !self.reads.iter().chain(&self.source.head.reads).any(|r| r.superseded_in(self.env.database));
+        if stands {
+            self.stood.store(at, Ordering::Release);
+        }
+        stands
     }
 
     fn sql(&self) -> &str {
@@ -880,6 +894,12 @@ impl SharedStatement {
     #[cfg(test)]
     pub(super) fn own_bytes(&self) -> usize {
         self.0.bytes
+    }
+
+    /// The next session to ask finds it standing without a look at its generations.
+    #[cfg(test)]
+    pub(super) fn looked_at(&self) -> bool {
+        self.0.stood.load(Ordering::Relaxed) == l2cache::catalog_moves() + 1
     }
 
     /// True once per published statement: for the first backend that copies it and asks.
@@ -1745,6 +1765,7 @@ fn snapshot(
         deps: deps.into_boxed_slice(),
         by_row,
         reads: planning,
+        stood: AtomicU64::new(0),
         bytes,
         last_use: AtomicU64::new(0),
         adopted: AtomicBool::new(false),

@@ -190,6 +190,12 @@ impl Deps {
         self.items.iter().any(|&(d, g)| !matches!(d, Dep::Setting(_)) && !stands(d, g, committed(d, db)))
     }
 
+    /// `current` for a thread that lags behind no generation (l2cache `views_level`) of reads the committed generations
+    /// stand by (`superseded_in`): what is left to ask is this thread's own uncommitted DDL.
+    pub fn current_when_level(&self) -> bool {
+        self.shareable() && (!l2cache::private_build_mode() || l2cache::private_by_own_ddl_only() && !self.touched_by_own_ddl())
+    }
+
     /// What was read is the committed catalog state's: it may be shared (`committed_stamp`'s question).
     pub fn shareable(&self) -> bool {
         !self.lagged && self.own == 0 && self.until == 0

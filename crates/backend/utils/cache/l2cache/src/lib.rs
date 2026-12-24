@@ -435,12 +435,44 @@ pub fn settled() -> bool {
     !sends_in_flight() && !probe(&MESSAGES_PROBE)
 }
 
+/// How many times a domain's generation has moved, counted after each move (`catalog_moves`).
+static DOMAIN_MOVES: AtomicU64 = AtomicU64::new(0);
+
+/// How many times any generation of this process has moved: a domain's, a row's or a relation's in any database, the OID
+/// wrap. A holder that read the count, then found what it depends on standing, needs no other look while the count is
+/// that: each move is counted after it is made and before its message is queued, so a thread that took the message in
+/// reads another count.
+#[inline]
+pub fn catalog_moves() -> u64 {
+    // both only grow: an equal sum is two equal parts
+    DOMAIN_MOVES.load(Ordering::Acquire) + COMMITTED_MOVES.load(Ordering::Acquire)
+}
+
+/// This thread's views are the current generations, every one of them: it lags behind no change. Asked anew only when a
+/// generation or a view has moved since.
+pub fn views_level() -> bool {
+    thread_local! {
+        static ASKED: Cell<(u64, u64, bool)> = const { Cell::new((0, 0, false)) };
+    }
+    ensure_view();
+    let (gens, views) = (catalog_moves(), view_moves());
+    let (at_gens, at_views, level) = ASKED.get();
+    if (at_gens, at_views) == (gens, views) && views != 0 {
+        return level;
+    }
+    let level = CAT_VIEW.with(|a| a.iter().zip(&CAT_GENS).all(|(v, g)| v.get() == g.load(Ordering::Acquire)))
+        && REL_VIEW.with(|a| a.iter().zip(&REL_GENS).all(|(v, g)| v.get() == g.load(Ordering::Acquire)));
+    ASKED.set((gens, views, level));
+    level
+}
+
 /// Bump `domain`'s global generation (sender side, BEFORE the corresponding
 /// sinval message enters the shared queue) and adopt it as this thread's own
 /// view (the sender's caches already reflect the new state).
 pub fn bump(domain: Domain) {
     ensure_view();
     let new = gen_slot(domain).fetch_add(1, Ordering::SeqCst) + 1;
+    DOMAIN_MOVES.fetch_add(1, Ordering::SeqCst);
     moved();
     match domain {
         Domain::Cat(id) => {
@@ -485,6 +517,7 @@ pub fn bump_all_rel() {
         let new = g.fetch_add(1, Ordering::SeqCst) + 1;
         REL_VIEW.with(|a| a[i].set(new));
     }
+    DOMAIN_MOVES.fetch_add(1, Ordering::SeqCst);
     // C3: every database's program and storage generations, after the domains'
     PROG_REL_GENS.bump_all();
     STOR_GENS.bump_all();

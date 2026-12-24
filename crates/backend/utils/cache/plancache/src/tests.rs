@@ -2562,6 +2562,43 @@ fn entries_stand_by_what_was_read_of_a_catalog() {
     DropCachedPlan(h);
 }
 
+/// One session's look at an entry's generations serves every later one until some catalog changes, and only if the entry
+/// stood; a session that has not taken a change in finds nothing of its own to adopt.
+#[test]
+fn an_entry_is_looked_at_once_a_change_of_the_catalog() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let sql = "SELECT shared looked at once";
+    let probe = open_probe();
+    let (h, reads) = gravity_deps::recording(|| {
+        gravity_deps::note_cat(TYPEOID, NAMED_TYPE);
+        shared_source(sql)
+    });
+    KeepCachedPlanReads(h, reads);
+    let (plan, _) = bound(h, 7);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+    let find = || store.candidates(&open_probe(), sql, &[INT4OID]);
+    let found = find();
+    assert!(found[0].looked_at());
+    let bump = |hash| {
+        l2cache::invalidate_key(l2cache::Domain::Cat(TYPEOID), l2cache::cat_key(TYPEOID, InvalidOid, hash));
+        l2cache::bump_stamp(TYPEOID, hash, InvalidOid);
+    };
+    bump(0x5e00_7778);
+    assert!(!found[0].looked_at());
+    assert!(!find().is_empty() && found[0].looked_at(), "another's row: it stands, and need not be looked at again");
+    // Another thread makes the change: this one lags until it takes the message in.
+    std::thread::scope(|s| s.spawn(|| bump(0x5e00_7779)).join().unwrap());
+    assert!(find().is_empty(), "this session's caches are from before a change of pg_type");
+    l2cache::sync_view(l2cache::Domain::Cat(TYPEOID));
+    assert!(!find().is_empty());
+    bump(NAMED_TYPE);
+    assert!(find().is_empty() && !found[0].looked_at());
+    drop(found);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
 /// Publishers replace, kill and evict entries while other threads adopt them, read them and leave them. What it finds is a
 /// sanitizer's to say; the answers are the statements' own either way.
 #[test]
