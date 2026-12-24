@@ -5,7 +5,10 @@
 //! - a draw that may be refused is (`fits`): a breaker spills, a store goes on in a mapped temp file. What reads a finite
 //!   input runs to its end there, held by temp_file_limit alone (53400), as PostgreSQL's tuplestore is;
 //! - a recursive union, whose input may have no end, ends (`met`): at its next generation, or its seen set's next growth.
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+//!
+//! A probe (`Run::probe`) answers how many rows a reader gets before an error of a union's term: the union ends at that
+//! error instead of keeping it (`cut`), as if its rows were all.
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// One statement's count, kept over its runs (a suspended portal keeps its stores).
@@ -13,16 +16,29 @@ use std::sync::Arc;
 pub struct Run {
     limit: u64,
     past: AtomicU64,
+    probe: bool,
+    cut: AtomicBool,
 }
 
 impl Run {
     pub fn new(limit: u64) -> Arc<Run> {
-        Arc::new(Run { limit, past: AtomicU64::new(0) }) // alloc: Cold
+        Arc::new(Run { limit, past: AtomicU64::new(0), probe: false, cut: AtomicBool::new(false) }) // alloc: Cold
+    }
+
+    pub fn probe(limit: u64) -> Arc<Run> {
+        Arc::new(Run { limit, past: AtomicU64::new(0), probe: true, cut: AtomicBool::new(false) }) // alloc: Cold
+    }
+
+    /// An error ended a union of this probe.
+    pub fn was_cut(&self) -> bool {
+        self.cut.load(Ordering::Acquire)
     }
 }
 
 const ON: u8 = 1;
 const MET: u8 = 2;
+/// The next generation's term is not run (`end_next`).
+const END: u8 = 4;
 
 /// Per ledger account: `ON` while a run is entered on it, `MET` once that run met its limit.
 static STATE: [AtomicU8; memledger::ACCOUNT_SLOTS] = [const { AtomicU8::new(0) }; memledger::ACCOUNT_SLOTS];
@@ -73,6 +89,25 @@ impl Drop for Scope {
 /// The run entered on the calling thread's account met its limit.
 pub fn met() -> bool {
     state().load(Ordering::Acquire) & MET != 0
+}
+
+/// In a probe, a union's term error is its end: the caller drops the error and calls `end_next` at its next generation.
+pub fn cut() -> bool {
+    let probe = current().filter(|r| r.probe);
+    if let Some(r) = &probe {
+        r.cut.store(true, Ordering::Release);
+    }
+    probe.is_some()
+}
+
+/// The term set the calling thread runs next is a cut union's: it adds no row.
+pub fn end_next() {
+    state().fetch_or(END, Ordering::AcqRel);
+}
+
+pub fn take_end() -> bool {
+    let s = state();
+    s.load(Ordering::Acquire) & END != 0 && s.fetch_and(!END, Ordering::AcqRel) & END != 0
 }
 
 /// Whether the entered run may take `bytes` more past its grant (asked before a draw that may be refused).
@@ -160,6 +195,23 @@ mod tests {
             assert!(fits(3 * MIB));
             drop(held);
             assert!(fits(4 * MIB));
+        });
+    }
+
+    #[test]
+    fn a_probe_alone_ends_a_union_at_its_error() {
+        as_backend(3986, || {
+            assert!(!cut() && !take_end());
+            let run = Run::new(MIB);
+            {
+                let _scope = Scope::enter(&run);
+                assert!(!cut(), "a run that serves rows keeps the error");
+            }
+            let probe = Run::probe(MIB);
+            let _scope = Scope::enter(&probe);
+            assert!(!probe.was_cut() && cut() && probe.was_cut());
+            end_next();
+            assert!(take_end() && !take_end(), "one term set");
         });
     }
 

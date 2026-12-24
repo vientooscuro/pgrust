@@ -20,7 +20,7 @@
 //!
 //! The object lives in the protocol's `Live`, made at each execution's prepare (its handle laid in its word) and dropped at
 //! its end. Created by W8-RECURSE (owner M9-HOSTS).
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use gravity_abi::status::ERROR;
@@ -40,6 +40,8 @@ pub(super) const WORDS: usize = core::mem::size_of::<abi::GenCell>() / 8 + 1;
 pub(super) struct GenRt {
     held: RefCell<Option<Box<PgError>>>,
     seen: RefCell<Seen>,
+    /// A probe's (driver `mem::ahead`): a term error ended the union.
+    ended: Cell<bool>,
 }
 
 /// A recursive UNION's rows seen so far, by key image: each image's words once in `words` (every image `n` words, fixed by
@@ -168,6 +170,7 @@ impl Live for GenLive {
             let Ok(mut held) = self.rt.held.try_borrow_mut() else { return Err(bad("setop.recursive: its object re-armed inside its own call")) };
             held.take();
             self.held_word.clear();
+            self.rt.ended.set(false);
             *self.rt.seen.borrow_mut() = Seen::default();
         }
         Ok(())
@@ -195,7 +198,7 @@ impl Protocol for Gen {
 
 /// A fresh object: its cell (nothing held) and its state, both kept by the `Live` to the execution's end.
 fn lay() -> (Box<[u64]>, Box<GenRt>) {
-    let rt = Box::new(GenRt { held: RefCell::new(None), seen: RefCell::new(Seen::default()) }); // alloc: Exec
+    let rt = Box::new(GenRt { held: RefCell::new(None), seen: RefCell::new(Seen::default()), ended: Cell::new(false) }); // alloc: Exec
     let cell = super::raw::lay_cell(&*rt as *const GenRt as u64);
     (cell, rt)
 }
@@ -228,6 +231,10 @@ pub(super) fn op(rt: &GenRt, held_word: &super::raw::HeldWord, code: u64, img: O
         abi::OP_GEN_HOLD => match gravity_fn::take_error() {
             // no error stashed (a parked unwind resumes past the program): nothing kept, the IR raises at once
             None => ERROR,
+            Some(e) if holdable(&e) && gravity_driver::mem::ahead::cut() => {
+                rt.ended.set(true);
+                0
+            }
             Some(e) if holdable(&e) => {
                 *held = Some(e);
                 held_word.set(1);
@@ -246,6 +253,10 @@ pub(super) fn op(rt: &GenRt, held_word: &super::raw::HeldWord, code: u64, img: O
         // then CHECK_FOR_INTERRUPTS
         // a run read ahead of its reader met its memory bound (driver `mem::ahead`): the union ends here, whatever took the
         // refused draw's place (the caller gives the cursor's refusal for this error)
+        abi::OP_GEN_CHECK if rt.ended.get() => {
+            gravity_driver::mem::ahead::end_next();
+            0
+        }
         abi::OP_GEN_CHECK if gravity_driver::mem::ahead::met() => fail(outgrown()),
         abi::OP_GEN_CHECK => match crate::runner::check_after_teardown() {
             Ok(()) => 0,

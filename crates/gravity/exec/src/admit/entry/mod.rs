@@ -259,8 +259,7 @@ pub struct QueryDesc {
     ahead_how: Option<Ahead>,
     /// The refusal `ahead` stands in for: the cursor's again when a run meets the bound on what it may read ahead.
     ahead_of: Option<Box<types_error::PgError>>,
-    /// What `ahead` runs before its reader asks may raise: such an error is the refusal's too (`ahead_of`), as PostgreSQL's
-    /// reader may never come to that row.
+    /// What `ahead` runs before its reader asks may raise, at a row PostgreSQL's reader may never come to (`reached`).
     ahead_raises: bool,
     /// What `ahead`'s runs hold past the grant, under one bound (driver `mem::ahead`).
     ahead_run: Option<std::sync::Arc<gravity_driver::mem::ahead::Run>>,
@@ -1865,6 +1864,7 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
     let mut again = None;
     let mut counted = None;
     let mut zoned = None;
+    let mut probe = None;
     let mut r = with_desc(h, |qd| run_ahead(qd, count).and_then(|()| session_moved(qd)).and_then(|()| match qd.state {
         State::Serving if counted_partial(qd, count) && whole_serve(qd) => release_for_counted(qd).map(|eflags| counted = Some(eflags)),
         State::Serving if zone_runs(qd, count) => release_for_zone(qd).map(|eflags| zoned = Some(eflags)),
@@ -1878,8 +1878,19 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
                 gravity_driver::mem::ahead::Scope::enter(run)
             });
             let r = run::executor_run(qd, direction, count, dest).or_else(|e| {
-                if let Some(refusal) = qd.ahead_of.take_if(|_| crate::ops::setop::generation::outgrew(&e) || qd.ahead_raises && crate::ops::setop::generation::holdable(&e)) {
+                if let Some(refusal) = qd.ahead_of.take_if(|_| crate::ops::setop::generation::outgrew(&e)) {
                     return Err(refusal);
+                }
+                // an error of a row read ahead: a reader of every row comes to it, one that stops may not (`reached`)
+                if qd.ahead_raises && count > 0 && crate::ops::setop::generation::holdable(&e) {
+                    let Some(refusal) = qd.ahead_of.take() else { return Err(e) };
+                    let want = qd.total_processed.saturating_add(count);
+                    if !pl.kept() {
+                        return Err(refusal);
+                    }
+                    let eflags = release_for_counted(qd)?;
+                    probe = Some((eflags, want, e, refusal));
+                    return Ok(());
                 }
                 if !pl.kept() {
                     return Err(e);
@@ -1919,8 +1930,35 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
     if let (Ok(()), Some(eflags)) = (&r, zoned) {
         return zone_restart(h, eflags, direction, count, dest);
     }
+    if let (Ok(()), Some((eflags, want, e, refusal))) = (&r, probe) {
+        return Err(reached(h, eflags, want, e, refusal));
+    }
     let Some((eflags, first)) = again else { return r };
     rerun_in_plan_order(h, direction, count, dest, eflags, first)
+}
+
+/// Error `e` met ahead of a reader that asked for `want` rows in all: `e` where PostgreSQL's reader comes to it, else the
+/// cursor's refusal. The statement runs again with the union that raised ending at that error (driver `mem::ahead`
+/// `Run::probe`), into no receiver: PostgreSQL's executor does the same up to the error, so if it returned `want` rows
+/// before it, so does this run; fewer mean the reader comes to the error.
+#[cold]
+#[inline(never)]
+fn reached(h: QueryDescHandle, eflags: i32, want: u64, e: Box<types_error::PgError>, refusal: Box<types_error::PgError>) -> Box<types_error::PgError> {
+    let ran = executor_start(h, eflags).and_then(|()| {
+        let _nested = Nesting::enter(nested_now());
+        with_desc(h, |qd| {
+            let run = gravity_driver::mem::ahead::Run::probe(AHEAD_BYTES.max(crate::inputs::hash_mem::work_mem_bytes()));
+            let _bound = gravity_driver::mem::ahead::Scope::enter(&run);
+            run::executor_run(qd, ScanDirection::ForwardScanDirection, want, &mut DestReceiver::DoNothing)?;
+            Ok(run.was_cut() && qd.serve.as_ref().is_some_and(|s| s.es_processed < want))
+        })
+    });
+    match ran {
+        Ok(true) => e,
+        // a cancel, a timeout, a resource error: the statement's own
+        Err(x) if !crate::ops::setop::generation::holdable(&x) && crate::runner::refusal_of(&x).is_none() => x,
+        _ => Box::new((*refusal).with_detail(format!("A row read ahead of the cursor raised: {}", e.message()))), // alloc: Cold
+    }
 }
 
 /// `run_entry`'s errorhold re-run in plan order. D3620: out of line, so `run_entry`'s frame (on every nested statement's stack

@@ -147,3 +147,15 @@ equal-sort-key groups on both sides before diffing):
   after tie-group normalization on that key; a query that does not project
   it (groups unrecoverable from the output) is compared by row count within
   the boundary tie group.
+
+## Rule 4: a statement with no ORDER BY has no row order
+
+The order of rows is not set by the query, so it is no surface at all: neither the order of the result, nor which rows a
+bare LIMIT, a cursor's `FETCH n` or an Execute's max_rows takes. A gate over such a statement compares the whole set as
+a multiset, and under a LIMIT the row count and each row's membership in the set without the LIMIT.
+
+Where this differs from the rules above: there the query names an order and only rows equal under it may move.
+
+Seen in the OzmaDB view census (cursor against PostgreSQL 19, 2026-12-24): of the 1348 views 23 return other rows or
+another order. In 7 the rows of an equal-key group are in another order, in 11 a LIMIT cuts such a group at another row,
+and 5 have no ORDER BY.
