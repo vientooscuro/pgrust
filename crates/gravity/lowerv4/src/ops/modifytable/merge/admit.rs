@@ -99,7 +99,9 @@ pub(crate) fn admit(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, m: &MergeDesc<
     // raise or call: a concurrent delete's fall-through runs them), each over the target's junk ctid; DO NOTHING alone
     // over quiet quals (D3470: nm.rs `idle`) plans no outer join for them (transform_MERGE_to_join) and lowers no arm
     let nm = !crate::ops::modifytable::merge::nm::idle(gx, m);
-    let left = |o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, .. } | JoinDesc::Merge { jointype: JoinType::JOIN_LEFT, .. }));
+    // a join of the source alone below or above the target's: its unmatched rows are source rows, matched or not as any other
+    let foreign = |o: &Op<'_>| crate::ops::modifytable::update_built::foreign_probe(gx, k, w, o);
+    let left = |o: &Op<'_>| !foreign(o) && matches!(o, Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, .. } | JoinDesc::Merge { jointype: JoinType::JOIN_LEFT, .. }));
     let full = |o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_FULL, .. }));
     // RIGHT-MERGE (merge#468 group): the planner's commuted form, the target RIGHT JOIN the source as a merge join
     // (the target's Sort the outer, the nullable side; every row of the source, the inner, comes out, an unmatched one by
@@ -109,6 +111,7 @@ pub(crate) fn admit(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, m: &MergeDesc<
     for o in p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))) {
         match o {
             Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER, .. }) => {}
+            o if foreign(o) => {}
             // W6: the planner's source LEFT JOIN target of a NOT MATCHED [BY TARGET] action (the target the nullable side)
             Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, .. }) if nm || bs => {}
             Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI, .. }) => shape(node, NOT_MATCHED),
@@ -140,7 +143,7 @@ pub(crate) fn admit(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, m: &MergeDesc<
     // A4-MATEND (D2371; hashjoin/drain/lower.rs `merge_drained_target`): written in a spooled drain whose probe scans the
     // target's own heap, the rows are the Drain op's (the probe's joined rows, then the drained source rows); a view
     // target's too (`a2a_write`: its INSTEAD OF row triggers, no position)
-    let drained = gx.merge_drained_target(k).is_some() || view && gx.a2a_write(k).is_some() || gx.merge_drained_arms(k).is_some() || gx.hashed_union_build(k).is_some(); // writesubplan (merge#368 group): or the drained arms'
+    let drained = gx.merge_drained_target(k).is_some() || view && gx.a2a_write(k).is_some() || gx.merge_drained_arms(k).is_some() || gx.hashed_union_build(k).is_some() || gx.right_built(k).is_some(); // writesubplan (merge#368 group): or the drained arms'
     // D1933 hashed COPY: the ops before a COPY-marked subquery row's entry (`copy_entry`) are the subquery's own;
     // the recheck enters there with the stored row (copy_row.rs) and never runs them, as EvalPlanQual hands the
     // SubqueryScan its stored row, so they need no recheck form of their own. Not past a merge join: its row reads the
@@ -155,7 +158,7 @@ pub(crate) fn admit(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, m: &MergeDesc<
     // D3477: or a WHEN MATCHED-only MERGE's flattened UNION ALL source settled, its Union op first, probing the hashed
     // target (update_built.rs `copied_settled`; merge/settled.rs its recheck)
     let settled = crate::ops::modifytable::update_built::copied_settled(gx, k, w).is_some();
-    let chain = p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).enumerate().all(|(i, o)| i == 0 && (union.is_some() || settled) || source(i, o) || i < entry && subquery_own(o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_)) || crate::rerun::epq::marks::write_joins(o) || (nm || bs) && left(o) || nm && !bs && right(o) || nm && bs && full(o) || w.targets.len() > 1 && crate::graph::is_arm(o) || drained && matches!(o, Op::Join(JoinDesc::Drain { .. })) || action_sub(o, w) || crate::rerun::epq::marks::join_qual_sub(o)); // W6-MERGE-ROUTE-MATCHED: an arm (merge/route.rs); D1112: an action's lazy SubPlan
+    let chain = p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).enumerate().all(|(i, o)| i == 0 && (union.is_some() || settled) || source(i, o) || i < entry && subquery_own(o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_)) || crate::rerun::epq::marks::write_joins(o) || foreign(o) || (nm || bs) && left(o) || nm && !bs && right(o) || nm && bs && full(o) || w.targets.len() > 1 && crate::graph::is_arm(o) || drained && matches!(o, Op::Join(JoinDesc::Drain { .. })) || action_sub(o, w) || crate::rerun::epq::marks::join_qual_sub(o)); // W6-MERGE-ROUTE-MATCHED: an arm (merge/route.rs); D1112: an action's lazy SubPlan
     // a view target's rows are any chain's: no ctid, lock or recheck (write/merge_view.rs); D1933: or a nested loop's rows
     let routed = w.route.as_ref().and_then(|_| crate::ops::modifytable::merge::nm::routed_target(gx, k)); // V4R-498
     let (chain, built) = crate::ops::modifytable::nest_write::merge(gx, k, w, m, node).map_or_else(|| (chain, if !own && chain && !view { routed.or_else(|| union.as_ref().map(|f| f[0])).or_else(|| built_target(gx, k, w)) } else { None }), |b| (true, b));
@@ -273,7 +276,7 @@ pub(crate) fn built_target(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Opti
     // entering it or a group that de-duplicates them (rowop_epq.rs `built_held`: its recheck in the IR)
     let j = ps[k].ops.iter().position(|o| matches!(o, Op::Write(_)));
     let held = || j.and_then(|j| crate::ops::modifytable::rowop_epq::built_held(gx, k, j, w)).is_some_and(|(_, f)| f.build.0 == q);
-    (target.next().is_none() && (reference(k) || copied || settled || one || fed && merged || grouped || reference_union(gx, k, w) || w.merge.is_none() && crate::ops::hashjoin::drain::lower::outer_fed(gx, k, w).is_some() || held())).then_some(q)
+    (target.next().is_none() && (reference(k) || copied || settled || one || fed && merged || grouped || reference_union(gx, k, w) || w.merge.as_ref().is_none_or(crate::ops::modifytable::merge::nm::source_kept) && crate::ops::hashjoin::drain::lower::outer_fed(gx, k, w).is_some() || held())).then_some(q)
 }
 
 /// D3403 REFUNION (D3379 isolation umbrella): emit `k` reads a settled union first (its Union op, unpruned) whose every

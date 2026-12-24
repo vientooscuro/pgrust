@@ -179,7 +179,7 @@ pub(crate) fn union_targets<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) ->
         // (a MERGE whose source is a breaker's rows, a sorted DISTINCT ON's, or an UPDATE's or DELETE's that reads a RIGHT
         // drain, probes the hashed union with them)
         // (a settled union of the source's own relations heads it too)
-        (None, Source::Breaker { .. }) if reads(k) && (w.merge.is_some() || crate::rerun::union_arms::target_feeds(gx, k, w).is_some()) || !reads(k) && !copied() && (if w.merge.is_some() { hashed_union(gx, k).is_none() } else { !drained(gx, k) || joined_union(gx, k, w).is_none() }) => k,
+        (None, Source::Breaker { .. }) if reads(k) && crate::rerun::union_arms::target_feeds(gx, k, w).is_some() || !reads(k) && !copied() && (w.merge.is_none() || hashed_union(gx, k).is_none()) && (!drained(gx, k) || joined_union(gx, k, w).is_none()) => k,
         _ => hashed_union(gx, k).or_else(|| joined_union(gx, k, w))?,
     };
     crate::rerun::union_arms::target_feeds(gx, k, w)
@@ -196,7 +196,12 @@ pub(crate) fn union_targets<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) ->
 /// newest version, merge/lower.rs `rel`) and then the build (marks.rs: a producer whose every slot a rerun producer makes).
 fn hashed_union(gx: &Gx<'_, '_>, k: usize) -> Option<usize> {
     let ps = gx.pipelines();
-    let pre = || ps[k].ops.iter().take_while(|o| !matches!(o, Op::Write(_)));
+    let merges = ps[k].ops.iter().find_map(|o| if let Op::Write(w) = o { Some(w).filter(|w| w.merge.is_some()) } else { None });
+    // a MERGE's source may join its own relations first: by hash probes (update_built.rs `foreign_probe`), or in a drain its
+    // pipeline reads (hashjoin/drain/lower.rs `outer_fed`)
+    let own = |o: &Op<'_>| merges.is_some_and(|w| crate::ops::modifytable::update_built::foreign_probe(gx, k, w, o));
+    let fed = usize::from(drained(gx, k) && merges.is_some_and(|w| crate::ops::hashjoin::drain::lower::outer_fed(gx, k, w).is_some()));
+    let pre = || ps[k].ops.iter().take_while(|o| !matches!(o, Op::Write(_))).skip(fed).filter(|o| !own(o));
     if pre().any(|o| matches!(o, Op::Join(JoinDesc::Nest { .. } | JoinDesc::Merge { .. } | JoinDesc::Drain { .. }))) {
         return None;
     }
@@ -223,7 +228,7 @@ fn drained(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// (marks.rs `write_joins`), one INNER probe's build the one over the result relations' union, or it reads a RIGHT or
 /// RIGHT ANTI drain first, that probe past it or in its build (hashjoin/drain/lower.rs `right_built`: `UPDATE p .. FROM a LEFT JOIN x .. WHERE a.k = p.k`, `p` partitioned).
 fn joined_union(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Option<usize> {
-    if w.merge.is_some() || w.targets.len() < 2 {
+    if w.merge.as_ref().is_some_and(|m| !crate::ops::modifytable::merge::nm::matched_only(m)) || w.targets.len() < 2 {
         return None;
     }
     let ps = gx.pipelines();
@@ -231,7 +236,7 @@ fn joined_union(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Option<usize> {
     let fed = drained(gx, k);
     let headed = ps[k].ops.first().is_some_and(|o| crate::graph::step_kind(o) == KindId::SrcAppend && !crate::graph::is_arm(o));
     let plain = |o: &Op<'_>| crate::ops::modifytable::update_built::left_built(gx, k, w, o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Join(JoinDesc::Probe { .. })) && (!matches!(o, Op::Join(_)) || crate::rerun::epq::marks::write_joins(o));
-    let under = if fed { crate::ops::hashjoin::drain::lower::outer_fed(gx, k, w).filter(|_| gx.drains_placed()) } else { None };
+    let under = if fed { crate::ops::hashjoin::drain::lower::outer_fed(gx, k, w).filter(|_| w.merge.is_some() || gx.drains_placed()) } else { None };
     if headed && !crate::ops::modifytable::merge::admit::reference_union(gx, k, w) {
         return None;
     }

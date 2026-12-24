@@ -157,7 +157,8 @@ impl<'g> Gx<'g, '_> {
         // lent SubPlan (graph.rs `lazy_nested_sub` that only the write's actions read, the plan fact `action_only`; merge
         // admit's `action_sub`, D1112): it runs per drained row as the write's action reads it, and a recheck reruns it over
         // the newest target row (rerun/epq/marks.rs `act_ctes`)
-        let tail = |o: &Op<'_>| quiet(o) || crate::graph::lazy_nested_sub(o).is_some_and(|id| w.action_only(id));
+        // or a join of the source alone past the drain (update_built.rs `foreign_probe`)
+        let tail = |o: &Op<'_>| quiet(o) || crate::ops::modifytable::update_built::foreign_probe(self, d, w, o) || crate::graph::lazy_nested_sub(o).is_some_and(|id| w.action_only(id));
         if !plain || jd > wj || !ops[jd + 1..wj].iter().all(tail) || ops.iter().any(|o| matches!(o, Op::Lock(_))) || w.mark_descs.iter().any(|m| m.lock != LockKind::None) {
             return None;
         }
@@ -335,7 +336,7 @@ impl<'g> Gx<'g, '_> {
         })?;
         let plain = w.cmd == Cmd::Merge && w.merge.is_some() && w.targets.len() > 1 && w.targets.iter().all(|t| t.kind == TargetKind::Heap) && w.on_conflict.is_none() && w.tableoid_col > 0;
         let quiet = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_));
-        if !plain || jd > wj || !ops[jd + 1..wj].iter().all(quiet) || ops.iter().any(|o| matches!(o, Op::Lock(_))) || w.mark_descs.iter().any(|m| m.lock != LockKind::None) {
+        if !plain || jd > wj || !ops[jd + 1..wj].iter().all(|o| quiet(o) || crate::ops::modifytable::update_built::foreign_probe(self, d, w, o)) || ops.iter().any(|o| matches!(o, Op::Lock(_))) || w.mark_descs.iter().any(|m| m.lock != LockKind::None) {
             return None;
         }
         let last = self.life_of(d, m)?.0 as usize;
@@ -499,16 +500,33 @@ impl<'g> Gx<'g, '_> {
     pub(crate) fn right_built(&self, d: usize) -> Option<usize> {
         let ops = &self.pipelines()[d].ops;
         let (j, w) = ops.iter().enumerate().find_map(|(j, o)| if let Op::Write(w) = o { Some((j, w)) } else { None })?;
-        let plain = matches!(w.cmd, Cmd::Update | Cmd::Delete) && w.merge.is_none() && w.on_conflict.is_none() && w.targets.iter().all(|t| t.kind == TargetKind::Heap);
+        // (a MERGE with no BY SOURCE action too, its unmatched source rows past a LEFT probe of the target: a target row two
+        // source rows reach raises, whichever comes first)
+        let merge = w.merge.as_ref().is_some_and(crate::ops::modifytable::merge::nm::source_kept);
+        let plain = (matches!(w.cmd, Cmd::Update | Cmd::Delete) && w.merge.is_none() || merge) && w.on_conflict.is_none() && w.targets.iter().all(|t| t.kind == TargetKind::Heap);
         let free = w.mark_descs.iter().all(|m| m.lock == LockKind::None) && !ops.iter().any(|o| matches!(o, Op::Lock(_)));
-        let tail = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER, catalog: false, marks: false, .. }));
-        let served = plain && free && !self.cte_write(d) && ops[..j].iter().skip(1).all(tail) && outer_fed(self, d, w).is_some() && self.drains_placed();
+        let joins = |o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Probe { jointype, catalog: false, marks: false, .. }) if *jointype == JoinType::JOIN_INNER || merge && *jointype == JoinType::JOIN_LEFT);
+        let tail = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_)) || joins(o);
+        let served = plain && free && !self.cte_write(d) && ops[..j].iter().skip(1).all(tail) && outer_fed(self, d, w).is_some() && (merge || self.drains_placed());
         if !served {
             return None;
         }
         // a partitioned or inherited target: the build over its relations' union (merge/route.rs `joined_union`)
         let built = if w.targets.len() == 1 { crate::ops::modifytable::merge::admit::built_target(self, d, w).is_some() } else { crate::ops::modifytable::merge::route::union_targets(self, d, w).is_some() };
         built.then_some(j)
+    }
+
+    /// Pipeline `q` is the statement's own UPDATE, DELETE or MERGE of heap relations, and every drain of the statement runs in a
+    /// pipeline that feeds it (a Hash Right Join under the Hash the target probes): each ran whole before `q` reads a row,
+    /// as PostgreSQL builds that Hash first. Only the order inside the hash is the drain's, which an UPDATE or DELETE reads
+    /// (`first_row_writes`); a MERGE raises at a target row's second source row.
+    pub(crate) fn fed_root(&self, q: usize) -> bool {
+        let ps = self.pipelines();
+        let drains = |p: usize| ps[p].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Drain { .. })));
+        let Some(w) = ps[q].ops.iter().find_map(|o| if let Op::Write(w) = o { Some(w) } else { None }) else { return false };
+        let plain = matches!(w.cmd, Cmd::Update | Cmd::Delete | Cmd::Merge) && w.on_conflict.is_none() && w.targets.iter().all(|t| t.kind == TargetKind::Heap) && w.mark_descs.iter().all(|m| m.lock == LockKind::None);
+        let alone = !drains(q) && !(0..ps.len()).any(|k| self.cte_write(k)) && !ps.inners().iter().any(|(_, p)| p.ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Drain { .. }))));
+        q == self.graph.root as usize && plain && alone && (0..ps.len()).any(drains) && (0..ps.len()).filter(|&d| drains(d)).all(|d| crate::frame::px::feeds(self, q, d)) && (w.cmd == Cmd::Merge || self.drains_placed())
     }
 
     /// Drain `d`'s UPDATE / DELETE writes a target row from the first of several rows that reach it: a target past the drain
@@ -520,7 +538,7 @@ impl<'g> Gx<'g, '_> {
             let once = || self.life_of(d, m).map(|l| l.0 as usize).is_some_and(|k| self.drained_arms(k).is_none() && right_once(self, k));
             jt == JoinType::JOIN_RIGHT && !once() || self.pipelines()[b].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Probe { unique: false, .. })))
         };
-        self.right_built(d).is_some() || self.drained_build_target(d).or_else(|| self.hashed_union_build(d)).is_some_and(repeats)
+        self.fed_root(d) || self.right_built(d).is_some() || self.drained_build_target(d).or_else(|| self.hashed_union_build(d)).is_some_and(repeats)
     }
 
     /// Row A2a (W2-DRAIN-A2-NOPARTIAL design r3 (1), review r1 F2): the op index of drain `d`'s write when it is an INSTEAD

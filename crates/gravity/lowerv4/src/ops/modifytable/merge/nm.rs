@@ -278,6 +278,16 @@ pub(crate) fn junk(b: &mut FunctionBuilder<'_>, env: &mut Env, at: &RowVals, (co
     Some((d, b.int_bin(IntBinOp::Xor, null, t)))
 }
 
+/// No action is WHEN NOT MATCHED BY SOURCE: every row at the write is a source row, joined to a target or to none.
+pub(crate) fn source_kept(m: &MergeDesc<'_>) -> bool {
+    m.actions.iter().all(|a| a.kind != MergeMatchKind::MERGE_WHEN_NOT_MATCHED_BY_SOURCE)
+}
+
+/// Every action a WHEN MATCHED one: the planner joins the target INNER, and no source row without one reaches the write.
+pub(crate) fn matched_only(m: &MergeDesc<'_>) -> bool {
+    m.actions.iter().all(|a| a.kind == MergeMatchKind::MERGE_WHEN_MATCHED)
+}
+
 /// V4R-498 (write.route's MERGE form): every action DO NOTHING or a NOT MATCHED [BY TARGET] INSERT, which PostgreSQL
 /// routes through the root (ExecInitMerge: INSERT actions use the root's layout and its tuple routing).
 pub(crate) fn insert_only(m: &MergeDesc<'_>) -> bool {

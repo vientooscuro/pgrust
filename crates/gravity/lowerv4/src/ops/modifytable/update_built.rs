@@ -465,11 +465,22 @@ pub(crate) fn sorted_outer<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) -> 
 /// which the stored source row matches again. PostgreSQL plans the count as a SubPlan per row and evaluates it again over
 /// the refetched source row in its recheck: the same count.
 pub(crate) fn left_built(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, o: &Op<'_>) -> bool {
+    matches!(o, Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, .. } | JoinDesc::Merge { jointype: JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_SEMI, .. })) && foreign_probe(gx, k, w, o)
+}
+
+/// Op `o` of pipeline `k` is a hash probe of a build, or a merge join's sorted inner, no scan of a result relation of write `w` feeds: a join of the write's
+/// source alone, whose unmatched rows are no target's.
+pub(crate) fn foreign_probe(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, o: &Op<'_>) -> bool {
     fn deep(p: &gravity_decompose::PipelineNode<'_>, f: &dyn Fn(&Source<'_>) -> bool) -> bool {
         crate::stack_check(); // D3832
         f(&p.source) || p.ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Nest { inner, .. }) if deep(inner, f)))
     }
-    let Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_LEFT, slot, .. }) = o else { return false };
+    let slot = match o {
+        Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_SEMI, slot, catalog: false, .. }) => slot,
+        // or a merge join's sorted inner, no row of it the recheck's for an unmatched one (its mark's ctid NULL)
+        Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_SEMI, slot, .. }) => slot,
+        _ => return false,
+    };
     let ps = gx.pipelines();
     let Some(b) = gx.life_of(k, *slot).map(|l| usize::from(l.0)).filter(|&b| b < ps.len()) else { return false };
     let written = |s: &Source<'_>| matches!(s, Source::Range { scanrelid, .. } | Source::Index { scanrelid, .. } | Source::Bitmap { scanrelid, .. } | Source::Tid { scanrelid, .. } if u32::from(*scanrelid) == w.rti || w.targets.iter().any(|t| t.rti == u32::from(*scanrelid)));

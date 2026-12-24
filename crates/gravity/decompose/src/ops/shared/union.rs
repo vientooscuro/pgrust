@@ -60,7 +60,7 @@ fn streamed_write(op: &Op<'_>) -> bool {
 /// The arms are plain scans of a source's relations below a write of several others: `c` joins the write's own rows to
 /// them, so an arm is no target's rows and the union settles (lowerv4 merge/route.rs `joined_union`).
 fn foreign_arms(c: &Open<'_>, arms: &[Open<'_>]) -> bool {
-    let Some(w) = c.ops.iter().find_map(|op| if let Op::Write(w) = op { Some(w).filter(|_| streamed_write(op) && w.merge.is_none()) } else { None }) else { return false };
+    let Some(w) = c.ops.iter().find_map(|op| if let Op::Write(w) = op { Some(w).filter(|_| streamed_write(op)) } else { None }) else { return false };
     arms.iter().all(|a| {
         let rti = match &a.source {
             Source::Range { scanrelid, .. } | Source::Index { scanrelid, .. } | Source::Bitmap { scanrelid, .. } => u32::from(*scanrelid),
