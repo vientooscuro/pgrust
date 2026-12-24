@@ -56,10 +56,11 @@ pub(super) const WATCHED: [i32; 18] = [
     TYPEOID,
     // A schema named, or whose USAGE was asked. What the search path resolves to is in the entry's key.
     NAMESPACEOID,
-    // From here to `DATABASEOID` a role read for a right. The user itself is in the key, a statement under row security
+    // This and the next: a role read for a right. The user itself is in the key, a statement under row security
     // is never published, and who may read a relation is asked at each start.
     AUTHMEMROLEMEM,
     AUTHOID,
+    // Not by row: the key names the database by its OID, which CREATE DATABASE may give again.
     DATABASEOID,
     // Not by row: an operator is found by name among all, families and classes are searched by type, and the planner
     // keeps answers of its own drawn from these (predtest's proofs, the operator lookup's memo).
@@ -79,7 +80,7 @@ pub(super) const WATCHED: [i32; 18] = [
     FOREIGNDATAWRAPPEROID,
 ];
 // The first of `WATCHED`: every CREATE and DROP of a table, a temporary one too, moves some of them.
-pub(super) const BY_ROW: usize = 6;
+pub(super) const BY_ROW: usize = 5;
 
 // Statistics make a plan good, not right: an ANALYZE that moves a relation's own row retires its plans, as PostgreSQL's
 // do, a new pg_statistic row alone does not.
@@ -1245,6 +1246,27 @@ impl Store {
         }
     }
 
+    // DROP DATABASE: no lookup finds the entries of `db` again.
+    fn forget_database(&self, db: Oid) {
+        for shard in &self.shards {
+            let mut gone = Vec::new();
+            {
+                let _home = home().enter();
+                let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+                shard.groups.retain(|_, group| {
+                    while let Some(i) = group.iter().position(|e| e.0.env.database == db) {
+                        let entry = group.swap_remove(i);
+                        self.let_go(&entry, group);
+                        gone.push(entry);
+                    }
+                    !group.is_empty()
+                });
+            }
+            // Freed outside the lock.
+            drop(gone);
+        }
+    }
+
     // Until the store fits its budget again: the entries no backend ever
     // copied go first, so a sweep of statements used once does not push out
     // the ones every new connection takes. Least recently used first in each.
@@ -1774,6 +1796,13 @@ fn snapshot(
         outlived: AtomicUsize::new(0),
         root,
     })
+}
+
+/// The database is dropped: its statements go.
+pub fn ForgetSharedDatabase(db: Oid) {
+    if let Some(store) = store() {
+        store.forget_database(db);
+    }
 }
 
 /// Publish a saved source with the bound plan `cplan` in its slot. `probe`
@@ -2655,6 +2684,10 @@ pub(super) mod test_support {
 
         pub(crate) fn len(&self) -> usize {
             self.0.len()
+        }
+
+        pub(crate) fn forget_database(&self, db: Oid) {
+            self.0.forget_database(db);
         }
 
         pub(crate) fn bytes(&self) -> usize {

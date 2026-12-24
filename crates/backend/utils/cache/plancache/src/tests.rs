@@ -2443,6 +2443,31 @@ fn entries_sessions_read_are_counted_and_never_evicted() {
     assert_eq!(store.memory().outlived, outlived);
 }
 
+/// DROP DATABASE takes that database's entries out of the store, one a session reads too, and no other's.
+#[test]
+fn a_dropped_database_takes_its_entries_along() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let outlived = store.memory().outlived;
+    let (h, plan, found) = published(&store, "SELECT shared dropped 1");
+    let (h2, plan2, _) = published(&store, "SELECT shared dropped 2");
+    let reader = adopt_saved(&found);
+    let (held, all) = (entry_bytes(&found[0]), store.bytes());
+    drop(found);
+    let db = init_small::globals::MyDatabaseId();
+    store.forget_database(db + 1);
+    assert_eq!((store.len(), store.bytes()), (2, all));
+    store.forget_database(db);
+    let m = store.memory();
+    assert_eq!((store.len(), m.stored, m.outlived - outlived), (0, 0, held));
+    DropCachedPlan(reader);
+    assert_eq!(store.memory().outlived, outlived);
+    for (h, plan) in [(h, plan), (h2, plan2)] {
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    }
+}
+
 /// A catalog change kills every entry while sessions read them: the next publication past the budget takes the dead ones out,
 /// whoever reads them, and keeps what it made. What the readers keep is counted as outlived.
 #[test]
@@ -2524,7 +2549,7 @@ fn entries_stand_by_what_was_read_of_a_catalog() {
     let stands = |sql: &str| !store.candidates(&open_probe(), sql, &[INT4OID]).is_empty();
     const OTHER: u32 = 0x5e00_7777;
     let new_rows = [(TYPEOID, OTHER, false), (TYPEOID, OTHER, true), (PROCOID, OTHER, true), (NAMESPACEOID, OTHER, true), (AUTHOID, OTHER, true),
-        (AUTHMEMROLEMEM, OTHER, true), (DATABASEOID, OTHER, true), (RELNAMENSP, OTHER, true), (STATRELATTINH, STATISTIC, true)];
+        (AUTHMEMROLEMEM, OTHER, true), (RELNAMENSP, OTHER, true), (STATRELATTINH, STATISTIC, true)];
     let by_row = publish(true);
     for (cache, hash, kept) in new_rows {
         change(cache, hash, kept);

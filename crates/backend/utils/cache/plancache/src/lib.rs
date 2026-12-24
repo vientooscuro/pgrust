@@ -36,7 +36,7 @@ mod unnamed;
 pub use ladder::{replannable, replannable_lock, replannable_write, GetAdmittedPlan};
 pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanLives, CachedPlanNotes, CachedPlanSharedSelect,
-    CachedPlanSlotBound, CachedPlanSlotGeneric, CachedPlanStands, InlinedBodyReadsSession, LinkSharedExpression,
+    CachedPlanSlotBound, CachedPlanSlotGeneric, CachedPlanStands, ForgetSharedDatabase, InlinedBodyReadsSession, LinkSharedExpression,
     LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedRowTypes, NoteInlinedSessionLiteral, NoteSharedStatement,
     KeptNote, PlanNote, PlanNotes, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan,
     ShareFunctionSource, SharedEvent,
@@ -2479,13 +2479,23 @@ pub fn KeepCachedPlanReads(h: CachedPlanSourceHandle, reads: gravity_deps::Deps)
     with_source(h, |src| (src.records, src.reads) = (true, Some(Box::new(reads))));
 }
 
-/// The statement was published or will not be: what was recorded for that goes.
+/// The statement was published or will not be: what was recorded for that goes. The handle may be stale.
 pub fn DropCachedPlanReads(h: CachedPlanSourceHandle) {
     with_cache(|pc| {
-        let src = source_mut(pc, h);
+        let Some(src) = shared::source_opt(pc, h) else { return };
         src.reads = None;
         if let Some(plan) = src.gplan {
             plan_mut(pc, plan).reads = None;
+        }
+    });
+}
+
+/// The source is offered to nobody from here on: nothing is recorded for it either. The handle may be stale.
+pub fn StopCachedPlanReads(h: CachedPlanSourceHandle) {
+    DropCachedPlanReads(h);
+    with_cache(|pc| {
+        if let Some(src) = shared::source_opt(pc, h) {
+            src.records = false;
         }
     });
 }
