@@ -183,6 +183,62 @@ pub fn pgstat_count_heap_delete(relid: Oid, relisshared: bool) {
     });
 }
 
+/// `f` over the relation's pending entry with the current transaction level open, C's rel->pgstat_info->trans: through the
+/// link the relcache entry keeps, the map asked only for a level's first row.
+pub(crate) fn with_open_level(
+    relid: Oid,
+    shared: bool,
+    link: &core::cell::Cell<(u64, *mut ())>,
+    f: impl FnOnce(&mut PgStat_TableStatus),
+) {
+    let (generation, counts) = link.get();
+    let linked = generation == pgstat_relation_link_gen() && !counts.is_null();
+    if linked {
+        // SAFETY: a link of the current generation points at the `counts` of a live PgStat_TableStatus and was made from
+        // that allocation's root (`pgstat_relation_link_counts`); nothing else borrows this backend's pending state here.
+        let t = unsafe {
+            &mut *counts
+                .cast::<u8>()
+                .sub(core::mem::offset_of!(PgStat_TableStatus, counts))
+                .cast::<PgStat_TableStatus>()
+        };
+        let level = xact_seams::get_current_transaction_nest_level::call();
+        if t.trans.last().is_some_and(|tr| tr.nest_level == level) {
+            return f(t);
+        }
+    }
+    pending::with_state(|st| {
+        ensure_tabstat_xact_level(st, relid, shared);
+        f(table_mut(st, relation_key(relid, shared)));
+    });
+    if !linked {
+        link.set((pgstat_relation_link_gen(), pgstat_relation_link_counts(relid, shared)));
+    }
+}
+
+/// `pgstat_count_heap_insert` over an open relation.
+pub fn pgstat_count_rows_inserted(rel: &types_rel::RelationData<'_>, n: PgStat_Counter) {
+    with_open_level(rel.rd_id, rel.rd_rel.relisshared, &rel.pgstat_link, |t| t.trans.last_mut().expect("opened").tuples_inserted += n);
+}
+
+/// `pgstat_count_heap_update` over an open relation.
+pub fn pgstat_count_row_updated(rel: &types_rel::RelationData<'_>, hot: bool, newpage: bool) {
+    debug_assert!(!(hot && newpage));
+    with_open_level(rel.rd_id, rel.rd_rel.relisshared, &rel.pgstat_link, |t| {
+        t.trans.last_mut().expect("opened").tuples_updated += 1;
+        if hot {
+            t.counts.tuples_hot_updated += 1;
+        } else if newpage {
+            t.counts.tuples_newpage_updated += 1;
+        }
+    });
+}
+
+/// `pgstat_count_heap_delete` over an open relation.
+pub fn pgstat_count_row_deleted(rel: &types_rel::RelationData<'_>) {
+    with_open_level(rel.rd_id, rel.rd_rel.relisshared, &rel.pgstat_link, |t| t.trans.last_mut().expect("opened").tuples_deleted += 1);
+}
+
 pub fn pgstat_count_truncate(relid: Oid, relisshared: bool) {
     pending::with_state(|st| {
         ensure_tabstat_xact_level(st, relid, relisshared);

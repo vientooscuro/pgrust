@@ -803,6 +803,12 @@ fn redo_n<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, j: usize, node: i32, sys: Shape
                 let qs = qual.iter().map(|q| ex.0.compile(px, q, None, n)).collect_in(m);
                 redo.push_in(Redo::Nest { node: n, quals: qs, left: *jt == JoinType::JOIN_LEFT });
             }
+            // or ANTI (nest_outer.rs): the newest version meets an empty inner, its columns NULL
+            Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_ANTI, params, .. }) if subs && params.is_nil() => {
+                let Some(cols) = crate::rerun::epq::ref_anti::cols(gx, k, i) else { crate::refuse!(node, Reason::Shape { why: sys }) };
+                nested = true;
+                redo.push_in(Redo::Anti(cols));
+            }
             // lockrows REFNEST (rerun/epq/ref_nest.rs): an INNER nest over the REFERENCE-marked relation's own scan, its row
             // refetched, the inner's redo up to its Memoize under the nest's parameters, then the join qual at the nest's node
             // D3560 REFNEST-LEFT: or a LEFT nest's (`Fetch::left`)

@@ -189,6 +189,25 @@ impl IndexMaint {
         &self.recheck
     }
 
+    /// The last heap column `insert` reads of a row, 0 with no index: every column for a predicate, an expression key or
+    /// the executor's own path.
+    pub fn last_column(&self, natts: usize) -> usize {
+        if self.generic.is_some() || self.slots.iter().any(|s| s.general.is_some()) {
+            return natts;
+        }
+        self.slots.iter().flat_map(|s| s.recipe.key_attnos[..s.recipe.nkeys].iter()).map(|&a| a.max(0) as usize).max().unwrap_or(0)
+    }
+
+    /// `insert` may wait for another transaction's row of the same key: a unique index or an exclusion constraint.
+    pub fn may_wait(&self) -> bool {
+        self.probes_heap() || self.slots.iter().any(|s| s.recipe.unique) || self.generic.as_ref().is_some_and(|g| g.state.infos.iter().any(|i| i.ii_Unique))
+    }
+
+    /// An exclusion constraint among the open indexes: `insert` scans it for a conflict and reads the heap rows it finds.
+    pub fn probes_heap(&self) -> bool {
+        self.slots.iter().any(|s| s.exclusion.is_some()) || self.generic.as_ref().is_some_and(|g| g.state.infos.iter().any(|i| i.ii_HasExclusion))
+    }
+
     /// `open` ran for this execution (C's `ri_IndexRelationDescs != NULL`).
     pub fn is_open(&self) -> bool {
         self.opened

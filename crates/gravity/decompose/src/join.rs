@@ -336,7 +336,7 @@ pub(crate) fn max_width(f: &dyn crate::catalog::Facts, t: u32) -> Option<u64> {
     Some(a8(8 + sub) + sub + 1)
 }
 
-/// The order PostgreSQL's table of `hj`'s build hands its rows on in, noted where an INSERT may show it (`order_shows`):
+/// The order PostgreSQL's table of `hj`'s build hands its rows on in, noted where a write may show it (`order_shows`):
 /// each clause's hash of its build side as ExecHashJoin reads it, and what sizes the table.
 fn drain_order<'p>(b: &mut Builder<'p, '_>, hj: &'p HashJoin<'p>, hash: &'p Hash<'p>) {
     let (Some(mcx), Some(input), true) = (b.alloc, hash.plan.lefttree.and_then(|n| n.as_plan()), order_shows(b.stmt)) else { return };
@@ -360,8 +360,9 @@ fn drain_order<'p>(b: &mut Builder<'p, '_>, hj: &'p HashJoin<'p>, hash: &'p Hash
     b.graph.drain_orders.push(crate::graph::DrainOrder { hash_node, keys, width, skew, charge: row_charge(b, input) }); // alloc: Cold
 }
 
-/// An INSERT of the statement reads its rows' order: ON CONFLICT stores the first of a key, a LIMIT below it the first
-/// rows (down the one-input nodes a subquery's LIMIT leaves between).
+/// A write of the statement may read its rows' order: ON CONFLICT stores the first of a key, a LIMIT below an INSERT the
+/// first rows (down the one-input nodes a subquery's LIMIT leaves between), an UPDATE or DELETE takes a target row's first
+/// source row.
 fn order_shows(stmt: &types_nodes::plannodes::PlannedStmt<'_>) -> bool {
     fn limited(mut n: Option<Node<'_>>) -> bool {
         while let Some(x) = n {
@@ -375,7 +376,12 @@ fn order_shows(stmt: &types_nodes::plannodes::PlannedStmt<'_>) -> bool {
         }
         false
     }
-    stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).filter_map(|n| n.as_modify_table()).any(|m| m.operation == types_nodes::nodes_enums::CmdType::CMD_INSERT && (m.onConflictAction != 0 || limited(m.plan.lefttree)))
+    use types_nodes::nodes_enums::CmdType;
+    stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).filter_map(|n| n.as_modify_table()).any(|m| match m.operation {
+        CmdType::CMD_INSERT => m.onConflictAction != 0 || limited(m.plan.lefttree),
+        CmdType::CMD_UPDATE | CmdType::CMD_DELETE => true,
+        _ => false,
+    })
 }
 
 /// The bytes ExecHashTableInsert charges a row of `input`: HJTUPLE_OVERHEAD, the minimal tuple's header and its columns,

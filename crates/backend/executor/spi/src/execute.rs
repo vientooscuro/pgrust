@@ -729,7 +729,7 @@ fn run_replanned(
             plancache::ReleaseCachedPlan(self.0);
         }
     }
-    let Some(new) = pquery::admitted_plan(psrc, params, crate::current_query_env(), cplan)? else { return Err(error) };
+    let Some(new) = pquery::admitted_plan(psrc, params, crate::current_query_env(), cplan, true)? else { return Err(error) };
     let new = Pin(new);
     let [stmt] = plancache::CachedPlanStmtList(new.0) else { return Err(error) };
     if execmain_seams::note_cplan_for_query_desc::is_installed() {

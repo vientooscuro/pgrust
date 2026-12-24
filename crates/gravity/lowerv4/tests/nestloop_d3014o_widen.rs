@@ -58,3 +58,61 @@ fn a_nest_ahead_of_an_outer_first_probe_is_marked() {
     assert!(sites.len() >= 3, "tpch-008 has its three nest inner index sites: {sites:?}");
     assert!(sites.iter().all(|s| s.1), "tpch-008's nest inner probes are worker probes: {sites:?}");
 }
+
+/// One worker probe as lowered: the program pipeline it names, that pipeline's `pass_of`, and the graph pipeline the two
+/// come from.
+#[derive(Debug, PartialEq)]
+struct Named {
+    index: u32,
+    pipeline: usize,
+    pass_of: Option<usize>,
+    graph: usize,
+}
+
+/// Every worker probe of `plan`'s lowering, each checked against the decomposed graph: the pipeline it names, or the one
+/// that is a pass of, comes from a graph pipeline with a nest over that index. `None` when the plan is refused.
+fn named(plan: &str, what: &str) -> Option<Vec<Named>> {
+    use gravity_decompose::{join::JoinDesc, Op, Source};
+    let l = common::lower_fixture(plan)?.ok()?;
+    let (ctx, arena) = (mcx::MemoryContext::new("probe names"), gravity_program::Arena::new(1 << 20));
+    let fx = gravity_decompose::corpus::load(ctx.mcx(), plan).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let g = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).ok()?;
+    let ps = &l.descs.pipelines;
+    // the program keeps the graph's order, each pass right after its pipeline
+    let of_graph: Vec<usize> = (0..ps.len()).filter(|&i| ps[i].pass_of().is_none()).collect();
+    assert_eq!(of_graph.len(), g.pipelines.len(), "{what}: one program pipeline a graph pipeline, passes apart");
+    let nests = |k: usize, index: u32| g.pipelines[k].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Nest { inner, .. }) if matches!(inner.source, Source::Index { indexid, .. } if indexid == index)));
+    let list = || (0..ps.len()).map(|i| format!("{i}: {:?} pass_of {:?} -> {:?}", ps[i].claims, ps[i].pass_of(), ps[i].ends_in)).collect::<Vec<_>>().join("\n  ");
+    Some(l.descs.sites.iter().filter(|d| d.worker_probe()).map(|d| {
+        let by: Vec<usize> = (0..ps.len()).filter(|&i| d.probed_by.may(i)).collect();
+        assert!(by.len() == 1 && !d.probed_by.may(ps.len()), "{what}: index {} names {by:?} of\n  {}", d.index, list());
+        let pass_of = ps[by[0]].pass_of();
+        let base = pass_of.unwrap_or(by[0]);
+        let graph = of_graph.iter().position(|&i| i == base).expect("a pass of a graph pipeline");
+        assert!(nests(graph, d.index), "{what}: index {} names pipeline {}, whose graph pipeline {graph} has no nest over it:\n  {}", d.index, by[0], list());
+        Named { index: d.index, pipeline: by[0], pass_of, graph }
+    }).collect())
+}
+
+/// The exec weighs a probe and captures its index image by the pipeline the site names: over every fixture it is the one
+/// that probes, passes added ahead of it (a spill pair of a build it reads) included. A pair never makes a nest again (its
+/// probe is followed by filters and projections alone, hashjoin spill/build.rs `ChainTail`).
+#[test]
+fn every_worker_probe_names_its_pipeline() {
+    let (mut sites, mut moved) = (0, Vec::new());
+    for e in std::fs::read_dir(common::plans_dir()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "plan")) {
+        let plan = std::fs::read_to_string(&e).unwrap();
+        if !plan.contains("NESTLOOP") {
+            continue;
+        }
+        let what = e.file_stem().unwrap().to_string_lossy().into_owned();
+        for n in named(&plan, &what).unwrap_or_default() {
+            sites += 1;
+            if n.pipeline != n.graph {
+                moved.push((what.clone(), n));
+            }
+        }
+    }
+    println!("{sites} worker probes, behind a pass: {moved:?}");
+    assert!(sites > 0 && !moved.is_empty(), "{sites} worker probes, {} behind a pass", moved.len());
+}

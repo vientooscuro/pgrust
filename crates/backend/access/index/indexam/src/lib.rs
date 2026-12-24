@@ -543,6 +543,15 @@ pub fn index_parkscan(scan: &mut IndexScanDescData<'_>) -> PgResult<()> {
     Ok(())
 }
 
+/// A btree walk over for now, its scan kept for the next `index_rescan` of the same statement: every pin it left goes (the
+/// leaf's, the heap page's), the descriptor, its relations and snapshot stay.
+pub fn index_unpinscan(scan: &mut IndexScanDescData<'_>) -> PgResult<()> {
+    if let Some(heapfetch) = scan.xs_heapfetch.as_mut() {
+        fetch::reset(heapfetch);
+    }
+    LWLockScoped(|| nbtree::btparkscan(scan))
+}
+
 /// Executor-skeleton re-arm: the per-execution slice of `index_beginscan`
 /// (relation checks, predicate lock, fresh relation aliases + heap fetch +
 /// snapshot). The caller must `index_rescan` before the next fetch.

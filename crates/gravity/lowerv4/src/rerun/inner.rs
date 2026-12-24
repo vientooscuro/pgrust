@@ -423,7 +423,7 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     // `nest_copy_scan` inner of a write ops/modifytable/nest_ref.rs `chain` admits (a Function Scan's or CTE Scan's COPY row)
     let o = &gx.pipelines()[k].ops[j];
     // D3705: or an UPDATE / DELETE whose target's scan is a later nest's inner (ops/modifytable/nest_write.rs `dml_form`)
-    let write = || gx.pipelines()[k].ops.iter().any(|x| matches!(x, Op::Write(w) if crate::ops::modifytable::nest_ref::chain(gx, k, w) || crate::ops::modifytable::nest_write::dml_form(gx, k, w).is_some()));
+    let write = || gx.pipelines()[k].ops.iter().any(|x| matches!(x, Op::Write(w) if crate::ops::modifytable::nest_ref::chain(gx, k, w) || crate::ops::modifytable::nest_write::dml_form(gx, k, w).is_some() || crate::ops::modifytable::update_built::nest_chain(gx, k, w)));
     let scan = crate::rerun::epq::marks::nest_copy_scan(o) && k < gx.pipelines().len() && write();
     // D3592: or a producer's INNER / LEFT nest whose inner enters a COPY-marked Subquery Scan's row past its own source
     // (rerun/epq/ref_copy.rs `inner_of`: Odoo's last-progress subquery, a LIMIT over a Sort below the entry), which a

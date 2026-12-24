@@ -43,6 +43,20 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 static VIS_CALLS: AtomicUsize = AtomicUsize::new(0);
 static INIT: Once = Once::new();
 
+// The free space map of a test that asks for one: the lowest block with room answers.
+static FAKE_FSM: Mutex<Option<std::collections::BTreeMap<(Oid, BlockNumber), usize>>> = Mutex::new(None);
+
+fn fake_fsm(oid: Oid, record: Option<(BlockNumber, usize)>, need: usize) -> BlockNumber {
+    let mut g = FAKE_FSM.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = g.as_mut() else { return InvalidBlockNumber };
+    if let Some((blk, avail)) = record {
+        map.insert((oid, blk), avail);
+    }
+    map.iter()
+        .find(|((o, _), avail)| *o == oid && **avail >= need)
+        .map_or(InvalidBlockNumber, |((_, blk), _)| *blk)
+}
+
 fn with_fake<R>(f: impl FnOnce(&mut Fake) -> R) -> R {
     let mut g = FAKE.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(|| Fake {
@@ -1352,11 +1366,14 @@ fn install_dml_seams() {
         predicate_seams::check_for_serializable_conflict_in::set(|_rel, _tid, _blk| Ok(()));
         predicate_seams::check_table_for_serializable_conflict_in::set(|_rel| Ok(()));
         predicate_seams::transfer_predicate_locks_to_heap_relation::set(|_rel| Ok(()));
-        freespace_seams::get_page_with_free_space::set(|_rel, _need| Ok(InvalidBlockNumber));
-        freespace_seams::record_and_get_page_with_free_space::set(|_rel, _old, _avail, _need| {
-            Ok(InvalidBlockNumber)
+        freespace_seams::get_page_with_free_space::set(|rel, need| Ok(fake_fsm(rel.rd_id, None, need)));
+        freespace_seams::record_and_get_page_with_free_space::set(|rel, old, avail, need| {
+            Ok(fake_fsm(rel.rd_id, Some((old, avail)), need))
         });
-        freespace_seams::record_page_with_free_space::set(|_rel, _blk, _avail| Ok(()));
+        freespace_seams::record_page_with_free_space::set(|rel, blk, avail| {
+            fake_fsm(rel.rd_id, Some((blk, avail)), BLCKSZ);
+            Ok(())
+        });
         miscinit_seams::is_bootstrap_processing_mode::set(|| false);
         catalog_seams::is_catalog_relation::set(|_rel| false);
         catalog_seams::is_toast_relation::set(|_rel| false);
@@ -4146,4 +4163,63 @@ fn bitmap_pagebatch_reads_resident_pages_directly() {
     assert_eq!(exact, 6);
     heap_endscan(scan).unwrap();
     quiesced();
+}
+
+// A row-placed batch puts every row where one heap_insert per row would, whatever the FSM answers between two pages, and
+// grows the heap by the same pages.
+fn single_and_batch_tids(len: impl Fn(usize) -> usize) -> (Vec<ItemPointerData>, Vec<ItemPointerData>, usize) {
+    install_dml_seams();
+    let _serial = serial();
+    let ctx = MemoryContext::new("t");
+    let mcx = ctx.mcx();
+    *FAKE_FSM.lock().unwrap() = Some(Default::default());
+    let tuple = |i: usize| {
+        let mut t = heaptuple::HeapTuple::alloc_zeroed(mcx, len(i)).unwrap();
+        t.image_mut()[..28].copy_from_slice(&tuple_image(0, 0, i as i32));
+        t
+    };
+    let (one, many) = (fresh_oid(), fresh_oid());
+    register_table(one, vec![]);
+    register_table(many, vec![]);
+    let (one_rel, many_rel) = (test_relation(mcx, one), test_relation(mcx, many));
+
+    let mut singles = Vec::new();
+    for i in 0..2000 {
+        let mut t = tuple(i);
+        dml::heap_insert(&one_rel, t.as_tuple_mut(), 7, 0, None).unwrap();
+        singles.push(t.t_self);
+    }
+    let mut bulk = hio::GetRowInsertState();
+    let mut batched = Vec::new();
+    for start in (0..2000).step_by(250) {
+        let mut rows: Vec<_> = (start..start + 250).map(tuple).collect();
+        dml::heap_multi_insert_tuples(&many_rel, &mut rows, 7, hio::HEAP_INSERT_ROW_PLACEMENT, Some(&mut bulk)).unwrap();
+        bulk.current_buf = None;
+        batched.extend(rows.iter().map(|t| t.t_self));
+    }
+    hio::RecordUnusedBulkPages(&many_rel, &mut bulk).unwrap();
+    drop(bulk);
+    *FAKE_FSM.lock().unwrap() = None;
+    let grown = with_fake(|f| f.tables[&many].len() - f.tables[&one].len());
+    quiesced();
+    (singles, batched, grown)
+}
+
+#[test]
+fn a_row_placed_batch_of_uneven_rows_lands_where_single_inserts_do() {
+    for step in [7919, 104_729, 31] {
+        let (singles, batched, grown) = single_and_batch_tids(|i| 40 + (i * step) % 1500);
+        assert_eq!(singles, batched);
+        assert_eq!(grown, 0, "no page is extended for nothing");
+    }
+}
+
+#[test]
+fn a_row_placed_batch_of_even_rows_grows_the_heap_as_single_inserts_do() {
+    // up to the toaster's threshold (a longer row goes in alone)
+    for size in [40, 100, 1100, 2030] {
+        let (singles, batched, grown) = single_and_batch_tids(|_| size);
+        assert_eq!(singles, batched);
+        assert_eq!(grown, 0);
+    }
 }

@@ -500,7 +500,7 @@ fn heap_insert_internal(
     inval::invalidate::CacheInvalidateHeapTuple(relation, heaptup, None)?;
 
     if relation.pgstat_enabled.get() {
-        pgstat::relation::pgstat_count_heap_insert(relation.rd_id, relation.rd_rel.relisshared, 1);
+        pgstat::relation::pgstat_count_rows_inserted(relation, 1);
     }
 
     let heaptup_self = heaptup.t_self;
@@ -554,6 +554,22 @@ fn heap_multi_insert_pages(
     npages
 }
 
+/// The new pages one `heap_insert` per row surely takes for `heaptuples[done..]` once no page has room for the first of
+/// them: a shorter row may still go to an older page the FSM knows, one as long or longer cannot. A batch that extends by
+/// no more grows the heap as those inserts do.
+fn row_placed_pages(heaptuples: &[HeapTupleData<'_>], done: usize, save_free_space: usize) -> i32 {
+    let room = ::types_core::BLCKSZ - ::types_storage::bufpage::SizeOfPageHeaderData - save_free_space;
+    let size = |t: &HeapTupleData<'_>| core::mem::size_of::<ItemIdData>() + ((t.t_len as usize + 7) & !7);
+    let first = size(&heaptuples[done]);
+    let (rows, bytes, widest) = heaptuples[done..]
+        .iter()
+        .map(size)
+        .filter(|&s| s >= first)
+        .fold((0usize, 0usize, 0usize), |(n, b, w), s| (n + 1, b + s, s.max(w)));
+    // an empty page takes a row past the fillfactor's room
+    rows.div_ceil((room / first).max(1)).max(bytes.div_ceil(room.max(widest))) as i32
+}
+
 #[cfg(test)]
 mod multi_insert_pages_tests {
     use super::*;
@@ -601,17 +617,12 @@ fn heap_multi_insert_internal<'mcx>(
     slots: &mut [&mut ::types_slot::SlotData<'mcx>],
     cid: CommandId,
     options: i32,
-    mut bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
+    bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
 ) -> PgResult<()> {
     use ::types_slot::SlotData;
 
     debug_assert!(options & crate::hio::HEAP_INSERT_NO_LOGICAL == 0);
-    let need_tuple_data = relation_is_logically_logged(relation);
-    let need_cids = relation_is_accessible_in_logical_decoding(relation);
     let xid = xact_seams::get_current_transaction_id::call()?;
-    let needwal = relation_needs_wal(relation);
-    let save_free_space =
-        relation.get_target_page_free_space(crate::hio::HEAP_DEFAULT_FILLFACTOR) as usize;
     let ntuples = slots.len();
 
     // std Vecs: droppy owners (contexts) and per-call scratch views — neither
@@ -720,6 +731,70 @@ fn heap_multi_insert_internal<'mcx>(
         }
     }
 
+    multi_insert_prepared(relation, &mut heaptuples, options, bistate)?;
+
+    for (slot, t) in slots.iter_mut().zip(&heaptuples) {
+        slot.base_mut().tts_tid = t.t_self;
+        if let Some(tuple) = match &mut **slot {
+            SlotData::Heap(h) => h.tuple.as_mut(),
+            SlotData::BufferHeap(b) => b.base.tuple.as_mut(),
+            _ => None,
+        } {
+            tuple.t_self = t.t_self;
+        }
+    }
+
+    drop(scratch_ctxs);
+    Ok(())
+}
+
+/// `tup` goes to `heap_insert` alone: its toast walk owns the image a page takes.
+pub fn needs_own_insert(relation: &RelationData<'_>, tup: &HeapTupleData<'_>) -> bool {
+    needs_toast(relation, tup)
+}
+
+/// `heap_multi_insert` over tuples the caller formed and keeps, none of them one `needs_own_insert` takes; each
+/// `t_self` receives its TID.
+pub fn heap_multi_insert_tuples(
+    relation: &RelationData<'_>,
+    tuples: &mut [heaptuple::HeapTuple<'_>],
+    cid: CommandId,
+    options: i32,
+    bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
+) -> PgResult<()> {
+    LWLockScoped(|| {
+        let xid = xact_seams::get_current_transaction_id::call()?;
+        let mut views: Vec<HeapTupleData<'_>> = Vec::with_capacity(tuples.len());
+        for t in tuples.iter_mut() {
+            debug_assert!(!needs_toast(relation, t));
+            heap_prepare_insert(relation, t, xid, cid, options)?;
+            // SAFETY: the image is the caller's tuple's, alive and unmoved for this call.
+            views.push(unsafe {
+                HeapTupleData::from_raw_parts(t.header_ptr().cast_mut(), t.t_len, t.t_self, t.t_tableOid)
+            });
+        }
+        multi_insert_prepared(relation, &mut views, options, bistate)?;
+        for (t, v) in tuples.iter_mut().zip(&views) {
+            t.t_self = v.t_self;
+        }
+        Ok(())
+    })
+}
+
+/// The insert loop of `heap_multi_insert` over stamped, toasted tuples.
+fn multi_insert_prepared(
+    relation: &RelationData<'_>,
+    heaptuples: &mut [HeapTupleData<'_>],
+    options: i32,
+    mut bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
+) -> PgResult<()> {
+    let need_tuple_data = relation_is_logically_logged(relation);
+    let need_cids = relation_is_accessible_in_logical_decoding(relation);
+    let needwal = relation_needs_wal(relation);
+    let save_free_space =
+        relation.get_target_page_free_space(crate::hio::HEAP_DEFAULT_FILLFACTOR) as usize;
+    let ntuples = heaptuples.len();
+
     predicate_seams::check_for_serializable_conflict_in::call(relation, None, InvalidBlockNumber)?;
 
     // C's PGAlignedBlock WAL scratch.
@@ -736,11 +811,16 @@ fn heap_multi_insert_internal<'mcx>(
         // heapam.c:2452: a pending cancel aborts the batch between pages.
         crate::check_for_interrupts()?;
 
-        if options & crate::hio::HEAP_INSERT_SINGLE_PAGE_EXTEND != 0 {
+        if options & crate::hio::HEAP_INSERT_ROW_PLACEMENT != 0 {
+            // counted only where the call may extend
+            let ahead = bistate.as_deref().is_some_and(|bi| bi.next_free != InvalidBlockNumber);
+            npages = if ahead { 1 } else { row_placed_pages(heaptuples, ndone, save_free_space) };
+            npages_used = 0;
+        } else if options & crate::hio::HEAP_INSERT_SINGLE_PAGE_EXTEND != 0 {
             npages = 1;
             npages_used = 0;
         } else if ndone == 0 || !starting_with_empty_page {
-            npages = heap_multi_insert_pages(&heaptuples, ndone, save_free_space);
+            npages = heap_multi_insert_pages(heaptuples, ndone, save_free_space);
             npages_used = 0;
         } else {
             npages_used += 1;
@@ -958,31 +1038,14 @@ fn heap_multi_insert_internal<'mcx>(
     predicate_seams::check_for_serializable_conflict_in::call(relation, None, InvalidBlockNumber)?;
 
     if catalog_seams::is_catalog_relation::call(relation) {
-        for t in &heaptuples {
+        for t in heaptuples.iter() {
             inval::invalidate::CacheInvalidateHeapTuple(relation, t, None)?;
         }
     }
 
-    for (slot, t) in slots.iter_mut().zip(&heaptuples) {
-        slot.base_mut().tts_tid = t.t_self;
-        if let Some(tuple) = match &mut **slot {
-            SlotData::Heap(h) => h.tuple.as_mut(),
-            SlotData::BufferHeap(b) => b.base.tuple.as_mut(),
-            _ => None,
-        } {
-            tuple.t_self = t.t_self;
-        }
-    }
-
     if relation.pgstat_enabled.get() {
-        pgstat::relation::pgstat_count_heap_insert(
-            relation.rd_id,
-            relation.rd_rel.relisshared,
-            ntuples as i64,
-        );
+        pgstat::relation::pgstat_count_rows_inserted(relation, ntuples as i64);
     }
-
-    drop(scratch_ctxs);
     Ok(())
 }
 
@@ -1905,7 +1968,7 @@ fn heap_delete_internal(
     }
 
     if relation.pgstat_enabled.get() {
-        pgstat::relation::pgstat_count_heap_delete(relation.rd_id, relation.rd_rel.relisshared);
+        pgstat::relation::pgstat_count_row_deleted(relation);
     }
     Ok(TM_Result::TM_Ok)
 }
@@ -2611,7 +2674,7 @@ fn heap_abort_speculative_internal(relation: &RelationData<'_>, tid: &ItemPointe
     inval::invalidate::CacheInvalidateHeapTuple(relation, &tp, None)?;
 
     if relation.pgstat_enabled.get() {
-        pgstat::relation::pgstat_count_heap_delete(relation.rd_id, relation.rd_rel.relisshared);
+        pgstat::relation::pgstat_count_row_deleted(relation);
     }
 
     pin.release();
@@ -3557,12 +3620,7 @@ fn heap_update_internal(
     }
 
     if relation.pgstat_enabled.get() {
-        pgstat::relation::pgstat_count_heap_update(
-            relation.rd_id,
-            relation.rd_rel.relisshared,
-            use_hot_update,
-            new_page_stat,
-        );
+        pgstat::relation::pgstat_count_row_updated(relation, use_hot_update, new_page_stat);
     }
 
     *update_indexes = if use_hot_update {

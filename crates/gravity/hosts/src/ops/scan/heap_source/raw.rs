@@ -4,6 +4,9 @@
 //! callers keep their reasons beside the call.
 #![allow(unsafe_code)]
 use super::*;
+use heapam::HeapTupleHeaderGetUpdateXid;
+use types_core::{InvalidTransactionId, TransactionIdIsValid};
+use types_tuple::itemptr::ItemPointerGetOffsetNumber;
 
 /// A by-reference fast default's image length: a varlena's `varsize_any`, a cstring's bytes through its NUL, else
 /// `attlen` bytes. The caller passes a present by-reference attmissingval: `p` addresses its image in the relcache entry
@@ -134,3 +137,52 @@ unsafe fn walk(page: &PageRef<'_>, lines: u16, buf: Buffer, blk: BlockNumber, he
     Ok((nvis, (nonulls as u16) * PAGE_NONULLS | (full as u16) * PAGE_FULL))
 }
 
+
+/// The conflict-out checks of an index-driven read of the page, as `heap_hot_search_buffer` makes them: from each listed
+/// line pointer along its HOT chain up to the member the snapshot sees (`vis`, `collect_visible`'s offsets). A write to
+/// another tuple of the page is none of this read's conflicts. The caller holds the page pinned and share-locked.
+pub(super) fn chain_conflicts(buf: Buffer, blk: BlockNumber, heap: Oid, listed: &PageBits, vis: &[u16], snapshot: &SnapshotData<'_>, ssi: Ssi<'_>) -> PgResult<()> {
+    let page = pinned_page(buf);
+    let lines = page.max_offset_number().min(MaxHeapTuplesPerPage as u16);
+    // bounded("small-fixed: one page's line pointers, at most MaxHeapTuplesPerPage (291 at 8 K pages); the chains of a page are disjoint, so their members are no more")
+    for root in 1..=lines {
+        if listed[(root as usize - 1) / 64] >> ((root - 1) % 64) & 1 == 0 {
+            continue;
+        }
+        let (mut off, mut start, mut prev_xmax) = (root, true, InvalidTransactionId);
+        // bounded("small-fixed: one HOT chain, its members on the page once each; a corrupted chain ends at the page's line count")
+        for _ in 0..lines {
+            if off < 1 || off > lines {
+                break;
+            }
+            // SAFETY: 1 <= off <= lines on a pinned, share-locked page.
+            let lpp = unsafe { page.item_id_unchecked(off) };
+            if !lpp.is_normal() {
+                if !(lpp.is_redirected() && start) {
+                    break;
+                }
+                (off, start) = (lpp.lp_off(), false);
+                continue;
+            }
+            // SAFETY: an LP_NORMAL item of the page, held as above.
+            let mut tup = unsafe {
+                let (ptr, len) = page.item_raw_unchecked(lpp);
+                HeapTupleData::from_raw_parts(ptr, len, ItemPointerData::new(blk, off), heap)
+            };
+            let h = tup.t_data();
+            if start && h.is_heap_only() || TransactionIdIsValid(prev_xmax) && prev_xmax != h.xmin() {
+                break;
+            }
+            let next = if h.is_hot_updated() { Some((ItemPointerGetOffsetNumber(&h.t_ctid), HeapTupleHeaderGetUpdateXid(h)?)) } else { None };
+            let valid = vis.binary_search(&off).is_ok();
+            match ssi {
+                Ssi::Off => {}
+                Ssi::Backend(rel) => HeapCheckForSerializableConflictOut(valid, rel, &mut tup, buf, snapshot)?,
+                Ssi::Claim => HeapCheckForSharedConflictOut(valid, &mut tup, buf)?,
+            }
+            let Some((to, xmax)) = next.filter(|_| !valid) else { break };
+            (off, start, prev_xmax) = (to, false, xmax);
+        }
+    }
+    Ok(())
+}

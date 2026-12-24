@@ -1981,6 +1981,24 @@ impl Node {
         }
     }
 
+    /// The writers' held rows go in (`Writer::settle`), after the failed call's LWLocks are given back: a page it left locked
+    /// may be the one they land on.
+    pub(crate) fn settle_writers(&mut self, failed: Option<&crate::Error>) -> Result<()> {
+        if self.inner.writer.is_none() && self.inner.writers.is_empty() {
+            return Ok(());
+        }
+        if failed.is_some() {
+            self.drop_error_locks();
+        }
+        let mut out = Ok(());
+        self.for_each_host(|h| {
+            if let (true, HostRef::Writer(w)) = (out.is_ok(), h) {
+                out = w.settle(failed);
+            }
+        });
+        out
+    }
+
     pub fn remove(&mut self) {
         assert_eq!(self.state, NodeState::Bound, "remove on a {:?} node", self.state);
         self.cool_workers();

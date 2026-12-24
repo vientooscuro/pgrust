@@ -13,6 +13,7 @@ fn stub_info(constraint_oid: Oid, root: Oid, oid_hv: u32, root_hv: u32) -> RiCon
         conname: NameData::default(),
         pk_relid: InvalidOid,
         fk_relid: InvalidOid,
+        conindid: InvalidOid,
         confmatchtype: FKCONSTR_MATCH_SIMPLE,
         nkeys: 0,
         ndelsetcols: 0,
@@ -368,4 +369,28 @@ fn datum_image_eq_byval_8_bytes_compares_the_whole_word() {
     assert_eq!(a.as_u64() as u32, b.as_u64() as u32);
     assert!(!datum_image_eq(a, b, true, 8, 0, 0).unwrap());
     assert!(datum_image_eq(a, a, true, 8, 0, 0).unwrap());
+}
+
+thread_local! {
+    static CLEANUPS: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
+}
+
+// A session's cleanup empties the kept index lookups: a pooled thread's next session may be another database's, whose
+// constraint of the same oid (CREATE DATABASE .. TEMPLATE) has another index.
+#[test]
+fn a_session_leaves_no_index_lookup_to_the_next_one() {
+    ::mcx::set_session_cleanup_sink(|_, f| CLEANUPS.with(|c| c.borrow_mut().push(f)));
+    let mcx = cache_mcx().mcx();
+    probe::keep_for_test(mcx, 100);
+    assert_eq!(probe::kept_for_test(), 1);
+    CLEANUPS.with(|c| c.take()).into_iter().rev().for_each(|f| f());
+    assert_eq!(probe::kept_for_test(), 0);
+}
+
+// Any pg_constraint inval drops them: REINDEX CONCURRENTLY moves a constraint to another index.
+#[test]
+fn an_inval_drops_the_index_lookups() {
+    probe::keep_for_test(test_mcx(), 100);
+    InvalidateConstraintCacheCallBack(Datum::null(), cache_syscache::CONSTROID, 0xAAAA);
+    assert_eq!(probe::kept_for_test(), 0);
 }

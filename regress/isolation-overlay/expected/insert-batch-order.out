@@ -1,0 +1,105 @@
+Parsed test spec with 1 sessions
+
+starting permutation: dup_div div_dup dup_ck ck_dup dup_null dup_dup dup_ret n
+step dup_div: INSERT INTO ibo SELECT CASE g WHEN 200 THEN 1000 ELSE g END, 6000 / (201 - g) FROM ibo_src;
+ERROR:  duplicate key value violates unique constraint "ibo_pkey"
+step div_dup: INSERT INTO ibo SELECT CASE g WHEN 201 THEN 1000 ELSE g END, 6000 / (200 - g) FROM ibo_src;
+ERROR:  division by zero
+step dup_ck: INSERT INTO ibo SELECT CASE g WHEN 200 THEN 1000 ELSE g END, CASE g WHEN 201 THEN 13 ELSE 1 END FROM ibo_src;
+ERROR:  duplicate key value violates unique constraint "ibo_pkey"
+step ck_dup: INSERT INTO ibo SELECT CASE g WHEN 201 THEN 1000 ELSE g END, CASE g WHEN 200 THEN 13 ELSE 1 END FROM ibo_src;
+ERROR:  new row for relation "ibo" violates check constraint "ibo_v_check"
+step dup_null: INSERT INTO ibo SELECT CASE g WHEN 200 THEN 1000 ELSE g END, nullif(g, 201) FROM ibo_src WHERE g <> 13;
+ERROR:  duplicate key value violates unique constraint "ibo_pkey"
+step dup_dup: INSERT INTO ibo SELECT CASE g WHEN 200 THEN 150 WHEN 210 THEN 1000 ELSE g END, 1 FROM ibo_src;
+ERROR:  duplicate key value violates unique constraint "ibo_pkey"
+step dup_ret: INSERT INTO ibo SELECT CASE g WHEN 200 THEN 1000 ELSE g END, 1 FROM ibo_src RETURNING 1 / (k - 1000);
+ERROR:  duplicate key value violates unique constraint "ibo_pkey"
+step n: SELECT count(*) FROM ibo;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: src src_n
+step src: INSERT INTO ibo_few SELECT g FROM ibo_src WHERE ibo_n() < 120;
+step src_n: SELECT count(*), max(k) FROM ibo_few;
+count|max
+-----+---
+  120|120
+(1 row)
+
+
+starting permutation: few self_ck more src_n
+step few: INSERT INTO ibo_few SELECT g FROM ibo_src WHERE g <= 90;
+step self_ck: ALTER TABLE ibo_few ADD CHECK (ibo_n() < 100);
+step more: INSERT INTO ibo_few SELECT g FROM ibo_src WHERE g > 90;
+ERROR:  new row for relation "ibo_few" violates check constraint "ibo_few_check"
+step src_n: SELECT count(*), max(k) FROM ibo_few;
+count|max
+-----+---
+   90| 90
+(1 row)
+
+
+starting permutation: when when_n
+step when: INSERT INTO ibo_when SELECT g FROM ibo_src;
+step when_n: SELECT k FROM ibo_seen ORDER BY k;
+  k
+---
+100
+200
+300
+(3 rows)
+
+
+starting permutation: bef bef_n
+step bef: INSERT INTO ibo_bef SELECT g FROM ibo_src;
+step bef_n: SELECT count(*), sum(n), count(*) FILTER (WHERE n = k - 1) AS seen_all_before FROM ibo_bef;
+count|  sum|seen_all_before
+-----+-----+---------------
+  300|44850|            300
+(1 row)
+
+
+starting permutation: ser ser_n idn idn_n
+step ser: INSERT INTO ibo_id (k) SELECT CASE g WHEN 20 THEN 1 ELSE g END FROM ibo_src;
+ERROR:  duplicate key value violates unique constraint "ibo_id_k_key"
+step ser_n: INSERT INTO ibo_id (k) VALUES (1000) RETURNING id;
+id
+--
+21
+(1 row)
+
+step idn: INSERT INTO ibo_always (k, w) SELECT g, g + 20 FROM ibo_src;
+ERROR:  division by zero
+step idn_n: INSERT INTO ibo_always (k, w) VALUES (1000, 0) RETURNING id;
+id
+--
+21
+(1 row)
+
+
+starting permutation: xid xid_n
+step xid: INSERT INTO ibo_few SELECT CASE WHEN pg_current_xact_id_if_assigned() IS NULL THEN 1 ELSE 2 END FROM ibo_src;
+step xid_n: SELECT k, count(*) FROM ibo_few GROUP BY k ORDER BY k;
+k|count
+-+-----
+1|    1
+2|  299
+(2 rows)
+
+
+starting permutation: opc opc_n
+step opc: INSERT INTO ibo_opc SELECT g, coalesce(current_setting('ibo.n', true), '-') FROM ibo_src WHERE g <= 5;
+step opc_n: SELECT k, v FROM ibo_opc ORDER BY k + 0;
+k|v
+-+-
+1|-
+2|-
+3|1
+4|1
+5|1
+(5 rows)
+

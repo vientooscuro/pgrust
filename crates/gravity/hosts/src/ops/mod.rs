@@ -367,7 +367,11 @@ impl Derive for HostRegistry {
         if plan.route.as_ref().is_some_and(|r| !r.leaves.is_empty()) && matches!(plan.cmd, gravity_program::Cmd::Update | gravity_program::Cmd::Delete | gravity_program::Cmd::Merge) {
             return box_writer(MultiTargetHost::new(plan).with_modified(self.modified).with_checks(self.checks.clone()).with_merge(self.merge), a);
         }
-        box_writer(WriteHost::new(plan).with_modified(self.modified).with_checks(self.checks.clone()).with_merge(self.merge), a)
+        // INHERIT-ROOT: an INSERT-only MERGE into an inheritance root carries a list per result relation, each in that
+        // relation's attnos; the root's row takes the first's (ExecInitMerge's rootRelInfo), mapped onto the root
+        // (`WriteHost::checks_onto`)
+        let checks = if merge_ins { crate::ops::modifytable::write_route::first_list(&self.checks) } else { self.checks.clone() };
+        box_writer(WriteHost::new(plan).with_modified(self.modified).with_checks(checks).with_merge(self.merge), a)
     }
 
     /// D1687: a writing CTE's writer reads its own result relation's modified columns (ExecConstraints' DETAIL).

@@ -7,6 +7,8 @@
 // violation DETAIL permission check is the superuser fast path.
 #![allow(non_snake_case, non_upper_case_globals)]
 
+mod probe;
+
 use core::cell::RefCell;
 use datum::Datum;
 use mcx::{Mcx, MemoryContext, PgHashMap, PgString, PgVec};
@@ -80,6 +82,7 @@ struct RiConstraintInfo {
     conname: NameData,
     pk_relid: Oid,
     fk_relid: Oid,
+    conindid: Oid,
     confmatchtype: i8,
     nkeys: usize,
     ndelsetcols: usize,
@@ -108,6 +111,7 @@ fn cache_mcx() -> &'static MemoryContext {
             ::mcx::register_session_cleanup(Box::new(|| {
                 RI_CONSTRAINT_CACHE.with(|c| drop(c.borrow_mut().take()));
                 RI_QUERY_CACHE.with(|c| drop(c.borrow_mut().take()));
+                probe::forget_probes();
                 // The syscache callback list is session-scoped too, so the
                 // next session on this thread must re-register.
                 RI_HASHTABLES_BUILT.with(|f| f.set(false));
@@ -145,6 +149,7 @@ fn ri_InitHashTables() -> PgResult<()> {
         InvalidateConstraintCacheCallBack,
         Datum::null(),
     )?;
+    probe::watch_rights()?;
     RI_HASHTABLES_BUILT.with(|f| f.set(true));
     Ok(())
 }
@@ -165,6 +170,7 @@ fn ri_InitHashTables() -> PgResult<()> {
 // map -- invalid entries are unlinked from that list -- so the 1000 bound reads
 // the map's length.
 fn InvalidateConstraintCacheCallBack(_arg: Datum, _cacheid: i32, hashvalue: u32) {
+    probe::forget_probes();
     RI_CONSTRAINT_CACHE.with(|c| {
         let mut b = c.borrow_mut();
         let Some(m) = b.as_mut() else { return };
@@ -180,10 +186,14 @@ fn InvalidateConstraintCacheCallBack(_arg: Datum, _cacheid: i32, hashvalue: u32)
 
 // GetSysCacheHashValue1(CONSTROID, oid).
 fn ri_constraint_hash_value(constraint_oid: Oid) -> PgResult<u32> {
+    syscache_hash_value(cache_syscache::CONSTROID, constraint_oid)
+}
+
+fn syscache_hash_value(cache: i32, oid: Oid) -> PgResult<u32> {
     use cache_syscache::SysCacheKey;
     cache_syscache::GetSysCacheHashValue(
-        cache_syscache::CONSTROID,
-        SysCacheKey::Value(Datum::from_oid(constraint_oid)),
+        cache,
+        SysCacheKey::Value(Datum::from_oid(oid)),
         SysCacheKey::UNUSED,
         SysCacheKey::UNUSED,
         SysCacheKey::UNUSED,
@@ -393,12 +403,13 @@ fn RI_FKey_check<'mcx>(mcx: Mcx<'mcx>, tgdata: &RiTriggerData<'_, 'mcx>) -> PgRe
 
     // C re-tests liveness under SnapshotSelf before checking (the row may
     // have been updated/deleted later in the same statement or transaction).
-    if !tuple_satisfies_self(tgdata.tg_relation, newtup)? {
+    if !tuple_satisfies_self(mcx, tgdata.tg_relation, newtup)? {
         return Ok(());
     }
 
     let fk_rel = tgdata.tg_relation;
-    let pk_rel = table::table_open(mcx, riinfo.pk_relid, RowShareLock)?;
+    // for the session: a parked lookup's scan is of its lifetime
+    let pk_rel = table::table_open(cache_mcx().mcx(), riinfo.pk_relid, RowShareLock)?;
 
     match ri_NullCheck(&fk_rel.rd_att, newtup, &riinfo, false) {
         RI_KEYS_ALL_NULL => {
@@ -414,6 +425,16 @@ fn RI_FKey_check<'mcx>(mcx: Mcx<'mcx>, tgdata: &RiTriggerData<'_, 'mcx>) -> PgRe
             }
         },
         _ => {}
+    }
+
+    let mut vals = [Datum::null(); RI_MAX_NUMKEYS];
+    let mut nulls = [false; RI_MAX_NUMKEYS];
+    ri_ExtractValues(fk_rel, newtup, &riinfo, false, &mut vals, &mut nulls);
+    if let Some(found) = probe::referenced(&riinfo, fk_rel, &pk_rel, &vals[..riinfo.nkeys])? {
+        if !found {
+            return Err(ri_ReportViolation(mcx, &riinfo, &pk_rel, fk_rel, newtup, None, RI_PLAN_CHECK_LOOKUPPK, false, false));
+        }
+        return pk_rel.close(types_rel::NoLock);
     }
 
     spi::SPI_connect()?;
@@ -1425,6 +1446,8 @@ fn ri_LoadConstraintInfo(constraint_oid: Oid) -> PgResult<RiConstraintInfo> {
     }) {
         return Ok(hit);
     }
+    // reading the root's row below may take in a change of the row read first
+    let before = probe::changes();
 
     use cache_syscache::{SysCacheGetAttr, SearchSysCache1, SysCacheKey, CONSTROID};
     const Anum_conname: i32 = 2;
@@ -1470,6 +1493,7 @@ fn ri_LoadConstraintInfo(constraint_oid: Oid) -> PgResult<RiConstraintInfo> {
         conname: unsafe { *(req(Anum_conname)?.as_usize() as *const NameData) },
         pk_relid: req(Anum_confrelid)?.as_oid(),
         fk_relid: req(Anum_conrelid)?.as_oid(),
+        conindid: req(Anum_conindid)?.as_oid(),
         confmatchtype: req(Anum_confmatchtype)?.as_i8(),
         nkeys: 0,
         ndelsetcols: 0,
@@ -1546,12 +1570,22 @@ fn ri_LoadConstraintInfo(constraint_oid: Oid) -> PgResult<RiConstraintInfo> {
         info.period_intersect_oper = intersect;
     }
 
-    RI_CONSTRAINT_CACHE.with(|c| {
-        let mut b = c.borrow_mut();
-        let m = b.get_or_insert_with(|| PgHashMap::new_in(cache_mcx().mcx()));
-        m.insert(constraint_oid, info.clone());
-    });
+    if probe::changes() == before {
+        RI_CONSTRAINT_CACHE.with(|c| {
+            let mut b = c.borrow_mut();
+            let m = b.get_or_insert_with(|| PgHashMap::new_in(cache_mcx().mcx()));
+            m.insert(constraint_oid, info.clone());
+        });
+    }
     Ok(info)
+}
+
+fn ri_ForgetConstraintInfo(constraint_oid: Oid) {
+    RI_CONSTRAINT_CACHE.with(|c| {
+        if let Some(m) = c.borrow_mut().as_mut() {
+            m.remove(&constraint_oid);
+        }
+    });
 }
 
 // Full varlena image of the not-null, untoasted array datum `d` fetched from
@@ -2449,17 +2483,15 @@ fn conname_str(riinfo: &RiConstraintInfo) -> &str {
 }
 
 // table_tuple_satisfies_snapshot(SnapshotSelf) over a fresh TID fetch.
-fn tuple_satisfies_self(rel: &Relation<'_>, tup: &HeapTupleData<'_>) -> PgResult<bool> {
-    let scratch = MemoryContext::new("ri-snapshot-self");
+fn tuple_satisfies_self<'mcx>(mcx: Mcx<'mcx>, rel: &Relation<'mcx>, tup: &HeapTupleData<'_>) -> PgResult<bool> {
     // TRIGGERS: a pgrcolumnar row (a foreign key from a pgrc table) is fetched by its position through the table
     // AM: live under SnapshotSelf unless a tombstone SnapshotSelf sees (a later command's delete or update) hides it.
     if tableam_vocab::is_pgrcolumnar_am_oid(rel.rd_rel.relam) {
-        let mcx = scratch.mcx();
         let snap = Some(std::rc::Rc::new(types_snapshot::SnapshotData::sentinel(mcx, types_snapshot::SNAPSHOT_SELF)));
         let mut slot = tableam::table_slot_create(mcx, rel)?;
         return tableam::table_tuple_fetch_row_version(mcx, rel, &tup.t_self, &snap, &mut slot);
     }
-    let snap = types_snapshot::SnapshotData::sentinel(scratch.mcx(), types_snapshot::SNAPSHOT_SELF);
+    let snap = types_snapshot::SnapshotData::sentinel(mcx, types_snapshot::SNAPSHOT_SELF);
     let mut res = heapam::heap_fetch(rel, &snap, tup.t_self, false)?;
     let found = res.found;
     if let Some(pin) = res.pin.take() {

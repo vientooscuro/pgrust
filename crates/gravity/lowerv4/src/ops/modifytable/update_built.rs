@@ -150,6 +150,13 @@ pub(crate) fn junk_tid(t: &Tid, node: i32, b: &mut FunctionBuilder<'_>, env: &mu
     Some((d, b.int_bin(IntBinOp::Xor, null, t)))
 }
 
+/// `nest_union` past other nests: the recheck stores each one's inner row at its site and opens it again over that row, as
+/// under a single target's (marks.rs `nest_scan`).
+pub(crate) fn nest_chain(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> bool {
+    let nests = gx.pipelines()[k].ops.iter().take_while(|o| !matches!(o, Op::Write(_))).filter(|o| matches!(o, Op::Join(JoinDesc::Nest { .. }))).count();
+    nests > 1 && w.merge.is_none() && nest_union(gx, k, w).is_some()
+}
+
 /// UNION (nest form): PostgreSQL 18.6 plans `UPDATE parent ... FROM other WHERE ..` over an inheritance or
 /// partitioned target joined by a nested loop as Nested Loop (the other relation's scan, the Append of the result
 /// relations' scans, maybe under a Materialize); decompose settles that Append into a union the nest's inner reads (or
@@ -167,12 +174,15 @@ pub(crate) fn nest_union<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) -> Op
         return None;
     }
     let wi = p.ops.iter().position(|o| matches!(o, Op::Write(_)))?;
-    let mut nests = p.ops[..wi].iter().enumerate().filter(|(_, o)| matches!(o, Op::Join(JoinDesc::Nest { .. })));
-    let (Some((j, Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_INNER, .. }))), None) = (nests.next(), nests.next()) else { return None };
+    let mut nests = p.ops[..wi].iter().enumerate().rev().filter(|(_, o)| matches!(o, Op::Join(JoinDesc::Nest { .. })));
+    let Some((j, Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_INNER, .. }))) = nests.next() else { return None };
+    // or the last of several: the others over marked relations' own scans, INNER or LEFT, as `dml_form`'s before a single
+    // target's nest (`nest_chain`)
+    let before = |o: &Op<'_>| crate::rerun::epq::marks::nest_joins(o) || crate::rerun::epq::marks::nest_left_joins(o);
     // UNION-NEST (inherit#145): the nest's outer may be the settled union of a flattened UNION ALL subquery
     // (`copied_union`), its Union op first
     let lead = copied_union(gx, k, w);
-    if p.ops[..wi].iter().enumerate().any(|(i, o)| i != j && !(i == 0 && lead) && !matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_))) {
+    if p.ops[..wi].iter().enumerate().any(|(i, o)| i != j && !(i == 0 && lead) && !(i < j && !lead && before(o)) && !matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_))) {
         return None;
     }
     let ik = ps.inner_of(k, j)?;
@@ -411,7 +421,7 @@ pub(crate) fn sorted_outer<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) -> 
 /// D3501 (e2e v5/decorrelate_d2857_write_source: `UPDATE t .. FROM (SELECT *, (SELECT count(*) FROM r WHERE r.ab = s.a ..)
 /// cnt FROM s) s WHERE t.a = s.a`, which the planner decorrelates into a Hash Left Join over the grouped
 /// `gravity_decorrelated` subquery, a COPY-marked row, above the source probing the hashed target): op `o` of a hashed
-/// target's chain (update.rs, delete_built.rs), or D3725 of an UPDATE's chain over its target's own scan (River's
+/// target's chain (update.rs, delete_built.rs), or D3725 of a chain over its target's own scan (update.rs, delete.rs; River's
 /// JobSchedule), is a LEFT hash probe whose build no scan of a result relation feeds (a written row is never null-extended). Its inner relation's mark positions as under a lock's LEFT join (rerun/epq/marks.rs
 /// `sites_in`, D2048 / D3287 (b)): a null-extended row stores the inner's ctid NULL or its COPY row empty, so the recheck
 /// null-extends again, as EvalPlanQualFetchRowMark's no-row does; else the recheck reruns the build over the stored row,

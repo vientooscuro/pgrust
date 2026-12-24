@@ -1,0 +1,61 @@
+Parsed test spec with 1 sessions
+
+starting permutation: passp seep
+step passp: MERGE INTO mir_p p USING (SELECT * FROM mir_s WHERE a < 55) s ON p.a = s.a WHEN NOT MATCHED THEN INSERT (a, t) VALUES (s.a, s.t);
+step seep: SELECT tableoid::regclass, a, t FROM mir_p ORDER BY a, t;
+tableoid| a|t 
+--------+--+--
+mir_p   | 1|zz
+mir_c   | 2|zz
+mir_p   |50|ok
+(3 rows)
+
+
+starting permutation: failp seep
+step failp: MERGE INTO mir_p p USING mir_s s ON p.a = s.a WHEN NOT MATCHED THEN INSERT (a, t) VALUES (s.a, s.t);
+ERROR:  new row violates row-level security policy for table "mir_p"
+step seep: SELECT tableoid::regclass, a, t FROM mir_p ORDER BY a, t;
+tableoid|a|t 
+--------+-+--
+mir_p   |1|zz
+mir_c   |2|zz
+(2 rows)
+
+
+starting permutation: retp seep
+step retp: MERGE INTO mir_p p USING (SELECT * FROM mir_s WHERE a < 55) s ON p.a = s.a WHEN NOT MATCHED THEN INSERT (a, t) VALUES (s.a, s.t) RETURNING merge_action(), p.a, p.t, p.tableoid::regclass;
+merge_action| a|t |tableoid
+------------+--+--+--------
+INSERT      |50|ok|mir_p   
+(1 row)
+
+step seep: SELECT tableoid::regclass, a, t FROM mir_p ORDER BY a, t;
+tableoid| a|t 
+--------+--+--
+mir_p   | 1|zz
+mir_c   | 2|zz
+mir_p   |50|ok
+(3 rows)
+
+
+starting permutation: passq seeq
+step passq: MERGE INTO mir_q p USING (SELECT * FROM mir_s WHERE a < 55) s ON p.a = s.a WHEN NOT MATCHED THEN INSERT (a, t) VALUES (s.a, s.t);
+step seeq: SELECT tableoid::regclass, a, t FROM mir_q ORDER BY a, t;
+tableoid| a|t 
+--------+--+--
+mir_q   | 1|zz
+mir_d   | 2|zz
+mir_q   |50|ok
+(3 rows)
+
+
+starting permutation: failq seeq
+step failq: MERGE INTO mir_q p USING mir_s s ON p.a = s.a WHEN NOT MATCHED THEN INSERT (a, t) VALUES (s.a, s.t);
+ERROR:  new row violates row-level security policy for table "mir_q"
+step seeq: SELECT tableoid::regclass, a, t FROM mir_q ORDER BY a, t;
+tableoid|a|t 
+--------+-+--
+mir_q   |1|zz
+mir_d   |2|zz
+(2 rows)
+

@@ -49,6 +49,8 @@ struct Walk<'a, 'p> {
     arena: ArenaRef,
     /// D3796 (`domain`): the domains whose CHECK expressions this walk is inside, outermost first.
     domains: &'a [u32],
+    /// `of_source`: a NextValueExpr is its sequence's nextval, not an unknown node.
+    identity: bool,
 }
 
 /// What a walk leaves out of the subtree it reads.
@@ -64,6 +66,14 @@ enum Cut<'a, 'p> {
 /// The facts of plan subtree `root`.
 pub fn of_plan<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, root: Node<'p>) -> Found {
     let mut w = Walk::new(Some(stmt), facts, arena);
+    w.plan(root);
+    w.found
+}
+
+/// The facts of an INSERT's source `root`, where an identity column's NextValueExpr is the nextval it runs.
+pub fn of_source<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, root: Node<'p>) -> Found {
+    let mut w = Walk::new(Some(stmt), facts, arena);
+    w.identity = true;
     w.plan(root);
     w.found
 }
@@ -447,7 +457,7 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[] } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false } // alloc: Cold
     }
 
     fn unknown(&mut self) {
@@ -608,6 +618,9 @@ impl<'a, 'p> Walk<'a, 'p> {
         crate::walk::stack_check(); // D3748
         if let Some(l) = n.as_list() {
             return self.list(l); // a VALUES row
+        }
+        if self.identity && n.node_tag() == NodeTag::T_NextValueExpr {
+            return self.call(crate::catalog::casts::NEXTVAL, None);
         }
         match self.node(n) {
             // NextValueExpr, CurrentOfExpr and any tag the walk does not know: volatile, raising, unstable
