@@ -54,6 +54,8 @@ leader_tls::leader_tls! {
         static TARGETS: RefCell<Vec<(i32, TrigTargetDesc)>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
         /// D3293 (`am_written`): per query level, the routed leaves written through their table AM (write.rs `insert_via_am`).
         static AM_WRITTEN: RefCell<Vec<(i32, Oid)>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
+        /// write_batch.rs: the query level of each batch that holds rows not written yet.
+        static HELD: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) }; // alloc: Exec
         /// D3361: the running statement's crosscheck snapshot (write.rs `Crosscheck`), `None` outside one that carries it.
         pub(crate) static CROSSCHECK: RefCell<Option<Rc<types_snapshot::SnapshotData<'static>>>> = const { RefCell::new(None) };
     }
@@ -214,6 +216,32 @@ pub fn begin() {
     EARLY.with(|x| x.borrow_mut().retain(|e| e.0 < d));
     drop_targets_from(d);
     AM_WRITTEN.with(|w| w.borrow_mut().retain(|e| e.0 < d));
+    HELD.with(|h| h.borrow_mut().retain(|e| *e < d));
+}
+
+/// A batch of this query level took its first row.
+pub(crate) fn batch_held() {
+    HELD.with(|h| h.borrow_mut().push(trigger::query_depth())); // alloc: Exec
+}
+
+/// A batch of this query level holds no row any more: written, or dropped with a failed statement.
+pub(crate) fn batch_empty() {
+    let d = trigger::query_depth();
+    HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        if let Some(i) = h.iter().rposition(|e| *e >= d) {
+            h.remove(i);
+        }
+    });
+}
+
+/// The statement's successful end: a row still held would be lost without a word.
+pub fn batches_written() -> PgResult<()> {
+    let d = trigger::query_depth();
+    if HELD.with(|h| h.borrow().contains(&d)) {
+        return Err(Box::new(PgError::error("gravity: Reason::Bug: an INSERT ended with rows its batch still holds"))); // alloc: Cold
+    }
+    Ok(())
 }
 
 /// D3293: a routed leaf of another table AM (given it after the write's admission: write.rs `insert_via_am`) took a row
@@ -389,6 +417,7 @@ pub fn at_eoxact() {
     let targets = TARGETS.with(|t| std::mem::take(&mut *t.borrow_mut()));
     drop(targets);
     AM_WRITTEN.with(|w| w.borrow_mut().clear());
+    HELD.with(|h| h.borrow_mut().clear());
 }
 
 /// The statement's end, before `AfterTriggerEndQuery`: the level's AS events queued after its rows' events, the

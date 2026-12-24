@@ -136,7 +136,7 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     let nested = inners && others.iter().any(|m| if m.mark == RowMarkType::ROW_MARK_COPY { write && nest_copy(gx, k, m).is_some() || lock_values(gx, k, m).is_some() } else { nest_scan(gx, k, m).is_some() });
     // D1933B: or an UPDATE / DELETE nest_write.rs `dml` admits over a nested loop (the same one-row recheck): its outer's
     // own COPY row, or its own scan of a REFERENCE-marked relation (D1933 (a): `own_pos` below)
-    let nest = gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::Write(w) if crate::ops::modifytable::nest_write::dml_form(gx, k, w).is_some()));
+    let nest = gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::Write(w) if crate::ops::modifytable::nest_write::dml_form(gx, k, w).is_some() || crate::ops::modifytable::update_built::nest_chain(gx, k, w)));
     // mergecmd 13a: or a MERGE over a nested loop whose outer is a REFERENCE-marked relation's own heap scan (`nest_ref`):
     // its row is refetched at its junk ctid (D776's `own_pos`), the one row the recheck's outer yields
     let own_ref = merge && others.iter().any(|m| nest_ref(gx, k, m));
@@ -422,7 +422,14 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     let subset = if lock { sub_sets(gx, k, &made[..], &skip[..]) } else if moving || nested { move_sets(gx, k, &made[..], &skip[..]) } else { PgVec::new_in(mcx) };
     // D3568 HASHSET (`hashed_sets`): or the set a hashed SubPlan step there probes, rebuilt or probed as built
     // D3778: or a write's, its sets all kept ones (`kept_sets`)
-    let hashed = if lock { hashed_sets(gx, k, &made[..], &skip[..]) } else if write { kept_sets(gx, k, &made[..], &skip[..]) } else { PgVec::new_in(mcx) };
+    let mut hashed = if lock { hashed_sets(gx, k, &made[..], &skip[..]) } else if write { kept_sets(gx, k, &made[..], &skip[..]) } else { PgVec::new_in(mcx) };
+    // or the ones the write's other arms probe, each child of a partitioned or inherited target with a set of its own: the
+    // recheck of a row of `k` reads none of them, and steps past their builds (`hashed_skipped`)
+    if write && arm(k) {
+        for a in (0..gx.pipelines().len()).filter(|&a| a != k && arm(a) && runner_write(gx, a)) {
+            hashed.extend_in(kept_sets(gx, a, &(0..a).collect_in(mcx)[..], &[]));
+        }
+    }
     if subset.iter().any(|q| !made.contains(q) && !init.contains(q)) {
         fires::fire("epq.sub_set"); // shapecheck fire signal (D3379 SUBSET): a lock's recheck reruns a producer's SubPlan step over its set
     }
@@ -696,16 +703,25 @@ fn hashed_sets<'g>(gx: &Gx<'g, '_>, k: usize, made: &[usize], skip: &[usize]) ->
         for o in ps[r].ops.iter() {
             let Op::SubPlan(d) = o else { continue };
             let SubForm::Hashed { slot } = d.form else { continue };
-            match (0..r).rev().find(|&q| ps[q].desc.produces() == Some(slot)) {
-                Some(q) if !out.contains(&q) => out.push_in(q),
-                Some(_) => {}
-                None => return PgVec::new_in(gx.mcx),
+            let Some(q) = (0..r).rev().find(|&q| ps[q].desc.produces() == Some(slot)) else { return PgVec::new_in(gx.mcx) };
+            // a partitioned or inherited relation's arms build one set together
+            let arm = |q: &usize| ps[*q].desc.produces() == Some(slot) && ps[*q].ops.iter().any(crate::graph::is_arm);
+            for q in core::iter::once(q).chain((0..q).rev().take_while(|_| arm(&q)).take_while(arm)) {
+                if !out.contains(&q) {
+                    out.push_in(q);
+                }
             }
         }
     }
     // a product only those builds read (a join inside the set's subquery)
     let only = |out: &[usize], q: usize| ps[q].desc.produces().is_some_and(|s| {
-        let mut readers = (0..ps.len()).filter(|&r| ps[r].desc.consumes.contains(&s)).peekable();
+        // (a slot is taken again after its life: another arm's subquery may read it)
+        let fed = |r: usize| match crate::rerun::union_arms::union_of(&ps[r]) {
+            Some((u, _)) if u == s => crate::rerun::union_join_arms::feeds(gx, r, s).contains(&q),
+            // the last producer before `r`, and the arms beside it
+            _ => (0..r).rev().find(|&m| ps[m].desc.produces() == Some(s)).is_some_and(|m| m == q || q < m && (q..=m).filter(|&a| ps[a].desc.produces() == Some(s)).all(|a| ps[a].ops.iter().any(crate::graph::is_arm))),
+        };
+        let mut readers = (0..ps.len()).filter(|&r| ps[r].desc.consumes.contains(&s) && fed(r)).peekable();
         readers.peek().is_some() && readers.all(|r| out.contains(&r))
     });
     while let Some(q) = (0..ps.len()).find(|&q| q != k && !out.contains(&q) && only(&out[..], q)) {
@@ -958,7 +974,7 @@ pub fn nest_scan(gx: &Gx<'_, '_>, k: usize, m: &RowMark) -> Option<usize> {
     // null-extends again (EvalPlanQualFetchRowMark's no-row for a relation inside an outer join); every lock path unchanged
     // mergecmd BY-SOURCE-NEST: or a MERGE nest_ref.rs `chain` admits (its LEFT nest over one heap range scan: `left_range`)
     let merge_left = |w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>| w.cmd == gravity_program::Cmd::Merge && crate::ops::modifytable::nest_ref::chain(gx, k, w);
-    let write = || ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if crate::ops::modifytable::nest_write::dml_form(gx, k, w).is_some() || merge_left(w)));
+    let write = || ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if crate::ops::modifytable::nest_write::dml_form(gx, k, w).is_some() || merge_left(w) || crate::ops::modifytable::update_built::nest_chain(gx, k, w)));
     // D3287 (b): or a row lock's LEFT nest in its own pipeline (lockrows L1 / marks.rs `left_joins`), the same no-row
     let lock = || ps[k].ops.iter().any(|o| matches!(o, Op::Lock(_)));
     let left = |o: &Op<'_>| q == k && nest_left_joins(o) && (write() || lock());

@@ -1159,7 +1159,7 @@ fn subs_form(gx: &Gx<'_, '_>, k: usize, j: usize, w: &WriteDesc<'_>) -> Option<b
 /// (hosts write_route.rs `epq_row`), the relation the recheck reads (`epq_rel`); the retry writes that leaf again, as
 /// ExecUpdate / ExecDelete retry on their own result relation. A row a concurrent update moved to another partition
 /// raises in the host's lock (heapam_tuple_lock's 'already moved to another partition'), as PostgreSQL's does.
-fn pruned_leaf(w: &WriteDesc<'_>) -> bool {
+pub(super) fn pruned_leaf(w: &WriteDesc<'_>) -> bool {
     let leaf = w.route.as_ref().is_some_and(|r| !r.cross_partition && r.root_relid != w.plan.target_rel);
     let one = w.targets.len() == 1 && w.targets[0].relid == w.plan.target_rel;
     leaf && one && w.members.has(Member::Route) && !w.members.has(Member::Targets) && !w.members.has(Member::CrossPartition)

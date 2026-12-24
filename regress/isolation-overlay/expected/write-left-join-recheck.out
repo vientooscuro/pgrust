@@ -1,0 +1,762 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b1 touch left c1 seet
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step left: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step left: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|0| -1
+ 4|1|200
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: b1 out left c1 seet
+step b1: BEGIN;
+step out: UPDATE wl_t SET k = 9 WHERE id IN (3, 4); UPDATE wl_p SET k = 9 WHERE id IN (3, 4);
+step left: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step left: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|9|  3
+ 4|9|  4
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: b1 rekey left c1 seet
+step b1: BEGIN;
+step rekey: UPDATE wl_t SET id = id + 1 WHERE id IN (3, 4);
+step left: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step left: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 4|0|  3
+ 5|1|  4
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: b1 touch gone new left c1 seet
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step gone: DELETE FROM wl_x WHERE id IN (4, 6);
+step new: INSERT INTO wl_x VALUES (3, 1);
+step left: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step left: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|0| -1
+ 4|1|200
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: b1 touch amove left c1 seet
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step amove: UPDATE wl_a SET id = id + 1000 WHERE id = 4;
+step left: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step left: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|0| -1
+ 4|1|200
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: b1 touch gone new leftp c1 seep
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step gone: DELETE FROM wl_x WHERE id IN (4, 6);
+step new: INSERT INTO wl_x VALUES (3, 1);
+step leftp: UPDATE wl_p t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step leftp: <... completed>
+step seep: SELECT * FROM wl_p ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|0| -1
+ 4|1|200
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: b1 out leftp c1 seep
+step b1: BEGIN;
+step out: UPDATE wl_t SET k = 9 WHERE id IN (3, 4); UPDATE wl_p SET k = 9 WHERE id IN (3, 4);
+step leftp: UPDATE wl_p t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step leftp: <... completed>
+step seep: SELECT * FROM wl_p ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|9|  3
+ 4|9|  4
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: b1 touch gone new lnull c1 seet
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step gone: DELETE FROM wl_x WHERE id IN (4, 6);
+step new: INSERT INTO wl_x VALUES (3, 1);
+step lnull: DELETE FROM wl_t t USING wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND x.id IS NULL AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step lnull: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|   v
+--+-+----
+ 2|2|   2
+ 4|1|1004
+ 6|0|1006
+ 8|2|   8
+10|1|  10
+12|0|  12
+(6 rows)
+
+
+starting permutation: b1 out lnull c1 seet
+step b1: BEGIN;
+step out: UPDATE wl_t SET k = 9 WHERE id IN (3, 4); UPDATE wl_p SET k = 9 WHERE id IN (3, 4);
+step lnull: DELETE FROM wl_t t USING wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND x.id IS NULL AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step lnull: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k| v
+--+-+--
+ 2|2| 2
+ 3|9| 3
+ 4|9| 4
+ 6|0| 6
+ 8|2| 8
+10|1|10
+12|0|12
+(7 rows)
+
+
+starting permutation: b1 touch new lnullp c1 seep
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step new: INSERT INTO wl_x VALUES (3, 1);
+step lnullp: DELETE FROM wl_p t USING wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND x.id IS NULL AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step lnullp: <... completed>
+step seep: SELECT * FROM wl_p ORDER BY id, k, v;
+id|k|   v
+--+-+----
+ 2|2|   2
+ 4|1|1004
+ 6|0|1006
+ 8|2|   8
+10|1|  10
+12|0|  12
+(6 rows)
+
+
+starting permutation: b1 touch new anti c1 seet
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step new: INSERT INTO wl_x VALUES (3, 1);
+step anti: UPDATE wl_t t SET v = -v WHERE NOT EXISTS (SELECT FROM wl_x x WHERE x.id = t.id AND x.v > t.k) AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step anti: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|    v
+--+-+-----
+ 1|1|   -1
+ 2|2|    2
+ 3|0|-1003
+ 4|1| 1004
+ 5|2|   -5
+ 6|0| 1006
+ 7|1|   -7
+ 8|2|    8
+ 9|0|   -9
+10|1|   10
+11|2|  -11
+12|0|   12
+(12 rows)
+
+
+starting permutation: b1 rekey anti c1 seet
+step b1: BEGIN;
+step rekey: UPDATE wl_t SET id = id + 1 WHERE id IN (3, 4);
+step anti: UPDATE wl_t t SET v = -v WHERE NOT EXISTS (SELECT FROM wl_x x WHERE x.id = t.id AND x.v > t.k) AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step anti: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|  2
+ 4|0| -3
+ 5|1|  4
+ 5|2| -5
+ 6|0|  6
+ 7|1| -7
+ 8|2|  8
+ 9|0| -9
+10|1| 10
+11|2|-11
+12|0| 12
+(12 rows)
+
+
+starting permutation: b1 touch new notin c1 seep
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step new: INSERT INTO wl_x VALUES (3, 1);
+step notin: UPDATE wl_p t SET v = -v WHERE id NOT IN (SELECT id FROM wl_x) AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step notin: <... completed>
+step seep: SELECT * FROM wl_p ORDER BY id, k, v;
+id|k|    v
+--+-+-----
+ 1|1|   -1
+ 2|2|    2
+ 3|0|-1003
+ 4|1| 1004
+ 5|2|   -5
+ 6|0| 1006
+ 7|1|   -7
+ 8|2|    8
+ 9|0|   -9
+10|1|   10
+11|2|  -11
+12|0|   12
+(12 rows)
+
+
+starting permutation: b1 out notin c1 seep
+step b1: BEGIN;
+step out: UPDATE wl_t SET k = 9 WHERE id IN (3, 4); UPDATE wl_p SET k = 9 WHERE id IN (3, 4);
+step notin: UPDATE wl_p t SET v = -v WHERE id NOT IN (SELECT id FROM wl_x) AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step notin: <... completed>
+step seep: SELECT * FROM wl_p ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|  2
+ 3|9|  3
+ 4|9|  4
+ 5|2| -5
+ 6|0|  6
+ 7|1| -7
+ 8|2|  8
+ 9|0| -9
+10|1| 10
+11|2|-11
+12|0| 12
+(12 rows)
+
+
+starting permutation: b1 touch later c1 seet
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step later: UPDATE wl_t t SET v = -v WHERE NOT EXISTS (SELECT FROM wl_x x WHERE x.id > t.id * 100) AND t.k < 3;
+step c1: COMMIT;
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|   v
+--+-+----
+ 1|1|   1
+ 2|2|   2
+ 3|0|1003
+ 4|1|1004
+ 5|2|   5
+ 6|0|1006
+ 7|1|   7
+ 8|2|  -8
+ 9|0|  -9
+10|1| -10
+11|2| -11
+12|0| -12
+(12 rows)
+
+
+starting permutation: b1 out later c1 seet
+step b1: BEGIN;
+step out: UPDATE wl_t SET k = 9 WHERE id IN (3, 4); UPDATE wl_p SET k = 9 WHERE id IN (3, 4);
+step later: UPDATE wl_t t SET v = -v WHERE NOT EXISTS (SELECT FROM wl_x x WHERE x.id > t.id * 100) AND t.k < 3;
+step c1: COMMIT;
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1|  1
+ 2|2|  2
+ 3|9|  3
+ 4|9|  4
+ 5|2|  5
+ 6|0|  6
+ 7|1|  7
+ 8|2| -8
+ 9|0| -9
+10|1|-10
+11|2|-11
+12|0|-12
+(12 rows)
+
+
+starting permutation: jcl xpast b1 touch past c1 seet
+step jcl: SET join_collapse_limit = 1; SET from_collapse_limit = 1;
+step xpast: EXPLAIN (COSTS OFF) UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3;
+QUERY PLAN                                
+------------------------------------------
+Update on wl_t t                          
+  ->  Hash Join                           
+        Hash Cond: (a.id = t.id)          
+        ->  Hash Right Join               
+              Hash Cond: (x.id = a.id)    
+              ->  Seq Scan on wl_x x      
+              ->  Hash                    
+                    ->  Seq Scan on wl_a a
+        ->  Hash                          
+              ->  Seq Scan on wl_t t      
+                    Filter: (k < 3)       
+(11 rows)
+
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step past: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step past: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|0| -1
+ 4|1|200
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: jcl b1 out past c1 seet
+step jcl: SET join_collapse_limit = 1; SET from_collapse_limit = 1;
+step b1: BEGIN;
+step out: UPDATE wl_t SET k = 9 WHERE id IN (3, 4); UPDATE wl_p SET k = 9 WHERE id IN (3, 4);
+step past: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step past: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|9|  3
+ 4|9|  4
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: jcl b1 rekey past c1 seet
+step jcl: SET join_collapse_limit = 1; SET from_collapse_limit = 1;
+step b1: BEGIN;
+step rekey: UPDATE wl_t SET id = id + 1 WHERE id IN (3, 4);
+step past: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step past: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 4|0|  3
+ 5|1|  4
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: jcl b1 del past c1 seet
+step jcl: SET join_collapse_limit = 1; SET from_collapse_limit = 1;
+step b1: BEGIN;
+step del: DELETE FROM wl_t WHERE id IN (3, 4);
+step past: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step past: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(10 rows)
+
+
+starting permutation: jcl b1 touch new gone past c1 seet
+step jcl: SET join_collapse_limit = 1; SET from_collapse_limit = 1;
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step new: INSERT INTO wl_x VALUES (3, 1);
+step gone: DELETE FROM wl_x WHERE id IN (4, 6);
+step past: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step past: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|0| -1
+ 4|1|200
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: jcl xpastn b1 touch new pastn c1 seet
+step jcl: SET join_collapse_limit = 1; SET from_collapse_limit = 1;
+step xpastn: EXPLAIN (COSTS OFF) DELETE FROM wl_t t USING wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND x.id IS NULL AND t.k < 3;
+QUERY PLAN                                
+------------------------------------------
+Delete on wl_t t                          
+  ->  Hash Join                           
+        Hash Cond: (a.id = t.id)          
+        ->  Hash Right Anti Join          
+              Hash Cond: (x.id = a.id)    
+              ->  Seq Scan on wl_x x      
+              ->  Hash                    
+                    ->  Seq Scan on wl_a a
+        ->  Hash                          
+              ->  Seq Scan on wl_t t      
+                    Filter: (k < 3)       
+(11 rows)
+
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step new: INSERT INTO wl_x VALUES (3, 1);
+step pastn: DELETE FROM wl_t t USING wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND x.id IS NULL AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step pastn: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|   v
+--+-+----
+ 2|2|   2
+ 4|1|1004
+ 6|0|1006
+ 8|2|   8
+10|1|  10
+12|0|  12
+(6 rows)
+
+
+starting permutation: jcl b1 rekey pastn c1 seet
+step jcl: SET join_collapse_limit = 1; SET from_collapse_limit = 1;
+step b1: BEGIN;
+step rekey: UPDATE wl_t SET id = id + 1 WHERE id IN (3, 4);
+step pastn: DELETE FROM wl_t t USING wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND x.id IS NULL AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step pastn: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k| v
+--+-+--
+ 2|2| 2
+ 4|0| 3
+ 5|1| 4
+ 6|0| 6
+ 8|2| 8
+10|1|10
+12|0|12
+(7 rows)
+
+
+starting permutation: jcl b1 del pastn c1 seet
+step jcl: SET join_collapse_limit = 1; SET from_collapse_limit = 1;
+step b1: BEGIN;
+step del: DELETE FROM wl_t WHERE id IN (3, 4);
+step pastn: DELETE FROM wl_t t USING wl_a a LEFT JOIN wl_x x ON x.id = a.id WHERE a.id = t.id AND x.id IS NULL AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step pastn: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k| v
+--+-+--
+ 2|2| 2
+ 6|0| 6
+ 8|2| 8
+10|1|10
+12|0|12
+(5 rows)
+
+
+starting permutation: b1 touch xpgone xpart c1 seet
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step xpgone: DELETE FROM wl_xp WHERE id IN (4, 6); INSERT INTO wl_xp VALUES (5, 1);
+step xpart: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_xp x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step xpart: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|0| -1
+ 4|1|200
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: b1 rekey xpart c1 seet
+step b1: BEGIN;
+step rekey: UPDATE wl_t SET id = id + 1 WHERE id IN (3, 4);
+step xpart: UPDATE wl_t t SET v = coalesce(x.v, -1) FROM wl_a a LEFT JOIN wl_xp x ON x.id = a.id WHERE a.id = t.id AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step xpart: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 4|0|  3
+ 5|1|  4
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|2| -1
+12|0|600
+(12 rows)
+
+
+starting permutation: b1 touch innull c1 seet
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step innull: UPDATE wl_t t SET v = -v WHERE id NOT IN (SELECT id FROM wl_n) AND t.k < 3;
+step c1: COMMIT;
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|   v
+--+-+----
+ 1|1|   1
+ 2|2|   2
+ 3|0|1003
+ 4|1|1004
+ 5|2|   5
+ 6|0|1006
+ 7|1|   7
+ 8|2|   8
+ 9|0|   9
+10|1|  10
+11|2|  11
+12|0|  12
+(12 rows)
+
+
+starting permutation: b1 touch inull inlate c1 seet
+step b1: BEGIN;
+step touch: UPDATE wl_t SET v = v + 1000 WHERE id IN (3, 4, 6); UPDATE wl_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step inull: INSERT INTO wl_x VALUES (NULL, 1);
+step inlate: UPDATE wl_t t SET v = -v WHERE id NOT IN (SELECT id FROM wl_x) AND t.k < 3; <waiting ...>
+step c1: COMMIT;
+step inlate: <... completed>
+step seet: SELECT * FROM wl_t ORDER BY id, k, v;
+id|k|    v
+--+-+-----
+ 1|1|   -1
+ 2|2|    2
+ 3|0|-1003
+ 4|1| 1004
+ 5|2|   -5
+ 6|0| 1006
+ 7|1|   -7
+ 8|2|    8
+ 9|0|   -9
+10|1|   10
+11|2|  -11
+12|0|   12
+(12 rows)
+
+
+starting permutation: b1 itouch mrg c1 seei
+step b1: BEGIN;
+step itouch: UPDATE wl_i SET v = v + 1000 WHERE id IN (3, 5);
+step mrg: MERGE INTO wl_i t USING wl_s s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7, s.v); <waiting ...>
+step c1: COMMIT;
+step mrg: <... completed>
+step seei: SELECT tableoid::regclass, * FROM wl_i ORDER BY id, k, v;
+tableoid|id|k| v
+--------+--+-+--
+wl_i    | 1|1| 1
+wl_i    | 2|2| 2
+wl_i    | 3|0|30
+wl_i1   | 4|1|40
+wl_i1   | 5|2|50
+wl_i1   | 6|0|60
+wl_i1   | 7|1| 7
+wl_i1   | 8|2| 8
+wl_i1   | 9|0| 9
+wl_i1   |10|1|10
+wl_i1   |11|2|11
+wl_i1   |12|0|12
+(12 rows)
+
+
+starting permutation: b1 irekey mrg c1 seei
+step b1: BEGIN;
+step irekey: UPDATE wl_i SET id = id + 100 WHERE id IN (3, 5);
+step mrg: MERGE INTO wl_i t USING wl_s s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7, s.v); <waiting ...>
+step c1: COMMIT;
+step mrg: <... completed>
+step seei: SELECT tableoid::regclass, * FROM wl_i ORDER BY id, k, v;
+tableoid| id|k| v
+--------+---+-+--
+wl_i    |  1|1| 1
+wl_i    |  2|2| 2
+wl_i    |  3|7|30
+wl_i1   |  4|1|40
+wl_i    |  5|7|50
+wl_i1   |  6|0|60
+wl_i1   |  7|1| 7
+wl_i1   |  8|2| 8
+wl_i1   |  9|0| 9
+wl_i1   | 10|1|10
+wl_i1   | 11|2|11
+wl_i1   | 12|0|12
+wl_i    |103|0| 3
+wl_i1   |105|2| 5
+(14 rows)
+
+
+starting permutation: b1 idel mrg c1 seei
+step b1: BEGIN;
+step idel: DELETE FROM wl_i WHERE id IN (3, 5);
+step mrg: MERGE INTO wl_i t USING wl_s s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7, s.v); <waiting ...>
+step c1: COMMIT;
+step mrg: <... completed>
+step seei: SELECT tableoid::regclass, * FROM wl_i ORDER BY id, k, v;
+tableoid|id|k| v
+--------+--+-+--
+wl_i    | 1|1| 1
+wl_i    | 2|2| 2
+wl_i    | 3|7|30
+wl_i1   | 4|1|40
+wl_i    | 5|7|50
+wl_i1   | 6|0|60
+wl_i1   | 7|1| 7
+wl_i1   | 8|2| 8
+wl_i1   | 9|0| 9
+wl_i1   |10|1|10
+wl_i1   |11|2|11
+wl_i1   |12|0|12
+(12 rows)
+

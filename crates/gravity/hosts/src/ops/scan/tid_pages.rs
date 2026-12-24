@@ -38,6 +38,12 @@ impl TidPages {
         TidPages { tids: memledger::ChargedVec::none(), at: 0, words: [0; MaxHeapTuplesPerPage.div_ceil(64)], roots: Box::new([0; MaxHeapTuplesPerPage]), run: (0, 0), walked: false, owner: None } // alloc: Node
     }
 
+    /// The staged block's listed offsets (`SampleFilter::listed`).
+    pub fn listed(&self, out: &mut crate::ops::scan::heap_source::PageBits) -> bool {
+        *out = self.words;
+        true
+    }
+
     /// The list, emptied for a new fill (its capacity kept).
     pub fn clear(&mut self) {
         self.tids.clear();

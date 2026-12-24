@@ -80,7 +80,7 @@ pub(crate) fn order_free(gx: &Gx<'_, '_>, ops: &[Op<'_>], j: usize, w: &WriteDes
             let a = i.keys[k];
             opc.known && opc.builtin & (1 << k) != 0 && gx.facts.index_family(id, k as u8) == 0 && a > 0 && gx.facts.att(t.relid, a).zip(gx.facts.index_coll(id, k as u8)).is_some_and(|(att, c)| gravity_decompose::catalog::keysem::one_image(gx.facts, att.base, c))
         };
-        let fresh = (0..n).any(|k| image(k) && col(i.keys[k]).and_then(sequence).is_some_and(|s| gx.facts.seq_cycles(s) == Some(false)));
+        let fresh = (0..n).any(|k| image(k) && col(i.keys[k]).and_then(gravity_decompose::catalog::casts::sequence_of).is_some_and(|s| gx.facts.seq_cycles(s) == Some(false)));
         let covered = |v: (i32, i16)| (0..n).any(|k| image(k) && col(i.keys[k]).and_then(bare_var) == Some(v));
         if !fresh && !reads.as_ref().is_some_and(|r| r.iter().all(|&v| covered(v))) {
             return Err(why);
@@ -157,26 +157,4 @@ fn bare_var(mut e: Node<'_>) -> Option<(i32, i16)> {
         e = r.arg;
     }
     e.as_var().filter(|v| v.varlevelsup == 0).map(|v| (v.varno, v.varattno))
-}
-
-/// A column a sequence fills: an identity's NextValueExpr or `nextval(regclass)` (a serial's default), through binary
-/// relabels and the integer narrowing casts (`catalog::casts::int_narrowing`: `int4(int8)` / `int2(int8)` raise rather
-/// than map two values to one): its sequence.
-fn sequence(mut e: Node<'_>) -> Option<u32> {
-    use gravity_decompose::catalog::casts::{int_narrowing, nextval};
-    loop {
-        if let Some(r) = e.as_relabel_type() {
-            e = r.arg;
-        } else if let Some(f) = e.as_func_expr().filter(|f| int_narrowing(f.funcid) && f.args.len() == 1) {
-            e = f.args.iter().next()?;
-        } else {
-            break;
-        }
-    }
-    if let Some(n) = e.as_variant::<types_nodes::primnodes::NextValueExpr>() {
-        return Some(n.seqid);
-    }
-    let f = e.as_func_expr().filter(|f| nextval(f.funcid) && f.args.len() == 1)?;
-    let c = f.args.iter().next()?.as_const().filter(|c| !c.constisnull)?;
-    Some(c.constvalue.as_oid())
 }

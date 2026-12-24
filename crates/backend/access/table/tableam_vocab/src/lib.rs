@@ -42,6 +42,10 @@ pub const TABLE_INSERT_SKIP_FSM: i32 = 0x0002;
 pub const TABLE_INSERT_FROZEN: i32 = 0x0004;
 pub const TABLE_INSERT_NO_LOGICAL: i32 = 0x0008;
 pub const TABLE_INSERT_SINGLE_PAGE_EXTEND: i32 = 0x4000;
+/// pgrust (no C flag): the rows stand for one `heap_insert` each and must land where those would put them: every page
+/// switch asks the FSM first, and the pages a batch extended by at once (`BulkInsertStateData::next_free`) are taken
+/// only when it names none.
+pub const TABLE_INSERT_ROW_PLACEMENT: i32 = 0x2000;
 /// pgrust (no C flag): the caller is a ModifyTable statement that ends with `table_finish_bulk_insert` and then
 /// takes the rows placed late through `table_take_placed`, so the AM may hold an inserted row until then (the slot's
 /// `tts_tid` stays invalid). Heap places every row at once and ignores it.

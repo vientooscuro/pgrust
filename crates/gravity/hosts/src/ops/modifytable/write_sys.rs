@@ -82,6 +82,14 @@ impl SysCols {
         (self.rel, self.filled, self.header_ok) = (rel, true, true);
     }
 
+    /// A row held back by its batch: only `tableoid` is read of it (the plan batches no RETURNING of its other system
+    /// columns).
+    pub(crate) fn unplaced(&mut self, rel: Oid) {
+        if self.on {
+            (self.rel, self.filled, self.header_ok) = (rel, true, true);
+        }
+    }
+
     /// The row in `slot` (a DELETE's fetched version, an AM's inserted slot): `slot_getsysattr`, which raises for a
     /// slot without a tuple header as PostgreSQL's does.
     pub(crate) fn from_slot(&mut self, slot: &SlotData<'_>, rel: Oid) -> PgResult<()> {

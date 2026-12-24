@@ -500,4 +500,15 @@ mod tests {
         assert!(errcode_is_category(ERRCODE_DATA_EXCEPTION));
         assert!(!errcode_is_category(ERRCODE_DIVISION_BY_ZERO));
     }
+
+    #[test]
+    fn a_context_without_details_never_makes_the_error() {
+        let mut quiet = crate::SoftErrorContext::new(false);
+        assert_eq!(crate::ereturn_with(Some(&mut quiet), 7, || unreachable!("nobody reads it")).unwrap(), 7);
+        assert!(quiet.error_occurred() && quiet.error().is_none());
+        let mut full = crate::SoftErrorContext::new(true);
+        assert_eq!(crate::ereturn_with(Some(&mut full), 7, || crate::PgError::error("said")).unwrap(), 7);
+        assert!(full.error().is_some());
+        assert!(crate::ereturn_with(None, 7, || crate::PgError::error("said")).is_err());
+    }
 }

@@ -1,8 +1,8 @@
 //! A btree bitmap probe through a frozen index image (nbtree `IndexImage` / `ImageRel`): the morsel leader's bitmap
 //! build reads the index by storage locator with catalog answers from the image's tables, the read path a pool thread
 //! runs, instead of through the relcache entry. Taken only when the image holds (a btree, not backend-local, every
-//! function it can call pool-hosted) and the transaction is not SERIALIZABLE (the image takes no predicate locks); else
-//! the caller keeps the relation path. The image is captured per call and never kept: a REINDEX moves the locator.
+//! function it can call pool-hosted) and the transaction is not SERIALIZABLE (the relation path locks
+//! page by page; `getbitmap_wide` locks the whole index instead); else the caller keeps the relation path. The image is captured per call and never kept: a REINDEX moves the locator.
 //! The pgstat counts are the relation path's: idx_scan (bt_first per primitive scan), idx_tup_read (the TIDs reported,
 //! index_getbitmap's) and the index's blocks fetched / hit, landed on the index's entry here.
 //! Fire record (PGRUST_GRAVITY_REPORT): `index.image` when the build went through the image, `index.image.refused` when a
@@ -84,20 +84,19 @@ pub fn install_fan_out(f: FanOut) {
 /// parallel btree scan through its own image view and scan (`maxbytes / width` of bitmap each), the leader unions the
 /// frozen bitmaps into `tbm`. `None` when the image path or the fan-out does not apply (`tbm` untouched: the caller
 /// walks); backward scans are not asked for here (the morsel form's walk is forward).
+/// Under SERIALIZABLE the leader locks the index whole. That costs a writer nothing: the bitmap's heap source locked the heap
+/// whole at its bind, and an entry goes into the index only for a row written to that heap.
 #[allow(clippy::too_many_arguments)]
 pub fn getbitmap_wide(index: &Relation<'_>, snapshot: &Rc<SnapshotData<'static>>, keys: &[ScanKeyData], in_recovery: bool, width: u16, maxbytes: usize, tbm: &mut tidbitmap::TIDBitmap<'_>) -> PgResult<Option<u64>> {
     let Some(fan) = FAN_OUT.get().copied() else { return Ok(None) };
     if width < 2 || index.rd_rel.relam != BTREE_AM_OID {
         return Ok(None);
     }
-    if xact_seams::isolation_is_serializable::is_installed() && xact_seams::isolation_is_serializable::call() {
-        return Ok(None);
-    }
     let Some(images) = keys.iter().map(SharedScanKey::of).collect::<Option<Vec<SharedScanKey>>>() else { return Ok(None) }; // alloc: Cold
     if !images.iter().all(|k| k.func == 0 || gravity_fn::session::pool_hosted(k.func)) {
         return Ok(None);
     }
-    let Some(img) = nbtree::IndexImage::capture(index)? else { return Ok(None) };
+    let Some(img) = nbtree::IndexImage::capture_locked(index, snapshot)? else { return Ok(None) };
     if !img.proc_oids().all(gravity_fn::session::pool_hosted) {
         return Ok(None);
     }

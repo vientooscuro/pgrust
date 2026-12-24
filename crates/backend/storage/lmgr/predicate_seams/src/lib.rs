@@ -170,6 +170,12 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
+    // A read on this thread concerns SSI: its transaction's or its claim's
+    // leader's.
+    pub fn serializable_read_active() -> bool
+);
+
+seam_core::seam!(
     // Makes `shared` this thread's (None: no claim); returns what it replaced.
     pub fn enter_shared_read(shared: Option<SharedRead>) -> Option<SharedRead>
 );

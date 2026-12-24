@@ -1,7 +1,7 @@
 # A row-locking SELECT whose first plan Gravity refuses (a hash join that
 # drains its build side below a Sort) runs under another plan on every road
 # that opens a portal: the statement itself, not another one of its message,
-# with its rows locked.
+# with its rows locked. EXPLAIN shows the plan it runs under.
 
 setup
 {

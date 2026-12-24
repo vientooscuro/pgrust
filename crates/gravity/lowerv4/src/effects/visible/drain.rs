@@ -40,7 +40,13 @@ impl Gx<'_, '_> {
     /// Result's one row, every op before its probe, the probe's keys and quals and its run-time pruning's step expressions
     /// raising nothing and calling no user or VOLATILE function, reading no slot but the builds it probes.
     pub(crate) fn quiet_drain_arms(&self, first: usize, last: usize) -> bool {
-        (first..=last).all(|q| arm_quiet(self, q))
+        (first..=last).all(|q| arm_quiet(self, q, false))
+    }
+
+    /// `quiet_drain_arms`, but the arms' join qual may raise: it runs on a pair whose keys matched, so over a build PG
+    /// found rows in, where PG runs every arm too, in the arms' order.
+    pub(crate) fn drain_arms_run(&self, first: usize, last: usize) -> bool {
+        (first..=last).all(|q| arm_quiet(self, q, true))
     }
 }
 
@@ -532,8 +538,8 @@ pub(crate) fn source_still(gx: &Gx<'_, '_>, p: &gravity_decompose::PipelineNode<
     }
 }
 
-/// `Gx::quiet_drain_arms`'s test of arm `q` (drain/arms.rs's `quiet`, moved as it was).
-fn arm_quiet(gx: &Gx<'_, '_>, q: usize) -> bool {
+/// `Gx::quiet_drain_arms`'s test of arm `q` (drain/arms.rs's `quiet`, moved as it was); `qual_raises`: `drain_arms_run`'s.
+fn arm_quiet(gx: &Gx<'_, '_>, q: usize, qual_raises: bool) -> bool {
     let p = &gx.pipelines()[q];
     let still = |n: Node<'_>| (gx.fx(n).quiet() || quiet_cmp(gx, n)) && !gx.fx(n).user_calls() && !gx.fx(n).volatile_any();
     let src = source_still(gx, p, &still);
@@ -543,7 +549,7 @@ fn arm_quiet(gx: &Gx<'_, '_>, q: usize) -> bool {
             Op::Filter(n) | Op::Gate(n) => still(*n),
             Op::Project(l) => l.iter().all(still),
             Op::Append(AppendDesc::Arm { prune, .. }) => prune.as_ref().is_none_or(|d| steps(d, &mut |o| o.exprs.iter().all(still))),
-            Op::Join(JoinDesc::Probe { keys, qual, .. }) => keys.iter().chain(qual.iter()).all(still),
+            Op::Join(JoinDesc::Probe { keys, qual, .. }) => keys.iter().all(still) && qual.iter().all(|n| still(n) || qual_raises && !gx.fx(n).user_calls() && !gx.fx(n).volatile_any()),
             _ => false,
         })
 }

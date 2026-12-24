@@ -53,15 +53,20 @@ pub struct Found {
     /// function may call a VOLATILE writer, which `acts` (read from declared volatility) does not show. A node the walk
     /// does not know and a domain CHECK set it.
     pub may_write: bool,
+    /// A call whose answer the rows an INSERT puts in move (`types_core::quiet::INSERT_MOVES`), or an unknown node.
+    pub insert_moves: bool,
+    /// A call that advances a sequence or the PRNG, which an error does not take back (`types_core::quiet::outlives_abort`),
+    /// or an unknown node.
+    pub outlives_abort: bool,
 }
 
 impl Found {
-    pub const CLEAN: Found = Found { volatility: Volatility::Immutable, raise_free: true, rescan_stable: true, parallel: Parallel::Safe, user_call: false, acts_past_call: false, local_state: false, order_call: false, acts: false, may_write: false };
+    pub const CLEAN: Found = Found { volatility: Volatility::Immutable, raise_free: true, rescan_stable: true, parallel: Parallel::Safe, user_call: false, acts_past_call: false, local_state: false, order_call: false, acts: false, may_write: false, insert_moves: false, outlives_abort: false };
     /// A coercion to a domain: PostgreSQL 18.6 runs every CHECK of the domain chain at each one (ExecEvalConstraintCheck),
     /// and a CHECK may call user or VOLATILE code. One whose constraints the facts cannot read (`Facts::domain_checks`;
     /// D3796: the F4 walk reads those it can) fails closed: it acts, calls user code and may raise.
-    pub const DOMAIN_CHECK: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: true, parallel: Parallel::Safe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true };
-    pub const UNKNOWN: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: false, parallel: Parallel::Unsafe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true };
+    pub const DOMAIN_CHECK: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: true, parallel: Parallel::Safe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true, insert_moves: true, outlives_abort: true };
+    pub const UNKNOWN: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: false, parallel: Parallel::Unsafe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true, insert_moves: true, outlives_abort: true };
 
     pub(crate) fn add(&mut self, o: Found) {
         self.parallel = self.parallel.max(o.parallel);
@@ -74,6 +79,8 @@ impl Found {
         self.order_call |= o.order_call;
         self.acts |= o.acts;
         self.may_write |= o.may_write;
+        self.insert_moves |= o.insert_moves;
+        self.outlives_abort |= o.outlives_abort;
     }
 }
 
@@ -83,6 +90,8 @@ impl Found {
     pub(crate) fn local_marks(&mut self, oid: u32, p: &FuncProps) {
         self.acts_past_call |= p.volatility == Volatility::Volatile && !types_core::quiet::call_local_act(oid);
         self.local_state |= types_core::quiet::call_local_state(oid);
+        self.insert_moves |= types_core::quiet::insert_moves(oid);
+        self.outlives_abort |= types_core::quiet::outlives_abort(oid);
         let (act, draw) = (types_core::quiet::call_local_act(oid), types_core::quiet::call_local_draw(oid));
         self.order_call |= p.volatility == Volatility::Volatile && (crate::effects::user_code(oid) || act && !draw || types_core::quiet::call_local_state(oid));
     }

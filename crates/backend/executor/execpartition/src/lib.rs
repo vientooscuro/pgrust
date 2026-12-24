@@ -22,6 +22,8 @@ const PARTITION_CACHED_FIND_THRESHOLD: i32 = 16;
 
 // PartitionDispatch: one partitioned table in the routing tree, its
 // partsupfunc resolved once onto the dispatch (rule 4).
+pub use partcache::PartitionKeyData;
+
 struct PartitionDispatch<'mcx> {
     rel: Relation<'mcx>,
     key: std::rc::Rc<partcache::PartitionKeyData>,
@@ -139,10 +141,11 @@ impl<'mcx> PartitionTupleRouting<'mcx> {
     }
 
     // ExecInitPartitionInfo's ri_RootToPartitionMap + ri_PartitionTupleSlot.
-    fn leaf_index(&mut self, oid: Oid) -> PgResult<usize> {
+    fn leaf_index(&mut self, oid: Oid, before_open: &mut dyn FnMut() -> PgResult<()>) -> PgResult<usize> {
         if let Some(i) = self.leaves.iter().position(|r| r.rd_id == oid) {
             return Ok(i);
         }
+        before_open()?;
         let rel = table::table_open(self.mcx, oid, RowExclusiveLock)?;
         let map = tupdesc::build_attrmap_by_name_if_req(
             self.mcx,
@@ -155,6 +158,11 @@ impl<'mcx> PartitionTupleRouting<'mcx> {
         self.leaf_check_slots.push(None);
         self.leaves.push(rel);
         Ok(self.leaves.len() - 1)
+    }
+
+    /// The partition keys routing has compared by so far, the root's first: one per partitioned table opened.
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &PartitionKeyData> {
+        self.dispatches.iter().map(|d| &*d.key)
     }
 
     #[inline]
@@ -180,6 +188,18 @@ impl<'mcx> PartitionTupleRouting<'mcx> {
         eval_mcx: Mcx<'_>,
         pdir: &mut Option<PartitionDirectory<'mcx>>,
         modified_cols: Option<&types_nodes::Bitmapset<'mcx>>,
+    ) -> PgResult<usize> {
+        self.find_partition_after(slot, eval_mcx, pdir, modified_cols, &mut || Ok(()))
+    }
+
+    /// `find_partition`, `before_open` run before a partition the routing has not opened yet is locked.
+    pub fn find_partition_after(
+        &mut self,
+        slot: &mut SlotData<'mcx>,
+        eval_mcx: Mcx<'_>,
+        pdir: &mut Option<PartitionDirectory<'mcx>>,
+        modified_cols: Option<&types_nodes::Bitmapset<'mcx>>,
+        before_open: &mut dyn FnMut() -> PgResult<()>,
     ) -> PgResult<usize> {
         let mcx = self.mcx;
         // C ExecFindPartition's routing-root pre-check (execPartition.c:286-
@@ -323,7 +343,7 @@ impl<'mcx> PartitionTupleRouting<'mcx> {
                 )
             };
             if is_leaf {
-                let idx = self.leaf_index(oid)?;
+                let idx = self.leaf_index(oid, before_open)?;
                 if is_default {
                     // C converts from the ROOT slot via the root-to-child map
                     // (never from the intermediate level's layout).
@@ -369,6 +389,7 @@ impl<'mcx> PartitionTupleRouting<'mcx> {
             if let Some(i) = self.dispatches.iter().position(|d| d.rel.rd_id == oid) {
                 dispatch_idx = i;
             } else {
+                before_open()?;
                 let sub = table::table_open(self.mcx, oid, RowExclusiveLock)?;
                 assert!(sub.rd_rel.relkind == RELKIND_PARTITIONED_TABLE);
                 dispatch_idx = self.init_dispatch(sub, Some(parent_idx), pdir)?;

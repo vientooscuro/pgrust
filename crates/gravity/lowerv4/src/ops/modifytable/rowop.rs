@@ -111,7 +111,7 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
         // C4 (R83, D2050): the producers its recheck reruns are asked of the write road's admission (rerun/epq/write_road.rs)
         Cmd::Update | Cmd::Delete | Cmd::Merge => {
             // D3605: or a producer's nest inner's (nest_write.rs `producer_inners`)
-            let inners = w.is_some_and(|w| super::nest_ref::chain(px.gx, k, w) || super::nest_write::dml_chain(px.gx, k, w) || super::nest_write::producer_inners(px.gx, k, w));
+            let inners = w.is_some_and(|w| super::nest_ref::chain(px.gx, k, w) || super::nest_write::dml_chain(px.gx, k, w) || super::nest_write::producer_inners(px.gx, k, w) || super::update_built::nest_chain(px.gx, k, w));
             let marks = crate::rerun::epq::marks::sites_in(px, k, node, w.map_or(&[][..], |w| &w.mark_descs[..]), &|rti| w.is_some_and(|w| w.targets.iter().any(|t| t.rti == rti)), inners);
             if let Some(w) = w {
                 let targets: PgVec<'_, u32> = w.targets.iter().map(|t| t.rti).collect_in(px.mcx());
@@ -514,12 +514,12 @@ fn shares(s: &WritePlan, p: &WritePlan, several: bool) -> bool {
     if !several {
         return s == p;
     }
-    let WritePlan { target_rel, indexes, cmd, lock, wait, conflict, arbiters, route, old, sys, sys_header, cte, sys_old, epq_ir, checks_of, defer } = s;
+    let WritePlan { target_rel, indexes, cmd, lock, wait, conflict, arbiters, route, old, sys, sys_header, cte, sys_old, epq_ir, checks_of, defer, apart, batch } = s;
     let route = match (route, &p.route) {
         (Some(a), Some(b)) => a.root == b.root && a.moves == b.moves && b.leaves.is_empty(),
         _ => false,
     };
-    route && (*target_rel, cmd, lock, wait, conflict, *old, *sys, *sys_header, *cte, *sys_old, *epq_ir, *checks_of) == (p.target_rel, &p.cmd, &p.lock, &p.wait, &p.conflict, p.old, p.sys, p.sys_header, p.cte, p.sys_old, p.epq_ir, p.checks_of) && *defer == p.defer && *indexes == p.indexes && *arbiters == p.arbiters
+    route && (*target_rel, cmd, lock, wait, conflict, *old, *sys, *sys_header, *cte, *sys_old, *epq_ir, *checks_of) == (p.target_rel, &p.cmd, &p.lock, &p.wait, &p.conflict, p.old, p.sys, p.sys_header, p.cte, p.sys_old, p.epq_ir, p.checks_of) && (*defer, *apart, *batch) == (p.defer, p.apart, p.batch) && *indexes == p.indexes && *arbiters == p.arbiters
 }
 
 /// The write site the first arm of a write over several result relations claimed, by its ModifyTable node, its old site

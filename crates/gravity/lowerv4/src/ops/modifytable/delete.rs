@@ -218,7 +218,7 @@ fn admit(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, a: ArenaRef) -> (u32, Wri
         _ => false,
     };
     let arm = |o: &Op<'_>| several && matches!(o, Op::Append(AppendDesc::Arm { .. }));
-    let chain = p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).all(|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_)) || arm(o) || crate::rerun::epq::marks::write_joins(o));
+    let chain = p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).all(|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_)) || arm(o) || crate::rerun::epq::marks::write_joins(o) || crate::ops::modifytable::update_built::left_built(gx, k, w, o));
     // producerchain: or the outer of INNER nested loops over REFERENCE-marked relations' heap scans (write/nest_ref.rs)
     let chain = chain || !several && crate::ops::modifytable::nest_ref::chain(gx, k, w);
     // D882: otherwise write.lock's end (make_end); D1933 (c): or the outer of one nested loop over a Material (nest_outer.rs)

@@ -18,7 +18,7 @@ use types_nodes::parsenodes::{ExplainStmt, ObjectType, Query};
 use types_nodes::rawnodes::{CreateTableAsStmt, IntoClause};
 use types_nodes::plannodes::PlannedStmt;
 use types_nodes::{Node, NodeTag};
-use types_portal::{ParamListHandle, QueryEnvHandle, CURSOR_OPT_PARALLEL_OK};
+use types_portal::{CachedPlanHandle, ParamListHandle, QueryEnvHandle, CURSOR_OPT_PARALLEL_OK};
 use types_slot::{EXEC_FLAG_EXPLAIN_GENERIC, EXEC_FLAG_EXPLAIN_ONLY, EXEC_FLAG_RUN_WHOLE};
 use types_tuple::TupleDescData;
 use tupdesc::{CreateTemplateTupleDesc, TupleDescInitEntry};
@@ -99,6 +99,7 @@ pub fn ExplainQuery<'mcx>(
         }
     } else {
         let last = rewritten.len() - 1;
+        es.several = last > 0;
         for (i, q) in rewritten.into_iter().enumerate() {
             ExplainOneQuery(mcx, q, CURSOR_OPT_PARALLEL_OK, None, &mut es, query_string, params, query_env)?;
             if i != last {
@@ -181,8 +182,22 @@ pub fn standard_ExplainOneQuery<'mcx>(
     let mem_before = if es.memory { Some(mem_snapshot(mcx)) } else { None };
     let bufusage_start = if es.buffers { Some(instrument::pg_buffer_usage()) } else { None };
     let planstart = Instant::now();
+    // the planner consumes the query; a write or a row-locking SELECT may be planned once more below, unless a function folded by the planner
+    // moved a setting (the role, search_path) in between
+    let settings = guc::store::plan_settings_generation();
+    // (GENERIC_PLAN's has no values to run with)
+    let again = match !es.generic && (query.commandType != CmdType::CMD_SELECT || query.hasModifyingCTE || !query.rowMarks.is_nil()) {
+        true => Some(copyfuncs::copy_query(mcx, &query)?),
+        false => None,
+    };
     let plan = postgres::simple_query::pg_plan_query(mcx, mcx::leak_in(mcx::alloc_in(mcx, query)?), query_string, cursor_options, params)?
         .expect("planner will not cope with utility statements");
+    let plan: &'mcx PlannedStmt<'mcx> = mcx::alloc_leak_in(mcx, plan)?;
+    // a write Gravity refuses under this plan runs under another one (pquery `run_replanned`): that is the plan to show
+    let instead = match &again {
+        Some(query) if settings == guc::store::plan_settings_generation() => pquery::plan_run_instead(plan, CachedPlanHandle::NULL, Some(query), query_string, params, query_env, !es.several)?,
+        _ => None,
+    };
     let planduration = planstart.elapsed();
     let mem_counters = mem_before.map(|b| mem_counters_since(mcx, b));
     let bufusage = bufusage_start.map(|start| {
@@ -190,18 +205,11 @@ pub fn standard_ExplainOneQuery<'mcx>(
         instrument::buffer_usage_accum_diff(&mut b, &instrument::pg_buffer_usage(), &start);
         b
     });
-    ExplainOnePlan(
-        mcx,
-        plan,
-        into,
-        es,
-        query_string,
-        params,
-        query_env,
-        planduration,
-        bufusage.as_ref(),
-        mem_counters.as_ref(),
-    )
+    if let Some(stmt) = instead.as_ref().and_then(|p| p.stmt()) {
+        let stmt: &'mcx PlannedStmt<'mcx> = mcx::alloc_leak_in(mcx, copyfuncs::copy_planned_stmt(mcx, stmt)?)?;
+        return ExplainOnePlanRef(mcx, stmt, into, es, query_string, params, query_env, planduration, bufusage.as_ref(), mem_counters.as_ref());
+    }
+    ExplainOnePlanRef(mcx, plan, into, es, query_string, params, query_env, planduration, bufusage.as_ref(), mem_counters.as_ref())
 }
 
 // MemoryContextCounters (memutils.h) projection: (totalspace, totalspace -

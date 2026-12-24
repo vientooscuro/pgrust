@@ -9,7 +9,7 @@
 //!   root is a probed TID (PostgreSQL's heap_hot_search_buffer from the index's TID). A step marked wide has an order-free
 //!   end (widen.rs), so the block order is never seen.
 //! The image is captured once per execution on the leader (exec runner plan.rs, `capture`), with bitmap_image.rs's gates
-//! (a btree, not backend-local, every function it or the keys call pool-hosted, not SERIALIZABLE); when it does not hold,
+//! (a btree, not backend-local, every function it or the keys call pool-hosted); when it does not hold,
 //! the execution runs the pipeline on the leader alone (D3014O P3), so a worker's probe never runs without one.
 //! pgstat: the index's scans (one per probe, `idx_scan`), the TIDs it returned (`idx_tup_read`) and its block reads land at
 //! the unbind (the leader's thread), as the heap's fetched tuples do (`SampleFilter::BITMAP`).
@@ -65,15 +65,13 @@ impl WorkerProbe {
     }
 
     /// The execution's image of `index` (the site's), for the workers (exec runner plan.rs files it in the execution's
-    /// `Resolved`): `None` when it does not hold: not imageable, a function it or a key calls not pool-hosted, or a
-    /// SERIALIZABLE transaction (the image takes no predicate lock). The leader's thread, once per execution; it goes with
+    /// `Resolved`): `None` when it does not hold: not imageable, a function it or a key calls not pool-hosted. A
+    /// SERIALIZABLE read under `snapshot` locks the whole index first (`capture_locked`): the exec's `keep_probes_fine`
+    /// weighs that before it asks. The leader's thread, once per execution; it goes with
     /// the execution's `Resolved` (a REINDEX moves the locator; the next execution captures its own).
     /// `in_recovery` is the leader's `TransactionStartedDuringRecovery`.
-    pub fn capture(&self, index: &Relation<'_>, in_recovery: bool) -> PgResult<Option<Arc<Filed>>> {
-        if xact_seams::isolation_is_serializable::is_installed() && xact_seams::isolation_is_serializable::call() {
-            return Ok(None);
-        }
-        let Some(img) = nbtree::IndexImage::capture(index)? else { return Ok(None) };
+    pub fn capture(&self, index: &Relation<'_>, snapshot: &types_snapshot::SnapshotData<'_>, in_recovery: bool) -> PgResult<Option<Arc<Filed>>> {
+        let Some(img) = nbtree::IndexImage::capture_locked(index, snapshot)? else { return Ok(None) };
         if !img.proc_oids().all(gravity_fn::session::pool_hosted) || !self.keys.iter().all(|k| gravity_fn::session::pool_hosted(k.sk_func.fn_oid)) {
             return Ok(None);
         }
@@ -152,6 +150,10 @@ impl SampleFilter for ProbeFilter {
     const BITMAP: bool = true;
     const RING: bool = false;
 
+    fn listed(&self, out: &mut crate::ops::scan::heap_source::PageBits) -> bool {
+        self.pages.listed(out)
+    }
+
     fn home(&mut self, owner: crate::ops::scan::heap_source::HeldOwner) {
         self.pages.set_owner(owner);
     }
@@ -192,6 +194,12 @@ impl SampleFilter for ProbeFilter {
     /// The visible tuples whose HOT chain root is a probed offset (tid_pages.rs).
     fn keep_page(&mut self, _blk: BlockNumber, page: PageRef<'_>, vis: &mut [u16]) -> PgResult<usize> {
         self.pages.keep_page(page, vis)
+    }
+
+    /// A worker slot binds every site a worker might probe; one this execution filed no image for has no probe to run
+    /// (`view` refuses), so its heap keeps the locks of the leader's own index source.
+    fn reads(&self) -> bool {
+        self.filed.is_some()
     }
 
     /// The execution's image from its `Resolved` (the binding's): the one its leader captured for this registry entry,
