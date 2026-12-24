@@ -19,3 +19,9 @@ upstream.
   to C PostgreSQL 18.6 running the spec with
   `max_parallel_workers_per_gather = 0` (its planner also disables
   parallel mode then).
+- `expected/lateral-copy-recheck.out`. A recheck of a concurrently updated
+  row beside a subquery's copied row (ROW_MARK_COPY) that Gravity would make
+  by running the subquery again is refused (0A000) where PostgreSQL 19 hands
+  on the row the statement carried: another value, or no row, would be
+  silent. Every other permutation is PostgreSQL's output; the spec's header
+  names the refused steps and PostgreSQL's answers.

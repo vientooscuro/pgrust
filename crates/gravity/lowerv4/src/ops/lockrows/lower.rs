@@ -220,9 +220,6 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
         Form::Marks { fam } => return crate::ops::lockrows::marks::make(px, k, j, node, d, fam),
         Form::Runner(r) => r,
     };
-    if product || subs {
-        crate::rerun::epq::marks::refuse_copies(px, k, &d.marks);
-    }
     let marks = match product || subs {
         true => crate::rerun::epq::marks::Marks::none(px.mcx()),
         false => crate::rerun::epq::marks::sites_in(px, k, node, &d.marks, &|rti| d.marks.iter().any(|m| m.rti == rti && m.lock != LockKind::None), true),
@@ -437,10 +434,6 @@ pub(crate) fn ref_copy(gx: &crate::graph::Gx<'_, '_>, k: usize, j: usize, d: &Lo
         return None;
     }
     let (x, at, _) = crate::rerun::epq::ref_copy::inner(gx, q, jn, c)?;
-    // a bare scan's stored row is not taken here (marks.rs `refuse_copies`)
-    if crate::rerun::epq::marks::bare(gx, x) {
-        return None;
-    }
     let up = crate::rerun::epq::copy_row::upstream(gx, x, at);
     let quiet = up.iter().all(|&u| u < ps.len() && !Census(gx).init_member(u) && !ps[u].ops.iter().any(|o| matches!(o, Op::Write(_) | Op::Lock(_))));
     let fed = pq.desc.consumes.iter().all(|&s| up.iter().any(|&u| ps[u].desc.produces() == Some(s)));

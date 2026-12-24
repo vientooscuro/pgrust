@@ -170,6 +170,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     };
     let rti = u32::from(*scanrelid);
     let copy = crate::rerun::epq::marks::copied(gx, rti).then(|| {
+        crate::rerun::epq::marks::take_copy(px, k, rti);
         // mergecmd 9 (COPYROW): the site marks.rs `copy_pos` made first for a rechecking pipeline's own VALUES scan
         if let Some(at) = px.ext::<crate::rerun::epq::marks::CopySites>(crate::face::kinds::Face::End).and_then(|c| c.0.iter().find(|e| e.0 == rti)).map(|e| e.1.clone()) {
             return at;

@@ -128,7 +128,6 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     // mergecmd 9 (COPYROW): or a MERGE's own COPY row (over a nested loop whose outer is a VALUES scan, or a subquery or
     // function row's copy entry): its stored row is the one row the recheck enters with (`copy_pos`)
     let others: PgVec<'_, &RowMark> = marks.iter().filter(|m| !m.parent && !target(m.rti)).collect_in(mcx);
-    refuse_copies(px, k, marks);
     let write = gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::Write(_)));
     let merge = gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::Write(w) if w.cmd == gravity_program::Cmd::Merge));
     // writesubplan A2: or a write's COPY row entering in such a nest's inner (`nest_copy`: a view's OFFSET 0 subquery a
@@ -145,6 +144,10 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     // pipelines, which run after the statement's own (ops/modifytable/post.rs `reads_product`); D3379 LOCKPOST: a row lock too
     let reads = crate::ops::modifytable::post::reads_product(gx, k);
     if !reads && !nested && !own_ref && !(merge && others.iter().any(|m| m.mark == RowMarkType::ROW_MARK_COPY && own_copy(gx, k, m.rti)) || nest && !others.is_empty()) {
+        // a COPY row not stored: the recheck would run its scan again, whose position is no row of its own (`own_pos`)
+        if others.iter().any(|m| m.mark == RowMarkType::ROW_MARK_COPY) {
+            refuse_copies(px, k);
+        }
         return Marks::none(mcx);
     }
     let Some(tid) = typefacts::facts_of(gx.facts, TIDOID) else { crate::refuse!(node, Reason::Bug { payload: "the tid type the catalog does not know" }) };
@@ -257,6 +260,7 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
         }
         if m.mark == RowMarkType::ROW_MARK_COPY {
             let (q, pos, up) = copy_pos(px, k, node, m, write, inners, &copies);
+            px.ext_mut::<CopySites>(Face::End).4.push_in((k, m.rti));
             entry_own |= q == k;
             made.push_in(q);
             made.extend_in(up.iter().copied()); // D732-rest: never rerun (recheck_skip)
@@ -843,37 +847,29 @@ pub(crate) fn init_members<'g>(px: &Px<'g, '_>) -> PgVec<'g, usize> {
 }
 
 /// EvalPlanQual hands a subquery's scan the row the statement carried (its whole-row copy), whatever the newest version of
-/// the row its parameters came from. A recheck here may run the subquery again, its scans held at the rows they stood on:
-/// another value, or no row. Until each takes the copy, a recheck beside such a row is refused: a parameterized subquery's
-/// in a nested loop, and under a row lock one that is a bare scan (`(SELECT .. OFFSET 0)`) or read by a merge join.
-pub(crate) fn refuse_copies(px: &mut Px<'_, '_>, k: usize, marks: &[RowMark]) {
+/// the row its parameters came from. A recheck whose lowering does not is refused at run time (exec rerun/epq.rs
+/// `recheck_on`), as running the subquery again gives another value, or no row, its scans held at the rows they stood on.
+fn refuse_copies(px: &mut Px<'_, '_>, k: usize) {
+    px.declare_proto(gravity_program::protos::Proto::new(gravity_program::protos::ProtoKind::CopyRefused, k as u16));
+}
+
+/// Pipeline or nest inner `x` was lowered to read COPY mark `rti`'s stored row on a recheck.
+pub(crate) fn take_copy(px: &mut Px<'_, '_>, x: usize, rti: u32) {
+    px.ext_mut::<CopySites>(Face::End).5.push_in((x, rti));
+}
+
+/// A stored COPY row (`copy_pos`) that some scan of its subquery, function or VALUES list was lowered without reading: a
+/// nest inner no copy entry is made for (one a rerun set fills again), a side a join.buildside swap moved, or a
+/// Material's fill in pull form, its reader running the child's scan itself.
+fn refuse_untaken(px: &mut Px<'_, '_>) {
     let gx = px.gx;
-    let ps = gx.pipelines();
-    let lock = marks.iter().any(|m| m.lock != LockKind::None);
-    let merged = || (0..ps.end()).any(|q| ps[q].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Merge { .. }))));
-    let refused = |m: &RowMark| {
-        let row = gx.graph.record_rows.iter().find(|r| r.scanrelid == m.rti);
-        let scans = |q: usize| row.is_some_and(|r| crate::rerun::epq::copy_row::boundary(gx, q, r).is_some()) || own_values(gx, q, m.rti);
-        lock && merged() || (0..ps.end()).filter(|&q| scans(q)).any(|q| parameterized(gx, q) || lock && bare(gx, q))
-    };
-    if marks.iter().any(|m| !m.parent && m.mark == RowMarkType::ROW_MARK_COPY && refused(m)) {
-        px.declare_proto(gravity_program::protos::Proto::new(gravity_program::protos::ProtoKind::CopyRefused, k as u16));
+    let untaken = px.ext::<CopySites>(Face::End).and_then(|c| {
+        let taken = |x: usize, rti: u32| c.5.contains(&(x, rti));
+        c.4.iter().find(|&&(_, rti)| (0..gx.pipelines().end()).any(|x| own_copy(gx, x, rti) && !taken(x, rti))).map(|e| e.0)
+    });
+    if let Some(k) = untaken {
+        refuse_copies(px, k);
     }
-}
-
-/// Whether embedded inner `q`, or one it is embedded in, is a nested loop's that takes parameters.
-fn parameterized(gx: &Gx<'_, '_>, q: usize) -> bool {
-    let ps = gx.pipelines();
-    let inners = ps.inners();
-    let at = |q: usize| q.checked_sub(ps.len()).map(|i| inners[i].0);
-    core::iter::successors(at(q), |&(q, _)| at(q)).any(|(q, j)| matches!(&ps[q].ops[j], Op::Join(JoinDesc::Nest { params, .. }) if !params.is_nil()))
-}
-
-/// Whether pipeline `q` hands on one heap scan's rows, filtered and projected, whatever takes them.
-pub(crate) fn bare(gx: &Gx<'_, '_>, q: usize) -> bool {
-    let p = &gx.pipelines()[q];
-    let plain = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_) | Op::Join(JoinDesc::Build { .. } | JoinDesc::Spool));
-    scan_of(&p.source).is_some() && p.ops.iter().all(plain)
 }
 
 /// D732: a COPY mark's producer (a VALUES scan of its range table index, made as its graph pipeline, writing and locking
@@ -1222,14 +1218,16 @@ pub fn place_rows(px: &Px<'_, '_>, d: &mut SiteDesc) {
 /// D732: the copy sites the VALUES scans made (range table index, the site numbered late: after every source site, as
 /// exec's positional host registry needs); D776 / D884: in the same Face::End slot (one type per face), the pipelines
 /// whose marked-row sites wait for their source site, with the node a refusal names; D3497: the pipelines whose own
-/// source the recheck scans again whole (`place_rescans`).
-pub struct CopySites<'g>(pub PgVec<'g, (u32, Rc<Cell<usize>>)>, PgVec<'g, (usize, i32)>, PgVec<'g, usize>, pub PgVec<'g, u32>);
-crate::frame::px::ext_g!(CopySites<'g>, |m| CopySites(PgVec::new_in(m), PgVec::new_in(m), PgVec::new_in(m), PgVec::new_in(m)));
+/// source the recheck scans again whole (`place_rescans`); the stored COPY rows, each with its rechecking pipeline, and the
+/// scans that read one (`refuse_untaken`).
+pub struct CopySites<'g>(pub PgVec<'g, (u32, Rc<Cell<usize>>)>, PgVec<'g, (usize, i32)>, PgVec<'g, usize>, pub PgVec<'g, u32>, PgVec<'g, (usize, u32)>, PgVec<'g, (usize, u32)>);
+crate::frame::px::ext_g!(CopySites<'g>, |m| CopySites(PgVec::new_in(m), PgVec::new_in(m), PgVec::new_in(m), PgVec::new_in(m), PgVec::new_in(m), PgVec::new_in(m)));
 
 /// D3497: each pipeline whose own scan a recheck runs again whole (update_built.rs `copied_one`: the one live member of a
 /// flattened UNION ALL its COPY mark names, which PostgreSQL's EvalPlanQual scans again, no row substituted), named to
 /// exec epq.rs `rescans` by its source site once numbered (`Px::place_late_sites`), as a SubPlan's own scans are.
 pub fn place_rescans(px: &mut Px<'_, '_>) {
+    refuse_untaken(px);
     let mcx = px.mcx();
     let own: PgVec<'_, usize> = px.ext::<CopySites>(Face::End).map_or_else(|| PgVec::new_in(mcx), |c| mcx::to_vec_in(&c.2[..], mcx));
     for k in own {
@@ -1471,8 +1469,8 @@ pub fn store(b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals, node: i3
             let (l_store, held) = (b.create_block(&[]), crate::rerun::epq::copy_row::copying(b, env, m.site.get()));
             b.cond_br(held, (l_join, &[]), (l_store, &[]));
             b.switch_to(l_store);
-            // D732: the row's datum (its record's image lives in the build the stopped row was probed against, which the
-            // stopped node keeps through the host call and so through the recheck)
+            // D732: the row's datum (its record's image lives until the host call's recheck, which copies it first: exec
+            // rerun/epq/raw.rs `own_copies`)
             let flags = b.iconst(Type::I32, (POS_VALID | POS_ROW) as i64);
             b.store(env.ctx, s + site::POS_FLAGS as i32, flags);
             b.store_unaligned(env.ctx, s + site::POS_REL as i32, d);

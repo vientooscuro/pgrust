@@ -171,6 +171,9 @@ fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &m
     if program.v4.iter().flat_map(|d| d.protos.iter()).any(|p| p.kind == gravity_program::protos::ProtoKind::CopyRefused) {
         return Err(crate::runner::refused("a recheck of a concurrently updated row beside a subquery's row (EvalPlanQual takes the row it had)"));
     }
+    let mut images = Vec::new(); // alloc: Cold
+    let copies = raw::own_copies(program, positions, &mut images);
+    let positions = copies.as_deref().unwrap_or(positions);
     let mut values = vec![0u64; natts]; // alloc: Cold
     let mut isnull = vec![0u8; natts]; // alloc: Cold
     // D470: the row's by-reference images, owned here (the recheck node's region is its own again after the recheck)

@@ -432,6 +432,7 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     let sub = || k < gx.pipelines().len() && gx.graph.record_rows.iter().any(|r| crate::rerun::epq::marks::copied(gx, r.scanrelid) && crate::rerun::epq::ref_copy::inner_of(gx, k, j, r.scanrelid).is_some_and(|(x, _, _)| x == ik));
     let plain = (crate::rerun::epq::marks::nest_joins(o) && site.is_some() || scan) && rerun.is_none() || sub();
     let copy = if plain { crate::rerun::epq::copy_row::entry(px, ik) } else { None }.map(|e| {
+        crate::rerun::epq::marks::take_copy(px, ik, e.rti);
         let s0 = at.iter().position(|&i| i >= e.boundary).unwrap_or(at.len());
         (e, s0)
     });

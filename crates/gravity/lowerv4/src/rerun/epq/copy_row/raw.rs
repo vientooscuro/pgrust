@@ -16,7 +16,7 @@ gravity_abi::host! {
         // the host ABI takes every pointer as a 64-bit word (gravity_abi::host; wasm32: the word, not an i32)
         let out = out as *mut u64;
         let buf = buf as *mut u8;
-        // SAFETY: `img` is the stored row's live varlena (marks.rs `store`; the stopped node keeps it through the recheck);
+        // SAFETY: `img` is the stored row's live varlena (marks.rs `store`; the recheck owns its copy: exec rerun/epq/raw.rs `own_copies`);
         // `buf` is the caller's COPY_BUF-byte slot.
         let img = unsafe {
             let h = *(img as usize as *const u8);

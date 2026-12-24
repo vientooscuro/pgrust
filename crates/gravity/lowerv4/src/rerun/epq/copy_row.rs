@@ -107,6 +107,8 @@ pub fn fields_of(b: &mut FunctionBuilder<'_>, env: &mut Env, img: Value, cols: &
 /// (its `NodeOps::first_op`) and the record's fields as that op's input columns (`resno`, the plain datum's type).
 pub struct CopyEntry<'g> {
     pub site: Rc<SiteCell<usize>>,
+    /// The COPY mark's range table index.
+    pub rti: u32,
     pub boundary: usize,
     pub cols: PgVec<'g, (i16, ExprOut)>,
     /// D1685: a union's row (`RecordRow::whole`): the input column (resno) the stored record itself fills, 0 for none.
@@ -148,7 +150,7 @@ pub fn entry<'g>(px: &mut Px<'g, '_>, k: usize) -> Option<CopyEntry<'g>> {
         px.ext_mut::<crate::rerun::epq::marks::CopySites>(crate::face::kinds::Face::End).0.push_in((r.scanrelid, site.clone()));
         site
     });
-    Some(CopyEntry { site, boundary: at, cols, whole })
+    Some(CopyEntry { site, rti: r.scanrelid, boundary: at, cols, whole })
 }
 
 /// The stored record `r`'s fields as the input columns of the scan it enters (`CopyEntry::cols`: each one's resno and
