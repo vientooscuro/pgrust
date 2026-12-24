@@ -135,8 +135,9 @@ impl LeafRecipe {
     /// One run's shared walk over `index` with `keys` (`SiteRecipe::bind_keys`: the recipe's keys bound to the run's key
     /// words; a by-reference argument's image lives as long as the execution), for the leader and the pool:
     /// `None` when it does not hold: not imageable, a function it or a key calls not pool-hosted, or a SERIALIZABLE
-    /// transaction (the image takes no predicate lock). The leader's thread, when the pipeline's run starts.
+    /// transaction. The leader's thread, when the pipeline's run starts.
     pub fn capture(&self, index: &Relation<'_>, heap: &Relation<'_>, keys: &[ScanKeyData], snapshot: &std::rc::Rc<types_snapshot::SnapshotData<'static>>, in_recovery: bool) -> PgResult<Option<Arc<Filed>>> {
+        // unproven under SERIALIZABLE: no statement of the stand's or the tests' takes this form there
         if xact_seams::isolation_is_serializable::is_installed() && xact_seams::isolation_is_serializable::call() {
             return Ok(None);
         }
@@ -144,7 +145,7 @@ impl LeafRecipe {
         if !images.iter().all(|k| k.func == 0 || gravity_fn::session::pool_hosted(k.func)) {
             return Ok(None);
         }
-        let Some(img) = nbtree::IndexImage::capture(index)? else { return Ok(None) };
+        let Some(img) = nbtree::IndexImage::capture_locked(index, snapshot)? else { return Ok(None) };
         if !img.proc_oids().all(gravity_fn::session::pool_hosted) {
             return Ok(None);
         }
@@ -191,6 +192,10 @@ impl SampleFilter for LeafTids {
     const PAGE: bool = true;
     const BITMAP: bool = true;
     const RING: bool = false;
+
+    fn listed(&self, out: &mut crate::ops::scan::heap_source::PageBits) -> bool {
+        self.pages.listed(out)
+    }
 
     fn start(&mut self, _keys: &[Word], _keys_null: &[u8]) -> PgResult<()> {
         Ok(())
