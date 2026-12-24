@@ -32,6 +32,8 @@ thread_local! {
     static LOCKS_TAKEN: Cell<u32> = const { Cell::new(0) };
     static LOCK_TRACE: std::cell::RefCell<Option<Vec<(Oid, i32)>>> = const { std::cell::RefCell::new(None) };
     static PLANNER_DEPENDS_ON_ROLE: Cell<bool> = const { Cell::new(false) };
+    /// What happens during the next planning, and how it ends.
+    static PLANNING: Cell<Option<Box<dyn FnOnce() -> PgResult<()>>>> = const { Cell::new(None) };
     static USAGE_TITLES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -45,6 +47,9 @@ fn stub_planner<'a, 'mcx>(
     _bound_params: ParamListHandle,
 ) -> PgResult<PlannedStmt<'mcx>> {
     PLANNER_CALLS.with(|c| c.set(c.get() + 1));
+    if let Some(meanwhile) = PLANNING.take() {
+        meanwhile()?;
+    }
     gravity_deps::note_cat(TYPEOID, PLANNED_TYPE); // the plan alone reads it
     if PLANNER_WITHHOLDS.get() {
         fmgr_core::note_withheld_fold();
@@ -1586,8 +1591,8 @@ fn function_lookup_key_width_boundary() {
 // Process-wide statements (shared.rs). The generations are the process's, so
 // these tests take turns.
 use super::shared::test_support::{
-    body_literal_is_sessions, entry_bytes, entry_plan, lazy_counts, one_root_bytes, published_split, raw_names_the_clock, TestStore,
-    SERIAL,
+    body_literal_is_sessions, entry_bytes, entry_plan, lazy_counts, one_root_bytes, past_outlived_during, published_split,
+    raw_names_the_clock, TestStore, SERIAL,
 };
 
 fn shared_source(sql: &str) -> CachedPlanSourceHandle {
@@ -2121,7 +2126,7 @@ fn a_published_plans_notes_are_every_readers_until_it_goes() {
 }
 
 #[test]
-fn lazy_source_copies_its_trees_for_a_new_binding_and_only_once() {
+fn lazy_source_plans_a_new_binding_from_its_entry_and_copies_its_trees_once() {
     let _serial = shared_setup();
     let store = TestStore::new(64 << 20);
     let (h, plan, found) = published(&store, "SELECT shared lazy miss");
@@ -2138,12 +2143,14 @@ fn lazy_source_copies_its_trees_for_a_new_binding_and_only_once() {
     let (lazy_plan, hit) = bound(lazy, 9);
     assert!(!hit);
     assert_eq!(PLANNER_CALLS.with(Cell::get), planned + 2, "no entry holds a plan for 9");
-    assert_eq!(lazy_counts().1, copied + 2, "planning read the query list");
+    assert_eq!(lazy_counts().1, copied + 1, "the planner copied the entry's query list");
     assert_eq!(plan_text(lazy_plan), plan_text(eager_plan));
-    assert!(!CachedPlanSharedSelect(lazy));
+    assert!(CachedPlanSharedSelect(lazy) && holds_no_trees(lazy));
+    assert!(with_source(lazy, |s| s.source_ctx.is_null() && s.query_ctx.is_null()));
 
-    // The accessors hand out the one copy from now on.
+    // The accessors hand out one copy.
     let first = CachedPlanQueryList(lazy).unwrap();
+    assert!(!CachedPlanSharedSelect(lazy));
     let again = CachedPlanQueryList(lazy).unwrap();
     assert!(core::ptr::eq(first, again));
     assert_eq!(query_text(first), query_text(eager_list));
@@ -2261,7 +2268,7 @@ fn every_reason_to_leave_the_entry_lets_it_go() {
         ReleaseCachedPlan(plan);
     };
     type Reason<'r> = (&'r str, bool, &'r dyn Fn(CachedPlanSourceHandle));
-    let reasons: [Reason<'_>; 7] = [
+    let reasons: [Reason<'_>; 6] = [
         ("its relation changed", false, &|h| { PlanCacheRelCallback(zero(), TEST_RELID); run(h, 7) }),
         ("every relation may have", false, &|h| { PlanCacheRelCallback(zero(), types_core::InvalidOid); run(h, 7) }),
         ("a catalog row all statements watch changed", false, &|h| { PlanCacheSysCallback(zero(), 0, 0); run(h, 7) }),
@@ -2271,7 +2278,6 @@ fn every_reason_to_leave_the_entry_lets_it_go() {
             assert!(CachedPlanQueryList(h).unwrap().is_empty());
             run(h, 7)
         }),
-        ("another binding is planned", true, &|h| run(h, 9)),
         ("its raw tree is read", true, &|h| assert!(CachedPlanRawParseTree(h).unwrap().is_some())),
     ];
     for (i, (why, own_copy, leave)) in reasons.into_iter().enumerate() {
@@ -2295,10 +2301,10 @@ fn every_reason_to_leave_the_entry_lets_it_go() {
     }
 }
 
-/// The publisher reads its own entry once the statement is out: its query arena goes, its plan and its row stay. Made whole
-/// again by another binding, it keeps its trees whatever it publishes next.
+/// The publisher reads its own entry once the statement is out: its query arena goes, its plan and its row stay. It plans
+/// and publishes other bindings from there. Made whole again, it keeps its trees whatever it publishes next.
 #[test]
-fn the_publisher_reads_what_it_published_once() {
+fn the_publisher_reads_what_it_published() {
     let _serial = shared_setup();
     let sql = "SELECT shared by its publisher";
     let probe = open_probe();
@@ -2317,12 +2323,18 @@ fn the_publisher_reads_what_it_published_once() {
     ReleaseCachedPlan(again);
 
     let (other, hit) = bound(h, 9);
-    assert!(!hit && with_source(h, |s| s.lazy.is_none() && s.query_list.len() == 1 && !s.query_ctx.is_null()));
+    assert!(!hit && with_source(h, |s| s.lazy.is_some() && s.query_ctx.is_null()));
     assert!(ShareCachedPlan(h, other, &open_probe(), &[INT4OID]));
-    assert!(with_source(h, |s| s.lazy.is_none()), "its arguments change: the trees stay its own");
+    assert_eq!(SharedStatementCandidates(&open_probe(), sql, &[INT4OID]).len(), 2);
+
+    assert_eq!(CachedPlanQueryList(h).unwrap().len(), 1);
+    let (third, hit) = bound(h, 11);
+    assert!(!hit && ShareCachedPlan(h, third, &open_probe(), &[INT4OID]));
+    assert!(with_source(h, |s| s.lazy.is_none() && !s.query_ctx.is_null()), "it left the entry once");
     assert_eq!(plan_text(plan), text);
     ReleaseCachedPlan(plan);
     ReleaseCachedPlan(other);
+    ReleaseCachedPlan(third);
     DropCachedPlan(h);
 }
 
@@ -2596,6 +2608,223 @@ fn an_entry_is_looked_at_once_a_change_of_the_catalog() {
     assert!(find().is_empty() && !found[0].looked_at());
     drop(found);
     ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+/// What a source plans from the entry it reads stays to the end of the planning, however that ends and whatever becomes of
+/// the store, the entry's standing and the source meanwhile; then only the source holds it.
+#[test]
+fn a_planning_holds_the_entry_it_reads_and_lets_it_go() {
+    let _serial = shared_setup();
+    let ends: [(&str, fn() -> PgResult<()>); 3] = [
+        ("planned", || Ok(())),
+        ("refused", || Err(ereport(ERROR).errmsg("stub planner").into_error().into())),
+        ("unwound", || std::panic::panic_any("stub planner")),
+    ];
+    for (i, (how, end)) in ends.into_iter().enumerate() {
+        let store = TestStore::new(64 << 20);
+        l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+        let (h, plan, found) = published(&store, &format!("SELECT shared held {i}"));
+        let keep = found[0].clone();
+        let reader = adopt_saved(&found);
+        drop(found);
+        let (_, copied) = lazy_counts();
+        assert_eq!(entry_plan(&keep).1, 3, "this test, the store and the source");
+        let seen = keep.clone();
+        PLANNING.set(Some(Box::new(move || {
+            drop(store);
+            assert_eq!(entry_plan(&seen).1, 4, "this test twice, the source and the planning");
+            l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+            PlanCacheRelCallback(datum::Datum::from_oid(types_core::InvalidOid), TEST_RELID);
+            // Off its entry: only the planning holds it for the source.
+            CachedPlanRawParseTree(reader).unwrap();
+            assert_eq!(entry_plan(&seen).1, 3);
+            drop(seen);
+            end()
+        })));
+        let run = std::panic::AssertUnwindSafe(|| with_int_param(9, |params| GetBoundPlan(reader, params)));
+        match std::panic::catch_unwind(run) {
+            Ok(Ok((other, hit))) => {
+                assert!(!hit && plan_text(other) == plan_text(plan), "{how}");
+                ReleaseCachedPlan(other);
+            }
+            Ok(Err(_)) => assert_eq!(how, "refused"),
+            Err(_) => assert_eq!(how, "unwound"),
+        }
+        assert_eq!(entry_plan(&keep).1, 1, "{how}");
+        assert_eq!(lazy_counts().1, copied + 1, "{how}: the raw tree, for the analysis to come");
+        assert!(!CachedPlanIsValid(reader), "{how}");
+        let (again, _) = bound(reader, 9);
+        assert!(CachedPlanIsValid(reader), "{how}");
+        ReleaseCachedPlan(again);
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(reader);
+        DropCachedPlan(h);
+    }
+}
+
+/// Two sessions plan one statement for arguments of their own and publish at once: an entry each, told apart by the
+/// arguments' bytes in its key, over one source part. A third session runs a published plan only for its very arguments.
+#[test]
+fn plans_for_other_arguments_are_entries_of_their_own() {
+    let _serial = shared_setup();
+    let sql = "SELECT shared arguments at once";
+    let probe = open_probe();
+    let h = shared_source(sql);
+    assert_eq!(ShareCachedSource(h, &probe, &[INT4OID]), SharedEvent::SourcePublished);
+    let turn = std::sync::Barrier::new(2);
+    for (keys, wins) in [([8, 9], 2), ([5, 5], 1)] {
+        let published: usize = std::thread::scope(|s| {
+            let session = |key: i32| {
+                let turn = &turn;
+                s.spawn(move || {
+                    install();
+                    InitPlanCache().unwrap();
+                    push_snapshot();
+                    l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+                    let probe = open_probe();
+                    let found = SharedStatementCandidates(&probe, sql, &[INT4OID]);
+                    let reader = adopt_saved(&found);
+                    let copied = lazy_counts().1;
+                    // The plan says whose arguments it is for.
+                    PLANNER_COST.set(f64::from(key));
+                    let (plan, hit) = bound(reader, key);
+                    turn.wait();
+                    assert!(!hit);
+                    let won = ShareCachedPlan(reader, plan, &probe, &[INT4OID]);
+                    assert!(with_source(reader, |s| s.lazy.is_some() && s.query_ctx.is_null() && s.source_ctx.is_null()));
+                    assert_eq!(lazy_counts().1, copied, "no tree was copied");
+                    ReleaseCachedPlan(plan);
+                    DropCachedPlan(reader);
+                    ReleaseAllCachedPlansAtExit(0, 0);
+                    usize::from(won)
+                })
+            };
+            keys.map(session).into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!(published, wins, "{keys:?}");
+        let found = SharedStatementCandidates(&open_probe(), sql, &[INT4OID]);
+        assert!(found.iter().all(|e| core::ptr::eq(e.queries(), found[0].queries())), "one source part");
+        let planned = PLANNER_CALLS.with(Cell::get);
+        for key in keys {
+            let third = adopt_saved(&found);
+            with_int_param(7, |params| assert!(!AdoptBoundPlan(third, &found, params).unwrap(), "nobody planned for 7"));
+            let (plan, hit) = with_int_param(key, |params| {
+                assert!(AdoptBoundPlan(third, &found, params).unwrap(), "{key}");
+                GetBoundPlan(third, params).unwrap()
+            });
+            assert!(hit);
+            assert_eq!(cached_plan_cost(CachedPlanStmtList(plan), false), f64::from(key));
+            ReleaseCachedPlan(plan);
+            DropCachedPlan(third);
+        }
+        assert_eq!(PLANNER_CALLS.with(Cell::get), planned);
+    }
+    DropCachedPlan(h);
+}
+
+/// A session is charged for the plan of an entry it reads the trees of once the store let the entry go, and takes trees of
+/// its own when sessions keep too much of those.
+#[test]
+fn what_a_source_keeps_of_a_let_go_entry_is_charged_and_bounded() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let (h, plan, found) = published(&store, "SELECT shared let go");
+    let keep = found[0].clone();
+    let reader = adopt_saved(&found);
+    drop(found);
+    let run = |key| ReleaseCachedPlan(bound(reader, key).0);
+    let outlived = store.memory().outlived;
+    run(9);
+    let before = CachedPlanIdleBytes(reader).unwrap();
+    // The entry dies of a change that is not one of the source's.
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    assert!(store.candidates(&open_probe(), "SELECT shared let go", &[INT4OID]).is_empty());
+    assert_eq!(store.memory().outlived - outlived, entry_bytes(&keep));
+    assert_eq!(CachedPlanIdleBytes(reader).unwrap() - before, keep.plan_bytes());
+
+    let analyzed = DEFAULT_ANALYZE_CALLS.with(Cell::get);
+    run(10);
+    assert!(with_source(reader, |s| s.lazy.is_some()));
+    past_outlived_during(|| run(11));
+    assert!(with_source(reader, |s| s.lazy.is_none() && s.is_valid));
+    assert_eq!((entry_plan(&keep).1, DEFAULT_ANALYZE_CALLS.with(Cell::get)), (1, analyzed + 1));
+    drop(keep);
+    assert_eq!(store.memory().outlived, outlived);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(reader);
+    DropCachedPlan(h);
+}
+
+/// Sessions that read entries of a store with no room left plan other arguments from them: the store keeps what they read
+/// and takes nothing new, and nobody copies.
+#[test]
+fn readers_plan_from_a_full_store() {
+    let _serial = shared_setup();
+    let sql = |i: usize| format!("SELECT shared full {i}");
+    let measure = TestStore::new(64 << 20);
+    let (h, plan, found) = published(&measure, &sql(0));
+    let one = measure.bytes();
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+    drop((found, measure));
+
+    let store = TestStore::new(one * 4);
+    let readers: Vec<_> = (1..=4).map(|i| {
+        let (h, plan, found) = published(&store, &sql(i));
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+        adopt_saved(&found)
+    }).collect();
+    let (copied, probe) = (lazy_counts().1, open_probe());
+    for &reader in &readers {
+        let (plan, hit) = bound(reader, 9);
+        assert!(!hit);
+        store.publish(reader, plan, &probe, &[INT4OID]);
+        ReleaseCachedPlan(plan);
+        assert!(CachedPlanIdleBytes(reader).is_some());
+        assert!(store.bytes() <= one * 4 && with_source(reader, |s| s.lazy.is_some() && s.query_ctx.is_null()));
+    }
+    let m = store.memory();
+    assert_eq!((store.len(), m.stored, m.read), (4, one * 4, one * 4));
+    assert_eq!(lazy_counts().1, copied);
+    readers.into_iter().for_each(DropCachedPlan);
+}
+
+/// A statement is taken from an entry of its own role and search path alone; a source that reads one plans from it under
+/// another role, as from trees of its own, publishes nothing there, and is analyzed anew under another path.
+#[test]
+fn an_entry_serves_its_own_role_and_search_path() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let sql = "SELECT shared role and path";
+    let (h, plan, found) = published(&store, sql);
+    let probe = open_probe();
+    let reader = adopt_saved(&found);
+    let analyzed = DEFAULT_ANALYZE_CALLS.with(Cell::get);
+
+    miscinit::SetUserIdAndSecContext(11, 0);
+    let theirs = open_probe();
+    assert!(store.candidates(&theirs, sql, &[INT4OID]).is_empty());
+    with_int_param(7, |params| assert!(!AdoptBoundPlan(reader, &found, params).unwrap(), "another role's plan"));
+    let (other, hit) = bound(reader, 9);
+    assert!(!hit && with_source(reader, |s| s.lazy.is_some()));
+    assert_eq!(store.publish(reader, other, &probe, &[INT4OID]), SharedEvent::Environment);
+    assert_eq!(store.publish(reader, other, &theirs, &[INT4OID]), SharedEvent::Environment);
+    miscinit::SetUserIdAndSecContext(10, 0);
+    ReleaseCachedPlan(other);
+    assert_eq!(DEFAULT_ANALYZE_CALLS.with(Cell::get), analyzed);
+
+    with_source(reader, |s| {
+        let path = s.search_path.as_mut().unwrap();
+        (path.generation, path.addCatalog) = (0, !path.addCatalog);
+    });
+    let (other, hit) = bound(reader, 8);
+    assert!(!hit && with_source(reader, |s| s.lazy.is_none() && s.is_valid));
+    assert_eq!(DEFAULT_ANALYZE_CALLS.with(Cell::get), analyzed + 1);
+    ReleaseCachedPlan(other);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(reader);
     DropCachedPlan(h);
 }
 

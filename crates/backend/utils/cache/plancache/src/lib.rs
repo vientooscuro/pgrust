@@ -828,13 +828,18 @@ pub fn CachedPlanIdleBytes(h: CachedPlanSourceHandle) -> Option<usize> {
             .checked_add(src.binding.as_ref().map_or(0, Vec::capacity))?
             // The trees it would otherwise have copied: held alive by this source.
             .checked_add(src.lazy.as_ref().map_or(0, shared::SharedStatement::source_bytes))?;
+        let read = src.lazy.as_ref().map(|e| (e.address(), e.idle_plan_bytes()));
         let plan = plan_mut(pc, gplan);
         let own = (!plan.plan_ctx.is_null()).then(|| ctx_ref(plan.plan_ctx).subtree_used());
         if !plan.is_valid || (own.is_none() && plan.shared.is_none()) {
             return None;
         }
         // A plan read in place keeps its entry alive as the source's lazy trees do.
-        bytes.checked_add(own.unwrap_or(0))?.checked_add(plan.shared.as_ref().map_or(0, shared::SharedStatement::plan_bytes))
+        let idle = match read {
+            Some((entry, idle)) if plan.shared.as_ref().map(shared::SharedStatement::address) != Some(entry) => idle,
+            _ => 0,
+        };
+        bytes.checked_add(own.unwrap_or(0) + idle)?.checked_add(plan.shared.as_ref().map_or(0, shared::SharedStatement::plan_bytes))
     })
 }
 
@@ -1728,15 +1733,23 @@ fn BuildCachedPlan(
     boundParams: ParamListHandle,
     queryEnv: QueryEnvHandle,
 ) -> PgResult<CachedPlanHandle> {
-    // The planner's input is a copy of the source's own query list.
-    shared::materialize(h)?;
+    // The planner is given a copy of the query list, the source's own or the published one it reads: `held` keeps that
+    // to the end, whatever becomes of the source or the entry while it plans, by an error or an unwind too.
+    let held = shared::hold_valid(h);
+    if held.is_none() {
+        shared::materialize(h)?;
+    }
     // Invalidated since GetCachedPlan's revalidation: re-analyze without releasing the generic plan the caller may hold.
     if !with_source(h, |src| src.is_valid) {
         RevalidateCachedQuery(h, queryEnv, false)?;
     }
     let (query_list, rewrites, query_string, cursor_options, requires_snapshot, hint, rung) = with_source(h, |src| {
-        let hint = if src.query_ctx.is_null() { usize::MAX } else { ctx_ref(src.query_ctx).subtree_used() };
-        (src.query_list, src.rewrites, src.query_string, src.cursor_options, src.requires_snapshot, hint, src.rung)
+        let hint = match &held {
+            Some(entry) => entry.query_bytes(),
+            None if src.query_ctx.is_null() => usize::MAX,
+            None => ctx_ref(src.query_ctx).subtree_used(),
+        };
+        (held.as_ref().map_or(src.query_list, |entry| entry.queries()), src.rewrites, src.query_string, src.cursor_options, src.requires_snapshot, hint, src.rung)
     });
 
     let plan_ctx = copy_context("CachedPlan", hint);

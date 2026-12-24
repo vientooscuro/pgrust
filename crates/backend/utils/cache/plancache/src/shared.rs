@@ -882,6 +882,15 @@ impl SharedStatement {
         SharedStatement(core::mem::ManuallyDrop::new(Arc::new(entry)))
     }
 
+    /// The published query list, for as long as this reference is held.
+    pub(super) fn queries(&self) -> &'static [Query<'static>] {
+        self.0.source.queries
+    }
+
+    pub(super) fn query_bytes(&self) -> usize {
+        self.0.source.query_bytes
+    }
+
     pub(super) fn source_bytes(&self) -> usize {
         self.0.source.bytes
     }
@@ -889,6 +898,15 @@ impl SharedStatement {
     /// What its plan takes, which a plan reading it in place keeps alive.
     pub(super) fn plan_bytes(&self) -> usize {
         self.0.plan_bytes
+    }
+
+    /// The plan a source that reads the trees alone keeps alive beside them: the store's until it lets the entry go.
+    pub(super) fn idle_plan_bytes(&self) -> usize {
+        if self.0.outlived.load(Ordering::Relaxed) != 0 { self.0.plan_bytes } else { 0 }
+    }
+
+    pub(super) fn address(&self) -> *const () {
+        Arc::as_ptr(&self.0).cast()
     }
 
     #[cfg(test)]
@@ -919,6 +937,14 @@ pub(super) fn peek(src: &CachedPlanSource) -> &'static [Query<'static>] {
     src.lazy.as_ref().map_or(src.query_list, |shared| shared.0.source.queries)
 }
 
+/// The entry a valid source reads, for a read that must not lose it. The source is as good as one that took its own trees
+/// at the adoption: the invalidations since then came to it, the entry's standing is for those who have yet to adopt.
+/// None too for an entry the store let go when sessions keep too much of those: the source is to take its own and let go.
+pub(super) fn hold_valid(h: CachedPlanSourceHandle) -> Option<SharedStatement> {
+    let held = with_source(h, |src| src.lazy.clone().filter(|_| src.is_valid))?;
+    (held.0.outlived.load(Ordering::Relaxed) == 0 || !past_outlived()).then_some(held)
+}
+
 /// The source still reads its trees from a published entry. Its publisher
 /// checked that exact query list: one read-only SELECT without row security,
 /// modifying CTEs, row marks or literals whose input depends on the session.
@@ -928,8 +954,8 @@ pub fn CachedPlanSharedSelect(h: CachedPlanSourceHandle) -> bool {
 
 // The publisher's source reads what it published, as an adopted one does, and
 // its query arena goes. Its plan stays: the planner worked on a copy of the
-// query list. Once only: a source that had to copy its trees back is one
-// whose arguments keep changing.
+// query list. Once only: a source that had to copy its trees back would
+// again.
 fn read_entry(h: CachedPlanSourceHandle, held: SharedStatement) {
     if held.0.outlived.load(Ordering::Relaxed) != 0 || past_outlived() {
         return;
@@ -1427,6 +1453,8 @@ struct Picked {
     copied_relations: Vec<Oid>,
     // What the analysis read, and the planner when there is a plan: both or none.
     reads: Option<(Deps, Option<Deps>)>,
+    // The entry `raw` and `queries` are of, for a source that has none of its own.
+    held: Option<SharedStatement>,
 }
 
 // The source and the plan in its slot, if both are of the shared kind. A
@@ -1449,18 +1477,21 @@ fn pick(
             || !src.requires_reval || src.depends_on_rls
             || (!function && (src.reanalyze.is_some() || src.post_rewrite.is_some()))
             || src.analyzed_parse_tree.is_some()
-            || src.query_ctx.is_null() || !src.pending_query_ctxs.is_empty()
-            || cplan.is_some_and(|cplan| src.gplan != Some(cplan)) || src.lazy.is_some()
+            || (src.query_ctx.is_null() && src.lazy.is_none()) || !src.pending_query_ctxs.is_empty()
+            || cplan.is_some_and(|cplan| src.gplan != Some(cplan))
+            // Its statement was published, and by itself is not published again.
+            || (cplan.is_none() && src.lazy.is_some())
         {
             return Err(Ineligible);
         }
-        let [q] = src.query_list else { return Err(Ineligible) };
+        let queries = peek(src);
+        let [q] = queries else { return Err(Ineligible) };
         if q.commandType != CmdType::CMD_SELECT || !q.canSetTag || q.utilityStmt.is_some()
             || q.hasModifyingCTE || q.hasForUpdate || !q.rowMarks.is_nil() || q.hasRowSecurity
         {
             return Err(Ineligible);
         }
-        let Some(raw) = src.raw_parse_tree else { return Err(Ineligible) };
+        let Some(raw) = src.lazy.as_ref().map(|e| e.0.source.raw).or(src.raw_parse_tree) else { return Err(Ineligible) };
         let binding = match src.binding.clone() {
             _ if cplan.is_none() => SOURCE.to_vec(),
             Some(binding) => binding,
@@ -1487,7 +1518,7 @@ fn pick(
             requires_snapshot: src.requires_snapshot,
             is_xact_exit_stmt: src.is_xact_exit_stmt,
             raw,
-            queries: src.query_list,
+            queries,
             relation_oids: src.relation_oids,
             inval_items: src.inval_items,
             binding,
@@ -1496,8 +1527,10 @@ fn pick(
             inlined_types: Vec::new(),
             copied_relations: Vec::new(),
             reads: None,
+            held: src.lazy.clone(),
         };
-        let analysis = src.records.then(|| src.reads.as_deref().or_else(|| src.head.as_ref()?.reads())).flatten().and_then(kept_reads);
+        let published = || src.head.as_ref().and_then(HeadPin::reads).or_else(|| src.lazy.as_ref()?.0.source.head.reads.as_ref());
+        let analysis = src.records.then(|| src.reads.as_deref().or_else(published)).flatten().and_then(kept_reads);
         if cplan.is_none() {
             picked.reads = analysis.map(|a| (a, None));
             return Ok(picked);
@@ -1512,6 +1545,8 @@ fn pick(
             || (function && plan.settings != probe.env.settings) || plan.own_constant || plan.withheld
             || plan.admitting_for.is_some() || TransactionIdIsValid(plan.saved_xmin)
             || plan.plan_role_id != probe.env.user || (plan.plan_ctx.is_null() && plan.shared.is_none())
+            // Nothing here is this backend's.
+            || (picked.held.is_some() && plan.shared.is_some())
             || plan.unnest_mode != guc_tables::backing::pgrust_gravity_unnest()
             || !matches!(plan.stmt_list, [s] if plain_read(s) && !s.transientPlan && !s.dependsOnRole)
         {
@@ -2679,6 +2714,15 @@ pub(super) mod test_support {
     /// The entry's plan tree, and how many references hold the entry.
     pub(crate) fn entry_plan(shared: &SharedStatement) -> (&'static [PlannedStmt<'static>], usize) {
         (shared.0.stmts, Arc::strong_count(&shared.0))
+    }
+
+    /// `f` while sessions keep more of what the store let go than it may hold.
+    pub(crate) fn past_outlived_during<R>(f: impl FnOnce() -> R) -> R {
+        let crowd = store().expect("the store is on").budget + 1;
+        OUTLIVED.fetch_add(crowd, Ordering::Relaxed);
+        let out = f();
+        OUTLIVED.fetch_sub(crowd, Ordering::Relaxed);
+        out
     }
 
     /// This thread's sources adopted without a copy, and those copied later.
