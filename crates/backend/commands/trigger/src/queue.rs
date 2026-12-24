@@ -1102,6 +1102,7 @@ fn end_queues(is_commit: bool) -> PgResult<()> {
     for d in 0..ndepths {
         free_tables_at_depth(d);
     }
+    TRANS_TABLES.with(|t| t.borrow_mut().clear());
     // trigger.c:3991: the foreign-tuple stores live in CurTransactionContext,
     // so an abort mid-firing cannot hand its unread rows to the next xact.
     let ndepths = FDW_TUPLES.with(|t| t.borrow().len());
