@@ -963,6 +963,9 @@ pub const CALL_LOCAL_ACT: [Fact; 10] = [
     (274, "timeofday", "backend/utils/adt/timestamp.c timeofday: gettimeofday formatted as text"),
 ];
 
+/// nextval (`CALL_LOCAL_ACT`): the one row whose act outlasts the call, a number no other call gets.
+pub const NEXTVAL: u32 = 1574;
+
 /// Builtin `funcid` acts only inside its call (`CALL_LOCAL_ACT`).
 pub fn call_local_act(funcid: u32) -> bool {
     has(&CALL_LOCAL_ACT, funcid)
