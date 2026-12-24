@@ -625,7 +625,7 @@ fn prune_dead_hot_chain_wal_and_page_parity() {
         procarray::GetSnapshotData(&mut snap, mcx).unwrap();
     }
     assert_eq!(procarray::RecentXmin(), UPDATER_XID); // xid 5 still running
-    pruneheap::heap_page_prune_opt(&rel, buf).unwrap();
+    pruneheap::heap_page_prune_opt(&rel, buf, false).unwrap();
     assert_eq!(page0_ref().item_id(1).lp_flags(), LP_NORMAL, "pruned too early");
 
     // Commit xid 5 (latestCompletedXid then covers 3, 4 and 5), then advance
@@ -641,7 +641,7 @@ fn prune_dead_hot_chain_wal_and_page_parity() {
     ));
 
     // The real deal: through the guards, cleanup lock, prune, WAL.
-    pruneheap::heap_page_prune_opt(&rel, buf).unwrap();
+    pruneheap::heap_page_prune_opt(&rel, buf, false).unwrap();
 
     let page = page0_ref();
     assert_eq!(page.max_offset_number(), 6);

@@ -34,6 +34,8 @@ fn wrong_slot() -> ! {
 // relscan.h IndexFetchHeapData; xs_base.rel folded in, xs_cbuf as the pin guard.
 pub struct IndexFetchHeapData<'mcx> {
     pub xs_rel: Relation<'mcx>,
+    /// `SO_HINT_REL_READ_ONLY` of an index fetch.
+    pub xs_read_only: bool,
     pub xs_cbuf: Option<BufferPin>,
     pub xs_batch: Option<PgBox<'mcx, IndexFetchBatch>>,
 }
@@ -84,6 +86,7 @@ impl IndexFetchBatch {
 pub fn heapam_index_fetch_begin<'mcx>(rel: &Relation<'mcx>) -> IndexFetchHeapData<'mcx> {
     IndexFetchHeapData {
         xs_rel: rel.alias(),
+        xs_read_only: false,
         xs_cbuf: None,
         xs_batch: None,
     }
@@ -140,7 +143,7 @@ pub fn heapam_index_fetch_tuple<'mcx>(
             let pin = BufferPin::adopt(bufmgr_seams::read_buffer::call(&hscan.xs_rel, blkno)?)
                 .expect("ReadBuffer returned InvalidBuffer");
             // Prune page, but only if we weren't already on this page.
-            pruneheap_seams::heap_page_prune_opt::call(&hscan.xs_rel, pin.buffer())?;
+            pruneheap_seams::heap_page_prune_opt::call(&hscan.xs_rel, pin.buffer(), hscan.xs_read_only)?;
             hscan.xs_cbuf = Some(pin);
         }
     }
@@ -227,7 +230,7 @@ pub fn heapam_index_fetch_batch_fill<'mcx>(
         }
         let pin = BufferPin::adopt(bufmgr_seams::read_buffer::call(&hscan.xs_rel, blkno)?)
             .expect("ReadBuffer returned InvalidBuffer");
-        pruneheap_seams::heap_page_prune_opt::call(&hscan.xs_rel, pin.buffer())?;
+        pruneheap_seams::heap_page_prune_opt::call(&hscan.xs_rel, pin.buffer(), hscan.xs_read_only)?;
         hscan.xs_cbuf = Some(pin);
     }
     if hscan.xs_batch.is_none() {
@@ -238,6 +241,7 @@ pub fn heapam_index_fetch_batch_fill<'mcx>(
         xs_rel,
         xs_cbuf,
         xs_batch,
+        ..
     } = hscan;
     let pin = xs_cbuf.as_ref().expect("pin established above");
     let batch = xs_batch.as_mut().expect("batch allocated above");

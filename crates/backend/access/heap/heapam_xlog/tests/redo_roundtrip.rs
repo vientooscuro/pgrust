@@ -188,7 +188,7 @@ fn install_fake_bufmgr() {
     predicate_seams::check_table_for_serializable_conflict_in::set(|_rel| Ok(()));
     predicate_seams::transfer_predicate_locks_to_heap_relation::set(|_rel| Ok(()));
     predicate_seams::register_predicate_locking_xid::set(|_| Ok(()));
-    pruneheap_seams::heap_page_prune_opt::set(|_r, _b| Ok(()));
+    pruneheap_seams::heap_page_prune_opt::set(|_r, _b, _| Ok(()));
     freespace_seams::get_page_with_free_space::set(|_rel, _need| Ok(InvalidBlockNumber));
     freespace_seams::record_and_get_page_with_free_space::set(|_rel, _old, _avail, _need| {
         Ok(InvalidBlockNumber)

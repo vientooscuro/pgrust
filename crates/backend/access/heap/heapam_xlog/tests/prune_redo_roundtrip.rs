@@ -878,7 +878,7 @@ fn prune_freeze_visible_redo_rebuilds_pages_byte_exact() {
     // PRUNE_ON_ACCESS through the real guard chain.
     let buf0 = bufmgr_seams::read_buffer::call(&rel, 0).unwrap();
     page_mut(0).set_full();
-    pruneheap::heap_page_prune_opt(&rel, buf0).unwrap();
+    pruneheap::heap_page_prune_opt(&rel, buf0, false).unwrap();
     {
         let p = page_ref(0);
         assert_eq!(p.item_id(2).lp_flags(), LP_REDIRECT);
@@ -902,6 +902,7 @@ fn prune_freeze_visible_redo_rebuilds_pages_byte_exact() {
         &mut presult,
         PruneReason::PruneVacuumScan,
         &mut off_loc,
+        None,
         None,
         None,
     )
@@ -928,6 +929,7 @@ fn prune_freeze_visible_redo_rebuilds_pages_byte_exact() {
         &mut presult,
         PruneReason::PruneVacuumScan,
         &mut off_loc,
+        None,
         None,
         None,
     )

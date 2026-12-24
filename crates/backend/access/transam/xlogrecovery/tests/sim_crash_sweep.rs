@@ -527,7 +527,7 @@ fn install_stub_seams() {
     predicate_seams::predicate_lock_page_combine::set(|_rel, _o, _n| Ok(()));
     predicate_seams::check_for_serializable_conflict_out_needed::set(|_r, _s| Ok(false));
     predicate_seams::register_predicate_locking_xid::set(|_| Ok(()));
-    pruneheap_seams::heap_page_prune_opt::set(|_r, _b| Ok(()));
+    pruneheap_seams::heap_page_prune_opt::set(|_r, _b, _| Ok(()));
     // inc-6: the FSM stubs drain the lpreuse arm's freed-block queue (empty
     // on every other arm — then exactly the old InvalidBlockNumber shape),
     // so reinserts land on REUSED line pointers through the product's
@@ -2127,6 +2127,7 @@ fn sim_sweep_writer_child() {
                             &mut presult,
                             pruneheap::PruneReason::PruneVacuumScan,
                             &mut off_loc,
+                            None,
                             None,
                             None,
                         )?;

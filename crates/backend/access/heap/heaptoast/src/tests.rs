@@ -179,7 +179,7 @@ fn install_seams() {
         predicate_seams::predicate_lock_relation::set(|_, _| Ok(()));
         predicate_seams::predicate_lock_tid::set(|_, _, _, _| Ok(()));
         predicate_seams::predicate_lock_page::set(|_, _, _| Ok(()));
-        pruneheap_seams::heap_page_prune_opt::set(|_, _| Ok(()));
+        pruneheap_seams::heap_page_prune_opt::set(|_, _, _| Ok(()));
         procarray_seams::global_vis_test_for::set(|_| ::types_core::GlobalVisStateHandle::new(0));
         freespace_seams::get_page_with_free_space::set(|_, _| Ok(::types_core::InvalidBlockNumber));
         freespace_seams::record_and_get_page_with_free_space::set(|_, _, _, _| {

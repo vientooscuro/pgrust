@@ -28,6 +28,7 @@ use ::heapam::freeze::{
 };
 use ::heapam::{HeapTupleHeaderAdvanceConflictHorizon, HeapTupleHeaderGetUpdateXid};
 use ::heapam_visibility::HeapTupleSatisfiesVacuumHorizon;
+use ::visibilitymap::VmBuffer;
 
 const HEAP_DEFAULT_FILLFACTOR: i32 = 100;
 
@@ -131,8 +132,9 @@ struct PruneState<'a> {
     visibility_cutoff_xid: TransactionId,
 }
 
-/// `heap_page_prune_opt`: opportunistic prune; caller holds a pin and no lock.
-pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer) -> PgResult<()> {
+/// `heap_page_prune_opt`: opportunistic prune; caller holds a pin and no lock. `read_only`: the statement does not modify
+/// the table, so a page found all visible is marked so.
+pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer, read_only: bool) -> PgResult<()> {
     if transam_xlog_seams::recovery_in_progress::call() {
         return Ok(());
     }
@@ -154,6 +156,11 @@ pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer) -> PgResult<(
         .max(BLCKSZ / 10);
 
     if page.is_full() || page.heap_free_space() < minfree {
+        // the map's page is pinned before the heap page's lock is asked for: it may have to be read
+        let mut vmbuf = VmBuffer::default();
+        if read_only {
+            visibilitymap::visibilitymap_pin(rel, bufmgr_seams::buffer_get_block_number::call(buffer), &mut vmbuf)?;
+        }
         if !bufmgr_seams::conditional_lock_buffer_for_cleanup::call(buffer)? {
             return Ok(());
         }
@@ -172,6 +179,7 @@ pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer) -> PgResult<(
                 &mut dummy_off_loc,
                 None,
                 None,
+                read_only.then_some(&vmbuf),
             )?;
 
             if presult.ndeleted > presult.nnewlpdead && rel.pgstat_enabled.get() {
@@ -202,7 +210,10 @@ pub fn heap_page_prune_and_freeze(
     off_loc: &mut OffsetNumber,
     mut new_relfrozen_xid: Option<&mut TransactionId>,
     mut new_relmin_mxid: Option<&mut MultiXactId>,
+    // on access, by a statement that only reads: the map's page, pinned, to mark the page in
+    vmbuf: Option<&VmBuffer>,
 ) -> PgResult<()> {
+    debug_assert!(vmbuf.is_none() || options & HEAP_PAGE_PRUNE_FREEZE == 0);
     let page_ptr = bufmgr_seams::buffer_get_page::call(buffer);
     // SAFETY: caller holds a pin + the buffer cleanup lock for the whole call.
     let page = unsafe { PageRef::from_raw(page_ptr) };
@@ -261,7 +272,7 @@ pub fn heap_page_prune_and_freeze(
         // With FREEZE, all_visible/all_frozen start true and are cleared by
         // any tuple that precludes them; without it they start false so the
         // tracking body stays dead.
-        all_visible: freeze,
+        all_visible: freeze || vmbuf.is_some(),
         all_frozen: freeze,
         visibility_cutoff_xid: InvalidTransactionId,
     };
@@ -396,6 +407,19 @@ pub fn heap_page_prune_and_freeze(
     *off_loc = InvalidOffsetNumber;
 
     let do_prune = prstate.nredirected > 0 || prstate.ndead > 0 || prstate.nunused > 0;
+    // PG19 heap_page_will_set_vm. `visibility_cutoff_xid` is the newest live row's: a snapshot may still not see it.
+    let set_vm = match vmbuf {
+        Some(_) if prstate.all_visible && prstate.lpdead_items == 0 => {
+            let newest = prstate.visibility_cutoff_xid;
+            (!TransactionIdIsNormal(newest) || procarray_seams::global_vis_test_is_removable_xid::call(vistest, newest)?)
+                // a record of the map alone must not bring a full image of the heap page with it
+                && (do_prune
+                    || !relation_needs_wal(relation)
+                    || !xlog_hint_bit_is_needed()
+                    || !(bufmgr_seams::buffer_is_dirty::call(buffer) && xloginsert_seams::xlog_check_buffer_needs_backup::call(buffer)))
+        }
+        _ => false,
+    };
     let do_hint = page.prune_xid() != prstate.new_prune_xid || page.is_full();
 
     let mut do_freeze = false;
@@ -435,7 +459,16 @@ pub fn heap_page_prune_and_freeze(
     CritSection::run(|| {
         prune_apply(
             relation, buffer, page_ptr, &mut prstate, reason, do_prune, do_hint, do_freeze,
-        )
+        )?;
+        let Some(vmbuf) = vmbuf.filter(|_| set_vm) else { return Ok(()) };
+        // SAFETY: cleanup lock held by the caller.
+        let mut pm = unsafe { PageMut::from_raw(page_ptr) };
+        if !pm.as_ref().is_all_visible() {
+            pm.set_all_visible();
+            bufmgr_seams::mark_buffer_dirty::call(buffer)?;
+        }
+        let (cutoff, visible) = (prstate.visibility_cutoff_xid, visibilitymap::VISIBILITYMAP_ALL_VISIBLE);
+        visibilitymap::visibilitymap_set(relation, blockno, buffer, 0, vmbuf, cutoff, visible).map(|_| ())
     })?;
 
     presult.ndeleted = prstate.ndeleted;
@@ -837,8 +870,8 @@ fn heap_prune_record_unchanged_lp_normal(
                     prstate.all_visible = false;
                 } else {
                     let xmin = htup.xmin();
-                    let cutoffs = prstate.cutoffs.expect("all_visible only tracked with FREEZE");
-                    if !TransactionIdPrecedes(xmin, cutoffs.OldestXmin) {
+                    // on access the newest one is tested once the page is read
+                    if prstate.cutoffs.is_some_and(|c| !TransactionIdPrecedes(xmin, c.OldestXmin)) {
                         prstate.all_visible = false;
                     } else if TransactionIdFollows(xmin, prstate.visibility_cutoff_xid)
                         && TransactionIdIsNormal(xmin)
@@ -857,6 +890,8 @@ fn heap_prune_record_unchanged_lp_normal(
         HTSV_Result::HEAPTUPLE_INSERT_IN_PROGRESS => {
             // Not counted live (acquire_sample_rows parity).
             prstate.all_visible = false;
+            // Nothing to prune, but the next look may find the page all visible.
+            heap_prune_record_prunable(prstate, htup.xmin());
         }
         HTSV_Result::HEAPTUPLE_DELETE_IN_PROGRESS => {
             prstate.live_tuples += 1;

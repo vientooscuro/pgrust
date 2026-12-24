@@ -19,7 +19,7 @@ use crate::{
 };
 use ::bufmgr_seams::BufferPin;
 use ::mcx::Mcx;
-use ::tableam_vocab::SO_TYPE_BITMAPSCAN;
+use ::tableam_vocab::{SO_HINT_REL_READ_ONLY, SO_TYPE_BITMAPSCAN};
 use ::types_error::PgResult;
 use ::types_slot::SlotData;
 use ::types_storage::bufpage::MaxHeapTuplesPerPage;
@@ -256,7 +256,7 @@ fn bitmap_stage_page(
         .as_ref()
         .expect("read_buffer returned an invalid buffer");
 
-    pruneheap_seams::heap_page_prune_opt::call(&scan.rs_base.rs_rd, pin.buffer())?;
+    pruneheap_seams::heap_page_prune_opt::call(&scan.rs_base.rs_rd, pin.buffer(), scan.rs_base.rs_flags & SO_HINT_REL_READ_ONLY != 0)?;
 
     let relation = &scan.rs_base.rs_rd;
     let snapshot = scan

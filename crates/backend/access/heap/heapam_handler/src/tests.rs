@@ -162,7 +162,7 @@ fn install_seams() {
         predicate_seams::predicate_lock_relation::set(|_rel, _snap| Ok(()));
         predicate_seams::predicate_lock_tid::set(|_rel, _tid, _snap, _xid| Ok(()));
 
-        pruneheap_seams::heap_page_prune_opt::set(|_rel, _buf| {
+        pruneheap_seams::heap_page_prune_opt::set(|_rel, _buf, _| {
             PRUNE_CALLS.fetch_add(1, Ordering::Relaxed);
             Ok(())
         });

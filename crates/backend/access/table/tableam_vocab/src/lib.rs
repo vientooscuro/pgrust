@@ -37,6 +37,8 @@ pub const SO_ALLOW_PAGEMODE: u32 = 1 << 8;
 pub const SO_TEMP_SNAPSHOT: u32 = 1 << 9;
 /// pgrcolumnar only: an index build scan, which reads segment heaps under SnapshotNonVacuumable.
 pub const SO_PGRC_INDEX_BUILD: u32 = 1 << 10;
+/// The statement does not modify the table: a page found all visible is marked so (heap_page_prune_opt).
+pub const SO_HINT_REL_READ_ONLY: u32 = 1 << 11;
 
 pub const TABLE_INSERT_SKIP_FSM: i32 = 0x0002;
 pub const TABLE_INSERT_FROZEN: i32 = 0x0004;

@@ -189,7 +189,7 @@ fn install_seams() {
         predicate_seams::predicate_lock_relation::set(|_rel, _snap| Ok(()));
         predicate_seams::predicate_lock_tid::set(|_rel, _tid, _snap, _xid| Ok(()));
 
-        pruneheap_seams::heap_page_prune_opt::set(|_rel, _buf| Ok(()));
+        pruneheap_seams::heap_page_prune_opt::set(|_rel, _buf, _| Ok(()));
         procarray_seams::global_vis_test_for::set(|_rel| {
             ::types_core::GlobalVisStateHandle::new(0)
         });

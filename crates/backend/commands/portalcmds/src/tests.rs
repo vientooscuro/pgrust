@@ -585,7 +585,7 @@ mod scanfix {
         predicate_seams::transfer_predicate_locks_to_heap_relation::set(|_rel| Ok(()));
         predicate_seams::predicate_lock_relation::set(|_r, _s| Ok(()));
         predicate_seams::predicate_lock_tid::set(|_r, _t, _s, _x| Ok(()));
-        pruneheap_seams::heap_page_prune_opt::set(|_r, _b| Ok(()));
+        pruneheap_seams::heap_page_prune_opt::set(|_r, _b, _| Ok(()));
 
         miscinit_seams::get_user_id::set(|| 10);
         aclchk_seams::pg_class_aclmask::set(|_relid, _roleid, mask, _how_all| Ok(mask));

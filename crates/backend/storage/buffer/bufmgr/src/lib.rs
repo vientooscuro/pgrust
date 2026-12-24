@@ -380,6 +380,17 @@ pub fn BufferGetLSNAtomic(buffer: Buffer) -> types_core::XLogRecPtr {
 // DELAY_CHKPT_START (proc.h).
 const DELAY_CHKPT_START: i32 = 1 << 0;
 
+/// The caller holds the pin and an exclusive content lock, so nothing else dirties the buffer meanwhile.
+pub fn BufferIsDirty(buffer: Buffer) -> bool {
+    use types_storage::buf::BM_DIRTY;
+    let state = if buffer < 0 {
+        localbuf::local_buffer_state(buffer)
+    } else {
+        GetBufferDescriptor(buffer - 1).state.load(core::sync::atomic::Ordering::Relaxed)
+    };
+    state & BM_DIRTY != 0
+}
+
 pub fn MarkBufferDirtyHint(buffer: Buffer, buffer_std: bool) -> PgResult<()> {
     use types_storage::buf::{BM_DIRTY, BM_JUST_DIRTIED, BM_PERMANENT};
     if !types_core::BufferIsValid(buffer) {
@@ -545,6 +556,7 @@ pub fn init_seams() {
     bufmgr_seams::flush_relations_all_buffers::set(write::FlushRelationsAllBuffers);
     bufmgr_seams::flush_relation_buffers::set(FlushRelationBuffers);
     bufmgr_seams::mark_buffer_dirty_hint::set(MarkBufferDirtyHint);
+    bufmgr_seams::buffer_is_dirty::set(BufferIsDirty);
     bufmgr_seams::buffer_get_tag::set(BufferGetTag);
     bufmgr_seams::buffer_is_permanent::set(BufferIsPermanent);
     bufmgr_seams::buffer_get_lsn_atomic::set(BufferGetLSNAtomic);

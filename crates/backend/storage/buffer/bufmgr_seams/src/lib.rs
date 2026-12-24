@@ -235,6 +235,11 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
+    // BufferIsDirty(buffer) (bufmgr.c); the caller holds the pin and an exclusive content lock.
+    pub fn buffer_is_dirty(buffer: Buffer) -> bool
+);
+
+seam_core::seam!(
     // BufferIsPermanent(buffer) (bufmgr.c): Assert-only in C.
     pub fn buffer_is_permanent(buffer: Buffer) -> bool
 );
