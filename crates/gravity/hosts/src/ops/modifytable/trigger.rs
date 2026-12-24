@@ -94,12 +94,22 @@ pub struct TriggerHost {
     stmt: Option<Rc<RefCell<StmtTriggers>>>,
     /// The leaf's attmap to the root's row type when the root's transition table takes its rows (`None` = same layout).
     to_root: Option<PgVec<'static, i16>>,
-    scratch: NodeScratch,
+    scratch: LazyScratch,
 }
 
-fn child_to_root(mcx: Mcx<'static>, heap: &Relation<'static>, root: Option<&Relation<'static>>, captures: bool) -> PgResult<Option<PgVec<'static, i16>>> {
+/// The host's node context, made at its first use: a WHEN, a generated column's, an attmap; a foreign key needs none.
+#[derive(Default)]
+struct LazyScratch(core::cell::OnceCell<NodeScratch>);
+
+impl LazyScratch {
+    fn mcx(&self) -> Mcx<'static> {
+        self.0.get_or_init(|| NodeScratch::new("GravityTriggerHost")).mcx()
+    }
+}
+
+fn child_to_root(scratch: &LazyScratch, heap: &Relation<'static>, root: Option<&Relation<'static>>, captures: bool) -> PgResult<Option<PgVec<'static, i16>>> {
     match root {
-        Some(r) if captures => tupdesc::build_attrmap_by_name_if_req(mcx, &heap.rd_att, &r.rd_att, false),
+        Some(r) if captures => tupdesc::build_attrmap_by_name_if_req(scratch.mcx(), &heap.rd_att, &r.rd_att, false),
         _ => Ok(None),
     }
 }
@@ -137,8 +147,8 @@ impl TriggerHost {
             if !root_captures {
                 return Ok(Bound::None);
             }
-            let scratch = NodeScratch::new("GravityTriggerHost");
-            let to_root = child_to_root(scratch.mcx(), heap, root, true)?;
+            let scratch = LazyScratch::default();
+            let to_root = child_to_root(&scratch, heap, root, true)?;
             return Ok(Bound::Host(TriggerHost { desc: None, when: TriggerWhenCache::default(), modified, after: true, before: None, stmt: root_stmt.flatten(), to_root, scratch }));
         };
         let ext = trig_ext(&desc);
@@ -151,7 +161,7 @@ impl TriggerHost {
         if modified.is_none() && (cmd != Cmd::Insert || conflict_update) && desc.triggers.iter().any(|t| t.tgnattr > 0) {
             return Ok(Bound::Refused("an UPDATE OF column trigger on a write without its modified columns"));
         }
-        let scratch = NodeScratch::new("GravityTriggerHost");
+        let scratch = LazyScratch::default();
         // ExecGetAllUpdatedCols: `UPDATE OF b` on a generated `b` fires when a column its expression reads is updated
         let modified = match modified {
             Some((ins, upd)) if (cmd == Cmd::Update || conflict_update || merge.update) && heap.rd_att.constr.as_deref().is_some_and(|c| c.has_generated_stored || c.has_generated_virtual) => {
@@ -172,7 +182,7 @@ impl TriggerHost {
             return Ok(Bound::None);
         }
         let before = if before { Some(BeforeRow::bind(heap, &desc, modified, snapshot)?.merge(cmd == Cmd::Merge)) } else { None };
-        let to_root = child_to_root(scratch.mcx(), heap, root, captures)?;
+        let to_root = child_to_root(&scratch, heap, root, captures)?;
         Ok(Bound::Host(TriggerHost { desc: Some(desc), when: TriggerWhenCache::default(), modified, after, before, stmt, to_root, scratch }))
     }
 
