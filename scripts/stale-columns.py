@@ -4,6 +4,7 @@ The plan of a view reads the column as the view was made for, a function's store
 or as the write starts (ExecCheckPlanOutput): 42804 for another type, 42703 for a dropped column, XX000 where its planner gives up. A join that passes the column on unread
 crashes PostgreSQL 19 itself.
 Edits pg_attribute of its own table. Connects by the PG* environment as a superuser; `python3 stale-columns.py [part of a case]`.
+With statements journaled for the next start (PGRUST_WARM_STATEMENTS): `before-restart`, a restart, `after-restart`.
 """
 import sys
 import time
@@ -62,14 +63,36 @@ QUERIES = {
     "a cursor": "declare sc_c cursor with hold for select {c} from sc_w",
 }
 ERRORS = ("42804", "42703", "XX000")
+# How the statement was seen before its run: a program made for that must not serve the run.
+BEFORE = ("explained", "explained elsewhere", "explained as prepared")
+SEEN = ("all rows", "one row", "one column of a row", "a condition", "an aggregate", "a sort", "a stored insert", "an update")
 
 
-def run(column, change, query):
+def run(column, change, query, before=None):
     """The first execution's SQLSTATE and message, or "rows"; None when the server went."""
     with psycopg.connect(autocommit=True) as c:
         c.execute(SETUP)
         c.execute(f"update pg_attribute set {change} where attrelid = 'sc_t'::regclass and attname = '{column}'")
-        c.pgconn.prepare(b"p", query.format(c=column).encode())
+        text = query.format(c=column)
+        if before:
+            with psycopg.connect(autocommit=True) as other:
+                by = other if before == "explained elsewhere" else c
+                if before == "explained as prepared":
+                    c.pgconn.exec_(b"set plan_cache_mode = force_generic_plan")
+                    c.pgconn.exec_(f"prepare q as {text}".encode())
+                for _ in range(3):
+                    res = by.pgconn.exec_(f"explain {'execute q' if before == 'explained as prepared' else text}".encode())
+                    # A dropped column stops the planner itself.
+                    if res.status != pq.ExecStatus.TUPLES_OK and b"dropped" not in (res.error_field(pq.DiagnosticField.MESSAGE_PRIMARY) or b""):
+                        return "EXPLAIN", res.error_message.decode()
+        if before == "explained as prepared":
+            # The protocol runs the very statement EXPLAIN EXECUTE planned.
+            res = c.pgconn.exec_(b"execute q")
+            if c.pgconn.status != pq.ConnStatus.OK:
+                return None
+            if res.status == pq.ExecStatus.FATAL_ERROR:
+                return (res.error_field(pq.DiagnosticField.SQLSTATE) or b"").decode(), "as prepared"
+        c.pgconn.prepare(b"p", text.encode())
         # A statement run again and again moves to roads of its own.
         for _ in range(8):
             res = c.pgconn.exec_prepared(b"p", [])
@@ -83,14 +106,40 @@ def run(column, change, query):
         return "rows", ""
 
 
+def journaled(phase):
+    """The statements run on the table as it was, then its column changes and the server starts again: it prepares them by itself."""
+    column, change = CHANGES["numeric to int"]
+    texts = [QUERIES[n].format(c=column) for n in SEEN]
+    if phase == "before-restart":
+        with psycopg.connect(autocommit=True) as c:
+            c.execute(SETUP)
+        for text in texts:
+            with psycopg.connect(autocommit=True) as c:
+                for _ in range(3):
+                    c.pgconn.exec_params(text.encode(), [])
+        with psycopg.connect(autocommit=True) as c:
+            c.execute(f"update pg_attribute set {change} where attrelid = 'sc_t'::regclass and attname = '{column}'")
+        return 0
+    bad = 0
+    for text in texts:
+        with psycopg.connect(autocommit=True) as c:
+            res = c.pgconn.exec_params(text.encode(), [])
+            code = (res.error_field(pq.DiagnosticField.SQLSTATE) or b"").decode() if c.pgconn.status == pq.ConnStatus.OK else "the server went"
+        bad += code not in ERRORS
+        print("journaled:", text, "ok" if code in ERRORS else "WRONG:", code or "rows", flush=True)
+    return bad
+
+
 def main():
+    if sys.argv[1:] in (["before-restart"], ["after-restart"]):
+        sys.exit(journaled(sys.argv[1]) != 0)
     bad = 0
     for what, (column, change) in CHANGES.items():
-        for name, query in QUERIES.items():
-            case = f"{what}: {name}"
+        for name, query, before in [(n, q, None) for n, q in QUERIES.items()] + [(n, QUERIES[n], b) for b in BEFORE for n in SEEN]:
+            case = f"{what}: {name}" + (f", {before}" if before else "")
             if sys.argv[1:] and not any(a in case for a in sys.argv[1:]):
                 continue
-            got = run(column, change, query)
+            got = run(column, change, query, before)
             # The rewriter leaves a dropped column out of a stored write.
             unread = what == "dropped" and (name.startswith("a stored") or name == "an update")
             ok = got is not None and (got[0] in ERRORS or got[0] == "rows" and unread if what != "nothing" else got[0] == "rows")

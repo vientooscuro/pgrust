@@ -22,6 +22,7 @@ Differences, both deliberate:
   old type, or crashes the server when the bytes are no value of it (`numeric`
   to `int`). pgrust raises 42804.
 
-`EXPLAIN` without `ANALYZE` prints such a plan, as PostgreSQL's does.
+`EXPLAIN` without `ANALYZE` prints such a plan, as PostgreSQL's does. No program
+is made for it.
 
 Checked by `scripts/stale-columns.py`.

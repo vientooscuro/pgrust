@@ -2,13 +2,14 @@
 //! first row) and ExecCheckPlanOutput (at a write's start). A program reads and forms a table's rows by the table's own
 //! layout and takes the values as the plan's types: of another type they are a wrong answer, a corrupt row or a wild
 //! pointer. A plan is made anew when its tables change; this is for one that was not, and for the stored expressions of a
-//! view, a rule or a function's body over a column whose catalog row was edited. Asked where a program is lowered: it is
-//! filed under the plan's types and retired by any change of the table (`GraphTpl::deps`), so a program found has passed.
+//! view, a rule or a function's body over a column whose catalog row was edited. Asked before any program is made, whoever
+//! asks for one: a program is filed under the plan's types, by an EXPLAIN too, and retired by any change of the table
+//! (`GraphTpl::deps`), so a program found has passed.
 use gravity_expr::nodes::func::expr_type;
 use gravity_expr::nodes::tuple::{column_type_mismatch, row_type_mismatch as mismatch};
 use gravity_expr::nodes::var::check_column;
 use types_core::Oid;
-use types_error::PgResult;
+use types_error::{PgError, PgResult};
 use types_nodes::list::{IntList, NodeList};
 use types_nodes::nodes_enums::CmdType;
 use types_nodes::parsenodes::{RTEKind, RangeTblEntry};
@@ -18,7 +19,19 @@ use types_tuple::TupleDescData;
 
 use super::{Mcx, NoLock, Node, PlannedStmt};
 
+/// The function PostgreSQL names in the first of the errors, on each of them here (`raised`).
+const ROUTINE: &str = "CheckVarSlotCompatibility";
+
 pub(super) fn check(pstmt: &PlannedStmt<'_>, nodes: &[Node<'_>], mcx: Mcx<'_>) -> PgResult<()> {
+    checked(pstmt, nodes, mcx).map_err(|e| Box::new((*e).with_funcname(ROUTINE)))
+}
+
+/// `e` is `check`'s: PostgreSQL's EXPLAIN evaluates no Var and forms no row, and prints the plan.
+pub(crate) fn raised(e: &PgError) -> bool {
+    e.location().and_then(|l| l.funcname.as_deref()) == Some(ROUTINE)
+}
+
+fn checked(pstmt: &PlannedStmt<'_>, nodes: &[Node<'_>], mcx: Mcx<'_>) -> PgResult<()> {
     let mut open: Option<(Oid, _)> = None;
     // bounded("other: the plan's own expression nodes, walked once a lowering")
     for v in nodes.iter().filter_map(|n| n.as_var()).filter(|v| v.varno > 0 && v.varattno > 0 && v.varlevelsup == 0) {
