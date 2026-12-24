@@ -975,6 +975,7 @@ backend/utils/adt/ri_triggers/src/lib.rs	RI_HASHTABLES_BUILT	non-session
 backend/utils/adt/ri_triggers/src/lib.rs	RI_QUERY_CACHE	non-session
 backend/utils/adt/ri_triggers/src/probe.rs	FORGOTTEN	non-session
 backend/utils/adt/ri_triggers/src/probe.rs	PROBES	non-session
+backend/utils/adt/ri_triggers/src/tests.rs	CLEANUPS	non-session
 backend/utils/adt/ri_triggers/src/tests.rs	CTX	non-session
 backend/utils/adt/rowtypes/src/tests_ws.rs	OUT_SCRATCH	non-session
 backend/utils/adt/ruleutils/src/tests.rs	OUT	non-session

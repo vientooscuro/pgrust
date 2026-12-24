@@ -279,14 +279,13 @@ step warm: INSERT INTO fkp VALUES ('k6', 6);
 step b2: BEGIN;
 step hold: LOCK TABLE fkp_pk IN ACCESS EXCLUSIVE MODE;
 step move: DELETE FROM fkp_pk WHERE a = 5; CLUSTER fkp_pk USING fkp_pk_pkey;
-step plain: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+ERROR:  cannot CLUSTER "fkp_pk" because it has pending trigger events
+step plain: INSERT INTO fkp VALUES ('k5', 5);
 step c2: COMMIT;
-step plain: <... completed>
-ERROR:  insert or update on table "fkp" violates foreign key constraint "fkp_x_y_fkey"
 step n: SELECT count(*) FROM fkp;
 count
 -----
-    1
+    2
 (1 row)
 
 
@@ -302,3 +301,190 @@ count
     2
 (1 row)
 
+
+starting permutation: rr b2 del ins c2 c1
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step b2: BEGIN;
+step del: DELETE FROM fkp_pk WHERE a = 5;
+step ins: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step ins: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step c1: COMMIT;
+
+starting permutation: rr b2 del c2 ins c1
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step b2: BEGIN;
+step del: DELETE FROM fkp_pk WHERE a = 5;
+step c2: COMMIT;
+step ins: INSERT INTO fkp VALUES ('k5', 5);
+ERROR:  could not serialize access due to concurrent delete
+step c1: COMMIT;
+
+starting permutation: ser b2 del ins c2 c1
+step ser: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step b2: BEGIN;
+step del: DELETE FROM fkp_pk WHERE a = 5;
+step ins: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step ins: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step c1: COMMIT;
+
+starting permutation: ser b2 key ins c2 c1
+step ser: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step b2: BEGIN;
+step key: UPDATE fkp_pk SET a = 50 WHERE a = 5;
+step ins: INSERT INTO fkp VALUES ('k5', 5); <waiting ...>
+step c2: COMMIT;
+step ins: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c1: COMMIT;
+
+starting permutation: ser b2 val c2 ins c1 n
+step ser: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step b2: BEGIN;
+step val: UPDATE fkp_pk SET v = 1 WHERE a = 5;
+step c2: COMMIT;
+step ins: INSERT INTO fkp VALUES ('k5', 5);
+step c1: COMMIT;
+step n: SELECT count(*) FROM fkp;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: rc late lnew b2 pnew c2 c1
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step late: INSERT INTO fkp_late VALUES ('k5', 5);
+step lnew: INSERT INTO fkp_late VALUES ('late', 77);
+step b2: BEGIN;
+step pnew: INSERT INTO fkp_pk VALUES (77, 'late', 0);
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: rc late lnew c1
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step late: INSERT INTO fkp_late VALUES ('k5', 5);
+step lnew: INSERT INTO fkp_late VALUES ('late', 77);
+step c1: COMMIT;
+ERROR:  insert or update on table "fkp_late" violates foreign key constraint "fkp_late_y_x_fkey"
+
+starting permutation: rc late b2 del c1 r2
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step late: INSERT INTO fkp_late VALUES ('k5', 5);
+step b2: BEGIN;
+step del: DELETE FROM fkp_pk WHERE a = 5;
+step c1: COMMIT; <waiting ...>
+step r2: ROLLBACK;
+step c1: <... completed>
+
+starting permutation: rc late ro c1
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step late: INSERT INTO fkp_late VALUES ('k5', 5);
+step ro: SET TRANSACTION READ ONLY;
+step c1: COMMIT;
+ERROR:  cannot execute SELECT FOR KEY SHARE in a read-only transaction
+
+starting permutation: self1 self2
+step self1: INSERT INTO fkp_self VALUES (1, 2), (2, 3), (3, 1), (4, 4);
+step self2: INSERT INTO fkp_self VALUES (5, 6), (7, 8);
+ERROR:  insert or update on table "fkp_self" violates foreign key constraint "fkp_self_up_fkey"
+
+starting permutation: types tbad
+step types: INSERT INTO fkp_ts SELECT '2000-01-01'::timestamp + g * interval '37 days' FROM generate_series(-400, 400) g; SELECT count(*) FROM fkp_ts;
+count
+-----
+  801
+(1 row)
+
+step tbad: INSERT INTO fkp_ts VALUES ('2000-01-01 00:00:01');
+ERROR:  insert or update on table "fkp_ts" violates foreign key constraint "fkp_ts_a_fkey"
+
+starting permutation: b2 val part pbad del r2
+step b2: BEGIN;
+step val: UPDATE fkp_pk SET v = 1 WHERE a = 5;
+step part: INSERT INTO fkp_part VALUES (1, 'k5', 5);
+step pbad: INSERT INTO fkp_part VALUES (1, 'k5', 6);
+ERROR:  insert or update on table "fkp_part1" violates foreign key constraint "fkp_part_y_x_fkey"
+step del: DELETE FROM fkp_pk WHERE a = 5;
+ERROR:  update or delete on table "fkp_pk" violates foreign key constraint "fkp_part_y_x_fkey" on table "fkp_part"
+step r2: ROLLBACK;
+
+starting permutation: b2 del part c2
+step b2: BEGIN;
+step del: DELETE FROM fkp_pk WHERE a = 5;
+step part: INSERT INTO fkp_part VALUES (1, 'k5', 5); <waiting ...>
+step c2: COMMIT;
+step part: <... completed>
+ERROR:  insert or update on table "fkp_part1" violates foreign key constraint "fkp_part_y_x_fkey"
+
+starting permutation: own obad nosel own obad noupd own obad noexe own obad exe own obad
+step own: INSERT INTO fkp_of VALUES (1);
+step obad: INSERT INTO fkp_of VALUES (2);
+ERROR:  insert or update on table "fkp_of" violates foreign key constraint "fkp_of_a_fkey"
+step nosel: REVOKE SELECT ON fkp_own FROM regress_fkp_owner;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for table fkp_own
+step obad: INSERT INTO fkp_of VALUES (2);
+ERROR:  permission denied for table fkp_own
+step noupd: GRANT SELECT ON fkp_own TO regress_fkp_owner; REVOKE UPDATE ON fkp_own FROM regress_fkp_owner;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for table fkp_own
+step obad: INSERT INTO fkp_of VALUES (2);
+ERROR:  permission denied for table fkp_own
+step noexe: GRANT UPDATE ON fkp_own TO regress_fkp_owner; REVOKE EXECUTE ON FUNCTION int4eq(int, int) FROM PUBLIC;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for function int4eq
+step obad: INSERT INTO fkp_of VALUES (2);
+ERROR:  permission denied for function int4eq
+step exe: GRANT EXECUTE ON FUNCTION int4eq(int, int) TO PUBLIC;
+step own: INSERT INTO fkp_of VALUES (1);
+step obad: INSERT INTO fkp_of VALUES (2);
+ERROR:  insert or update on table "fkp_of" violates foreign key constraint "fkp_of_a_fkey"

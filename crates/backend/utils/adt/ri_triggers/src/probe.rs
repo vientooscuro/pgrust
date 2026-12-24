@@ -1,6 +1,6 @@
 //! PostgreSQL 19's fast path of RI_FKey_check (ri_triggers.c `ri_FastPathCheck`): the referenced key is looked up in its
 //! unique index and its row locked FOR KEY SHARE, with no query run. PostgreSQL 18's query stays for what a plain btree
-//! lookup by compiled comparisons does not answer the same way (`FkProbe::build`, `may_probe`).
+//! lookup by compiled comparisons does not answer the same way (`referenced`, `FkProbe::over`).
 use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -16,7 +16,7 @@ use types_rel::{AccessShareLock, NoLock, Relation, RELKIND_RELATION};
 use types_scan::scankey::ScanKeyData;
 use types_scan::ScanDirection;
 
-use crate::{cache_mcx, ri_LoadConstraintInfo, RiConstraintInfo};
+use crate::{cache_mcx, ri_ForgetConstraintInfo, ri_LoadConstraintInfo, RiConstraintInfo};
 
 const FIRST_NORMAL_OID: Oid = 16384;
 const HEAP_AM: Oid = 2;
@@ -44,62 +44,95 @@ pub(crate) fn forget_probes() {
     PROBES.with(|c| drop(c.borrow_mut().take()));
 }
 
-/// The referenced row exists and is locked; None: the constraint's query has to answer.
-pub(crate) fn referenced<'mcx>(mcx: Mcx<'mcx>, riinfo: &RiConstraintInfo, fk_rel: &Relation<'mcx>, pk_rel: &Relation<'mcx>, vals: &[Datum]) -> PgResult<Option<bool>> {
-    let known = PROBES.with(|c| c.borrow().as_ref().and_then(|m| m.get(&riinfo.constraint_id).cloned()));
-    let probe = match known {
-        Some(p) => p,
-        None => {
-            let before = FORGOTTEN.with(Cell::get);
-            // the index as of the lock on `pk_rel`: until it goes, REINDEX CONCURRENTLY drops none
-            let p = FkProbe::build(mcx, &ri_LoadConstraintInfo(riinfo.constraint_id)?, fk_rel, pk_rel)?.map(Rc::new);
-            if FORGOTTEN.with(Cell::get) == before {
-                PROBES.with(|c| c.borrow_mut().get_or_insert_with(|| PgHashMap::new_in(cache_mcx().mcx())).insert(riinfo.constraint_id, p.clone()));
-            }
-            p
-        }
-    };
-    let Some(probe) = probe else { return Ok(None) };
-    if !may_probe(pk_rel)? {
-        return Ok(None);
-    }
-    let index = indexam::index_open(mcx, probe.index, AccessShareLock)?;
-    // an index whose HOT chains some snapshot may still see broken is not for every snapshot (get_relation_info)
-    if index.rd_index.as_ref().is_none_or(|i| !i.indisvalid || !i.indisready || i.indcheckxmin) {
-        index.close(AccessShareLock)?;
-        return Ok(None);
-    }
-    let found = probe.look(mcx, riinfo, pk_rel, &index, vals)?;
-    index.close(NoLock)?;
-    Ok(Some(found))
+/// How often a constraint changed so far (`forget_probes`): what was read across a change is not kept.
+pub(crate) fn changes() -> u64 {
+    FORGOTTEN.with(Cell::get)
 }
 
-/// The query runs as the table's owner and needs these; without one of them it reports which.
-fn may_probe(pk_rel: &Relation<'_>) -> PgResult<bool> {
-    use types_nodes::parsenodes::{ACL_SELECT, ACL_UPDATE, ACL_USAGE};
-    let owner = pk_rel.rd_rel.relowner;
-    if superuser::superuser_arg(owner)? {
-        return Ok(true);
+/// The referenced row exists and is locked; None: the constraint's query has to answer.
+pub(crate) fn referenced<'mcx>(mcx: Mcx<'mcx>, riinfo: &RiConstraintInfo, fk_rel: &Relation<'mcx>, pk_rel: &Relation<'mcx>, vals: &[Datum]) -> PgResult<Option<bool>> {
+    // a deferred check after SET TRANSACTION READ ONLY: the query reports it
+    if xact::XactReadOnly() {
+        return Ok(None);
     }
-    const NAMESPACE_RELATION_ID: Oid = 2615;
-    Ok(aclchk_seams::object_aclcheck::call(NAMESPACE_RELATION_ID, pk_rel.rd_rel.relnamespace, owner, ACL_USAGE)? == 0
-        && aclchk_seams::pg_class_aclcheck_ext::call(pk_rel.rd_id, owner, ACL_SELECT)?.0 == 0
-        && aclchk_seams::pg_class_aclcheck_ext::call(pk_rel.rd_id, owner, ACL_UPDATE)?.0 == 0)
+    let constraint = riinfo.constraint_id;
+    // REINDEX CONCURRENTLY may take the index away between the constraint's row and its lock; under the lock on `pk_rel` the
+    // next reading finds one that stays
+    for _ in 0..3 {
+        let known = PROBES.with(|c| c.borrow().as_ref().and_then(|m| m.get(&constraint).cloned()));
+        let kept = match known {
+            Some(Some(p)) => Some(p),
+            Some(None) => return Ok(None),
+            None => None,
+        };
+        let before = changes();
+        let fresh = if kept.is_none() { Some(ri_LoadConstraintInfo(constraint)?) } else { None };
+        if fresh.as_ref().is_some_and(|i| i.hasperiod || pk_rel.rd_rel.relkind != RELKIND_RELATION || pk_rel.rd_rel.relam != HEAP_AM) {
+            keep(constraint, None, before);
+            return Ok(None);
+        }
+        let oid = kept.as_ref().map_or_else(|| fresh.as_ref().map_or(InvalidOid, |i| i.conindid), |p| p.index);
+        let index = match indexam::try_index_open(mcx, oid, AccessShareLock)? {
+            Some(i) if i.rd_index.as_ref().is_some_and(|f| f.indrelid == pk_rel.rd_id && f.indisvalid && f.indisready) => i,
+            gone => {
+                if let Some(i) = gone {
+                    i.close(AccessShareLock)?;
+                }
+                inval::local::AcceptInvalidationMessages()?;
+                ri_ForgetConstraintInfo(constraint);
+                forget_probes();
+                continue;
+            }
+        };
+        let probe = match (kept, fresh) {
+            (Some(p), _) => Some(p),
+            (None, Some(info)) => {
+                let p = FkProbe::over(&info, fk_rel, &index)?.map(Rc::new);
+                keep(constraint, p.clone(), before);
+                p
+            }
+            (None, None) => None,
+        };
+        // an index whose HOT chains some snapshot may still see broken is not for every snapshot (get_relation_info)
+        let probe = probe.filter(|_| index.rd_index.as_ref().is_some_and(|f| !f.indcheckxmin));
+        let found = match probe {
+            Some(p) if p.may_probe(pk_rel)? => Some(p.look(mcx, riinfo, pk_rel, &index, vals)?),
+            _ => None,
+        };
+        index.close(NoLock)?;
+        return Ok(found);
+    }
+    Ok(None)
+}
+
+/// `probe` answers for the constraint from now on, unless a constraint changed since `before`.
+fn keep(constraint: Oid, probe: Option<Rc<FkProbe>>, before: u64) {
+    if changes() == before {
+        PROBES.with(|c| c.borrow_mut().get_or_insert_with(|| PgHashMap::new_in(cache_mcx().mcx())).insert(constraint, probe));
+    }
 }
 
 impl FkProbe {
-    /// None: a partitioned or non-heap referenced table, a temporal key, an index other than a btree of PostgreSQL's own
-    /// operators, a referencing type the operator takes only through a cast function, a nondeterministic collation.
-    fn build(mcx: Mcx<'_>, riinfo: &RiConstraintInfo, fk_rel: &Relation<'_>, pk_rel: &Relation<'_>) -> PgResult<Option<FkProbe>> {
-        if riinfo.hasperiod || pk_rel.rd_rel.relkind != RELKIND_RELATION || pk_rel.rd_rel.relam != HEAP_AM || riinfo.conindid == InvalidOid {
-            return Ok(None);
+    /// The query runs as the table's owner and needs these rights; without one of them it reports which.
+    fn may_probe(&self, pk_rel: &Relation<'_>) -> PgResult<bool> {
+        use types_nodes::parsenodes::{ACL_EXECUTE, ACL_SELECT, ACL_UPDATE, ACL_USAGE};
+        const NAMESPACE_RELATION_ID: Oid = 2615;
+        const PROCEDURE_RELATION_ID: Oid = 1255;
+        let owner = pk_rel.rd_rel.relowner;
+        if superuser::superuser_arg(owner)? {
+            return Ok(true);
         }
-        let index = indexam::index_open(mcx, riinfo.conindid, AccessShareLock)?;
-        let built = Self::over(riinfo, fk_rel, &index);
-        index.close(NoLock)?;
-        built
+        let mut may = aclchk_seams::object_aclcheck::call(NAMESPACE_RELATION_ID, pk_rel.rd_rel.relnamespace, owner, ACL_USAGE)? == 0
+            && aclchk_seams::pg_class_aclcheck_ext::call(pk_rel.rd_id, owner, ACL_SELECT)?.0 == 0
+            && aclchk_seams::pg_class_aclcheck_ext::call(pk_rel.rd_id, owner, ACL_UPDATE)?.0 == 0;
+        for key in &self.keys {
+            may = may && aclchk_seams::object_aclcheck::call(PROCEDURE_RELATION_ID, key.sk_func.fn_oid, owner, ACL_EXECUTE)? == 0;
+        }
+        Ok(may)
     }
 
+    /// None: an index other than a btree of PostgreSQL's own operators, a referencing type the operator takes only through a
+    /// cast function, a nondeterministic collation.
     fn over(riinfo: &RiConstraintInfo, fk_rel: &Relation<'_>, index: &Relation<'_>) -> PgResult<Option<FkProbe>> {
         let Some(form) = index.rd_index.as_ref() else { return Ok(None) };
         let n = form.indnkeyatts as usize;

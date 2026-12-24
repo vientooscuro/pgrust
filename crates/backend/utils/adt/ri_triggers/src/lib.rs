@@ -1440,6 +1440,8 @@ fn ri_LoadConstraintInfo(constraint_oid: Oid) -> PgResult<RiConstraintInfo> {
     }) {
         return Ok(hit);
     }
+    // reading the root's row below may take in a change of the row read first
+    let before = probe::changes();
 
     use cache_syscache::{SysCacheGetAttr, SearchSysCache1, SysCacheKey, CONSTROID};
     const Anum_conname: i32 = 2;
@@ -1562,12 +1564,22 @@ fn ri_LoadConstraintInfo(constraint_oid: Oid) -> PgResult<RiConstraintInfo> {
         info.period_intersect_oper = intersect;
     }
 
-    RI_CONSTRAINT_CACHE.with(|c| {
-        let mut b = c.borrow_mut();
-        let m = b.get_or_insert_with(|| PgHashMap::new_in(cache_mcx().mcx()));
-        m.insert(constraint_oid, info.clone());
-    });
+    if probe::changes() == before {
+        RI_CONSTRAINT_CACHE.with(|c| {
+            let mut b = c.borrow_mut();
+            let m = b.get_or_insert_with(|| PgHashMap::new_in(cache_mcx().mcx()));
+            m.insert(constraint_oid, info.clone());
+        });
+    }
     Ok(info)
+}
+
+fn ri_ForgetConstraintInfo(constraint_oid: Oid) {
+    RI_CONSTRAINT_CACHE.with(|c| {
+        if let Some(m) = c.borrow_mut().as_mut() {
+            m.remove(&constraint_oid);
+        }
+    });
 }
 
 // Full varlena image of the not-null, untoasted array datum `d` fetched from
