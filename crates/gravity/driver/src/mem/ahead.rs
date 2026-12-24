@@ -165,27 +165,32 @@ mod tests {
     /// The roads that refuse nothing: an overdraft, a hosted build's, and a worker's on another thread.
     #[test]
     fn a_draw_never_refused_meets_the_limit_too() {
-        for (n, road) in [(3987, 0), (3988, 1), (3989, 2)] {
+        for (n, worker, site) in [(3987, false, Overdraw::Seen), (3988, false, Overdraw::Scratch), (3989, true, Overdraw::Seen)] {
             as_backend(n, move || {
                 let run = Run::new(4 * MIB);
                 let _scope = Scope::enter(&run);
-                let held: Held = match road {
-                    0 => POOL.overdraw(5 * MIB, None, Overdraw::Seen),
-                    1 => POOL.overdraw_pool(5 * MIB, Overdraw::Scratch),
-                    _ => {
-                        let home = memledger::Home::of(memledger::current());
-                        std::thread::spawn(move || {
-                            let _claim = home.enter();
-                            POOL.overdraw(5 * MIB, None, Overdraw::Seen)
-                        })
-                        .join()
-                        .unwrap()
-                    }
+                let counted = run.clone();
+                let draw = move || {
+                    let held: Held = match site {
+                        Overdraw::Scratch => POOL.overdraw_pool(5 * MIB, site),
+                        _ => POOL.overdraw(5 * MIB, None, site),
+                    };
+                    assert_eq!(counted.past.load(Ordering::Acquire), 5 * MIB);
+                    drop(held);
+                    assert_eq!(counted.past.load(Ordering::Acquire), 0, "given back");
                 };
-                assert!(met(), "road {road}");
-                assert_eq!(run.past.load(Ordering::Acquire), 5 * MIB);
-                drop(held);
-                assert_eq!(run.past.load(Ordering::Acquire), 0, "given back, road {road}");
+                if worker {
+                    let leader = memledger::current();
+                    std::thread::spawn(move || {
+                        let _claim = memledger::charge::enter_as(memledger::charge::context_of(leader).0); // as hosts worker_arm.rs arms a claim
+                        draw()
+                    })
+                    .join()
+                    .unwrap();
+                } else {
+                    draw();
+                }
+                assert!(met(), "the leader is told ({site:?}, worker {worker})");
             });
         }
     }

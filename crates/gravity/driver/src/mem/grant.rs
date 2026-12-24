@@ -2702,6 +2702,11 @@ impl GrantPool {
             self.refusals.fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        // a pull with no reservation has no grant: all it draws counts on a run that reads ahead of its reader
+        if extra > 0 && !crate::mem::ahead::fits(extra) {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         // D4403: a small draw with no reservation (no statement, or an unadmitted statement's; `policy::small_draw`) takes
         // the small buffer first, which no big admission ever takes and whose take skips B's make_room and the governor's
         // bar; else the big lane as before; with both full it waits for either (`small_draw_wait`), never refused at once
@@ -2734,7 +2739,7 @@ impl GrantPool {
             n.fetch_add(1, Ordering::Relaxed);
             b.fetch_add(extra, Ordering::Relaxed);
         }
-        let h = Held { charged, pool: extra, kept: false, past: None, shown: None, gov: None, purse: None, small };
+        let h = Held { charged, pool: extra, kept: false, past: None, shown: None, gov: None, purse: None, small, ahead: if extra > 0 { crate::mem::ahead::take(extra) } else { None } };
         h.back_g();
         Some(h)
     }
