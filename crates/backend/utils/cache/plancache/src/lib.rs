@@ -122,6 +122,10 @@ struct CachedPlanSource {
     // query list are still the published entry's. Every reader of either goes
     // through shared::materialize or shared::peek.
     lazy: Option<shared::SharedStatement>,
+    // Its analysis and its plannings are recorded: a statement this session may publish.
+    records: bool,
+    // What its analysis read of the catalog, until its publication is settled; an adopted source's are its entry's.
+    reads: Option<Box<gravity_deps::Deps>>,
     // Holds `query_string` and `param_types` of a source made from an entry, past `lazy`.
     #[allow(dead_code)]
     head: Option<shared::HeadPin>,
@@ -190,6 +194,8 @@ struct CachedPlan {
     generation: i32,
     is_saved: bool,
     is_valid: bool,
+    // What its planning read of the catalog, as `CachedPlanSource::reads`.
+    reads: Option<Box<gravity_deps::Deps>>,
     // Who passed the plan's EXECUTE checks last: the user, and the view of the catalogs they were made under.
     start_checked: Option<(Oid, u64)>,
     // Null for a plan read from a published entry until something of its own
@@ -669,6 +675,8 @@ fn create_cached_plan_flags(
         lazy: None,
         head: None,
         left_entry: false,
+        records: false,
+        reads: None,
         share: None,
         share_word: 0,
         share_readopts: false,
@@ -1440,6 +1448,7 @@ fn RevalidateCachedQuery(
         src.rung = None;
         src.rewrites += 1;
         src.query_list = &[];
+        (src.records, src.reads) = (false, None);
         src.planner_locks = None;
         src.relation_oids = &[];
         src.inval_items = &[];
@@ -1735,9 +1744,11 @@ fn BuildCachedPlan(
     let settings = guc::store::plan_settings_fingerprint();
     let outer = shared::begin_plan();
     let folds = fmgr_core::withheld_folds();
+    let reading = with_source(h, |src| src.records).then(gravity_deps::Recording::start);
     let result = ladder::under(rung, || {
         build_stmt_list(ctx_mcx(plan_ctx), query_list, query_string, cursor_options, requires_snapshot, boundParams)
     });
+    let reads = reading.map(|r| Box::new(r.finish()));
     let inlined = shared::end_plan(outer);
     let own_constant = inlined.literal || inlined.folded;
     let withheld = fmgr_core::withheld_folds() != folds;
@@ -1813,6 +1824,7 @@ fn BuildCachedPlan(
             generation,
             is_saved: false,
             is_valid: true,
+            reads,
             start_checked: None,
             plan_ctx,
             shared: None,
@@ -2459,6 +2471,23 @@ pub fn CachedPlanGetTargetList<'mcx>(
         });
     }
     Ok(out)
+}
+
+/// What the analysis that filled the source read of the catalog, recorded from before its parse. The source's plannings
+/// are recorded from now on, until it is analyzed anew.
+pub fn KeepCachedPlanReads(h: CachedPlanSourceHandle, reads: gravity_deps::Deps) {
+    with_source(h, |src| (src.records, src.reads) = (true, Some(Box::new(reads))));
+}
+
+/// The statement was published or will not be: what was recorded for that goes.
+pub fn DropCachedPlanReads(h: CachedPlanSourceHandle) {
+    with_cache(|pc| {
+        let src = source_mut(pc, h);
+        src.reads = None;
+        if let Some(plan) = src.gplan {
+            plan_mut(pc, plan).reads = None;
+        }
+    });
 }
 
 pub fn CachedPlanParamTypes(h: CachedPlanSourceHandle) -> &'static [Oid] {

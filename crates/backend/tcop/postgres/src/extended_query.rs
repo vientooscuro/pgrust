@@ -300,7 +300,11 @@ pub fn exec_parse_message<'mcx>(
             Some(probe) => shared::refresh(probe, _mcx)?,
             None => None,
         };
-        (parse_plansource(query_string, param_types)?, Vec::new(), shared_probe)
+        let psrc = match shared_probe {
+            Some(_) => parse_recorded(query_string, param_types)?,
+            None => parse_plansource(query_string, param_types)?,
+        };
+        (psrc, Vec::new(), shared_probe)
     };
 
     check_for_interrupts()?;
@@ -323,6 +327,14 @@ pub fn exec_parse_message<'mcx>(
     }
 
     finish_parse_message(stmt_name, query_string, save_log_statement_stats, debug_query)
+}
+
+// A source to publish, with what its analysis reads of the catalog.
+fn parse_recorded(query_string: &str, param_types: &[Oid]) -> PgResult<CachedPlanSourceHandle> {
+    let reading = gravity_deps::Recording::start();
+    let psrc = parse_plansource(query_string, param_types)?;
+    plancache::KeepCachedPlanReads(psrc, reading.finish());
+    Ok(psrc)
 }
 
 fn parse_plansource(query_string: &str, param_types: &[Oid]) -> PgResult<CachedPlanSourceHandle> {

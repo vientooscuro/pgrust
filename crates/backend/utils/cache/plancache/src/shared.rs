@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use gravity_deps::{Dep, Deps};
 use l2cache::Domain;
 use mcx::SendRoot;
 
@@ -37,31 +38,63 @@ const GENERIC: [u8; 1] = [0xff];
 // The key of an entry with no plan at all: the analyzed statement alone.
 const SOURCE: [u8; 1] = [0xfe];
 
+// What an entry depends on besides its relations, whose relcache messages stand for their columns, rules, policies,
+// triggers, constraints, indexes and extended statistics (`Domain::Rel`, any database's of the stripe).
+//
 // The syscaches the plancache callbacks listen to (InitPlanCache), then what else parse analysis and the planner read:
 // casts, collations, a type's default ordering and its support, and what an immutable function folded into the plan
 // reads (text search, the labels of enums). A session analyzes its first statement under those of now, whatever a
-// published analysis was made under. The other catalogs reach a statement through these or through its relations, whose
-// relcache messages stand for their rules, policies, triggers, constraints, indexes and extended statistics.
-const WATCHED: [i32; 18] = [
+// published analysis was made under. The other catalogs reach a statement through these or through its relations.
+//
+// An entry whose analysis and planning were recorded (gravity_deps) depends on the catalogs of `BY_ROW` by what was read
+// of them alone; any other entry, a function body's among them, on every change of each.
+pub(super) const WATCHED: [i32; 18] = [
+    // A function's row, or for a call by name every function of the database: a new overload may win the call.
     PROCOID,
+    // A type's row. Its name, and a relation's, sequence's or view's, is read schema by schema along the search path up
+    // to the one that has it: an earlier schema that gets the name moves the row that was found missing.
     TYPEOID,
+    // A schema named, or whose USAGE was asked. What the search path resolves to is in the entry's key.
     NAMESPACEOID,
-    OPEROID,
-    AMOPOPID,
-    FOREIGNSERVEROID,
-    FOREIGNDATAWRAPPEROID,
+    // From here to `DATABASEOID` a role read for a right. The user itself is in the key, a statement under row security
+    // is never published, and who may read a relation is asked at each start.
     AUTHMEMROLEMEM,
     AUTHOID,
     DATABASEOID,
-    CASTSOURCETARGET,
-    COLLOID,
+    // Not by row: an operator is found by name among all, families and classes are searched by type, and the planner
+    // keeps answers of its own drawn from these (predtest's proofs, the operator lookup's memo).
+    OPEROID,
+    AMOPOPID,
     CLAOID,
     AMPROCNUM,
+    CASTSOURCETARGET,
+    // Not by row: read by caches of their own, which note nothing (a locale, the text search configurations, an enum's
+    // order, a foreign table's options).
+    COLLOID,
     TSCONFIGOID,
     TSCONFIGMAP,
     TSDICTOID,
     ENUMOID,
+    FOREIGNSERVEROID,
+    FOREIGNDATAWRAPPEROID,
 ];
+// The first of `WATCHED`: every CREATE and DROP of a table, a temporary one too, moves some of them.
+pub(super) const BY_ROW: usize = 6;
+
+// Statistics make a plan good, not right: an ANALYZE that moves a relation's own row retires its plans, as PostgreSQL's
+// do, a new pg_statistic row alone does not.
+fn matters(d: Dep) -> bool {
+    use cache_syscache::cacheinfo::{STATEXTDATASTXOID, STATRELATTINH};
+    let statistics = |cache: i16| [STATRELATTINH, STATEXTDATASTXOID].contains(&i32::from(cache));
+    !matches!(d, Dep::Stats(_)) && !matches!(d, Dep::Cat { cache, .. } | Dep::CatList(cache) if statistics(cache))
+}
+
+// Recorded reads as an entry holds them. None: they may not be shared.
+fn kept_reads(reads: &Deps) -> Option<Deps> {
+    let mut kept = reads.shareable().then(|| reads.clone())?;
+    kept.retain(matters);
+    Some(kept)
+}
 
 const OWNER: memledger::Owner =
     memledger::Owner::Cache(memledger::Holder::Of(memledger::Consumer::CatalogL2));
@@ -612,6 +645,8 @@ struct SourcePart {
 struct Head {
     sql: Box<str>,
     param_types: Box<[Oid]>,
+    // What the analysis read of the catalog. None: not recorded, the entry depends on every catalog of `WATCHED`.
+    reads: Option<Deps>,
 }
 
 /// A source's hold on its text and parameter types.
@@ -631,6 +666,10 @@ impl HeadPin {
     fn param_types(&self) -> &'static [Oid] {
         // SAFETY: as `sql`.
         unsafe { &*(&*self.0.param_types as *const [Oid]) }
+    }
+
+    fn reads(&self) -> Option<&Deps> {
+        self.0.reads.as_ref()
     }
 }
 
@@ -710,6 +749,10 @@ struct Entry {
     plan_bytes: usize,
     // The publisher's view of each dependency, the current one at publication.
     deps: Box<[(Domain, u64)]>,
+    // `deps` leaves out the catalogs of `BY_ROW`: what was read of them is in the source's head and here.
+    by_row: bool,
+    // What the planner read of the catalog.
+    reads: Option<Deps>,
     // Without the source part, which the store charges once per statement.
     bytes: usize,
     last_use: AtomicU64,
@@ -774,6 +817,15 @@ impl Entry {
                 return Standing::Dead;
             }
             if l2cache::view_gen(domain) != recorded {
+                standing = Standing::OtherView;
+            }
+        }
+        // The rows of its own database: a session of another may ask, to make room.
+        for reads in self.reads.iter().chain(&self.source.head.reads) {
+            if reads.superseded_in(self.env.database) {
+                return Standing::Dead;
+            }
+            if !reads.current() {
                 standing = Standing::OtherView;
             }
         }
@@ -1097,8 +1149,10 @@ impl Store {
                 Err(SharedEvent::Duplicate)
             } else {
                 // Another session's first publication of the statement got in since `snapshot` looked for its part.
+                // An entry by row needs a part that says what its analysis read.
                 let same_part = |e: &&SharedStatement| {
                     e.0.same_statement(&entry.env, entry.sql(), &entry.declared) && matches!(e.0.standing(), Standing::Current)
+                        && (!entry.by_row || e.0.source.head.reads.is_some())
                 };
                 if let Some(part) = group.iter().find(same_part).map(|e| e.0.source.clone()) {
                     unkept = Some(core::mem::replace(&mut entry.source, part));
@@ -1270,8 +1324,8 @@ pub fn CachedPlanStands(h: CachedPlanSourceHandle) -> bool {
     with_cache(|pc| source_opt(pc, h).is_some_and(|src| !src.dead && src.is_valid))
 }
 
-fn dependencies(relation_oids: &[Oid], stmts: &[PlannedStmt<'_>]) -> Vec<Domain> {
-    let mut domains: Vec<Domain> = WATCHED.iter().map(|&id| Domain::Cat(id)).collect();
+fn dependencies(relation_oids: &[Oid], stmts: &[PlannedStmt<'_>], recorded: bool) -> Vec<Domain> {
+    let mut domains: Vec<Domain> = WATCHED[if recorded { BY_ROW } else { 0 }..].iter().map(|&id| Domain::Cat(id)).collect();
     let mut stripes: Vec<usize> = Vec::new();
     let plan_oids = stmts.iter().flat_map(|s| s.relationOids.iter());
     for relid in relation_oids.iter().copied().chain(plan_oids) {
@@ -1344,6 +1398,8 @@ struct Picked {
     // The types its plan was built from by inlining, and for a plan copied from an entry that entry's relations.
     inlined_types: Vec<Oid>,
     copied_relations: Vec<Oid>,
+    // What the analysis read, and the planner when there is a plan: both or none.
+    reads: Option<(Deps, Option<Deps>)>,
 }
 
 // The source and the plan in its slot, if both are of the shared kind. A
@@ -1412,7 +1468,13 @@ fn pick(
             unnest_mode: 0,
             inlined_types: Vec::new(),
             copied_relations: Vec::new(),
+            reads: None,
         };
+        let analysis = src.records.then(|| src.reads.as_deref().or_else(|| src.head.as_ref()?.reads())).flatten().and_then(kept_reads);
+        if cplan.is_none() {
+            picked.reads = analysis.map(|a| (a, None));
+            return Ok(picked);
+        }
         let Some(cplan) = cplan else { return Ok(picked) };
         let plan = plan_opt(pc, cplan).ok_or(Ineligible)?;
         // A function's plan may have been built while a statement that calls
@@ -1428,6 +1490,7 @@ fn pick(
         {
             return Err(Ineligible);
         }
+        picked.reads = analysis.zip(plan.reads.as_deref().and_then(kept_reads)).map(|(a, p)| (a, Some(p)));
         picked.stmts = plan.stmt_list;
         picked.unnest_mode = plan.unnest_mode;
         picked.inlined_types.clone_from(&plan.inlined_types);
@@ -1527,7 +1590,7 @@ fn copy_plan(m: Mcx<'static>, stmts: &[PlannedStmt<'static>]) -> PgResult<&'stat
     mcx::vec_borrow_in(m, copied)
 }
 
-fn new_source_part(p: &Picked, word: u32) -> PgResult<(SourcePart, [usize; 2])> {
+fn new_source_part(p: &Picked, word: u32, reads: Option<Deps>) -> PgResult<(SourcePart, [usize; 2])> {
     let mut locks = Vec::new();
     for q in p.queries {
         visit_query_locks(q, &mut |rte| {
@@ -1545,9 +1608,10 @@ fn new_source_part(p: &Picked, word: u32) -> PgResult<(SourcePart, [usize; 2])> 
         + core::mem::size_of_val(p.param_types)
         + core::mem::size_of_val(p.relation_oids)
         + core::mem::size_of_val(p.inval_items)
-        + core::mem::size_of_val(&locks[..]);
+        + core::mem::size_of_val(&locks[..])
+        + reads.as_ref().map_or(0, |r| r.heap_bytes() as usize);
     let part = SourcePart {
-        head: Arc::new(Head { sql: p.sql.into(), param_types: p.param_types.into() }),
+        head: Arc::new(Head { sql: p.sql.into(), param_types: p.param_types.into(), reads }),
         word,
         command_tag: p.command_tag,
         cursor_options: p.cursor_options,
@@ -1612,7 +1676,14 @@ fn snapshot(
     relations.append(&mut picked.copied_relations);
     // No catalog access and no lock from here on: the views checked below
     // are the ones the copies are made under.
-    let domains = dependencies(&relations, picked.stmts);
+    let published = store.source_for(hash, &probe.env, picked.sql, declared);
+    if published.is_some() && cplan.is_none() {
+        return Err(SharedEvent::Duplicate);
+    }
+    let (analysis, planning) = picked.reads.take().map_or((None, None), |(a, p)| (Some(a), p));
+    let by_row = published.as_ref().map_or(analysis.is_some(), |part| part.head.reads.is_some())
+        && (cplan.is_none() || planning.is_some());
+    let domains = dependencies(&relations, picked.stmts, by_row);
     let mut deps = Vec::with_capacity(domains.len());
     for domain in domains {
         let view = l2cache::view_gen(domain);
@@ -1630,12 +1701,11 @@ fn snapshot(
     }
 
     let mut split = [0usize; 4];
-    let source = match store.source_for(hash, &probe.env, picked.sql, declared) {
-        Some(_) if cplan.is_none() => return Err(SharedEvent::Duplicate),
+    let source = match published {
         // Another binding of this statement is published: hold its source part.
         Some(source) => source,
         None => {
-            let (part, [raw, query]) = new_source_part(&picked, function.unwrap_or(0)).map_err(|_| SharedEvent::CopyFailed)?;
+            let (part, [raw, query]) = new_source_part(&picked, function.unwrap_or(0), analysis).map_err(|_| SharedEvent::CopyFailed)?;
             (split[0], split[1], split[3]) = (raw, query, part.bytes.saturating_sub(raw + query));
             Arc::new(part)
         }
@@ -1652,7 +1722,8 @@ fn snapshot(
         + picked.binding.len()
         + core::mem::size_of::<Entry>()
         + core::mem::size_of_val(&deps[..])
-        + core::mem::size_of_val(declared);
+        + core::mem::size_of_val(declared)
+        + planning.as_ref().map_or(0, |r| r.heap_bytes() as usize);
     split[2] = plan_bytes;
     split[3] += bytes.saturating_sub(plan_bytes);
     note_bytes(split);
@@ -1665,6 +1736,8 @@ fn snapshot(
         unnest_mode: picked.unnest_mode,
         plan_bytes,
         deps: deps.into_boxed_slice(),
+        by_row,
+        reads: planning,
         bytes,
         last_use: AtomicU64::new(0),
         adopted: AtomicBool::new(false),
@@ -2256,6 +2329,8 @@ pub fn AdoptCachedPlan(
         lazy: Some(shared.clone()),
         head: Some(head),
         left_entry: false,
+        records: !e.env.of_function(),
+        reads: None,
         share: None,
         share_word: 0,
         share_readopts: false,
@@ -2407,6 +2482,7 @@ fn register_plan(
             generation: src.generation,
             is_saved: false,
             is_valid: true,
+            reads: None,
             start_checked: None,
             plan_ctx: core::ptr::null_mut(),
             shared: Some(pin),

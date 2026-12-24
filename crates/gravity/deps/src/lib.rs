@@ -190,6 +190,17 @@ impl Deps {
         self.items.iter().any(|&(d, g)| !matches!(d, Dep::Setting(_)) && !stands(d, g, committed(d, db)))
     }
 
+    /// What was read is the committed catalog state's: it may be shared (`committed_stamp`'s question).
+    pub fn shareable(&self) -> bool {
+        !self.lagged && self.own == 0 && self.until == 0
+    }
+
+    /// Only the reads `keep` names stay: the holder answers for the rest itself, or needs no answer.
+    pub fn retain(&mut self, keep: impl Fn(Dep) -> bool) {
+        self.items.retain(|e| keep(e.0));
+        self.items.shrink_to_fit();
+    }
+
     /// Why `current` answers false, for a report (cold: a retired entry's next lowering costs far more): the first
     /// cause it meets, in its order: a lagged read, an OID wrap, this thread's own DDL, a private build, or the first
     /// dependency whose generation moved (`Dep@read->now`). `None` while current.

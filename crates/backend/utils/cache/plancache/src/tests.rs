@@ -45,6 +45,7 @@ fn stub_planner<'a, 'mcx>(
     _bound_params: ParamListHandle,
 ) -> PgResult<PlannedStmt<'mcx>> {
     PLANNER_CALLS.with(|c| c.set(c.get() + 1));
+    gravity_deps::note_cat(TYPEOID, PLANNED_TYPE); // the plan alone reads it
     if PLANNER_WITHHOLDS.get() {
         fmgr_core::note_withheld_fold();
     }
@@ -2472,6 +2473,93 @@ fn dead_entries_make_room_while_sessions_read_them() {
     assert!(!candidates(5).is_empty(), "the live one is kept");
     readers.into_iter().for_each(DropCachedPlan);
     assert_eq!(store.memory().outlived, outlived);
+}
+
+// Rows the recorded statement below reads: a type in its planning, the others in its analysis.
+const PLANNED_TYPE: u32 = 0x5e00_0900;
+const NAMED_TYPE: u32 = 0x5e00_0001;
+const CALLED: u32 = 0x5e00_0002;
+const SCHEMA: u32 = 0x5e00_0003;
+const MISSING_NAME: u32 = 0x5e00_0004;
+const STATISTIC: u32 = 0x5e00_0005;
+
+/// A statement whose analysis and planning were recorded depends on the rows they read of the catalogs every CREATE writes
+/// to, a name found missing among them, on every change of the rest, and on no new statistics. One that was not recorded
+/// depends on every change of each.
+#[test]
+fn entries_stand_by_what_was_read_of_a_catalog() {
+    use cache_syscache::cacheinfo::{COLLOID, PROCNAMEARGSNSP, RELNAMENSP, STATRELATTINH};
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let serial = Cell::new(0);
+    let publish = |recorded: bool| {
+        let sql = format!("SELECT shared by row {}", serial.replace(serial.get() + 1));
+        let probe = open_probe();
+        let (h, reads) = gravity_deps::recording(|| {
+            gravity_deps::note_cat(TYPEOID, NAMED_TYPE);
+            gravity_deps::note_cat(PROCOID, CALLED);
+            gravity_deps::note_cat_list(PROCNAMEARGSNSP);
+            gravity_deps::note_cat(NAMESPACEOID, SCHEMA);
+            gravity_deps::note_cat(RELNAMENSP, MISSING_NAME);
+            gravity_deps::note_cat(STATRELATTINH, STATISTIC);
+            shared_source(&sql)
+        });
+        if recorded {
+            KeepCachedPlanReads(h, reads);
+        }
+        let (plan, _) = bound(h, 7);
+        assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+        sql
+    };
+    // What a committed transaction's message does, and this session taking it in. `kept`: the row was there before.
+    let change = |cache: i32, hash: u32, kept: bool| {
+        l2cache::invalidate_key(l2cache::Domain::Cat(cache), l2cache::cat_key(cache, InvalidOid, hash));
+        if kept && l2cache::row_stamped(cache) {
+            l2cache::bump_stamp(cache, hash, InvalidOid);
+        }
+        l2cache::sync_view(l2cache::Domain::Cat(cache));
+    };
+    let stands = |sql: &str| !store.candidates(&open_probe(), sql, &[INT4OID]).is_empty();
+    const OTHER: u32 = 0x5e00_7777;
+    let new_rows = [(TYPEOID, OTHER, false), (TYPEOID, OTHER, true), (PROCOID, OTHER, true), (NAMESPACEOID, OTHER, true), (AUTHOID, OTHER, true),
+        (AUTHMEMROLEMEM, OTHER, true), (DATABASEOID, OTHER, true), (RELNAMENSP, OTHER, true), (STATRELATTINH, STATISTIC, true)];
+    let by_row = publish(true);
+    for (cache, hash, kept) in new_rows {
+        change(cache, hash, kept);
+        assert!(stands(&by_row), "cache {cache}: another's row");
+    }
+    for (cache, hash) in [(TYPEOID, NAMED_TYPE), (TYPEOID, PLANNED_TYPE), (PROCOID, CALLED), (PROCNAMEARGSNSP, OTHER), (NAMESPACEOID, SCHEMA), (RELNAMENSP, MISSING_NAME)] {
+        let sql = publish(true);
+        assert!(stands(&sql));
+        change(cache, hash, true);
+        assert!(!stands(&sql), "cache {cache}: a row it read");
+    }
+    for id in shared::WATCHED {
+        let whole = publish(false);
+        assert!(stands(&whole));
+        change(id, OTHER, false);
+        assert!(!stands(&whole), "cache {id}: not recorded, any row");
+        let sql = publish(true);
+        change(id, OTHER, false);
+        assert_eq!(stands(&sql), shared::WATCHED[..shared::BY_ROW].contains(&id), "cache {id}");
+    }
+    assert!(!shared::WATCHED[..shared::BY_ROW].contains(&COLLOID));
+
+    // A message taken in between two reads: which of them it came before nobody knows.
+    let probe = open_probe();
+    let (h, reads) = gravity_deps::recording(|| {
+        gravity_deps::note_cat(TYPEOID, NAMED_TYPE);
+        change(RELNAMENSP, OTHER, true);
+        shared_source("SELECT shared in between")
+    });
+    assert!(!reads.shareable());
+    KeepCachedPlanReads(h, reads);
+    let (plan, _) = bound(h, 7);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Moved);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
 }
 
 /// Publishers replace, kill and evict entries while other threads adopt them, read them and leave them. What it finds is a

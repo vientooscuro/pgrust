@@ -79,6 +79,7 @@ parse_oper = { path = "../../parser/parse_oper" }
 memruntime = { path = "../../postmaster/memruntime" }
 catcache = { path = "../../utils/cache/catcache" }
 l2cache = { path = "../../utils/cache/l2cache" }
+gravity_deps = { path = "../../../gravity/deps" }
 relcache = { path = "../../utils/cache/relcache" }
 mcxt_stats = { path = "../../utils/mmgr/mcxt_stats" }
 prepare_seams = { path = "../../commands/prepare_seams" }
