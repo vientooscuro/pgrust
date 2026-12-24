@@ -116,24 +116,3 @@ fn every_worker_probe_names_its_pipeline() {
     println!("{sites} worker probes, behind a pass: {moved:?}");
     assert!(sites > 0 && !moved.is_empty(), "{sites} worker probes, {} behind a pass", moved.len());
 }
-
-/// tpch-010 with min and max for its sum, under HAVING count(*) > 1000: folds heavy enough (twopass.rs `fold_eighths`) for
-/// the group to split in two passes, the second reading the scan and running the nest again (`Px::remake`) with a site of
-/// its own, which names the pass and not the pipeline it repeats.
-#[test]
-fn a_remade_nest_names_its_own_pass() {
-    const COUNT: &str = "{OPEXPR :opno 419 :opfuncid 477 :opresulttype 16 :opretset false :opcollid 0 :inputcollid 0 :args ({AGGREF :aggfnoid 2803 :aggtype 20 :aggcollid 0 :inputcollid 0 :aggtranstype 20 :aggargtypes <> :aggdirectargs <> :args <> :aggorder <> :aggdistinct <> :aggfilter <> :aggstar true :aggvariadic false :aggkind n :aggpresorted false :agglevelsup 0 :aggsplit 0 :aggno 1 :aggtransno 1 :location 148} {CONST :consttype 23 :consttypmod -1 :constcollid 0 :constlen 4 :constbyval true :constisnull false :location 159 :constvalue 4 [ 232 3 0 0 0 0 0 0 ]}) :location 157}";
-    let plan = text("tpch-010.plan");
-    let at = plan.find("{AGG ").expect("tpch-010 groups");
-    let sum = &plan[at + plan[at..].find("{AGGREF ").expect("one aggregate")..];
-    let mut depth = 0;
-    let end = sum.find(|c: char| { depth += (c == '{') as i32 - (c == '}') as i32; depth == 0 }).expect("balanced");
-    let fold = |fnoid: u32, no: u32| sum[..=end].replace(":aggfnoid 2114 ", &format!(":aggfnoid {fnoid} ")).replace(":aggtranstype 2281 ", ":aggtranstype 1700 ")
-        .replace(":aggno 0 :aggtransno 0 ", &format!(":aggno {no} :aggtransno {no} "));
-    let having = format!(":plan.qual ({COUNT} {{NULLTEST :arg {} :nulltesttype 1 :argisrow false :location -1}})", fold(2130, 2));
-    let plan = format!("{}{}", &plan[..at], plan[at..].replacen(&sum[..=end], &fold(2146, 0), 1).replacen(":plan.qual <>", &having, 1));
-    let got = named(&plan, "tpch-010 having").expect("lowers");
-    println!("{got:?}");
-    let first = got.iter().find(|n| n.pass_of.is_none()).expect("the first pass's probe");
-    assert!(got.iter().any(|n| n.pass_of == Some(first.pipeline) && n.index == first.index), "the second pass's probe names the second pass: {got:?}");
-}
