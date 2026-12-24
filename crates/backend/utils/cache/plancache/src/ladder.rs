@@ -1,7 +1,8 @@
-//! Another plan for a write, or for a SELECT that locks rows, Gravity refuses at its admission. The planner's switches steer it away from the join and scan
-//! methods whose write forms the lowering may not take (`RUNGS`); each rung's plan is built, and the cheapest one admitted
-//! is run. The refusal comes before the executor takes anything (exec admit/entry), so nothing is undone. The rung is kept
-//! on the source: its later plans, generic or custom, are built under it, until the statement is analyzed again.
+//! Another plan for a write, a SELECT that locks rows or a cursor's, Gravity refuses at its admission. The planner's
+//! switches steer it away from the join and scan methods whose write forms the lowering may not take (`RUNGS`); each
+//! rung's plan is built, and the cheapest one admitted is run. The refusal comes before the executor takes anything
+//! (exec admit/entry), so nothing is undone. The rung is kept on the source: its later plans, generic or custom, are
+//! built under it, until the statement is analyzed again.
 use super::*;
 use types_nodes::Node;
 
@@ -175,6 +176,8 @@ pub(crate) fn under<R>(rung: Option<u8>, plan: impl FnOnce() -> PgResult<R>) -> 
     let Some(names) = rung.and_then(|r| RUNGS.get(r as usize)) else { return plan() };
     let nest = guc::NewGUCNestLevel();
     let planned = (|| {
+        // a cursor's query is planned as one read to its end is: that plan is likelier to have a program
+        guc::set_config_option("cursor_tuple_fraction", Some("1"), types_guc::PGC_USERSET, types_guc::PGC_S_SESSION, guc::GUC_ACTION_SAVE, true, ERROR, false)?;
         let on = METHODS.iter().filter(|n| !names.contains(n)).map(|n| (n, "on"));
         for (name, value) in on.chain(names.iter().map(|n| (n, "off"))) {
             guc::set_config_option(name, Some(value), types_guc::PGC_USERSET, types_guc::PGC_S_SESSION, guc::GUC_ACTION_SAVE, true, ERROR, false)?;

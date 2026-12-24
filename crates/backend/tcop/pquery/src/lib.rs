@@ -578,15 +578,18 @@ pub fn PortalStartFrom(
     statement: Option<StatementSource<'_>>,
 ) -> PgResult<()> {
     let stmts = portal.borrow().stmts;
-    let locks = !stmts.is_null() && matches!(stmt_list::resolve(stmts), [s] if plancache::replannable_lock(s));
-    match portal_start(portal, params, eflags, snapshot.clone(), locks)? {
+    // A cursor's plan is its own (cursor_tuple_fraction), so one Gravity refuses may have an ordinary query's beside it. The
+    // protocol's unnamed portal of a plain read looks for another plan at Bind (tcop `bind_alternative`).
+    let named = !portal.borrow().name.is_empty();
+    let again = !stmts.is_null() && matches!(stmt_list::resolve(stmts), [s] if plancache::replannable_lock(s) || named && plancache::plain_read(s));
+    match portal_start(portal, params, eflags, snapshot.clone(), again)? {
         gravity_entry_seams::BindOutcome::Alternative { error, .. } => start_other_plan(portal, params, eflags, snapshot, statement, error),
         gravity_entry_seams::BindOutcome::Bound(_) => Ok(()),
     }
 }
 
-/// A portal's row-locking SELECT Gravity refused at its admission (`error`), started under another plan of it, which takes
-/// the refused one's place in the portal.
+/// A portal's row-locking SELECT or a cursor's, which Gravity refused at its admission (`error`), started under another plan,
+/// which takes the refused one's place in the portal.
 #[cold]
 fn start_other_plan(
     portal: &Portal<'static>,

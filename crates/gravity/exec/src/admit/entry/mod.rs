@@ -1042,18 +1042,25 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
     if refusal(pstmt.commandType, 0, true, false).is_some() || !matches!(current_of::cursor(pstmt), current_of::Cursor::Plain) {
         return Ok(BindOutcome::Bound(false));
     }
-    // another plan of a named cursor being started (pquery `start_other_plan`): its FETCHes stop early (`WHOLE_READ`)
+    // another plan of a named cursor being started (pquery `start_other_plan`): its FETCHes stop early (`WHOLE_READ`), which
+    // a statement that leaves a trace takes no whole reader's program for (`QueryDesc::ahead`)
     let cursor = pquery::ActivePortal().is_some_and(|p| p.borrow().status == types_portal::PORTAL_DEFINED && !p.borrow().name.is_empty());
+    let traced = cursor && trace_of(pstmt).is_some();
     let _nested = nested.then(|| Nesting::enter(true));
-    let got = crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
+    let admit = || crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
         let stack0 = stack_depth_core::exceeded_count();
-        let admitted = match keyed::key_of(cplan, pstmt).is_some() {
+        let admitted = match keyed::key_of(cplan, pstmt).is_some() && !whole_start(pstmt) {
             true => crate::runner::admit_unkeyed(b, pstmt, params, false, false),
             false => crate::admit::unfiled(|| crate::runner::admit_unkeyed(b, pstmt, params, false, false)),
         };
         stack_met(stack0, admitted.as_ref().is_ok_and(|a| a.is_some()))?;
-        admitted.map(|a| a.is_some_and(|a| !(cursor && crate::runner::whole_read(&a))))
+        admitted.map(|a| a.is_some_and(|a| !(traced && crate::runner::whole_read(&a))))
     });
+    let mut got = admit();
+    if cursor && !traced && matches!(&got, Ok(Some(Err(e))) if crate::runner::refusal_of(e).is_some()) {
+        let _whole = WholeScope::enter(pstmt as *const PlannedStmt<'static> as usize);
+        got = admit();
+    }
     match got {
         Ok(Some(Ok(admitted))) => Ok(BindOutcome::Bound(admitted)),
         Ok(Some(Err(error))) => match crate::runner::alternative_for(&error) {
