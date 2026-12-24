@@ -249,8 +249,7 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
     let why = runtime_refusal(elog::config::where_to_send_output())
         .or_else(|| types_portal::params::defers_to_evaluation(params).then_some("params fetched at evaluation"))
         .or_else(|| LIVE.with(|l| l.borrow().is_some()).then_some("a point portal is live"))
-        .or_else(|| (xact::IsolationIsSerializable() && !matches!(what, What::NoFrom(_) | What::SerializableProbe(..))
-            && !matches!(&what, What::Lookup(s) if s.ssi)).then_some("serializable"));
+        .or_else(|| (xact::IsolationIsSerializable() && !serializable(&what)).then_some("serializable"));
     if let Some(why) = why {
         // `strict` raises where S0a's hook A would have built the plan (a FROM-less SELECT); S1x serves the planner's
         // own plan, so its decline is a word in the log in every mode, as S1's
@@ -274,6 +273,23 @@ pub(in crate::runner) fn bind_point(portal: &Portal<'static>, cplan: CachedPlanH
         _ => None,
     };
     open(portal, pstmt, what, params, page).transpose()
+}
+
+/// Whether a serializable transaction may run `what` here. A form that reads no table has nothing to lock; a small heap is
+/// read through heapam's own scan, whose begin locks the relation before it is sized and whose pages check for conflicts
+/// out, as the executor's SeqScan does.
+fn serializable(what: &What) -> bool {
+    let plain = |tlist: &[types_nodes::Node<'_>]| {
+        !xact::IsInParallelMode() && !xact::TransactionStartedDuringRecovery() && !snapmgr::HistoricSnapshotActive()
+            && tlist.iter().all(|t| t.as_target_entry().is_some_and(|t| super::probe::ssi_output(gravity_expr::nodes::func::expr_type(t.expr))))
+    };
+    match what {
+        What::NoFrom(_) | What::SerializableProbe(..) | What::Empty(_) | What::InitConst(..) => true,
+        What::Lookup(s) => s.ssi,
+        What::Heap(s) => plain(s.tlist.as_slice()),
+        What::Ordered(s) => plain(s.tlist),
+        What::EmptyOuter(..) | What::Probe(_) | What::OneJoin(_) => false,
+    }
 }
 
 fn keeps_first_row(limit: &types_nodes::plannodes::Limit<'_>, ps: &[ParamExternData]) -> bool {
