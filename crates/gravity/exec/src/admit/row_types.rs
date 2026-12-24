@@ -45,6 +45,9 @@ fn checked(pstmt: &PlannedStmt<'_>, nodes: &[Node<'_>], mcx: Mcx<'_>) -> PgResul
     for (_, n) in &plans {
         if let Some(keys) = n.as_index_scan().map(|s| &s.indexqualorig).or_else(|| n.as_bitmap_index_scan().map(|s| &s.indexqualorig)) {
             each_var(keys, &mut |v| tables.column(v.varno, v.varattno, v.vartype))?;
+            if let Some(s) = n.as_index_scan() {
+                each_var(&s.indexorderbyorig, &mut |v| tables.column(v.varno, v.varattno, v.vartype))?;
+            }
         } else if let Some(s) = n.as_index_only_scan() {
             // its columns are the index's, each a table's column or an expression over them
             let p = &s.scan.plan;

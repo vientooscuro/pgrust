@@ -837,8 +837,8 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
     }
     let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
     let tlist = s.scan.scan.plan.targetlist.as_slice();
-    let (cols, projection) = scan_cols(mcx, tlist, page)?;
-    if !fits(&cols, &heap, tlist, &s.scan.indexqualorig) {
+    let kept = page.and_then(pkeep::PageKey::lookup);
+    if !fits(&kept, &heap, tlist, &s.scan.indexqualorig) {
         return Ok(Bound { body: Body::Declined(super::rel::OTHER_TYPES), cols: Columns::New(PgVec::new_in(mcx)) });
     }
     let begun = with_params(params, |ps| match select::relation_refusal(&heap, &index, s, ps, &mut ops)? {
@@ -852,10 +852,13 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
         Ok(scan) => scan,
         Err(why) => return Ok(Bound { body: Body::Declined(why), cols: Columns::New(PgVec::new_in(mcx)) }),
     };
-    if let Err(e) = scan.rescan() {
-        let _ = scan.end(mcx);
-        return Err(e);
-    }
+    let (cols, projection) = match scan_cols(mcx, tlist, kept).and_then(|cols| scan.rescan().map(|()| cols)) {
+        Ok(cols) => cols,
+        Err(e) => {
+            let _ = scan.end(mcx);
+            return Err(e);
+        }
+    };
     // Keep Shape.page unset for equality probes until after key validation.
     // Under SSI even the fetch after a unique hit might visit another version.
     let remaining = ssi_limit.or(s.page);
@@ -866,12 +869,12 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
 
 /// The table's columns are of the plan's types (`rel::columns_fit`). A layout kept for the plan was made past this test, and
 /// a catalog change since would have dropped it (`PageKey::current`).
-fn fits(cols: &Columns<'_>, heap: &Relation<'_>, tlist: &[types_nodes::Node<'_>], keys: &NodeList<'_>) -> bool {
-    matches!(cols, Columns::Page(_)) || super::rel::columns_fit(heap, tlist, keys)
+fn fits(kept: &Option<std::rc::Rc<pkeep::PageLayout>>, heap: &Relation<'_>, tlist: &[types_nodes::Node<'_>], keys: &NodeList<'_>) -> bool {
+    kept.is_some() || super::rel::columns_fit(heap, tlist, keys)
 }
 
-fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &[types_nodes::Node<'_>], page: Option<pkeep::PageKey>) -> PgResult<(Columns<'m>, Projection)> {
-    if let Some(layout) = page.and_then(pkeep::PageKey::lookup) {
+fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &[types_nodes::Node<'_>], kept: Option<std::rc::Rc<pkeep::PageLayout>>) -> PgResult<(Columns<'m>, Projection)> {
+    if let Some(layout) = kept {
         let projection = layout.projection;
         return Ok((Columns::Page(layout), projection));
     }
@@ -890,13 +893,14 @@ fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &[types_nodes::Node<'_>], page: Option<pke
 fn build_ordered<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &ordered::Shape<'static>, page: Option<pkeep::PageKey>) -> PgResult<Bound<'m>> {
     super::super::start_checks(pstmt, Cmd::Select, mcx)?;
     let heap = table::table_open(mcx, s.relid, NoLock)?;
-    let (cols, projection) = scan_cols(mcx, s.tlist, page)?;
-    if !fits(&cols, &heap, s.tlist, &NodeList::nil()) {
+    let kept = page.and_then(pkeep::PageKey::lookup);
+    if !fits(&kept, &heap, s.tlist, &NodeList::nil()) {
         return Ok(Bound { body: Body::Declined(super::rel::OTHER_TYPES), cols: Columns::New(PgVec::new_in(mcx)) });
     }
     let Some(scan) = ordered::Scan::begin(mcx, &heap, s)? else {
         return Ok(Bound { body: Body::Declined("ordered heap"), cols: Columns::New(PgVec::new_in(mcx)) });
     };
+    let (cols, projection) = scan_cols(mcx, s.tlist, kept)?;
     let source = Some(Source::Ordered(scan));
     Ok(Bound { body: Body::Probe(Probe { tlist: s.tlist, source, page: Some(s.count), projection, _heap: heap }), cols })
 }
@@ -908,10 +912,11 @@ fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small:
         return Ok(Bound { body: Body::Declined("heap or parameter"), cols: Columns::New(PgVec::new_in(mcx)) });
     };
     let tlist = s.tlist.as_slice();
-    let (cols, projection) = scan_cols(mcx, tlist, page)?;
-    if !fits(&cols, &heap, tlist, &NodeList::nil()) {
+    let kept = page.and_then(pkeep::PageKey::lookup);
+    if !fits(&kept, &heap, tlist, &NodeList::nil()) {
         return Ok(Bound { body: Body::Declined(super::rel::OTHER_TYPES), cols: Columns::New(PgVec::new_in(mcx)) });
     }
+    let (cols, projection) = scan_cols(mcx, tlist, kept)?;
     let scan = small::Scan::begin(mcx, &heap, s, key)?;
     let source = Some(Source::Heap(scan));
     Ok(Bound { body: Body::Probe(Probe { tlist, source, page: Some(s.count), projection, _heap: heap }), cols })
