@@ -1376,6 +1376,7 @@ gravity/exec/src/admit/entry/mod.rs	DRAIN	non-session
 gravity/exec/src/admit/entry/mod.rs	PENDING_CPLAN	non-session
 gravity/exec/src/admit/entry/mod.rs	READ_COUNTED	non-session
 gravity/exec/src/admit/entry/mod.rs	RUNNING	non-session
+gravity/exec/src/admit/entry/mod.rs	WHOLE_START	non-session	the plan one start admits as the whole reader's (WholeScope puts it back)
 gravity/exec/src/admit/entry/mod.rs	ZONE_OFF	non-session
 gravity/exec/src/admit/entry/run.rs	DESC_CTX	non-session
 gravity/exec/src/admit/entry/run.rs	DESC_GONE	non-session
