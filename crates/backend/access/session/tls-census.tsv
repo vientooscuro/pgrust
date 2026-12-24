@@ -1020,6 +1020,7 @@ backend/utils/cache/l2cache/src/lib.rs	REL_VIEW	non-session
 backend/utils/cache/l2cache/src/lib.rs	VIEW_INIT	non-session
 backend/utils/cache/l2cache/src/lib.rs	VIEW_MOVES	non-session
 backend/utils/cache/l2cache/src/lib.rs	OWN_SEQ	non-session	C3 S4b: the thread's own-invalidation count, as its views
+backend/utils/cache/l2cache/src/lib.rs	LEVEL_AT	non-session	the thread's views, asked at two counts that never go back
 backend/utils/cache/lsyscache/src/scratch.rs	LSYS_SCRATCH	non-session
 backend/utils/cache/lsyscache/src/statistics.rs	GET_ATTAVGWIDTH_HOOK	non-session
 backend/utils/cache/partcache/src/lib.rs	STATE	session

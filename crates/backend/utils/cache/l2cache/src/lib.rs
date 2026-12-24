@@ -218,6 +218,8 @@ thread_local! {
     static REL_VIEW: [Cell<u64>; REL_STRIPES] = const { [const { Cell::new(0) }; REL_STRIPES] };
     static VIEW_MOVES: Cell<u64> = const { Cell::new(0) };
     static OWN_SEQ: Cell<u64> = const { Cell::new(1) };
+    /// `views_level`: the counts it was last asked at, and the answer.
+    static LEVEL_AT: Cell<(u64, u64, bool)> = const { Cell::new((0, 0, false)) };
 }
 
 /// C3 S4b: this thread's own-invalidation count: it moves each time the thread processes its own transaction's
@@ -451,18 +453,15 @@ pub fn catalog_moves() -> u64 {
 /// This thread's views are the current generations, every one of them: it lags behind no change. Asked anew only when a
 /// generation or a view has moved since.
 pub fn views_level() -> bool {
-    thread_local! {
-        static ASKED: Cell<(u64, u64, bool)> = const { Cell::new((0, 0, false)) };
-    }
     ensure_view();
     let (gens, views) = (catalog_moves(), view_moves());
-    let (at_gens, at_views, level) = ASKED.get();
+    let (at_gens, at_views, level) = LEVEL_AT.get();
     if (at_gens, at_views) == (gens, views) && views != 0 {
         return level;
     }
     let level = CAT_VIEW.with(|a| a.iter().zip(&CAT_GENS).all(|(v, g)| v.get() == g.load(Ordering::Acquire)))
         && REL_VIEW.with(|a| a.iter().zip(&REL_GENS).all(|(v, g)| v.get() == g.load(Ordering::Acquire)));
-    ASKED.set((gens, views, level));
+    LEVEL_AT.set((gens, views, level));
     level
 }
 
