@@ -135,6 +135,7 @@ pub mod lean;
 pub mod memo;
 pub mod plan;
 mod raw;
+mod row_types;
 pub mod reentry;
 mod site_tpl;
 pub use site_tpl::{GranuleTpl, SiteTpl};
@@ -1947,6 +1948,10 @@ fn levers() {
 #[allow(clippy::too_many_arguments)]
 fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &PipelineGraph<'static>, facts: &RelcacheFacts, pstmt: &'static PlannedStmt<'static>, mcx: Mcx<'static>, key: ContentKey, nodes: &[Node<'static>], t: &mut Timing, plan_deps: Option<&gravity_deps::Deps>, shared: Option<u128>, salt: Option<ContentKey>, params: ParamListHandle) -> PgResult<Result<Filed, Refused>> {
     levers();
+    // PostgreSQL's EXPLAIN evaluates no Var and prints such a plan
+    if !is_explain_only() {
+        row_types::check(pstmt, nodes, facts.mcx)?;
+    }
     let t0 = Instant::now();
     // C3: what this lowering reads from the catalog (gravity_deps: the caches note each read while it is armed)
     let recording = gravity_deps::Recording::start();
