@@ -465,4 +465,7 @@ test: modifytable-d4673-cte-initplan-write
 test: lockrows-d4688-refbuild-feed
 test: lockrows-claim-inner
 test: index-insert-error-dead-items
+test: lockrows-limit-over-join
 test: lockrows-merge-recheck
+test: lockrows-replan-roads
+test: lockrows-replan-source

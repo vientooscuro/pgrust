@@ -850,7 +850,7 @@ const fn peer_is_pipeline(k: ProtoKind) -> bool {
         K::TwoPass | K::OrderedSink | K::Width | K::Facts | K::RtFilter | K::BuildSide | K::Render | K::TopGroups | K::Observe | K::Arms | K::Prune | K::Walk | K::Fetch => true,
         K::OwnerTop | K::Route | K::Literals | K::Transition | K::SetFn | K::CodeCut | K::Heads | K::Drain | K::RightMarks | K::SemiMarks | K::HandOver | K::Spill | K::Spool | K::SpoolChunks => true,
         K::Rerun | K::Cache | K::Init | K::ParallelOuter | K::Cte | K::SubHash | K::SubHashEpq | K::SubResult | K::Rescan | K::NestPrune | K::Generation | K::SetOp | K::PartTable | K::OwnedView => true,
-        K::PartRuns | K::Window | K::Markable | K::KWay | K::CoSplit | K::Volatile | K::AggArena | K::Follows | K::TwoPassFloor | K::UserKeys | K::EmitRuns => true,
+        K::PartRuns | K::Window | K::Markable | K::KWay | K::CoSplit | K::Volatile | K::AggArena | K::Follows | K::TwoPassFloor | K::UserKeys | K::EmitRuns | K::LockLimit => true,
     }
 }
 

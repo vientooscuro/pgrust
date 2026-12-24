@@ -1001,7 +1001,7 @@ impl Store {
     }
 }
 
-fn source_opt(pc: &mut PlanCache, h: CachedPlanSourceHandle) -> Option<&mut CachedPlanSource> {
+pub(super) fn source_opt(pc: &mut PlanCache, h: CachedPlanSourceHandle) -> Option<&mut CachedPlanSource> {
     if h.0 as u32 == 0 {
         return None;
     }
