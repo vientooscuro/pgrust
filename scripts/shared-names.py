@@ -88,8 +88,17 @@ CASES = {
 }
 
 
-def connect(role, path="sn_a, sn_b"):
-    c = psycopg.connect(autocommit=True)
+# A database dropped and made again under its OID, from a template where `t` is the same relation: the change it has there.
+REBORN = {
+    "a database again, a column": ("alter table sn_b.t add x int default 5", None),
+    "a database again, a column's type": ("alter table sn_b.t alter n type int", None),
+    "a database again, row security": ("alter table sn_b.t enable row level security", "sn_user"),
+}
+REBORN_OID = 3000000001
+
+
+def connect(role, path="sn_a, sn_b", **where):
+    c = psycopg.connect(autocommit=True, **where)
     c.execute(f"set search_path = {path}")
     if role:
         c.execute(f"set session authorization {role}")
@@ -152,8 +161,32 @@ def raw(role, path, text, values):
         return [[res.get_value(i, j) for j in range(res.nfields)] for i in range(res.ntuples)]
 
 
+def reborn(admin, change, role):
+    """What a new session answers in the database made again by the text published in the first one, and by a new text."""
+    names = ("sn_db", "sn_v1", "sn_v2")
+    for db in names:
+        admin.execute(f"drop database if exists {db}")
+    try:
+        admin.execute("create database sn_v1")
+        with connect(None, dbname="sn_v1") as c:
+            c.execute(SETUP)
+        admin.execute("create database sn_v2 template sn_v1")
+        with connect(None, dbname="sn_v2") as c:
+            c.execute(change)
+        admin.execute(f"create database sn_db template sn_v1 oid {REBORN_OID}")
+        with connect(role, dbname="sn_db") as c:
+            was = [answer(c, T, (1,)) for _ in range(3)]
+        admin.execute("drop database sn_db")
+        admin.execute(f"create database sn_db template sn_v2 oid {REBORN_OID}")
+        with connect(role, dbname="sn_db") as after, connect(role, dbname="sn_db") as fresh:
+            return was[0], answer(after, T, (1,)), answer(fresh, T + " /* unseen */", (1,))
+    finally:
+        for db in names:
+            admin.execute(f"drop database if exists {db}")
+
+
 def main():
-    names = sys.argv[1:] or CASES
+    names = [n for n in sys.argv[1:] or CASES if n in CASES]
     admin = psycopg.connect(autocommit=True)
     bad = 0
     for name in names:
@@ -183,6 +216,13 @@ def main():
             if got != want:
                 bad += 1
                 print(name, when, f"WRONG: {got}, a session that never saw it: {want}", flush=True)
+    for name in [n for n in sys.argv[1:] or REBORN if n in REBORN]:
+        admin.execute(SETUP)
+        was, got, want = reborn(admin, *REBORN[name])
+        # The change shows: an old answer is not a right one by chance.
+        ok = got == want != was
+        bad += not ok
+        print(name, "ok" if ok else f"WRONG: {got}, a session that never saw it: {want}; before: {was}", flush=True)
     # A table only its session sees moves nobody's answers, its own session's alone.
     if not sys.argv[1:]:
         admin.execute(SETUP)
