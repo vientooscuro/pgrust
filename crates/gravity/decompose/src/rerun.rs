@@ -610,7 +610,8 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     fn list(&mut self, l: &'p NodeList<'p>) {
         // D4449: a Const calls, raises and writes nothing and has no child (a literal table's cells: one test each)
-        for n in l.iter().filter(|n| self.user_type.is_some() || n.as_const().is_none()) {
+        let consts = self.user_type.is_some();
+        for n in l.iter().filter(|n| consts || n.as_const().is_none()) {
             self.expr(n);
         }
     }
