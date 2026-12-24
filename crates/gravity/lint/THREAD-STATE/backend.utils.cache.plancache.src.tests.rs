@@ -8,3 +8,4 @@ backend/utils/cache/plancache/src/tests.rs	REANALYZE_CALLS	pgport	test	test	test
 backend/utils/cache/plancache/src/tests.rs	DEFAULT_ANALYZE_CALLS	pgport	test	test	test
 backend/utils/cache/plancache/src/tests.rs	POST_REWRITE_CALLS	pgport	test	test	test
 backend/utils/cache/plancache/src/tests.rs	REWRITE_LOCK_CALLS	pgport	test	test	test
+backend/utils/cache/plancache/src/tests.rs	PLANNING	pgport	test	test	test
