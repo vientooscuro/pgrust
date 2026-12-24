@@ -474,3 +474,4 @@ test: insert-batch-order
 test: fk-check-probe
 test: write-left-join-recheck
 test: merge-inherit-rls
+test: lateral-copy-recheck

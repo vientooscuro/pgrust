@@ -17,6 +17,19 @@ pub(crate) mod lazy;
 pub(crate) mod multi;
 pub(crate) mod raw;
 
+/// epq.copy_refused has a recheck refused (exec rerun/epq.rs `recheck_on`); nothing to lay.
+pub struct CopyRefused;
+
+impl Protocol for CopyRefused {
+    fn kind(&self) -> ProtoKind {
+        ProtoKind::CopyRefused
+    }
+
+    fn prepare(&self, _p: &Proto, _cx: &mut Prepare<'_>) -> PgResult<Option<Box<dyn Live>>> {
+        Ok(None)
+    }
+}
+
 /// D1478: nest.subplan.rescan names the sites an EvalPlanQual recheck leaves unsubstituted (exec epq.rs); nothing to lay.
 pub struct Rescan;
 

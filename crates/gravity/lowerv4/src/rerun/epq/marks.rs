@@ -128,6 +128,7 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     // mergecmd 9 (COPYROW): or a MERGE's own COPY row (over a nested loop whose outer is a VALUES scan, or a subquery or
     // function row's copy entry): its stored row is the one row the recheck enters with (`copy_pos`)
     let others: PgVec<'_, &RowMark> = marks.iter().filter(|m| !m.parent && !target(m.rti)).collect_in(mcx);
+    refuse_copies(px, k, marks);
     let write = gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::Write(_)));
     let merge = gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::Write(w) if w.cmd == gravity_program::Cmd::Merge));
     // writesubplan A2: or a write's COPY row entering in such a nest's inner (`nest_copy`: a view's OFFSET 0 subquery a
@@ -839,6 +840,40 @@ pub(crate) fn init_members<'g>(px: &Px<'g, '_>) -> PgVec<'g, usize> {
         set.extend_in(more);
     }
     set
+}
+
+/// EvalPlanQual hands a subquery's scan the row the statement carried (its whole-row copy), whatever the newest version of
+/// the row its parameters came from. A recheck here may run the subquery again, its scans held at the rows they stood on:
+/// another value, or no row. Until each takes the copy, a recheck beside such a row is refused: a parameterized subquery's
+/// in a nested loop, and under a row lock one that is a bare scan (`(SELECT .. OFFSET 0)`) or read by a merge join.
+pub(crate) fn refuse_copies(px: &mut Px<'_, '_>, k: usize, marks: &[RowMark]) {
+    let gx = px.gx;
+    let ps = gx.pipelines();
+    let lock = marks.iter().any(|m| m.lock != LockKind::None);
+    let merged = || (0..ps.end()).any(|q| ps[q].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Merge { .. }))));
+    let refused = |m: &RowMark| {
+        let row = gx.graph.record_rows.iter().find(|r| r.scanrelid == m.rti);
+        let scans = |q: usize| row.is_some_and(|r| crate::rerun::epq::copy_row::boundary(gx, q, r).is_some()) || own_values(gx, q, m.rti);
+        lock && merged() || (0..ps.end()).filter(|&q| scans(q)).any(|q| parameterized(gx, q) || lock && bare(gx, q))
+    };
+    if marks.iter().any(|m| !m.parent && m.mark == RowMarkType::ROW_MARK_COPY && refused(m)) {
+        px.declare_proto(gravity_program::protos::Proto::new(gravity_program::protos::ProtoKind::CopyRefused, k as u16));
+    }
+}
+
+/// Whether embedded inner `q`, or one it is embedded in, is a nested loop's that takes parameters.
+fn parameterized(gx: &Gx<'_, '_>, q: usize) -> bool {
+    let ps = gx.pipelines();
+    let inners = ps.inners();
+    let at = |q: usize| q.checked_sub(ps.len()).map(|i| inners[i].0);
+    core::iter::successors(at(q), |&(q, _)| at(q)).any(|(q, j)| matches!(&ps[q].ops[j], Op::Join(JoinDesc::Nest { params, .. }) if !params.is_nil()))
+}
+
+/// Whether pipeline `q` hands on one heap scan's rows, filtered and projected, whatever takes them.
+pub(crate) fn bare(gx: &Gx<'_, '_>, q: usize) -> bool {
+    let p = &gx.pipelines()[q];
+    let plain = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_) | Op::Join(JoinDesc::Build { .. } | JoinDesc::Spool));
+    scan_of(&p.source).is_some() && p.ops.iter().all(plain)
 }
 
 /// D732: a COPY mark's producer (a VALUES scan of its range table index, made as its graph pipeline, writing and locking
