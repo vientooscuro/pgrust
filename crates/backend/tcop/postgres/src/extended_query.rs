@@ -331,6 +331,9 @@ pub fn exec_parse_message<'mcx>(
 
 // A source to publish, with what its analysis reads of the catalog.
 fn parse_recorded(query_string: &str, param_types: &[Oid]) -> PgResult<CachedPlanSourceHandle> {
+    if !plancache::SharedByRow() {
+        return parse_plansource(query_string, param_types);
+    }
     let reading = gravity_deps::Recording::start();
     let psrc = parse_plansource(query_string, param_types)?;
     plancache::KeepCachedPlanReads(psrc, reading.finish());

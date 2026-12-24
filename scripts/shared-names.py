@@ -2,20 +2,26 @@
 
 Each case runs its query under its own text three times, makes the change, and asks again in a new session, once by that text
 and once by a text nobody published. The two answers, or their SQLSTATEs, are the same on PostgreSQL by its nature.
+Then the change comes at worse moments of the publishing session: between its Parse and its Bind, in and out of a block, and
+while its Parse waits for a lock of the changing transaction.
 Connects by the PG* environment as a superuser; `python3 shared-names.py [case...]`.
 """
 import sys
+import threading
+import time
 
 import psycopg
+from psycopg import pq
 
 SETUP = """
-drop schema if exists sn_a cascade; drop schema if exists sn_b cascade;
-create schema sn_a; create schema sn_b;
+drop schema if exists sn_a cascade; drop schema if exists sn_b cascade; drop schema if exists sn_c cascade; drop schema if exists sn_user cascade;
+create schema sn_a; create schema sn_b; create schema sn_c;
 do $$ begin create role sn_user; exception when duplicate_object then null; end $$;
 do $$ begin create role sn_owner; exception when duplicate_object then null; end $$;
 alter role sn_user nosuperuser nobypassrls; grant usage, create on schema sn_a, sn_b to sn_user, sn_owner;
 create table sn_b.t(id int, v text, last_value int, n numeric);
 insert into sn_b.t select g, 'b' || g, 7, g / 2.0 from generate_series(1, 5) g;
+create table sn_b.s(k int); insert into sn_b.s values (1); create table sn_c.t as select 1 as id, 'c' as v;
 create type sn_b.mood as enum ('sad', 'ok'); create domain sn_b.small as int check (value < 100);
 create function sn_b.f(x bigint) returns text language sql stable as $$ select 'bigint' $$;
 create function sn_b.inl(x int) returns int language sql immutable as $$ select x + 1 $$;
@@ -26,7 +32,8 @@ alter table sn_b.t owner to sn_owner; alter view sn_b.w owner to sn_owner;
 grant select on all tables in schema sn_b to sn_user; analyze sn_b.t;
 """
 T = "select * from t where id = %s"
-# name: (query, its arguments, the change, the role that asks)
+USER_PATH = '"$user", sn_b'
+# name: (query, its arguments, the change, the role that asks[, its search path[, the role that asks after]])
 CASES = {
     "nothing": (T, (1,), "select 1", None),
     "a table in front": (T, (1,), "create table sn_a.t as select 1 as id, 'a' as v", None),
@@ -36,10 +43,20 @@ CASES = {
     "a table in front and gone": (T, (1,), "create table sn_a.t(id int); drop table sn_a.t", None),
     "a renamed table in front": (T, (1,), "create table sn_a.q as select 1 as id, 'q' as v; alter table sn_a.q rename to t", None),
     "a table moved in front": (T, (1,), "create table sn_b.q as select 1 as id, 'q' as v; alter table sn_b.q rename to u; alter table sn_b.u set schema sn_a; alter table sn_a.u rename to t", None),
+    "a table brought in front": (T, (1,), "alter table sn_c.t set schema sn_a", None),
+    "the front one taken away": (T, (1,), "alter table sn_c.t set schema sn_a; alter table sn_a.t set schema sn_c", None),
+    "a table renamed away, another to its name": (T, (1,), "create table sn_b.q as select 1 as id, 'q' as v; alter table sn_b.t rename to old; alter table sn_b.q rename to t", None),
+    "a table dropped and made in front": (T, (1,), "create table sn_a.t(id int); drop table sn_a.t; create table sn_a.t as select 1 as id, 'again' as v", None),
+    "the user's own schema": (T, (1,), "create schema sn_user authorization sn_user; create table sn_user.t as select 1 as id, 'mine' as v; grant select on sn_user.t to sn_user", "sn_user", USER_PATH),
+    "another role's own schema": (T, (1,), "create schema sn_user; grant usage on schema sn_user to public; create table sn_user.t as select 1 as id, 'mine' as v; grant select on sn_user.t to public", "sn_owner", USER_PATH, "sn_user"),
+    "another role": (T, (1,), "revoke select on sn_b.t from sn_user", "sn_owner", "sn_a, sn_b", "sn_user"),
+    "a name that was the outer query's": ("select id from t where id = %s and exists (select 1 from s where v = 'b1')", (1,), "alter table sn_b.s add v text default 'inner'", None),
     "a type in front": ("select 'ok'::mood::text, %s::int", (1,), "create type sn_a.mood as enum ('sad')", None),
     "a domain in front": ("select 50::small, %s::int", (1,), "create domain sn_a.small as int check (value < 10)", None),
     "a function in front": ("select f(%s::bigint)", (1,), "create function sn_a.f(x bigint) returns text language sql as $$ select 'front' $$", None),
     "a better overload behind": ("select f(%s::int)", (1,), "create function sn_b.f(x int) returns text language sql as $$ select 'int' $$", None),
+    "a better overload in front": ("select f(%s::int)", (1,), "create function sn_a.f(x int) returns text language sql as $$ select 'front int' $$", None),
+    "a worse overload in front": ("select f(%s::int)", (1,), "create function sn_a.f(x numeric) returns text language sql as $$ select 'front numeric' $$", None),
     "a function replaced": ("select inl(%s::int)", (1,), "create or replace function sn_b.inl(x int) returns int language sql immutable as $$ select x + 100 $$", None),
     "a function dropped": ("select inl(%s::int)", (1,), "drop function sn_b.inl(int)", None),
     "an operator in front": ("select 'a'::text === 'b'::text, %s::int", (1,), "create function sn_a.ne(a text, b text) returns bool language sql immutable as $$ select a <> b $$; create operator sn_a.=== (leftarg = text, rightarg = text, function = sn_a.ne)", None),
@@ -47,6 +64,8 @@ CASES = {
     "an enum's label": ("select 'fine'::mood::text, %s::int", (1,), "alter type sn_b.mood add value 'fine'", None),
     "an enum's rename": ("select 'ok'::mood::text, %s::int", (1,), "alter type sn_b.mood rename value 'ok' to 'good'", None),
     "a domain's check": ("select %s::int::small", (50,), "alter domain sn_b.small add constraint c2 check (value < 20)", None),
+    "a domain's check dropped": ("select %s::int::small", (150,), "alter domain sn_b.small drop constraint small_check", None),
+    "a domain's not null": ("select nullif(%s::int, 1)::small", (1,), "alter domain sn_b.small set not null", None),
     "a column added": (T, (1,), "alter table sn_b.t add x int default 5", None),
     "a column's type": ("select v from t where n = %s", (1,), "alter table sn_b.t alter n type int", None),
     "a table recreated": (T, (1,), "drop view sn_b.w; drop table sn_b.t; create table sn_b.t as select 1 as id, 'new' as v", None),
@@ -69,9 +88,9 @@ CASES = {
 }
 
 
-def connect(role):
+def connect(role, path="sn_a, sn_b"):
     c = psycopg.connect(autocommit=True)
-    c.execute("set search_path = sn_a, sn_b")
+    c.execute(f"set search_path = {path}")
     if role:
         c.execute(f"set session authorization {role}")
     return c
@@ -85,25 +104,85 @@ def answer(c, query, args):
         return e.sqlstate
 
 
+def seen(role, path, query, args):
+    """What a new session answers by the published text, and one that never saw it."""
+    with connect(role, path) as after, connect(role, path) as fresh:
+        return answer(after, query, args), answer(fresh, query + " /* unseen */", args)
+
+
+def parsed_before(c, admin, query, args, change, when):
+    """`c` publishes the query with the change made after its Parse, or while that waits (`when` "during")."""
+    text = query
+    for n in range(len(args)):
+        text = text.replace("%s", f"${n + 1}", 1)
+    values = [str(a).encode() for a in args]
+    if when == "during":
+        locker = psycopg.connect()
+        locker.execute("lock table sn_b.t in access exclusive mode")
+        waiting = threading.Thread(target=lambda: c.pgconn.prepare(b"p", text.encode()))
+        waiting.start()
+        time.sleep(0.15)
+        locker.execute(change)
+        locker.commit()
+        locker.close()
+        waiting.join()
+    else:
+        c.pgconn.exec_(b"begin" if when == "in a block" else b"select 1")
+        c.pgconn.prepare(b"p", text.encode())
+        try:
+            admin.execute("set lock_timeout = '300ms'")
+            admin.execute(change)
+        except psycopg.errors.LockNotAvailable:
+            c.pgconn.exec_(b"rollback")  # the block's Parse locked what the change is of: it cannot come here
+            return None, None
+        finally:
+            admin.execute("reset lock_timeout")
+    for _ in range(3):
+        c.pgconn.exec_prepared(b"p", values)
+    if when == "in a block":
+        c.pgconn.exec_(b"commit")
+    return text, values
+
+
+def raw(role, path, text, values):
+    with connect(role, path) as c:
+        res = c.pgconn.exec_params(text.encode(), values)
+        if res.status != pq.ExecStatus.TUPLES_OK:
+            return res.error_field(pq.DiagnosticField.SQLSTATE).decode()
+        return [[res.get_value(i, j) for j in range(res.nfields)] for i in range(res.ntuples)]
+
+
 def main():
     names = sys.argv[1:] or CASES
     admin = psycopg.connect(autocommit=True)
     bad = 0
     for name in names:
-        query, args, change, role = CASES[name]
+        query, args, change, role, path, role_after = (*CASES[name], "sn_a, sn_b", CASES[name][3])[:6] if len(CASES[name]) == 4 else (*CASES[name], CASES[name][3])[:6]
         admin.execute(SETUP)
         admin.execute("revoke sn_owner from sn_user")
-        with connect(role) as before:
+        with connect(role, path) as before:
             was = [answer(before, query, args) for _ in range(3)]
         # one session has the statement open across the change: its next run reads what a new one does
-        with connect(role) as open_session:
+        with connect(role, path) as open_session:
             answer(open_session, query, args)
             admin.execute(change)
-            with connect(role) as after, connect(role) as fresh:
-                got, want = answer(after, query, args), answer(fresh, query + " /* unseen */", args)
+            got, want = seen(role_after, path, query, args)
         ok = got == want and all(w == was[0] for w in was)
         bad += not ok
         print(name, "ok" if ok else f"WRONG: {got}, a session that never saw it: {want}; before: {was[0]}", flush=True)
+        for when in ("after Parse", "in a block", "during"):
+            if when == "during" and " t " not in query + " ":
+                continue
+            admin.execute(SETUP)
+            admin.execute("revoke sn_owner from sn_user")
+            with connect(role, path) as c:
+                text, values = parsed_before(c, admin, query, args, change, when)
+                if text is None:
+                    continue
+                got, want = raw(role_after, path, text, values), raw(role_after, path, text + " /* unseen */", values)
+            if got != want:
+                bad += 1
+                print(name, when, f"WRONG: {got}, a session that never saw it: {want}", flush=True)
     # A table only its session sees moves nobody's answers, its own session's alone.
     if not sys.argv[1:]:
         admin.execute(SETUP)
@@ -115,7 +194,7 @@ def main():
                 ok = ok and answer(new, T, (1,)) == was
         print("a temporary table", "ok" if ok else "WRONG", flush=True)
         bad += not ok
-    admin.execute("drop schema sn_a, sn_b cascade; drop role sn_user; drop role sn_owner")
+    admin.execute("drop schema if exists sn_user cascade; drop schema sn_a, sn_b, sn_c cascade; drop role sn_user; drop role sn_owner")
     sys.exit(bad != 0)
 
 

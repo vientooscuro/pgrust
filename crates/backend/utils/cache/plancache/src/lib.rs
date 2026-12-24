@@ -40,7 +40,7 @@ pub use shared::{
     LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedRowTypes, NoteInlinedSessionLiteral, NoteSharedStatement,
     KeptNote, PlanNote, PlanNotes, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan,
     ShareFunctionSource, SharedEvent,
-    SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
+    SharedByRow, SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
     SharedStatementStats, UnlinkSharedFunction, WithCachedPlanQueryList,
 };
 pub use unnamed::{GetBoundPlan, GetFunctionPlan};

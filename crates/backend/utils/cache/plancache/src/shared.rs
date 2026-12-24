@@ -312,6 +312,13 @@ fn closed() -> Option<SharedEvent> {
     l2cache::private_build_mode().then_some(SharedEvent::Private)
 }
 
+/// Whether a statement to publish has its reads of the catalog recorded. Off (`PGRUST_SHARED_BY_ROW=off`), every entry
+/// depends on every change of the catalogs it could have read.
+pub fn SharedByRow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("PGRUST_SHARED_BY_ROW").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off")))
+}
+
 // PGRUST_SHARED_FUNCTIONS=off keeps function bodies out of the store.
 fn functions_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
