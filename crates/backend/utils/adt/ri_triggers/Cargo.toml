@@ -40,6 +40,8 @@ superuser = { path = "../../misc/superuser" }
 indexam = { path = "../../../access/index/indexam" }
 exectuples = { path = "../../../executor/exectuples" }
 types_scan = { path = "../../../../_support/types/types_scan" }
+types_nbtree = { path = "../../../../_support/types/types_nbtree" }
+gravity_deps = { path = "../../../../gravity/deps" } # rights remembered are read again for a recording
 types_relscan = { path = "../../../access/index/relscan" }
 types_slot = { path = "../../../../_support/types/types_slot" }
 guc = { path = "../../misc/guc" }

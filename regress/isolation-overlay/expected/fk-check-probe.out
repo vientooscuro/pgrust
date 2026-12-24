@@ -1,4 +1,4 @@
-Parsed test spec with 2 sessions
+Parsed test spec with 3 sessions
 
 starting permutation: rc ins other c1
 step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
@@ -485,6 +485,96 @@ ERROR:  permission denied for function int4eq
 step obad: INSERT INTO fkp_of VALUES (2);
 ERROR:  permission denied for function int4eq
 step exe: GRANT EXECUTE ON FUNCTION int4eq(int, int) TO PUBLIC;
+step own: INSERT INTO fkp_of VALUES (1);
+step obad: INSERT INTO fkp_of VALUES (2);
+ERROR:  insert or update on table "fkp_of" violates foreign key constraint "fkp_of_a_fkey"
+
+starting permutation: own nouse own use own
+step own: INSERT INTO fkp_of VALUES (1);
+step nouse: REVOKE USAGE ON SCHEMA public FROM regress_fkp_owner, PUBLIC;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for schema public
+step use: GRANT USAGE ON SCHEMA public TO regress_fkp_owner, PUBLIC;
+step own: INSERT INTO fkp_of VALUES (1);
+
+starting permutation: own noall own super own nosup own
+step own: INSERT INTO fkp_of VALUES (1);
+step noall: REVOKE ALL ON fkp_own FROM regress_fkp_owner;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for table fkp_own
+step super: ALTER ROLE regress_fkp_owner SUPERUSER;
+step own: INSERT INTO fkp_of VALUES (1);
+step nosup: ALTER ROLE regress_fkp_owner NOSUPERUSER;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for table fkp_own
+
+starting permutation: own noall own chain own cut own
+step own: INSERT INTO fkp_of VALUES (1);
+step noall: REVOKE ALL ON fkp_own FROM regress_fkp_owner;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for table fkp_own
+step chain: GRANT pg_read_all_data, pg_write_all_data TO regress_fkp_mid; GRANT regress_fkp_mid TO regress_fkp_owner;
+step own: INSERT INTO fkp_of VALUES (1);
+step cut: REVOKE pg_write_all_data FROM regress_fkp_mid;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for table fkp_own
+
+starting permutation: own noall own save own undo own c1
+step own: INSERT INTO fkp_of VALUES (1);
+step noall: REVOKE ALL ON fkp_own FROM regress_fkp_owner;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for table fkp_own
+step save: BEGIN; SAVEPOINT a; GRANT ALL ON fkp_own TO regress_fkp_owner;
+step own: INSERT INTO fkp_of VALUES (1);
+step undo: ROLLBACK TO a;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for table fkp_own
+step c1: COMMIT;
+
+starting permutation: rc own take own c1
+step rc: BEGIN ISOLATION LEVEL READ COMMITTED; SELECT count(*) FROM fkp;
+count
+-----
+    0
+(1 row)
+
+step own: INSERT INTO fkp_of VALUES (1);
+step take: REVOKE ALL ON fkp_own FROM regress_fkp_owner;
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for table fkp_own
+step c1: COMMIT;
+
+starting permutation: own b2 row own take3 c2 own
+step own: INSERT INTO fkp_of VALUES (1);
+step b2: BEGIN;
+step row: SELECT a FROM fkp_own WHERE a = 1 FOR UPDATE;
+a
+-
+1
+(1 row)
+
+step own: INSERT INTO fkp_of VALUES (1); <waiting ...>
+step take3: REVOKE ALL ON fkp_own FROM regress_fkp_owner;
+step c2: COMMIT;
+step own: <... completed>
+step own: INSERT INTO fkp_of VALUES (1);
+ERROR:  permission denied for table fkp_own
+
+starting permutation: own b2 row tmo own notmo r2 own obad
+step own: INSERT INTO fkp_of VALUES (1);
+step b2: BEGIN;
+step row: SELECT a FROM fkp_own WHERE a = 1 FOR UPDATE;
+a
+-
+1
+(1 row)
+
+step tmo: SET statement_timeout = '700ms';
+step own: INSERT INTO fkp_of VALUES (1); <waiting ...>
+step own: <... completed>
+ERROR:  canceling statement due to statement timeout
+step notmo: RESET statement_timeout;
+step r2: ROLLBACK;
 step own: INSERT INTO fkp_of VALUES (1);
 step obad: INSERT INTO fkp_of VALUES (2);
 ERROR:  insert or update on table "fkp_of" violates foreign key constraint "fkp_of_a_fkey"

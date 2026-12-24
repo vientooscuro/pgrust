@@ -186,10 +186,14 @@ fn InvalidateConstraintCacheCallBack(_arg: Datum, _cacheid: i32, hashvalue: u32)
 
 // GetSysCacheHashValue1(CONSTROID, oid).
 fn ri_constraint_hash_value(constraint_oid: Oid) -> PgResult<u32> {
+    syscache_hash_value(cache_syscache::CONSTROID, constraint_oid)
+}
+
+fn syscache_hash_value(cache: i32, oid: Oid) -> PgResult<u32> {
     use cache_syscache::SysCacheKey;
     cache_syscache::GetSysCacheHashValue(
-        cache_syscache::CONSTROID,
-        SysCacheKey::Value(Datum::from_oid(constraint_oid)),
+        cache,
+        SysCacheKey::Value(Datum::from_oid(oid)),
         SysCacheKey::UNUSED,
         SysCacheKey::UNUSED,
         SysCacheKey::UNUSED,

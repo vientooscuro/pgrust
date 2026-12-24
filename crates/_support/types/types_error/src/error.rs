@@ -507,8 +507,8 @@ mod tests {
         assert_eq!(crate::ereturn_with(Some(&mut quiet), 7, || unreachable!("nobody reads it")).unwrap(), 7);
         assert!(quiet.error_occurred() && quiet.error().is_none());
         let mut full = crate::SoftErrorContext::new(true);
-        assert_eq!(crate::ereturn_with(Some(&mut full), 7, || crate::PgError::error("said".to_string())).unwrap(), 7);
+        assert_eq!(crate::ereturn_with(Some(&mut full), 7, || crate::PgError::error("said")).unwrap(), 7);
         assert!(full.error().is_some());
-        assert!(crate::ereturn_with(None, 7, || crate::PgError::error("said".to_string())).is_err());
+        assert!(crate::ereturn_with(None, 7, || crate::PgError::error("said")).is_err());
     }
 }

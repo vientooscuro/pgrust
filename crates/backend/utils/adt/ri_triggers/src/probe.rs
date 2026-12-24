@@ -13,12 +13,13 @@ use tableam_vocab::{
 use types_core::{InvalidOid, Oid};
 use types_error::{PgError, PgResult, ERRCODE_T_R_SERIALIZATION_FAILURE};
 use types_rel::{AccessShareLock, NoLock, Relation, RELKIND_RELATION};
+use types_nbtree::BT_POS_FEW_ITEMS;
 use types_scan::scankey::ScanKeyData;
 use types_scan::ScanDirection;
 
 use cache_syscache::{AUTHMEMROLEMEM, AUTHOID, DATABASEOID, NAMESPACEOID, PROCOID, RELOID};
 
-use crate::{cache_mcx, ri_ForgetConstraintInfo, ri_LoadConstraintInfo, RiConstraintInfo};
+use crate::{cache_mcx, ri_ForgetConstraintInfo, ri_LoadConstraintInfo, syscache_hash_value, RiConstraintInfo};
 
 const FIRST_NORMAL_OID: Oid = 16384;
 const HEAP_AM: Oid = 2;
@@ -33,6 +34,8 @@ pub(crate) struct FkProbe {
     keys: Vec<ScanKeyData>,
     /// The owner found to have the query's rights, and `RIGHTS` as of then.
     may: Cell<Option<(Oid, u64)>>,
+    /// The syscache hash of the referenced table's pg_class row.
+    table: u32,
     /// The last lookup's scan, for the next one.
     ready: Cell<Option<Box<Ready>>>,
 }
@@ -42,6 +45,12 @@ struct Ready {
     scan: types_relscan::IndexScanDescData<'static>,
     slot: types_slot::SlotData<'static>,
     keys: Vec<ScanKeyData>,
+}
+
+impl Ready {
+    fn small(&self) -> bool {
+        matches!(&self.scan.opaque, types_relscan::IndexScanOpaque::Btree(so) if so.currPos.items_made() <= BT_POS_FEW_ITEMS && so.killedItems.capacity() <= BT_POS_FEW_ITEMS)
+    }
 }
 
 thread_local! {
@@ -57,10 +66,19 @@ fn rights_changed(_arg: Datum, _cacheid: i32, _hashvalue: u32) {
     RIGHTS.with(|r| r.set(r.get() + 1));
 }
 
+/// Of pg_class only a referenced table's own row: every CREATE TABLE, ANALYZE and VACUUM changes some row of it.
+fn table_changed(arg: Datum, cacheid: i32, hashvalue: u32) {
+    let ours = |m: &PgHashMap<'static, Oid, Option<Rc<FkProbe>>>| m.values().flatten().any(|p| p.table == hashvalue);
+    if hashvalue == 0 || PROBES.with(|c| c.try_borrow().map_or(true, |m| m.as_ref().is_some_and(ours))) {
+        rights_changed(arg, cacheid, hashvalue);
+    }
+}
+
 /// The rows a right is read from: the table's, the schema's and the operators' functions', and the roles' (superuser,
 /// membership; pg_database_owner's is the database's owner).
 pub(crate) fn watch_rights() -> PgResult<()> {
-    for cache in [RELOID, NAMESPACEOID, PROCOID, AUTHOID, AUTHMEMROLEMEM, DATABASEOID] {
+    inval::invalidate::CacheRegisterSyscacheCallback(RELOID, table_changed, Datum::null())?;
+    for cache in [NAMESPACEOID, PROCOID, AUTHOID, AUTHMEMROLEMEM, DATABASEOID] {
         inval::invalidate::CacheRegisterSyscacheCallback(cache, rights_changed, Datum::null())?;
     }
     Ok(())
@@ -79,8 +97,8 @@ pub(crate) fn changes() -> u64 {
 
 /// The referenced row exists and is locked; None: the constraint's query has to answer.
 pub(crate) fn referenced(riinfo: &RiConstraintInfo, fk_rel: &Relation<'_>, pk_rel: &Relation<'static>, vals: &[Datum]) -> PgResult<Option<bool>> {
-    // a deferred check after SET TRANSACTION READ ONLY: the query reports it
-    if xact::XactReadOnly() {
+    // a deferred check after SET TRANSACTION READ ONLY: the query reports it; a partitioned or non-heap table
+    if xact::XactReadOnly() || pk_rel.rd_rel.relkind != RELKIND_RELATION || pk_rel.rd_rel.relam != HEAP_AM {
         return Ok(None);
     }
     let constraint = riinfo.constraint_id;
@@ -95,7 +113,7 @@ pub(crate) fn referenced(riinfo: &RiConstraintInfo, fk_rel: &Relation<'_>, pk_re
         };
         let before = changes();
         let fresh = if kept.is_none() { Some(ri_LoadConstraintInfo(constraint)?) } else { None };
-        if fresh.as_ref().is_some_and(|i| i.hasperiod || pk_rel.rd_rel.relkind != RELKIND_RELATION || pk_rel.rd_rel.relam != HEAP_AM) {
+        if fresh.as_ref().is_some_and(|i| i.hasperiod) {
             keep(constraint, None, before);
             return Ok(None);
         }
@@ -148,7 +166,8 @@ impl FkProbe {
         const PROCEDURE_RELATION_ID: Oid = 1255;
         let owner = pk_rel.rd_rel.relowner;
         let now = (owner, RIGHTS.with(Cell::get));
-        if self.may.get() == Some(now) {
+        // a recording takes the reads themselves
+        if self.may.get() == Some(now) && !gravity_deps::armed() {
             return Ok(true);
         }
         if superuser::superuser_arg(owner)? {
@@ -199,7 +218,7 @@ impl FkProbe {
             of.push(i);
             keys.push(key);
         }
-        Ok(Some(FkProbe { index: index.rd_id, of, keys, may: Cell::new(None), ready: Cell::new(None) }))
+        Ok(Some(FkProbe { index: index.rd_id, of, keys, may: Cell::new(None), table: syscache_hash_value(RELOID, riinfo.pk_relid)?, ready: Cell::new(None) }))
     }
 
     /// ri_FastPathProbeOne under the snapshot SPI would take: a row the snapshot sees with the key, locked as LockRows does.
@@ -209,7 +228,7 @@ impl FkProbe {
         xact::CommandCounterIncrement()?;
         let snapshot = snapmgr::GetTransactionSnapshot()?;
         snapmgr::PushActiveSnapshot(&snapshot)?;
-        // a relcache entry rebuilt since has another descriptor
+        // an altered table has another descriptor
         let kept = self.ready.take().filter(|r| r.slot.base().tts_tupleDescriptor.as_ref().is_some_and(|d| Rc::ptr_eq(d, &pk_rel.rd_att)));
         let mut ready = match kept {
             Some(mut r) => {
@@ -250,7 +269,10 @@ impl FkProbe {
         // no pin, no relation and no snapshot stays with it: DDL and VACUUM find the table unused
         indexam::index_parkscan(scan)?;
         snapmgr::PopActiveSnapshot()?;
-        self.ready.set(Some(ready));
+        // one that met many versions of a key holds a page of items
+        if ready.small() {
+            self.ready.set(Some(ready));
+        }
         Ok(found)
     }
 
