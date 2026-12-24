@@ -473,3 +473,4 @@ test: insert-batch-conflicts
 test: insert-batch-order
 test: write-left-join-recheck
 test: lockrows-concurrent-delete
+test: lockrows-claim-hash

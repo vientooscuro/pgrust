@@ -5,6 +5,7 @@
 
 use mcx::PgVec;
 use types_error::PgResult;
+use types_nodes::parsenodes::RTEKind;
 use types_nodes::NodeTag;
 use types_pathnodes::{
     PathId, PathKey, RelId, Relids, RinfoId, SpecialJoinInfo, JOIN_INNER, JOIN_LEFT, JOIN_RIGHT,
@@ -145,33 +146,36 @@ pub fn add_paths_to_joinrel<'mcx>(
         // skipping here suppresses nothing legal (joinpath.c:286-296).
         match_unsorted_outer(run, joinrel, outerrel, innerrel, jointype, inner_unique, sjinfo, restrictlist, &mergeclause_list, &param_source_rels, semifactors)?;
     }
-    // A hash build around a locking CTE and the target index scan loses the
-    // copied row needed by the write recheck. Keep the claim as a nest input.
+    // A limited locking self-join needs the held alias as a nest input
+    // so the executor can recheck it separately from the reference row.
     let claim_join = || {
         let query = run.parse();
-        let relids = &run.root.rel(joinrel).relids;
-        if jointype != JOIN_INNER {
+        if jointype != JOIN_INNER || run.root.query_level <= 1 || !query.hasForUpdate || query.limitCount.is_none() {
             return false;
         }
-        // A limited locking self-join needs the held alias as a nest input
-        // so the executor can recheck it separately from the reference row.
-        if run.root.query_level > 1 && query.hasForUpdate && query.limitCount.is_some() {
-            let mut tables = query.rtable.iter().enumerate()
-                .filter(|(i, _)| crate::relnode::relids_is_member(*i as i32 + 1, relids))
-                .filter_map(|(_, n)| n.as_range_tbl_entry())
-                .filter(|r| r.relid != 0);
-            if let (Some(a), Some(b), None) = (tables.next(), tables.next(), tables.next()) {
-                if a.relid == b.relid {
-                    return true;
-                }
-            }
-        }
-        query.commandType == types_nodes::nodes_enums::CmdType::CMD_UPDATE
-            && query.cteList.iter().filter_map(|n| n.as_common_table_expr()).any(|cte| {
-                cte.ctequery.and_then(|n| n.as_query()).is_some_and(|q| q.hasForUpdate && q.limitCount.is_some())
-                    && query.rtable.iter().enumerate().any(|(i, n)| {
-                        crate::relnode::relids_is_member(i as i32 + 1, relids)
-                            && n.as_range_tbl_entry().is_some_and(|r| r.ctelevelsup == 0 && r.ctename == cte.ctename)
+        let relids = &run.root.rel(joinrel).relids;
+        let mut tables = query.rtable.iter().enumerate()
+            .filter(|(i, _)| crate::relnode::relids_is_member(*i as i32 + 1, relids))
+            .filter_map(|(_, n)| n.as_range_tbl_entry())
+            .filter(|r| r.relid != 0);
+        matches!((tables.next(), tables.next(), tables.next()), (Some(a), Some(b), None) if a.relid == b.relid)
+    };
+    // Gravity takes no write whose target is the hashed side beside a copied row, but a CTE's UPDATE over an outer
+    // CTE's rows. A claim (rows a limited query locks) is not planned again when refused, so its rows are hashed
+    // instead: the same join, mirrored.
+    let claim_build = || {
+        let query = run.parse();
+        let on = |rel: RelId, rti: i32| crate::relnode::relids_is_member(rti, &run.root.rel(rel).relids);
+        let claims = |q: &types_nodes::parsenodes::Query| q.hasForUpdate && q.limitCount.is_some();
+        matches!(query.commandType, types_nodes::nodes_enums::CmdType::CMD_UPDATE | types_nodes::nodes_enums::CmdType::CMD_DELETE)
+            && on(innerrel, query.resultRelation)
+            && query.rtable.iter().enumerate().any(|(i, n)| {
+                on(outerrel, i as i32 + 1)
+                    && n.as_range_tbl_entry().is_some_and(|r| match r.rtekind {
+                        RTEKind::RTE_SUBQUERY => r.subquery.is_some_and(claims),
+                        RTEKind::RTE_CTE => r.ctelevelsup == 0 && query.cteList.iter().filter_map(|n| n.as_common_table_expr())
+                            .any(|c| c.ctename == r.ctename && c.ctequery.and_then(|n| n.as_query()).is_some_and(claims)),
+                        _ => false,
                     })
             })
     };
@@ -189,7 +193,7 @@ pub fn add_paths_to_joinrel<'mcx>(
             p.param_info.is_none() && p.disabled_nodes == 0
         })
         && !blocking_group_probe(run, outerrel);
-    if (gucs::enable_hashjoin() && !claim_join() && !point_lookup) || jointype == types_pathnodes::JOIN_FULL {
+    if (gucs::enable_hashjoin() && !claim_join() && !claim_build() && !point_lookup) || jointype == types_pathnodes::JOIN_FULL {
         hash_inner_and_outer(run, joinrel, outerrel, innerrel, jointype, inner_unique, sjinfo, restrictlist, &param_source_rels, semifactors)?;
     }
     if let Some(kind) = run.root.rel(joinrel).fdwroutine {
