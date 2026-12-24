@@ -146,9 +146,11 @@ pub fn trace_of<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRe
     if !stmt.rowMarks.is_nil() {
         return Err("it locks the rows it reads (FOR UPDATE / FOR SHARE)");
     }
-    let f = crate::rerun::of_all_plans(stmt, facts, arena);
-    match (f.may_write || f.user_call, f.takes_number, f.acts_past_call || f.local_state) {
-        (true, ..) => Err("it calls a user function"),
+    // user code of any volatility: where its error is held for a row no one reads and then dropped, what it left (its owner's
+    // rights, its SET clause, its snapshot) would stay with the session
+    let (f, typed) = crate::rerun::of_all_plans_typed(stmt, facts, arena);
+    match (f.may_write || f.user_call || typed, f.takes_number, f.acts_past_call || f.local_state) {
+        (true, ..) => Err("it runs user code (a function, an operator, a cast or a type's own function)"),
         (_, true, _) => Err("it takes sequence numbers (nextval)"),
         (.., true) => Err("it calls a volatile function that leaves a trace"),
         _ => Ok(Ahead {

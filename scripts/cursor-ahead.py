@@ -58,6 +58,27 @@ TRACED = {
 }
 
 
+# User code a cursor's program could run ahead of its reader: an error of it held for a row no one reads would leave its
+# owner's rights and settings with the session. Each is refused, or served row by row; the session is its own after.
+OWNED = """create role cur_ahead_low; grant usage, create on schema cur_ahead to cur_ahead_low; grant select on t, u to cur_ahead_low;
+create table hidden(x int);
+create function f_plpgsql(int) returns int language plpgsql stable security definer set work_mem = '5MB' as $$ begin if $1 = 5 then raise exception 'five'; end if; return $1; end $$;
+create function f_immutable(int) returns int language plpgsql immutable security definer set work_mem = '5MB' as $$ begin if $1 = 5 then raise exception 'five'; end if; return $1; end $$;
+create function f_sql(int) returns int language sql stable security definer as $$ select 100 / ($1 - 5) $$;
+create function f_internal(int, int) returns int language internal stable strict security definer as 'int4div';
+create type pair as (a int);
+create function pair_eq(pair, pair) returns bool language plpgsql immutable security definer set work_mem = '5MB' as $$ begin if $1.a = 5 then raise exception 'five'; end if; return $1.a = $2.a; end $$;
+create operator === (leftarg = pair, rightarg = pair, procedure = pair_eq);
+create function to_pair(int) returns pair language plpgsql immutable security definer set work_mem = '5MB' as $$ begin if $1 = 5 then raise exception 'five'; end if; return row($1)::pair; end $$;
+create cast (int as pair) with function to_pair(int);
+create domain checked as int check (f_immutable(value) > 0)"""
+OWNED_IN = {
+    "plpgsql": "f_plpgsql(n)", "immutable": "f_immutable(n)", "sql": "f_sql(n)", "internal": "f_internal(100, n - 5)",
+    "operator": "(row(n)::pair === row(n)::pair)::int", "cast": "((n::pair).a)", "domain": "n::checked::int",
+    "a row's comparison": "(row(row(n)::pair) = row(row(n)::pair))::int", "output": "length(concat(row(n)::pair))",
+}
+
+
 def main():
     con = psycopg.connect(sys.argv[1], autocommit=True)
     c = con.pgconn
@@ -131,6 +152,19 @@ def main():
     # the refused runs gave their memory back: what they left does not grow with their number
     print("memory back:", resident(con) - before < 256 << 10)
     canceled(con)
+    for s in OWNED.split(";\n"):
+        r = c.exec_(s.encode())
+        assert r.status == pq.ExecStatus.COMMAND_OK, (s, r.error_message)
+    probe = "select current_user, current_setting('work_mem'), has_table_privilege('hidden', 'select')"
+    for n, e in OWNED_IN.items():
+        forms = {
+            "a row": f"select n, {e} from (select id n from t) t order by n",
+            "a recursion": f"with recursive r(n) as (select 1 union all select n + 1 from r where n < 50 and {e} is not null) select n from r",
+            "read ahead": f"with recursive r(n) as (select 1 union all select n + 1 from r where n < 50 and {e} is not null), x as materialized (select n from r) select n from x union all select n from r",
+        }
+        for f, q in forms.items():
+            # another role's cursor: what the function leaves behind would be the owner's rights
+            run(f"{n}, {f}", "set role cur_ahead_low", "begin", f"declare c cursor for {q}", "fetch 3 from c", probe, "close c", probe, "rollback", probe, "reset role")
     for n, q in TRACED.items():
         run(f"{n}: traced", "begin", f"declare c cursor for {q}", "fetch 1 from c", "rollback", "select last_value, is_called from sq", "select count(*) from log")
         show("plain", c.exec_(f"select count(*) from ({q}) x".encode() if n != "for update" else q.encode()))

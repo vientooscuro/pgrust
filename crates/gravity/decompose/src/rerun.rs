@@ -51,6 +51,8 @@ struct Walk<'a, 'p> {
     domains: &'a [u32],
     /// `of_source`: a NextValueExpr is its sequence's nextval, not an unknown node.
     identity: bool,
+    /// `of_all_plans_typed`: whether an expression of a user type was met; none: not looked for.
+    user_type: Option<bool>,
 }
 
 /// What a walk leaves out of the subtree it reads.
@@ -82,19 +84,17 @@ pub fn of_source<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaR
 /// CTE's plan is walked once, through its call or alone.
 pub fn of_all_plans<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef) -> Found {
     let mut w = Walk::new(Some(stmt), facts, arena);
-    if let Some(r) = stmt.planTree {
-        w.plan(r);
-    }
-    for id in 1..=stmt.subplans.len() as i32 {
-        if w.seen.contains(&id) {
-            continue;
-        }
-        w.seen.push(id); // alloc: Cold
-        if let Some(r) = subplan_root(stmt, id) {
-            w.plan(r);
-        }
-    }
+    w.whole();
     w.found
+}
+
+/// The whole statement (`of_all_plans`), and whether a value of a user type is in it: a builtin may call that type's own
+/// functions (an array's or a row's comparison, concat, to_json, a sort), which `Found::user_call` does not tell.
+pub fn of_all_plans_typed<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef) -> (Found, bool) {
+    let mut w = Walk::new(Some(stmt), facts, arena);
+    w.user_type = Some(false);
+    w.whole();
+    (w.found, w.user_type == Some(true))
 }
 
 /// D3749 (River's JobSchedule with few due jobs: a Nested Loop Left Join whose inner is a Materialize of a join that
@@ -457,7 +457,24 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, user_type: None } // alloc: Cold
+    }
+
+    /// `of_all_plans`: the tree, then each subplan it did not reach.
+    fn whole(&mut self) {
+        let Some(stmt) = self.stmt else { return self.unknown() };
+        if let Some(r) = stmt.planTree {
+            self.plan(r);
+        }
+        for id in 1..=stmt.subplans.len() as i32 {
+            if self.seen.contains(&id) {
+                continue;
+            }
+            self.seen.push(id); // alloc: Cold
+            if let Some(r) = subplan_root(stmt, id) {
+                self.plan(r);
+            }
+        }
     }
 
     fn unknown(&mut self) {
@@ -593,7 +610,7 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     fn list(&mut self, l: &'p NodeList<'p>) {
         // D4449: a Const calls, raises and writes nothing and has no child (a literal table's cells: one test each)
-        for n in l.iter().filter(|n| n.as_const().is_none()) {
+        for n in l.iter().filter(|n| self.user_type.is_some() || n.as_const().is_none()) {
             self.expr(n);
         }
     }
@@ -618,6 +635,9 @@ impl<'a, 'p> Walk<'a, 'p> {
         crate::walk::stack_check(); // D3748
         if let Some(l) = n.as_list() {
             return self.list(l); // a VALUES row
+        }
+        if let Some(user) = self.user_type.as_mut() {
+            *user |= crate::catalog::expr_type::type_of(n).is_some_and(|ty| ty >= crate::catalog::typefacts::FIRST_NORMAL_OID);
         }
         if self.identity && n.node_tag() == NodeTag::T_NextValueExpr {
             return self.call(crate::catalog::casts::NEXTVAL, None);
