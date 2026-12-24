@@ -82,6 +82,35 @@ gravity_abi::host! {
 }
 
 gravity_abi::host! {
+    /// A worker's read of a site its slot was built without: the statement's error, named by its site under
+    /// `slots::unread_named`.
+    /// # Safety — `s` is a bound site.
+    pub unsafe fn unread_next(s: *mut Site) -> i64 {
+        if !crate::slots::unread_named() {
+            return trap_next(s);
+        }
+        let n = inner((*s).env.ptr());
+        let i = (0..n.descs.len()).find(|&i| gravity_abi::ctx::site_ptr(n.ctx, i) == s).unwrap_or(usize::MAX);
+        let e = crate::slots::unread_error(i, &n.descs);
+        fail(n, e)
+    }
+}
+
+gravity_abi::host! {
+    /// # Safety — As `unread_next`.
+    pub unsafe fn unread_lane(s: *mut Site, _k: u32) -> i64 {
+        unread_next(s)
+    }
+}
+
+gravity_abi::host! {
+    /// # Safety — As `unread_next`.
+    pub unsafe fn unread_dict(s: *mut Site, _part: u32, _lane: u32, _code: u32, _out: *mut u64) -> i64 {
+        unread_next(s)
+    }
+}
+
+gravity_abi::host! {
     /// # Safety — `s` is a bound site.
     pub unsafe fn trap_next(s: *mut Site) -> i64 {
         fail(inner((*s).env.ptr()), Error::Unsupported(UNSUPPORTED_ON_WORKER));

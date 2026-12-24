@@ -123,26 +123,39 @@ pub(crate) fn bind_at_claim() -> bool {
 
 static BIND_AT_CLAIM: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// D4725: a worker slot never binds the source of a site only leader pipelines drive (`serial_sites`: a pgrc merged
-/// sorted site's, whose bind is not at-claim), at the open or at its claim: no worker runs a pipeline that reads it, so
-/// one such site no longer sends every slot of the width back to the leader's serial bind. Default off;
-/// `PGRUST_GRAVITY_SLOT_SERIAL_SKIP=1` on (read once, or set by `set_serial_skip`).
-pub(crate) fn serial_skip() -> bool {
+/// Which sites' sources a worker slot leaves out (`unread_sites`): `OFF` none, `PROVEN` (the default) those the program shows
+/// no worker reads, `SERIAL` (D4725) also every other site only leader pipelines drive, as a pgrc merged sorted site's.
+/// `PGRUST_GRAVITY_SLOT_SERIAL_SKIP` = 0 / 1 names the first / the last (read once, or set by `set_serial_skip`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Skip {
+    Off = 1,
+    Proven,
+    Serial,
+}
+
+fn skip_rule() -> Skip {
     match SERIAL_SKIP.load(core::sync::atomic::Ordering::Relaxed) {
         0 => {
-            let on = crate::env::num::<u32>("PGRUST_GRAVITY_SLOT_SERIAL_SKIP").is_some_and(|v| v != 0);
-            SERIAL_SKIP.store(1 + on as u8, core::sync::atomic::Ordering::Relaxed);
-            on
+            let rule = match crate::env::num::<u32>("PGRUST_GRAVITY_SLOT_SERIAL_SKIP") {
+                None => Skip::Proven,
+                Some(0) => Skip::Off,
+                Some(_) => Skip::Serial,
+            };
+            SERIAL_SKIP.store(rule as u8, core::sync::atomic::Ordering::Relaxed);
+            rule
         }
-        v => v == 2,
+        1 => Skip::Off,
+        2 => Skip::Proven,
+        _ => Skip::Serial,
     }
 }
 
 static SERIAL_SKIP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// D4725: `serial_skip` set for the process (tests, a measurement), over the environment's.
+/// D4725: `Skip::Serial` or `Skip::Off` for the process (tests, a measurement), over the environment's.
 pub fn set_serial_skip(on: bool) {
-    SERIAL_SKIP.store(1 + on as u8, core::sync::atomic::Ordering::Relaxed);
+    SERIAL_SKIP.store(if on { Skip::Serial } else { Skip::Off } as u8, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// D4725: the sites below 64 that pipelines drive, none of them parallel-eligible (exec admission's `AdmitCx::leader`):
@@ -161,6 +174,50 @@ pub(crate) fn serial_sites(pipelines: &[gravity_program::Pipeline]) -> u64 {
         }
     }
     driven & !parallel
+}
+
+/// Whether a worker's read of a site its slot leaves out is logged and raised with the site's number: in a debug build, and
+/// under `PGRUST_GRAVITY_UNREAD_CHECK` (a release server's check of `unread_sites`; asked on the failing path alone).
+pub(crate) fn unread_named() -> bool {
+    cfg!(debug_assertions) || crate::env::set("PGRUST_GRAVITY_UNREAD_CHECK")
+}
+
+pub(crate) fn unread_error(site: usize, descs: &[gravity_program::SiteDesc]) -> crate::Error {
+    let (relation, index) = descs.get(site).map_or((0, 0), |d| (d.relation, d.index));
+    let m = format!("gravity: a worker read site {site} (relation {relation}, index {index}), which its slot leaves out"); // alloc: Cold
+    eprintln!("{m}"); // the statement may run again on the leader and hide the error
+    crate::Error::host(m)
+}
+
+/// `site_source`'s ask for a site: one left out of the slot is logged as a read is.
+pub(crate) fn unread_asked(site: usize, absent: bool, descs: &[gravity_program::SiteDesc]) {
+    if absent && unread_named() && descs.get(site).is_some_and(|d| d.is_source()) {
+        let e = unread_error(site, descs);
+        debug_assert!(false, "{e:?}");
+    }
+}
+
+/// The sites below 64 whose source no worker slot of `program` holds (`Skip`), from the program alone; any other keeps its
+/// source. A site is one of them when no parallel pipeline drives it and
+/// - it is an index site in its leader form: a worker's site of one traps already (bind/raw.rs), as a worker reads an index
+///   only in a form of its own (`worker_probe`, `leaves`, `ranges`);
+/// - or a serial pipeline drives it over raw heap pages, which that pipeline alone reads (a columnar site's dictionaries
+///   serve later pipelines too, and a row mark reads the site it names).
+pub(crate) fn unread_sites(program: &Program) -> u64 {
+    use gravity_program::SiteKind;
+    let rule = skip_rule();
+    if rule == Skip::Off {
+        return 0;
+    }
+    let serial = serial_sites(&program.pipelines);
+    let parallel = program.pipelines.iter().filter(|p| p.is_eligible()).filter_map(|p| u32::try_from(p.driving_site).ok()).filter(|&s| s < 64).fold(0u64, |m, s| m | 1 << s);
+    let marked = |i: usize| program.sites.iter().any(|d| matches!(d.kind, SiteKind::RowOf { of } if of as usize == i));
+    let proven = program.sites.iter().take(64).enumerate().fold(0u64, |m, (i, d)| {
+        let leader_form = matches!(d.kind, SiteKind::IndexSource { worker: false, leaves: false, ranges: false, .. });
+        let own_heap = d.raw_pages && serial >> i & 1 != 0 && !marked(i);
+        m | ((leader_form || own_heap) as u64) << i
+    });
+    (if rule == Skip::Serial { serial } else { 0 }) | proven & !parallel
 }
 
 /// D4630 (b): `bind_at_claim` set for the process (tests, a measurement), over the environment's.

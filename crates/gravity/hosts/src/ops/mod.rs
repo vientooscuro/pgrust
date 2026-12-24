@@ -328,6 +328,10 @@ impl Derive for HostRegistry {
         }
     }
 
+    fn skip_source(&mut self, _desc: &SiteDesc) {
+        self.next += 1;
+    }
+
     /// D3014O: a worker's copy of a site a worker probes: its recipe's worker form (`index_probe.rs`), else the leader's
     /// form (which a worker's bind traps; exec's run keeps such an execution on the leader).
     fn derive_worker_source(&mut self, desc: &SiteDesc, a: ArenaRef) -> SourceBox {

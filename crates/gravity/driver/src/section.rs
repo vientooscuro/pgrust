@@ -1547,7 +1547,7 @@ impl Entry {
         // D3196 (rearm E1): a slot a nested run's last section left warm under this binding keeps its hosts
         let (key, mut kept) = (Warm::of(&binding.parts), 0u16);
         // D4725: the sites no worker reads, which no slot binds
-        let skip = if crate::slots::serial_skip() { crate::slots::serial_sites(&program.pipelines) } else { 0 };
+        let skip = crate::slots::unread_sites(&program);
         // bounded("small-fixed: one per worker slot of the section's width, at most SLOTS (256)")
         for (i, slot) in node.workers.iter_mut().take(width as usize).enumerate() {
             let tz = std::time::Instant::now();
@@ -1912,7 +1912,7 @@ impl Entry {
         let (nested, leader_ctx) = (node.is_nested(), node.ctx());
         let (mut bound, mut failed) = (0, None);
         let key = Warm::of(&binding.parts);
-        let skip = if crate::slots::serial_skip() { crate::slots::serial_sites(&program.pipelines) } else { 0 }; // D4725
+        let skip = crate::slots::unread_sites(&program); // D4725
         // bounded("small-fixed: one per worker slot of the section's width, at most SLOTS (256)")
         for (i, slot) in node.workers.iter_mut().take(width as usize).enumerate() {
             slot.binding = Some(raw::erase(binding.fork(i as u16, MorselRange::ALL)));

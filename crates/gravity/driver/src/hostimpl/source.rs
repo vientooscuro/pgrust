@@ -7,4 +7,4 @@ use crate::source::{Source, Window};
 use crate::Error;
 
 mod raw;
-pub use raw::{dict_value, fetch, lane, next, trap_dict, trap_lane, trap_next};
+pub use raw::{dict_value, fetch, lane, next, trap_dict, trap_lane, trap_next, unread_dict, unread_lane, unread_next};

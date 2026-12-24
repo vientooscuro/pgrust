@@ -255,8 +255,7 @@ fn check_named(var_desc: &TupleDescData<'_>, slot_desc: &TupleDescData<'_>) -> P
             continue;
         }
         if !v.attisdropped {
-            let f = |o: Oid| format_type::format_type_be(o).unwrap_or_else(|_| o.to_string()); // alloc: Cold
-            return Err(row_type_mismatch(format!("Table has type {} at ordinal position {}, but query expects {}.", f(s.atttypid), i + 1, f(v.atttypid)))); // alloc: Cold
+            return Err(column_type_mismatch(s.atttypid, i + 1, v.atttypid));
         }
         if v.attlen != s.attlen || v.attalign != s.attalign {
             return Err(row_type_mismatch(format!("Physical storage mismatch on dropped attribute at ordinal position {}.", i + 1))); // alloc: Cold
@@ -582,9 +581,17 @@ fn no_descriptor() -> Box<PgError> {
     Box::new(PgError::error("gravity_expr: a whole-row reference needs the row's descriptor").with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED)) // alloc: Cold
 }
 
+/// The table's column at `at` is of type `table`, the query's of `query`.
 #[cold]
 #[inline(never)]
-fn row_type_mismatch(detail: String) -> Box<PgError> {
+pub fn column_type_mismatch(table: Oid, at: usize, query: Oid) -> Box<PgError> {
+    let f = |o: Oid| format_type::format_type_be(o).unwrap_or_else(|_| o.to_string()); // alloc: Cold
+    row_type_mismatch(format!("Table has type {} at ordinal position {at}, but query expects {}.", f(table), f(query))) // alloc: Cold
+}
+
+#[cold]
+#[inline(never)]
+pub fn row_type_mismatch(detail: String) -> Box<PgError> {
     Box::new(PgError::error("table row type and query-specified row type do not match").with_sqlstate(types_error::ERRCODE_DATATYPE_MISMATCH).with_detail(detail)) // alloc: Cold
 }
 
