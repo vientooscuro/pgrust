@@ -1198,6 +1198,9 @@ impl Reservation {
     /// (`granted_floor`): an Estimate admission grants more than it reserves, and the breakers' shares are cut from the
     /// grant, so their region opens past the reservation are draws past G, and a region open has no spill road.
     pub(crate) fn grow_fits(&self, bytes: u64) -> bool {
+        if !crate::mem::ahead::fits(self.past.get().map_or(0, |p| p.n.load(Ordering::Acquire)).saturating_add(bytes)) {
+            return false;
+        }
         // what it holds now, not `grown`: a slot opened again takes its parked region back, and those bytes are no new ones
         let held = self.charged().saturating_add(bytes);
         if !within_bounds(held, granted_floor(self.grant.bytes, self.reserved), POOL.statement_cap(self.pool_ppm.get())) {

@@ -241,6 +241,9 @@ pub(super) fn op(rt: &GenRt, held_word: &super::raw::HeldWord, code: u64, img: O
         },
         // D2231: the runner's D743 check (a statement_timeout past its deadline fires though the timer thread has not run),
         // then CHECK_FOR_INTERRUPTS
+        // a run read ahead of its reader met its memory bound (driver `mem::ahead`): the union ends here, whatever took the
+        // refused draw's place (the caller gives the cursor's refusal for this error)
+        abi::OP_GEN_CHECK if gravity_driver::mem::ahead::met() => fail(Box::new(PgError::error("a recursive union read ahead of its reader outgrew its memory").with_sqlstate(types_error::ERRCODE_OUT_OF_MEMORY))), // alloc: Cold
         abi::OP_GEN_CHECK => match crate::runner::check_after_teardown() {
             Ok(()) => 0,
             Err(e) => fail(e),

@@ -6,6 +6,8 @@
 A cursor may stop before its end. A program lowered for a reader that takes every row serves it all the same, a count at a
 time, when what it reads ahead leaves no trace; else the cursor is refused (0A000: FOR UPDATE, nextval, user functions)."""
 import sys
+import threading
+import time
 
 import psycopg
 from psycopg import pq
@@ -16,6 +18,8 @@ create table t(id int primary key, p int, v numeric, s text);
 insert into t select g, case when g % 10 = 1 then null else g - 1 end, g * 1.5, 'n' || g % 7 from generate_series(1, 400) g;
 create table u(id int, t int, d int); insert into u select g, g % 100, g % 9 from generate_series(1, 900) g; create index on u(t);
 create sequence sq; create table log(n int);
+create table o(id int primary key, st int); insert into o select g, g % 2 from generate_series(1, 200) g;
+create table i(id int primary key, oid int, q int, d int); insert into i select g, 1 + g % 200, g, 1 + g % 5 from generate_series(1, 600) g;
 create function trace(x int) returns int language plpgsql volatile as $$ begin insert into log values (x); return x; end $$;
 analyze;
 """
@@ -26,6 +30,16 @@ Q = {
     "unordered": RUN + ", b as materialized (select id, n from r where n > 1) select * from b union all select id, n from r",
     "raises late": RUN + ", b as materialized (select id, n from r where n > 1) select id, 100 / (id - 390) as q from (select * from b union all select id, n from r) x order by id",
     "random": RUN + ", b as materialized (select id, n from r where n > 1) select id, random() < 2 as ok, clock_timestamp() > 'epoch' as later, gen_random_uuid() is not null as u from (select * from b union all select id, n from r) x order by id",
+}
+# A plan Gravity refuses, whose replacement it takes: the row marks forbid reading ahead, not planning again.
+REPLANNED = {
+    "for update, planned again": "select o.id from cur_ahead.o o join cur_ahead.i i on i.oid = o.id where i.q / i.d > 1 for update of o",
+    "for update in a loop": "do $$ declare n int := 0; r record; begin for r in select o.id from o join i on i.oid = o.id where i.q / i.d > 1 for update of o loop n := n + 1; end loop; raise notice '%', n; end $$",
+    "a write over it": "with x as (insert into log select o.id from o join i on i.oid = o.id where i.q / i.d > 1 returning n) select count(*) from x",
+}
+ENDLESS = {
+    "endless": "with recursive r(n) as (select 1 union all select n + 1 from r), s(n) as (select n from r union all select r.n from s join r on r.n = s.n where s.n < 0) select n from s",
+    "endless, distinct": "with recursive r(n) as (select 1 union select n + 1 from r), s(n) as (select n from r union all select r.n from s join r on r.n = s.n where s.n < 0) select n from s",
 }
 TRACED = {
     "nextval": RUN + ", b as materialized (select id, n from r where n > 1) select id, nextval('sq') > 0 from (select * from b union all select id, n from r) x",
@@ -71,10 +85,39 @@ def main():
             print(f"{n}: max_rows, portal {portal!r}")
             for what, rows in bounded(con, q, portal, [3, 5, 0]):
                 print("  ", what, rows)
+    # what happens to the tables between two FETCHes
+    q = Q["read twice"]
+    for what in ("update t set v = v + 1, p = null", "delete from t", "delete from u", "insert into t select g, 1, 0, 'new' from generate_series(1000, 1500) g", "truncate t", "drop table t cascade", "alter table t add column more int", "create index on t(p)", "vacuum t"):
+        run(f"between: {what}", "begin", f"declare c cursor for {q}", "fetch 2 from c", what, "fetch 3 from c", "fetch all from c", "rollback")
+    run("opened outside a savepoint", "begin", f"declare c cursor for {q}", "savepoint s", "fetch 2 from c", "delete from t", "rollback to s", "fetch 2 from c", "savepoint s2", "close c", "rollback to s2", "fetch 1 from c", "rollback")
+    zoned = RUN + ", b as materialized (select id, n from r where n > 1) select id, to_char('2024-01-01 12:00+00'::timestamptz + id * interval '1 hour', 'HH24 TZH') from (select * from b union all select id, n from r) x order by id, n"
+    run("the time zone set between", "begin", f"declare c cursor for {zoned}", "fetch 2 from c", "set local timezone = 'Asia/Tokyo'", "fetch 2 from c", "rollback")
+    run("parallel", "set parallel_setup_cost = 0", "set parallel_tuple_cost = 0", "set min_parallel_table_scan_size = 0", "begin", f"declare c cursor for {q}", "fetch 2 from c", "fetch 2 from c", "fetch all from c", "commit", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
+    for n, q in REPLANNED.items():
+        if q.startswith("select"):
+            run(n, "begin", f"declare c cursor for {q}", "fetch 2 from c", "fetch all from c", "rollback")
+        else:
+            run(n, q)
+    # a statement that never ends, whose reader stops: PostgreSQL returns the rows, the bounded run gives the refusal
+    for n, q in ENDLESS.items():
+        t = time.time()
+        run(n, "begin", f"declare c cursor for {q}", "fetch 10 from c", "rollback", "select 1")
+        assert time.time() - t < 60, "an endless recursion is refused or served, not waited for"
+    canceled(con)
     for n, q in TRACED.items():
         run(f"{n}: traced", "begin", f"declare c cursor for {q}", "fetch 1 from c", "rollback", "select last_value, is_called from sq", "select count(*) from log")
         show("plain", c.exec_(f"select count(*) from ({q}) x".encode() if n != "for update" else q.encode()))
         c.exec_(b"truncate log; alter sequence sq restart")
+
+
+def canceled(con):
+    """A cancel during a FETCH that sorts what never ends, and the session after it."""
+    c = con.pgconn
+    c.exec_(b"begin")
+    c.exec_(b"declare c cursor for with recursive r(n) as (select 1 union all select n + 1 from r) select n from r order by n desc")
+    threading.Timer(1, lambda: c.get_cancel().cancel()).start()
+    r = c.exec_(b"fetch 1 from c")
+    print("canceled:", r.error_field(pq.DiagnosticField.SQLSTATE).decode(), c.exec_(b"rollback").command_status.decode(), c.exec_(b"select 1").command_status.decode())
 
 
 def bounded(con, q, portal, counts):

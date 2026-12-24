@@ -254,6 +254,8 @@ pub struct QueryDesc {
     /// This desc's reader may stop early, and it is served as to the reader that takes every row (`WHOLE_START`): each run
     /// stops at the rows it owes, and what the program read ahead of them left no trace.
     ahead: bool,
+    /// The refusal `ahead` stands in for: the cursor's again when a run meets the bound on what it may read ahead.
+    ahead_of: Option<Box<types_error::PgError>>,
     /// D3381: EXPLAIN ANALYZE of a served write with triggers: its statement level's token (trigger crate `instr`), open
     /// from the start's AFTER trigger query bracket to the finish, and the per-trigger counts the finish took from it
     /// (ExplainPrintTriggers, `instrument::query_desc_trigger_instrument`).
@@ -417,6 +419,7 @@ fn create_query_desc(
         started: false,
         counted: false,
         ahead: false,
+        ahead_of: None,
         trig_level: None,
         triggers: None,
         hooked: false,
@@ -664,6 +667,10 @@ fn trace_of(pstmt: &'static PlannedStmt<'static>) -> Option<&'static str> {
     gravity_decompose::effects::found::trace_of(pstmt, &gravity_hosts::facts::RelcacheFacts::new(ctx.mcx()), arena.handle())
 }
 
+/// The most a statement served ahead of its reader may take past its grant from the pool all sessions share (or work_mem,
+/// where that is more): a recursion that never ends stops there, and the cursor gets the refusal it would have had.
+const AHEAD_BYTES: u64 = 64 << 20;
+
 fn reads_ahead_error(trace: &str) -> Box<types_error::PgError> {
     removed(Road::Cursor, &format!("rows would be read before the cursor takes them, and {trace}")) // alloc: Cold
 }
@@ -677,7 +684,10 @@ fn run_ahead(qd: &mut QueryDesc, count: u64) -> PgResult<()> {
     if let Some(trace) = trace_of(qd.plannedstmt()) {
         return Err(reads_ahead_error(trace));
     }
-    qd.ahead = true;
+    if let Some(why) = qd.serve.as_ref().and_then(|s| crate::runner::loud_pull(&s.a)) {
+        return Err(removed(Road::Cursor, why));
+    }
+    (qd.ahead, qd.ahead_of) = (true, Some(crate::runner::counted_pull_error()));
     Ok(())
 }
 
@@ -698,7 +708,7 @@ fn read_ahead(qd: &mut QueryDesc, eflags: i32, e: &types_error::PgError) -> Opti
     match trace_of(pstmt) {
         Some(trace) => stops_early(why).then_some(Err(trace)),
         None => {
-            qd.ahead = true;
+            (qd.ahead, qd.ahead_of) = (true, Some(Box::new(e.clone()))); // alloc: Cold
             Some(Ok(()))
         }
     }
@@ -791,6 +801,11 @@ pub const WHOLE_READ: &str = "a program served only to a reader that takes every
 /// this portal is not raises by the family's name. The portal is read only when a mark is set; a family that needs
 /// another reading (D2316 a stop, D2647 a rewind) adds its mark's arm here.
 fn portal_refusal(a: &crate::Admitted, pstmt: &'static PlannedStmt<'static>, dest: CommandDest, eflags: i32) -> Option<&'static str> {
+    if whole_start(pstmt) {
+        if let Some(why) = crate::runner::loud_pull(a) {
+            return Some(why);
+        }
+    }
     let (whole, rewind) = (crate::runner::whole_read(a) && !whole_start(pstmt), rewind_reruns(a));
     if !whole && !rewind {
         return None;
@@ -1200,14 +1215,12 @@ fn start_impl(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
     if let Err(e) = &r {
         match with_desc(h, |qd| read_ahead(qd, eflags, e)) {
             None => {}
-            Some(Err(trace)) => {
-                *alternative = None;
-                r = Err(reads_ahead_error(trace));
-            }
+            // the plan is still the refused one's to replace (`alternative`: pquery `start_other_plan`)
+            Some(Err(trace)) => r = Err(reads_ahead_error(trace)),
             Some(Ok(())) => {
                 _whole = with_desc(h, whole);
                 match start_ours(h, eflags, &mut None) {
-                    Err(e) if crate::runner::refusal_of(&e).is_some() => with_desc(h, |qd| qd.ahead = false),
+                    Err(e) if crate::runner::refusal_of(&e).is_some() => with_desc(h, |qd| (qd.ahead, qd.ahead_of) = (false, None)),
                     again => {
                         *alternative = None;
                         r = again;
@@ -1734,7 +1747,11 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
             // D2573: the PL state the run starts with; an error that left any behind (a PL/pgSQL function's open SPI
             // connection) never re-runs in plan order: it is the statement's
             let pl = crate::runner::PlState::now();
+            let _bound = qd.ahead.then(|| gravity_driver::mem::ahead::Scope::enter(AHEAD_BYTES.max(crate::inputs::hash_mem::work_mem_bytes())));
             let r = run::executor_run(qd, direction, count, dest).or_else(|e| {
+                if let Some(refusal) = qd.ahead_of.take_if(|_| gravity_driver::mem::ahead::met() && e.sqlstate() == types_error::ERRCODE_OUT_OF_MEMORY) {
+                    return Err(refusal);
+                }
                 if !pl.kept() {
                     return Err(e);
                 }
