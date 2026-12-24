@@ -13,12 +13,13 @@ setup
   CREATE FUNCTION rpl_dyn(x int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; a text := ''; BEGIN FOR r IN EXECUTE 'SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = ' || x || ' ORDER BY o.id FOR UPDATE OF o' LOOP a := a || ' ' || r.id || ':' || coalesce(r.q, 0); END LOOP; RETURN a; END $$;
   CREATE FUNCTION rpl_using(x int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; a text := ''; BEGIN FOR r IN EXECUTE 'SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = $1 ORDER BY o.id FOR UPDATE OF o' USING x LOOP a := a || ' ' || r.id || ':' || coalesce(r.q, 0); END LOOP; RETURN a; END $$;
   CREATE FUNCTION rpl_cur(x int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE c refcursor; r record; a text := ''; BEGIN OPEN c FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = x ORDER BY o.id FOR UPDATE OF o; LOOP FETCH c INTO r; EXIT WHEN NOT FOUND; a := a || ' ' || r.id || ':' || coalesce(r.q, 0); END LOOP; CLOSE c; RETURN a; END $$;
+  CREATE FUNCTION rpl_any(x int, OUT loops int, OUT fetches int, OUT ids int) LANGUAGE plpgsql AS $$ DECLARE c refcursor; r record; BEGIN loops := 0; fetches := 0; ids := 0; FOR r IN SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = x FOR UPDATE OF o LOOP loops := loops + 1; ids := ids + r.id; END LOOP; OPEN c FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = x FOR UPDATE OF o; LOOP FETCH c INTO r; EXIT WHEN NOT FOUND; fetches := fetches + 1; ids := ids + r.id; END LOOP; CLOSE c; END $$;
   CREATE FUNCTION rpl_sql(x int) RETURNS TABLE (id int, q int) LANGUAGE sql AS $$ SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = x ORDER BY o.id FOR UPDATE OF o $$;
 }
 setup { VACUUM ANALYZE rpl_o; }
 setup { VACUUM ANALYZE rpl_i; }
 
-teardown { DROP TABLE rpl_o, rpl_i; DROP FUNCTION rpl_loop, rpl_dyn, rpl_using, rpl_cur, rpl_sql; }
+teardown { DROP TABLE rpl_o, rpl_i; DROP FUNCTION rpl_loop, rpl_dyn, rpl_using, rpl_cur, rpl_any, rpl_sql; }
 
 session s1
 step b1     { BEGIN; }
@@ -47,6 +48,8 @@ step loop   { SELECT rpl_loop(); }
 step dyn    { SELECT rpl_dyn(0); }
 step using  { SELECT rpl_using(0); }
 step cur    { SELECT rpl_cur(0); }
+# no Sort above the join: refused for a reader that may stop before the join's end alone
+step any    { SELECT * FROM rpl_any(0); }
 step sql    { SELECT * FROM rpl_sql(0); }
 step c2     { COMMIT; }
 
@@ -69,5 +72,7 @@ permutation b2 dyn free c2
 permutation b2 using free c2
 permutation b2 cur free c2
 permutation b1 odd2 b2 cur c1 free c2
+permutation b2 any free c2
+permutation b1 odd2 b2 any c1 free c2
 permutation b2 sql free c2
 permutation b1 touch2 ser2 decl fall c1 c2
