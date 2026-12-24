@@ -1,5 +1,6 @@
 //! The columnar catalog's load dropped before its run (a pool that ends): the server's start does not wait for it, and the
-//! first serve may hand it over once more. One test in its own binary: the load is kicked off once a process.
+//! first serve may hand it over once more. One test in its own binary: the load is process-wide
+//! state (its kick, its end and its second try are statics), so another test here would find it spent.
 use gravity_hosts::ops::scan::pgrc::prime;
 
 #[test]
