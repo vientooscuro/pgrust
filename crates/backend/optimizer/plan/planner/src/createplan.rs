@@ -231,10 +231,20 @@ fn apply_pathtarget_labeling_to_tlist(
     }
 }
 
+// A stored expression over a column of another type since: the physical list
+// would hand the nodes above that type under Vars of the old one. The path's
+// own list keeps the old Vars, for the start's column check to raise.
+fn reads_other_types(run: &PlannerRun<'_>, target_id: PtId, typ: impl Fn(i16) -> Option<types_core::Oid>) -> bool {
+    run.root.pathtarget(target_id).exprs.iter().any(|&e| {
+        run.root.expr_node(e).as_var().is_some_and(|v| typ(v.varattno).is_some_and(|t| t != v.vartype))
+    })
+}
+
 // build_physical_tlist (plancat.c), heap-relation + subquery + CTE arms.
 fn build_physical_tlist<'mcx>(
     run: &mut PlannerRun<'mcx>,
     rel_id: types_pathnodes::RelId,
+    target_id: PtId,
 ) -> PgResult<NodeList<'mcx>> {
     let mcx = run.mcx;
     let varno = run.root.rel(rel_id).relid;
@@ -296,8 +306,12 @@ fn build_physical_tlist<'mcx>(
     }
     let reloid = rte.relid;
     let relation = table::table_open(mcx, reloid, 0)?;
+    let atts = &relation.rd_att.attrs;
+    if reads_other_types(run, target_id, |at| atts.get((at as usize).wrapping_sub(1)).map(|a| a.atttypid)) {
+        return Ok(NodeList::nil());
+    }
     let mut tlist = NodeList::nil();
-    for att in relation.rd_att.attrs.iter() {
+    for att in atts.iter() {
         if att.attisdropped || att.atthasmissing {
             // found a dropped or missing col, so punt
             return Ok(NodeList::nil());
@@ -443,20 +457,23 @@ fn create_scan_plan<'mcx>(
     let tlist = if flags == CP_IGNORE_TLIST {
         NodeList::nil()
     } else if use_physical_tlist(run, best_path, flags) {
+        let target_id = run.root.path(best_path).base().pathtarget_id.unwrap();
         let physical = if pathtype == crate::pathnode::tag16(NodeTag::T_IndexOnlyScan) {
             // copyObject(indexinfo->indextlist): fresh TLE nodes so the
             // plan tlist stays independent of the plan's own indextlist.
-            ios_indextlist_copy(run, best_path, false)?
+            let columns = ios_indextlist_copy(run, best_path, false)?;
+            let of = |at: i16| {
+                columns.iter().filter_map(|n| n.as_target_entry()?.expr.as_var()).find(|c| c.varattno == at).map(|c| c.vartype)
+            };
+            if reads_other_types(run, target_id, of) { NodeList::nil() } else { columns }
         } else {
-            build_physical_tlist(run, rel_id)?
+            build_physical_tlist(run, rel_id, target_id)?
         };
         if physical.is_nil() {
             // Failed because of dropped cols, so use regular method
-            let target_id = run.root.path(best_path).base().pathtarget_id.unwrap();
             build_path_tlist(run, target_id, best_path)?
         } else {
             if flags & CP_LABEL_TLIST != 0 {
-                let target_id = run.root.path(best_path).base().pathtarget_id.unwrap();
                 apply_pathtarget_labeling_to_tlist(run, &physical, target_id);
             }
             physical
