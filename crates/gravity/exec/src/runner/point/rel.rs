@@ -1,8 +1,11 @@
 //! The table tests every stage that reads or writes a table shares (`None`: the stage takes the table): a plain or
 //! materialized heap table that is not a system table (a catalog or a TOAST table), a temporary one, or under row
 //! security; and an index that is the table's.
+use gravity_expr::nodes::var::column_is;
 use mcx::Mcx;
 use types_error::PgResult;
+use types_nodes::list::NodeList;
+use types_nodes::Node;
 use types_rel::{NoLock, Relation, RELKIND_MATVIEW, RELKIND_RELATION};
 
 pub(super) fn table_refusal(heap: &Relation<'_>) -> Option<&'static str> {
@@ -35,6 +38,20 @@ pub(super) fn walk_fits(heap: &Relation<'_>, pages: u32) -> PgResult<bool> {
         return Ok(false);
     }
     Ok(bufmgr_seams::relation_get_number_of_blocks_in_fork::call(heap, types_core::ForkNumber::MAIN_FORKNUM)? <= cap)
+}
+
+pub(super) const OTHER_TYPES: &str = "column types";
+
+/// The columns a scan of `heap` alone sends (`tlist`: columns and constants) and compares (`keys`: its indexqualorig) are
+/// still of the plan's types. These roads take the row's cells as they are; the program raises PostgreSQL's error
+/// (`admit::row_types`). Asked where what a road keeps is made, not at a statement that finds it kept.
+pub(super) fn columns_fit(heap: &Relation<'_>, tlist: &[Node<'_>], keys: &NodeList<'_>) -> bool {
+    let fits = |n: Node<'_>| {
+        let n = n.as_relabel_type().map_or(n, |r| r.arg);
+        n.as_var().is_none_or(|v| v.varattno <= 0 || column_is(v.varattno, v.vartype, &heap.rd_att))
+    };
+    tlist.iter().filter_map(|t| t.as_target_entry()).all(|t| fits(t.expr))
+        && keys.iter().filter_map(|k| k.as_op_expr()).all(|k| k.args.iter().all(fits))
 }
 
 /// `index` is one of `heap`'s.

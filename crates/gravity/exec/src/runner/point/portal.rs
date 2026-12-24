@@ -836,6 +836,11 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
         return Ok(Bound { body: Body::Declined("serializable index"), cols: Columns::New(PgVec::new_in(mcx)) });
     }
     let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
+    let tlist = s.scan.scan.plan.targetlist.as_slice();
+    let (cols, projection) = scan_cols(mcx, tlist, page)?;
+    if !fits(&cols, &heap, tlist, &s.scan.indexqualorig) {
+        return Ok(Bound { body: Body::Declined(super::rel::OTHER_TYPES), cols: Columns::New(PgVec::new_in(mcx)) });
+    }
     let begun = with_params(params, |ps| match select::relation_refusal(&heap, &index, s, ps, &mut ops)? {
         Some(why) => Ok(Err(why)),
         None => {
@@ -847,21 +852,22 @@ fn build_probe<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &Shape
         Ok(scan) => scan,
         Err(why) => return Ok(Bound { body: Body::Declined(why), cols: Columns::New(PgVec::new_in(mcx)) }),
     };
-    let tlist = s.scan.scan.plan.targetlist.as_slice();
-    let r = scan_cols(mcx, tlist, page).and_then(|cols| scan.rescan().map(|()| cols));
-    let (cols, projection) = match r {
-        Ok(cols) => cols,
-        Err(e) => {
-            let _ = scan.end(mcx);
-            return Err(e);
-        }
-    };
+    if let Err(e) = scan.rescan() {
+        let _ = scan.end(mcx);
+        return Err(e);
+    }
     // Keep Shape.page unset for equality probes until after key validation.
     // Under SSI even the fetch after a unique hit might visit another version.
     let remaining = ssi_limit.or(s.page);
     let direction = if remaining.is_some() && s.scan.indexorderdir < 0 { ScanDirection::BackwardScanDirection } else { ScanDirection::ForwardScanDirection };
     let source = Some(Source::Index { scan, direction, _index: index });
     Ok(Bound { body: Body::Probe(Probe { tlist, source, page: remaining, projection, _heap: heap }), cols })
+}
+
+/// The table's columns are of the plan's types (`rel::columns_fit`). A layout kept for the plan was made past this test, and
+/// a catalog change since would have dropped it (`PageKey::current`).
+fn fits(cols: &Columns<'_>, heap: &Relation<'_>, tlist: &[types_nodes::Node<'_>], keys: &NodeList<'_>) -> bool {
+    matches!(cols, Columns::Page(_)) || super::rel::columns_fit(heap, tlist, keys)
 }
 
 fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &[types_nodes::Node<'_>], page: Option<pkeep::PageKey>) -> PgResult<(Columns<'m>, Projection)> {
@@ -884,10 +890,13 @@ fn scan_cols<'m>(mcx: Mcx<'m>, tlist: &[types_nodes::Node<'_>], page: Option<pke
 fn build_ordered<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &ordered::Shape<'static>, page: Option<pkeep::PageKey>) -> PgResult<Bound<'m>> {
     super::super::start_checks(pstmt, Cmd::Select, mcx)?;
     let heap = table::table_open(mcx, s.relid, NoLock)?;
+    let (cols, projection) = scan_cols(mcx, s.tlist, page)?;
+    if !fits(&cols, &heap, s.tlist, &NodeList::nil()) {
+        return Ok(Bound { body: Body::Declined(super::rel::OTHER_TYPES), cols: Columns::New(PgVec::new_in(mcx)) });
+    }
     let Some(scan) = ordered::Scan::begin(mcx, &heap, s)? else {
         return Ok(Bound { body: Body::Declined("ordered heap"), cols: Columns::New(PgVec::new_in(mcx)) });
     };
-    let (cols, projection) = scan_cols(mcx, s.tlist, page)?;
     let source = Some(Source::Ordered(scan));
     Ok(Bound { body: Body::Probe(Probe { tlist: s.tlist, source, page: Some(s.count), projection, _heap: heap }), cols })
 }
@@ -898,9 +907,12 @@ fn build_heap<'m>(mcx: Mcx<'m>, pstmt: &'static PlannedStmt<'static>, s: &small:
     let Some(key) = with_params(params, |ps| s.key(&heap, ps)) else {
         return Ok(Bound { body: Body::Declined("heap or parameter"), cols: Columns::New(PgVec::new_in(mcx)) });
     };
-    let scan = small::Scan::begin(mcx, &heap, s, key)?;
     let tlist = s.tlist.as_slice();
     let (cols, projection) = scan_cols(mcx, tlist, page)?;
+    if !fits(&cols, &heap, tlist, &NodeList::nil()) {
+        return Ok(Bound { body: Body::Declined(super::rel::OTHER_TYPES), cols: Columns::New(PgVec::new_in(mcx)) });
+    }
+    let scan = small::Scan::begin(mcx, &heap, s, key)?;
     let source = Some(Source::Heap(scan));
     Ok(Bound { body: Body::Probe(Probe { tlist, source, page: Some(s.count), projection, _heap: heap }), cols })
 }

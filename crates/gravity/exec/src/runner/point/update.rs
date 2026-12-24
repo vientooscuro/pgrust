@@ -226,6 +226,14 @@ fn targets_of<'m>(mcx: Mcx<'m>, pstmt: &PlannedStmt<'_>) -> PgResult<PgVec<'m, i
     Ok(targets)
 }
 
+/// Each SET value is of its column's type (ExecBuildUpdateProjection's check; the columns the values read are execexpr's
+/// to check).
+fn set_fits(heap: &Relation<'_>, tl: &NodeList<'_>, targets: &[i16]) -> bool {
+    tl.iter().zip(targets).all(|(t, &col)| {
+        t.as_target_entry().is_some_and(|te| gravity_expr::nodes::var::column_is(col, gravity_expr::nodes::func::expr_type(te.expr), &heap.rd_att))
+    })
+}
+
 /// The relation tests of a point UPDATE, in order: a write's (`rel::write_refusal`), an UPDATE's over its SET columns
 /// (`rel::update_refusal`), the index's as S1's.
 fn refusal(mcx: Mcx<'_>, s: &select::Shape<'_>, heap: &Relation<'_>, index: &Relation<'_>, targets: &[i16]) -> PgResult<Option<&'static str>> {
@@ -236,7 +244,8 @@ fn refusal(mcx: Mcx<'_>, s: &select::Shape<'_>, heap: &Relation<'_>, index: &Rel
         return Ok(Some(why));
     }
     let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
-    select::relation_refusal(heap, index, s, &[], &mut ops)
+    let why = select::relation_refusal(heap, index, s, &[], &mut ops)?.or_else(|| select::column_refusal(heap, s));
+    Ok(why.or_else(|| (!set_fits(heap, &s.scan.scan.plan.targetlist, targets)).then_some(rel::OTHER_TYPES)))
 }
 
 /// The pieces a memo slot keeps for its UPDATE: the table opened as ExecInitModifyTable's result relation and the index as
