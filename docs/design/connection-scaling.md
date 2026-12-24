@@ -59,7 +59,9 @@ GUCs as landed (env harness overrides still win when set):
 0=off) · `connection_queue_timeout` (SIGHUP, 5000ms) · `catcache_size_limit`
 (SIGHUP, 2048, 0=off) · `relcache_size_limit` (SIGHUP, 512, 0=off) ·
 `shared_catalog_cache` (POSTMASTER, on; init-file routing folded in) ·
-`idle_passivate_timeout` (SIGHUP, 60s, 0=off).
+`idle_passivate_timeout` (SIGHUP, 60s, 0=off). The timer stays
+armed over short commands, so the release comes one to two timeouts after the
+last command.
 
 Original plan ruling below, kept for provenance. Ruling: pursue "option 3"
 — make connections cheap enough that multiplexing is unnecessary, plus a
