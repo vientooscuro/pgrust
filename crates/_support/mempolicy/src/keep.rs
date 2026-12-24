@@ -192,6 +192,9 @@ pub fn nested_kept_keeps(held: u64, more: u64) -> bool {
     held.saturating_add(more) <= crate::consts::get(crate::consts::K::NestedKeptBytes)
 }
 
+// The two bounds below are a statement level's, not a session's: a statement a function runs is on the level below its
+// caller, with a park and a memo of its own. A session whose functions nest N deep may hold N times both.
+
 /// The most recent executions of a statement level whose Nodes and admissions stay whatever they hold: a session of a few
 /// heavy statements is not what the two bounds below are for.
 pub const SESSION_NEWEST: usize = 8;
