@@ -342,9 +342,10 @@ fn equality<'p>(expr: Node<'p>, varno: i32, is_arg: &impl Fn(Node<'p>) -> bool) 
 
 // A one-column index-only input projects its key. Resolve INDEX_VAR
 // through indextlist before reading the visible heap row with the same
-// btree probe and snapshot as an ordinary index input.
+// btree probe and snapshot as an ordinary index input. That read locks the
+// row and the leaf page, where the executor locks the heap page it skips.
 fn index_only_key<'p>(p: &'p PlannedStmt<'p>, i: &'p IndexOnlyScan<'p>, is_arg: impl Fn(Node<'p>) -> bool) -> Option<()> {
-    if xact::IsolationIsSerializable() || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery()
+    if xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery()
         || !i.scan.plan.qual.is_nil() || !i.indexorderby.is_nil() || !matches!(i.indexorderdir, -1 | 1)
         || i.indexqual.len() != 1 || i.recheckqual.len() != 1 || i.indextlist.len() != 1
         || !vars(&i.scan.plan.targetlist) || !vars(&i.indextlist)
@@ -547,11 +548,11 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
             }
         }
         // ExecNestLoop's inner_unique takes just the first visible match, in
-        // this exact scan direction. An index-only input locks by page.
+        // this exact scan direction.
         if ssi && match rhs {
             Inner::Index { scan, .. } => scan.indexorderdir != 1,
+            Inner::Only { scan, .. } => scan.indexorderdir != 1,
             Inner::Heap { .. } => false,
-            Inner::Only { .. } => true,
         } {
             return None;
         }
