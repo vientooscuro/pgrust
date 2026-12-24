@@ -1206,30 +1206,13 @@ fn make_subplan_inner<'mcx>(
         .subselect
         .as_query()
         .expect("make_subplan on an untransformed sublink");
-    // C copyObject: the planner scribbles on the sub-Query (rtable cells and
-    // Vars are written in place), the same Query can hang from several
-    // SubLinks (rules), and the EXISTS->ANY arm below replans from orig — a
-    // cells-level copy still shares the scribble targets.
-    let deep = rewrite_manip::copy_query_node(mcx, orig)?;
-    let mut subquery = query_cells_copy(mcx, deep.as_query().expect("Query round trip"))?;
-
-    // If it's an EXISTS subplan, we might be able to simplify it.
-    let mut simple_exists = false;
-    if sublink.subLinkType == SubLinkType::EXISTS_SUBLINK {
-        simple_exists = simplify_exists_query(run, &mut subquery)?;
-    }
+    let (subquery, simple_exists) = sublink_query_copy(run, orig, sublink.subLinkType)?;
     let tuple_fraction = subplan_tuple_fraction(sublink.subLinkType);
 
     debug_assert!(run.root.plan_params.is_empty());
     run.push_root()?;
     crate::gravity_paths::nest_sublink(run);
-    crate::subquery::subquery_planner(
-        run,
-        mcx::leak_in(mcx::alloc_in(mcx, subquery)?),
-        false,
-        tuple_fraction,
-        None,
-    )?;
+    crate::subquery::subquery_planner(run, subquery, false, tuple_fraction, None)?;
 
     let final_rel = fetch_final_rel(run);
     let best_path = get_cheapest_fractional_path(run, final_rel, tuple_fraction);
@@ -1255,68 +1238,109 @@ fn make_subplan_inner<'mcx>(
     )?;
 
     if simple_exists && result.node_tag() == NodeTag::T_SubPlan {
-        // C copyObject again: the first planning pass scribbled its own copy.
-        let deep = rewrite_manip::copy_query_node(mcx, orig)?;
-        let mut subquery = query_cells_copy(mcx, deep.as_query().expect("Query round trip"))?;
-        let ok = simplify_exists_query(run, &mut subquery)?;
-        debug_assert!(ok);
-        if let Some((subquery, newtestexpr, param_ids)) =
-            convert_exists_to_any(run, subquery)?
-        {
-            run.push_root()?;
-            crate::gravity_paths::nest_sublink(run);
-            crate::subquery::subquery_planner(
-                run,
-                mcx::leak_in(mcx::alloc_in(mcx, subquery)?),
-                false,
-                0.0,
-                None,
-            )?;
-            let final_rel = fetch_final_rel(run);
-            let best_path = get_cheapest_fractional_path(run, final_rel, 0.0);
-            let hashable = {
-                let path = run.root.path(best_path).base();
-                let width = run
-                    .root
-                    .pathtarget(path.pathtarget_id.expect("path has a target"))
-                    .width;
-                path.rows * (maxalign(width as usize) + maxalign(SIZEOF_HEAPTUPLEHEADER)) as f64
-                    <= get_hash_memory_limit()
-            };
-            if hashable {
-                let plan = create_plan(run, best_path)?;
-                run.pop_root_to_subroot();
-                let plan_params =
-                    core::mem::replace(&mut run.root.plan_params, mcx::PgVec::new_in(mcx));
-                debug_assert!(plan_params.is_empty());
-                let hashplan = build_subplan(
-                    run,
-                    plan,
-                    plan_params,
-                    SubLinkType::ANY_SUBLINK,
-                    0,
-                    Some(newtestexpr),
-                    param_ids,
-                    true,
-                )?;
-                let hsp = hashplan.as_sub_plan().expect("build_subplan yields a SubPlan");
-                debug_assert!(hsp.parParam.is_nil() && hsp.useHashTable);
-                let asplan = Node::mk(
-                    mcx,
-                    types_nodes::primnodes::AlternativeSubPlan {
-                        subplans: NodeList::make2(mcx, result, hashplan)?,
-                    },
-                )?;
-                run.root.hasAlternativeSubPlans = true;
-                run.glob.has_alternative_subplans = true;
-                return Ok(Some(asplan));
-            }
-            // Not hashable: abandon the twin. C never planned it (path-level
-            // check before create_plan); the extra subroot never registers.
-            run.pop_root_discard();
+        if let Some(asplan) = hashed_exists_alternative(run, orig, result)? {
+            return Ok(Some(asplan));
         }
     }
     Ok(Some(result))
+}
+
+// A sub-Query the planner may write to, and whether it is a simplified EXISTS.
+// C copyObject: the planner scribbles on the sub-Query (rtable cells and Vars
+// are written in place), the same Query can hang from several SubLinks (rules),
+// and hashed_exists_alternative replans from orig — a cells-level copy still
+// shares the scribble targets. Not inlined: every nested sub-select would keep
+// the Query values on the stack (planner_recursion_stack_per_level_is_capped).
+#[inline(never)]
+fn sublink_query_copy<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    orig: &Query<'mcx>,
+    sub_link_type: SubLinkType,
+) -> PgResult<(&'mcx mut Query<'mcx>, bool)> {
+    let mcx = run.mcx;
+    let deep = rewrite_manip::copy_query_node(mcx, orig)?;
+    let subquery = query_cells_copy(mcx, deep.as_query().expect("Query round trip"))?;
+    let subquery = mcx::leak_in(mcx::alloc_in(mcx, subquery)?);
+    // If it's an EXISTS subplan, we might be able to simplify it.
+    let simple = sub_link_type == SubLinkType::EXISTS_SUBLINK && simplify_exists_query(run, subquery)?;
+    Ok((subquery, simple))
+}
+
+// make_subplan's second plan for a simple EXISTS: the hashed ANY form, paired
+// with `result` in an AlternativeSubPlan when its table fits the memory limit.
+#[inline(never)]
+fn hashed_exists_alternative<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    orig: &Query<'mcx>,
+    result: Node<'mcx>,
+) -> PgResult<Option<Node<'mcx>>> {
+    let mcx = run.mcx;
+    let Some((subquery, newtestexpr, param_ids)) = exists_as_any(run, orig)? else {
+        return Ok(None);
+    };
+    run.push_root()?;
+    crate::gravity_paths::nest_sublink(run);
+    crate::subquery::subquery_planner(run, subquery, false, 0.0, None)?;
+    let final_rel = fetch_final_rel(run);
+    let best_path = get_cheapest_fractional_path(run, final_rel, 0.0);
+    let hashable = {
+        let path = run.root.path(best_path).base();
+        let width = run
+            .root
+            .pathtarget(path.pathtarget_id.expect("path has a target"))
+            .width;
+        path.rows * (maxalign(width as usize) + maxalign(SIZEOF_HEAPTUPLEHEADER)) as f64
+            <= get_hash_memory_limit()
+    };
+    if !hashable {
+        // Abandon the twin. C never planned it (path-level check before
+        // create_plan); the extra subroot never registers.
+        run.pop_root_discard();
+        return Ok(None);
+    }
+    let plan = create_plan(run, best_path)?;
+    run.pop_root_to_subroot();
+    let plan_params = core::mem::replace(&mut run.root.plan_params, mcx::PgVec::new_in(mcx));
+    debug_assert!(plan_params.is_empty());
+    let hashplan = build_subplan(
+        run,
+        plan,
+        plan_params,
+        SubLinkType::ANY_SUBLINK,
+        0,
+        Some(newtestexpr),
+        param_ids,
+        true,
+    )?;
+    let hsp = hashplan.as_sub_plan().expect("build_subplan yields a SubPlan");
+    debug_assert!(hsp.parParam.is_nil() && hsp.useHashTable);
+    let asplan = Node::mk(
+        mcx,
+        types_nodes::primnodes::AlternativeSubPlan {
+            subplans: NodeList::make2(mcx, result, hashplan)?,
+        },
+    )?;
+    run.root.hasAlternativeSubPlans = true;
+    run.glob.has_alternative_subplans = true;
+    Ok(Some(asplan))
+}
+
+// `convert_exists_to_any` over a fresh copy: the first planning pass scribbled
+// its own.
+#[inline(never)]
+fn exists_as_any<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    orig: &Query<'mcx>,
+) -> PgResult<Option<(&'mcx mut Query<'mcx>, Node<'mcx>, IntList<'mcx>)>> {
+    let mcx = run.mcx;
+    let deep = rewrite_manip::copy_query_node(mcx, orig)?;
+    let mut subquery = query_cells_copy(mcx, deep.as_query().expect("Query round trip"))?;
+    let ok = simplify_exists_query(run, &mut subquery)?;
+    debug_assert!(ok);
+    let Some((subquery, newtestexpr, param_ids)) = convert_exists_to_any(run, subquery)? else {
+        return Ok(None);
+    };
+    Ok(Some((mcx::leak_in(mcx::alloc_in(mcx, subquery)?), newtestexpr, param_ids)))
 }
 
 fn convert_exists_to_any<'mcx>(

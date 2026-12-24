@@ -435,7 +435,10 @@ impl RigCatalog {
     /// `.dat` files; once per test binary, before the first fixture decomposes.
     pub fn install_seams() {
         static SEAMS: std::sync::Once = std::sync::Once::new();
-        SEAMS.call_once(|| {   // seams take fn pointers: each closure reads the catalog itself
+        SEAMS.call_once(|| {
+            // as the server lowers (exec admit `levers`): off unless PGRUST_GRAVITY_PROJECT_ISLAND asks
+            gravity_lower::inputs::project_island::set_project_island(false);
+            // seams take fn pointers: each closure reads the catalog itself
             syscache_seams::pg_type_element_shape::set(|t| Ok(RigCatalog::get().types.get(&t).map(|f| syscache_seams::PgTypeElementShape { typelem: f.elem, typsubscript: RigCatalog::get().subscript.get(&t).copied().unwrap_or(0) })));
             syscache_seams::lookup_pg_aggregate_shape::set(|fnoid| Ok(RigCatalog::get().aggs.get(&fnoid).copied()));
             syscache_seams::pg_type_typarray::set(|t| Ok(RigCatalog::get().typrow.get(&t).map(|p| p.2))); // an ARRAY sublink's type (V4R-447)
