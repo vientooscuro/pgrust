@@ -966,6 +966,9 @@ pub const CALL_LOCAL_ACT: [Fact; 10] = [
 /// nextval (`CALL_LOCAL_ACT`): the one row whose act outlasts the call, a number no other call gets.
 pub const NEXTVAL: u32 = 1574;
 
+/// current_setting(text) and (text, bool).
+pub const CURRENT_SETTING: [u32; 2] = [2077, 3294];
+
 /// Builtin `funcid` acts only inside its call (`CALL_LOCAL_ACT`).
 pub fn call_local_act(funcid: u32) -> bool {
     has(&CALL_LOCAL_ACT, funcid)

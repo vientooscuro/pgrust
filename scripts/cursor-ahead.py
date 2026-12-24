@@ -47,7 +47,7 @@ ENDLESS = {
     "endless, distinct, wide rows": "with recursive r(n, w) as (select 1, repeat('x', 4000) union select n + 1, repeat('y', 4000 + n % 7) from r), s(n, w) as (select n, w from r union all select r.n, r.w from s join r on r.n = s.n where s.n < 0) select n, length(w) from s",
     # no term of these can raise an error, so nothing but their memory stands in the way of reading them ahead
     "endless, no error": "with recursive r(n, w) as (select 1, repeat('x', 4000) union all select n, w from r), s(n, w) as (select n, w from r union all select r.n, r.w from s join r on r.n = s.n where s.n < 0) select n, length(w) from s",
-    "endless, no error, distinct": "with recursive r(a, b, c) as (select id, id, id from t union select r.c, x.id, y.id from r, t x, t y), s(n) as (select a from r union all select r.a from s join r on r.a = s.n where s.n < 0) select n from s where n > 0",
+    "endless, no error, distinct": "with recursive r(n, m) as (select id, id from generate_series(1, 9000) id union select r.m, a.id from r, (select id from generate_series(1, 9000) id) a), s(n) as (select n from r union all select r.n from s join r on r.n = s.n where s.n < 0) select n from s",
     "endless, no error, every row filtered out": "with recursive r(n, w) as (select 1, repeat('x', 4000) union all select n, w from r), s(n) as (select n from r where n < 0 union all select r.n from s join r on r.n = s.n) select n from s",
     "endless, a wide generation": "with recursive r(n) as (select id from t union select r.n + 100000 + t.id from r join t on t.id <= 100)" + THROUGH,
 }
@@ -100,8 +100,12 @@ def main():
     for what in ("update t set v = v + 1, p = null", "delete from t", "delete from u", "insert into t select g, 1, 0, 'new' from generate_series(1000, 1500) g", "truncate t", "drop table t cascade", "alter table t add column more int", "create index on t(p)", "vacuum t"):
         run(f"between: {what}", "begin", f"declare c cursor for {q}", "fetch 2 from c", what, "fetch 3 from c", "fetch all from c", "rollback")
     run("opened outside a savepoint", "begin", f"declare c cursor for {q}", "savepoint s", "fetch 2 from c", "delete from t", "rollback to s", "fetch 2 from c", "savepoint s2", "close c", "rollback to s2", "fetch 1 from c", "rollback")
-    zoned = RUN + ", b as materialized (select id, n from r where n > 1) select id, to_char('2024-01-01 12:00+00'::timestamptz + id * interval '1 hour', 'HH24 TZH') from (select * from b union all select id, n from r) x order by id, n"
-    run("the time zone set between", "begin", f"declare c cursor for {zoned}", "fetch 2 from c", "set local timezone = 'Asia/Tokyo'", "fetch 2 from c", "rollback")
+    zoned = RUN + ", b as materialized (select id, n from r where n > 1) select id, to_char('2024-01-01 12:00+00'::timestamptz + id * interval '1 hour', 'HH24 TZH') from (select * from b union all select id, n from r) x"
+    # rows read ahead hold the setting of their run: a fetch after it moved is refused, after any other setting it is not
+    for set in "timezone = 'Asia/Tokyo'", "statement_timeout = '1min'":
+        run(f"set between: {set}", "begin", f"declare c cursor for {zoned}", "fetch 2 from c", f"set local {set}", "fetch 2 from c", "rollback")
+    named = RUN + ", b as materialized (select id, n, current_setting('application_name') a from r where n > 1) select id, a from (select * from b union all select id, n, '' from r) x"
+    run("a setting read by name", "begin", "set local application_name = 'one'", f"declare c cursor for {named}", "fetch 2 from c", "set local application_name = 'two'", "fetch 2 from c", "rollback")
     run("parallel", *PARALLEL, "begin", f"declare c cursor for {q}", "fetch 2 from c", "fetch 2 from c", "fetch all from c", "commit", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
     for n, q in REPLANNED.items():
         if q.startswith("select"):

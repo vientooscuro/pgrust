@@ -60,15 +60,17 @@ pub struct Found {
     pub outlives_abort: bool,
     /// A nextval call: its act stays inside the call but for the number, which is taken for good (`trace_of`).
     pub takes_number: bool,
+    /// A current_setting call: it may read any setting, where another STABLE call reads the ones PostgreSQL's own functions do.
+    pub reads_any_setting: bool,
 }
 
 impl Found {
-    pub const CLEAN: Found = Found { volatility: Volatility::Immutable, raise_free: true, rescan_stable: true, parallel: Parallel::Safe, user_call: false, acts_past_call: false, local_state: false, order_call: false, acts: false, may_write: false, insert_moves: false, outlives_abort: false, takes_number: false };
+    pub const CLEAN: Found = Found { volatility: Volatility::Immutable, raise_free: true, rescan_stable: true, parallel: Parallel::Safe, user_call: false, acts_past_call: false, local_state: false, order_call: false, acts: false, may_write: false, insert_moves: false, outlives_abort: false, takes_number: false, reads_any_setting: false };
     /// A coercion to a domain: PostgreSQL 18.6 runs every CHECK of the domain chain at each one (ExecEvalConstraintCheck),
     /// and a CHECK may call user or VOLATILE code. One whose constraints the facts cannot read (`Facts::domain_checks`;
     /// D3796: the F4 walk reads those it can) fails closed: it acts, calls user code and may raise.
-    pub const DOMAIN_CHECK: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: true, parallel: Parallel::Safe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true, insert_moves: true, outlives_abort: true, takes_number: true };
-    pub const UNKNOWN: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: false, parallel: Parallel::Unsafe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true, insert_moves: true, outlives_abort: true, takes_number: true };
+    pub const DOMAIN_CHECK: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: true, parallel: Parallel::Safe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true, insert_moves: true, outlives_abort: true, takes_number: true, reads_any_setting: true };
+    pub const UNKNOWN: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: false, parallel: Parallel::Unsafe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true, insert_moves: true, outlives_abort: true, takes_number: true, reads_any_setting: true };
 
     pub(crate) fn add(&mut self, o: Found) {
         self.parallel = self.parallel.max(o.parallel);
@@ -84,6 +86,7 @@ impl Found {
         self.insert_moves |= o.insert_moves;
         self.outlives_abort |= o.outlives_abort;
         self.takes_number |= o.takes_number;
+        self.reads_any_setting |= o.reads_any_setting;
     }
 }
 
@@ -96,6 +99,7 @@ impl Found {
         self.insert_moves |= types_core::quiet::insert_moves(oid);
         self.outlives_abort |= types_core::quiet::outlives_abort(oid);
         self.takes_number |= oid == types_core::quiet::NEXTVAL;
+        self.reads_any_setting |= types_core::quiet::CURRENT_SETTING.contains(&oid);
         let (act, draw) = (types_core::quiet::call_local_act(oid), types_core::quiet::call_local_draw(oid));
         self.order_call |= p.volatility == Volatility::Volatile && (crate::effects::user_code(oid) || act && !draw || types_core::quiet::call_local_state(oid));
     }
@@ -107,23 +111,35 @@ impl Found {
     }
 }
 
-/// Why reading rows of `stmt` that its reader never takes would leave a trace, `None` when it leaves none: a SELECT that
+/// What a statement's rows may read of the session's settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settings {
+    None,
+    /// Those PostgreSQL's own STABLE functions and input / output calls read (the time zone, the date style, ..).
+    Common,
+    Any,
+}
+
+/// Why reading rows of `stmt` that its reader never takes would leave a trace, `Ok` when it leaves none: a SELECT that
 /// writes and locks nothing and calls no user function, whose VOLATILE calls act inside the call alone (random, the clock,
 /// a new UUID: `CALL_LOCAL_ACT`) but nextval, and none of which reads or sets what they draw from. How many draws a session
-/// makes is such a statement's one difference: random() after a setseed may give another value than PostgreSQL's.
-pub fn trace_of<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef) -> Option<&'static str> {
+/// makes is such a statement's one difference: random() after a setseed may give another value than PostgreSQL's. With
+/// `Ok`, the settings a row read ahead holds as they were.
+pub fn trace_of<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef) -> Result<Settings, &'static str> {
     if stmt.commandType != types_nodes::nodes_enums::CmdType::CMD_SELECT || stmt.hasModifyingCTE {
-        return Some("it writes");
+        return Err("it writes");
     }
     if !stmt.rowMarks.is_nil() {
-        return Some("it locks the rows it reads (FOR UPDATE / FOR SHARE)");
+        return Err("it locks the rows it reads (FOR UPDATE / FOR SHARE)");
     }
     let f = crate::rerun::of_all_plans(stmt, facts, arena);
     match (f.may_write || f.user_call, f.takes_number, f.acts_past_call || f.local_state) {
-        (true, ..) => Some("it calls a user function"),
-        (_, true, _) => Some("it takes sequence numbers (nextval)"),
-        (.., true) => Some("it calls a volatile function that leaves a trace"),
-        _ => None,
+        (true, ..) => Err("it calls a user function"),
+        (_, true, _) => Err("it takes sequence numbers (nextval)"),
+        (.., true) => Err("it calls a volatile function that leaves a trace"),
+        _ if f.reads_any_setting => Ok(Settings::Any),
+        _ if f.volatility != Volatility::Immutable => Ok(Settings::Common),
+        _ => Ok(Settings::None),
     }
 }
 

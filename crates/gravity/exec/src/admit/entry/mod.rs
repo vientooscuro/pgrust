@@ -15,6 +15,7 @@ use pgsync::OnceLock;
 
 use execmain_seams as es;
 use execmain_seams::Snapshot;
+use gravity_decompose::effects::found::Settings;
 use tcop_dest::DestReceiver;
 use types_dest::CommandDest;
 use mcx::Mcx;
@@ -258,6 +259,8 @@ pub struct QueryDesc {
     ahead_of: Option<Box<types_error::PgError>>,
     /// What `ahead`'s runs hold past the grant, under one bound (driver `mem::ahead`).
     ahead_run: Option<std::sync::Arc<gravity_driver::mem::ahead::Run>>,
+    /// The settings `ahead`'s first run read its rows under (`settings_moved`).
+    ahead_set: Option<AheadSet>,
     /// D3381: EXPLAIN ANALYZE of a served write with triggers: its statement level's token (trigger crate `instr`), open
     /// from the start's AFTER trigger query bracket to the finish, and the per-trigger counts the finish took from it
     /// (ExplainPrintTriggers, `instrument::query_desc_trigger_instrument`).
@@ -423,6 +426,7 @@ fn create_query_desc(
         ahead: false,
         ahead_of: None,
         ahead_run: None,
+        ahead_set: None,
         trig_level: None,
         triggers: None,
         hooked: false,
@@ -665,7 +669,7 @@ impl Drop for WholeScope {
 
 /// Why `pstmt`'s rows may not be read ahead of a reader that may never take them (decompose `trace_of`).
 #[cold]
-fn trace_of(pstmt: &'static PlannedStmt<'static>) -> Option<&'static str> {
+fn trace_of(pstmt: &'static PlannedStmt<'static>) -> Result<Settings, &'static str> {
     let (ctx, arena) = (mcx::MemoryContext::new_bump("cursor trace"), gravity_program::Arena::new(1 << 16)); // alloc: Cold
     gravity_decompose::effects::found::trace_of(pstmt, &gravity_hosts::facts::RelcacheFacts::new(ctx.mcx()), arena.handle())
 }
@@ -684,13 +688,57 @@ fn run_ahead(qd: &mut QueryDesc, count: u64) -> PgResult<()> {
     if qd.ahead || qd.state != State::Serving || !counted_whole_read(qd, count) || counted_partial(qd, count) {
         return Ok(());
     }
-    if let Some(trace) = trace_of(qd.plannedstmt()) {
+    if let Err(trace) = trace_of(qd.plannedstmt()) {
         return Err(reads_ahead_error(trace));
     }
     if let Some(why) = qd.serve.as_ref().and_then(|s| crate::runner::loud_pull(&s.a)) {
         return Err(removed(Road::Cursor, why));
     }
     (qd.ahead, qd.ahead_of) = (true, Some(crate::runner::counted_pull_error()));
+    Ok(())
+}
+
+/// The settings a program's rows were read ahead under: the session's mark (`settings_at`), and the values of `COMMON`.
+struct AheadSet {
+    reads: Settings,
+    at: u64,
+    values: Vec<Option<String>>,
+}
+
+/// What PostgreSQL's STABLE functions and type input / output read.
+const COMMON: [&str; 14] = ["TimeZone", "DateStyle", "IntervalStyle", "extra_float_digits", "bytea_output", "lc_monetary", "lc_numeric", "lc_time", "search_path", "role", "session_authorization", "default_text_search_config", "xmlbinary", "xmloption"];
+
+fn common_settings() -> PgResult<Vec<Option<String>>> {
+    COMMON.iter().map(|n| guc::GetConfigOption(n, true, false)).collect() // alloc: Cold
+}
+
+/// A run of `ahead`'s program after a setting its STABLE calls read moved: rows of an earlier run hold what they read
+/// before, where PostgreSQL computes each row in the run that takes it.
+fn settings_moved(qd: &mut QueryDesc) -> PgResult<()> {
+    if !qd.ahead || qd.serve.as_ref().is_none_or(|s| s.done) {
+        return Ok(());
+    }
+    let at = crate::inputs::knobs::seam::settings_at();
+    let moved = match qd.ahead_set.as_mut() {
+        None => {
+            let reads = trace_of(qd.plannedstmt()).unwrap_or(Settings::Any);
+            let values = if reads == Settings::Common { common_settings()? } else { Vec::new() };
+            qd.ahead_set = Some(AheadSet { reads, at, values });
+            false
+        }
+        Some(s) if s.at == at => false,
+        Some(s) => {
+            s.at = at;
+            match s.reads {
+                Settings::None => false,
+                Settings::Any => true,
+                Settings::Common => s.values != common_settings()?,
+            }
+        }
+    };
+    if moved {
+        return Err(removed(Road::Cursor, "a setting its STABLE expressions read (TimeZone, DateStyle, ..) changed between two fetches, and rows of this one were computed before it"));
+    }
     Ok(())
 }
 
@@ -709,8 +757,8 @@ fn read_ahead(qd: &mut QueryDesc, eflags: i32, e: &types_error::PgError) -> Opti
         return None;
     }
     match trace_of(pstmt) {
-        Some(trace) => stops_early(why).then_some(Err(trace)),
-        None => {
+        Err(trace) => stops_early(why).then_some(Err(trace)),
+        Ok(_) => {
             (qd.ahead, qd.ahead_of) = (true, Some(Box::new(e.clone()))); // alloc: Cold
             Some(Ok(()))
         }
@@ -1063,7 +1111,7 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
     // another plan of a named cursor being started (pquery `start_other_plan`): its FETCHes stop early (`WHOLE_READ`), which
     // a statement that leaves a trace takes no whole reader's program for (`QueryDesc::ahead`)
     let cursor = pquery::ActivePortal().is_some_and(|p| p.borrow().status == types_portal::PORTAL_DEFINED && !p.borrow().name.is_empty());
-    let traced = cursor && trace_of(pstmt).is_some();
+    let traced = cursor && trace_of(pstmt).is_err();
     let _nested = nested.then(|| Nesting::enter(true));
     let admit = || crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
         let stack0 = stack_depth_core::exceeded_count();
@@ -1742,7 +1790,7 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
     let mut again = None;
     let mut counted = None;
     let mut zoned = None;
-    let mut r = with_desc(h, |qd| run_ahead(qd, count).and_then(|()| match qd.state {
+    let mut r = with_desc(h, |qd| run_ahead(qd, count).and_then(|()| settings_moved(qd)).and_then(|()| match qd.state {
         State::Serving if counted_partial(qd, count) && whole_serve(qd) => release_for_counted(qd).map(|eflags| counted = Some(eflags)),
         State::Serving if zone_runs(qd, count) => release_for_zone(qd).map(|eflags| zoned = Some(eflags)),
         State::Serving if counted_partial(qd, count) => release_for_counted(qd).map(|eflags| counted = Some(eflags)),
