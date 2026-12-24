@@ -634,6 +634,10 @@ fn bind_plan(
     admit_only: bool,
 ) -> PgResult<gravity_entry_seams::BindOutcome> {
     use gravity_entry_seams::BindOutcome;
+    // a utility statement is none of Gravity's
+    if matches!(plancache::CachedPlanStmtList(plan), [s] if s.commandType == CmdType::CMD_UTILITY) {
+        return Ok(BindOutcome::Bound(false));
+    }
     if admit_only {
         return match gravity_entry_seams::admit::is_installed() {
             true => gravity_entry_seams::admit::call(portal, plan, params),

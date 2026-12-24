@@ -127,8 +127,10 @@ pub fn standard_ProcessUtility<'p, 'a, 's, 'd, 'q, 'mcx>(
     stack_depth_core::check_stack_depth()?;
 
     // C: pstmt = copyObject(pstmt) — consumers scribble on the tree, so a
-    // plancache-held tree is never executed directly.
-    let pstmt: &'p PlannedStmt<'a> = if read_only_tree {
+    // plancache-held tree is never executed directly. A transaction statement
+    // writes nothing there, and a driver prepares its BEGIN and COMMIT.
+    let transaction = pstmt.utilityStmt.is_some_and(|s| s.node_tag() == NodeTag::T_TransactionStmt);
+    let pstmt: &'p PlannedStmt<'a> = if read_only_tree && !transaction {
         let copy = copyfuncs::copy_utility_planned_stmt(mcx, pstmt)?;
         // Retention contract (unify_stmt_lifetime): the copy lives in the
         // portal-context mcx, which outlives the utility call.
