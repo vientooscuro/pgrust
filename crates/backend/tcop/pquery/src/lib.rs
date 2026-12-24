@@ -221,6 +221,7 @@ fn ProcessQuery(
     cplan: CachedPlanHandle,
     dest: &mut DestReceiver<'_>,
     qc: Option<&mut QueryCompletion>,
+    statement: Option<StatementSource<'_>>,
 ) -> PgResult<()> {
     let query_desc = CreateQueryDesc(
         plan,
@@ -239,7 +240,7 @@ fn ProcessQuery(
         // refused before the start took anything: the statement is planned again, and this desc goes
         owner.disarm();
         FreeQueryDesc(query_desc);
-        return run_replanned(plan, source_text, params, query_env, cplan, error, dest, qc);
+        return run_replanned(source_text, params, query_env, cplan, error, dest, qc, statement);
     }
     run_process_query(query_desc, dest, qc)?;
     owner.disarm();
@@ -249,13 +250,14 @@ fn ProcessQuery(
     Ok(())
 }
 
-/// ExecutorStart of `plan`; the error of a write Gravity refused at its admission, whose caller may run another plan of it.
+/// ExecutorStart of `plan`; the error of a write or a row-locking SELECT Gravity refused at its admission, whose caller may
+/// run another plan of it.
 pub fn start_write(plan: &PlannedStmt<'_>, query_desc: QueryDescHandle, eflags: i32) -> PgResult<Option<Box<types_error::PgError>>> {
     use gravity_entry_seams::{start_bound, BindOutcome};
-    if start_bound::is_installed() && (plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE) {
+    if start_bound::is_installed() && (plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE || !plan.rowMarks.is_nil()) {
         return match start_bound::call(query_desc, eflags)? {
             BindOutcome::Bound(_) => Ok(None),
-            BindOutcome::Alternative { error, .. } if plancache::replannable_write(plan) => Ok(Some(error)),
+            BindOutcome::Alternative { error, .. } if plancache::replannable(plan) => Ok(Some(error)),
             BindOutcome::Alternative { error, .. } => Err(error),
         };
     }
@@ -277,11 +279,39 @@ pub fn admitted_plan(
     plancache::GetAdmittedPlan(source, params, query_env, refused, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params))
 }
 
+/// The live source a refused statement is planned again from: its cached plan's, or `statement`'s own (true: the caller
+/// drops it).
+fn source_to_replan(
+    cplan: CachedPlanHandle,
+    query_env: QueryEnvHandle,
+    statement: Option<StatementSource<'_>>,
+) -> PgResult<Option<(plancache::CachedPlanSourceHandle, bool)>> {
+    Ok(match statement {
+        _ if !cplan.is_null() => plancache::CachedPlanLiveSource(cplan).map(|s| (s, false)),
+        Some(make) if query_env == QueryEnvHandle::NULL => make()?.filter(|&s| plancache::CachedPlanSourceLives(s)).map(|s| (s, true)),
+        _ => None,
+    })
+}
+
+/// `f` under an active snapshot, the transaction's where none is: parse analysis and planning run user code (a domain's
+/// CHECK over a literal, a folded function) that reads tables.
+fn with_snapshot<R>(f: impl FnOnce() -> PgResult<R>) -> PgResult<R> {
+    if snapmgr::ActiveSnapshotSet() {
+        return f();
+    }
+    let snap = snapmgr::GetTransactionSnapshot()?;
+    snapmgr::PushActiveSnapshot(&snap)?;
+    let r = f();
+    let popped = snapmgr::PopActiveSnapshot();
+    let r = r?;
+    popped?;
+    Ok(r)
+}
+
 /// A write refused at its start run under another plan, or its refusal `error`.
 #[cold]
 #[allow(clippy::too_many_arguments)]
 fn run_replanned(
-    plan: &PlannedStmt<'_>,
     source_text: &str,
     params: ParamListHandle,
     query_env: QueryEnvHandle,
@@ -289,6 +319,7 @@ fn run_replanned(
     error: Box<types_error::PgError>,
     dest: &mut DestReceiver<'_>,
     qc: Option<&mut QueryCompletion>,
+    statement: Option<StatementSource<'_>>,
 ) -> PgResult<()> {
     /// The new plan's pin and the message statement's own source, released on every road.
     struct Held(Option<CachedPlanHandle>, Option<plancache::CachedPlanSourceHandle>);
@@ -303,18 +334,8 @@ fn run_replanned(
         }
     }
     let mut held = Held(None, None);
-    let source = if !cplan.is_null() {
-        plancache::CachedPlanSourceOf(cplan)
-    } else if gravity_entry_seams::replan_source::is_installed() && params == ParamListHandle::NULL && query_env == QueryEnvHandle::NULL {
-        let s = plancache::CachedPlanSourceHandle(gravity_entry_seams::replan_source::call(source_text, plan.stmt_location, plan.stmt_len)?);
-        if s.0 == 0 {
-            return Err(error);
-        }
-        held.1 = Some(s);
-        s
-    } else {
-        return Err(error);
-    };
+    let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
+    held.1 = own.then_some(source);
     let Some(new) = admitted_plan(source, params, query_env, cplan)? else { return Err(error) };
     held.0 = Some(new);
     let [stmt] = plancache::CachedPlanStmtList(new) else { return Err(error) };
@@ -475,6 +496,70 @@ pub fn PortalStart(
     eflags: i32,
     snapshot: Option<Snapshot>,
 ) -> PgResult<()> {
+    PortalStartFrom(portal, params, eflags, snapshot, None)
+}
+
+/// Makes a plan source of the statement a portal without a cached plan runs, its parameters typed as the portal's; `None`
+/// where it cannot be analyzed again as it was.
+pub type StatementSource<'a> = &'a dyn Fn() -> PgResult<Option<plancache::CachedPlanSourceHandle>>;
+
+/// `PortalStart`; `statement` is asked for when the plan is refused and the portal holds no cached one. The portal's text
+/// does not tell its statement: a DECLARE CURSOR's plan has no location in it.
+pub fn PortalStartFrom(
+    portal: &Portal<'static>,
+    params: ParamListHandle,
+    eflags: i32,
+    snapshot: Option<Snapshot>,
+    statement: Option<StatementSource<'_>>,
+) -> PgResult<()> {
+    let stmts = portal.borrow().stmts;
+    let locks = !stmts.is_null() && matches!(stmt_list::resolve(stmts), [s] if plancache::replannable_lock(s));
+    match portal_start(portal, params, eflags, snapshot.clone(), locks)? {
+        gravity_entry_seams::BindOutcome::Alternative { error, .. } => start_other_plan(portal, params, eflags, snapshot, statement, error),
+        gravity_entry_seams::BindOutcome::Bound(_) => Ok(()),
+    }
+}
+
+/// A portal's row-locking SELECT Gravity refused at its admission (`error`), started under another plan of it, which takes
+/// the refused one's place in the portal.
+#[cold]
+fn start_other_plan(
+    portal: &Portal<'static>,
+    params: ParamListHandle,
+    eflags: i32,
+    snapshot: Option<Snapshot>,
+    statement: Option<StatementSource<'_>>,
+    error: Box<types_error::PgError>,
+) -> PgResult<()> {
+    // a function the planner folds may CLOSE this very cursor, which PostgreSQL has not opened yet when it plans
+    portalmem::PinPortal(portal)?;
+    let found = run_protected(portal, false, || {
+        with_snapshot(|| {
+            let (cplan, query_env) = {
+                let p = portal.borrow();
+                (p.cplan, p.queryEnv)
+            };
+            let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
+            let found = admitted_plan(source, params, query_env, cplan);
+            // a pinned plan outlives its dropped source (plancache `DropCachedPlan`)
+            if own {
+                plancache::DropCachedPlan(source);
+            }
+            found?.ok_or(error)
+        })
+    });
+    portalmem::UnpinPortal(portal)?;
+    let found = found?;
+    // SAFETY: the plan is pinned until this portal releases it.
+    let stmts = unsafe { stmt_list::register(plancache::CachedPlanStmtList(found)) };
+    let (old_stmts, old_plan) = {
+        let mut p = portal.borrow_mut();
+        (std::mem::replace(&mut p.stmts, stmts), std::mem::replace(&mut p.cplan, found))
+    };
+    stmt_list::free(old_stmts);
+    if !old_plan.is_null() {
+        plancache::ReleaseCachedPlan(old_plan);
+    }
     portal_start(portal, params, eflags, snapshot, false).map(|_| ())
 }
 
@@ -563,9 +648,11 @@ fn portal_start(
                         gravity_entry_seams::start_bound::call(query_desc, myeflags)?
                     {
                         // The descriptor never acquired a running executor.
-                        // Release its snapshots under this owner and leave
+                        // Free it, its snapshot under this owner (the error
+                        // path's release leaves that to an abort), and leave
                         // the portal defined until its new plan is pinned.
-                        drop(qd_owner);
+                        qd_owner.disarm();
+                        FreeQueryDesc(query_desc);
                         snapmgr::PopActiveSnapshot()?;
                         retry = Some(alt);
                         return Ok(());
@@ -714,8 +801,21 @@ pub fn PortalRun<'mcx>(
     count: i64,
     is_top_level: bool,
     dest: &mut DestReceiver<'mcx>,
+    altdest: Option<&mut DestReceiver<'mcx>>,
+    qc: Option<&mut QueryCompletion>,
+) -> PgResult<bool> {
+    PortalRunFrom(portal, count, is_top_level, dest, altdest, qc, None)
+}
+
+/// `PortalRun`; `statement` as `PortalStartFrom`'s, for a write refused at its start.
+pub fn PortalRunFrom<'mcx>(
+    portal: &Portal<'static>,
+    count: i64,
+    is_top_level: bool,
+    dest: &mut DestReceiver<'mcx>,
     mut altdest: Option<&mut DestReceiver<'mcx>>,
     mut qc: Option<&mut QueryCompletion>,
+    statement: Option<StatementSource<'_>>,
 ) -> PgResult<bool> {
     if let Some(qc) = qc.as_deref_mut() {
         InitializeQueryCompletion(qc);
@@ -735,7 +835,7 @@ pub fn PortalRun<'mcx>(
             PORTAL_ONE_SELECT | PORTAL_ONE_RETURNING | PORTAL_ONE_MOD_WITH
             | PORTAL_UTIL_SELECT => {
                 if strategy != PORTAL_ONE_SELECT && portal.borrow().holdStore.is_null() {
-                    FillPortalStore(portal, is_top_level)?;
+                    FillPortalStore(portal, is_top_level, statement)?;
                 }
 
                 let nprocessed = PortalRunSelect(portal, true, count, dest)?;
@@ -760,6 +860,7 @@ pub fn PortalRun<'mcx>(
                     dest,
                     altdest.as_deref_mut(),
                     qc.as_deref_mut(),
+                    statement,
                 )?;
 
                 portalmem::MarkPortalDone(portal)?;
@@ -894,7 +995,7 @@ fn PortalRunSelect(
     Ok(nprocessed)
 }
 
-fn FillPortalStore(portal: &Portal<'static>, is_top_level: bool) -> PgResult<()> {
+fn FillPortalStore(portal: &Portal<'static>, is_top_level: bool, statement: Option<StatementSource<'_>>) -> PgResult<()> {
     let mut qc = QueryCompletion::default();
     InitializeQueryCompletion(&mut qc);
 
@@ -919,6 +1020,7 @@ fn FillPortalStore(portal: &Portal<'static>, is_top_level: bool) -> PgResult<()>
                 &mut treceiver,
                 Some(&mut none),
                 Some(&mut qc),
+                statement,
             )?;
         }
         PORTAL_UTIL_SELECT => {
@@ -1092,6 +1194,7 @@ fn PortalRunMulti<'mcx>(
     dest: &mut DestReceiver<'mcx>,
     mut altdest: Option<&mut DestReceiver<'mcx>>,
     mut qc: Option<&mut QueryCompletion>,
+    statement: Option<StatementSource<'_>>,
 ) -> PgResult<()> {
     let mut active_snapshot_set = false;
 
@@ -1160,7 +1263,7 @@ fn PortalRunMulti<'mcx>(
                 execmain_seams::note_cplan_for_query_desc::call(cplan);
             }
             with_source_text(portal, |source_text| {
-                ProcessQuery(pstmt, source_text, params, query_env, cplan, receiver, stmt_qc)
+                ProcessQuery(pstmt, source_text, params, query_env, cplan, receiver, stmt_qc, statement)
             })?;
 
             if guc_tables::backing::log_executor_stats() {
@@ -1243,7 +1346,7 @@ pub fn PortalRunFetch(
             PORTAL_ONE_SELECT => DoPortalRunFetch(portal, fdirection, count, dest),
             PORTAL_ONE_RETURNING | PORTAL_ONE_MOD_WITH | PORTAL_UTIL_SELECT => {
                 if portal.borrow().holdStore.is_null() {
-                    FillPortalStore(portal, false)?;
+                    FillPortalStore(portal, false, None)?;
                 }
                 DoPortalRunFetch(portal, fdirection, count, dest)
             }

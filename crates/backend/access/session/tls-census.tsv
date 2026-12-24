@@ -858,6 +858,7 @@ backend/tcop/pquery/tests/c8_portal_end_after_its_contexts.rs	QD_SNAPSHOT	non-se
 backend/tcop/pquery/tests/c8_portal_end_after_its_contexts.rs	USES	non-session
 backend/tcop/pquery/tests/c8_portal_memory_owner.rs	QD_SNAPSHOT	non-session
 backend/tcop/pquery/tests/c8_portal_memory_owner.rs	USES	non-session
+backend/tcop/pquery/tests/replan_without_source.rs	QD_SNAPSHOT	non-session
 backend/tcop/utility/src/returns.rs	CTX	non-session
 backend/test_regress/src/lib.rs	TCX	non-session
 backend/timezone/localtime/src/globals.rs	LOG_TIMEZONE	non-session

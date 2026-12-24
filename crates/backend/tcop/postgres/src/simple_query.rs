@@ -1,6 +1,5 @@
 // exec_simple_query + the pg_parse/analyze/rewrite/plan wrapper family
 // (postgres.c). Parser/rewriter/planner are seams (lanes in flight).
-use core::cell::Cell;
 
 use ::elog::ereport;
 use ::mcx::{Mcx, PgVec};
@@ -13,6 +12,7 @@ use ::types_nodes::parsenodes::Query;
 use ::types_nodes::plannodes::PlannedStmt;
 use ::types_nodes::rawnodes::RawStmt;
 use ::types_nodes::NodeTag;
+use ::scan_fgram::gucs::Reading;
 use ::types_portal::{
     CachedPlanHandle, ParamListHandle, QueryCompletion, QueryEnvHandle, CURSOR_OPT_PARALLEL_OK,
     FETCH_ALL,
@@ -681,27 +681,36 @@ fn replan_eligible(p: &PlannedStmt<'_>) -> bool {
         && gravity_entry_seams::simple_refused_at_admission::is_installed()
 }
 
-thread_local! {
-    /// `guc::store::plan_settings_generation` as the running statement of a simple Query message was analyzed.
-    static ANALYZED_UNDER: Cell<u64> = const { Cell::new(0) };
+/// A statement of the running simple Query message, to be analyzed once more. The analysis writes into the parse tree it
+/// was given (a WITH query's CTEs), so the message is parsed again, its literals read as at first.
+#[derive(Clone, Copy)]
+struct MessageStatement<'a> {
+    text: &'a str,
+    idx: usize,
+    reading: Reading,
+    /// `guc::store::plan_settings_generation` as the statement was analyzed.
+    analyzed_under: u64,
 }
 
-/// A refused write of a simple Query message as a plan source, for pquery to plan it again (`gravity_entry_seams`). 0 when
-/// a setting moved since its analysis: a function folded by the planner may set the role or search_path, and the text
-/// analyzed again would be another query.
-pub(crate) fn replan_source(text: &str, location: i32, len: i32) -> PgResult<u64> {
-    if ANALYZED_UNDER.get() != guc::store::plan_settings_generation() {
-        return Ok(0);
+impl MessageStatement<'_> {
+    fn parse<'mcx>(&self, mcx: Mcx<'mcx>) -> PgResult<RawStmt<'mcx>> {
+        let list = self.reading.again(|| pg_parse_query(mcx, self.text))?;
+        list.into_iter().nth(self.idx).ok_or_else(|| ereport(ERROR).errmsg_internal("a statement outside its message").into_error().into())
     }
-    let from = location.max(0) as usize;
-    let text = match len {
-        n if n > 0 => text.get(from..from + n as usize),
-        _ => text.get(from..),
-    };
-    let text = text.ok_or_else(|| ereport(ERROR).errmsg_internal("a statement outside its message").into_error())?;
-    let scratch = ::mcx::MemoryContext::new("replan parse");
-    let list = pg_parse_query(scratch.mcx(), text)?;
-    let raw = list.first().ok_or_else(|| ereport(ERROR).errmsg_internal("no statement to plan again").into_error())?;
+
+    /// The statement as a plan source, for pquery to plan it again (`pquery::StatementSource`). `None` when a setting
+    /// moved since its analysis: a function folded by the planner may set the role or search_path, and the statement
+    /// analyzed again would be another query. The caller has a snapshot active.
+    fn source(&self) -> PgResult<Option<plancache::CachedPlanSourceHandle>> {
+        if self.analyzed_under != guc::store::plan_settings_generation() {
+            return Ok(None);
+        }
+        let scratch = ::mcx::MemoryContext::new("replan parse");
+        message_source(&self.parse(scratch.mcx())?, self.text).map(Some)
+    }
+}
+
+fn message_source(raw: &RawStmt<'_>, text: &str) -> PgResult<plancache::CachedPlanSourceHandle> {
     let tag = utility_seams::create_command_tag::call(raw.stmt.expect("RawStmt has a stmt"));
     let source = plancache::CreateCachedPlan(Some(raw), text, tag)?;
     let filled = (|| {
@@ -711,7 +720,7 @@ pub(crate) fn replan_source(text: &str, location: i32, len: i32) -> PgResult<u64
         plancache::CompleteCachedPlan(source, queries, &[], CURSOR_OPT_PARALLEL_OK, false)
     })();
     match filled {
-        Ok(()) => Ok(source.0),
+        Ok(()) => Ok(source),
         Err(e) => {
             plancache::DropCachedPlan(source);
             Err(e)
@@ -724,8 +733,7 @@ pub(crate) fn replan_source(text: &str, location: i32, len: i32) -> PgResult<u64
 /// planner settings remains limited to a single aggregate row.
 fn replan_refused<'mcx>(
     mcx: Mcx<'mcx>,
-    query_string: &str,
-    idx: usize,
+    message: MessageStatement<'_>,
     receiver: &mut tcop_dest::DestReceiver<'_>,
     first: Box<types_error::PgError>,
 ) -> PgResult<Option<QueryCompletion>> {
@@ -742,9 +750,9 @@ fn replan_refused<'mcx>(
     let search = REPLAN_SETTINGS.iter().copied().filter(|&(defaults, opts)| defaults || opts != targeted.as_slice())
         .map(|(defaults, opts)| (defaults, opts, false));
     for (defaults, settings, known) in direct.into_iter().chain(search) {
-        let plan = match replan_under(mcx, query_string, idx, defaults, settings, known) {
+        let plan = match replan_under(mcx, message, defaults, settings, known) {
             Ok(Some(plan)) => plan,
-            // a statement the road does not take (its text no longer one read-only statement), or a planning error the first
+            // a statement the road does not take (no longer one read-only statement), or a planning error the first
             // plan did not meet: the first refusal is the statement's
             Ok(None) | Err(_) => break,
         };
@@ -775,19 +783,17 @@ fn replan_refused<'mcx>(
     Err(first)
 }
 
-/// Re-plan and retry: statement `idx` of `query_string` parsed, analyzed, rewritten and planned under `settings` (after
+/// Re-plan and retry: `message` parsed, analyzed, rewritten and planned under `settings` (after
 /// `REPLAN_DEFAULTS` back on when `defaults`); `None`
 /// when it is no longer one read-only SELECT that calls no VOLATILE function.
 fn replan_under<'mcx>(
     mcx: Mcx<'mcx>,
-    query_string: &str,
-    idx: usize,
+    message: MessageStatement<'_>,
     defaults: bool,
     settings: &[(&str, &str)],
     known: bool,
 ) -> PgResult<Option<PlannedStmt<'mcx>>> {
-    let raw = pg_parse_query(mcx, query_string)?;
-    let Some(parsetree) = raw.get(idx) else { return Ok(None) };
+    let parsetree = &message.parse(mcx)?;
     let snapshot_set = if analyze_seams::analyze_requires_snapshot::call(parsetree) {
         let snap = snapmgr::GetTransactionSnapshot()?;
         snapmgr::PushActiveSnapshot(&snap)?;
@@ -810,7 +816,7 @@ fn replan_under<'mcx>(
                 false,
             )?;
         }
-        let queries = pg_analyze_and_rewrite_fixedparams(mcx, parsetree, query_string, &[], QueryEnvHandle::NULL)?;
+        let queries = pg_analyze_and_rewrite_fixedparams(mcx, parsetree, message.text, &[], QueryEnvHandle::NULL)?;
         if queries.len() != 1 {
             return Ok(None);
         }
@@ -835,7 +841,7 @@ fn replan_under<'mcx>(
         let mut one = PgVec::new_in(mcx);
         one.try_reserve_exact(1).map_err(|_| mcx.oom(1))?;
         one.push(query);
-        let plans = pg_plan_queries(mcx, one, query_string, CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL)?;
+        let plans = pg_plan_queries(mcx, one, message.text, CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL)?;
         Ok(plans.into_iter().next())
     })();
     guc::AtEOXact_GUC(false, nest);
@@ -919,6 +925,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
     crate::extended_query::park_unnamed_stmt();
 
 
+    let reading = Reading::now();
     let kept = if log_parser_stats() { None } else { service_text::parsed(mcx, query_string)? };
     // every statement is a driver's own command, none of which reads a table
     let service = kept.is_some();
@@ -994,7 +1001,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
             (!is_last).then(|| mcx.context().new_child_wholesale("per-parsetree message context"));
         let smcx: Mcx<'_> = per_parsetree_context.as_ref().map_or(mcx, |c| c.mcx());
         let result = (|| -> PgResult<()> {
-            ANALYZED_UNDER.set(guc::store::plan_settings_generation());
+            let message = MessageStatement { text: query_string, idx, reading, analyzed_under: guc::store::plan_settings_generation() };
             let querytree_list = pg_analyze_and_rewrite_fixedparams(
                 smcx,
                 parsetree,
@@ -1044,11 +1051,11 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
                 }
                 let served = match gravity_entry_seams::simple::call(&plantree_list[0], &mut greceiver) {
                     Err(e) if replan && gravity_entry_seams::simple_refused_at_admission::call() => {
-                        replan_refused(smcx, query_string, idx, &mut greceiver, e)
+                        replan_refused(smcx, message, &mut greceiver, e)
                     }
-                    // the portal's start refuses it again and plans it anew (pquery `replanned`)
+                    // the portal's start refuses it again and plans it anew (pquery `start_other_plan`, `run_replanned`)
                     Err(_)
-                        if plancache::replannable_write(&plantree_list[0])
+                        if plancache::replannable(&plantree_list[0])
                             && gravity_entry_seams::simple_refused_at_admission::is_installed()
                             && gravity_entry_seams::simple_refused_at_admission::call() =>
                     {
@@ -1095,7 +1102,8 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
                 )
             };
 
-            pquery::PortalStart(&portal, ParamListHandle::NULL, 0, None)?;
+            let statement = || message.source();
+            pquery::PortalStartFrom(&portal, ParamListHandle::NULL, 0, None, Some(&statement))?;
             crate::stmt_trace::probe("q.portalstart");
 
             /* Output format: text unless FETCH from a binary cursor. */
@@ -1133,13 +1141,14 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
             );
 
             let mut qc = QueryCompletion::default();
-            let _ = pquery::PortalRun(
+            let _ = pquery::PortalRunFrom(
                 &portal,
                 FETCH_ALL,
                 true, /* always top level */
                 &mut receiver,
                 None, /* altdest aliases dest, as in C */
                 Some(&mut qc),
+                Some(&statement),
             )?;
 
             crate::stmt_trace::probe("q.run");

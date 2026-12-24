@@ -9,7 +9,7 @@ use ::types_error::{
     ERRCODE_UNDEFINED_CURSOR, ERROR,
 };
 use ::types_nodes::nodes_enums::CmdType;
-use ::types_nodes::parsenodes::{DeclareCursorStmt, FetchStmt};
+use ::types_nodes::parsenodes::{DeclareCursorStmt, FetchStmt, Query};
 use ::types_nodes::plannodes::PlannedStmt;
 use ::types_dest::CommandDest;
 use ::types_portal::{
@@ -75,6 +75,7 @@ pub fn PerformCursorOpen(
         queryjumble::JumbleQueryDiscard(smcx, &mut query)?;
     }
 
+    let query_id = query.queryId;
     let rewritten = rewrite_handler_seams::query_rewrite::call(smcx, query)?;
     if rewritten.len() != 1 {
         return Err(non_select_in_declare());
@@ -154,11 +155,37 @@ pub fn PerformCursorOpen(
         }
     }
 
-    pquery::PortalStart(&portal, params, 0, Some(snapmgr::GetActiveSnapshot()))?;
+    let statement = || cursor_source(src_query, query_id, source_text, cstmt.options, params).map(Some);
+    pquery::PortalStartFrom(&portal, params, 0, Some(snapmgr::GetActiveSnapshot()), Some(&statement))?;
 
     debug_assert_eq!(portal.borrow().strategy, PORTAL_ONE_SELECT);
 
     Ok(())
+}
+
+/// The cursor's own query, as DECLARE analyzed it, as a plan source (`pquery::PortalStartFrom`). The source text is the
+/// whole message, which may hold other statements.
+#[cold]
+fn cursor_source(query: &Query<'_>, query_id: i64, text: &str, options: i32, params: ParamListHandle) -> PgResult<plancache::CachedPlanSourceHandle> {
+    let types: Vec<_> = match params.is_null() {
+        true => Vec::new(),
+        false => types_portal::params::with(params, |p| p.iter().map(|p| p.ptype).collect()),
+    };
+    let source = plancache::CreateCachedPlanForQuery(query, text, CMDTAG_SELECT)?;
+    let filled = (|| {
+        let qmcx = plancache::SourceQueryMcx(source);
+        let mut query = copyfuncs::copy_query(qmcx, query)?;
+        query.queryId = query_id;
+        let queries = rewrite_handler_seams::query_rewrite::call(qmcx, query)?;
+        plancache::CompleteCachedPlan(source, queries, &types, options, false)
+    })();
+    match filled {
+        Ok(()) => Ok(source),
+        Err(e) => {
+            plancache::DropCachedPlan(source);
+            Err(e)
+        }
+    }
 }
 
 pub fn PerformPortalFetch(

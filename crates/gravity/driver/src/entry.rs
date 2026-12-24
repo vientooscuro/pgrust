@@ -18,6 +18,8 @@ pub use raw::current_or;
 pub(crate) mod post;
 pub use post::{turn as post_turn, POST_TURN};
 pub mod record;
+mod lock_limit;
+pub use lock_limit::LimitCount;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecState {
@@ -1737,6 +1739,7 @@ impl Entry {
         });
         // D655: a stop past producers (a write or lock over a join) reruns them first on this node, every site substituted
         let stopped = core::mem::take(&mut self.recheck_pipeline);
+        lock_limit::pass_offset(&node, stopped, true);
         let (mut node, called) = match program.pipelines[..stopped].iter().any(|p| p.produces().is_some()) {
             false => {
                 // mergecmd 9 (COPYROW): a COPY mark's scan in the stopped pipeline itself (a MERGE nest's VALUES outer, a
@@ -1748,6 +1751,7 @@ impl Entry {
             }
             true => self.rerun(key, node, &mut b, stopped, rerun, out_cap),
         };
+        lock_limit::pass_offset(&node, stopped, false);
         node.for_each_host(|h| {
             if let crate::node::HostRef::Locker(l) = h {
                 l.epq(false);
