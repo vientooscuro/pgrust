@@ -986,11 +986,12 @@ impl<'p> Reach<'p, '_> {
                 }
                 // D2212 (Hibernate's jsonb_mergepatch): a recursive union whose seed reads this union whole before its first
                 // row, under a reader that surely pulls it once: read whole there, so its seed needs no pull (E-1 below)
-                let sure = at.early && !at.stop && !at.window && !at.probe && !at.none && !(self.partial && at.top);
-                // A positive top-level limit still requests the first row. A
-                // regular sort or blocking aggregate inside the CTE must
+                let pulled = !at.stop && !at.window && !at.probe && !at.none;
+                let sure = at.early && pulled && !(self.partial && at.top);
+                // A positive top-level limit, or a cursor's FETCH, still requests the
+                // first row. A regular sort or blocking aggregate inside the CTE must
                 // consume its input before it can hand that row to the scan.
-                if !dml && sure && at.top && self.pulls_reader(p.plan_node_id) && self.first_pull_whole(Some(root)) {
+                if !dml && pulled && at.top && (at.early || self.partial) && self.pulls_reader(p.plan_node_id) && self.first_pull_whole(Some(root)) {
                     return self.enter(id, At { whole: true, ..at });
                 }
                 if let Some(outer) = root.as_recursive_union().filter(|_| !dml && sure && !at.whole) {
