@@ -717,7 +717,7 @@ impl Node {
     #[doc(hidden)]
     pub fn out_block(&self) -> core::ops::Range<usize> {
         let cells = self.program.layout.out_rows as usize * self.program.layout.out_natts as usize;
-        let at = self.arena.handle().offset_of(self.inner.out.values.ptr() as *const u8);
+        let at = self.arena.handle().offset_of(gravity_abi::PtrWord::ptr(self.inner.out.values) as *const u8);
         at..at + image::round8(cells * 8) + image::round8(cells) + image::round8(self.program.out_region as usize)
     }
 
