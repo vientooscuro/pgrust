@@ -90,14 +90,18 @@ impl Cursor {
 /// # Safety
 /// `ctx` is bound, and nothing writes that source while the result is live.
 pub unsafe fn site_source<'a>(ctx: *mut gravity_abi::Ctx, site: usize) -> Option<&'a (dyn Source + 'static)> {
-    crate::hostimpl::inner_of(ctx).sources.get(site)?.as_deref()
+    let n = crate::hostimpl::inner_of(ctx);
+    crate::slots::unread_asked(site, n.sources.get(site)?.is_none(), &n.descs);
+    n.sources.get(site)?.as_deref()
 }
 
 /// `site_source` for the table open's offer (`entry_runs_offer`), on the claim's own thread.
 /// # Safety
 /// `ctx` is the bound ctx of the running claim, and no other reference to that source is live while the result is.
 pub unsafe fn site_source_mut<'a>(ctx: *mut gravity_abi::Ctx, site: usize) -> Option<&'a mut (dyn Source + 'static)> {
-    crate::hostimpl::inner_of(ctx).sources.get_mut(site)?.as_deref_mut()
+    let n = crate::hostimpl::inner_of(ctx);
+    crate::slots::unread_asked(site, n.sources.get(site)?.is_none(), &n.descs);
+    n.sources.get_mut(site)?.as_deref_mut()
 }
 
 /// A stack `Site` for the row protocol's default `next()`: only `lanes` is set.

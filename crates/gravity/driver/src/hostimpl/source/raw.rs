@@ -82,11 +82,17 @@ gravity_abi::host! {
 }
 
 gravity_abi::host! {
-    /// A worker's read of a site its slot was built without: a debug build stops the test there.
+    /// A worker's read of a site its slot was built without: the statement's error, named by its site under
+    /// `slots::unread_named`.
     /// # Safety — `s` is a bound site.
     pub unsafe fn unread_next(s: *mut Site) -> i64 {
-        debug_assert!(false, "a worker read a site its slot leaves out (slots.rs `unread_sites`)");
-        trap_next(s)
+        if !crate::slots::unread_named() {
+            return trap_next(s);
+        }
+        let n = inner((*s).env.ptr());
+        let i = (0..n.descs.len()).find(|&i| gravity_abi::ctx::site_ptr(n.ctx, i) == s).unwrap_or(usize::MAX);
+        let e = crate::slots::unread_error(i, &n.descs);
+        fail(n, e)
     }
 }
 

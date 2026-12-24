@@ -22,11 +22,11 @@ const CLAIMED: u16 = 2;
 
 /// A parallel arm over range site 0 (binds at claim) and a serial arm over index site 1 (does not); `nested`: index site 1
 /// is instead a nest's inner in its leader form, which no pipeline drives.
-fn program(nested: bool) -> Program {
+fn program(nested: bool, code: unsafe extern "C-unwind" fn(*mut gravity_abi::Ctx) -> i64) -> Program {
     let st = gravity_program::Arena::new(1 << 14);
     let a = st.handle();
     let sites = [SiteDesc::range_source(a, 2001, &[1, 2]), SiteDesc::index_source(a, 1008, 1108, &[1, 2, 3], &[0, 1, 2], &[3, 4, 5])];
-    let pipes = [(Pipeline::eligible(0, End::Sink, 1000), gravity_program::Code::hand(k_range_rows)), (Pipeline::serial(if nested { -1 } else { 1 }, End::Sink, Reason::Host), gravity_program::Code::hand(k_range_rows_1))];
+    let pipes = [(Pipeline::eligible(0, End::Sink, 1000), gravity_program::Code::hand(code)), (Pipeline::serial(if nested { -1 } else { 1 }, End::Sink, Reason::Host), gravity_program::Code::hand(k_range_rows_1))];
     let layout = gravity_program::Layout { nsites: 2, out_natts: 2, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 };
     let cols: [gravity_program::OutCol; 2] = core::array::from_fn(|i| gravity_program::OutCol::new(["c0", "c1"][i], 20, -1, 8, true));
     Program::with_pipelines(layout, &sites, &cols, WritePlan::SELECT, pipes)
@@ -49,7 +49,7 @@ fn binds_at_the_open(nested: bool) {
     let table = RangeTable::new(24, 10);
     table.at_claim.store(true, Ordering::Relaxed);
     let (mut derive, stats) = FakeDerive::ranges(table.clone()).with_stats();
-    let program = Arc::new(program(nested));
+    let program = Arc::new(program(nested, k_range_rows));
     let mut entry = Entry::new(2);
     let flag = AtomicU8::new(0);
     for skip in [false, true] {
@@ -73,4 +73,29 @@ fn binds_at_the_open(nested: bool) {
         entry.end(exec, true);
     }
     gravity_driver::slots::set_serial_skip(true);
+}
+
+/// A kernel over site 0 that reads site 1: what no lowering makes.
+unsafe extern "C-unwind" fn k_reads_site_1(ctx: *mut gravity_abi::Ctx) -> i64 {
+    gravity_abi::site::next_row(gravity_abi::ctx::site_ptr(ctx, 1), 2)
+}
+
+/// `PGRUST_GRAVITY_UNREAD_CHECK` (a debug build's default): a worker's read of a site its slot leaves out is the statement's
+/// error and names the site.
+#[test]
+fn a_read_of_a_site_left_out_is_an_error_naming_it() {
+    let _one = pgsync::lock(&SWITCH);
+    std::env::set_var("PGRUST_GRAVITY_UNREAD_CHECK", "1");
+    gravity_driver::slots::set_serial_skip(true);
+    let table = RangeTable::new(24, 10);
+    let mut derive = FakeDerive::ranges(table);
+    let program = Arc::new(program(true, k_reads_site_1));
+    let (mut entry, mut sink, flag) = (Entry::new(2), LegSink::new(), AtomicU8::new(0));
+    let mut b = binding(&[0], &NULLS, &mut sink, &flag);
+    let mut exec = entry.start(None, &program, &mut derive, &mut b, lease(gravity_driver::Grant::of(8 << 20))).unwrap();
+    let open = entry.open_section(&mut exec, &b, &mut derive, 0, WIDTH).unwrap();
+    let e = open.run_claim(0, MorselRange::new(0, 6)).expect_err("the slot holds no source of site 1");
+    assert!(format!("{e:?}").contains("read site 1 (relation 1008, index 1108)"), "{e:?}");
+    let _ = entry.close_section(open, &mut b, &NoMerge, false);
+    entry.end(exec, false);
 }

@@ -176,6 +176,27 @@ pub(crate) fn serial_sites(pipelines: &[gravity_program::Pipeline]) -> u64 {
     driven & !parallel
 }
 
+/// Whether a worker's read of a site its slot leaves out is logged and raised with the site's number: in a debug build, and
+/// under `PGRUST_GRAVITY_UNREAD_CHECK` (a release server's check of `unread_sites`; asked on the failing path alone).
+pub(crate) fn unread_named() -> bool {
+    cfg!(debug_assertions) || crate::env::set("PGRUST_GRAVITY_UNREAD_CHECK")
+}
+
+pub(crate) fn unread_error(site: usize, descs: &[gravity_program::SiteDesc]) -> crate::Error {
+    let (relation, index) = descs.get(site).map_or((0, 0), |d| (d.relation, d.index));
+    let m = format!("gravity: a worker read site {site} (relation {relation}, index {index}), which its slot leaves out"); // alloc: Cold
+    eprintln!("{m}"); // the statement may run again on the leader and hide the error
+    crate::Error::host(m)
+}
+
+/// `site_source`'s ask for a site: one left out of the slot is logged as a read is.
+pub(crate) fn unread_asked(site: usize, absent: bool, descs: &[gravity_program::SiteDesc]) {
+    if absent && unread_named() && descs.get(site).is_some_and(|d| d.is_source()) {
+        let e = unread_error(site, descs);
+        debug_assert!(false, "{e:?}");
+    }
+}
+
 /// The sites below 64 whose source no worker slot of `program` holds (`Skip`), from the program alone; any other keeps its
 /// source. A site is one of them when no parallel pipeline drives it and
 /// - it is an index site in its leader form: a worker's site of one traps already (bind/raw.rs), as a worker reads an index
