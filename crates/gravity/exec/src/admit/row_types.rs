@@ -14,10 +14,12 @@ use types_nodes::list::{IntList, NodeList};
 use types_nodes::nodes_enums::CmdType;
 use types_nodes::parsenodes::{RTEKind, RangeTblEntry};
 use types_nodes::plannodes::ModifyTable;
-use types_nodes::primnodes::TargetEntry;
+use types_nodes::primnodes::{TargetEntry, Var, INDEX_VAR};
+use types_rel::Relation;
 use types_tuple::TupleDescData;
 
 use super::{Mcx, NoLock, Node, PlannedStmt};
+use crate::inputs::knobs::tier0::plan_nodes;
 
 /// The function PostgreSQL names in the first of the errors, on each of them here (`raised`).
 const ROUTINE: &str = "CheckVarSlotCompatibility";
@@ -32,23 +34,67 @@ pub(crate) fn raised(e: &PgError) -> bool {
 }
 
 fn checked(pstmt: &PlannedStmt<'_>, nodes: &[Node<'_>], mcx: Mcx<'_>) -> PgResult<()> {
-    let mut open: Option<(Oid, _)> = None;
+    let mut tables = Tables { pstmt, mcx, open: None };
     // bounded("other: the plan's own expression nodes, walked once a lowering")
-    for v in nodes.iter().filter_map(|n| n.as_var()).filter(|v| v.varno > 0 && v.varattno > 0 && v.varlevelsup == 0) {
-        let Some(rte) = relation(pstmt, v.varno as u32) else { continue };
-        if open.as_ref().is_none_or(|o| o.0 != rte.relid) {
-            if let Some((_, rel)) = open.replace((rte.relid, table::table_open(mcx, rte.relid, NoLock)?)) {
-                rel.close(NoLock)?;
+    for v in nodes.iter().filter_map(|n| n.as_var()).filter(|v| v.varlevelsup == 0) {
+        tables.column(v.varno, v.varattno, v.vartype)?;
+    }
+    // the keys an index is searched by: PostgreSQL compares them unchecked
+    let mut plans = Vec::new(); // alloc: Cold
+    pstmt.subplans.iter().flatten().chain(pstmt.planTree).for_each(|root| plan_nodes(root, &mut plans));
+    for (_, n) in &plans {
+        if let Some(keys) = n.as_index_scan().map(|s| &s.indexqualorig).or_else(|| n.as_bitmap_index_scan().map(|s| &s.indexqualorig)) {
+            each_var(keys, &mut |v| tables.column(v.varno, v.varattno, v.vartype))?;
+        } else if let Some(s) = n.as_index_only_scan() {
+            // its columns are the index's, each a table's column or an expression over them
+            let p = &s.scan.plan;
+            for list in [&p.targetlist, &p.qual, &s.indexqual, &s.recheckqual, &s.indexorderby] {
+                each_var(list, &mut |v| {
+                    let at = v.varattno as usize;
+                    let of = (v.varno == INDEX_VAR && v.varattno > 0 && at <= s.indextlist.len()).then(|| s.indextlist.nth(at - 1).as_target_entry()).flatten();
+                    match of.map(|te| (te.expr, te.expr.as_var())) {
+                        Some((_, Some(col))) => tables.column(col.varno, col.varattno, v.vartype),
+                        Some((e, None)) if expr_type(e) != v.vartype => Err(column_type_mismatch(expr_type(e), at, v.vartype)),
+                        _ => Ok(()),
+                    }
+                })?;
             }
         }
-        if let Some((_, rel)) = &open {
-            check_column(v.varattno, v.vartype, &rel.rd_att)?;
+    }
+    drop(tables);
+    pstmt.planTree.into_iter().chain(pstmt.subplans.iter().flatten()).filter_map(|n| n.as_modify_table()).try_for_each(|m| written(pstmt, m, mcx))
+}
+
+/// The tables a plan names, the last one asked about open.
+struct Tables<'a, 'p, 'm> {
+    pstmt: &'a PlannedStmt<'p>,
+    mcx: Mcx<'m>,
+    open: Option<(Oid, Relation<'m>)>,
+}
+
+impl Tables<'_, '_, '_> {
+    /// Column `attno` of range table entry `varno`, when that is a table, is of type `typ`.
+    fn column(&mut self, varno: i32, attno: i16, typ: Oid) -> PgResult<()> {
+        let Some(rte) = u32::try_from(varno).ok().filter(|_| attno > 0).and_then(|rti| relation(self.pstmt, rti)) else { return Ok(()) };
+        if self.open.as_ref().is_none_or(|o| o.0 != rte.relid) {
+            self.open = Some((rte.relid, table::table_open(self.mcx, rte.relid, NoLock)?));
         }
+        self.open.as_ref().map_or(Ok(()), |(_, rel)| check_column(attno, typ, &rel.rd_att))
     }
-    if let Some((_, rel)) = open {
-        rel.close(NoLock)?;
+}
+
+/// `f` over the columns `list`'s expressions read, to its first error.
+fn each_var<'p>(list: &NodeList<'p>, f: &mut dyn FnMut(&Var<'p>) -> PgResult<()>) -> PgResult<()> {
+    let mut found = Ok(());
+    for e in list.iter() {
+        gravity_decompose::expr::walk(e.as_target_entry().map_or(e, |t| t.expr), &mut |x| {
+            if let (Ok(()), Some(v)) = (&found, x.as_var().filter(|v| v.varlevelsup == 0)) {
+                found = f(v);
+            }
+            found.is_ok()
+        });
     }
-    pstmt.subplans.iter().flatten().chain(pstmt.planTree).filter_map(|n| n.as_modify_table()).try_for_each(|m| written(pstmt, m, mcx))
+    found
 }
 
 fn relation<'p>(pstmt: &PlannedStmt<'p>, rti: u32) -> Option<&'p RangeTblEntry<'p>> {
