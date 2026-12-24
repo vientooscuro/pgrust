@@ -48,6 +48,9 @@ pub trait Derive {
     fn derive_worker_source(&mut self, desc: &SiteDesc, a: ArenaRef) -> SourceBox {
         self.derive_source(desc, a)
     }
+    /// Site `desc` keeps no source in a worker's image (`slots::unread_sites`): a deriver that counts sites in program order
+    /// steps over it.
+    fn skip_source(&mut self, _desc: &SiteDesc) {}
     fn writer_size_hint(&self) -> usize;
     fn derive_writer(&mut self, plan: &WritePlan, a: ArenaRef) -> ArenaBox<dyn Writer>;
     /// D1687: the writer of a write plan beside the program's `write` (a writing CTE's); by default `derive_writer`'s.

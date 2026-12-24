@@ -82,6 +82,29 @@ gravity_abi::host! {
 }
 
 gravity_abi::host! {
+    /// A worker's read of a site its slot was built without: a debug build stops the test there.
+    /// # Safety — `s` is a bound site.
+    pub unsafe fn unread_next(s: *mut Site) -> i64 {
+        debug_assert!(false, "a worker read a site its slot leaves out (slots.rs `unread_sites`)");
+        trap_next(s)
+    }
+}
+
+gravity_abi::host! {
+    /// # Safety — As `unread_next`.
+    pub unsafe fn unread_lane(s: *mut Site, _k: u32) -> i64 {
+        unread_next(s)
+    }
+}
+
+gravity_abi::host! {
+    /// # Safety — As `unread_next`.
+    pub unsafe fn unread_dict(s: *mut Site, _part: u32, _lane: u32, _code: u32, _out: *mut u64) -> i64 {
+        unread_next(s)
+    }
+}
+
+gravity_abi::host! {
     /// # Safety — `s` is a bound site.
     pub unsafe fn trap_next(s: *mut Site) -> i64 {
         fail(inner((*s).env.ptr()), Error::Unsupported(UNSUPPORTED_ON_WORKER));
