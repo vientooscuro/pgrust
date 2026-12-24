@@ -1239,7 +1239,8 @@ pub fn exec_bind_message<'mcx>(
                 gravity_entry_seams::BindOutcome::Bound(served) => served,
                 gravity_entry_seams::BindOutcome::Alternative { strategy, error } => match plancache::CachedPlanStmtList(cplan) {
                     [s] if plancache::plain_read(s) => bind_alternative(&portal, psrc, params, strategy, error, false)?,
-                    // the portal's run refuses it again and plans it anew (pquery `replanned`)
+                    // the portal refuses it again and plans it anew: a lock at its start, a write at its run (pquery
+                    // `start_other_plan`, `run_replanned`)
                     [s] if plancache::replannable(s) => false,
                     _ => return Err(error),
                 },

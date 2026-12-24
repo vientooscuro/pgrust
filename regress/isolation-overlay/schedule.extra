@@ -468,3 +468,4 @@ test: index-insert-error-dead-items
 test: lockrows-limit-over-join
 test: lockrows-merge-recheck
 test: lockrows-replan-roads
+test: lockrows-replan-source

@@ -50,6 +50,38 @@ pub mod gucs {
     pub fn set_standard_conforming_strings(v: bool) {
         STANDARD_CONFORMING_STRINGS.set(v);
     }
+
+    /// How the scanner reads string literals now, for a text to be parsed again as it was after a SET moved it.
+    #[derive(Clone, Copy)]
+    pub struct Reading {
+        backslash_quote: i32,
+        standard_conforming_strings: bool,
+    }
+
+    impl Reading {
+        pub fn now() -> Reading {
+            Reading { backslash_quote: backslash_quote(), standard_conforming_strings: standard_conforming_strings() }
+        }
+
+        /// `parse` under this reading, the session's put back after it; no warning of the first parse is raised again.
+        pub fn again<R>(self, parse: impl FnOnce() -> R) -> R {
+            struct Back(Reading, bool);
+            impl Drop for Back {
+                fn drop(&mut self) {
+                    self.0.set(self.1);
+                }
+            }
+            let _back = Back(Reading::now(), escape_string_warning());
+            self.set(false);
+            parse()
+        }
+
+        fn set(self, warn: bool) {
+            set_backslash_quote(self.backslash_quote);
+            set_standard_conforming_strings(self.standard_conforming_strings);
+            set_escape_string_warning(warn);
+        }
+    }
 }
 
 pub fn init_seams() {
