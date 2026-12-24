@@ -41,11 +41,11 @@ struct Queue {
     on: Option<bool>,
     /// The thread is running (spawned at the first hand-off).
     thread: bool,
-    /// The thread is giving back a batch it took off `jobs`.
-    busy: bool,
+    /// Who gives back a batch taken off `jobs` now: the thread, a waiter in its place (`await_idle`), both for a while.
+    busy: usize,
 }
 
-static QUEUE: Mutex<Queue> = Mutex::new(Queue { jobs: Vec::new(), on: None, thread: false, busy: false }); // alloc: Cold
+static QUEUE: Mutex<Queue> = Mutex::new(Queue { jobs: Vec::new(), on: None, thread: false, busy: 0 }); // alloc: Cold
 static WAKE: Condvar = Condvar::new();
 static IDLE: Condvar = Condvar::new();
 
@@ -208,58 +208,58 @@ fn reap(j: Job) {
     REAPED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The jobs off the queue, held by whoever gives them back. A panic on the way (one job's: its reservation and its pool
-/// bytes stay taken) leaves the rest to the queue, nobody busy and, on the reaper's thread, no thread: the next hand-off
-/// starts another, and until then a waiter does the work (`await_idle`).
+/// The jobs off the queue, held by whoever gives them back, one of `busy` from `take` to `done`. A panic on the way (one
+/// job's: its reservation and its pool bytes stay taken) leaves the rest to the queue and its own count, and on the
+/// reaper's thread no thread: the next hand-off starts another, and until then a waiter does the work (`await_idle`).
 struct Duty {
     batch: Vec<Job>,
+    on: bool,
     thread: bool,
 }
 
 impl Duty {
+    fn take(&mut self, q: &mut Queue) {
+        core::mem::swap(&mut q.jobs, &mut self.batch);
+        q.busy += 1;
+        self.on = true;
+    }
+
     fn run(&mut self) {
         while let Some(j) = self.batch.pop() {
             reap(j);
         }
+    }
+
+    fn done(&mut self, q: &mut Queue) {
+        q.jobs.append(&mut self.batch);
+        q.busy -= usize::from(core::mem::take(&mut self.on));
+        IDLE.notify_all();
     }
 }
 
 impl Drop for Duty {
     fn drop(&mut self) {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        q.jobs.append(&mut self.batch);
-        q.busy = held_busy();
+        self.done(&mut q);
         if self.thread {
             q.thread = false;
             eprintln!("WARNING:  gravity: the reaper thread ended, {} reservations left to its waiters", q.jobs.len()); // alloc: Cold
         }
-        drop(q);
-        IDLE.notify_all();
     }
-}
-
-/// Whether a test holds the queue busy (`hold_busy`): its hold outlasts the batches other tests hand over.
-fn held_busy() -> bool {
-    #[cfg(test)]
-    return HOLD.load(Ordering::Acquire);
-    #[cfg(not(test))]
-    false
 }
 
 /// The thread: each batch of handed reservations given back.
 fn reaper() {
-    let mut duty = Duty { batch: Vec::with_capacity(QUEUE_MAX), thread: true }; // alloc: Cold
+    let mut duty = Duty { batch: Vec::with_capacity(QUEUE_MAX), on: false, thread: true }; // alloc: Cold
     loop {
         {
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            q.busy = held_busy();
-            IDLE.notify_all();
+            duty.done(&mut q);
             // bounded("other: the service thread's sleep between hand-offs, which nobody waits for: a hand-off wakes it")
             while q.jobs.is_empty() {
                 q = WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
             }
-            q.busy = true;
-            core::mem::swap(&mut q.jobs, &mut duty.batch);
+            duty.take(&mut q);
         }
         duty.run();
     }
@@ -273,10 +273,10 @@ fn await_idle(mut stop: impl FnMut() -> bool) {
     let t0 = credit_ms();
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     // bounded("other: each turn ends the wait, empties the queue here, or sleeps 2 ms of at most `reap_wait_ms`")
-    while q.busy || !q.jobs.is_empty() {
-        if !q.thread && !q.busy {
-            q.busy = true;
-            let mut duty = Duty { batch: core::mem::take(&mut q.jobs), thread: false };
+    while q.busy != 0 || !q.jobs.is_empty() {
+        if !q.thread && !q.jobs.is_empty() {
+            let mut duty = Duty { batch: Vec::new(), on: false, thread: false };
+            duty.take(&mut q);
             drop(q);
             duty.run();
             drop(duty);
@@ -381,7 +381,7 @@ static HOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::ne
 #[cfg(test)]
 impl Drop for Busy {
     fn drop(&mut self) {
-        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).busy -= 1;
         IDLE.notify_all();
         HOLD.store(false, Ordering::Release);
     }
@@ -392,7 +392,7 @@ pub(crate) fn hold_busy() -> Busy {
     while HOLD.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
         std::thread::sleep(core::time::Duration::from_millis(5));
     }
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).busy = true;
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).busy += 1;
     Busy
 }
 
@@ -427,6 +427,30 @@ mod tests {
             let _ = writeln!(std::io::stderr(), "a_dead_reaper_leaves_its_batch_to_the_waiter: {e}");
             std::process::exit(101);
         }
+    }
+
+    /// A waiter gives back what a dead thread left while a new thread does the next hand-off: the queue is not idle before
+    /// both are done.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_threads_batch_does_not_end_a_waiters() {
+        let mut waiter = Duty { batch: Vec::new(), on: false, thread: false };
+        waiter.take(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
+        let reaped = REAPED.load(Ordering::Relaxed);
+        drop(crate::mem::region::reserved_region(REAP_MIN, 90 << 20, None, None, true).expect("a reservation"));
+        let t0 = credit_ms();
+        while REAPED.load(Ordering::Relaxed) == reaped && credit_ms() < t0 + 10_000 {
+            std::thread::sleep(core::time::Duration::from_millis(1));
+        }
+        assert!(REAPED.load(Ordering::Relaxed) > reaped, "the thread did its batch");
+        let mut asked = 0;
+        await_idle(|| {
+            asked += 1;
+            asked > 20
+        });
+        assert!(asked > 20, "idle while the waiter still works, after {asked} looks");
+        waiter.run();
+        drop(waiter);
     }
 
     /// D4404 (i): a handed reservation's credit counts as landing for `cancel_landing_ms` after its hand-off and no
