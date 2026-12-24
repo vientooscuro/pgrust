@@ -1026,6 +1026,18 @@ fn lookup_proof_cache<'mcx>(
 
     if let Some(e) = existing {
         if if refute_it { e.have_refute } else { e.have_implic } {
+            // The rows the proof rests on, read again for whoever records the planning.
+            let (test_op, same_subexprs) = if refute_it {
+                (e.refute_test_op, e.same_subexprs_refutes)
+            } else {
+                (e.implic_test_op, e.same_subexprs_implies)
+            };
+            if test_op != InvalidOid {
+                lsyscache::op_volatile(test_op)?;
+            }
+            if same_subexprs {
+                lsyscache::op_volatile(clause_op)?;
+            }
             return Ok(e);
         }
     }

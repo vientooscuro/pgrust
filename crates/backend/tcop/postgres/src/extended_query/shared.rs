@@ -99,7 +99,9 @@ pub(super) fn track(
         t.push(entry);
         old
     });
-    drop(displaced);
+    if let Some(displaced) = displaced {
+        plancache::StopCachedPlanReads(displaced.source);
+    }
 }
 
 /// Before a Bind takes the source's bound plan: copy in the plan another
@@ -193,6 +195,7 @@ pub(super) fn after_execute(source: CachedPlanSourceHandle, plan: CachedPlanHand
     });
     let Some((plan_due, source_due, probe, declared)) = pending else { return };
     if !transaction_shares() {
+        plancache::DropCachedPlanReads(source);
         return;
     }
     let offer = Offer { source, plan, plan_due, source_due, probe, declared, args: kept_args(source) };
