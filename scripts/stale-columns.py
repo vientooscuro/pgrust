@@ -1,0 +1,93 @@
+"""A stored expression over a column whose catalog row says another type now, or that it is dropped: an error, never an answer or a crash.
+
+The plan of a view reads the column as the view was made for. PostgreSQL finds it at the first row (CheckVarSlotCompatibility):
+42804 for another type, 42703 for a dropped column, XX000 where its planner gives up. A join that passes the column on unread
+crashes PostgreSQL 19 itself.
+Edits pg_attribute of its own table. Connects by the PG* environment as a superuser; `python3 stale-columns.py [part of a case]`.
+"""
+import sys
+import time
+
+import psycopg
+from psycopg import pq
+
+SETUP = """
+drop table if exists sc_t cascade; drop table if exists sc_j, sc_into;
+create table sc_t(id int primary key, n numeric, v text, k int8, m int);
+insert into sc_t select g, g / 2.0, 'v' || g, g, g from generate_series(1, 200) g;
+create index on sc_t(m); create table sc_j(id int); insert into sc_j select generate_series(1, 50);
+create table sc_into(n numeric, v text, k int8, m int); analyze sc_t; analyze sc_j;
+create view sc_w as select id, n, v, k, m from sc_t;
+"""
+INT4 = "atttypid = 23, attlen = 4, attbyval = true, attalign = 'i', attstorage = 'p'"
+INT8 = "atttypid = 20, attlen = 8, attbyval = true, attalign = 'd', attstorage = 'p'"
+TEXT = "atttypid = 25, attlen = -1, attbyval = false, attalign = 'i', attstorage = 'x'"
+CHANGES = {
+    "numeric to int": ("n", INT4), "text to int": ("v", INT4), "bigint to text": ("k", TEXT), "int to bigint": ("m", INT8),
+    "int to text": ("m", TEXT), "dropped": ("n", "attisdropped = true, atttypid = 0"), "nothing": ("n", "attstattarget = null"),
+}
+QUERIES = {
+    "all rows": "select * from sc_w",
+    "one row": "select * from sc_w where id = 7",
+    "one column of a row": "select {c} from sc_w where id = 7",
+    "a few rows": "select {c} from sc_w where id between 5 and 9 order by id",
+    "a condition": "select id from sc_w where {c}::text <> 'x'",
+    "an aggregate": "select max({c}), count({c}) from sc_w",
+    "a join": "select w.* from sc_w w join sc_j using (id)",
+    "a join row by row": "select w.{c} from sc_j j, lateral (select * from sc_w w where w.id = j.id limit 1) w",
+    "a sort": "select * from sc_w order by {c} limit 3",
+    "groups": "select {c}, count(*) from sc_w group by 1",
+    "distinct rows": "select distinct {c} from sc_w",
+    "a window": "select {c}, row_number() over (partition by {c}) from sc_w",
+    "a subquery": "select id, (select w.{c} from sc_w w where w.id = j.id) from sc_j j",
+    "an insert": "insert into sc_into({c}) select {c} from sc_w",
+    "an update": "update sc_w set {c} = {c} where id = 3",
+    "a delete": "delete from sc_w where id = 3 returning {c}",
+    "a cursor": "declare sc_c cursor with hold for select {c} from sc_w",
+}
+ERRORS = ("42804", "42703", "XX000")
+
+
+def run(column, change, query):
+    """The first execution's SQLSTATE and message, or "rows"; None when the server went."""
+    with psycopg.connect(autocommit=True) as c:
+        c.execute(SETUP)
+        c.execute(f"update pg_attribute set {change} where attrelid = 'sc_t'::regclass and attname = '{column}'")
+        c.pgconn.prepare(b"p", query.format(c=column).encode())
+        # A statement run again and again moves to roads of its own.
+        for _ in range(8):
+            res = c.pgconn.exec_prepared(b"p", [])
+            if c.pgconn.status != pq.ConnStatus.OK:
+                return None
+            if res.status not in (pq.ExecStatus.TUPLES_OK, pq.ExecStatus.COMMAND_OK):
+                field = lambda f: (res.error_field(f) or b"").decode()
+                return field(pq.DiagnosticField.SQLSTATE), field(pq.DiagnosticField.MESSAGE_PRIMARY)
+            if query.startswith("declare"):
+                c.pgconn.exec_(b"close sc_c")
+        return "rows", ""
+
+
+def main():
+    bad = 0
+    for what, (column, change) in CHANGES.items():
+        for name, query in QUERIES.items():
+            case = f"{what}: {name}"
+            if sys.argv[1:] and not any(a in case for a in sys.argv[1:]):
+                continue
+            got = run(column, change, query)
+            ok = got is not None and (got[0] == "rows" if what == "nothing" else got[0] in ERRORS)
+            bad += not ok
+            print(case, "ok" if ok else "WRONG:", "the server went" if got is None else " ".join(got), flush=True)
+            for _ in range(120 if got is None else 0):
+                try:
+                    psycopg.connect().close()
+                    break
+                except psycopg.Error:
+                    time.sleep(0.5)
+    if not bad:
+        with psycopg.connect(autocommit=True) as c:
+            c.execute("drop table if exists sc_t cascade; drop table if exists sc_j, sc_into")
+    sys.exit(bad != 0)
+
+
+main()
