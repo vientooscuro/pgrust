@@ -6,10 +6,11 @@ use ::elog::ereport;
 use ::mcx::{Mcx, MemoryContext, PgVec};
 use ::types_dest::CommandDest;
 use ::types_error::{
-    ErrorLocation, PgResult, DEBUG3, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERROR,
+    ErrorLocation, PgResult, DEBUG3, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERROR, WARNING,
 };
 use ::types_nodes::node_tree::Node;
 use ::types_nodes::nodes_enums::CmdType;
+use ::types_nodes::parsenodes::Query;
 use ::types_nodes::plannodes::PlannedStmt;
 use ::types_nodes::primnodes::TargetEntry;
 use ::types_nodes::NodeTag;
@@ -265,18 +266,94 @@ pub fn start_write(plan: &PlannedStmt<'_>, query_desc: QueryDescHandle, eflags: 
     Ok(None)
 }
 
-/// The cheapest plan of `source`'s statement Gravity admits, pinned for the caller; `refused` the plan it did not.
+/// The cheapest plan of `source`'s statement Gravity admits, pinned for the caller; `refused` the plan it did not,
+/// `nested`: a function's statement.
 pub fn admitted_plan(
     source: plancache::CachedPlanSourceHandle,
     params: ParamListHandle,
     query_env: QueryEnvHandle,
     refused: CachedPlanHandle,
+    nested: bool,
 ) -> PgResult<Option<CachedPlanHandle>> {
-    use gravity_entry_seams::admit_nested;
-    if !admit_nested::is_installed() {
+    if !gravity_entry_seams::admit_whole::is_installed() {
         return Ok(None);
     }
-    plancache::GetAdmittedPlan(source, params, query_env, refused, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params))
+    plancache::GetAdmittedPlan(source, params, query_env, refused, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, nested))
+}
+
+/// A plan found for a refused write: its pin, and the plan source made for the search, released on every road.
+pub struct Replanned(Option<CachedPlanHandle>, Option<plancache::CachedPlanSourceHandle>);
+
+impl Drop for Replanned {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            plancache::ReleaseCachedPlan(p);
+        }
+        if let Some(s) = self.1.take() {
+            plancache::DropCachedPlan(s);
+        }
+    }
+}
+
+impl Replanned {
+    /// The plan's one statement, good while this stands.
+    pub fn stmt(&self) -> Option<&'static PlannedStmt<'static>> {
+        match plancache::CachedPlanStmtList(self.0?) {
+            [stmt] => Some(stmt),
+            _ => None,
+        }
+    }
+}
+
+/// EXPLAIN's: the plan the write or row-locking SELECT planned as `plan` (of cached plan `cplan`, or of `query`) runs under when Gravity refuses
+/// that one; `None` when it runs as planned, or, with a WARNING, when no plan of it is admitted or a
+/// rule made it one of several statements (not `lone`), which `run_replanned` plans no other way.
+pub fn plan_run_instead<'s>(
+    plan: &'s PlannedStmt<'s>,
+    cplan: CachedPlanHandle,
+    query: Option<&Query<'_>>,
+    source_text: &str,
+    params: ParamListHandle,
+    query_env: QueryEnvHandle,
+    lone: bool,
+) -> PgResult<Option<Replanned>> {
+    let write = plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE;
+    if plan.utilityStmt.is_some() || !write && plan.rowMarks.is_nil() || !gravity_entry_seams::admit_whole::is_installed() {
+        return Ok(None);
+    }
+    use gravity_entry_seams::BindOutcome;
+    let refusal = match gravity_entry_seams::admit_whole::call(cplan, plan, params) {
+        Ok(BindOutcome::Bound(_)) => return Ok(None),
+        Ok(BindOutcome::Alternative { error, .. }) => error,
+        Err(e) if e.message().starts_with("gravity: refused (") => e,
+        Err(e) => return Err(e),
+    };
+    // the plan shown is one the statement does not run under
+    let warn = || ereport(WARNING).errmsg(format!("the statement will fail: {}", refusal.message())).finish(loc("plan_run_instead"));
+    if !lone || !plancache::replannable(plan) {
+        warn()?;
+        return Ok(None);
+    }
+    let mut held = Replanned(None, None);
+    let source = match query {
+        None => plancache::CachedPlanSourceOf(cplan),
+        Some(query) => {
+            let source = plancache::CreateCachedPlanForQuery(query, source_text, CMDTAG_UNKNOWN)?;
+            held.1 = Some(source);
+            let qmcx = plancache::SourceQueryMcx(source);
+            let mut list = mcx::vec_with_capacity_in(qmcx, 1)?;
+            list.push(copyfuncs::copy_query(qmcx, query)?);
+            plancache::CompleteCachedPlan(source, list, &[], types_portal::CURSOR_OPT_PARALLEL_OK, false)?;
+            source
+        }
+    };
+    // (a locking SELECT's as `start_other_plan` asks)
+    held.0 = admitted_plan(source, params, query_env, cplan, !write)?;
+    if held.0.is_none() {
+        warn()?;
+        return Ok(None);
+    }
+    Ok(Some(held))
 }
 
 /// The live source a refused statement is planned again from: its cached plan's, or `statement`'s own (true: the caller
@@ -321,24 +398,12 @@ fn run_replanned(
     qc: Option<&mut QueryCompletion>,
     statement: Option<StatementSource<'_>>,
 ) -> PgResult<()> {
-    /// The new plan's pin and the message statement's own source, released on every road.
-    struct Held(Option<CachedPlanHandle>, Option<plancache::CachedPlanSourceHandle>);
-    impl Drop for Held {
-        fn drop(&mut self) {
-            if let Some(p) = self.0.take() {
-                plancache::ReleaseCachedPlan(p);
-            }
-            if let Some(s) = self.1.take() {
-                plancache::DropCachedPlan(s);
-            }
-        }
-    }
-    let mut held = Held(None, None);
+    let mut held = Replanned(None, None);
     let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
     held.1 = own.then_some(source);
-    let Some(new) = admitted_plan(source, params, query_env, cplan)? else { return Err(error) };
+    let Some(new) = admitted_plan(source, params, query_env, cplan, false)? else { return Err(error) };
     held.0 = Some(new);
-    let [stmt] = plancache::CachedPlanStmtList(new) else { return Err(error) };
+    let Some(stmt) = held.stmt() else { return Err(error) };
     if execmain_seams::note_cplan_for_query_desc::is_installed() {
         execmain_seams::note_cplan_for_query_desc::call(new);
     }
@@ -540,7 +605,7 @@ fn start_other_plan(
                 (p.cplan, p.queryEnv)
             };
             let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
-            let found = admitted_plan(source, params, query_env, cplan);
+            let found = admitted_plan(source, params, query_env, cplan, true);
             // a pinned plan outlives its dropped source (plancache `DropCachedPlan`)
             if own {
                 plancache::DropCachedPlan(source);

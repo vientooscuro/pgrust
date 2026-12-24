@@ -505,9 +505,10 @@ impl Drop for Choice {
 }
 
 // Whether what this session plans for the source is what the statement's other sessions would: SET, SET ROLE and a
-// security context leave a source valid. Elsewhere the session's own counts decide, and nothing is told.
+// security context leave a source valid, and a refused write's plans are built under switches of its own (`ladder`).
+// Elsewhere the session's own counts decide, and nothing is told.
 fn at_home(src: &CachedPlanSource) -> bool {
-    src.share.as_deref().is_some_and(|env| {
+    src.rung.is_none() && src.share.as_deref().is_some_and(|env| {
         (env.user, env.sec_context) == miscinit::GetUserIdAndSecContext()
             && env.settings == guc::store::plan_settings_fingerprint()
     })

@@ -65,6 +65,9 @@ pub(crate) struct Memo {
     pub(crate) user_code: Option<(usize, bool)>,
     /// D3681: `Gx::reads_product`: how many graph pipelines produce a slot or hold no Append arm.
     pub(crate) products: Option<usize>,
+    /// pg_order.rs `sorted_drain`: per graph pipeline, its build and its order's index in `graph.drain_orders` (outer `None`:
+    /// not asked yet).
+    pub(crate) sorted: Vec<Option<Option<(usize, usize)>>>,
     pub(crate) shared_fills: Vec<(usize, bool)>,
     /// D3681: each several-target write whose target-wide checks passed in update.rs / delete.rs `admit` (every target's
     /// indexes maintained, the checks road's plan the host's), by its targets' address, with whether any target or the plan

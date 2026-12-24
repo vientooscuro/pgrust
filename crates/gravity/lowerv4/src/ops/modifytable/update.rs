@@ -422,7 +422,7 @@ fn admit(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, a: ArenaRef) -> (u32, Opt
     // D1933B: or the target's scan the inner of one nested loop (write/nest_write.rs `dml`: its view index)
     let nest = if !own && !several { crate::ops::modifytable::nest_write::dml(gx, k, w, node) } else { None };
     // or the drained build rows of the target's own scan (hashjoin/drain/lower.rs `drained_build_target`: a RIGHT ANTI drain)
-    let drained = gx.drained_build_target(k).is_some() || gx.hashed_union_build(k).is_some();
+    let drained = gx.drained_build_target(k).is_some() || gx.hashed_union_build(k).is_some() || gx.right_built(k).is_some();
     // UNION: or the rows of a settled union of the targets' feeds, its Union op first (merge/route.rs
     // `union_targets`): each row's relation its junk tableoid, its position its junk ctid (write/update_built.rs). Under
     // RETURNING the multi-target host hands back the row's own relation's cells, read mapped onto the first relation's

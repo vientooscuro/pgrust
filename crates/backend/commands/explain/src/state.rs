@@ -53,6 +53,8 @@ pub struct ExplainState<'mcx> {
     pub memory: bool,
     pub settings: bool,
     pub generic: bool,
+    /// A rule rewrote the statement into several queries, this one of them.
+    pub several: bool,
     /// pgrust-only EXPLAIN (ENGINE) (single-executor Phase 0.2): annotate
     /// each node with the engine that owns it (lane / spine / fused-arm /
     /// runtime) and the lane RefuseReason for spine nodes. Requires ANALYZE
@@ -78,6 +80,9 @@ pub struct ExplainState<'mcx> {
     /// Searches, Heap Blocks and Workers Launched are not printed for it.
     pub gravity: bool,
     pub gravity_ran: bool,
+    /// Below a node that never ran, or a Limit of a constant 0 (ExecLimit returns before it reads its child): what the run
+    /// does not count there never ran either.
+    pub skipped: bool,
     /// pgrust-only: a counted served node of the plan left out a line
     /// PostgreSQL prints for it, its value not the run's (`gravity_omits`);
     /// the plan's Gravity block then follows the tree without ENGINE too.
@@ -108,6 +113,7 @@ pub fn NewExplainState(mcx: Mcx<'_>) -> PgResult<ExplainState<'_>> {
         memory: false,
         settings: false,
         generic: false,
+        several: false,
         engine: false,
         serialize: EXPLAIN_SERIALIZE_NONE,
         format: EXPLAIN_FORMAT_TEXT,
@@ -116,6 +122,7 @@ pub fn NewExplainState(mcx: Mcx<'_>) -> PgResult<ExplainState<'_>> {
         qd: types_portal::QueryDescHandle::NULL,
         gravity: false,
         gravity_ran: false,
+        skipped: false,
         gravity_inexact: false,
         pstmt: None,
         printed_subplans: types_nodes::bitmapset::Bitmapset::empty(),

@@ -232,8 +232,9 @@ pub(crate) fn admits(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> bool {
     // ExecUpdate's EvalPlanQual, then ExecGetUpdateNewTuple over its result and the update again (in place or a move); the
     // host's move answers Recheck on that leg (hosts write.rs `move_row`), the redo runs over the newest version and the op
     // runs again through the root (write_move.rs); a row another session moved is the lock's 40001, as PostgreSQL's
+    // or the one leaf a partitioned root is pruned to, its row staying there (rowop_epq.rs `pruned_leaf`)
     let several = w.targets.len() > 1;
-    if !matches!(w.cmd, Cmd::Update | Cmd::Delete) || !(several || w.targets.len() == 1 && w.route.is_none()) || w.members.has(Member::TargetView) {
+    if !matches!(w.cmd, Cmd::Update | Cmd::Delete) || !(several || w.targets.len() == 1 && (w.route.is_none() || super::rowop_epq::pruned_leaf(w))) || w.members.has(Member::TargetView) {
         return false;
     }
     // D3681: only filters, gates, projections (and the arm's marker) before the write: no nest, so no LEFT one and no
@@ -251,7 +252,10 @@ pub(crate) fn admits(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> bool {
     let pre = || p.ops.iter().take_while(|o| !matches!(o, Op::Write(_)));
     // producerchain pj211: or a SEMI one over a Material (PostgreSQL's semi join hands on its first match, the junk ctid
     // and copy columns the write's marks read: EvalPlanQual's inner is that one row, as an INNER nest's)
-    let nest = |o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI, params, .. }) if params.is_nil());
+    // or an ANTI one (`UPDATE t .. WHERE NOT EXISTS (SELECT FROM x WHERE x.id > t.id)`): the row it hands on met no inner row, so
+    // the inner's junk ctid is NULL and EvalPlanQual's inner is empty: the newest version passes the join (epq_ir.rs)
+    let nest = |o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT | JoinType::JOIN_SEMI | JoinType::JOIN_ANTI, params, .. }) if params.is_nil());
+    let anti = pre().any(|o| matches!(o, Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_ANTI, .. })));
     let semi = |o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_SEMI, .. }));
     let left = pre().any(|o| matches!(o, Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_LEFT, .. })));
     // each nest's relation: (its Material's maker pipeline, none for a heap scan inner; the relation it scans)
@@ -385,7 +389,7 @@ pub(crate) fn admits(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> bool {
     // D3364: a member of a SubPlan step's rerun set (the redo's `Redo::Sub` runs it again over the newest version)
     let member = |q: usize| gx.graph.reruns.iter().any(|r| subs.contains(&r.plan_id) && r.pipelines.iter().any(|&m| usize::from(m) == q));
     let other = |q: usize| maker(q) || builds.contains(&q) || arms.contains(&q) || sibling(q) || inits.contains(&q) || member(q) || after.contains(&q);
-    if !(left || rels.iter().any(|x| x.0.is_some())) || (0..ps.len()).any(|q| q != k && !other(q)) {
+    if !(left || several && anti || rels.iter().any(|x| x.0.is_some())) || (0..ps.len()).any(|q| q != k && !other(q)) {
         return false;
     }
     // producerchain rules#445: when a Material's union reads an inheritance parent's members, the parent's own mark

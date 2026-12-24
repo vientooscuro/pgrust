@@ -176,8 +176,11 @@ pub(crate) fn union_targets<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) ->
     // D3483 / D3673: or the union a drained write's hash build reads (hashjoin/drain/lower.rs `hashed_union_build`)
     let k = match (gx.hashed_union_build(k), &ps.get(k)?.source) {
         (Some(b), _) => b,
-        (None, Source::Breaker { .. }) if reads(k) || !copied() => k,
-        _ => hashed_union(gx, k)?,
+        // (a MERGE whose source is a breaker's rows, a sorted DISTINCT ON's, or an UPDATE's or DELETE's that reads a RIGHT
+        // drain, probes the hashed union with them)
+        // (a settled union of the source's own relations heads it too)
+        (None, Source::Breaker { .. }) if reads(k) && (w.merge.is_some() || crate::rerun::union_arms::target_feeds(gx, k, w).is_some()) || !reads(k) && !copied() && (if w.merge.is_some() { hashed_union(gx, k).is_none() } else { !drained(gx, k) || joined_union(gx, k, w).is_none() }) => k,
+        _ => hashed_union(gx, k).or_else(|| joined_union(gx, k, w))?,
     };
     crate::rerun::union_arms::target_feeds(gx, k, w)
 }
@@ -197,15 +200,51 @@ fn hashed_union(gx: &Gx<'_, '_>, k: usize) -> Option<usize> {
     if pre().any(|o| matches!(o, Op::Join(JoinDesc::Nest { .. } | JoinDesc::Merge { .. } | JoinDesc::Drain { .. }))) {
         return None;
     }
-    let mut probes = pre().filter_map(|o| match o { Op::Join(JoinDesc::Probe { slot, jointype: JoinType::JOIN_INNER, .. }) => Some(*slot), _ => None });
+    // a MERGE with a NOT MATCHED action keeps the source rows no target row meets (a LEFT join): no tableoid, no position
+    let merge = ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if w.merge.is_some()));
+    let kept = |jt: JoinType| jt == JoinType::JOIN_INNER || merge && jt == JoinType::JOIN_LEFT;
+    let mut probes = pre().filter_map(|o| match o { Op::Join(JoinDesc::Probe { slot, jointype, .. }) if kept(*jointype) => Some(*slot), _ => None });
     let (Some(slot), None) = (probes.next(), probes.next()) else { return None };
-    if pre().any(|o| matches!(o, Op::Join(JoinDesc::Probe { jointype, .. }) if *jointype != JoinType::JOIN_INNER)) {
+    if pre().any(|o| matches!(o, Op::Join(JoinDesc::Probe { jointype, .. }) if !kept(*jointype))) {
         return None;
     }
     let b = (0..ps.len()).find(|&q| q != k && ps[q].desc.produces() == Some(slot))?;
     let (last, body) = ps[b].ops.split_last()?;
     let simple = body.iter().skip(1).all(|o| matches!(o, Op::Filter(_) | Op::Project(_)));
     (matches!(last, Op::Join(JoinDesc::Build { .. })) && simple && matches!(ps[b].source, Source::Breaker { .. })).then_some(b)
+}
+
+/// Whether pipeline `k` reads a hash join's drain, its Drain op first.
+fn drained(gx: &Gx<'_, '_>, k: usize) -> bool {
+    matches!(gx.pipelines()[k].ops.first(), Some(Op::Join(JoinDesc::Drain { .. })))
+}
+
+/// `hashed_union` beside other joins, an UPDATE's or DELETE's: its pipeline `k` runs the joins a recheck takes
+/// (marks.rs `write_joins`), one INNER probe's build the one over the result relations' union, or it reads a RIGHT or
+/// RIGHT ANTI drain first, that probe past it or in its build (hashjoin/drain/lower.rs `right_built`: `UPDATE p .. FROM a LEFT JOIN x .. WHERE a.k = p.k`, `p` partitioned).
+fn joined_union(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Option<usize> {
+    if w.merge.is_some() || w.targets.len() < 2 {
+        return None;
+    }
+    let ps = gx.pipelines();
+    let pre = || ps[k].ops.iter().take_while(|o| !matches!(o, Op::Write(_)));
+    let fed = drained(gx, k);
+    let headed = ps[k].ops.first().is_some_and(|o| crate::graph::step_kind(o) == KindId::SrcAppend && !crate::graph::is_arm(o));
+    let plain = |o: &Op<'_>| crate::ops::modifytable::update_built::left_built(gx, k, w, o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Join(JoinDesc::Probe { .. })) && (!matches!(o, Op::Join(_)) || crate::rerun::epq::marks::write_joins(o));
+    let under = if fed { crate::ops::hashjoin::drain::lower::outer_fed(gx, k, w).filter(|_| gx.drains_placed()) } else { None };
+    if headed && !crate::ops::modifytable::merge::admit::reference_union(gx, k, w) {
+        return None;
+    }
+    if !pre().skip(usize::from(fed || headed)).all(plain) || fed && under.is_none() {
+        return None;
+    }
+    let build = |slot: u8| {
+        let b = (0..ps.len()).find(|&q| q != k && ps[q].desc.produces() == Some(slot))?;
+        let (last, body) = ps[b].ops.split_last()?;
+        let simple = body.iter().skip(1).all(|o| matches!(o, Op::Filter(_) | Op::Project(_)));
+        (matches!(last, Op::Join(JoinDesc::Build { .. })) && simple && crate::rerun::union_arms::target_feeds(gx, b, w).is_some()).then_some(b)
+    };
+    pre().chain(under.iter().flat_map(|&b| ps[b].ops.iter())).find_map(|o| if let Op::Join(JoinDesc::Probe { slot, jointype: JoinType::JOIN_INNER, .. }) = o { build(*slot) } else { None })
 }
 
 /// SORT-UNION (merge#364 group): PostgreSQL 18.6 plans a MERGE of several result relations with a NOT MATCHED
@@ -277,7 +316,7 @@ pub(crate) fn insert_beside(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Opt
     // writesubplan (merge#368 group): or the drained arms' union form (`union_targets`), as SORT-UNION's; writesubplan
     // D2015 NEST-ARMS: or the arms of a union a nest's inner embeds (merge/nest_arms.rs)
     // D3483: or the drained form over the result relations' hashed union (`hashed_union_build`)
-    let arms = gx.merge_drained_arms(k).is_some() || crate::ops::modifytable::merge::nest_arms::arms(gx, k, w).is_some() || gx.hashed_union_build(k).is_some();
+    let arms = gx.merge_drained_arms(k).is_some() || crate::ops::modifytable::merge::nest_arms::arms(gx, k, w).is_some() || gx.hashed_union_build(k).is_some() || w.targets.len() > 1 && hashed_union(gx, k).is_some() && union_targets(gx, k, w).is_some();
     (sorted_arms(gx, k, w).is_some() || one || arms).then_some(()).filter(|_| inserts).map(|_| (r.root_relid, r.root_natts as usize))
 }
 
@@ -445,13 +484,13 @@ fn cells_of<'g, S: AsRef<[i16]>>(sets: &[S], root: &dyn Fn(i16) -> i16, generate
 }
 
 /// INHERIT-ROOT (merge.sql's 'MERGE into inheritance root table'): an INSERT-only MERGE (`insert_only`)
-/// through an inheritance root (`rootRelation` a plain heap table: decompose's member Targets) with one result relation.
+/// through an inheritance root (`rootRelation` a plain heap table: decompose's member Targets).
 /// PostgreSQL 18.6 inserts into the root itself (ExecInitMerge's rootRelInfo: no tuple routing, the root's own
-/// constraints, a NO INHERIT one too), the result relation's rows only telling a matched source row from a not-matched
+/// constraints, a NO INHERIT one too), the result relations' rows only telling a matched source row from a not-matched
 /// one (its ctid's NULL, as V4R-498's form reads it). `(root relid, root natts)`, or `None` for every other MERGE; a root
 /// with indexes (or facts not readable now), triggers or a view's check options refuses by name.
 fn inherit_root(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, m: &MergeDesc<'_>, node: i32) -> Option<(u32, usize)> {
-    let r = w.route.as_ref().filter(|r| insert_only(m) && !r.cross_partition && w.targets.len() == 1 && w.members.has(Member::Targets) && !w.members.has(Member::Route) && !w.members.has(Member::CrossPartition))?;
+    let r = w.route.as_ref().filter(|r| insert_only(m) && !r.cross_partition && !w.targets.is_empty() && w.members.has(Member::Targets) && !w.members.has(Member::Route) && !w.members.has(Member::CrossPartition))?;
     gx.facts.rel(r.root_relid).filter(|f| f.relkind == b'r' && f.am == Am::Heap)?;
     let mut n = 0usize;
     if !gx.facts.indexes_all(r.root_relid, &mut |_| n += 1) || n > 0 {
@@ -460,7 +499,7 @@ fn inherit_root(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, m: &MergeDesc<'_>, node: i32
     // the root's (its INSERT's row and statement triggers) and the result relation's (write.transition plans over it)
     // (their trigger lists: pg_class.relhastriggers outlives a dropped trigger, as merge.sql's does here)
     let any = |relid: u32| fires(gx.facts.trig_ext(relid));
-    if any(r.root_relid) || any(w.targets[0].relid) {
+    if any(r.root_relid) || w.targets.iter().any(|t| any(t.relid)) {
         shape(node, INHERIT_TRIGGERS);
     }
     // its RLS checks (write.checks' kinds, one target) are the first result relation's list mapped onto the root's attnos
@@ -483,6 +522,17 @@ fn moving(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, r: &RouteDesc) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use gravity_abi::breaker::{Breaker, BreakerKind};
+    use gravity_decompose::join::JoinDesc;
+    use gravity_decompose::ops::shared::append::AppendDesc;
+    use gravity_decompose::ops::shared::modifytable::{MergeDesc, Target, TargetKind, WriteDesc};
+    use gravity_decompose::{Am, InsteadOf, MemberSet, NoFacts, Op, PipelineGraph, PipelineNode, Source};
+    use gravity_program::{Arena, ArenaVec, Cmd, End, Pipeline, Reason, SiteDesc, WritePlan};
+    use types_nodes::jointype::JoinType;
+    use types_nodes::list::NodeList;
+
+    use crate::graph::Gx;
+
     /// `super::cells_of` over a test context, its answer copied out.
     fn cells_of(sets: &[Vec<i16>], root: &dyn Fn(i16) -> i16, generated: &[i16], natts: usize) -> Option<Vec<usize>> {
         super::cells_of(sets, root, generated, natts, mcx::MemoryContext::new("test").mcx()).map(|v| v.to_vec())
@@ -515,5 +565,69 @@ mod tests {
         assert_eq!(cells_of(&[vec![2]], &id, &[2], 3), None);
         let none = |_: i16| 0;
         assert_eq!(cells_of(&[vec![1]], &none, &[], 3), None);
+    }
+
+    /// `union_targets` (else `None`) of a write of two relations whose scans settle under a hash build the write's
+    /// pipeline probes: `joins` its probes in order, `true` the one of the targets' build, `false` another relation's;
+    /// `sorted`: its rows a breaker's, not a scan's.
+    fn hashed(merge: bool, joins: &[(JoinType, bool)], sorted: bool) -> Option<Vec<usize>> {
+        let rig = mcx::MemoryContext::new("GravityPlanRig");
+        let arena = Arena::new(1 << 16);
+        let a = arena.handle();
+        let nil: &NodeList<'_> = Box::leak(Box::new(NodeList::nil()));
+        let into = |kind, slot| Pipeline::serial(-1, End::Breaker(Breaker::sized(kind, 4096).in_slot(slot)), Reason::NoDrivingSite);
+        let scan = |rti: u16| Source::Range { site: SiteDesc::none_in(a), am: Am::Heap, scanrelid: rti as _, relid: 16390 + u32::from(rti) };
+        let build = || Op::Join(JoinDesc::Build { keys: nil, decls: ArenaVec::new_in(a), pg_tuple: u32::MAX });
+        let mut g = PipelineGraph::new(a);
+        for rti in [1, 2] {
+            let mut feed = PipelineNode::new(a, 1, scan(rti), into(BreakerKind::Materialize, 0));
+            feed.push(Op::Append(AppendDesc::Feed { slot: 0, ordered: false }));
+            g.pipelines.push(feed);
+        }
+        let mut b = PipelineNode::new(a, 2, Source::Breaker { slot: 0 }, into(BreakerKind::HashBuild, 1));
+        b.push(Op::Append(AppendDesc::Union { slot: 0, children: 2, prune: None }));
+        b.push(build());
+        g.pipelines.push(b);
+        let mut other = PipelineNode::new(a, 3, scan(7), into(BreakerKind::HashBuild, 2));
+        other.push(build());
+        g.pipelines.push(other);
+        let source = if sorted { Source::Breaker { slot: 3 } } else { scan(9) };
+        let mut k = PipelineNode::new(a, 4, source, Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite));
+        for &(jointype, target) in joins {
+            let (slot, inner_node) = if target { (1, 2) } else { (2, 3) };
+            k.push(Op::Join(JoinDesc::Probe { slot, jointype, clauses: nil, keys: nil, qual: nil, unique: false, marks: false, decls: ArenaVec::new_in(a), inner_node, outer_first: false, catalog: false }));
+        }
+        let cmd = if merge { Cmd::Merge } else { Cmd::Update };
+        let mut targets = ArenaVec::new_in(a);
+        for rti in [1u32, 2] {
+            let plan = WritePlan::write(a, cmd, 16390 + rti, &[]);
+            targets.push(Target { rti, relid: 16390 + rti, kind: TargetKind::Heap, site: SiteDesc::none_in(a), plan, indexes: ArenaVec::new_in(a), junk_col: 1, wholerow_col: 0, instead: InsteadOf::NONE, generated: ArenaVec::new_in(a), set: None, returning: None, merge: None, to_root: ArenaVec::new_in(a) });
+        }
+        let merge = merge.then(|| MergeDesc { join_cond: None, actions: ArenaVec::new_in(a), rowid_col: 0, target_cols: ArenaVec::new_in(a), returning_action: false });
+        let (site, plan) = (SiteDesc::none_in(a), WritePlan::write(a, cmd, 16391, &[]));
+        k.push(Op::Write(WriteDesc { cmd, rti: 1, site, plan, set: None, returning: None, on_conflict: None, epq: 0, marks: nil, merge, targets: targets.leak(), tableoid_col: 2, checks: &[], route: None, leaves: &[], leaves_known: false, old_new: Default::default(), mark_descs: &[], copy_arms: &[], members: MemberSet::default(), old_cols: &[] }));
+        g.pipelines.push(k);
+        let gx = Gx { graph: &g, facts: &NoFacts, catalog: &gravity_expr::PgCatalog, over: None, mcx: rig.mcx() };
+        let Some(Op::Write(w)) = g.pipelines[4].ops.last() else { unreachable!() };
+        super::union_targets(&gx, 4, w).map(|f| f.to_vec())
+    }
+
+    /// Several relations hashed together: a MERGE keeps its unmatched source rows (LEFT), a sorted source's too; an UPDATE
+    /// or DELETE probes other builds beside the targets', and never null-extends a target.
+    #[test]
+    fn a_write_of_several_hashed_relations_finds_their_scans() {
+        use JoinType::{JOIN_ANTI as ANTI, JOIN_FULL as FULL, JOIN_INNER as INNER, JOIN_LEFT as LEFT};
+        let feeds = Some(vec![0, 1]);
+        for sorted in [false, true] {
+            assert_eq!(hashed(true, &[(INNER, true)], sorted), feeds);
+            assert_eq!(hashed(true, &[(LEFT, true)], sorted), feeds);
+            assert_eq!(hashed(true, &[(FULL, true)], sorted), None);
+        }
+        assert_eq!(hashed(false, &[(INNER, true)], false), feeds);
+        for other in [ANTI, LEFT, INNER] {
+            assert_eq!(hashed(false, &[(other, false), (INNER, true)], false), feeds, "{other:?} before");
+            assert_eq!(hashed(false, &[(INNER, true), (other, false)], false), feeds, "{other:?} after");
+        }
+        assert_eq!(hashed(false, &[(LEFT, true)], false), None);
     }
 }

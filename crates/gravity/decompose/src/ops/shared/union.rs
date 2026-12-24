@@ -21,7 +21,7 @@ pub(crate) fn streams<'p>(g: &PipelineGraph<'p>, c: &Open<'p>, arms: &[Open<'p>]
     let d = &c.desc;
     let serial = d.parallel == BASE.parallel || owner(c).is_some_and(|r| d.parallel == owned(r).parallel);
     let base = serial && d.driving_site == BASE.driving_site && d.predicted_rows == BASE.predicted_rows && !d.finish;
-    base && c.ops.iter().all(|op| copies(op, ordered, arms.len()) || crate::nested_arms::per_arm(g, op, &c.ops, held) || crate::arm_nests::per_arm(g, op, &c.ops, arms)) && !arms.iter().any(|a| reads_any(g, a, d.consumes))
+    base && !foreign_arms(c, arms) && c.ops.iter().all(|op| copies(op, ordered, arms.len()) || crate::nested_arms::per_arm(g, op, &c.ops, held) || crate::arm_nests::per_arm(g, op, &c.ops, arms)) && !arms.iter().any(|a| reads_any(g, a, d.consumes))
 }
 
 /// A row-owning op's open over its union once `write.rs` made it serial (`serial_after`, no driving site): the op owns
@@ -55,6 +55,19 @@ fn streamed_write(op: &Op<'_>) -> bool {
     let Op::Write(w) = op else { return false };
     let merge = w.merge.as_ref().is_some_and(|m| m.actions.iter().any(|a| matches!(a.cmd, Some(Cmd::Update | Cmd::Delete))) && m.actions.iter().all(|a| a.cmd != Some(Cmd::Insert)));
     w.targets.len() > 1 && (matches!(w.cmd, Cmd::Update | Cmd::Delete) || w.cmd == Cmd::Merge && merge)
+}
+
+/// The arms are plain scans of a source's relations below a write of several others: `c` joins the write's own rows to
+/// them, so an arm is no target's rows and the union settles (lowerv4 merge/route.rs `joined_union`).
+fn foreign_arms(c: &Open<'_>, arms: &[Open<'_>]) -> bool {
+    let Some(w) = c.ops.iter().find_map(|op| if let Op::Write(w) = op { Some(w).filter(|_| streamed_write(op) && w.merge.is_none()) } else { None }) else { return false };
+    arms.iter().all(|a| {
+        let rti = match &a.source {
+            Source::Range { scanrelid, .. } | Source::Index { scanrelid, .. } | Source::Bitmap { scanrelid, .. } => u32::from(*scanrelid),
+            _ => return false,
+        };
+        a.union.is_none() && a.desc.consumes.is_empty() && !w.targets.iter().any(|t| t.rti == rti) && a.ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_)))
+    })
 }
 
 fn reads_any<'p>(g: &PipelineGraph<'p>, a: &Open<'p>, slots: &[u8]) -> bool {

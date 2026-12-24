@@ -361,6 +361,8 @@ fn merge_of<'g>(px: &mut Px<'g, '_>, k: usize) -> MergeEnd<'g> {
         None => (LocFrom::Driving, None),
         Some(_) if routed.is_some() => (LocFrom::None, crate::ops::modifytable::merge::nm::junk_tid(gx, w, node)),
         Some(q) => {
+            // the build over the result relations' union scans nothing itself: the row's own feed is `union`'s, below
+            let q = crate::ops::modifytable::merge::route::union_targets(gx, k, w).map_or(q, |f| f[0]);
             let (Some(site), col) = (px.pipeline_site(q), w.targets[0].junk_col) else { crate::refuse!(node, Reason::Bug { payload: "a hashed MERGE target's producer without its scan site" }) };
             let Some(tf) = typefacts::facts_of(gx.facts, TIDOID).filter(|_| col > 0) else { crate::refuse!(node, Reason::Bug { payload: "a hashed MERGE target without its ctid junk column" }) };
             (LocFrom::JunkCtid { site }, Some((col, tf)))

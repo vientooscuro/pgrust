@@ -28,6 +28,7 @@ guc_tables = { path = "../../utils/misc/guc_tables" }
 pquery_seams = { path = "../pquery_seams" }
 gravity_entry_seams = { path = "../gravity_entry_seams" }
 plancache = { path = "../../utils/cache/plancache" }
+copyfuncs = { path = "../../nodes/copyfuncs" }
 prepare_seams = { path = "../../commands/prepare_seams" }
 resowner_seams = { path = "../../utils/resowner/resowner_seams" }
 types_resowner = { path = "../../../_support/types/types_resowner" }

@@ -757,7 +757,7 @@ pub struct PipelineGraph<'p> {
     /// D2849 (join.rs `KeyRaise`): the hash join key nodes, both sides', whose hash PostgreSQL raises 42P22 on (lowerv4
     /// effects `raise_free` reads each as one that may raise).
     pub raising_keys: ArenaVec<Node<'p>>,
-    /// The right-family hash joins of an INSERT whose rows' order may show (ON CONFLICT, a LIMIT): what places their build
+    /// The right-family hash joins of a write whose rows' order may show (join.rs `order_shows`): what places their build
     /// rows as PostgreSQL's table does (join.rs `drain_order`).
     pub drain_orders: ArenaVec<DrainOrder<'p>>,
     /// D4449: each VALUES list's coded rows and cells by the list's address (`values_coded`), counted once by the walk that

@@ -981,7 +981,13 @@ pub fn ExplainNode<'mcx>(
     };
     es.gravity = gravity.is_some();
     es.gravity_ran = matches!(gravity, Some(types_core::instrument::GravityNodeRows::Counted { loops, .. }) if loops > 0.0);
-    let not_counted = matches!(gravity, Some(types_core::instrument::GravityNodeRows::NotCounted));
+    let not_counted = !es.skipped && matches!(gravity, Some(types_core::instrument::GravityNodeRows::NotCounted));
+    let zero = |n: Node<'_>| n.as_const().is_some_and(|c| !c.constisnull && c.constvalue.as_i64() == 0);
+    let save_skipped = es.skipped;
+    let below = es.gravity
+        && (es.skipped
+            || matches!(gravity, Some(types_core::instrument::GravityNodeRows::Counted { loops, .. }) if loops == 0.0)
+            || node.as_limit().and_then(|l| l.limitCount).is_some_and(zero));
     let instrument = if es.qd.is_null() || not_counted {
         None
     } else {
@@ -1994,6 +2000,7 @@ pub fn ExplainNode<'mcx>(
         let sp = sp_node.as_sub_plan().expect("initPlan holds SubPlan nodes");
         explain_sub_plan(sp, "InitPlan", &pushed, es)?;
     }
+    es.skipped = below;
     if let Some(l) = plan.lefttree {
         ExplainNode(l, Some("Outer"), None, Some(&pushed), es)?;
     }
@@ -2028,6 +2035,7 @@ pub fn ExplainNode<'mcx>(
     if let Some(sq) = node.as_subquery_scan() {
         ExplainNode(sq.subplan.expect("SubqueryScan subplan"), Some("Subquery"), None, Some(&pushed), es)?;
     }
+    es.skipped = save_skipped;
     // ExplainSubPlans over planstate->subPlan.
     for sp in member_subplans.iter() {
         explain_sub_plan(sp, "SubPlan", &pushed, es)?;
@@ -2062,7 +2070,11 @@ fn explain_sub_plan<'mcx>(
         .nth(sp.plan_id as usize - 1)
         .expect("EXPLAIN pstmt has no subplan holes");
     let sub = Ancestors { entry: AncestorEntry::Sub(sp), parent: Some(pushed) };
-    ExplainNode(child, Some(relationship), sp.plan_name, Some(&sub), es)
+    // a subplan runs where it is read, not where it hangs
+    let skipped = core::mem::replace(&mut es.skipped, false);
+    let shown = ExplainNode(child, Some(relationship), sp.plan_name, Some(&sub), es);
+    es.skipped = skipped;
+    shown
 }
 
 fn show_plan_tlist<'mcx>(node: Node<'mcx>, ancestors: Option<&Ancestors<'_, 'mcx>>, es: &mut ExplainState<'mcx>) -> PgResult<()> {

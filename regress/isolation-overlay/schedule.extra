@@ -471,3 +471,4 @@ test: lockrows-replan-roads
 test: lockrows-replan-source
 test: insert-batch-conflicts
 test: insert-batch-order
+test: write-left-join-recheck
