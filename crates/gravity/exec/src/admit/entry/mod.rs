@@ -1180,7 +1180,7 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
         admitted.map(|a| a.is_some_and(|a| !loud(&a)))
     });
     let mut got = admit();
-    if let Some(ways) = got.as_ref().and_then(|got| got.as_ref().err()).filter(|_| cursor && !traced).and_then(|e| crate::runner::refusal_of(e)).map(|why| ways(why, raises)) {
+    if let Some(ways) = got.as_ref().ok().and_then(|got| got.as_ref()?.as_ref().err()).filter(|_| cursor && !traced).and_then(|e| crate::runner::refusal_of(e)).map(|why| ways(why, raises)) {
         for &how in ways {
             let _ahead = WholeScope::enter(pstmt, how);
             got = admit();
