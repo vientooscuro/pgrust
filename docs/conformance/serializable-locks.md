@@ -23,6 +23,7 @@ Under a bounded sort the point path sorts the driving table first and looks the
 inner rows up as the cursor asks for them. PostgreSQL joins every row before the
 first one leaves the sort. A cursor read in part holds the locks of the rows it
 returned, and at its end the same as PostgreSQL's.
+Checked by `scripts/serializable-cursor.py`.
 
 ## Rule 3: an index-only input locks the row
 
