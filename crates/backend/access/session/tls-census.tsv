@@ -1490,6 +1490,7 @@ gravity/hosts/src/ops/modifytable/trigger_stmt.rs	AM_WRITTEN	non-session
 gravity/hosts/src/ops/modifytable/trigger_stmt.rs	CROSSCHECK	non-session
 gravity/hosts/src/ops/modifytable/trigger_stmt.rs	EARLY	non-session
 gravity/hosts/src/ops/modifytable/trigger_stmt.rs	EOXACT_ARMED	non-session
+gravity/hosts/src/ops/modifytable/trigger_stmt.rs	HELD	non-session
 gravity/hosts/src/ops/modifytable/trigger_stmt.rs	PENDING	non-session
 gravity/hosts/src/ops/modifytable/trigger_stmt.rs	TARGETS	non-session
 gravity/hosts/src/ops/scan/am_rows.rs	FORCED	non-session	PGRCSERVE G4: the rows-road lever value cached on the GUC store mutation count (class of residency.rs ROAD_AT / ROAD_SEEN)

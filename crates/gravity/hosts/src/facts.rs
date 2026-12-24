@@ -114,6 +114,27 @@ impl Facts for RelcacheFacts<'_> {
         true
     }
 
+    /// `Facts::row_exprs`: the relcache's expressions as the executor compiles them; an index another session holds locked
+    /// now answers false.
+    fn row_exprs(&self, relid: u32, f: &mut dyn for<'n> FnMut(types_nodes::Node<'n>, bool)) -> bool {
+        let Ok(r) = table::table_open(self.mcx, relid as Oid, NoLock) else { return false };
+        let ok = self.row_exprs_of(&r, f);
+        let _ = r.close(NoLock);
+        ok
+    }
+
+    /// `Facts::keys_compiled` over each index's key columns (`compiled_key`).
+    fn keys_compiled(&self, relid: u32) -> bool {
+        let Ok(list) = relcache_seams::relation_get_index_list::call(self.mcx, relid as Oid) else { return false };
+        list.iter().all(|&oid| {
+            let Some((i, _held)) = self.open_index(oid) else { return false };
+            let n = i.rd_index.as_ref().map_or(0, |x| x.indnkeyatts.max(0) as usize);
+            let ok = i.rd_opfamily.len() >= n && i.rd_opcintype.len() >= n && i.rd_att.attrs.len() >= n && (0..n).all(|k| compiled_key(self.mcx, i.rd_opfamily[k], i.rd_opcintype[k], i.rd_att.attrs[k].atttypid));
+            let _ = i.close(NoLock);
+            ok
+        })
+    }
+
     /// C `get_range_subtype` (InvalidOid for a type that is no range: none).
     fn range_subtype(&self, typid: u32) -> Option<u32> {
         lsyscache::get_range_subtype(typid as Oid).ok().filter(|&t| t != 0).map(|t| t as u32)
@@ -968,6 +989,25 @@ fn family_initdb(mcx: Mcx<'_>, fam: Oid) -> Option<bool> {
     Some(procs_ok && ops_ok)
 }
 
+/// A key of type `typid` under operator family `fam` compares in compiled code: the family's support functions of user oids
+/// are C. An array's, a record's or a range's own support function calls its element's default one, so its type is initdb's.
+pub(crate) fn compiled_key(mcx: Mcx<'_>, fam: Oid, opcintype: Oid, typid: Oid) -> bool {
+    if initdb(typid) && initdb(fam) {
+        return true;
+    }
+    if !initdb(typid) && !matches!(lsyscache::get_typtype(typid), Ok(b) if b == lsyscache::TYPTYPE_BASE || b == lsyscache::TYPTYPE_ENUM) || opcintype == ANYARRAYOID && !initdb(typid) {
+        return false;
+    }
+    let Ok((procs, _)) = syscache_seams::lookup_pg_amproc_rows::call(mcx, fam) else { return false };
+    procs.iter().all(|p| compiled(p.amproc))
+}
+
+/// Function `funcid` is internal or C code.
+pub(crate) fn compiled(funcid: Oid) -> bool {
+    const C_LANGUAGE: Oid = 13;
+    initdb(funcid) || matches!(syscache_seams::lookup_pg_proc_shape::call(funcid), Ok(Some(p)) if p.prolang <= C_LANGUAGE)
+}
+
 /// An index AM by its handler's routine, never its oid (D429): `CREATE ACCESS METHOD gist2 TYPE INDEX HANDLER gisthandler`
 /// is gist. The relcache resolved the handler when the index opened, so this cannot fail; an extension's handler is Other.
 fn am_of(relam: Oid) -> IndexAm {
@@ -1154,6 +1194,45 @@ impl<'m> RelcacheFacts<'m> {
     /// backend then already holds (the conditional lock is granted and its release leaves the planner's); so admission
     /// never waits on an index lock PostgreSQL would take later, nor keeps one it would not hold. `None` when the lock is
     /// not free now (the facts unknown: a write refuses and falls through, where the executor takes its own lock).
+    fn row_exprs_of(&self, r: &types_rel::Relation<'m>, f: &mut dyn for<'n> FnMut(types_nodes::Node<'n>, bool)) -> bool {
+        if nodemodifytable::row_expressions(self.mcx, r, &mut |n| f(n, false)).is_err() {
+            return false;
+        }
+        if r.rd_rel.relispartition {
+            let Ok(qual) = partdesc::RelationGetPartitionQual(self.mcx, r) else { return false };
+            for n in qual.iter() {
+                let Ok(n) = nodemodifytable::planned_node(self.mcx, n) else { return false };
+                f(n, false);
+            }
+        }
+        if r.rd_hastriggers {
+            let Ok(desc) = relcache_seams::relation_get_trigger_desc::call(r.rd_id) else { return false };
+            for t in desc.iter().flat_map(|d| d.triggers.iter()).filter(|t| types_trigger::TRIGGER_FOR_ROW(t.tgtype) && types_trigger::TRIGGER_FOR_INSERT(t.tgtype)) {
+                if let Some(q) = t.tgqual.as_ref() {
+                    let Ok(n) = nodemodifytable::planned_expression(self.mcx, q.as_str()) else { return false };
+                    f(n, true);
+                }
+            }
+        }
+        if !r.rd_rel.relhasindex {
+            return true;
+        }
+        let Ok(list) = relcache_seams::relation_get_index_list::call(self.mcx, r.rd_id) else { return false };
+        for &oid in list.iter() {
+            let Some((i, _held)) = self.open_index(oid) else { return false };
+            let own = i.rd_index.as_ref().is_some_and(|x| x.has_indpred || x.indexprs_src.is_some());
+            let read = !own || {
+                let mut each = |l: PgResult<types_nodes::list::NodeList<'m>>| l.map(|l| l.iter().for_each(|n| f(n, true))).is_ok();
+                each(execindexing::RelationGetIndexExpressions(self.mcx, &i)) && each(execindexing::RelationGetIndexPredicate(self.mcx, &i))
+            };
+            let _ = i.close(NoLock);
+            if !read {
+                return false;
+            }
+        }
+        true
+    }
+
     fn open_index(&self, indexid: u32) -> Option<(types_rel::Relation<'m>, Held)> {
         let held = Held::take(indexid as Oid)?;
         let r = indexam::index_open(self.mcx, indexid as Oid, NoLock).ok()?;

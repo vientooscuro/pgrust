@@ -1525,6 +1525,31 @@ fn heap_scan_link_is_immediate_and_refreshes_after_removal() {
     assert_eq!((c.numscans, c.tuples_returned, c.tuples_fetched), (1, 2, 1));
 }
 
+/// The row counters through a relation's cached link count in the transaction level open now, a rolled back one's with it,
+/// and find the entry again after it was removed.
+#[test]
+fn row_counts_through_the_link_follow_the_transaction_level() {
+    let _lock = setup();
+    let relid = 1045;
+    let link = Cell::new((0, core::ptr::null_mut()));
+    let insert = |n| relation::with_open_level(relid, false, &link, |t| t.trans.last_mut().unwrap().tuples_inserted += n);
+    insert(3);
+    insert(1);
+    NEST_LEVEL.with(|c| c.set(2));
+    insert(10);
+    insert(10);
+    xact::AtEOSubXact_PgStat(false, 2);
+    NEST_LEVEL.with(|c| c.set(1));
+    insert(2);
+    xact::AtEOXact_PgStat(true, false);
+    let c = rel_counts(relid).unwrap();
+    assert_eq!((c.tuples_inserted, c.delta_live_tuples, c.delta_dead_tuples), (26, 6, 20));
+    pending::with_state(|st| st.delete_pending_entry(relation::relation_key(relid, false)));
+    insert(5);
+    xact::AtEOXact_PgStat(true, false);
+    assert_eq!(rel_counts(relid).unwrap().tuples_inserted, 5);
+}
+
 // wio P345: shared and snapshot maps hold one SharedEntry per relation, so
 // the enum must be sized by the per-object kinds, not the per-backend IO
 // matrices.

@@ -653,7 +653,11 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
     }
     serial_after(&mut open, Reason::Write);
     let (site, mut wplan) = (targets[0].site.clone(), targets[0].plan.clone());
-    wplan.defer = cmd == Cmd::Insert && insert_defer(b, mt);
+    if let Some(f) = (cmd == Cmd::Insert).then(|| insert_calls(b, mt)).flatten().filter(|f| !f.acts_past_call) {
+        wplan.defer = !returns_sys(mt);
+        wplan.apart = !f.may_write && !f.insert_moves && insert_apart(b, mt, &targets[0], f.outlives_abort);
+        wplan.batch = wplan.apart && wplan.defer && mt.withCheckOptionLists.is_nil();
+    }
     open.push(Op::Write(WriteDesc { cmd, rti, site, plan: wplan, set, returning, on_conflict, epq: mt.epqParam, marks: &mt.rowMarks, merge, targets: targets.leak(), tableoid_col, checks: checks.leak(), route, leaves: leaves.leak(), leaves_known, old_new, mark_descs: mark_descs.leak(), copy_arms: copy_arms.leak(), members: c.set, old_cols: old_cols.leak() }));
     if let Some(r) = returning {
         ops::project(&mut open, r);
@@ -665,27 +669,71 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
     Ok(open)
 }
 
-/// PGRCSERVE M1 (`WritePlan::defer`, PGRCSERVE.md §1.4): not for a one-row source, RETURNING of a system column but tableoid,
-/// or a per-row call that acts past itself (source, RETURNING, check options, the statement's other subplans).
-fn insert_defer<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> bool {
-    let Some(src) = mt.plan.lefttree else { return false };
-    if src.node_tag() == NodeTag::T_Result && src.as_plan().is_some_and(|p| p.lefttree.is_none()) {
+/// `WritePlan::apart`: nothing the statement runs reads its heap target between two of its rows: no call (`insert_calls`:
+/// no user code either, whose own calls the walk does not see), none of the table's own expressions, no scan of the table
+/// in its source or RETURNING. A scan would not see the rows, but it prunes the pages it reads, and the next row goes
+/// where that freed room. Another write of the statement, a row lock or a conflict arm reads it too.
+fn insert_apart<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>, target: &Target<'_>, outlives: bool) -> bool {
+    let top = b.stmt.planTree.and_then(|n| n.as_modify_table()).is_some_and(|m| core::ptr::eq(m as *const ModifyTable<'_> as *const u8, mt as *const ModifyTable<'_> as *const u8));
+    let alone = !b.stmt.subplans.iter().flatten().any(|r| r.as_modify_table().is_some());
+    if !matches!(target.kind, TargetKind::Heap | TargetKind::Partitioned) || !top || !alone || mt.onConflictAction != 0 || !b.stmt.rowMarks.is_nil() || scans_target(b, target) {
         return false;
     }
+    // a partitioned target's rows are its leaves', whose hosts read their own (hosts write.rs `run_batched`)
+    match target.kind {
+        TargetKind::Partitioned => !outlives,
+        _ => (!outlives || unique_by_sequence(mt, target)) && crate::effects::own_exprs_apart(b.facts, b.arena, target.relid, outlives),
+    }
+}
+
+/// A source that advances a sequence or the PRNG has advanced it for every row of a batch when one of them fails, and the
+/// next statement sees how far. So its rows go in together only when none fails there: each unique index of the target has
+/// a key column its own row's nextval fills (a serial's, an identity's), whose values do not repeat.
+fn unique_by_sequence(mt: &ModifyTable<'_>, target: &Target<'_>) -> bool {
+    let Some(src) = mt.plan.lefttree.and_then(|p| p.as_plan()) else { return false };
+    let filled = |a: i16| src.targetlist.iter().filter_map(|n| n.as_target_entry()).any(|te| te.resno == a && crate::catalog::casts::sequence_of(te.expr).is_some());
+    target.indexes.iter().filter(|i| i.unique || i.exclusion).all(|i| target.plan.indexes().iter().any(|p| p.index_oid == i.indexid && p.keys().iter().take(i.nkeys as usize).any(|&a| filled(a))))
+}
+
+/// A relation of the statement beside its target is the target, or may be one of its partitions.
+fn scans_target(b: &Builder<'_, '_>, target: &Target<'_>) -> bool {
+    let rtes = b.stmt.rtable.iter().enumerate().filter(|(i, _)| *i + 1 != target.rti as usize).filter_map(|(_, n)| n.as_range_tbl_entry());
+    rtes.filter(|r| r.relid != 0).any(|r| r.relid == target.relid || target.kind == TargetKind::Partitioned && b.facts.rel_ext(r.relid).is_partition)
+}
+
+/// RETURNING reads a system column of the new row but `tableoid`.
+fn returns_sys<'p>(mt: &'p ModifyTable<'p>) -> bool {
     let sys = |n: Node<'p>| n.as_var().is_some_and(|v| v.varattno < 0 && v.varattno != -6 /* tableoid */);
-    let entries = |ls: &'p NodeList<'p>| ls.iter().filter_map(|l| l.as_list()).flat_map(|l| l.iter());
-    let returning: Vec<Node<'p>> = entries(&mt.returningLists).map(|e| e.as_target_entry().map_or(e, |te| te.expr)).collect(); // alloc: Cold
-    if returning.iter().any(|&e| !crate::expr::walk(e, &mut |n| !sys(n))) {
-        return false;
+    let entries = mt.returningLists.iter().filter_map(|l| l.as_list()).flat_map(|l| l.iter());
+    entries.map(|e| e.as_target_entry().map_or(e, |te| te.expr)).any(|e| !crate::expr::walk(e, &mut |n| !sys(n)))
+}
+
+/// The facts of every call an INSERT makes per row (source, RETURNING, check options, the statement's other subplans); none
+/// for a one-row source. PGRCSERVE M1 (`WritePlan::defer`, PGRCSERVE.md §1.4): its rows may be placed late when none of
+/// them acts past itself and RETURNING reads no system column of theirs (`returns_sys`).
+fn insert_calls<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Option<crate::effects::found::Found> {
+    let src = mt.plan.lefttree?;
+    if src.node_tag() == NodeTag::T_Result && src.as_plan().is_some_and(|p| p.lefttree.is_none()) {
+        return None;
     }
-    let mut exprs = returning;
+    let entries = |ls: &'p NodeList<'p>| ls.iter().filter_map(|l| l.as_list()).flat_map(|l| l.iter());
+    let mut exprs: Vec<Node<'p>> = entries(&mt.returningLists).map(|e| e.as_target_entry().map_or(e, |te| te.expr)).collect(); // alloc: Cold
     exprs.extend(entries(&mt.withCheckOptionLists).map(|w| w.as_with_check_option().map_or(Some(w), |c| c.qual)).flatten()); // alloc: Cold
-    let acts = |f: crate::effects::found::Found| f.acts_past_call;
-    if acts(crate::rerun::of_plan(b.stmt, b.facts, b.arena, src)) || exprs.iter().any(|&e| acts(crate::rerun::of_expr(b.stmt, b.facts, b.arena, e))) {
-        return false;
+    let mut all = crate::rerun::of_source(b.stmt, b.facts, b.arena, src);
+    for &e in exprs.iter() {
+        if all.acts_past_call {
+            break;
+        }
+        all.add(crate::rerun::of_expr(b.stmt, b.facts, b.arena, e));
     }
     let me = mt as *const ModifyTable<'_> as *const u8;
-    !b.stmt.subplans.iter().flatten().any(|r| r.as_modify_table().is_none_or(|m| !core::ptr::eq(m as *const ModifyTable<'_> as *const u8, me)) && acts(crate::rerun::of_plan(b.stmt, b.facts, b.arena, r)))
+    for r in b.stmt.subplans.iter().flatten().filter(|r| r.as_modify_table().is_none_or(|m| !core::ptr::eq(m as *const ModifyTable<'_> as *const u8, me))) {
+        if all.acts_past_call {
+            break;
+        }
+        all.add(crate::rerun::of_plan(b.stmt, b.facts, b.arena, r));
+    }
+    Some(all)
 }
 
 /// D3681: the plan node id of the Append under top-level UPDATE / DELETE `mt` whose twin scans may be read as one relation

@@ -71,6 +71,20 @@ unsafe fn write_in(ctx: *mut Ctx, op: u32, site: u64) -> i64 {
     // D1687: only the program's own write counts its rows for the tag and stops for the runner's recheck
     let main = !n.writers.iter().any(|(s, _)| owns(*s, i));
     let Some(w) = writer_at!(n, i) else { return fail(n, Error::host("write host on a read-only program")) };
+    if op == WriteOp::Insert && !resume {
+        let values = core::slice::from_raw_parts((*s).values.ptr(), d.natts());
+        let isnull = core::slice::from_raw_parts((*s).isnull.ptr(), d.natts());
+        match w.insert_plain(values, isnull) {
+            None => {}
+            Some(Ok(())) => {
+                if !n.counts_pushed && main {
+                    n.binding().add_rows(1);
+                }
+                return value(Outcome::Done);
+            }
+            Some(Err(e)) => return fail(n, e),
+        }
+    }
     let o = {
         let values = core::slice::from_raw_parts((*s).values.ptr(), d.natts());
         let isnull = core::slice::from_raw_parts((*s).isnull.ptr(), d.natts());

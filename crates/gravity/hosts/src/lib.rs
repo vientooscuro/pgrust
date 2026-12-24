@@ -115,6 +115,22 @@ impl StashScope {
     pub fn enter() -> StashScope {
         StashScope { host: take_error(), shim: gravity_fn::take_error() }
     }
+
+    /// The run ended in `e` (its stashes aside here) at a row's own evaluation, after the rows before it: PostgreSQL would
+    /// have written those first, so an error of theirs is the statement's. A cancel, a lack of resources, a failed read or
+    /// a damaged page ends the statement where it stands.
+    pub(crate) fn ends_a_row(&self, e: &Error) -> bool {
+        use types_error::{errcode_to_category, ERRCODE_DATA_CORRUPTED, ERRCODE_INDEX_CORRUPTED, ERRCODE_INSUFFICIENT_RESOURCES, ERRCODE_OPERATOR_INTERVENTION, ERRCODE_SYSTEM_ERROR, FATAL};
+        match (e, self.host.as_ref().or(self.shim.as_ref())) {
+            (Error::Raised(_) | Error::Fault { .. }, None) => true,
+            (Error::Raised(_) | Error::Fault { .. } | Error::Host(_), Some(p)) => {
+                let code = p.sqlstate();
+                let stops = [ERRCODE_OPERATOR_INTERVENTION, ERRCODE_INSUFFICIENT_RESOURCES, ERRCODE_SYSTEM_ERROR].contains(&errcode_to_category(code)) || [ERRCODE_DATA_CORRUPTED, ERRCODE_INDEX_CORRUPTED].contains(&code);
+                p.level() < FATAL && !stops
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Drop for StashScope {

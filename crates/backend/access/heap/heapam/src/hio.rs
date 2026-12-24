@@ -19,6 +19,7 @@ pub const HEAP_INSERT_FROZEN: i32 = 0x0004;
 pub const HEAP_INSERT_NO_LOGICAL: i32 = 0x0008;
 pub const HEAP_INSERT_SPECULATIVE: i32 = 0x0010;
 pub const HEAP_INSERT_SINGLE_PAGE_EXTEND: i32 = 0x4000;
+pub const HEAP_INSERT_ROW_PLACEMENT: i32 = 0x2000;
 
 pub const HEAP_DEFAULT_FILLFACTOR: i32 = 100;
 
@@ -57,6 +58,40 @@ pub fn GetBulkInsertState() -> BulkInsertStateData {
         already_extended_by: 0,
         block_run: None,
     }
+}
+
+/// A bulk insert state for rows placed one by one (`HEAP_INSERT_ROW_PLACEMENT`): no ring, as `heap_insert` without a
+/// state reads the target through the shared pool.
+pub fn GetRowInsertState() -> BulkInsertStateData {
+    BulkInsertStateData {
+        strategy: None,
+        current_buf: None,
+        next_free: InvalidBlockNumber,
+        last_free: InvalidBlockNumber,
+        already_extended_by: 0,
+        block_run: None,
+    }
+}
+
+/// The pages a row-placed batch extended by and did not fill go to the FSM, where the next insert looks.
+pub fn RecordUnusedBulkPages(
+    relation: &RelationData<'_>,
+    bistate: &mut BulkInsertStateData,
+) -> PgResult<()> {
+    let (first, last) = (bistate.next_free, bistate.last_free);
+    if first == InvalidBlockNumber {
+        return Ok(());
+    }
+    bistate.next_free = InvalidBlockNumber;
+    bistate.last_free = InvalidBlockNumber;
+    for block in first..=last {
+        freespace_seams::record_page_with_free_space::call(
+            relation,
+            block,
+            BLCKSZ - SizeOfPageHeaderData,
+        )?;
+    }
+    freespace_seams::free_space_map_vacuum_range::call(relation, first, last + 1)
 }
 
 /// `ReleaseBulkInsertStatePin` (heapam.c).
@@ -101,6 +136,7 @@ fn RelationAddBlocks(
     bistate: &mut Option<&mut BulkInsertStateData>,
     num_pages: i32,
     use_fsm: bool,
+    row_placement: bool,
 ) -> PgResult<(BufferPin, bool)> {
     let extend_by_pages = if bistate.is_none() && !use_fsm {
         1
@@ -119,7 +155,7 @@ fn RelationAddBlocks(
             0
         };
         pages += pages * waitcount;
-        if let Some(bi) = bistate.as_deref() {
+        if let Some(bi) = bistate.as_deref().filter(|_| !row_placement) {
             pages = pages.max(bi.already_extended_by);
         }
         pages.min(MAX_BUFFERS_TO_EXTEND_BY)
@@ -259,6 +295,7 @@ pub fn RelationGetBufferForTuple<'mcx>(
     num_pages: i32,
 ) -> PgResult<BufferPin> {
     let use_fsm = (options & HEAP_INSERT_SKIP_FSM) == 0;
+    let row_placement = (options & HEAP_INSERT_ROW_PLACEMENT) != 0;
     let len = (len + MAXALIGN - 1) & !(MAXALIGN - 1);
     let num_pages = num_pages.max(1);
 
@@ -296,7 +333,7 @@ pub fn RelationGetBufferForTuple<'mcx>(
 
     let other_block = other_pin.map(|p| p.block_number());
 
-    let mut target_block = match bistate.as_deref().and_then(|bi| bi.current_buf.as_ref()) {
+    let mut target_block = match bistate.as_deref().filter(|_| !row_placement).and_then(|bi| bi.current_buf.as_ref()) {
         Some(cur) => cur.block_number(),
         None if run_mode => InvalidBlockNumber,
         None => relation_get_target_block(relation),
@@ -410,7 +447,24 @@ pub fn RelationGetBufferForTuple<'mcx>(
             let next_free = bistate
                 .as_deref()
                 .map_or(InvalidBlockNumber, |bi| bi.next_free);
-            if next_free != InvalidBlockNumber {
+            if row_placement && use_fsm {
+                target_block = freespace_seams::record_and_get_page_with_free_space::call(
+                    relation,
+                    target_block,
+                    page_free_space,
+                    target_free_space,
+                )?;
+                if target_block == InvalidBlockNumber && next_free != InvalidBlockNumber {
+                    target_block = next_free;
+                    let bi = bistate.as_deref_mut().expect("next_free is a bistate's");
+                    if next_free >= bi.last_free {
+                        bi.next_free = InvalidBlockNumber;
+                        bi.last_free = InvalidBlockNumber;
+                    } else {
+                        bi.next_free += 1;
+                    }
+                }
+            } else if next_free != InvalidBlockNumber {
                 let bi = bistate.as_deref_mut().unwrap();
                 debug_assert!(bi.next_free <= bi.last_free);
                 if use_fsm {
@@ -459,7 +513,7 @@ pub fn RelationGetBufferForTuple<'mcx>(
         }
 
         let (pin, mut unlocked_target) =
-            RelationAddBlocks(relation, &mut bistate, num_pages, use_fsm)?;
+            RelationAddBlocks(relation, &mut bistate, num_pages, use_fsm, row_placement)?;
         target_block = pin.block_number();
 
         if unlocked_target {

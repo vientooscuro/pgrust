@@ -75,6 +75,8 @@ mod t_lifetime_kept_inputs;
 mod t_lockrows_no_locking_mark;
 #[path = "memoize_purge.rs"]
 mod t_memoize_purge;
+#[path = "modifytable_batch.rs"]
+mod t_modifytable_batch;
 #[path = "modifytable_partwrite.rs"]
 mod t_modifytable_partwrite;
 #[path = "modifytable_relset_writes.rs"]

@@ -260,6 +260,11 @@ impl TriggerHost {
         trigger::ExecARInsertTriggers(mcx, heap, desc.as_ref(), tid, recheck, if moved.is_some() { None } else { capture }, Some(&mut when), conv.as_ref())
     }
 
+    /// Each written row queues its AFTER ROW event or goes to a transition table (`after_insert`).
+    pub fn after_rows(&self) -> bool {
+        self.after
+    }
+
     pub fn reads_rows(&self) -> bool {
         self.after || self.before.is_some()
     }

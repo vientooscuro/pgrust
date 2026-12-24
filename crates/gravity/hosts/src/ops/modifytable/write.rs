@@ -62,11 +62,13 @@ pub struct WriteRecipe {
     pub conflict: Conflict,
     pub arbiters: Vec<Oid>,
     pub defer: bool,
+    pub apart: bool,
+    pub batch: bool,
 }
 
 impl WriteRecipe {
     pub fn from_plan(p: &WritePlan) -> WriteRecipe {
-        WriteRecipe { heap: p.target_rel, cmd: p.cmd, conflict: p.conflict, arbiters: p.arbiters.to_vec(), defer: p.defer } // alloc: Node
+        WriteRecipe { heap: p.target_rel, cmd: p.cmd, conflict: p.conflict, arbiters: p.arbiters.to_vec(), defer: p.defer, apart: p.apart, batch: p.batch } // alloc: Node
     }
 }
 
@@ -155,6 +157,20 @@ pub struct WriteHost {
     /// D1112 row B: a move parked at its destination's check (`Park::Move`): the deleted source row and whether the
     /// foreign-key leg follows the insert half.
     move_fk: Option<(ItemPointerData, bool)>,
+    /// The rows held back (`WritePlan.batch`) while `batching`, this execution's answer (`batch_rows`): flushed when full, at
+    /// the driver's `settle` and before a row that goes in on its own; made at the first row held, dropped at unbind.
+    batch: Option<Box<crate::ops::modifytable::write_batch::RowBatch>>,
+    batching: bool,
+    /// A routed leaf's answer (`run_batched`), asked at the first run of rows long enough.
+    leaf_batches: Option<bool>,
+    /// The insert state the rows that go in one by one share from the second on (`pins`): their target page stays pinned
+    /// from row to row. Only while nothing reads the table between two of them (`WritePlan.apart`: a reader prunes the page
+    /// if nobody else pins it) and no index insertion waits for another transaction: VACUUM FREEZE waits for the last pin,
+    /// and the deadlock detector does not see whose it is.
+    bulk: Option<tableam_vocab::BulkInsertStateData>,
+    pins: bool,
+    /// This execution's rows take the short road (`plain_rows`).
+    plain: bool,
     oc_scratch: NodeScratch,
     scratch: NodeScratch,
     defer: bool,
@@ -270,7 +286,7 @@ fn tm_error(what: &'static str, r: TM_Result, tmfd: &TM_FailureData, cid: Comman
 
 impl WriteHost {
     pub fn new(plan: &WritePlan) -> WriteHost {
-        WriteHost { recipe: WriteRecipe::from_plan(plan), heap: None, parked: None, maint: IndexMaint::new(plan.indexes()), slot: None, cid: 0, recheck_pos: ScanPos::NONE, values: Vec::new(), nulls: Vec::new(), constraints: WriteConstraints::new(), generated: crate::ops::modifytable::write_generated::StoredGenerated::new(), partition: PartitionCheck::new(), modified: None, cols_owned: false, triggers: None, view: None, view_rows: None, view_del: None, merge: MergeOps::NONE, checks: None, checks_of: plan.checks_of, wco: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, bound: false, routed: false, root: None, root_stmt: None, under_root: plan.route.as_ref().filter(|_| plan.cmd != Cmd::Insert).map(|r| r.root), scratch: NodeScratch::new("GravityWriteHost"), oc: None, existing: None, snapshot: None, crosscheck: None, lockmode: None, deleted: None, deleted_filled: false, epq: None, epq_ready: false, mover: None, mover_owned: false, moved: false, moved_in: false, inserted: ItemPointerData::default(), old: plan.old, old_filled: false, sys: crate::ops::modifytable::write_sys::SysCols::new(plan), park: Park::None, move_fk: None, oc_scratch: NodeScratch::new("GravityWriteConflict"), defer: false, refetch: false }.with_plan_mover(plan) // alloc: Node
+        WriteHost { recipe: WriteRecipe::from_plan(plan), heap: None, parked: None, maint: IndexMaint::new(plan.indexes()), slot: None, cid: 0, recheck_pos: ScanPos::NONE, values: Vec::new(), nulls: Vec::new(), constraints: WriteConstraints::new(), generated: crate::ops::modifytable::write_generated::StoredGenerated::new(), partition: PartitionCheck::new(), modified: None, cols_owned: false, triggers: None, view: None, view_rows: None, view_del: None, merge: MergeOps::NONE, checks: None, checks_of: plan.checks_of, wco: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, bound: false, routed: false, root: None, root_stmt: None, under_root: plan.route.as_ref().filter(|_| plan.cmd != Cmd::Insert).map(|r| r.root), scratch: NodeScratch::new("GravityWriteHost"), oc: None, existing: None, snapshot: None, crosscheck: None, lockmode: None, deleted: None, deleted_filled: false, epq: None, epq_ready: false, mover: None, mover_owned: false, moved: false, moved_in: false, inserted: ItemPointerData::default(), old: plan.old, old_filled: false, sys: crate::ops::modifytable::write_sys::SysCols::new(plan), park: Park::None, move_fk: None, batch: None, batching: false, leaf_batches: None, bulk: None, pins: false, plain: false, oc_scratch: NodeScratch::new("GravityWriteConflict"), defer: false, refetch: false }.with_plan_mover(plan) // alloc: Node
     }
 
     /// H-f: THIS statement's MERGE subcommands (`fireBSTriggers`' set; a view's per-action INSTEAD OF hosts).
@@ -546,6 +562,8 @@ impl WriteHost {
         if self.recipe.conflict != Conflict::None && self.existing.is_none() {
             self.existing = Some(tableam::table_slot_create(mcx, &heap)?);
         }
+        self.batching = !self.routed && self.batch_rows(&heap);
+        self.plain = self.plain_rows(&heap);
         self.cid = cid;
         self.crosscheck = crosscheck_now();
         if matches!(self.recipe.cmd, Cmd::Update | Cmd::Delete) && heap.rd_rel.relkind == RELKIND_RELATION && !heap_rel(&heap) {
@@ -561,6 +579,77 @@ impl WriteHost {
     /// PGRCSERVE M1: the plan's `defer` on another table AM, unless a row trigger reads each row, ON CONFLICT or a moved row.
     fn defer_rows(&self, heap: &Relation<'_>) -> bool {
         self.recipe.defer && self.recipe.conflict == Conflict::None && !self.moved_in && writable_am(heap) && !self.triggers.as_ref().is_some_and(|t| t.reads_rows())
+    }
+
+    /// The plan's `batch` stands for this target as bound: a heap table of the user's, written directly, whose rows no BEFORE
+    /// ROW trigger, check option or conflict arm looks at one by one.
+    fn batch_rows(&self, heap: &Relation<'_>) -> bool {
+        self.recipe.batch && self.recipe.cmd == Cmd::Insert && self.recipe.conflict == Conflict::None && writable_target(heap) && heap.rd_id >= types_core::catalog::FirstNormalObjectId && !self.moved_in && self.wco.is_none() && !self.triggers.as_ref().is_some_and(|t| t.before.is_some())
+    }
+
+    /// An INSERT whose row is the plan's cells and nothing else: no view, conflict arm, check option, BEFORE ROW trigger, stored
+    /// generated column, partition bound or system column of RETURNING. Its rows skip the general row op (`insert_plain`).
+    fn plain_rows(&self, heap: &Relation<'_>) -> bool {
+        self.recipe.cmd == Cmd::Insert
+            && self.recipe.conflict == Conflict::None
+            && writable_target(heap)
+            && !heap.rd_rel.relispartition
+            && !heap.rd_att.constr.as_deref().is_some_and(|c| c.has_generated_stored)
+            && !(self.routed || self.moved_in || self.sys.on)
+            && self.wco.is_none()
+            && !self.triggers.as_ref().is_some_and(|t| t.before.is_some())
+    }
+
+    fn unpin(&mut self) {
+        if let Some(b) = self.bulk.as_mut() {
+            b.current_buf = None;
+        }
+    }
+
+    /// The rows held back go in (write_batch.rs).
+    fn flush(&mut self, heap: &Relation<'static>) -> PgResult<()> {
+        self.unpin();
+        match self.batch.as_mut() {
+            Some(b) => b.flush(heap, self.cid, &mut self.maint, self.triggers.as_mut(), self.root.as_ref()),
+            None => Ok(()),
+        }
+    }
+
+    /// A batched row, checked: held back, or (one the toaster takes) in on its own after the rows held before it.
+    fn hold_row(&mut self, heap: &Relation<'static>, n: usize) -> PgResult<bool> {
+        let natts = heap.rd_att.natts as usize;
+        let b = self.batch.get_or_insert_with(|| Box::new(crate::ops::modifytable::write_batch::RowBatch::new(natts))); // alloc: Exec
+        let held = b.hold(heap, &self.values[..n], &self.nulls[..n])?;
+        if held {
+            return if b.full() { self.flush(heap).map(|()| true) } else { Ok(true) };
+        }
+        self.flush(heap)?;
+        self.batch.as_mut().expect("made above").end(heap)?;
+        Ok(false)
+    }
+
+    /// A routed leaf (`write_route.rs`): whether the rows from here to the next `settle_pg` are held back. The leaf's own
+    /// expressions are the leaf's facts, which the plan of the root does not read (`Facts::row_exprs`).
+    pub(crate) fn run_batched(&mut self, on: bool) {
+        if on && self.leaf_batches.is_none() {
+            let heap = self.heap.as_ref().expect("gravity: a run on an unbound writer");
+            // the arena holds the walk's lists over one table's expressions
+            let apart = |arena: gravity_program::Arena| gravity_decompose::effects::own_exprs_apart(&crate::facts::RelcacheFacts::new(self.scratch.exec_mcx()), arena.handle(), heap.rd_id, false);
+            self.leaf_batches = Some(self.batch_rows(heap) && gravity_program::Arena::try_new(1 << 16).is_some_and(apart));
+        }
+        self.batching = on && self.leaf_batches == Some(true);
+        if !on {
+            // settled: a leaf between its runs keeps no buffer
+            self.batch = None;
+        }
+    }
+
+    /// `Writer::settle`'s flush and the end of the pages it extended by.
+    pub(crate) fn settle_pg(&mut self) -> PgResult<()> {
+        let Some(heap) = self.heap.take() else { return Ok(()) };
+        let r = self.flush(&heap).and_then(|()| self.batch.as_mut().map_or(Ok(()), |b| b.end(&heap)));
+        self.heap = Some(heap);
+        r
     }
 
     /// The row-trigger bind with the statement half it takes: a routed leaf's is the route host's root's, a
@@ -619,6 +708,13 @@ impl WriteHost {
             return Ok(());
         }
         self.bound = false;
+        // rows still held are a failed statement's
+        self.batch = None;
+        self.batching = false;
+        self.leaf_batches = None;
+        self.bulk = None;
+        self.pins = false;
+        self.plain = false;
         if std::mem::replace(&mut self.refetch, false) {
             tableam::table_modify_refetch_end();
         }
@@ -983,6 +1079,56 @@ impl WriteHost {
         }
     }
 
+    /// A checked row goes in: held by the batch, or its version, index entries and AFTER ROW event now.
+    fn insert_row(&mut self, mcx: Mcx<'static>, heap: &Relation<'static>, values: &[Word], isnull: &[u8], n: usize) -> PgResult<()> {
+        // an exclusion constraint's check after a row reads the heap (`WritePlan.apart`)
+        let apart = !self.maint.probes_heap();
+        if apart && self.batching && self.hold_row(heap, n)? {
+            self.sys.unplaced(heap.rd_id);
+            return Ok(());
+        }
+        let tid = if heap_rel(heap) {
+            let mut tup = heaptuple::heap_form_tuple(mcx, &heap.rd_att, &self.values[..n], &self.nulls[..n])?;
+            let bulk = if self.pins { Some(self.bulk.get_or_insert_with(heapam::hio::GetRowInsertState)) } else { None };
+            heapam::heap_insert(heap, tup.as_tuple_mut(), self.cid, if bulk.is_some() { tableam_vocab::TABLE_INSERT_ROW_PLACEMENT } else { 0 }, bulk)?;
+            self.pins = apart && !self.maint.may_wait() && self.recipe.apart && !(self.routed || self.moved_in) && !self.triggers.as_ref().is_some_and(|t| t.before.is_some());
+            self.sys.from_tuple(tup.as_tuple(), heap.rd_id);
+            tup.as_tuple().t_self
+        } else {
+            let tid = self.insert_via_am(mcx, heap, n)?;
+            self.sys.from_slot(self.slot.as_ref().expect("the leaf's slot"), heap.rd_id)?;
+            tid
+        };
+        self.inserted = tid;
+        // PGRCSERVE M1: a deferred row has no position yet; its entries come once its AM places it (the drain)
+        if !self.defer || types_tuple::itemptr::ItemPointerIsValid(&tid) {
+            self.maint.insert(mcx, heap, &tid, values, isnull, false, false)?;
+        }
+        if self.defer {
+            crate::ops::modifytable::trigger_stmt::drain_placed(self.oc_scratch.exec_mcx(), heap)?;
+        }
+        if let Some(t) = self.triggers.as_mut() {
+            if self.moved_in {
+                t.after_insert_moved(mcx, heap, self.root.as_ref(), tid, self.maint.rechecks())?;
+            } else {
+                t.after_insert(mcx, heap, self.root.as_ref(), tid, self.maint.rechecks())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `insert_plain`'s row: its cells, its constraints, the row in.
+    fn plain_row(&mut self, heap: &Relation<'static>, values: &[Word], isnull: &[u8]) -> PgResult<()> {
+        let (mcx, n) = (self.scratch.exec_mcx(), values.len());
+        // bounded("key-columns: one cell per column of the row, at most MaxTupleAttributeNumber (1664) columns")
+        for k in 0..n {
+            self.values[k] = Datum::from_u64(values[k]);
+            self.nulls[k] = isnull[k] != 0;
+        }
+        self.constraints.check(self.oc_scratch.exec_mcx(), mcx, heap, &self.values[..n], &self.nulls[..n], self.modified, self.root.as_ref())?;
+        self.insert_row(mcx, heap, values, isnull, n)
+    }
+
     fn write_op(&mut self, heap: &Relation<'static>, op: WriteOp, pos: ScanPos, values: &[Word], isnull: &[u8], n: usize, tmfd: &mut TM_FailureData) -> PgResult<Outcome> {
         let mcx = self.scratch.exec_mcx();
         if self.view.is_some() || self.view_rows.is_some() || self.view_del.is_some() {
@@ -1014,31 +1160,7 @@ impl WriteHost {
                 if !self.routed || self.triggers.as_ref().is_some_and(|t| t.before_insert_row()) {
                     self.partition.check(self.scratch.mcx(), self.oc_scratch.exec_mcx(), mcx, heap, &self.values[..n], &self.nulls[..n], self.modified, false, self.root.as_ref())?;
                 }
-                let tid = if tableam_vocab::TableAm::of(heap) == Some(tableam_vocab::TableAm::Heap) {
-                    let mut tup = heaptuple::heap_form_tuple(mcx, &heap.rd_att, &self.values[..n], &self.nulls[..n])?;
-                    heapam::heap_insert(heap, tup.as_tuple_mut(), self.cid, 0, None)?;
-                    self.sys.from_tuple(tup.as_tuple(), heap.rd_id);
-                    tup.as_tuple().t_self
-                } else {
-                    let tid = self.insert_via_am(mcx, heap, n)?;
-                    self.sys.from_slot(self.slot.as_ref().expect("the leaf's slot"), heap.rd_id)?;
-                    tid
-                };
-                self.inserted = tid;
-                // PGRCSERVE M1: a deferred row has no position yet; its entries come once its AM places it (the drain)
-                if !self.defer || types_tuple::itemptr::ItemPointerIsValid(&tid) {
-                    self.maint.insert(mcx, heap, &tid, values, isnull, false, false)?;
-                }
-                if self.defer {
-                    crate::ops::modifytable::trigger_stmt::drain_placed(self.oc_scratch.exec_mcx(), heap)?;
-                }
-                if let Some(t) = self.triggers.as_mut() {
-                    if self.moved_in {
-                        t.after_insert_moved(mcx, heap, self.root.as_ref(), tid, self.maint.rechecks())?;
-                    } else {
-                        t.after_insert(mcx, heap, self.root.as_ref(), tid, self.maint.rechecks())?;
-                    }
-                }
+                self.insert_row(mcx, heap, values, isnull, n)?;
                 self.row_end(mcx, heap, n, Outcome::Done)
             }
             WriteOp::Update => {
@@ -1499,6 +1621,26 @@ impl Writer for WriteHost {
         self.row_op(op, pos, values, isnull)
     }
 
+    fn insert_plain(&mut self, values: &[Word], isnull: &[u8]) -> Option<Result<()>> {
+        if !self.plain {
+            return None;
+        }
+        let r = match self.open_indexes(WriteOp::Insert) {
+            Ok(true) => {
+                let heap = self.heap.take().expect("gravity: write on an unbound writer");
+                let r = self.plain_row(&heap, values, isnull);
+                self.heap = Some(heap);
+                r.map_err(crate::stash)
+            }
+            Ok(false) => Err(crate::unsupported()),
+            Err(e) => Err(crate::stash(e)),
+        };
+        self.scratch.reset_exec();
+        #[cfg(debug_assertions)]
+        clobber_row_context(&mut self.scratch);
+        Some(r)
+    }
+
     fn sub_call(&mut self) -> Result<*mut u64> {
         // D1112 row B: a moved row's destination parked (its move host hands the call)
         if self.park == Park::Move {
@@ -1623,6 +1765,28 @@ impl Writer for WriteHost {
         values[..n].copy_from_slice(&w[..n]);
         isnull[..n].copy_from_slice(&wn[..n]);
         true
+    }
+
+    fn settle(&mut self, failed: Option<&gravity_driver::Error>) -> Result<()> {
+        self.unpin();
+        let Some(b) = self.batch.as_ref() else { return Ok(()) };
+        let Some(e) = failed else { return self.settle_pg().map_err(crate::stash) };
+        if b.is_empty() {
+            return Ok(());
+        }
+        let own = crate::StashScope::enter();
+        if !own.ends_a_row(e) {
+            self.batch = None;
+            return Ok(());
+        }
+        match self.settle_pg() {
+            Ok(()) => Ok(()),
+            Err(first) => {
+                drop(own);
+                drop(crate::take_any_error());
+                Err(crate::stash(first))
+            }
+        }
     }
 
     fn unbind(&mut self) {

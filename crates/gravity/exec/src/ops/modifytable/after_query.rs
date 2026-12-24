@@ -77,6 +77,7 @@ pub fn finish(cmd: Cmd, skip_queue: bool) -> PgResult<()> {
     if cmd != Cmd::Select {
         // D3293: the leaves written through their table AM finish its bulk insert first (their rows stand before any
         // AFTER trigger reads them)
+        gravity_hosts::ops::modifytable::trigger_stmt::batches_written()?;
         gravity_hosts::ops::modifytable::trigger_stmt::finish_am()?;
         gravity_hosts::ops::modifytable::trigger_stmt::fire_as()?;
         if !skip_queue {
