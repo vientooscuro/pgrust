@@ -29,6 +29,8 @@ Q = {
     "read twice": RUN + ", b as materialized (select id, n from r where n > 1) select * from (select * from b union all select id, n from r) x order by id, n",
     "unordered": RUN + ", b as materialized (select id, n from r where n > 1) select * from b union all select id, n from r",
     "raises late": RUN + ", b as materialized (select id, n from r where n > 1) select id, 100 / (id - 390) as q from (select * from b union all select id, n from r) x order by id",
+    # no program is lowered for a reader that may stop: the sorted CTE under a LIMIT
+    "limited": RUN + ", b as materialized (select id, n from r order by id) select id, n from b limit 300",
     "random": RUN + ", b as materialized (select id, n from r where n > 1) select id, random() < 2 as ok, clock_timestamp() > 'epoch' as later, gen_random_uuid() is not null as u from (select * from b union all select id, n from r) x order by id",
 }
 # A plan Gravity refuses, whose replacement it takes: the row marks forbid reading ahead, not planning again.

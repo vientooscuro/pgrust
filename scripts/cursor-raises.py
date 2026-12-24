@@ -38,6 +38,7 @@ SHAPES = {
     "cte joined": "with x as materialized (select a.k, a.v from a where {a}) select x.k, y.v from x join x y on y.k = x.k",
     "recursion": "with recursive r(k) as (select 1 union all select r.k + 1 from r join a on a.k = r.k where {a} and r.k < 2000) select k from r",
     "recursion through a cte": "with recursive r(k) as (select 1 union all select r.k + 1 from r join a on a.k = r.k where {a} and r.k < 2000), x as materialized (select k from r) select x.k from x union all select k from r",
+    "recursion through a sorted cte": "with recursive r(k) as (select 1 union all select r.k + 1 from r join a on a.k = r.k where {a} and r.k < 2000), x as materialized (select k from r order by k) select k from x limit 1900",
     "union": "select a.k from a where {a} union select b.k from b where {b}",
     "union, sorted": "select a.k from a where {a} union select b.k from b where {b} order by 1",
     "intersect": "select a.k from a where {a} intersect all select b.k from b",

@@ -469,6 +469,7 @@ test: lockrows-limit-over-join
 test: lockrows-merge-recheck
 test: lockrows-replan-roads
 test: lockrows-replan-source
+test: cursor-union-through-cte
 test: insert-batch-conflicts
 test: insert-batch-order
 test: fk-check-probe
