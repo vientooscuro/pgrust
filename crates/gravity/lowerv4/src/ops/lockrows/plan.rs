@@ -363,12 +363,23 @@ pub(crate) struct PlanState {
     pub(crate) limit: Option<(usize, usize)>,
 }
 
+/// Whether a correlated SubPlan reads a CTE of its own, filled again per outer row. EvalPlanQual's CteScan reads the
+/// store its statement filled for the row's old version (EvalPlanQualStart copies the CTE's param), where the rerun
+/// fills one for the newest: another value.
+pub(crate) fn sub_cte(gx: &crate::graph::Gx<'_, '_>) -> bool {
+    let rerun = |q: i32| gx.graph.reruns.iter().any(|r| r.plan_id != 0 && r.pipelines.iter().any(|&x| i32::from(x) == q));
+    gx.graph.init_plans.iter().any(|i| matches!(i.link, SubLink::Cte) && rerun(i.pipeline as i32))
+}
+
 /// Whether the LIMIT / OFFSET `jl` above lock op `j` of pipeline `k` counts the row the runner's recheck hands on
 /// (ops/limit/lower.rs declares its words, exec rerun/epq.rs counts in them): PostgreSQL's ExecLimit counts the row
 /// ExecLockRows returns after EvalPlanQual like any other. The one bound above the lock, its count and OFFSET constants or
 /// bind-time words, no WITH TIES, in no union's arm.
 pub(crate) fn carry(px: &mut Px<'_, '_>, k: usize, j: usize, jl: usize) -> bool {
     let gx = px.gx;
+    if sub_cte(gx) {
+        return false;
+    }
     let p = &gx.pipelines()[k];
     let Some(d) = crate::frame::iface::demand(&p.ops[jl]).filter(|d| !d.ties) else { return false };
     let bound = |b: &gravity_decompose::graph::Bound<'_>| !crate::lifetime::bound::rebinds(gx, k, b) && !crate::rerun::params_bound::computed(b);

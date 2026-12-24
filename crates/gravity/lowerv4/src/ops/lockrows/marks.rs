@@ -284,7 +284,8 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, node: i32, d: &L
             // merge's pair (D3289)
             // a LEFT one too: FOR UPDATE never reaches its nullable side, whose REFERENCE row a null-extended row holds
             // none of (`null_empty`), so the merge null-extends again
-            Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT, .. }) => {}
+            Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_INNER, .. }) => {}
+            Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_LEFT, .. }) if !crate::ops::lockrows::plan::sub_cte(gx) => {}
             // D3287 PULLNEST (a FOR UPDATE cursor's fast-start plan: LockRows -> Nested Loop, the inner a Materialize over
             // the other relation's scan): or each locked relation the lock pipeline's own scan or, over a family's settled
             // union (`fam`), one of its children's feeds, the recheck substituting its newest version there (gated on the

@@ -41,7 +41,7 @@ pub fn replannable(stmt: &PlannedStmt<'_>) -> bool {
 /// `stmt` is a SELECT that locks rows, and which rows it returns and locks is no plan's choice: no LIMIT. Their order is
 /// the plan's where no ORDER BY sets it, as in PostgreSQL.
 pub fn replannable_lock(stmt: &PlannedStmt<'_>) -> bool {
-    stmt.commandType == CmdType::CMD_SELECT && !stmt.rowMarks.is_nil() && !stmt.hasModifyingCTE && order_free(stmt)
+    stmt.commandType == CmdType::CMD_SELECT && !stmt.rowMarks.is_nil() && !stmt.hasModifyingCTE && order_free(stmt) && !sub_cte(stmt)
 }
 
 /// `stmt` writes, and no part of what it writes is picked by its rows' order, which is the plan's: no ON CONFLICT (the
@@ -52,16 +52,22 @@ pub fn replannable_write(stmt: &PlannedStmt<'_>) -> bool {
 }
 
 fn order_free(stmt: &PlannedStmt<'_>) -> bool {
-    fn ordered(n: Node<'_>) -> bool {
-        if n.as_limit().is_some() || n.as_modify_table().is_some_and(|m| m.onConflictAction != 0) {
-            return true;
-        }
-        let list = n.as_append().map(|a| &a.appendplans).or_else(|| n.as_merge_append().map(|a| &a.mergeplans));
-        list.is_some_and(|l| l.iter().any(ordered))
-            || n.as_subquery_scan().and_then(|s| s.subplan).is_some_and(ordered)
-            || n.as_plan().is_some_and(|p| p.lefttree.is_some_and(ordered) || p.righttree.is_some_and(ordered))
-    }
-    stmt.utilityStmt.is_none() && !stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).any(ordered)
+    let ordered = |n: Node<'_>| n.as_limit().is_some() || n.as_modify_table().is_some_and(|m| m.onConflictAction != 0);
+    stmt.utilityStmt.is_none() && !stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).any(|n| holds(n, &ordered))
+}
+
+/// A CTE read inside a subplan: its rows at a recheck are the old version's in PostgreSQL, the newest one's here (lowerv4
+/// lockrows `sub_cte`), so no plan is looked for that would hand them out.
+fn sub_cte(stmt: &PlannedStmt<'_>) -> bool {
+    stmt.subplans.iter().flatten().any(|n| holds(n, &|n| n.as_cte_scan().is_some()))
+}
+
+fn holds(n: Node<'_>, is: &dyn Fn(Node<'_>) -> bool) -> bool {
+    let list = n.as_append().map(|a| &a.appendplans).or_else(|| n.as_merge_append().map(|a| &a.mergeplans));
+    is(n)
+        || list.is_some_and(|l| l.iter().any(|n| holds(n, is)))
+        || n.as_subquery_scan().and_then(|s| s.subplan).is_some_and(|n| holds(n, is))
+        || n.as_plan().is_some_and(|p| p.lefttree.is_some_and(|n| holds(n, is)) || p.righttree.is_some_and(|n| holds(n, is)))
 }
 
 /// A plan of the very query `refused` was built from. Bind may be long past: since then the source may have been rewritten for

@@ -851,7 +851,7 @@ pub(crate) fn family_limit<'g>(gx: &crate::graph::Gx<'g, '_>, k: usize, j: usize
     let top = d.family()?;
     // lockrows FAMMERGE (gen part-0048): or over a MergeAppend of the leaves (no run-time pruning), its projection passing
     // the merged rows through
-    let merge = |o: &Op<'_>| matches!(o, Op::Append(AppendDesc::Merge { prune: None, .. }));
+    let merge = |o: &Op<'_>| !super::plan::sub_cte(gx) && matches!(o, Op::Append(AppendDesc::Merge { prune: None, .. }));
     if !p.ops[..j].iter().all(|o| sort_emit(o) || merge(o)) || !p.ops[j + 1..].iter().any(limit_op) {
         return None;
     }
@@ -1181,7 +1181,7 @@ fn admit(px: &mut Px<'_, '_>, k: usize, j: usize, d: &LockDesc<'_>, node: i32, p
     // D3656: or an INNER nest whose inner reads the quiet fill of a COPY-marked VALUES list (`lock_values_spool`)
     // or an INNER or LEFT merge join whose outer is the locked relation's own scan: its inner's sorted run is a producer the
     // recheck reruns over the substituted row (none where the join null-extended), as marks.rs's form reruns both sides
-    let merge = |o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT, .. }));
+    let merge = |o: &Op<'_>| !super::plan::sub_cte(gx) && matches!(o, Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT, .. }));
     let join = |o: &Op<'_>| crate::rerun::epq::marks::joins(o) || crate::rerun::epq::marks::nest_joins(o) || crate::rerun::epq::marks::nest_memo_joins(o) || left(o) || crate::rerun::epq::marks::lock_values_nest(gx, k, o, &d.marks) || crate::rerun::epq::marks::lock_values_spool(gx, k, o, &d.marks) || crate::rerun::epq::marks::nest_const(o) || merge(o);
     let below = p.ops[..j].iter().all(|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_)) || arm(o) || join(o));
     if am != Am::Heap || only || src != mark.relid || scanrelid != mark.rti || !below {

@@ -423,6 +423,12 @@ fn an_order_picked_write_keeps_its_refusal() {
     let lock = |tree| PlannedStmt { commandType: CmdType::CMD_SELECT, planTree: Some(tree), rowMarks: marks(), ..PlannedStmt::default() };
     assert!(replannable(&lock(leaf())));
     assert!(!replannable(&lock(limit())), "LIMIT .. FOR UPDATE");
+    // a CTE's own plan may be any, the reader of one inside a subplan not
+    let beside = |sub| PlannedStmt { subplans: types_nodes::list::OptNodeList::make1(m, Some(sub)).unwrap(), ..lock(leaf()) };
+    let cte = Node::mk(m, types_nodes::plannodes::CteScan::default()).unwrap();
+    let read = Node::mk(m, ResultPlan { plan: Plan { lefttree: Some(cte), ..Plan::default() }, resconstantqual: None }).unwrap();
+    assert!(replannable(&beside(leaf())));
+    assert!(!replannable(&beside(read)), "its rows at a recheck are not PostgreSQL's");
 }
 
 #[test]
