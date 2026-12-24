@@ -353,6 +353,7 @@ pub fn file_side(ir: Program) -> SideRef {
     let weak = Arc::downgrade(&x);
     s.bytes += bytes;
     file_in_home(&mut s.sides, id, x);
+    // bounded("other: each turn takes one module or side out of the cache, or ends the loop when none is left")
     while s.bytes > s.budget {
         if s.evict(None, Some(id), false).is_none() {
             break;
@@ -386,6 +387,7 @@ impl Flight {
     /// `Arc` goes, nothing is left in `inflight` or the map (`land` alone removes the key).
     fn wait(&self) -> PgResult<()> {
         let mut d = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        // bounded("other: polls the interrupt every WAIT_SLICE; the compiling thread lands its flight on every exit, an unwind included")
         while !*d {
             if gravity_tpde::interrupt_pending() {
                 return Err(backend_error(String::from(INTERRUPTED))); // alloc: Cold
@@ -509,6 +511,7 @@ pub fn get_or_compile_all(program: &Program, entries: &[Func], compile: impl FnO
 /// the whole module made a deep set-operation chain's compile quadratic).
 pub fn get_or_compile_keyed(key: CodeKey, program: &Program, entries: &[Func], compile: impl FnOnce(&'static MemoryContext) -> PgResult<gravity_tpde::Compiled<'static>>) -> PgResult<(Vec<Code>, Outcome)> {
     let t0 = Instant::now();
+    // bounded("other: a turn that finds no code compiles it itself or waits for the one compiling (`Flight::wait` polls)")
     let flight = loop {
         if let Some((codes, mut out)) = hit(key, entries) {
             out.ns = t0.elapsed().as_nanos() as u64;
@@ -606,6 +609,7 @@ fn compile_and_file(program: &Program, entries: &[Func], key: CodeKey, compile: 
     touch(&fresh);
     s.bytes += bytes;
     file_in_home(&mut s.map, key, fresh.clone());
+    // bounded("other: each turn takes one module or side out of the cache, or ends the loop when none is left")
     while s.bytes > s.budget {
         if s.evict(Some(key), None, false).is_none() {
             break;
@@ -631,6 +635,7 @@ pub fn trim_to(target: usize) -> usize {
     {
         let Ok(mut g) = CACHE.try_write() else { return 0 };
         let Some(s) = g.as_mut() else { return 0 };
+        // bounded("other: each turn takes one unused module or side out of the cache, or ends the loop when none is left")
         while s.bytes > target {
             let Some(v) = s.evict(None, None, true) else { break };
             gone.push(v); // alloc: Cold

@@ -118,6 +118,7 @@ pub fn arm() {
 /// postmaster's own bgworker start step) between polls. False = timed out.
 pub fn wait(tick: &dyn Fn()) -> bool {
     let t0 = MonoStamp::now();
+    // bounded("other: at most WAIT_MAX, before the first connection")
     while !DONE.load(Ordering::Acquire) {
         if waited(t0) > WAIT_MAX {
             let _ = elog::elog(WARNING, format!("gravity: the catalog pre-warm did not finish within {} s; accepting connections without it", WAIT_MAX.as_secs())); // alloc: Cold
@@ -165,6 +166,7 @@ pub fn report() -> Option<Report> {
 fn bgw_main(arg: u64) -> PgResult<()> {
     bgworker::BackgroundWorkerUnblockSignals();
     let t0 = MonoStamp::now();
+    // bounded("other: at most WAIT_MAX, on the pre-warm's own worker")
     while !ARMED.load(Ordering::Acquire) {
         if waited(t0) > WAIT_MAX {
             DONE.store(true, Ordering::Release);

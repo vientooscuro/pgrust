@@ -110,6 +110,7 @@ impl ProgramCache {
             return;
         }
         let bytes = program.cache_bytes();
+        // bounded("other: each turn evicts one entry (`evict_one`), until none is left")
         while !self.l2.is_empty() && (self.l2.len() >= self.max_entries || self.l2_bytes + bytes > self.budget_bytes) {
             self.evict_one();
         }
@@ -122,6 +123,7 @@ impl ProgramCache {
     /// entry is an L2 entry like any other (budget, eviction, `reset`).
     pub fn install(&mut self, front: ContentKey, program: Arc<Program>) {
         let bytes = program.cache_bytes();
+        // bounded("other: each turn evicts one entry (`evict_one`), until none is left")
         while !self.l2.is_empty() && (self.l2.len() >= self.max_entries || self.l2_bytes + bytes > self.budget_bytes) {
             self.evict_one();
         }
@@ -267,6 +269,7 @@ impl<V: Clone> SharedCache<V> {
             return (value, false);
         }
         let mut used: usize = s.values().map(|e| e.bytes).sum();
+        // bounded("other: each turn removes one entry of the shard, until none is left")
         while !s.is_empty() && (s.len() >= self.max_entries || used + bytes > self.budget_bytes) {
             let victim = s.iter().min_by_key(|(_, e)| e.last_use.load(Relaxed)).map(|(k, _)| *k).expect("a non-empty shard");
             let e = s.remove(&victim).expect("victim present");

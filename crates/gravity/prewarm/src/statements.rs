@@ -128,6 +128,7 @@ fn since_start() -> Duration {
 /// first connection. Returns when the chain is done or its budget is spent; the chain goes on by itself.
 pub(crate) fn wait(tick: &dyn Fn()) {
     let budget = wait_budget();
+    // bounded("other: at most `wait_budget`, before the first connection")
     while !DONE.load(Ordering::Acquire) && since_start() < budget {
         if pmsignal::CheckPostmasterSignal(pmsignal::PMSignalReason::PMSIGNAL_BACKGROUND_WORKER_CHANGE) {
             bgworker::BackgroundWorkerStateChange(true);

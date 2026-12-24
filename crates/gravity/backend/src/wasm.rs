@@ -113,6 +113,7 @@ pub(super) fn compiled_all(program: &Program, entries: &[Func]) -> PgResult<(Vec
         let now = st.clock;
         st.bytes += bytes;
         st.map.insert(key, Filed { installed, bytes, last_use: now }); // alloc: Cold
+        // bounded("other: each turn takes one module out of the map, down to the one just filed")
         while st.bytes > budget && st.map.len() > 1 {
             let Some(k) = st.map.iter().filter(|(k, _)| **k != key).min_by_key(|(_, f)| f.last_use).map(|(k, _)| *k) else { break };
             let f = st.map.remove(&k).expect("victim present");

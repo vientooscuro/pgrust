@@ -130,6 +130,7 @@ impl Points {
         let Some((owner, _)) = gravity_driver::stmt_context() else { return };
         let budget = crate::inputs::work_mem_kb().max(0) as usize * 1024 / 16;
         let mut capacity = MAX_ENTRIES;
+        // bounded("other: the capacity halves each turn, and 0 entries fit any budget")
         while capacity * size_of::<Entry>() > budget {
             capacity /= 2;
         }
