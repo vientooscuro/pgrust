@@ -320,7 +320,7 @@ pub(super) fn admit_any(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static Plan
     // H16 (d): a code-cache miss in this admission is tier 0 only under the rows the statement reads (knobs/tier0.rs; computed
     // at the first miss, never on a hit)
     let rows = || crate::inputs::knobs::tier0::rows_read(pstmt, mcx);
-    let before = memledger::net_now();
+    let before = b.admit_ctx_used();
     match admit::redelivering(|| gravity_backend::with_row_estimate(&rows, || admit_either(b, mcx, pstmt, params, notes, extended, counted, words, &mut *out))) {
         Ok(true) => {}
         r => {
@@ -343,7 +343,8 @@ pub(super) fn admit_any(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static Plan
         }
     }
     if let Some(a) = a.as_ref() {
-        a.memo.kept.set((memledger::net_now() - before).clamp(0, u32::MAX as i64) as u32);
+        // what the program's cache and the memos by its content took meanwhile outlives the admission: not its weight
+        a.memo.kept.set(b.admit_ctx_used().saturating_sub(before).min(u32::MAX as usize) as u32);
     }
     Ok(true)
 }

@@ -170,6 +170,7 @@ fn no_reads() -> (gravity_deps::Deps, core::cell::Cell<u64>) {
     (gravity_deps::Deps::default(), core::cell::Cell::new(gravity_deps::UNCHECKED))
 }
 
+
 impl Backend {
     #[doc(hidden)]
     pub fn new_for_test() -> Backend {
@@ -242,6 +243,11 @@ impl Backend {
     /// D3881: the admission context, for the admissions a freed level hands to the thread's pool (`admit::kept`).
     pub(crate) fn admit_root(&self) -> std::rc::Rc<gravity_driver::mem::root::Root> {
         self.admit_ctx.clone()
+    }
+
+    /// The bytes placed in the admissions' context now.
+    pub(crate) fn admit_ctx_used(&self) -> usize {
+        self.admit_ctx.used()
     }
 
     /// D3881: a freed deep level's state emptied for the next deep level built (`admit::kept`'s shells), as `new_deep`
@@ -604,8 +610,8 @@ impl Backend {
             g.adopt_sets();
         }
         if self.weights[i].bytes == 0 {
-            // measured where it was admitted; the parts' sizes for one that came another way (`admit::kept`), at least
-            let bytes = admit::kept::own_bytes(&served, &[]).max(served.memo.kept.get() as u64).min(u32::MAX as u64) as u32;
+            // what it placed in the admissions' context, and its own parts
+            let bytes = (admit::kept::own_bytes(&served, &[]) + served.memo.kept.get() as u64).min(u32::MAX as u64) as u32;
             self.weights[i].bytes = bytes;
             self.weight += bytes as u64;
         }
