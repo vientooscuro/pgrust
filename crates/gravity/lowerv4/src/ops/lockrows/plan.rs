@@ -383,7 +383,7 @@ pub(crate) fn carry(px: &mut Px<'_, '_>, k: usize, j: usize, jl: usize) -> bool 
     let p = &gx.pipelines()[k];
     let Some(d) = crate::frame::iface::demand(&p.ops[jl]).filter(|d| !d.ties) else { return false };
     let bound = |b: &gravity_decompose::graph::Bound<'_>| !crate::lifetime::bound::rebinds(gx, k, b) && !crate::rerun::params_bound::computed(b);
-    let ok = p.ops[j + 1..].iter().filter(|o| super::lower::limit_op(o)).count() == 1 && bound(d.count) && bound(d.offset) && px.union_of(k, jl).is_none() && crate::rerun::union_arms::cap_union(gx, k, jl).is_none();
+    let ok = p.ops[j + 1..].iter().filter(|o| super::lower::limit_op(o)).count() == 1 && bound(d.count) && bound(d.offset) && crate::rerun::union_arms::cap_union(gx, k, jl).is_none();
     if ok {
         px.lock_plan.limit = Some((k, jl));
     }
