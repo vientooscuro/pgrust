@@ -544,14 +544,15 @@ pub(crate) fn rerun_producer(entry: &mut gravity_driver::Entry, exec: &mut Exec,
         };
     }
     // ACTION-CTE (lowerv4 marks.rs `act_ctes`): a pulled CTE's plan is stepped past as `Producers::run` steps it
-    // (its store edge opened zeroed for its readers, `Entry::skip_pulled`), never run whole: the recheck's readers read and
-    // pull on the statement's one store through the CTE's object, as EvalPlanQual's CteScan reads the parent's tuplestore
+    // (its store edge opened zeroed for its readers, `Entry::skip_shared`), never run whole: the recheck's readers read
+    // the statement's one store through the CTE's object, as EvalPlanQual's CteScan reads the parent's tuplestore; one that
+    // needs a row the statement has not pulled yet refuses
     let p = exec.next_pipeline();
     let cte = exec.node().program().v4.iter().flat_map(|d| d.protos.iter()).any(|x| x.kind == gravity_program::protos::ProtoKind::Cte && usize::from(x.pipeline) == p);
     if cte && plan.deferred(p) {
         let readers = plan.pull_readers(p);
         if !readers.is_empty() {
-            return entry.skip_pulled(exec, &readers);
+            return entry.skip_shared(exec, &readers);
         }
     }
     // D3918: a later arm of a run that ended at its first arm is stepped past unopened, as `run_producer` steps it
