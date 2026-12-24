@@ -2145,6 +2145,7 @@ fn lazy_source_plans_a_new_binding_from_its_entry_and_copies_its_trees_once() {
     assert_eq!(PLANNER_CALLS.with(Cell::get), planned + 2, "no entry holds a plan for 9");
     assert_eq!(lazy_counts().1, copied + 1, "the planner copied the entry's query list");
     assert_eq!(plan_text(lazy_plan), plan_text(eager_plan));
+    assert!(!CachedPlanIsCopied(lazy_plan), "made here, so it may be offered");
     assert!(CachedPlanSharedSelect(lazy) && holds_no_trees(lazy));
     assert!(with_source(lazy, |s| s.source_ctx.is_null() && s.query_ctx.is_null()));
 

@@ -1130,6 +1130,11 @@ pub fn CachedPlanIsOwn(cplan: CachedPlanHandle) -> bool {
     with_cache(|pc| shared::plan_opt(pc, cplan).is_some_and(|p| p.own_constant || p.withheld))
 }
 
+/// This plan was taken from a published entry, not made here. The handle may be stale.
+pub fn CachedPlanIsCopied(cplan: CachedPlanHandle) -> bool {
+    with_cache(|pc| shared::plan_opt(pc, cplan).is_some_and(|p| p.shared.is_some()))
+}
+
 fn bump_inval_counter() {
     INVAL_COUNTER.with(|c| c.set(c.get().wrapping_add(1)));
 }

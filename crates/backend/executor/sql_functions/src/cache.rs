@@ -731,8 +731,7 @@ pub(crate) fn offer_plan(entry: &SqlFnEntry, qindex: usize, cplan: types_portal:
             return;
         }
         let Some(bound) = plancache::CachedPlanSlotBound(psrc, cplan) else { return };
-        // A source that still reads the other backends' trees has only their plans.
-        if (bound && slot.bound_offers >= BOUND_OFFERS) || plancache::CachedPlanSharedSelect(psrc) {
+        if (bound && slot.bound_offers >= BOUND_OFFERS) || plancache::CachedPlanIsCopied(cplan) {
             return;
         }
         let outcome = plancache::ShareFunctionPlan(psrc, cplan, probe, s.share_word(qindex));
