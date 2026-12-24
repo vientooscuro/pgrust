@@ -122,11 +122,19 @@ pub fn recheck_leader(entry: &mut Entry, exec: &mut Exec, binding: &mut Binding<
     }
     let cmd = if program.write.lock != LockKind::None { Cmd::Select } else { program.write.cmd };
     let plan = plan.map(|p| (p, exec.lease()));
+    // a data-modifying CTE's writer hands its row to the CTE's store, by the same handle word the statement's run appends
+    // through (ops/ctescan), never to the statement's sink
+    let stored = program.pipelines.get(exec.next_pipeline()).is_some_and(|p| p.produces().is_some());
+    let natts = if stored { 0 } else { program.out.len() };
     let mut limit = exec.limit_count(stopped);
-    let rows = recheck_on(entry, &program, registry, program.out.len(), cmd, key, binding, &positions, site as usize, pos, plan, limit.as_mut()).map_err(gravity_hosts::stash)?;
+    let rows = recheck_on(entry, &program, registry, natts, cmd, key, binding, &positions, site as usize, pos, plan, limit.as_mut()).map_err(gravity_hosts::stash)?;
     limit.iter().for_each(|l| exec.keep_limit(l));
     binding.rows_processed += rows;
-    Ok(raw::resumes(exec.node().ctx()))
+    let on = raw::resumes(exec.node().ctx());
+    if on && stored {
+        exec.resume_producer();
+    }
+    Ok(on)
 }
 
 /// D2028 / D2112 phase B: PostgreSQL's EvalPlanQualStart (and EvalPlanQualBegin at each later recheck) forces every
@@ -237,6 +245,13 @@ fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &m
         positions,
     );
     armed.into_iter().for_each(crate::ops::subplan::initplan::raw::epq_back);
+    // the stores the statement and the recheck share (`fresh_spools` leaves out): a row the recheck appended to a CTE's is
+    // the statement's, so its count goes back from the copy. After an error none does: the store holds no such row
+    if copied && r.is_ok() {
+        use gravity_program::protos::{ProtoKind, NO_SLOT};
+        let kept = program.v4.iter().flat_map(|d| d.protos.iter()).filter(|p| p.kind == ProtoKind::Spool && p.slot == NO_SLOT && !fresh.iter().any(|f| core::ptr::eq(*f, *p)));
+        kept.for_each(|p| raw::put_back(binding.parts.params, &words, p.words.base as usize, p.words.n as usize));
+    }
     let r = r.map_err(crate::glue::pg_error)?;
     // the surviving row at the LIMIT / OFFSET above its lock: skipped by the OFFSET, or counted
     if matches!(r, (Recheck::Pass, _)) && limit.is_some_and(|l| !l.takes()) {

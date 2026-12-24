@@ -179,6 +179,10 @@ pub(crate) fn in_ir(gx: &Gx<'_, '_>, k: usize) -> bool {
     }
     let routed = [Member::Route, Member::Targets, Member::CrossPartition].into_iter().any(|m| w.members.has(m));
     if (w.targets.len() != 1 || w.route.is_some() || routed) && !pruned_leaf(w) {
+        // the runner's recheck, where it may stop for one
+        if gx.cte_runner_write(k) {
+            return false;
+        }
         shape(node, ROWC_ROUTED);
     }
     // D3838 ROWC-INIT (Hibernate's CTE mutation with an InitPlan in SET: `update_cte_Animal (id) AS (UPDATE Animal SET

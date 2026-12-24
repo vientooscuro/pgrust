@@ -6,6 +6,17 @@ use gravity_program::protos::ProtoKind;
 use gravity_program::{Program, SiteKind};
 use types_tuple::varatt;
 
+/// The `n` words from `base` of the recheck's own copy `own` put back into the statement's parameter words `params`.
+pub(super) fn put_back(params: &[u64], own: &[u64], base: usize, n: usize) {
+    let end = (base + n).min(params.len()).min(own.len());
+    for i in base..end {
+        // SAFETY: a bound execution's parameter words are the runner's own buffer, written by the running program through the
+        // node's context (`Ctx::params`) between and in its calls; no call is running here, on this thread alone, and `i` is
+        // inside the slice
+        unsafe { core::ptr::write_volatile(params.as_ptr().cast_mut().add(i), own[i]) };
+    }
+}
+
 /// Whether the node context block `ctx` asks the statement to resume (`resume != RESUME_NONE`) once the recheck ran.
 pub(super) fn resumes(ctx: *mut gravity_abi::Ctx) -> bool {
     // SAFETY: the node's context block lives as long as the node (`Exec::node().ctx()`, read while the node runs).

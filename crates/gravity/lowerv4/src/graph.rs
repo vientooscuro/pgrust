@@ -886,6 +886,15 @@ impl<'g, 'p> Gx<'g, 'p> {
         self.graph.init_plans.iter().any(|i| i.pipeline as usize == k && matches!(i.link, SubLink::Cte))
     }
 
+    /// Pipeline `k` is a data-modifying CTE's UPDATE / DELETE that is the statement's one write or lock, its RETURNING rows stored, so the runner can
+    /// recheck it as the statement's own (exec rerun/epq.rs `recheck_leader`): the program's write plan is its.
+    pub fn cte_runner_write(&self, k: usize) -> bool {
+        let acts = |p: &gravity_decompose::PipelineNode<'_>| p.ops.iter().any(|o| matches!(o, Op::Write(_) | Op::Lock(_)));
+        let ps = self.pipelines();
+        let own = ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if matches!(w.cmd, Cmd::Update | Cmd::Delete)));
+        own && self.cte_write(k) && ps[k].desc.produces().is_some() && !(0..ps.len()).any(|q| q != k && acts(&ps[q])) && !ps.inners().iter().any(|(_, p)| acts(p)) && !self.graph.reruns.iter().any(|r| r.pipelines.iter().any(|&m| usize::from(m) == k))
+    }
+
     /// Pipeline `k` runs in a recursive union's generation (a member of its `Iter`'s re-run set) and reads slot `s`, the
     /// union's working table: the table is settled when the generation reads it, since PG's RecursiveUnion runs the
     /// non-recursive term to its end before the first generation and each generation to its end before the next

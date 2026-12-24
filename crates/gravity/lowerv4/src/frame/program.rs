@@ -517,7 +517,7 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
     // D3592: a producer only the part below a COPY row's entry into a nest inner reads (copy_row.rs `inner_skipped`)
     for (i, m) in mechs.iter().enumerate() {
         let q = px.after_of(m.k);
-        pipelines[i].recheck_skip |= crate::rerun::epq::marks::hashed_skipped(gx, q) || crate::rerun::epq::copy_row::inner_skipped(gx, q);
+        pipelines[i].recheck_skip |= crate::rerun::epq::marks::hashed_skipped(gx, q) || crate::rerun::epq::marks::cte_skipped(gx, q) || crate::rerun::epq::copy_row::inner_skipped(gx, q);
     }
     // D3914: a pass (`Px::add_pass`) names the program pipeline it follows, whose ops it runs again over that pipeline's
     // consumed slots: the driver lets it open over a rerun set not yet run where it lets that pipeline (a set's owner)

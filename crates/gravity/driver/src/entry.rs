@@ -180,6 +180,12 @@ impl Exec {
         self.state = s;
     }
 
+    /// The next call of a producer goes on from its stop (EvalPlanQual's, `Step::Recheck`): a producer's call is otherwise a
+    /// batch from its source's start, whatever the caller asks (`Entry::run_pipeline`).
+    pub fn resume_producer(&mut self) {
+        self.resume_next = true;
+    }
+
     pub fn next_pipeline(&self) -> usize {
         self.next_pipeline
     }
@@ -1136,6 +1142,13 @@ impl Entry {
     /// owner), so the slot is live, zeroed, at the reader's open and adopted by the first pull; its end runs no merge
     /// finish (a width-1 append the reader reads as it stands).
     pub fn pull_nested(&mut self, exec: &mut Exec, binding: &mut Binding<'_>, members: &[u16], run: &mut dyn FnMut(&mut Entry, &mut Exec, &mut Binding<'_>, usize) -> Result<()>) -> Result<Pulled> {
+        self.pull_nested_rechecking(exec, binding, members, run, &mut |_, _, _, site| Err(Error::Recheck(site)))
+    }
+
+    /// `pull_nested` of a set whose pulled pipeline may stop for EvalPlanQual (a data-modifying CTE's UPDATE / DELETE /
+    /// MERGE): `recheck` rechecks the row on a second node, which stores a surviving one through the store's own handle, and
+    /// answers whether the pipeline resumes past it.
+    pub fn pull_nested_rechecking(&mut self, exec: &mut Exec, binding: &mut Binding<'_>, members: &[u16], run: &mut dyn FnMut(&mut Entry, &mut Exec, &mut Binding<'_>, usize) -> Result<()>, recheck: &mut dyn FnMut(&mut Entry, &mut Exec, &mut Binding<'_>, u8) -> Result<bool>) -> Result<Pulled>{
         let Some((&last, producers)) = members.split_last() else { return Err(Error::Refused("gravity: Bug: a pull of no member (M8 RT-2f)".into())) };
         if exec.node.program().pipelines.get(last as usize).is_none_or(|x| crate::pull::is_emit(exec.node.program(), last as usize) || x.produces().is_none()) {
             return Err(Error::Refused(format!("gravity: Bug: pulled pipeline {last} does not end in a breaker (its store; M8 RT-2f)").into())); // alloc: Cold
@@ -1214,6 +1227,11 @@ impl Entry {
                                     crate::note_ahead(exec.node.program(), pipeline, &e);
                                     break Err(e);
                                 }
+                            },
+                            Ok(Step::Recheck { site }) => match recheck(self, exec, binding, site) {
+                                Ok(true) => call = Call::resume(out_rows),
+                                Ok(false) => break Err(Error::Recheck(site)),
+                                Err(e) => break Err(e),
                             },
                             Ok(s) => break Err(Error::Refused(format!("gravity: Bug: pulled pipeline {last} stopped with {s:?} (M8 RT-2f)").into())), // alloc: Cold
                             Err(e) => {

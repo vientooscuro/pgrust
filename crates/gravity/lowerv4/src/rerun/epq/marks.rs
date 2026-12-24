@@ -153,7 +153,7 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
         return Marks::none(mcx);
     }
     let Some(tid) = typefacts::facts_of(gx.facts, TIDOID) else { crate::refuse!(node, Reason::Bug { payload: "the tid type the catalog does not know" }) };
-    if gx.pipelines()[k].desc.produces().is_some() {
+    if gx.pipelines()[k].desc.produces().is_some() && !gx.cte_runner_write(k) {
         shape(node, EMIT_ONLY);
     }
     let mut out: PgVec<'_, MarkPos> = mcx::reserved_in(others.len(), mcx);
@@ -467,7 +467,7 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     }
     // D3379 LOCKPOST: and the post pipelines (`after_emit`), which run after the emit
     let after = gx.after_emit();
-    if lock_union || (0..gx.pipelines().len()).any(|q| q != k && !init.contains(&q) && !dummy(q) && !act_set(q) && !wco.contains(&q) && !after.contains(&q) && !subset.contains(&q) && !hashed.contains(&q) && if product(q) { !made.contains(&q) } else { !arm(q) }) {
+    if lock_union || (0..gx.pipelines().len()).any(|q| q != k && !cte_beside(gx, q, k) && !init.contains(&q) && !dummy(q) && !act_set(q) && !wco.contains(&q) && !after.contains(&q) && !subset.contains(&q) && !hashed.contains(&q) && if product(q) { !made.contains(&q) } else { !arm(q) }) {
         shape(node, crate::admit::refusal::READS_PRODUCT);
     }
     // D2050: a write's or lock's outer-first INNER / SEMI probe over a build the recheck reruns builds first from the
@@ -655,14 +655,15 @@ fn act_ctes<'g>(gx: &Gx<'g, '_>, k: usize, w: Option<&gravity_decompose::ops::sh
 /// driver steps past them unopened, frame/program.rs). A slot another life reuses counts as read (fail closed). Only a
 /// CTE whose every write has a RETURNING list: one without stores nothing, so nothing drains it; post.rs runs it after
 /// the statement's own write (D2772 POST, D3379 POSTSAME over the same relations), else it runs in D1687's order, before
-/// that write, where PG runs it after.
+/// that write, where PG runs it after. Not the CTE whose own write the runner rechecks (`Gx::cte_runner_write`): that
+/// recheck is of its plan.
 pub fn drained(gx: &Gx<'_, '_>) -> Vec<usize> {
     let ps = gx.pipelines();
     let n = ps.len();
     let readers = |q: usize| ps[q].desc.produces().map_or_else(|| PgVec::new_in(gx.mcx), |s| (0..n).filter(|&m| m != q && ps[m].desc.consumes.contains(&s)).collect_in(gx.mcx));
     let writes = |c: usize| ps[c].ops.iter().any(|o| matches!(o, Op::Write(w) if w.cmd != gravity_program::Cmd::Select));
     let stored = |c: usize| ps[c].ops.iter().all(|o| !matches!(o, Op::Write(w) if w.cmd != gravity_program::Cmd::Select && w.returning.is_none()));
-    let mut set: Vec<usize> = (0..n).filter(|&c| gx.cte_write(c) && writes(c) && stored(c) && ps[c].desc.produces().is_some() && readers(c).is_empty()).collect(); // alloc: Program
+    let mut set: Vec<usize> = (0..n).filter(|&c| gx.cte_write(c) && !gx.cte_runner_write(c) && writes(c) && stored(c) && ps[c].desc.produces().is_some() && readers(c).is_empty()).collect(); // alloc: Program
     if set.is_empty() {
         return set;
     }
@@ -786,11 +787,23 @@ fn kept_sets<'g>(gx: &Gx<'g, '_>, k: usize, made: &[usize], skip: &[usize]) -> P
     sets
 }
 
+/// Pipeline `q` belongs to the statement around the data-modifying CTE whose write `k` the runner rechecks
+/// (`Gx::cte_runner_write`): it feeds nothing `k` reads. EvalPlanQual runs the CTE's own plan alone; the recheck runs no
+/// pipeline after `k`, and steps past such a one before it (`cte_skipped`).
+fn cte_beside(gx: &Gx<'_, '_>, q: usize, k: usize) -> bool {
+    gx.cte_runner_write(k) && !crate::frame::px::feeds(gx, k, q)
+}
+
+/// `cte_beside` of the statement's one CTE write, for `Pipeline::recheck_skip`.
+pub fn cte_skipped(gx: &Gx<'_, '_>, q: usize) -> bool {
+    gx.graph.init_plans.iter().map(|i| i.pipeline as usize).any(|k| k > q && cte_beside(gx, q, k))
+}
+
 /// D3778: pipeline `k` holds the statement's UPDATE / DELETE, rechecked by the runner (not in the IR:
 /// ops/modifytable/rowop_epq.rs `in_ir`).
 fn runner_write(gx: &Gx<'_, '_>, k: usize) -> bool {
     let p = &gx.pipelines()[k];
-    p.desc.produces().is_none() && p.ops.iter().any(|o| matches!(o, Op::Write(w) if matches!(w.cmd, gravity_program::Cmd::Update | gravity_program::Cmd::Delete))) && !crate::ops::modifytable::rowop_epq::in_ir(gx, k)
+    (p.desc.produces().is_none() || gx.cte_runner_write(k)) && p.ops.iter().any(|o| matches!(o, Op::Write(w) if matches!(w.cmd, gravity_program::Cmd::Update | gravity_program::Cmd::Delete))) && !crate::ops::modifytable::rowop_epq::in_ir(gx, k)
 }
 
 /// D3568 HASHSET: whether graph pipeline `q` builds a set the recheck of a row lock (a lock pipeline `k` that writes

@@ -997,7 +997,10 @@ impl<D: AsDerive + ?Sized> gravity_driver::OnDemand for Leader<'_, '_, D> {
                 Arm::Return(_) => Err(Error::BadReturn(gravity_abi::status::ERROR)),
             }
         };
-        pull_late(entry, exec, binding, plan, members, |e, x, b| e.pull_nested(x, b, members, &mut run))
+        pull_late(entry, exec, binding, plan, members, |e, x, b| {
+            // SAFETY: `run_body`'s derive and hook, no `&mut` of either live across the hook's call
+            e.pull_nested_rechecking(x, b, members, &mut run, &mut |e, x, b, site| unsafe { (*recheck)(e, x, b, &mut *derive, site) })
+        })
     }
 
     fn end_main(&mut self) -> Result<()> {

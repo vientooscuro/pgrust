@@ -1,0 +1,617 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b1 touch upd c1 see
+step b1: BEGIN;
+step touch: UPDATE cw_t SET v = v + 1000, s = repeat('z', 5000) WHERE id IN (3, 4, 6);
+step upd: WITH w AS (UPDATE cw_t t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v, x.v AS xv, left(t.s, 3) || length(t.s) AS s) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+id|   v|  xv|s      
+--+----+----+-------
+ 1| 101| 100|AAA3000
+ 2| 202| 200|BBB3000
+ 3|1303| 300|zzz5000
+ 4|1404| 400|zzz5000
+ 5| 505| 500|EEE3000
+ 6|1606| 600|zzz5000
+ 7| 707| 700|GGG3000
+ 8| 808| 800|HHH3000
+ 9| 909| 900|III3000
+10|1010|1000|JJJ3000
+11|1111|1100|KKK3000
+12|1212|1200|LLL3000
+(12 rows)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 3|0|1303|  5000
+ 4|1|1404|  5000
+ 5|2| 505|  3000
+ 6|0|1606|  5000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 out upd c1 see
+step b1: BEGIN;
+step out: UPDATE cw_t SET k = 9 WHERE id IN (3, 4);
+step upd: WITH w AS (UPDATE cw_t t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v, x.v AS xv, left(t.s, 3) || length(t.s) AS s) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+id|   v|  xv|s      
+--+----+----+-------
+ 1| 101| 100|AAA3000
+ 2| 202| 200|BBB3000
+ 5| 505| 500|EEE3000
+ 6| 606| 600|FFF3000
+ 7| 707| 700|GGG3000
+ 8| 808| 800|HHH3000
+ 9| 909| 900|III3000
+10|1010|1000|JJJ3000
+11|1111|1100|KKK3000
+12|1212|1200|LLL3000
+(10 rows)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 3|9|   3|  3000
+ 4|9|   4|  3000
+ 5|2| 505|  3000
+ 6|0| 606|  3000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 rekey upd c1 see
+step b1: BEGIN;
+step rekey: UPDATE cw_t SET id = id + 1 WHERE id IN (3, 4);
+step upd: WITH w AS (UPDATE cw_t t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v, x.v AS xv, left(t.s, 3) || length(t.s) AS s) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+id|   v|  xv|s      
+--+----+----+-------
+ 1| 101| 100|AAA3000
+ 2| 202| 200|BBB3000
+ 5| 505| 500|EEE3000
+ 6| 606| 600|FFF3000
+ 7| 707| 700|GGG3000
+ 8| 808| 800|HHH3000
+ 9| 909| 900|III3000
+10|1010|1000|JJJ3000
+11|1111|1100|KKK3000
+12|1212|1200|LLL3000
+(10 rows)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 4|0|   3|  3000
+ 5|1|   4|  3000
+ 5|2| 505|  3000
+ 6|0| 606|  3000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 del upd c1 see
+step b1: BEGIN;
+step del: DELETE FROM cw_t WHERE id IN (3, 4);
+step upd: WITH w AS (UPDATE cw_t t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v, x.v AS xv, left(t.s, 3) || length(t.s) AS s) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+id|   v|  xv|s      
+--+----+----+-------
+ 1| 101| 100|AAA3000
+ 2| 202| 200|BBB3000
+ 5| 505| 500|EEE3000
+ 6| 606| 600|FFF3000
+ 7| 707| 700|GGG3000
+ 8| 808| 800|HHH3000
+ 9| 909| 900|III3000
+10|1010|1000|JJJ3000
+11|1111|1100|KKK3000
+12|1212|1200|LLL3000
+(10 rows)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 5|2| 505|  3000
+ 6|0| 606|  3000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(10 rows)
+
+
+starting permutation: b1 touch upd rb1 see
+step b1: BEGIN;
+step touch: UPDATE cw_t SET v = v + 1000, s = repeat('z', 5000) WHERE id IN (3, 4, 6);
+step upd: WITH w AS (UPDATE cw_t t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v, x.v AS xv, left(t.s, 3) || length(t.s) AS s) SELECT * FROM w; <waiting ...>
+step rb1: ROLLBACK;
+step upd: <... completed>
+id|   v|  xv|s      
+--+----+----+-------
+ 1| 101| 100|AAA3000
+ 2| 202| 200|BBB3000
+ 3| 303| 300|CCC3000
+ 4| 404| 400|DDD3000
+ 5| 505| 500|EEE3000
+ 6| 606| 600|FFF3000
+ 7| 707| 700|GGG3000
+ 8| 808| 800|HHH3000
+ 9| 909| 900|III3000
+10|1010|1000|JJJ3000
+11|1111|1100|KKK3000
+12|1212|1200|LLL3000
+(12 rows)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 3|0| 303|  3000
+ 4|1| 404|  3000
+ 5|2| 505|  3000
+ 6|0| 606|  3000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 touch updt c1 see
+step b1: BEGIN;
+step touch: UPDATE cw_t SET v = v + 1000, s = repeat('z', 5000) WHERE id IN (3, 4, 6);
+step updt: WITH w AS (UPDATE cw_t t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v, t.s) SELECT id, v, length(s), md5(s) FROM w ORDER BY id, v; <waiting ...>
+step c1: COMMIT;
+step updt: <... completed>
+id|   v|length|md5                             
+--+----+------+--------------------------------
+ 1| 101|  3000|e637e7f7c9455b3d0769fb0ec139c95f
+ 2| 202|  3000|17ab620807c58b531457a71a9bec60a2
+ 3|1303|  5000|3e7746d2fe3b1b70e2dd3280bb2ad9ff
+ 4|1404|  5000|3e7746d2fe3b1b70e2dd3280bb2ad9ff
+ 5| 505|  3000|4530bc71e325a9b7013dcfdb59b866ed
+ 6|1606|  5000|3e7746d2fe3b1b70e2dd3280bb2ad9ff
+ 7| 707|  3000|971687aa3374a6243ecc89199ff774b2
+ 8| 808|  3000|0e88336aaae4c50b777e81d0ec303331
+ 9| 909|  3000|130b09658f66922228232d24331167ad
+10|1010|  3000|d06559004da76f90e12f5c4fe6a83419
+11|1111|  3000|85737e3d396462f3ca6b3ae3145a6209
+12|1212|  3000|99cd9499985efd393ce99d919f243c46
+(12 rows)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 3|0|1303|  5000
+ 4|1|1404|  5000
+ 5|2| 505|  3000
+ 6|0|1606|  5000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 touch oldnew c1 see
+step b1: BEGIN;
+step touch: UPDATE cw_t SET v = v + 1000, s = repeat('z', 5000) WHERE id IN (3, 4, 6);
+step oldnew: WITH w AS (UPDATE cw_t t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, old.v AS o, new.v AS n, t.tableoid::regclass) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step oldnew: <... completed>
+id|   o|   n|tableoid
+--+----+----+--------
+ 1|   1| 101|cw_t    
+ 2|   2| 202|cw_t    
+ 3|1003|1303|cw_t    
+ 4|1004|1404|cw_t    
+ 5|   5| 505|cw_t    
+ 6|1006|1606|cw_t    
+ 7|   7| 707|cw_t    
+ 8|   8| 808|cw_t    
+ 9|   9| 909|cw_t    
+10|  10|1010|cw_t    
+11|  11|1111|cw_t    
+12|  12|1212|cw_t    
+(12 rows)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 3|0|1303|  5000
+ 4|1|1404|  5000
+ 5|2| 505|  3000
+ 6|0|1606|  5000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 touch del2 c1 see
+step b1: BEGIN;
+step touch: UPDATE cw_t SET v = v + 1000, s = repeat('z', 5000) WHERE id IN (3, 4, 6);
+step del2: WITH w AS (DELETE FROM cw_t t USING cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v, x.v AS xv) SELECT count(*), sum(v), sum(xv) FROM w; <waiting ...>
+step c1: COMMIT;
+step del2: <... completed>
+count| sum| sum
+-----+----+----
+   12|3078|7800
+(1 row)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|v|length
+--+-+-+------
+(0 rows)
+
+
+starting permutation: b1 out del2 c1 see
+step b1: BEGIN;
+step out: UPDATE cw_t SET k = 9 WHERE id IN (3, 4);
+step del2: WITH w AS (DELETE FROM cw_t t USING cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v, x.v AS xv) SELECT count(*), sum(v), sum(xv) FROM w; <waiting ...>
+step c1: COMMIT;
+step del2: <... completed>
+count|sum| sum
+-----+---+----
+   10| 71|7100
+(1 row)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|v|length
+--+-+-+------
+ 3|9|3|  3000
+ 4|9|4|  3000
+(2 rows)
+
+
+starting permutation: b1 touch src c1 seq see
+step b1: BEGIN;
+step touch: UPDATE cw_t SET v = v + 1000, s = repeat('z', 5000) WHERE id IN (3, 4, 6);
+step src: WITH src AS MATERIALIZED (SELECT id, v, nextval('cw_seq') AS n FROM cw_x WHERE id < 20), w AS (UPDATE cw_t t SET v = t.v + src.v FROM src WHERE src.id = t.id AND t.k < 3 RETURNING t.id, t.v, src.n) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step src: <... completed>
+id|   v| n
+--+----+--
+ 1| 101| 1
+ 2| 202| 2
+ 3|1303| 3
+ 4|1404| 4
+ 5| 505| 5
+ 6|1606| 6
+ 7| 707| 7
+ 8| 808| 8
+ 9| 909| 9
+10|1010|10
+11|1111|11
+12|1212|12
+(12 rows)
+
+step seq: SELECT last_value FROM cw_seq;
+last_value
+----------
+        19
+(1 row)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 3|0|1303|  5000
+ 4|1|1404|  5000
+ 5|2| 505|  3000
+ 6|0|1606|  5000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 out src c1 seq see
+step b1: BEGIN;
+step out: UPDATE cw_t SET k = 9 WHERE id IN (3, 4);
+step src: WITH src AS MATERIALIZED (SELECT id, v, nextval('cw_seq') AS n FROM cw_x WHERE id < 20), w AS (UPDATE cw_t t SET v = t.v + src.v FROM src WHERE src.id = t.id AND t.k < 3 RETURNING t.id, t.v, src.n) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step src: <... completed>
+id|   v| n
+--+----+--
+ 1| 101| 1
+ 2| 202| 2
+ 5| 505| 5
+ 6| 606| 6
+ 7| 707| 7
+ 8| 808| 8
+ 9| 909| 9
+10|1010|10
+11|1111|11
+12|1212|12
+(10 rows)
+
+step seq: SELECT last_value FROM cw_seq;
+last_value
+----------
+        19
+(1 row)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 3|9|   3|  3000
+ 4|9|   4|  3000
+ 5|2| 505|  3000
+ 6|0| 606|  3000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 touch twice c1 see
+step b1: BEGIN;
+step touch: UPDATE cw_t SET v = v + 1000, s = repeat('z', 5000) WHERE id IN (3, 4, 6);
+step twice: WITH w AS (UPDATE cw_t t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v) SELECT a.id, a.v, b.v FROM w a JOIN w b USING (id) ORDER BY id, a.v; <waiting ...>
+step c1: COMMIT;
+step twice: <... completed>
+id|   v|   v
+--+----+----
+ 1| 101| 101
+ 2| 202| 202
+ 3|1303|1303
+ 4|1404|1404
+ 5| 505| 505
+ 6|1606|1606
+ 7| 707| 707
+ 8| 808| 808
+ 9| 909| 909
+10|1010|1010
+11|1111|1111
+12|1212|1212
+(12 rows)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 3|0|1303|  5000
+ 4|1|1404|  5000
+ 5|2| 505|  3000
+ 6|0|1606|  5000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 touch unread c1 see
+step b1: BEGIN;
+step touch: UPDATE cw_t SET v = v + 1000, s = repeat('z', 5000) WHERE id IN (3, 4, 6);
+step unread: WITH w AS (UPDATE cw_t t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id) SELECT 1 AS one; <waiting ...>
+step c1: COMMIT;
+step unread: <... completed>
+one
+---
+  1
+(1 row)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 3|0|1303|  5000
+ 4|1|1404|  5000
+ 5|2| 505|  3000
+ 6|0|1606|  5000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 out unread c1 see
+step b1: BEGIN;
+step out: UPDATE cw_t SET k = 9 WHERE id IN (3, 4);
+step unread: WITH w AS (UPDATE cw_t t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id) SELECT 1 AS one; <waiting ...>
+step c1: COMMIT;
+step unread: <... completed>
+one
+---
+  1
+(1 row)
+
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1| 101|  3000
+ 2|2| 202|  3000
+ 3|9|   3|  3000
+ 4|9|   4|  3000
+ 5|2| 505|  3000
+ 6|0| 606|  3000
+ 7|1| 707|  3000
+ 8|2| 808|  3000
+ 9|0| 909|  3000
+10|1|1010|  3000
+11|2|1111|  3000
+12|0|1212|  3000
+(12 rows)
+
+
+starting permutation: b1 touch fail c1 see
+step b1: BEGIN;
+step touch: UPDATE cw_t SET v = v + 1000, s = repeat('z', 5000) WHERE id IN (3, 4, 6);
+step fail: WITH w AS (UPDATE cw_t t SET v = 1 / (t.v - 1004) FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.s) SELECT count(*) FROM w; <waiting ...>
+step c1: COMMIT;
+step fail: <... completed>
+ERROR:  division by zero
+step see: SELECT id, k, v, length(s) FROM cw_t ORDER BY id, k, v;
+id|k|   v|length
+--+-+----+------
+ 1|1|   1|  3000
+ 2|2|   2|  3000
+ 3|0|1003|  5000
+ 4|1|1004|  5000
+ 5|2|   5|  3000
+ 6|0|1006|  5000
+ 7|1|   7|  3000
+ 8|2|   8|  3000
+ 9|0|   9|  3000
+10|1|  10|  3000
+11|2|  11|  3000
+12|0|  12|  3000
+(12 rows)
+
+
+starting permutation: b1 ptouch part c1 seep
+step b1: BEGIN;
+step ptouch: UPDATE cw_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step part: WITH w AS (UPDATE cw_p t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.tableoid::regclass, t.id, t.v, x.v AS xv) SELECT * FROM w ORDER BY id; <waiting ...>
+step c1: COMMIT;
+step part: <... completed>
+tableoid|id|   v|  xv
+--------+--+----+----
+cw_p0   | 1| 101| 100
+cw_p0   | 2| 202| 200
+cw_p0   | 3|1303| 300
+cw_p1   | 4|1404| 400
+cw_p1   | 5| 505| 500
+cw_p1   | 6|1606| 600
+cw_p1   | 7| 707| 700
+cw_p1   | 8| 808| 800
+cw_p1   | 9| 909| 900
+cw_p1   |10|1010|1000
+cw_p1   |11|1111|1100
+cw_p1   |12|1212|1200
+(12 rows)
+
+step seep: SELECT tableoid::regclass, * FROM cw_p ORDER BY id, v;
+tableoid|id|k|   v
+--------+--+-+----
+cw_p0   | 1|1| 101
+cw_p0   | 2|2| 202
+cw_p0   | 3|0|1303
+cw_p1   | 4|1|1404
+cw_p1   | 5|2| 505
+cw_p1   | 6|0|1606
+cw_p1   | 7|1| 707
+cw_p1   | 8|2| 808
+cw_p1   | 9|0| 909
+cw_p1   |10|1|1010
+cw_p1   |11|2|1111
+cw_p1   |12|0|1212
+(12 rows)
+
+
+starting permutation: b1 pout part c1 seep
+step b1: BEGIN;
+step pout: UPDATE cw_p SET k = 9 WHERE id IN (3, 4);
+step part: WITH w AS (UPDATE cw_p t SET v = t.v + x.v FROM cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.tableoid::regclass, t.id, t.v, x.v AS xv) SELECT * FROM w ORDER BY id; <waiting ...>
+step c1: COMMIT;
+step part: <... completed>
+tableoid|id|   v|  xv
+--------+--+----+----
+cw_p0   | 1| 101| 100
+cw_p0   | 2| 202| 200
+cw_p1   | 5| 505| 500
+cw_p1   | 6| 606| 600
+cw_p1   | 7| 707| 700
+cw_p1   | 8| 808| 800
+cw_p1   | 9| 909| 900
+cw_p1   |10|1010|1000
+cw_p1   |11|1111|1100
+cw_p1   |12|1212|1200
+(10 rows)
+
+step seep: SELECT tableoid::regclass, * FROM cw_p ORDER BY id, v;
+tableoid|id|k|   v
+--------+--+-+----
+cw_p0   | 1|1| 101
+cw_p0   | 2|2| 202
+cw_p0   | 3|9|   3
+cw_p1   | 4|9|   4
+cw_p1   | 5|2| 505
+cw_p1   | 6|0| 606
+cw_p1   | 7|1| 707
+cw_p1   | 8|2| 808
+cw_p1   | 9|0| 909
+cw_p1   |10|1|1010
+cw_p1   |11|2|1111
+cw_p1   |12|0|1212
+(12 rows)
+
+
+starting permutation: b1 ptouch partd c1 seep
+step b1: BEGIN;
+step ptouch: UPDATE cw_p SET v = v + 1000 WHERE id IN (3, 4, 6);
+step partd: WITH w AS (DELETE FROM cw_p t USING cw_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v) SELECT count(*), sum(v), sum(id) FROM w; <waiting ...>
+step c1: COMMIT;
+step partd: <... completed>
+count| sum|sum
+-----+----+---
+   12|3078| 78
+(1 row)
+
+step seep: SELECT tableoid::regclass, * FROM cw_p ORDER BY id, v;
+tableoid|id|k|v
+--------+--+-+-
+(0 rows)
+

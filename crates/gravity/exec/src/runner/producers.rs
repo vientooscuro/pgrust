@@ -315,7 +315,10 @@ impl gravity_driver::OnDemand for Leader<'_, '_> {
             run_producer(e, x, bd, registry, pool, plan, program, p, !section)?;
             plan.after_pipeline(p, x)
         };
-        gravity_parallel::pull_late(entry, exec, binding, plan, members, |e, x, b| e.pull_nested(x, b, members, &mut run))
+        gravity_parallel::pull_late(entry, exec, binding, plan, members, |e, x, b| {
+            // a data-modifying CTE's writer rechecks as the statement's own write does, its producers rerun by the plan
+            e.pull_nested_rechecking(x, b, members, &mut run, &mut |e, x, b, site| crate::rerun::epq::recheck_leader(e, x, b, super::raw::registry(registry), None, site, Some(plan)))
+        })
     }
 
     /// setop_rec-0043: a pulled set re-armed by a rerun set's run (`members`' `Nested::Rearm`).
@@ -444,7 +447,7 @@ fn run_producer_now(entry: &mut gravity_driver::Entry, exec: &mut Exec, binding:
                 Ok(Step::Done) => break Ok(()),
                 Ok(Step::Suspended { .. }) => call = Call::resume(out_rows),
                 // the recheck's borrow ends with it
-                Ok(Step::Recheck { site }) if crate::rerun::epq::recheck_leader(entry, exec, binding, super::raw::registry(derive), None, site, None)? => call = Call::resume(out_rows), // D610
+                Ok(Step::Recheck { site }) if crate::rerun::epq::recheck_leader(entry, exec, binding, super::raw::registry(derive), None, site, Some(plan))? => call = Call::resume(out_rows), // D610
                 Ok(Step::Recheck { site }) => return Err(gravity_driver::Error::Recheck(site)),
                 // D824: a site-less producer stopped for its lazy build: the build runs, the call resumes at its row
                 Ok(Step::BuildWait { pipeline }) => match build_wait(entry, exec, binding, derive, pool, plan, program, pipeline) {
