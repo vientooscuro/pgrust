@@ -528,7 +528,8 @@ type PipelineSlots<T> = core::cell::RefCell<Vec<Option<T>>>;
 /// and must never look up a layout in the enclosing admission.
 #[derive(Default)]
 pub(crate) struct AdmitMemo {
-    /// What the admission placed in the admissions' context (`admit_any`), a part of `Backend::file`'s weight.
+    /// What the admission holds of its own, its box and its place in the admissions' context in (`admit_any`):
+    /// `Backend::file`'s weight.
     pub(crate) kept: core::cell::Cell<u32>,
     salt: Cell<Option<Option<u64>>>,
     release: core::cell::RefCell<Option<PartRelease>>,

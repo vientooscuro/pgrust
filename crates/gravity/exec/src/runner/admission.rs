@@ -320,7 +320,7 @@ pub(super) fn admit_any(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static Plan
     // H16 (d): a code-cache miss in this admission is tier 0 only under the rows the statement reads (knobs/tier0.rs; computed
     // at the first miss, never on a hit)
     let rows = || crate::inputs::knobs::tier0::rows_read(pstmt, mcx);
-    let before = b.admit_ctx_used();
+    let (net, (used, blocks), memo) = (memledger::net_now(), b.admit_ctx_bytes(), b.graph_words.len());
     match admit::redelivering(|| gravity_backend::with_row_estimate(&rows, || admit_either(b, mcx, pstmt, params, notes, extended, counted, words, &mut *out))) {
         Ok(true) => {}
         r => {
@@ -343,8 +343,16 @@ pub(super) fn admit_any(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static Plan
         }
     }
     if let Some(a) = a.as_ref() {
-        // what the program's cache and the memos by its content took meanwhile outlives the admission: not its weight
-        a.memo.kept.set(b.admit_ctx_used().saturating_sub(before).min(u32::MAX as usize) as u32);
+        let (used_now, blocks_now) = b.admit_ctx_bytes();
+        let placed = used_now as i64 - used as i64;
+        // a program new to this level: its cache and the memos by its content took their part of the account too, which
+        // outlives the admission, so its own parts are summed (`admit::kept`)
+        let own = if b.graph_words.len() != memo {
+            admit::kept::own_bytes(a, &[]) as i64
+        } else {
+            memledger::net_now() - net - (blocks_now as i64 - blocks as i64) + core::mem::size_of::<Admitted>() as i64
+        };
+        a.memo.kept.set((own + placed).clamp(0, u32::MAX as i64) as u32);
     }
     Ok(true)
 }
