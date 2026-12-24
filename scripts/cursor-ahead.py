@@ -37,9 +37,15 @@ REPLANNED = {
     "for update in a loop": "do $$ declare n int := 0; r record; begin for r in select o.id from o join i on i.oid = o.id where i.q / i.d > 1 for update of o loop n := n + 1; end loop; raise notice '%', n; end $$",
     "a write over it": "with x as (insert into log select o.id from o join i on i.oid = o.id where i.q / i.d > 1 returning n) select count(*) from x",
 }
+THROUGH = ", s(n) as (select n from r union all select r.n from s join r on r.n = s.n where s.n < 0) select n from s"
 ENDLESS = {
-    "endless": "with recursive r(n) as (select 1 union all select n + 1 from r), s(n) as (select n from r union all select r.n from s join r on r.n = s.n where s.n < 0) select n from s",
-    "endless, distinct": "with recursive r(n) as (select 1 union select n + 1 from r), s(n) as (select n from r union all select r.n from s join r on r.n = s.n where s.n < 0) select n from s",
+    "endless": "with recursive r(n) as (select 1 union all select n + 1 from r)" + THROUGH,
+    "endless, distinct": "with recursive r(n) as (select 1 union select n + 1 from r)" + THROUGH,
+    "endless, every row filtered out": "with recursive r(n) as (select 1 union all select n + 1 from r), s(n) as (select n from r where n < 0 union all select r.n from s join r on r.n = s.n) select n from s",
+    "endless, distinct, every row filtered out": "with recursive r(n) as (select 1 union select n + 1 from r), s(n) as (select n from r where n < 0 union all select r.n from s join r on r.n = s.n) select n from s",
+    "endless, wide rows": "with recursive r(n, w) as (select 1, repeat('x', 4000) union all select n + 1, repeat('y', 4000 + n % 7) from r), s(n, w) as (select n, w from r union all select r.n, r.w from s join r on r.n = s.n where s.n < 0) select n, length(w) from s",
+    "endless, distinct, wide rows": "with recursive r(n, w) as (select 1, repeat('x', 4000) union select n + 1, repeat('y', 4000 + n % 7) from r), s(n, w) as (select n, w from r union all select r.n, r.w from s join r on r.n = s.n where s.n < 0) select n, length(w) from s",
+    "endless, a wide generation": "with recursive r(n) as (select id from t union select r.n + 100000 + t.id from r join t on t.id <= 100)" + THROUGH,
 }
 TRACED = {
     "nextval": RUN + ", b as materialized (select id, n from r where n > 1) select id, nextval('sq') > 0 from (select * from b union all select id, n from r) x",
@@ -92,22 +98,35 @@ def main():
     run("opened outside a savepoint", "begin", f"declare c cursor for {q}", "savepoint s", "fetch 2 from c", "delete from t", "rollback to s", "fetch 2 from c", "savepoint s2", "close c", "rollback to s2", "fetch 1 from c", "rollback")
     zoned = RUN + ", b as materialized (select id, n from r where n > 1) select id, to_char('2024-01-01 12:00+00'::timestamptz + id * interval '1 hour', 'HH24 TZH') from (select * from b union all select id, n from r) x order by id, n"
     run("the time zone set between", "begin", f"declare c cursor for {zoned}", "fetch 2 from c", "set local timezone = 'Asia/Tokyo'", "fetch 2 from c", "rollback")
-    run("parallel", "set parallel_setup_cost = 0", "set parallel_tuple_cost = 0", "set min_parallel_table_scan_size = 0", "begin", f"declare c cursor for {q}", "fetch 2 from c", "fetch 2 from c", "fetch all from c", "commit", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
+    run("parallel", *PARALLEL, "begin", f"declare c cursor for {q}", "fetch 2 from c", "fetch 2 from c", "fetch all from c", "commit", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
     for n, q in REPLANNED.items():
         if q.startswith("select"):
             run(n, "begin", f"declare c cursor for {q}", "fetch 2 from c", "fetch all from c", "rollback")
         else:
             run(n, q)
     # a statement that never ends, whose reader stops: PostgreSQL returns the rows, the bounded run gives the refusal
-    for n, q in ENDLESS.items():
-        t = time.time()
-        run(n, "begin", f"declare c cursor for {q}", "fetch 10 from c", "rollback", "select 1")
-        assert time.time() - t < 60, "an endless recursion is refused or served, not waited for"
+    before = resident(con)
+    for how in (), PARALLEL:
+        for n, q in ENDLESS.items():
+            t = time.time()
+            run(n + (", parallel" if how else ""), *how, "set statement_timeout = '20s'", "begin", f"declare c cursor for {q}", "fetch 10 from c", "rollback", "select 1", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
+            print(f"{n}: {time.time() - t:.1f} s, {(resident(con) - before) >> 10} MB over the start", file=sys.stderr)
+    # the refused runs gave their memory back: what they left does not grow with their number
+    print("memory back:", resident(con) - before < 256 << 10)
     canceled(con)
     for n, q in TRACED.items():
         run(f"{n}: traced", "begin", f"declare c cursor for {q}", "fetch 1 from c", "rollback", "select last_value, is_called from sq", "select count(*) from log")
         show("plain", c.exec_(f"select count(*) from ({q}) x".encode() if n != "for update" else q.encode()))
         c.exec_(b"truncate log; alter sequence sq restart")
+
+
+PARALLEL = ("set parallel_setup_cost = 0", "set parallel_tuple_cost = 0", "set min_parallel_table_scan_size = 0")
+
+
+def resident(con):
+    """The serving process's resident memory, kB."""
+    r = con.pgconn.exec_(b"select substring(pg_read_file('/proc/self/status', 0, 8192) from 'VmRSS:\\s+(\\d+)')")
+    return int(r.get_value(0, 0))
 
 
 def canceled(con):

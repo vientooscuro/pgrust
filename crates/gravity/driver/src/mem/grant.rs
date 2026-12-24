@@ -466,6 +466,9 @@ static WORKER_TERMS: [AtomicU64; memledger::ACCOUNT_SLOTS] = [const { AtomicU64:
 
 /// D3982: a worker's draw of `bytes` past W and G would take its leader's account past the statement's part of the pool.
 pub(crate) fn worker_past_cap(bytes: u64) -> bool {
+    if !crate::mem::ahead::fits(bytes) {
+        return true;
+    }
     let a = memledger::current();
     let terms = WORKER_TERMS.get(a.0 as usize).map_or(0, |t| t.load(Ordering::Acquire));
     let ppm = (terms & 0xF_FFFF) as u32;
@@ -761,6 +764,8 @@ pub struct Reservation {
     /// D4291: a pipeline open's own-spill road (`OWN_TRY`: the statement holds a sealed sort run no reader has begun, so a
     /// refused draw past W and G skips the wait, `OWN_REFUSED`: one did); the open puts the runs and retries once.
     own: Cell<u8>,
+    /// Of `hosted` and an overdrawn admission: the bytes counted on the run that reads ahead of its reader (`mem::ahead`).
+    ahead: core::cell::RefCell<Option<crate::mem::ahead::Taken>>,
 }
 
 /// D4291: `Reservation::own`'s bits.
@@ -878,7 +883,7 @@ impl Purse {
         PURSE_DRAWS.fetch_add(1, Ordering::Relaxed);
         PURSE_BYTES.fetch_add(bytes, Ordering::Relaxed);
         fires::fire_shared("grant.purse_draw"); // shapecheck: a draw past W or G's room served from the statement's purse (D4043)
-        Held { charged: None, pool: bytes, kept: false, past: None, shown: None, gov: None, purse: Some((self.clone(), bytes)), small: 0 }
+        Held { charged: None, pool: bytes, kept: false, past: None, shown: None, gov: None, purse: Some((self.clone(), bytes)), small: 0, ahead: None }
     }
 }
 
@@ -913,7 +918,7 @@ pub use gravity_program::cost::runtime::{POOL_FRACTION_DEFAULT, POOL_FRACTION_WH
 impl Reservation {
     /// A statement outside the pool (tests; the runner's unadmitted pull of a program with breakers): its draws take from the capacity.
     pub fn unadmitted(grant: Grant) -> Reservation {
-        Reservation { grant, asked: grant, reserved: 0, waited_ms: 0, small: false, how: Admitted::Whole, g: None, drawn: Cell::new(0), borrowed: Cell::new(0), grown: Cell::new(0), past: core::cell::OnceCell::new(), charged_peak: Cell::new(0), peak: Cell::new(0), hosted: Cell::new(0), slot: Cell::new(false), parked: Cell::new(false), refused: Cell::new(0), id: crate::grant_ledger::next_id(), strict: false, pool_ppm: Cell::new(POOL_FRACTION_DEFAULT), terms_prev: Cell::new(None), ledger: memledger::current(), owner: memledger::charge::context().0, purse: core::cell::RefCell::new(None), purse_depth: Cell::new(0), own: Cell::new(0) }
+        Reservation { grant, asked: grant, reserved: 0, waited_ms: 0, small: false, how: Admitted::Whole, g: None, drawn: Cell::new(0), borrowed: Cell::new(0), grown: Cell::new(0), past: core::cell::OnceCell::new(), charged_peak: Cell::new(0), peak: Cell::new(0), hosted: Cell::new(0), slot: Cell::new(false), parked: Cell::new(false), refused: Cell::new(0), id: crate::grant_ledger::next_id(), strict: false, pool_ppm: Cell::new(POOL_FRACTION_DEFAULT), terms_prev: Cell::new(None), ledger: memledger::current(), owner: memledger::charge::context().0, purse: core::cell::RefCell::new(None), purse_depth: Cell::new(0), own: Cell::new(0), ahead: core::cell::RefCell::new(None) }
     }
 
     /// H16 (a): a serial, breakerless, single-pipeline program outside the pool on either protocol, on the premise
@@ -921,7 +926,7 @@ impl Reservation {
     /// grow under it is `UNADMITTED_DREW` (a debug assertion first). Its arena chunks come from the capacity, as an unadmitted
     /// pull's do (counted in `PoolStats::unadmitted*`).
     pub fn unadmitted_strict(grant: Grant) -> Reservation {
-        Reservation { grant, asked: grant, reserved: 0, waited_ms: 0, small: false, how: Admitted::Whole, g: None, drawn: Cell::new(0), borrowed: Cell::new(0), grown: Cell::new(0), past: core::cell::OnceCell::new(), charged_peak: Cell::new(0), peak: Cell::new(0), hosted: Cell::new(0), slot: Cell::new(false), parked: Cell::new(false), refused: Cell::new(0), id: crate::grant_ledger::next_id(), strict: true, pool_ppm: Cell::new(POOL_FRACTION_DEFAULT), terms_prev: Cell::new(None), ledger: memledger::current(), owner: memledger::charge::context().0, purse: core::cell::RefCell::new(None), purse_depth: Cell::new(0), own: Cell::new(0) }
+        Reservation { grant, asked: grant, reserved: 0, waited_ms: 0, small: false, how: Admitted::Whole, g: None, drawn: Cell::new(0), borrowed: Cell::new(0), grown: Cell::new(0), past: core::cell::OnceCell::new(), charged_peak: Cell::new(0), peak: Cell::new(0), hosted: Cell::new(0), slot: Cell::new(false), parked: Cell::new(false), refused: Cell::new(0), id: crate::grant_ledger::next_id(), strict: true, pool_ppm: Cell::new(POOL_FRACTION_DEFAULT), terms_prev: Cell::new(None), ledger: memledger::current(), owner: memledger::charge::context().0, purse: core::cell::RefCell::new(None), purse_depth: Cell::new(0), own: Cell::new(0), ahead: core::cell::RefCell::new(None) }
     }
 
     fn new(grant: Grant, asked: Grant, reserved: u64, waited_ms: u64, small: bool, slot: bool, how: Admitted) -> Reservation {
@@ -931,7 +936,7 @@ impl Reservation {
         let ledger = memledger::current();
         let (owner, release) = memledger::charge::context();
         let room = memledger::Charge::reserve(owner, release, memledger::Kind::Region, memledger::charge::Door::Heap, reserved);
-        Reservation { grant, asked, reserved, waited_ms, small, how, g: Some(StmtCtx::root(reserved, room, mcx::governor::Charge::promise("Gravity grant", reserved as usize))), drawn: Cell::new(0), borrowed: Cell::new(0), grown: Cell::new(0), past: core::cell::OnceCell::new(), charged_peak: Cell::new(reserved), peak: Cell::new(0), hosted: Cell::new(0), slot: Cell::new(slot), parked: Cell::new(false), refused: Cell::new(0), id: crate::grant_ledger::next_id(), strict: false, pool_ppm: Cell::new(POOL_FRACTION_DEFAULT), terms_prev: Cell::new(None), ledger, owner, purse: core::cell::RefCell::new(None), purse_depth: Cell::new(0), own: Cell::new(0) }
+        Reservation { grant, asked, reserved, waited_ms, small, how, g: Some(StmtCtx::root(reserved, room, mcx::governor::Charge::promise("Gravity grant", reserved as usize))), drawn: Cell::new(0), borrowed: Cell::new(0), grown: Cell::new(0), past: core::cell::OnceCell::new(), charged_peak: Cell::new(reserved), peak: Cell::new(0), hosted: Cell::new(0), slot: Cell::new(slot), parked: Cell::new(false), refused: Cell::new(0), id: crate::grant_ledger::next_id(), strict: false, pool_ppm: Cell::new(POOL_FRACTION_DEFAULT), terms_prev: Cell::new(None), ledger, owner, purse: core::cell::RefCell::new(None), purse_depth: Cell::new(0), own: Cell::new(0), ahead: core::cell::RefCell::new(None) }
     }
 
     pub fn is_strict(&self) -> bool {
@@ -1046,7 +1051,18 @@ impl Reservation {
         POOL.borrows.fetch_add(1, Ordering::Relaxed);
         POOL.borrowed.fetch_add(bytes, Ordering::Relaxed);
         self.hosted.set(self.hosted.get() + bytes);
+        self.note_ahead(bytes);
         self.borrowed.set(self.borrowed.get() + bytes);
+    }
+
+    fn note_ahead(&self, bytes: u64) {
+        if let Some(t) = crate::mem::ahead::take(bytes) {
+            let mut held = self.ahead.borrow_mut();
+            match held.as_mut() {
+                Some(h) => h.join(t),
+                None => *held = Some(t),
+            }
+        }
     }
 
     /// D1421: a hosted store's growth past its last charge `mark` (its bytes now `now`) charged; `mark` moves up only.
@@ -1198,7 +1214,7 @@ impl Reservation {
     /// (`granted_floor`): an Estimate admission grants more than it reserves, and the breakers' shares are cut from the
     /// grant, so their region opens past the reservation are draws past G, and a region open has no spill road.
     pub(crate) fn grow_fits(&self, bytes: u64) -> bool {
-        if !crate::mem::ahead::fits(self.past.get().map_or(0, |p| p.n.load(Ordering::Acquire)).saturating_add(bytes)) {
+        if !crate::mem::ahead::fits(bytes) {
             return false;
         }
         // what it holds now, not `grown`: a slot opened again takes its parked region back, and those bytes are no new ones
@@ -1422,6 +1438,8 @@ pub struct Held {
     /// D4403: the part of `pool` the small buffer holds (a draw with no reservation, `GrantPool::hold`), given back to it
     /// at the drop, or to the big lane's account when the hold changes hands (`unsmall`).
     small: u64,
+    /// `pool`'s bytes past the grant, counted on the run that reads ahead of its reader (`mem::ahead`), cut as `past`'s are.
+    ahead: Option<crate::mem::ahead::Taken>,
 }
 
 impl Drop for Held {
@@ -1449,21 +1467,28 @@ pub(crate) fn give_back(pool: u64, kept: bool) {
 }
 
 impl Held {
-    pub const NONE: Held = Held { charged: None, pool: 0, kept: false, past: None, shown: None, gov: None, purse: None, small: 0 };
+    pub const NONE: Held = Held { charged: None, pool: 0, kept: false, past: None, shown: None, gov: None, purse: None, small: 0, ahead: None };
 
     pub(crate) fn pool(n: u64) -> Held {
-        Held { charged: None, pool: n, kept: false, past: None, shown: None, gov: None, purse: None, small: 0 }
+        Held { charged: None, pool: n, kept: false, past: None, shown: None, gov: None, purse: None, small: 0, ahead: None }
+    }
+
+    /// These bytes past the grant counted on the run that reads ahead (`mem::ahead`): a draw whose hold carries no count of its
+    /// own (`grown`, `show_worker`, `count_past` and `grow_past` count theirs).
+    pub(crate) fn past_ahead(mut self) -> Held {
+        self.ahead = crate::mem::ahead::take(self.pool);
+        self
     }
 
     /// Take-back: the settled hold `take_pool` took out of a region (`(pool bytes, a keep)`), its region's again.
     pub(crate) fn settled(n: u64, kept: bool) -> Held {
-        Held { charged: None, pool: n, kept, past: None, shown: None, gov: None, purse: None, small: 0 }
+        Held { charged: None, pool: n, kept, past: None, shown: None, gov: None, purse: None, small: 0, ahead: None }
     }
 
     /// `n` pool bytes drawn past G, counted on `past` (the leader statement's `Reservation::note_grown`; `None` for a worker's
     /// draw) until they are given back.
     pub(crate) fn grown(n: u64, past: Option<Arc<PastCount>>) -> Held {
-        Held { charged: None, pool: n, kept: false, past: past.map(|p| (p, n)), shown: None, gov: None, purse: None, small: 0 }
+        Held { charged: None, pool: n, kept: false, past: past.map(|p| (p, n)), shown: None, gov: None, purse: None, small: 0, ahead: crate::mem::ahead::take(n) }
     }
 
     /// G1-B: a worker's `n` pool bytes drawn past W and G, shown on the calling thread's memory ledger account (a claim's:
@@ -1478,6 +1503,7 @@ impl Held {
     /// account, as `grown_worker`'s.
     pub(crate) fn show_worker(&mut self, n: u64) {
         self.uncount(0);
+        self.ahead = crate::mem::ahead::take(n);
         let (owner, release) = memledger::charge::context();
         let mut shown = memledger::Charge::reserve(owner, release, memledger::Kind::Region, memledger::charge::Door::Heap, n);
         // C8 move 3c: the region it holds has its pages on the doors: the room is backed (counted once)
@@ -1491,12 +1517,14 @@ impl Held {
     /// `past` (`Reservation::note_grown`).
     pub(crate) fn count_past(&mut self, past: Arc<PastCount>, n: u64) {
         self.uncount(0);
+        self.ahead = crate::mem::ahead::take(n);
         self.past = Some((past, n));
     }
 
     /// `n` pool bytes more, taken past G by the caller, on this hold of a draw G holds: counted on the statement's `past`.
     pub(crate) fn grow_past(&mut self, past: Arc<PastCount>, n: u64) {
         self.uncount(0);
+        self.ahead = crate::mem::ahead::take(n);
         self.pool += n;
         self.past = Some((past, n));
     }
@@ -1512,6 +1540,11 @@ impl Held {
 
     /// The bytes counted on the statement's draws past G cut to `to` (the pool part shrank to it), none at 0.
     fn uncount(&mut self, to: u64) {
+        if to == 0 {
+            self.ahead = None;
+        } else if let Some(t) = self.ahead.as_mut() {
+            t.cut(to);
+        }
         if to == 0 {
             if let Some((p, n)) = self.past.take() {
                 p.n.fetch_sub(n, Ordering::AcqRel);
@@ -2405,7 +2438,9 @@ impl GrantPool {
     /// x the floor per backend.
     pub fn admit_overdrawn(&self, want: Grant, need: u64, site: Overdraw) -> Reservation {
         self.overdraw_take(need, site);
-        Reservation::new(want, want, need, 0, false, false, Admitted::Overdrawn)
+        let r = Reservation::new(want, want, need, 0, false, false, Admitted::Overdrawn);
+        r.note_ahead(need);
+        r
     }
 
     /// Parks yield when more than half the capacity is held (the parked bytes are a previous statement's);
@@ -3084,7 +3119,7 @@ impl GrantPool {
     pub fn keep(&self, bytes: u64) -> Held {
         self.held.fetch_add(bytes, Ordering::AcqRel);
         self.kept.fetch_add(bytes, Ordering::AcqRel);
-        Held { charged: None, pool: bytes, kept: true, past: None, shown: None, gov: None, purse: None, small: 0 }
+        Held { charged: None, pool: bytes, kept: true, past: None, shown: None, gov: None, purse: None, small: 0, ahead: None }
     }
 
     /// The one code path of every overdraft (`Overdraw`): `bytes` held at once, past the capacity too, never refused and never
@@ -3113,7 +3148,7 @@ impl GrantPool {
     /// the hold drops.
     pub(crate) fn overdraw_pool(&self, bytes: u64, site: Overdraw) -> Held {
         self.overdraw_take(bytes, site);
-        Held::pool(bytes)
+        Held::pool(bytes).past_ahead()
     }
 
     /// The overdrafts taken so far per site, `Overdraw::ALL`'s order: (count, bytes).

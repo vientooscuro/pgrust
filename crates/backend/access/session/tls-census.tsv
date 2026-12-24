@@ -1351,8 +1351,6 @@ gravity/driver/src/entry.rs	SEEN	non-session	TIERLOG diagnostic dedupe
 gravity/driver/src/lib.rs	UNSUPPORTED_AT	non-session
 gravity/driver/src/lib.rs	AHEAD_AT	non-session
 gravity/driver/src/lib.rs	PIN_DEBT	non-session
-gravity/driver/src/mem/ahead.rs	LIMIT	non-session	one run's bound on what it reads ahead (Scope puts it back)
-gravity/driver/src/mem/ahead.rs	MET	non-session	whether that run met its bound
 gravity/driver/src/mem/feedback.rs	LIVE	non-session
 gravity/driver/src/mem/feedback.rs	REFUSALS	non-session
 gravity/driver/src/mem/grant.rs	CLAIM_PURSE	non-session	D4043: the purse of the claim this thread runs (its statement's reserved-but-unused bytes)

@@ -132,14 +132,17 @@ impl Seen {
     /// Its capacity's growth since the last bill billed (`overdraw`: the pool hold of that many bytes; `None` where there is
     /// no execution to bill, a unit test's object), the hold kept to the set's end. Panic-free as `op`: a hold the list has no
     /// room for goes back at once (the bill is skipped, never an abort).
-    fn bill(&mut self, overdraw: &mut dyn FnMut(u64) -> Option<gravity_driver::Held>) {
+    /// Whether it grew.
+    fn bill(&mut self, overdraw: &mut dyn FnMut(u64) -> Option<gravity_driver::Held>) -> bool {
         let b = self.bytes();
-        if b > self.billed && self.holds.try_reserve(1).is_ok() {
+        let grew = b > self.billed;
+        if grew && self.holds.try_reserve(1).is_ok() {
             if let Some(h) = overdraw(b - self.billed) {
                 self.holds.push(h); // alloc: Exec (reserved above)
             }
             self.billed = b;
         }
+        grew
     }
 }
 
@@ -243,7 +246,7 @@ pub(super) fn op(rt: &GenRt, held_word: &super::raw::HeldWord, code: u64, img: O
         // then CHECK_FOR_INTERRUPTS
         // a run read ahead of its reader met its memory bound (driver `mem::ahead`): the union ends here, whatever took the
         // refused draw's place (the caller gives the cursor's refusal for this error)
-        abi::OP_GEN_CHECK if gravity_driver::mem::ahead::met() => fail(Box::new(PgError::error("a recursive union read ahead of its reader outgrew its memory").with_sqlstate(types_error::ERRCODE_OUT_OF_MEMORY))), // alloc: Cold
+        abi::OP_GEN_CHECK if gravity_driver::mem::ahead::met() => fail(outgrown()),
         abi::OP_GEN_CHECK => match crate::runner::check_after_teardown() {
             Ok(()) => 0,
             Err(e) => fail(e),
@@ -261,7 +264,10 @@ fn seen(rt: &GenRt, words: Option<&[u64]>, n: u64, overdraw: &mut dyn FnMut(u64)
     let Ok(mut set) = rt.seen.try_borrow_mut() else { return fail(bad("setop.recursive: its set entered inside its own call")) };
     match set.offer(h, img) {
         Ok(true) => {
-            set.bill(overdraw);
+            // one generation may be the endless part: asked at each growth too, not at the next generation alone
+            if set.bill(overdraw) && gravity_driver::mem::ahead::met() {
+                return fail(outgrown());
+            }
             if !set.owned {
                 set.own(owner());
             }
@@ -279,6 +285,13 @@ fn has(rt: &GenRt, words: Option<&[u64]>, n: u64) -> i64 {
     let Some((&h, img)) = words.and_then(|w| w.split_first()) else { return fail(bad(&format!("m9_gen_has: no image of {n} words"))) }; // alloc: Cold
     let Ok(set) = rt.seen.try_borrow() else { return fail(bad("setop.recursive: its set entered inside its own call")) };
     i64::from(set.holds(h, img))
+}
+
+/// A run read ahead of its reader met its memory bound (driver `mem::ahead`).
+#[cold]
+#[inline(never)]
+fn outgrown() -> Box<PgError> {
+    Box::new(PgError::error("a recursive union read ahead of its reader outgrew its memory").with_sqlstate(types_error::ERRCODE_OUT_OF_MEMORY)) // alloc: Cold
 }
 
 #[cold]

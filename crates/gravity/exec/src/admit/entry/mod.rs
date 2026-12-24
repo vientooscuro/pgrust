@@ -256,6 +256,8 @@ pub struct QueryDesc {
     ahead: bool,
     /// The refusal `ahead` stands in for: the cursor's again when a run meets the bound on what it may read ahead.
     ahead_of: Option<Box<types_error::PgError>>,
+    /// What `ahead`'s runs hold past the grant, under one bound (driver `mem::ahead`).
+    ahead_run: Option<std::sync::Arc<gravity_driver::mem::ahead::Run>>,
     /// D3381: EXPLAIN ANALYZE of a served write with triggers: its statement level's token (trigger crate `instr`), open
     /// from the start's AFTER trigger query bracket to the finish, and the per-trigger counts the finish took from it
     /// (ExplainPrintTriggers, `instrument::query_desc_trigger_instrument`).
@@ -420,6 +422,7 @@ fn create_query_desc(
         counted: false,
         ahead: false,
         ahead_of: None,
+        ahead_run: None,
         trig_level: None,
         triggers: None,
         hooked: false,
@@ -1747,7 +1750,10 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
             // D2573: the PL state the run starts with; an error that left any behind (a PL/pgSQL function's open SPI
             // connection) never re-runs in plan order: it is the statement's
             let pl = crate::runner::PlState::now();
-            let _bound = qd.ahead.then(|| gravity_driver::mem::ahead::Scope::enter(AHEAD_BYTES.max(crate::inputs::hash_mem::work_mem_bytes())));
+            let _bound = qd.ahead.then(|| {
+                let run = qd.ahead_run.get_or_insert_with(|| gravity_driver::mem::ahead::Run::new(AHEAD_BYTES.max(crate::inputs::hash_mem::work_mem_bytes())));
+                gravity_driver::mem::ahead::Scope::enter(run)
+            });
             let r = run::executor_run(qd, direction, count, dest).or_else(|e| {
                 if let Some(refusal) = qd.ahead_of.take_if(|_| gravity_driver::mem::ahead::met() && e.sqlstate() == types_error::ERRCODE_OUT_OF_MEMORY) {
                     return Err(refusal);
