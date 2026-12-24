@@ -16487,6 +16487,7 @@ dependencies = [
  "procsignal",
  "procsignal_seams",
  "ps_status_seams",
+ "queryjumble",
  "relcache",
  "relcache_seams",
  "resowner_portal_seams",

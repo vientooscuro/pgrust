@@ -26,6 +26,7 @@ nodes_params = { path = "../../nodes/params" }
 # elog_node_display over outfuncs nodeToStringWithLocations).
 nodes_core = { path = "../../nodes/nodes_core" }
 outfuncs = { path = "../../nodes/outfuncs" }
+queryjumble = { path = "../../nodes/queryjumble" }
 types_nodes = { path = "../../../_support/types/nodes" }
 types_dest = { path = "../../../_support/types/types_dest" }
 stringinfo = { path = "../../../_support/types/stringinfo" }
