@@ -1241,9 +1241,9 @@ fn postquel_start<'mcx>(
             {
                 start_alternative(state, eflags, strategy, error)?;
             }
-        } else if stmt_list.len() == 1 && stmt.commandType != CmdType::CMD_SELECT && gravity_entry_seams::start_bound::is_installed() {
+        } else if stmt_list.len() == 1 && (stmt.commandType != CmdType::CMD_SELECT || !stmt.rowMarks.is_nil()) && gravity_entry_seams::start_bound::is_installed() {
             if let gravity_entry_seams::BindOutcome::Alternative { error, .. } = gravity_entry_seams::start_bound::call(qd, eflags)? {
-                if !plancache::replannable_write(stmt) {
+                if !plancache::replannable(stmt) {
                     return Err(error);
                 }
                 start_replanned(state, i, eflags, error)?;
@@ -1270,7 +1270,8 @@ fn start_replanned(state: &mut SqlFcacheState<'_>, i: usize, eflags: i32, origin
     let old = std::mem::replace(&mut state.cplan, new);
     plancache::ReleaseCachedPlan(old);
     let es = &mut state.eslist[i];
-    execmain_seams::release_query_desc::call(es.qd);
+    // refused before it started: its snapshot goes back too, which the error path's release leaves to an abort
+    execmain_seams::free_query_desc::call(es.qd);
     es.qd = QueryDescHandle::NULL;
     let [stmt] = plancache::CachedPlanStmtList(new) else { return Err(original) };
     if execmain_seams::note_cplan_for_query_desc::is_installed() {
@@ -1315,7 +1316,7 @@ fn start_alternative(
         return Err(original);
     }
     let es = &mut state.eslist[0];
-    execmain_seams::release_query_desc::call(es.qd);
+    execmain_seams::free_query_desc::call(es.qd);
     es.qd = QueryDescHandle::NULL;
     let old = std::mem::replace(&mut state.cplan, candidate.handle);
     plancache::ReleaseCachedPlan(old);

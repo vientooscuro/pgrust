@@ -1,0 +1,184 @@
+Parsed test spec with 1 sessions
+
+starting permutation: warm loop loop
+step warm: SELECT rps_loop(1), rps_query(1), rps_sql(1), rps_close();
+rps_loop|rps_query|rps_sql|rps_close
+--------+---------+-------+---------
+t       |t        |t      |        0
+(1 row)
+
+step loop: SELECT o.id, i.q, U&'\007B1\007D'::rps_dloop[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+id| q|d  
+--+--+---
+ 2|  |{1}
+ 4|35|{1}
+ 6|37|{1}
+ 8|39|{1}
+(4 rows)
+
+step loop: SELECT o.id, i.q, U&'\007B1\007D'::rps_dloop[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+id| q|d  
+--+--+---
+ 2|  |{1}
+ 4|35|{1}
+ 6|37|{1}
+ 8|39|{1}
+(4 rows)
+
+
+starting permutation: warm query query
+step warm: SELECT rps_loop(1), rps_query(1), rps_sql(1), rps_close();
+rps_loop|rps_query|rps_sql|rps_close
+--------+---------+-------+---------
+t       |t        |t      |        0
+(1 row)
+
+step query: SELECT o.id, i.q, U&'\007B1\007D'::rps_dquery[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+id| q|d  
+--+--+---
+ 2|  |{1}
+ 4|35|{1}
+ 6|37|{1}
+ 8|39|{1}
+(4 rows)
+
+step query: SELECT o.id, i.q, U&'\007B1\007D'::rps_dquery[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+id| q|d  
+--+--+---
+ 2|  |{1}
+ 4|35|{1}
+ 6|37|{1}
+ 8|39|{1}
+(4 rows)
+
+
+starting permutation: warm sql sql
+step warm: SELECT rps_loop(1), rps_query(1), rps_sql(1), rps_close();
+rps_loop|rps_query|rps_sql|rps_close
+--------+---------+-------+---------
+t       |t        |t      |        0
+(1 row)
+
+step sql: SELECT o.id, i.q, U&'\007B1\007D'::rps_dsql[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+id| q|d  
+--+--+---
+ 2|  |{1}
+ 4|35|{1}
+ 6|37|{1}
+ 8|39|{1}
+(4 rows)
+
+step sql: SELECT o.id, i.q, U&'\007B1\007D'::rps_dsql[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+id| q|d  
+--+--+---
+ 2|  |{1}
+ 4|35|{1}
+ 6|37|{1}
+ 8|39|{1}
+(4 rows)
+
+
+starting permutation: warm b decl fall c
+step warm: SELECT rps_loop(1), rps_query(1), rps_sql(1), rps_close();
+rps_loop|rps_query|rps_sql|rps_close
+--------+---------+-------+---------
+t       |t        |t      |        0
+(1 row)
+
+step b: BEGIN;
+step decl: DECLARE c CURSOR FOR SELECT o.id, i.q, U&'\007B1\007D'::rps_dloop[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step fall: FETCH ALL FROM c;
+id| q|d  
+--+--+---
+ 2|  |{1}
+ 4|35|{1}
+ 6|37|{1}
+ 8|39|{1}
+(4 rows)
+
+step c: COMMIT;
+
+starting permutation: warm b shut fall c
+step warm: SELECT rps_loop(1), rps_query(1), rps_sql(1), rps_close();
+rps_loop|rps_query|rps_sql|rps_close
+--------+---------+-------+---------
+t       |t        |t      |        0
+(1 row)
+
+step b: BEGIN;
+step shut: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = rps_close() ORDER BY o.id FOR UPDATE OF o;
+step fall: FETCH ALL FROM c;
+id| q
+--+--
+ 2|  
+ 4|35
+ 6|37
+ 8|39
+(4 rows)
+
+step c: COMMIT;
+
+starting permutation: off on
+step off: SET escape_string_warning = off; SET standard_conforming_strings = off; SELECT 'a\\b' AS s; SELECT o.id, 'a\\b' AS s, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+s   
+----
+a\\b
+(1 row)
+
+id|s   | q
+--+----+--
+ 2|a\\b|  
+ 4|a\\b|35
+ 6|a\\b|37
+ 8|a\\b|39
+(4 rows)
+
+step on: SET standard_conforming_strings = on; SELECT 'a\\b' AS s; SELECT o.id, 'a\\b' AS s, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+s  
+---
+a\b
+(1 row)
+
+id|s  | q
+--+---+--
+ 2|a\b|  
+ 4|a\b|35
+ 6|a\b|37
+ 8|a\b|39
+(4 rows)
+
+
+starting permutation: woff
+step woff: SET escape_string_warning = off; SET enable_hashjoin = off; SET standard_conforming_strings = off; UPDATE rps_w SET s = 'a\\b' WHERE NOT EXISTS (SELECT 1 FROM rps_o o WHERE o.id = rps_w.id AND o.st = 1) RETURNING id, s;
+id|s   
+--+----
+ 2|a\\b
+ 4|a\\b
+ 6|a\\b
+(3 rows)
+
+
+starting permutation: wwith
+step wwith: SET enable_hashjoin = off; WITH c AS (SELECT 1 AS x) UPDATE rps_w SET s = 'y' WHERE NOT EXISTS (SELECT 1 FROM rps_o o WHERE o.id = rps_w.id AND o.st = 1) RETURNING id, s;
+id|s
+--+-
+ 2|y
+ 4|y
+ 6|y
+(3 rows)
+
+
+starting permutation: with
+step with: WITH c AS (SELECT 1 AS x) SELECT o.id, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+id| q
+--+--
+ 2|  
+ 4|35
+ 6|37
+ 8|39
+(4 rows)
+
+
+starting permutation: cte
+step cte: SELECT o.id, (WITH x AS MATERIALIZED (SELECT i.q FROM rps_i i WHERE i.oid = o.id) SELECT sum(q) FROM x) AS s FROM rps_o o ORDER BY o.id LIMIT 3 FOR UPDATE;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a LIMIT / OFFSET above LockRows over a join (the runner's EPQ, L0-h) (node 1))

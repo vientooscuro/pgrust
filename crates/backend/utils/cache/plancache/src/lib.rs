@@ -33,7 +33,7 @@ mod ladder;
 mod pl_fixed;
 mod shared;
 mod unnamed;
-pub use ladder::{replannable_write, GetAdmittedPlan};
+pub use ladder::{replannable, replannable_lock, replannable_write, GetAdmittedPlan};
 pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanSharedSelect, CachedPlanSlotBound,
     CachedPlanSlotGeneric, CachedPlanStands,
@@ -951,6 +951,16 @@ pub fn CachedPlanSourceOf(cplan: CachedPlanHandle) -> CachedPlanSourceHandle {
     with_plan(cplan, |plan| plan.source)
 }
 
+/// `cplan`'s source, `None` once it was dropped: a pinned plan outlives it.
+pub fn CachedPlanLiveSource(cplan: CachedPlanHandle) -> Option<CachedPlanSourceHandle> {
+    Some(CachedPlanSourceOf(cplan)).filter(|&h| CachedPlanSourceLives(h))
+}
+
+/// A dropped source keeps its slot, marked dead, while a plan of it is pinned.
+pub fn CachedPlanSourceLives(h: CachedPlanSourceHandle) -> bool {
+    with_cache(|pc| shared::source_opt(pc, h).is_some_and(|s| !s.dead))
+}
+
 pub fn CachedPlanIsSourceGeneric(cplan: CachedPlanHandle) -> bool {
     with_cache(|pc| {
         let src = plan_mut(pc, cplan).source;
@@ -967,7 +977,7 @@ pub fn CachedPlanIsValid(h: CachedPlanSourceHandle) -> bool {
 }
 
 pub fn CachedPlanSourceIsValid(h: CachedPlanSourceHandle) -> bool {
-    with_cache(|pc| source_mut(pc, h).is_valid)
+    CachedPlanSourceLives(h) && with_cache(|pc| source_mut(pc, h).is_valid)
 }
 
 pub fn CachedPlanSourceRequiresReanalysis(h: CachedPlanSourceHandle) -> PgResult<bool> {
@@ -1237,6 +1247,9 @@ pub fn GetAlternativePlan(
     replaces: Option<CachedPlanHandle>,
     disabled: &[&str],
 ) -> PgResult<Option<AlternativePlan>> {
+    if !CachedPlanSourceLives(h) {
+        return Ok(None);
+    }
     let bound = if replaces.is_some() { ParamListHandle::NULL } else { params };
     // A bound plan refused at admission should not be built and refused
     // again on every call. Never put it into an unbound source slot.

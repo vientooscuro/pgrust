@@ -4,5 +4,10 @@
 # OpenSSL modules a PostgreSQL server never uses (QUIC, SM2/SM4, ML-DSA/SLH-DSA/LMS, ARIA/BF/CAST/RC2/RC4, engines;
 # the list and what is kept on purpose are in the script). A caller that exports its own OPENSSL_SRC_PERL wins over
 # this and gets no trim; the tripwire is be_secure_openssl's src/openssl_trim.rs.
+#
+# PGRUST_COST_PROFILE: what cargo runs (the tests) prices and sizes as the reference machine does (cost_profile
+# anchor.rs `word`), so a pinned IR and a filter's or a table's size hold on any host. A release server started by itself
+# keeps its host's, and an exported value wins over this one.
 [env]
 OPENSSL_SRC_PERL = { value = "scripts/openssl-src-perl.sh", relative = true }
+PGRUST_COST_PROFILE = "reference"

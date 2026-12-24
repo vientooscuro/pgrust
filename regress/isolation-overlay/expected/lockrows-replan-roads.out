@@ -1,0 +1,487 @@
+Parsed test spec with 3 sessions
+
+starting permutation: x b2 one free c2
+step x: EXPLAIN (COSTS OFF) SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+QUERY PLAN                                 
+-------------------------------------------
+LockRows                                   
+  ->  Sort                                 
+        Sort Key: o.id                     
+        ->  Hash Right Join                
+              Hash Cond: (i.oid = o.id)    
+              ->  Seq Scan on rpl_i i      
+                    Filter: (q > 34)       
+              ->  Hash                     
+                    ->  Seq Scan on rpl_o o
+                          Filter: (st = 0) 
+(10 rows)
+
+step b2: BEGIN;
+step one: SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+id| q
+--+--
+ 2|  
+ 4|35
+ 6|37
+ 8|39
+(4 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 odd2 b2 one c1 free c2
+step b1: BEGIN;
+step odd2: UPDATE rpl_o SET st = 1 WHERE id = 2;
+step b2: BEGIN;
+step one: SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; <waiting ...>
+step c1: COMMIT;
+step one: <... completed>
+id| q
+--+--
+ 4|35
+ 6|37
+ 8|39
+(3 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 many free c2
+step b2: BEGIN;
+step many: SELECT 1 AS one; SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; SELECT 3 AS three;
+one
+---
+  1
+(1 row)
+
+id| q
+--+--
+ 2|  
+ 4|35
+ 6|37
+ 8|39
+(4 rows)
+
+three
+-----
+    3
+(1 row)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: prep b2 exec free c2 b1 touch2 b2 exec c1 free c2 dealloc
+step prep: PREPARE p (int) AS SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = $1 ORDER BY o.id FOR UPDATE OF o;
+step b2: BEGIN;
+step exec: EXECUTE p (0);
+id| q
+--+--
+ 2|  
+ 4|35
+ 6|37
+ 8|39
+(4 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+step b1: BEGIN;
+step touch2: UPDATE rpl_o SET st = st WHERE id = 2;
+step b2: BEGIN;
+step exec: EXECUTE p (0); <waiting ...>
+step c1: COMMIT;
+step exec: <... completed>
+id| q
+--+--
+ 2|  
+ 4|35
+ 6|37
+ 8|39
+(4 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+step dealloc: DEALLOCATE p;
+
+starting permutation: b2 decl f1 free fall free c2
+step b2: BEGIN;
+step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step f1: FETCH 1 FROM c;
+id|q
+--+-
+ 2| 
+(1 row)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 4
+ 5
+ 6
+ 7
+ 8
+(7 rows)
+
+step fall: FETCH ALL FROM c;
+id| q
+--+--
+ 4|35
+ 6|37
+ 8|39
+(3 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 declin f1 free fall free c2
+step b2: BEGIN;
+step declin: SELECT 1 AS one; DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+one
+---
+  1
+(1 row)
+
+step f1: FETCH 1 FROM c;
+id|q
+--+-
+ 2| 
+(1 row)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 4
+ 5
+ 6
+ 7
+ 8
+(7 rows)
+
+step fall: FETCH ALL FROM c;
+id| q
+--+--
+ 4|35
+ 6|37
+ 8|39
+(3 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 decllock fall free c2
+step b2: BEGIN;
+step decllock: SELECT id FROM rpl_o WHERE id = 7 FOR UPDATE; DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+id
+--
+ 7
+(1 row)
+
+step fall: FETCH ALL FROM c;
+id| q
+--+--
+ 2|  
+ 4|35
+ 6|37
+ 8|39
+(4 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 whole free c2
+step b2: BEGIN;
+step whole: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; FETCH ALL FROM c;
+id| q
+--+--
+ 2|  
+ 4|35
+ 6|37
+ 8|39
+(4 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 decl f1 curof fall free c2
+step b2: BEGIN;
+step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step f1: FETCH 1 FROM c;
+id|q
+--+-
+ 2| 
+(1 row)
+
+step curof: UPDATE rpl_o SET st = 5 WHERE CURRENT OF c;
+step fall: FETCH ALL FROM c;
+id| q
+--+--
+ 4|35
+ 6|37
+ 8|39
+(3 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 odd2 b2 decl fall c1 free c2
+step b1: BEGIN;
+step odd2: UPDATE rpl_o SET st = 1 WHERE id = 2;
+step b2: BEGIN;
+step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step fall: FETCH ALL FROM c; <waiting ...>
+step c1: COMMIT;
+step fall: <... completed>
+id| q
+--+--
+ 4|35
+ 6|37
+ 8|39
+(3 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 loop free c2
+step b2: BEGIN;
+step loop: SELECT rpl_loop();
+rpl_loop           
+-------------------
+ 2:0 4:35 6:37 8:39
+(1 row)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 odd2 b2 loop c1 free c2
+step b1: BEGIN;
+step odd2: UPDATE rpl_o SET st = 1 WHERE id = 2;
+step b2: BEGIN;
+step loop: SELECT rpl_loop(); <waiting ...>
+step c1: COMMIT;
+step loop: <... completed>
+rpl_loop       
+---------------
+ 4:35 6:37 8:39
+(1 row)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 dyn free c2
+step b2: BEGIN;
+step dyn: SELECT rpl_dyn(0);
+rpl_dyn            
+-------------------
+ 2:0 4:35 6:37 8:39
+(1 row)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 using free c2
+step b2: BEGIN;
+step using: SELECT rpl_using(0);
+rpl_using          
+-------------------
+ 2:0 4:35 6:37 8:39
+(1 row)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 cur free c2
+step b2: BEGIN;
+step cur: SELECT rpl_cur(0);
+rpl_cur            
+-------------------
+ 2:0 4:35 6:37 8:39
+(1 row)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 odd2 b2 cur c1 free c2
+step b1: BEGIN;
+step odd2: UPDATE rpl_o SET st = 1 WHERE id = 2;
+step b2: BEGIN;
+step cur: SELECT rpl_cur(0); <waiting ...>
+step c1: COMMIT;
+step cur: <... completed>
+rpl_cur        
+---------------
+ 4:35 6:37 8:39
+(1 row)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 sql free c2
+step b2: BEGIN;
+step sql: SELECT * FROM rpl_sql(0);
+id| q
+--+--
+ 2|  
+ 4|35
+ 6|37
+ 8|39
+(4 rows)
+
+step free: SELECT id FROM rpl_o ORDER BY id FOR UPDATE SKIP LOCKED;
+id
+--
+ 1
+ 3
+ 5
+ 7
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch2 ser2 decl fall c1 c2
+step b1: BEGIN;
+step touch2: UPDATE rpl_o SET st = st WHERE id = 2;
+step ser2: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step fall: FETCH ALL FROM c; <waiting ...>
+step c1: COMMIT;
+step fall: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;

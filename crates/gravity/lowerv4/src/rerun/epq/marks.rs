@@ -984,11 +984,14 @@ pub fn nest_scan(gx: &Gx<'_, '_>, k: usize, m: &RowMark) -> Option<usize> {
     // scan)): or, for an UPDATE / DELETE `dml_form` admits, a LEFT or ANTI hash probe (nest_write.rs G6: its build reruns
     // over its relation's refetched row, or none) or a LEFT nest (G2: its inner re-opened over the refetched row, or
     // none) in its own pipeline: each hands on one row per substituted row
+    // or a lock's nest over a Memoize (`memo` below), its key looked up once per row
     let left_write = |o: &Op<'_>| q == k && (left_joins(o) || matches!(o, Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_ANTI, .. }))) && write();
-    let before = |o: &Op<'_>| one_row(o) || q == k && (nest_const(o) || nest_left_joins(o)) && lock() || left_write(o);
-    // D3291: or a row lock's nest whose inner holds one Memoize (`nest_memo_joins`), in its own pipeline; D3688: or an
+    let sub_cte = || crate::ops::lockrows::plan::sub_cte(gx);
+    let before = |o: &Op<'_>| one_row(o) || lock() && (nest_memo_joins(o) && !sub_cte() || q == k && (nest_const(o) || nest_left_joins(o))) || left_write(o);
+    // D3291: or a row lock's nest whose inner holds one Memoize (`nest_memo_joins`), in its own pipeline or a producer the
+    // recheck reruns (`recheck_on` empties every memo of the program); D3688: or, in its own pipeline, an
     // UPDATE's / DELETE's nest_ref.rs `chain` admits
-    let memo = |o: &Op<'_>| q == k && nest_memo_joins(o) && (lock() || ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if crate::ops::modifytable::nest_ref::chain(gx, k, w))));
+    let memo = |o: &Op<'_>| nest_memo_joins(o) && (lock() && (q == k || !sub_cte()) || q == k && ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if crate::ops::modifytable::nest_ref::chain(gx, k, w))));
     // D3871 (Hibernate ORM 7.4.12's MutationQueriesAndNotFoundActionTest#testUpdate: `update comments set text=$1 from
     // comments c1_0 join users u1_0 on u1_0.id=c1_0.user_id where u1_0.id=$2 and comments.ctid=c1_0.ctid`, PostgreSQL
     // 18.6's Nested Loop (Nested Loop (Seq Scan c1_0, Tid Scan comments), Index Scan users)): or, before the nest, the

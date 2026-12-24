@@ -932,8 +932,12 @@ fn run_once(mcx: Mcx<'static>, entry: &mut gravity_driver::Entry, a: &mut Admitt
             Ok(gravity_driver::Step::Recheck { site }) => {
                 let pos = exec.recheck_pos();
                 let positions: Vec<gravity_abi::ScanPos> = exec.node().positions().to_vec(); // alloc: Cold
-                match crate::rerun::epq::recheck(entry, a, key, &mut binding, &positions, site as usize, pos) {
-                    Ok(more) => rechecked += more,
+                let mut limit = exec.limit_count(entry.stopped_pipeline());
+                match crate::rerun::epq::recheck(entry, a, key, &mut binding, &positions, site as usize, pos, limit.as_mut()) {
+                    Ok(more) => {
+                        limit.iter().for_each(|l| exec.keep_limit(l));
+                        rechecked += more;
+                    }
                     Err(e) => break Err(e),
                 }
                 if !resumes(&exec) {

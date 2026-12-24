@@ -313,6 +313,55 @@ fn generic_plan_built_once_and_warm_hit_reuses_it() {
 }
 
 #[test]
+fn a_dropped_source_offers_no_other_plan() {
+    install();
+    push_snapshot();
+    let h = make_saved_source(true);
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert_eq!(CachedPlanLiveSource(plan), Some(h));
+    DropCachedPlan(h);
+    assert_eq!(CachedPlanLiveSource(plan), None, "the pinned plan outlives its source");
+    assert!(with_cache(|pc| source_mut(pc, h).dead), "tombstoned, its handle still the slot's");
+    let calls = PLANNER_CALLS.with(Cell::get);
+    for dead in [h, CachedPlanSourceHandle(0)] {
+        assert!(!CachedPlanSourceIsValid(dead));
+        assert!(GetAlternativePlan(dead, plan, ParamListHandle::NULL, None, &[]).unwrap().is_none());
+        let found = GetAdmittedPlan(dead, ParamListHandle::NULL, QueryEnvHandle::NULL, plan, &mut |_, _| panic!("a plan of a dropped source"));
+        assert!(found.unwrap().is_none());
+    }
+    assert_eq!(PLANNER_CALLS.with(Cell::get), calls, "nothing planned");
+    ReleaseCachedPlan(plan);
+    assert!(!CachedPlanSourceLives(h), "the last pin frees the slot");
+}
+
+#[test]
+fn a_source_dropped_while_its_other_plans_are_tried_harms_none_of_them() {
+    install();
+    push_snapshot();
+    for admitted in [true, false] {
+        let h = make_saved_source(true);
+        let refused = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+        let mut asked = 0;
+        let found = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, &mut |_, _| {
+            asked += 1;
+            if asked == 1 {
+                DropCachedPlan(h);
+            }
+            Ok(admitted)
+        })
+        .unwrap();
+        assert_eq!((found.is_some(), CachedPlanSourceLives(h)), (admitted, false));
+        if let Some(plan) = found {
+            assert_eq!(CachedPlanStmtList(plan).len(), 1);
+            ReleaseCachedPlan(plan);
+        }
+        ReleaseCachedPlan(refused);
+        let (idx, _) = decode(h.0);
+        with_cache(|pc| assert!(pc.sources[idx].is_none(), "every pin is given back"));
+    }
+}
+
+#[test]
 fn a_refused_plan_gives_way_to_the_cheapest_admitted_one() {
     install();
     push_snapshot();
@@ -368,6 +417,18 @@ fn an_order_picked_write_keeps_its_refusal() {
     assert!(!replannable_write(&write(0, append)), "a LIMIT in a UNION ALL's arm");
     let read = PlannedStmt { commandType: CmdType::CMD_SELECT, planTree: Some(leaf()), ..PlannedStmt::default() };
     assert!(!replannable_write(&read));
+    assert!(!replannable(&read), "a plain read keeps its own road");
+    // a SELECT .. FOR UPDATE: its rows and locks are any plan's, but for a LIMIT's
+    let marks = || types_nodes::NodeList::make1(m, Node::mk(m, types_nodes::plannodes::PlanRowMark::default()).unwrap()).unwrap();
+    let lock = |tree| PlannedStmt { commandType: CmdType::CMD_SELECT, planTree: Some(tree), rowMarks: marks(), ..PlannedStmt::default() };
+    assert!(replannable(&lock(leaf())));
+    assert!(!replannable(&lock(limit())), "LIMIT .. FOR UPDATE");
+    // a CTE's own plan may be any, the reader of one inside a subplan not
+    let beside = |sub| PlannedStmt { subplans: types_nodes::list::OptNodeList::make1(m, Some(sub)).unwrap(), ..lock(leaf()) };
+    let cte = Node::mk(m, types_nodes::plannodes::CteScan::default()).unwrap();
+    let read = Node::mk(m, ResultPlan { plan: Plan { lefttree: Some(cte), ..Plan::default() }, resconstantqual: None }).unwrap();
+    assert!(replannable(&beside(leaf())));
+    assert!(!replannable(&beside(read)), "its rows at a recheck are not PostgreSQL's");
 }
 
 #[test]

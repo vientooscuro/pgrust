@@ -47,6 +47,7 @@ const PROTOCOLS: &[&[&dyn Protocol]] = &[
     crate::ops::window::proto::PROTOCOLS,
     crate::ops::mergejoin::proto::PROTOCOLS,
     crate::admit::explain::PROTOCOLS,
+    &[&crate::rerun::epq::LockLimit],
 ];
 /// What the runner hands a protocol before the section: this execution's widths and parameter words, which it may change.
 pub struct Prepare<'a> {

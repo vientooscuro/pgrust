@@ -104,8 +104,14 @@ fn check(g: &PipelineGraph<'_>, stmt: &types_nodes::plannodes::PlannedStmt<'_>) 
         walk(p, &mut all, &mut subplans);
     }
     let mut want = BTreeMap::new();
-    if let Some(t) = stmt.planTree {
-        plan_nodes(t, &mut want);
+    match stmt.planTree {
+        // A page PostgreSQL's Limit answers without pulling its child (LIMIT 0): one Result under the Limit's own node.
+        Some(t) if gravity_decompose::ops::empty_page(stmt) => {
+            let limit = t.as_plan().expect("a Limit");
+            want.insert(limit.plan_node_id, format!("{:?}", t.node_tag()));
+        }
+        Some(t) => plan_nodes(t, &mut want),
+        None => {}
     }
     for id in subplans.iter() {
         if let Some(t) = (*id as usize).checked_sub(1).filter(|&i| i < stmt.subplans.len()).and_then(|i| stmt.subplans.nth(i)) {

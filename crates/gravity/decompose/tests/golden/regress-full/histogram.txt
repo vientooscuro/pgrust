@@ -9,18 +9,18 @@ excluded kinds present in fixtures:
   CUSTOMSCAN 0
   PLANINVALITEM 469
 mapped kinds in served fixtures:
-  SeqScan 2613
-  Sort 1133
-  Result 994
+  SeqScan 2612
+  Sort 1132
+  Result 996
   ModifyTable 956
   NestLoop 846
   Agg 796
   IndexScan 628
   Hash 571
   HashJoin 571
-  FunctionScan 544
-  SubPlan 540
-  Append 509
+  FunctionScan 543
+  SubPlan 539
+  Append 508
   NestLoopParam 453
   ValuesScan 289
   IndexOnlyScan 286
@@ -30,8 +30,8 @@ mapped kinds in served fixtures:
   MergeJoin 237
   BitmapHeapScan 221
   BitmapIndexScan 221
-  WindowAgg 173
-  Limit 168
+  WindowAgg 172
+  Limit 166
   CteScan 124
   ProjectSet 119
   Unique 90

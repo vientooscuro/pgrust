@@ -138,7 +138,7 @@ fn pull_adapter_cycles_allocate_nothing() {
     let mut entry = Entry::new(4);
     let before = allocs();
     let mut adapter = PullAdapter::new(2, 4);
-    assert_eq!(allocs() - before, 4, "PullAdapter::new = two boxes + two buffers");
+    assert_eq!(allocs() - before, 2, "PullAdapter::new = two boxes; its row buffers grow with the first batches");
     assert_eq!(adapter_cycle(&mut entry, &mut adapter, &program, &mut derive), 20, "3+3+rest, then 5+15");
     let warm = allocs();
     for i in 0..200 {

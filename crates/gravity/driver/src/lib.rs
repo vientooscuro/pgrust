@@ -35,7 +35,7 @@ pub use gravity_abi::Partials;
 pub const NESTED_LANE_TOP: u16 = 255;
 pub const NESTED_LANES: u16 = 64;
 pub const NESTED_LANE_FIRST: u16 = NESTED_LANE_TOP + 1 - NESTED_LANES;
-pub use entry::{current_or, Current, CurrentCell, Entry, EntryStats, Exec, ExecState, Frame, OnDemand, Pending, Pulled, Recheck, Rerun, RowBuf, Step, Widths, END_US, TIMED};
+pub use entry::{current_or, Current, CurrentCell, Entry, EntryStats, Exec, ExecState, Frame, LimitCount, OnDemand, Pending, Pulled, Recheck, Rerun, RowBuf, Step, Widths, END_US, TIMED};
 pub use gravity_abi::{MorselRange, ScanPos};
 pub use node::{stmt_context, Call, Derive, Node, NodeState, Ret};
 pub use node::{StmtEnds, STMT_ENDS};

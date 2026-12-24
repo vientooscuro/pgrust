@@ -9896,6 +9896,17 @@ fn statistic_proc_security_check_logs_non_leakproof_at_debug2() {
     // acl_ok: no lookup, no log.
     let ok = crate::selfuncs::VariableStatData { acl_ok: true, ..vardata };
     assert!(crate::selfuncs::statistic_proc_security_check(&ok, 177).unwrap());
+    // The statement replay reads no statistics through a user-made function, whoever may read the column.
+    let user = types_core::catalog::FirstNormalObjectId;
+    assert!(crate::selfuncs::statistic_proc_security_check(&ok, user).unwrap());
+    {
+        let _barred = fmgr_core::UserCallsBarred::enter();
+        let withheld = fmgr_core::withheld_folds();
+        assert!(crate::selfuncs::statistic_proc_security_check(&ok, 177).unwrap());
+        assert_eq!(fmgr_core::withheld_folds(), withheld);
+        assert!(!crate::selfuncs::statistic_proc_security_check(&ok, user).unwrap());
+        assert_ne!(fmgr_core::withheld_folds(), withheld);
+    }
     // InvalidOid: refused silently (selfuncs.c:6259).
     let before = logged().lock().unwrap_or_else(|e| e.into_inner()).len();
     assert!(!crate::selfuncs::statistic_proc_security_check(&vardata, 0).unwrap());
@@ -10213,7 +10224,7 @@ fn nested_sublink_query(mcx: Mcx<'_>, depth: usize) -> Query<'_> {
 // Stack bytes per planner recursion level, measured through the guard.
 // C 18.6 (clang -O2): 1,104 B per nested sub-select (SS_process_sublinks ->
 // make_subplan's copyObject -> subquery_planner). Measured 2026-09-22,
-// opt3/opt0: 4,865/53,773 B.
+// opt3/opt0: 4,865/53,773 B; 2026-12-23, opt3: x86_64 5,412, aarch64 7,463 B.
 #[test]
 fn planner_recursion_stack_per_level_is_capped() {
     let per_level = stack_depth::measured_bytes_per_level(4 << 20, 1 << 16, |n| {
@@ -10223,7 +10234,7 @@ fn planner_recursion_stack_per_level_is_capped() {
         planner(mcx, q, "SELECT", CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL).map(|_| ())
     });
     eprintln!("planner stack per level: sub-select {per_level} B");
-    let cap = stack_depth::per_level_cap(7_000, 70_000);
+    let cap = stack_depth::per_level_cap(if cfg!(target_arch = "aarch64") { 8_000 } else { 7_000 }, 70_000);
     assert!(per_level <= cap, "nested sub-select planning costs {per_level} B/level (cap {cap})");
 }
 

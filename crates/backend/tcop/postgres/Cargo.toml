@@ -40,6 +40,7 @@ sql_functions_seams = { path = "../../executor/sql_functions_seams" }
 clauses = { path = "../../optimizer/util/clauses" }
 syscache_seams = { path = "../../utils/cache/syscache_seams" }
 portalmem = { path = "../../utils/mmgr/portalmem" }
+scan_fgram = { path = "../../parser/scan_fgram" }
 snapmgr = { path = "../../utils/time/snapmgr" }
 xact = { path = "../../access/transam/xact" }
 pg_prng = { path = "../../../common/pg_prng" }
@@ -143,7 +144,6 @@ lock = { path = "../../storage/lmgr/lock" }
 predicate_seams = { path = "../../storage/lmgr/predicate_seams" }
 procarray = { path = "../../storage/ipc/procarray" }
 varsup = { path = "../../access/transam/varsup" }
-scan_fgram = { path = "../../parser/scan_fgram" }
 gram_core = { path = "../../parser/gram_core" }
 parse_expr = { path = "../../parser/parse_expr" }
 parser_analyze = { path = "../../parser/parser_analyze" }
