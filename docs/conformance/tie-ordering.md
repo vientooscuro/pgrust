@@ -225,3 +225,27 @@ batches although it advances a sequence (`decompose` `unique_by_sequence`). If a
 is ahead by the rest of the batch: 50 rows with id 5 taken leave `last_value` 50, PostgreSQL's is 5. Sequences promise no gapless
 values, and a retry takes later ids here than there. Inserting such rows one by one would slow every bulk load of a table with
 a serial or identity key.
+
+## Rule 4: which of several source rows an UPDATE or DELETE writes from (ratified 2026-12-24)
+
+`UPDATE t SET v = s.v FROM s WHERE s.id = t.id` with two rows of `s` for one row of `t` writes `t` once, from the source
+row the plan hands on first. PostgreSQL does not say which ("only one of the join rows will be used to update the target
+row, but which one will be used is not readily predictable"), and its choice moves with the plan. Under a merge join it is
+the order a Sort leaves equal keys in, which is no surface by the baseline above.
+
+NOT a surface: which of a target row's matching source rows gives the SET values and RETURNING's source columns. Example,
+`s` holding (6, 60) and (6, 61), `t` holding id 6:
+
+- PostgreSQL 19 writes 60 under a merge join and 61 under a hash join.
+- pgrust writes the row PostgreSQL's hash join does under a hash join of the same shape (the drain's rows are put in its
+  bucket order, lowerv4 `ops/hashjoin/drain/pg_order.rs`, which says what it does not place). Under a merge join it
+  writes the first in arrival order of the equal keys.
+
+Guaranteed surfaces, whatever the plan:
+
+- The value written is one of the matching source rows', all of its columns from that one row.
+- The target rows written and their count, each once; RETURNING's rows and target columns the SET does not take from `s`.
+- A target row with one source row, or with none under an outer join, exactly.
+- `MERGE` never chooses: a target row a second source row would change raises 21000, as PostgreSQL does.
+
+A gate compares the written value of a target row with several source rows by membership, everything else exactly.
