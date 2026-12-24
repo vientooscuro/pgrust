@@ -9,6 +9,8 @@ name = "pruneheap"
 path = "src/lib.rs"
 
 [dependencies]
+lmgr = { path = "../../../storage/lmgr/lmgr" }
+visibilitymap = { path = "../visibilitymap" }
 bufmgr_seams = { path = "../../../storage/buffer/bufmgr_seams" }
 procarray_seams = { path = "../../../storage/ipc/procarray_seams" }
 pruneheap_seams = { path = "../pruneheap_seams" }
@@ -32,7 +34,6 @@ multixact_seams = { path = "../../transam/multixact_seams" }
 
 [dev-dependencies]
 mcx = { path = "../../../../_support/mcx" }
-visibilitymap = { path = "../visibilitymap" }
 smgr_seams = { path = "../../../storage/smgr/smgr_seams" }
 xlogutils_seams = { path = "../../transam/xlogutils_seams" }
 heapam_visibility_seams = { path = "../heapam_visibility_seams" }

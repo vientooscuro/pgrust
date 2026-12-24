@@ -17,6 +17,7 @@ use ::types_error::PgResult;
 use ::types_rel::RelationData;
 use ::types_snapshot::HTSV_Result;
 use ::types_storage::bufpage::{ItemIdData, MaxHeapTuplesPerPage, PageMut, PageRef};
+use ::types_storage::lock::RowShareLock;
 use ::types_tuple::{
     FirstOffsetNumber, HeapTupleData, HeapTupleHeaderData, ItemPointerData,
     ItemPointerGetBlockNumber, ItemPointerGetOffsetNumber,
@@ -132,9 +133,11 @@ struct PruneState<'a> {
     visibility_cutoff_xid: TransactionId,
 }
 
-/// `heap_page_prune_opt`: opportunistic prune; caller holds a pin and no lock. `read_only`: the statement does not modify
-/// the table, so a page found all visible is marked so.
-pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer, read_only: bool) -> PgResult<()> {
+/// `heap_page_prune_opt`: opportunistic prune; caller holds a pin and no lock. `query`: the read is
+/// a query's own, not a catalog lookup's or an index build's. When its transaction has no lock on the table that a
+/// writer or a row locker takes, a page found all visible is marked so: PG19 asks the plan, which no scan here carries,
+/// and one about to be changed again is not worth the record.
+pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer, query: bool) -> PgResult<()> {
     if transam_xlog_seams::recovery_in_progress::call() {
         return Ok(());
     }
@@ -158,7 +161,8 @@ pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer, read_only: bo
     if page.is_full() || page.heap_free_space() < minfree {
         // the map's page is pinned before the heap page's lock is asked for: it may have to be read
         let mut vmbuf = VmBuffer::default();
-        if read_only {
+        let mark = query && !lmgr::CheckRelationLockedByMe(rel, RowShareLock, true);
+        if mark {
             visibilitymap::visibilitymap_pin(rel, bufmgr_seams::buffer_get_block_number::call(buffer), &mut vmbuf)?;
         }
         if !bufmgr_seams::conditional_lock_buffer_for_cleanup::call(buffer)? {
@@ -179,7 +183,7 @@ pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer, read_only: bo
                 &mut dummy_off_loc,
                 None,
                 None,
-                read_only.then_some(&vmbuf),
+                mark.then_some(&vmbuf),
             )?;
 
             if presult.ndeleted > presult.nnewlpdead && rel.pgstat_enabled.get() {

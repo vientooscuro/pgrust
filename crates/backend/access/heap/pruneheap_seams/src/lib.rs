@@ -6,7 +6,7 @@ seam_core::seam!(
     pub fn heap_page_prune_opt<'a, 'mcx>(
         rel: &'a RelationData<'mcx>,
         buffer: Buffer,
-        read_only: bool,
+        query: bool,
     ) -> PgResult<()>
 );
 

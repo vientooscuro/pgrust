@@ -2739,6 +2739,14 @@ pub fn table_beginscan_parallel<'mcx>(
 
 // --- Index scan related functions (tableam.h / tableam.c) ---
 
+/// The fetches are a query's own read of the table: a page found all visible may be marked so
+/// (`heap_page_prune_opt`'s `query`).
+pub fn table_index_fetch_for_query(fetch: &mut IndexFetchTableData<'_>) {
+    if let IndexFetchTableData::Heap(h) = fetch {
+        h.xs_query = true;
+    }
+}
+
 pub fn table_index_fetch_begin<'mcx>(rel: &Relation<'mcx>) -> PgResult<IndexFetchTableData<'mcx>> {
     match am(rel) {
         TableAm::Heap => {

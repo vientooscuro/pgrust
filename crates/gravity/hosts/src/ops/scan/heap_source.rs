@@ -1098,7 +1098,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
                 continue;
             }
             let buf = read_buffer_without_relcache::call(self.locator, ForkNumber::MAIN_FORKNUM, blk, ReadBufferMode::Normal, self.strategy.clone(), self.permanent)?;
-            let pruned = pruneheap_seams::heap_page_prune_opt::call(&rel, buf, false);
+            let pruned = pruneheap_seams::heap_page_prune_opt::call(&rel, buf, true);
             release_buffer::call(buf)?;
             pruned?;
         }
@@ -1132,7 +1132,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
                     break;
                 }
                 let buf = read_buffer_without_relcache::call(e.locator, ForkNumber::MAIN_FORKNUM, blk, ReadBufferMode::Normal, self.strategy.clone(), true)?;
-                let pruned = pruneheap_seams::heap_page_prune_opt::call(&rel, buf, false);
+                let pruned = pruneheap_seams::heap_page_prune_opt::call(&rel, buf, true);
                 release_buffer::call(buf)?;
                 pruned?;
             }
@@ -1204,7 +1204,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             // its ONE pin, so the cleanup lock succeeds; without it a hot page under a served seq-scan write bloats (C21).
             let ssi = match self.rel.as_deref() {
                 Some(rel) => {
-                    pruneheap_seams::heap_page_prune_opt::call(rel, buf, false)?;
+                    pruneheap_seams::heap_page_prune_opt::call(rel, buf, true)?;
                     if self.ssi && predicate_seams::check_for_serializable_conflict_out_needed::call(rel, snapshot)? { Ssi::Backend(rel) } else { Ssi::Off }
                 }
                 None => {
@@ -1254,7 +1254,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             let buf = self.read_block(blk)?;
             let ssi = match self.rel.as_deref() {
                 Some(rel) => {
-                    pruneheap_seams::heap_page_prune_opt::call(rel, buf, false)?;
+                    pruneheap_seams::heap_page_prune_opt::call(rel, buf, true)?;
                     if self.ssi && predicate_seams::check_for_serializable_conflict_out_needed::call(rel, snapshot)? { Ssi::Backend(rel) } else { Ssi::Off }
                 }
                 None => {

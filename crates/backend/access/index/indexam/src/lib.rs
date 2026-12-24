@@ -552,6 +552,14 @@ pub fn index_unpinscan(scan: &mut IndexScanDescData<'_>) -> PgResult<()> {
     LWLockScoped(|| nbtree::btparkscan(scan))
 }
 
+/// The scan is a query's own read (`tableam::table_index_fetch_for_query`): said after each `index_beginscan` and
+/// `index_rearmscan`, which begin the table's fetches anew.
+pub fn index_scan_for_query(scan: &mut IndexScanDescData<'_>) {
+    if let Some(IndexFetchTableData::Table(f)) = scan.xs_heapfetch.as_mut() {
+        tableam::table_index_fetch_for_query(f);
+    }
+}
+
 /// Executor-skeleton re-arm: the per-execution slice of `index_beginscan`
 /// (relation checks, predicate lock, fresh relation aliases + heap fetch +
 /// snapshot). The caller must `index_rescan` before the next fetch.

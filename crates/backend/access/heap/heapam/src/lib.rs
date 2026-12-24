@@ -10,7 +10,7 @@ use ::bufmgr_seams::BufferPin;
 use ::mcx::{Mcx, PgVec};
 use ::tableam_vocab::{
     ParallelBlockTableScanDescData, Snapshot, TableAm, TableScanDescData, SO_ALLOW_PAGEMODE,
-    SO_ALLOW_STRAT, SO_ALLOW_SYNC, SO_HINT_REL_READ_ONLY, SO_TEMP_SNAPSHOT, SO_TYPE_BITMAPSCAN, SO_TYPE_SAMPLESCAN,
+    SO_ALLOW_STRAT, SO_ALLOW_SYNC, SO_QUERY_READ, SO_TEMP_SNAPSHOT, SO_TYPE_BITMAPSCAN, SO_TYPE_SAMPLESCAN,
     SO_TYPE_SEQSCAN, SO_TYPE_TIDRANGESCAN,
 };
 use ::types_core::xact::TransactionIdIsValid;
@@ -734,7 +734,7 @@ pub fn heap_prepare_pagescan(scan: &mut HeapScanDescData<'_>) -> PgResult<()> {
             .as_ref()
             .expect("pagescan without buffer")
             .buffer(),
-        scan.rs_base.rs_flags & SO_HINT_REL_READ_ONLY != 0,
+        scan.rs_base.rs_flags & SO_QUERY_READ != 0,
     )?;
 
     let relation = &scan.rs_base.rs_rd;
