@@ -876,7 +876,11 @@ impl gravity_driver::SpillFactory for SpillSets {
     /// D491: the serial owners' chunk past the grant pool, a session temp file (`spillset::with_map_file`: temp_file_limit
     /// charged, blocks allocated) mapped shared; the file is unlinked once mapped.
     fn map_temp(&self, bytes: usize) -> gravity_driver::Result<Option<gravity_driver::TempMap>> {
-        spillset::with_map_file(bytes as u64, |fd| gravity_driver::TempMap::shared(fd, bytes)).map_err(stash)
+        let (map, held) = spillset::with_map_file(bytes as u64, |fd| gravity_driver::TempMap::shared(fd, bytes)).map_err(stash)?;
+        Ok(map.map(|m| match held {
+            Some(h) => m.charged(Box::new(h)), // alloc: Exec
+            None => m,
+        }))
     }
 
     /// C10 (D4168): a session maps its temp files, so a spool past W and G writes there at once. D4945: only where

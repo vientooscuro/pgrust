@@ -205,7 +205,7 @@ fn handle(cell: &[u64]) -> u64 {
 }
 
 /// F1: an error PostgreSQL raises at the term row that raised it, kept until the rows before it are returned.
-fn holdable(e: &PgError) -> bool {
+pub(crate) fn holdable(e: &PgError) -> bool {
     use types_error::{errcode_to_category as class, ERRCODE_INSUFFICIENT_RESOURCES, ERRCODE_INTERNAL_ERROR, ERRCODE_QUERY_CANCELED, ERRCODE_SYSTEM_ERROR};
     let c = class(e.sqlstate());
     e.level() == types_error::ERROR
@@ -291,7 +291,14 @@ fn has(rt: &GenRt, words: Option<&[u64]>, n: u64) -> i64 {
 #[cold]
 #[inline(never)]
 fn outgrown() -> Box<PgError> {
-    Box::new(PgError::error("a recursive union read ahead of its reader outgrew its memory").with_sqlstate(types_error::ERRCODE_OUT_OF_MEMORY)) // alloc: Cold
+    Box::new(PgError::error(OUTGROWN).with_sqlstate(types_error::ERRCODE_OUT_OF_MEMORY)) // alloc: Cold
+}
+
+const OUTGROWN: &str = "a recursive union read ahead of its reader outgrew its memory";
+
+/// `e` is `outgrown`'s, not the server's own out of memory.
+pub(crate) fn outgrew(e: &PgError) -> bool {
+    e.sqlstate() == types_error::ERRCODE_OUT_OF_MEMORY && e.message() == OUTGROWN
 }
 
 #[cold]

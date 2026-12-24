@@ -15,7 +15,7 @@ use pgsync::OnceLock;
 
 use execmain_seams as es;
 use execmain_seams::Snapshot;
-use gravity_decompose::effects::found::Settings;
+use gravity_decompose::effects::found::{Ahead as Read, Settings};
 use tcop_dest::DestReceiver;
 use types_dest::CommandDest;
 use mcx::Mcx;
@@ -252,14 +252,19 @@ pub struct QueryDesc {
     pub started: bool,
     /// D2926: `run_counted` started this desc again as a partial reader (once: a declined start runs the whole reader).
     counted: bool,
-    /// This desc's reader may stop early, and it is served as to the reader that takes every row (`WHOLE_START`): each run
-    /// stops at the rows it owes, and what the program read ahead of them left no trace.
+    /// This desc's reader may stop early, and no program serves it so: each run stops at the rows it owes, and what the
+    /// program read ahead of them left no trace.
     ahead: bool,
+    /// How its start was made (`Ahead`); none for one whose first run found it out (`run_ahead`).
+    ahead_how: Option<Ahead>,
     /// The refusal `ahead` stands in for: the cursor's again when a run meets the bound on what it may read ahead.
     ahead_of: Option<Box<types_error::PgError>>,
+    /// What `ahead` runs before its reader asks may raise: such an error is the refusal's too (`ahead_of`), as PostgreSQL's
+    /// reader may never come to that row.
+    ahead_raises: bool,
     /// What `ahead`'s runs hold past the grant, under one bound (driver `mem::ahead`).
     ahead_run: Option<std::sync::Arc<gravity_driver::mem::ahead::Run>>,
-    /// The settings `ahead`'s first run read its rows under (`settings_moved`).
+    /// What of the session `ahead`'s first run read its rows under (`session_moved`).
     ahead_set: Option<AheadSet>,
     /// D3381: EXPLAIN ANALYZE of a served write with triggers: its statement level's token (trigger crate `instr`), open
     /// from the start's AFTER trigger query bracket to the finish, and the per-trigger counts the finish took from it
@@ -424,7 +429,9 @@ fn create_query_desc(
         started: false,
         counted: false,
         ahead: false,
+        ahead_how: None,
         ahead_of: None,
+        ahead_raises: false,
         ahead_run: None,
         ahead_set: None,
         trig_level: None,
@@ -600,9 +607,9 @@ leader_tls::leader_tls! {
         /// B2-31: the plan whose start `zone_restart` makes again with no timestamptz constant converted in the session
         /// TimeZone (its address; 0: none). Set around that start only.
         static ZONE_OFF: Cell<usize> = const { Cell::new(0) };
-        /// The plan whose start is made again as the whole reader's although its reader may stop early (its address; 0:
-        /// none): no program serves the statement partly. Set around that start only.
-        static WHOLE_START: Cell<usize> = const { Cell::new(0) };
+        /// The plan whose start is made again although its reader may stop early (its address; 0: none), and how: no
+        /// program serves the statement partly. Set around that start only.
+        static WHOLE_START: Cell<(usize, Ahead)> = const { Cell::new((0, Ahead::Whole)) };
     }
 }
 
@@ -647,17 +654,34 @@ fn stops_between(pstmt: &'static PlannedStmt<'static>) -> bool {
     named_cursor(pstmt) || counted_start(pstmt)
 }
 
-/// `WHOLE_START` is this plan's.
+/// How a refused start is made again (`QueryDesc::ahead`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ahead {
+    /// As to the reader that takes every row, every whole-read licence granted. Never for a statement that may raise: an
+    /// error of a row the reader has not asked for would be its answer.
+    Whole,
+    /// The partial reader's own program, but for the refusal of a recursive union the lowering runs whole through another
+    /// CTE's plan (`counted_pull`).
+    Union,
+}
+
+/// `pstmt` is started again, and how.
+fn ahead_start(pstmt: &PlannedStmt<'_>) -> Option<Ahead> {
+    let (plan, how) = WHOLE_START.get();
+    (plan == pstmt as *const PlannedStmt<'_> as usize).then_some(how)
+}
+
+/// `pstmt` is started again as the whole reader's.
 fn whole_start(pstmt: &PlannedStmt<'_>) -> bool {
-    WHOLE_START.get() == pstmt as *const PlannedStmt<'_> as usize
+    ahead_start(pstmt) == Some(Ahead::Whole)
 }
 
 /// `WHOLE_START` for one start, put back on every way out of it.
-struct WholeScope(usize);
+struct WholeScope((usize, Ahead));
 
 impl WholeScope {
-    fn enter(pstmt: usize) -> WholeScope {
-        WholeScope(WHOLE_START.replace(pstmt))
+    fn enter(pstmt: &PlannedStmt<'_>, how: Ahead) -> WholeScope {
+        WholeScope(WHOLE_START.replace((pstmt as *const PlannedStmt<'_> as usize, how)))
     }
 }
 
@@ -667,9 +691,19 @@ impl Drop for WholeScope {
     }
 }
 
+/// The ways to try for a statement refused as `why`, whose rows may raise or not.
+fn ways(why: &str, may_raise: bool) -> &'static [Ahead] {
+    match (crate::runner::counted_pull_refused(why), may_raise) {
+        (true, true) => &[Ahead::Union],
+        (true, false) => &[Ahead::Union, Ahead::Whole],
+        (false, false) => &[Ahead::Whole],
+        (false, true) => &[],
+    }
+}
+
 /// Why `pstmt`'s rows may not be read ahead of a reader that may never take them (decompose `trace_of`).
 #[cold]
-fn trace_of(pstmt: &'static PlannedStmt<'static>) -> Result<Settings, &'static str> {
+fn trace_of(pstmt: &'static PlannedStmt<'static>) -> Result<Read, &'static str> {
     let (ctx, arena) = (mcx::MemoryContext::new_bump("cursor trace"), gravity_program::Arena::new(1 << 16)); // alloc: Cold
     gravity_decompose::effects::found::trace_of(pstmt, &gravity_hosts::facts::RelcacheFacts::new(ctx.mcx()), arena.handle())
 }
@@ -688,8 +722,10 @@ fn run_ahead(qd: &mut QueryDesc, count: u64) -> PgResult<()> {
     if qd.ahead || qd.state != State::Serving || !counted_whole_read(qd, count) || counted_partial(qd, count) {
         return Ok(());
     }
-    if let Err(trace) = trace_of(qd.plannedstmt()) {
-        return Err(reads_ahead_error(trace));
+    match trace_of(qd.plannedstmt()) {
+        Err(trace) => return Err(reads_ahead_error(trace)),
+        Ok(a) if a.may_raise => return Err(removed(Road::Cursor, WHOLE_READ)),
+        Ok(_) => {}
     }
     if let Some(why) = qd.serve.as_ref().and_then(|s| crate::runner::loud_pull(&s.a)) {
         return Err(removed(Road::Cursor, why));
@@ -698,46 +734,69 @@ fn run_ahead(qd: &mut QueryDesc, count: u64) -> PgResult<()> {
     Ok(())
 }
 
-/// The settings a program's rows were read ahead under: the session's mark (`settings_at`), and the values of `COMMON`.
+/// What of the session the rows of `ahead`'s first run were read under.
 struct AheadSet {
     reads: Settings,
+    catalog: bool,
+    /// `store_mutation_count`: while it stays, so do the settings.
     at: u64,
-    values: Vec<Option<String>>,
+    settings: u64,
+    user: types_core::Oid,
+    /// `l2cache::view_moves`: this session's view of the catalogs.
+    view: u64,
 }
 
-/// What PostgreSQL's STABLE functions and type input / output read.
-const COMMON: [&str; 14] = ["TimeZone", "DateStyle", "IntervalStyle", "extra_float_digits", "bytea_output", "lc_monetary", "lc_numeric", "lc_time", "search_path", "role", "session_authorization", "default_text_search_config", "xmlbinary", "xmloption"];
+/// Settings no value a STABLE function returns depends on: a client may move them between two fetches.
+const QUIET_SETTINGS: [&str; 8] = ["statement_timeout", "lock_timeout", "transaction_timeout", "idle_in_transaction_session_timeout", "idle_session_timeout", "application_name", "client_min_messages", "work_mem"];
 
-fn common_settings() -> PgResult<Vec<Option<String>>> {
-    COMMON.iter().map(|n| guc::GetConfigOption(n, true, false)).collect() // alloc: Cold
+impl AheadSet {
+    fn now(pstmt: &'static PlannedStmt<'static>) -> AheadSet {
+        let (reads, catalog) = trace_of(pstmt).map_or((Settings::Any, true), |a| (a.settings, a.catalog));
+        AheadSet { reads, catalog, at: guc::store::store_mutation_count(), settings: print_of(reads), user: miscinit_seams::get_user_id::call(), view: l2cache::view_moves() }
+    }
+
+    /// What its STABLE expressions read has moved since, by name.
+    fn moved(&mut self) -> Option<&'static str> {
+        if self.reads == Settings::None {
+            return None;
+        }
+        if self.user != miscinit_seams::get_user_id::call() {
+            return Some("the current user");
+        }
+        if self.catalog && self.view != l2cache::view_moves() {
+            return Some("the catalogs");
+        }
+        let at = guc::store::store_mutation_count();
+        if self.at != at && self.settings != print_of(self.reads) {
+            return Some("a setting");
+        }
+        self.at = at;
+        None
+    }
 }
 
-/// A run of `ahead`'s program after a setting its STABLE calls read moved: rows of an earlier run hold what they read
-/// before, where PostgreSQL computes each row in the run that takes it.
-fn settings_moved(qd: &mut QueryDesc) -> PgResult<()> {
+fn print_of(reads: Settings) -> u64 {
+    match reads {
+        Settings::None => 0,
+        Settings::Common => guc::store::settings_fingerprint_but(&QUIET_SETTINGS),
+        Settings::Any => guc::store::settings_fingerprint_but(&[]),
+    }
+}
+
+/// A run of `ahead`'s program after what its STABLE calls read moved: rows of an earlier run hold what they read before,
+/// where PostgreSQL computes each row in the run that takes it.
+fn session_moved(qd: &mut QueryDesc) -> PgResult<()> {
     if !qd.ahead || qd.serve.as_ref().is_none_or(|s| s.done) {
         return Ok(());
     }
-    let at = crate::inputs::knobs::seam::settings_at();
-    let moved = match qd.ahead_set.as_mut() {
-        None => {
-            let reads = trace_of(qd.plannedstmt()).unwrap_or(Settings::Any);
-            let values = if reads == Settings::Common { common_settings()? } else { Vec::new() };
-            qd.ahead_set = Some(AheadSet { reads, at, values });
-            false
-        }
-        Some(s) if s.at == at => false,
+    let pstmt = qd.plannedstmt();
+    match qd.ahead_set.as_mut() {
+        None => qd.ahead_set = Some(AheadSet::now(pstmt)),
         Some(s) => {
-            s.at = at;
-            match s.reads {
-                Settings::None => false,
-                Settings::Any => true,
-                Settings::Common => s.values != common_settings()?,
+            if let Some(what) = s.moved() {
+                return Err(removed(Road::Cursor, &format!("{what} its STABLE expressions read changed between two fetches, and rows of this one were computed before it"))); // alloc: Cold
             }
         }
-    };
-    if moved {
-        return Err(removed(Road::Cursor, "a setting its STABLE expressions read (TimeZone, DateStyle, ..) changed between two fetches, and rows of this one were computed before it"));
     }
     Ok(())
 }
@@ -747,10 +806,10 @@ fn stops_early(why: &str) -> bool {
     why.contains("may count its rows") || why.contains(WHOLE_READ) || why.contains("PG may stop before its end")
 }
 
-/// The start of a statement whose reader may stop early was refused (`e`): whether to start it as the whole reader's
-/// (`QueryDesc::ahead`), or the error to give instead.
+/// The start of a statement whose reader may stop early was refused (`e`): how to start it again (`QueryDesc::ahead`), or
+/// the error to give instead.
 #[cold]
-fn read_ahead(qd: &mut QueryDesc, eflags: i32, e: &types_error::PgError) -> Option<Result<(), &'static str>> {
+fn read_ahead(qd: &mut QueryDesc, eflags: i32, e: &types_error::PgError) -> Option<Result<(&'static [Ahead], bool), &'static str>> {
     let pstmt = qd.plannedstmt();
     let why = crate::runner::refusal_of(e)?;
     if qd.ahead || qd.started || qd.state != State::Created || eflags & EXEC_FLAG_EXPLAIN_ONLY != 0 || pstmt.commandType != CmdType::CMD_SELECT || !start_counts(pstmt) {
@@ -758,10 +817,7 @@ fn read_ahead(qd: &mut QueryDesc, eflags: i32, e: &types_error::PgError) -> Opti
     }
     match trace_of(pstmt) {
         Err(trace) => stops_early(why).then_some(Err(trace)),
-        Ok(_) => {
-            (qd.ahead, qd.ahead_of) = (true, Some(Box::new(e.clone()))); // alloc: Cold
-            Some(Ok(()))
-        }
+        Ok(a) => Some(Ok((ways(why, a.may_raise), a.may_raise))),
     }
 }
 
@@ -774,7 +830,7 @@ fn read_ahead(qd: &mut QueryDesc, eflags: i32, e: &types_error::PgError) -> Opti
 /// PostgreSQL suspends that portal only under such a count. Hibernate's recursive CTEs over pgjdbc (one unbounded Execute)
 /// were refused at Bind before.
 pub(crate) fn start_counts(pstmt: &'static PlannedStmt<'static>) -> bool {
-    !whole_start(pstmt) && (stops_between(pstmt) || crate::admit::is_nested())
+    ahead_start(pstmt).is_none() && (stops_between(pstmt) || crate::admit::is_nested())
 }
 
 /// D2926: `run_counted` is starting this plan as a partial reader. Its admission neither raises a refusal (fallback off),
@@ -852,7 +908,7 @@ pub const WHOLE_READ: &str = "a program served only to a reader that takes every
 /// this portal is not raises by the family's name. The portal is read only when a mark is set; a family that needs
 /// another reading (D2316 a stop, D2647 a rewind) adds its mark's arm here.
 fn portal_refusal(a: &crate::Admitted, pstmt: &'static PlannedStmt<'static>, dest: CommandDest, eflags: i32) -> Option<&'static str> {
-    if whole_start(pstmt) {
+    if ahead_start(pstmt).is_some() {
         if let Some(why) = crate::runner::loud_pull(a) {
             return Some(why);
         }
@@ -1111,21 +1167,28 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
     // another plan of a named cursor being started (pquery `start_other_plan`): its FETCHes stop early (`WHOLE_READ`), which
     // a statement that leaves a trace takes no whole reader's program for (`QueryDesc::ahead`)
     let cursor = pquery::ActivePortal().is_some_and(|p| p.borrow().status == types_portal::PORTAL_DEFINED && !p.borrow().name.is_empty());
-    let traced = cursor && trace_of(pstmt).is_err();
+    let (traced, raises) = if cursor { trace_of(pstmt).map_or((true, true), |a| (false, a.may_raise)) } else { (false, false) };
     let _nested = nested.then(|| Nesting::enter(true));
     let admit = || crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
         let stack0 = stack_depth_core::exceeded_count();
-        let admitted = match keyed::key_of(cplan, pstmt).is_some() && !whole_start(pstmt) {
+        let admitted = match keyed::key_of(cplan, pstmt).is_some() && ahead_start(pstmt).is_none() {
             true => crate::runner::admit_unkeyed(b, pstmt, params, false, false),
             false => crate::admit::unfiled(|| crate::runner::admit_unkeyed(b, pstmt, params, false, false)),
         };
         stack_met(stack0, admitted.as_ref().is_ok_and(|a| a.is_some()))?;
-        admitted.map(|a| a.is_some_and(|a| !(traced && crate::runner::whole_read(&a))))
+        // no program the cursor's own start would refuse (`portal_refusal`)
+        let loud = |a: &crate::Admitted| cursor && (crate::runner::whole_read(a) && (traced || raises) || ahead_start(pstmt).is_some() && crate::runner::loud_pull(a).is_some());
+        admitted.map(|a| a.is_some_and(|a| !loud(&a)))
     });
     let mut got = admit();
-    if cursor && !traced && matches!(&got, Ok(Some(Err(e))) if crate::runner::refusal_of(e).is_some()) {
-        let _whole = WholeScope::enter(pstmt as *const PlannedStmt<'static> as usize);
-        got = admit();
+    if let Some(ways) = got.as_ref().and_then(|got| got.as_ref().err()).filter(|_| cursor && !traced).and_then(|e| crate::runner::refusal_of(e)).map(|why| ways(why, raises)) {
+        for &how in ways {
+            let _ahead = WholeScope::enter(pstmt, how);
+            got = admit();
+            if matches!(&got, Ok(Some(Ok(true)))) {
+                break;
+            }
+        }
     }
     match got {
         Ok(Some(Ok(admitted))) => Ok(BindOutcome::Bound(admitted)),
@@ -1259,8 +1322,7 @@ fn start_impl(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
     // B2-31: every start of a desc `zone_restart` started again converts nothing in the session TimeZone: its own, a
     // counted start's and the whole reader's after a declined one (`run_counted`), a plan-order start
     let _zone = with_desc(h, |qd| qd.zoned.then(|| ZoneScope::enter(qd.plannedstmt() as *const PlannedStmt<'static> as usize)));
-    let whole = |qd: &mut QueryDesc| qd.ahead.then(|| WholeScope::enter(qd.plannedstmt() as *const PlannedStmt<'static> as usize));
-    let mut _whole = with_desc(h, whole);
+    let mut _ahead = with_desc(h, |qd| qd.ahead_how.map(|how| WholeScope::enter(qd.plannedstmt(), how)));
     let _nested = Nesting::enter(nested_now());
     let mut r = start_ours(h, eflags, alternative);
     if let Err(e) = &r {
@@ -1268,17 +1330,30 @@ fn start_impl(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
             None => {}
             // the plan is still the refused one's to replace (`alternative`: pquery `start_other_plan`)
             Some(Err(trace)) => r = Err(reads_ahead_error(trace)),
-            Some(Ok(())) => {
-                _whole = with_desc(h, whole);
-                match start_ours(h, eflags, &mut None) {
-                    Err(e) if crate::runner::refusal_of(&e).is_some() => with_desc(h, |qd| (qd.ahead, qd.ahead_of) = (false, None)),
-                    again => {
-                        *alternative = None;
-                        r = again;
+            Some(Ok((ways, raises))) => {
+                let of = e.clone(); // alloc: Cold
+                for &how in ways {
+                    // the last way's scope ends before this one's begins: each puts back what it found
+                    drop(_ahead.take());
+                    _ahead = with_desc(h, |qd| {
+                        (qd.ahead, qd.ahead_how, qd.ahead_raises, qd.ahead_of) = (true, Some(how), raises, Some(of.clone())); // alloc: Cold
+                        Some(WholeScope::enter(qd.plannedstmt(), how))
+                    });
+                    match start_ours(h, eflags, &mut None) {
+                        Err(e) if crate::runner::refusal_of(&e).is_some() => with_desc(h, |qd| (qd.ahead, qd.ahead_how, qd.ahead_raises, qd.ahead_of) = (false, None, false, None)),
+                        again => {
+                            *alternative = None;
+                            r = again;
+                            break;
+                        }
                     }
                 }
             }
         }
+    }
+    // a cursor's plan is its own (cursor_tuple_fraction): another may have a program where this one's reader is refused
+    if alternative.is_none() && r.as_ref().is_err_and(|e| crate::runner::refusal_of(e).is_some()) && with_desc(h, |qd| named_cursor(qd.plannedstmt()) && qd.state == State::Created) {
+        *alternative = Some(gravity_entry_seams::Replan::BindParameters);
     }
     if r.is_ok() && with_desc(h, unserve_unrestartable) {
         r = crate::runner::plan_order(|| start_ours(h, eflags, &mut None));
@@ -1373,7 +1448,7 @@ fn start_ours(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
         let counting = !identity && counted_start(pstmt);
         let zoning = !identity && zone_start(pstmt);
         // the whole reader's program is not filed under the key a partial reader's start asks
-        let ahead = whole_start(orig);
+        let ahead = ahead_start(orig).is_some();
         // W9 PERF D1559 S2: the kept road: a nested statement's start the shelf (a shelved serve for the plan's key) and the
         // plan memo serve. D3865 L5: an identity start's too (a PL/pgSQL FOR-IN's or OPEN's portal, called per row), under
         // the plan's identity key (`entry_key_as`): its admission holds its copy (`Admitted::ident`), so a start the shelf or
@@ -1790,7 +1865,7 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
     let mut again = None;
     let mut counted = None;
     let mut zoned = None;
-    let mut r = with_desc(h, |qd| run_ahead(qd, count).and_then(|()| settings_moved(qd)).and_then(|()| match qd.state {
+    let mut r = with_desc(h, |qd| run_ahead(qd, count).and_then(|()| session_moved(qd)).and_then(|()| match qd.state {
         State::Serving if counted_partial(qd, count) && whole_serve(qd) => release_for_counted(qd).map(|eflags| counted = Some(eflags)),
         State::Serving if zone_runs(qd, count) => release_for_zone(qd).map(|eflags| zoned = Some(eflags)),
         State::Serving if counted_partial(qd, count) => release_for_counted(qd).map(|eflags| counted = Some(eflags)),
@@ -1803,7 +1878,7 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
                 gravity_driver::mem::ahead::Scope::enter(run)
             });
             let r = run::executor_run(qd, direction, count, dest).or_else(|e| {
-                if let Some(refusal) = qd.ahead_of.take_if(|_| gravity_driver::mem::ahead::met() && e.sqlstate() == types_error::ERRCODE_OUT_OF_MEMORY) {
+                if let Some(refusal) = qd.ahead_of.take_if(|_| crate::ops::setop::generation::outgrew(&e) || qd.ahead_raises && crate::ops::setop::generation::holdable(&e)) {
                     return Err(refusal);
                 }
                 if !pl.kept() {

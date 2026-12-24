@@ -1,9 +1,10 @@
-//! The bound on what a run reads ahead of a reader that may stop early (exec admit/entry `QueryDesc::ahead`): a statement
-//! that never ends would fill a store nobody asked for, out of the pool all sessions share. While a run's `Scope` is held,
-//! what its statement takes past its grant is counted on the `Run` (`take`): the leader's draws, its workers' (their
-//! thread's account is the leader's), the overdrafts no road refuses and the temp files mapped in a refused draw's place. At the limit a draw that may be refused is
-//! (`fits`): a breaker that spills goes on, a store that cannot fails; `met` ends a recursive union at its next generation
-//! and a seen set at its next growth.
+//! What a run reads ahead of a reader that may stop early (exec admit/entry `QueryDesc::ahead`) takes past its grant, and
+//! the end it puts to a recursion that never ends. While a run's `Scope` is held, those bytes are counted on the `Run`
+//! (`take`): the leader's draws, its workers' (their thread's account is the leader's), the overdrafts no road refuses and
+//! the temp files mapped in a refused draw's place. Past the limit:
+//! - a draw that may be refused is (`fits`): a breaker spills, a store goes on in a mapped temp file. What reads a finite
+//!   input runs to its end there, held by temp_file_limit alone (53400), as PostgreSQL's tuplestore is;
+//! - a recursive union, whose input may have no end, ends (`met`): at its next generation, or its seen set's next growth.
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 

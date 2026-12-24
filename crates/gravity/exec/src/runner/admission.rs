@@ -344,6 +344,11 @@ pub(crate) fn counted_pull_error() -> Box<types_error::PgError> {
     refused(&format!("graph: protocol: {COUNTED_PULL}")) // alloc: Cold
 }
 
+/// `why` is `COUNTED_PULL`'s refusal.
+pub(crate) fn counted_pull_refused(why: &str) -> bool {
+    why.contains(COUNTED_PULL)
+}
+
 /// `a` returns rows before an error PostgreSQL's reader may never reach (D2732, D2805): not served ahead of a reader that may
 /// stop.
 pub(crate) fn loud_pull(a: &Admitted) -> Option<&'static str> {

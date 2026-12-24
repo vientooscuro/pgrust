@@ -285,6 +285,8 @@ pub struct TempMap {
     /// Its bytes on the run that reads ahead of its reader (`mem::ahead`): a store refused memory goes on here, to the disk's
     /// end if nothing ends it.
     _ahead: Option<crate::mem::ahead::Taken>,
+    /// Its bytes' charge against temp_file_limit, credited at the drop.
+    file: Option<Box<dyn core::any::Any + Send + Sync>>,
 }
 
 // SAFETY: the mapping is this value's alone; the owner phase that writes it and the reader after it run on one thread at a time.
@@ -312,9 +314,15 @@ impl TempMap {
                 let charge = memledger::Charge::open(owner, release, memledger::Kind::Spill, memledger::charge::Door::Mapped, len as u64);
                 // D4439: a fresh map: none of its pages resident until a pass reads them
                 let res = crate::mem::resident::register(p as usize, len, len, charge.acct(), true, true, charge.nr_home());
-                TempMap { ptr: p as *mut u8, len, charge, res, _ahead: crate::mem::ahead::take(len as u64) }
+                TempMap { ptr: p as *mut u8, len, charge, res, _ahead: crate::mem::ahead::take(len as u64), file: None }
             })
         }
+    }
+
+    /// `held`: what counts the file's bytes against temp_file_limit while they are mapped.
+    pub fn charged(mut self, held: Box<dyn core::any::Any + Send + Sync>) -> TempMap {
+        self.file = Some(held);
+        self
     }
 
     pub fn as_mut_ptr(&self) -> *mut u8 {

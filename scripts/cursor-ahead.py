@@ -104,8 +104,17 @@ def main():
     # rows read ahead hold the setting of their run: a fetch after it moved is refused, after any other setting it is not
     for set in "timezone = 'Asia/Tokyo'", "statement_timeout = '1min'":
         run(f"set between: {set}", "begin", f"declare c cursor for {zoned}", "fetch 2 from c", f"set local {set}", "fetch 2 from c", "rollback")
-    named = RUN + ", b as materialized (select id, n, current_setting('application_name') a from r where n > 1) select id, a from (select * from b union all select id, n, '' from r) x"
-    run("a setting read by name", "begin", "set local application_name = 'one'", f"declare c cursor for {named}", "fetch 2 from c", "set local application_name = 'two'", "fetch 2 from c", "rollback")
+    # what else a STABLE expression reads: a setting by name, the array style, the catalogs, the current user
+    def stable(e, before, between, after="fetch 2 from c"):
+        named = RUN + f", b as materialized (select id, n, ({e})::text a from r where n > 1) select id, a from (select * from b union all select id, n, '' from r) x"
+        run(f"between: {between}", "begin", *before, f"declare c cursor for {named}", "fetch 2 from c", between, after, "rollback")
+    stable("current_setting('application_name')", ["set local application_name = 'one'"], "set local application_name = 'two'")
+    stable("array[id::text, null]", ["create temp table z(i int)"], "set local array_nulls = off")
+    stable("'renamed'::regclass", ["create table renamed(i int)"], "alter table renamed rename to other")
+    stable("to_char(now(), 'YYYY') is null", ["create table renamed(i int)"], "alter table renamed rename to other")
+    stable("current_user", ["create role cur_ahead_r", "create function definer() returns text language plpgsql security definer as $$ declare c refcursor := 'c'; r record; begin fetch c into r; return r.a; end $$", "alter function definer() owner to cur_ahead_r", "grant usage on schema cur_ahead to cur_ahead_r"], "select 1", "select definer()")
+    # the disk is bounded as PostgreSQL's is: a finite store past the limit
+    run("temp_file_limit", "set work_mem = '64kB'", "set temp_file_limit = '20MB'", "begin", "declare c cursor for with x as materialized (select g, repeat('x', 1000) w from generate_series(1, 200000) g) select x.g, length(x.w) from x union all select g, 0 from x", "fetch 2 from c", "fetch all from c", "rollback", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
     run("parallel", *PARALLEL, "begin", f"declare c cursor for {q}", "fetch 2 from c", "fetch 2 from c", "fetch all from c", "commit", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
     for n, q in REPLANNED.items():
         if q.startswith("select"):
