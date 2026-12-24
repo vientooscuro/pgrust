@@ -2067,6 +2067,9 @@ impl Node {
         }
         self.inner.out.cap = self.program.layout.out_rows as i64;
         self.inner.rewind_ctx();
+        if cfg!(debug_assertions) || crate::sink::scribble() {
+            self.inner.poison_rows(self.program.layout.out_rows);
+        }
         crate::entry::end_lap(t, 6);
     }
 
@@ -2082,7 +2085,6 @@ impl Node {
                     if !warm {
                         s.park();
                     }
-                    s.rest();
                 }
                 h => h.park(),
             }
@@ -2092,6 +2094,15 @@ impl Node {
             w.inner.for_each_host(&mut |h| park(h));
         }
         self.state = NodeState::Parked;
+    }
+
+    /// Its sources' contexts give their blocks back (`Source::rest`): a parked Node of a session that keeps many.
+    pub(crate) fn rest(&mut self) {
+        self.for_each_host(|h| {
+            if let HostRef::Source(s) = h {
+                s.rest();
+            }
+        });
     }
 
     /// D4630 / D4631: a parked Node's warm sources parked now (the keep-warm switch left their bind-sized buffers at its

@@ -247,6 +247,9 @@ impl Park {
 
     pub fn put(&mut self, key: PlanKey, mut node: Box<Node>) -> bool {
         node.park();
+        if mempolicy::keep::parked_nodes_rest(self.total as u64) {
+            node.rest();
+        }
         self.put_parked(key, node)
     }
 

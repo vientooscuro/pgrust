@@ -206,6 +206,13 @@ pub fn session_nodes_keep(n: usize, held: u64, all: u64) -> bool {
     n <= SESSION_NEWEST || held <= get(K::SessionNodesBytes) || (held <= get(K::SessionNodesMost) && all <= get(K::NodesBudget))
 }
 
+/// A Node parked beside `held` bytes gives its contexts' empty blocks back, a few kB a source: not in a session of a few
+/// statements, whose next run of each would only take them again.
+#[inline]
+pub fn parked_nodes_rest(held: u64) -> bool {
+    held > crate::consts::get(crate::consts::K::SessionNodesBytes) / 2
+}
+
 /// An idle session goes down to its least share: the process's parks hold more than half their budget. It is asked once in
 /// an idle spell, so not only when the budget is gone.
 #[inline]
@@ -264,6 +271,7 @@ mod tests {
         let (most, budget, n) = (get(K::SessionNodesMost), get(K::NodesBudget), SESSION_NEWEST + 1);
         assert!(session_nodes_keep(n, most, budget) && !session_nodes_keep(n, most + 1, budget), "room for all: up to the most");
         assert!(session_nodes_keep(n, nodes, budget + 1) && !session_nodes_keep(n, nodes + 1, budget + 1), "none: the least");
+        assert!(!parked_nodes_rest(nodes / 2) && parked_nodes_rest(nodes / 2 + 1));
         assert!(!idle_nodes_go(budget / 2) && idle_nodes_go(budget / 2 + 1));
         assert!(session_nodes_keep(SESSION_NEWEST, u64::MAX, u64::MAX), "a few heavy ones stay");
         assert!(session_plans_keep(plans) && !session_plans_keep(plans + 1));
