@@ -350,7 +350,9 @@ impl<'m> Input<'m> {
             },
             None if ssi => match &mut self.reader {
                 Reader::Index { scan, .. } => scan.as_mut().expect("open scan").seek_null_join_i32(self.mcx)?,
-                Reader::Lookup(_) | Reader::Heap(_) | Reader::Ordered(_) => unreachable!("SSI lookup requires an index"),
+                // No row can match, so none is read.
+                Reader::Lookup(_) | Reader::Heap(_) => false,
+                Reader::Ordered(_) => unreachable!("only the driver can be ordered"),
             },
             None => false,
         };

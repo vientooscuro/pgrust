@@ -469,7 +469,7 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     let root = node;
     let single = join(root).is_none();
     if single && ((root.as_seq_scan().is_none() && root.as_index_scan().is_none())
-        || !p.paramExecTypes.is_nil() || xact::IsolationIsSerializable()
+        || !p.paramExecTypes.is_nil() || xact::IsolationIsSerializable() && root.as_seq_scan().is_none()
         || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery())
     {
         return None;
@@ -483,9 +483,12 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     } else {
         (cols, None)
     };
+    // Every reader below is the executor's own: heapam's scan locks the
+    // relation as it begins and checks each page, and an index probe locks
+    // through its AM. A copy of a table read once stays under that lock.
     let ssi = xact::IsolationIsSerializable();
     if xact::IsolationUsesXactSnapshot() && !ssi
-        || ssi && (sorted || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery())
+        || ssi && (xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery())
     {
         return None;
     }
@@ -498,13 +501,13 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
     let (_, count @ 1..=64) = select::page_limit(limit, ps, single)? else { return None };
     simple(limit)?;
     let right = right_build(root);
-    if right && (sorted || ssi || !p.paramExecTypes.is_nil() || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery()) {
+    if right && (sorted || !p.paramExecTypes.is_nil() || xact::IsInParallelMode() || xact::TransactionStartedDuringRecovery()) {
         return None;
     }
     // These build sides are bounded by a physical page and an immediate
     // primary key each. As with nested loops, the ordered outer stream
     // supplies exactly one row for each left join.
-    let hash_page = sorted && !right && !ssi
+    let hash_page = sorted && !right
         && !xact::IsInParallelMode() && !xact::TransactionStartedDuringRecovery();
     let mut text = None;
     let mut hash_inputs = 0;
@@ -539,15 +542,17 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
             if hash_page {
                 hash_inputs += 1;
                 if hash_inputs > 4 { return None; }
-            } else if ssi || joins != 0 || !right && !vars(cols) {
+            } else if joins != 0 || !right && !vars(cols) {
                 return None;
             }
         }
-        // No memo hits or heap readers. ExecNestLoop's inner_unique takes
-        // just the first visible match, in this exact scan direction.
-        if ssi && (joins >= 4 || j.jointype != JoinType::JOIN_LEFT ||
-            !matches!(rhs, Inner::Index { scan, memo: false, .. } if scan.indexorderdir == 1))
-        {
+        // ExecNestLoop's inner_unique takes just the first visible match, in
+        // this exact scan direction. An index-only input locks by page.
+        if ssi && match rhs {
+            Inner::Index { scan, .. } => scan.indexorderdir != 1,
+            Inner::Heap { .. } => false,
+            Inner::Only { .. } => true,
+        } {
             return None;
         }
         joins += 1;
@@ -591,7 +596,6 @@ pub(super) fn shape<'p>(p: &'p PlannedStmt<'p>, ps: &[ParamExternData]) -> Optio
         }
         Driver::Index(select::Shape { scan: i, relid, lockmode, page })
     } else {
-        if ssi { return None; }
         let scan = &node.as_seq_scan()?.scan;
         if !single && !vars(&scan.plan.targetlist) { return None; }
         let (relid, _) = scan_relation(p, scan)?;
@@ -707,10 +711,11 @@ impl<'m> Scan<'m> {
         let mut inputs = PgVec::new_in(mcx);
         inputs.try_reserve_exact(s.joins + 1)
             .map_err(|_| mcx.oom((s.joins + 1) * core::mem::size_of::<Input<'_>>()))?;
-        // In SSI the driver is always an index. Open all indexes in plan
-        // order, without touching any tuples. The ordinary path defers its
-        // potentially eager heap driver until after the inner checks.
-        if s.ssi {
+        // In SSI open an index driver before the inner indexes, in plan
+        // order, without touching any tuples. A heap driver locks its table
+        // as it begins: it waits until after the inner checks.
+        let first = s.ssi && matches!(s.driver, Driver::Index(_));
+        if first {
             let Some(driver) = Input::driver(mcx, s, ps, false)? else { return Ok(None) };
             inputs.push(driver);
         }
@@ -723,7 +728,7 @@ impl<'m> Scan<'m> {
             let Some(inner) = Input::attach(mcx, p, node, level, s.ssi, ps, reverse_pages)? else { return Ok(None) };
             inputs.push(inner);
         }
-        if !s.ssi {
+        if !first {
             let Some(driver) = Input::driver(mcx, s, ps, required != 0 || s.text.is_some_and(|t| t.input == 0))? else { return Ok(None) };
             inputs.insert(0, driver);
         }
