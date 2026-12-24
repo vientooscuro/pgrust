@@ -149,6 +149,7 @@ fn ri_InitHashTables() -> PgResult<()> {
         InvalidateConstraintCacheCallBack,
         Datum::null(),
     )?;
+    probe::watch_rights()?;
     RI_HASHTABLES_BUILT.with(|f| f.set(true));
     Ok(())
 }
@@ -398,7 +399,7 @@ fn RI_FKey_check<'mcx>(mcx: Mcx<'mcx>, tgdata: &RiTriggerData<'_, 'mcx>) -> PgRe
 
     // C re-tests liveness under SnapshotSelf before checking (the row may
     // have been updated/deleted later in the same statement or transaction).
-    if !tuple_satisfies_self(tgdata.tg_relation, newtup)? {
+    if !tuple_satisfies_self(mcx, tgdata.tg_relation, newtup)? {
         return Ok(());
     }
 
@@ -2477,17 +2478,15 @@ fn conname_str(riinfo: &RiConstraintInfo) -> &str {
 }
 
 // table_tuple_satisfies_snapshot(SnapshotSelf) over a fresh TID fetch.
-fn tuple_satisfies_self(rel: &Relation<'_>, tup: &HeapTupleData<'_>) -> PgResult<bool> {
-    let scratch = MemoryContext::new("ri-snapshot-self");
+fn tuple_satisfies_self<'mcx>(mcx: Mcx<'mcx>, rel: &Relation<'mcx>, tup: &HeapTupleData<'_>) -> PgResult<bool> {
     // TRIGGERS: a pgrcolumnar row (a foreign key from a pgrc table) is fetched by its position through the table
     // AM: live under SnapshotSelf unless a tombstone SnapshotSelf sees (a later command's delete or update) hides it.
     if tableam_vocab::is_pgrcolumnar_am_oid(rel.rd_rel.relam) {
-        let mcx = scratch.mcx();
         let snap = Some(std::rc::Rc::new(types_snapshot::SnapshotData::sentinel(mcx, types_snapshot::SNAPSHOT_SELF)));
         let mut slot = tableam::table_slot_create(mcx, rel)?;
         return tableam::table_tuple_fetch_row_version(mcx, rel, &tup.t_self, &snap, &mut slot);
     }
-    let snap = types_snapshot::SnapshotData::sentinel(scratch.mcx(), types_snapshot::SNAPSHOT_SELF);
+    let snap = types_snapshot::SnapshotData::sentinel(mcx, types_snapshot::SNAPSHOT_SELF);
     let mut res = heapam::heap_fetch(rel, &snap, tup.t_self, false)?;
     let found = res.found;
     if let Some(pin) = res.pin.take() {

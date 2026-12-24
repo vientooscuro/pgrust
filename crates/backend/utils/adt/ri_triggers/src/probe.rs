@@ -16,6 +16,8 @@ use types_rel::{AccessShareLock, NoLock, Relation, RELKIND_RELATION};
 use types_scan::scankey::ScanKeyData;
 use types_scan::ScanDirection;
 
+use cache_syscache::{AUTHMEMROLEMEM, AUTHOID, DATABASEOID, NAMESPACEOID, PROCOID, RELOID};
+
 use crate::{cache_mcx, ri_ForgetConstraintInfo, ri_LoadConstraintInfo, RiConstraintInfo};
 
 const FIRST_NORMAL_OID: Oid = 16384;
@@ -29,6 +31,8 @@ pub(crate) struct FkProbe {
     /// The constraint's key each index column holds.
     of: Vec<usize>,
     keys: Vec<ScanKeyData>,
+    /// The owner found to have the query's rights, and `RIGHTS` as of then.
+    may: Cell<Option<(Oid, u64)>>,
 }
 
 thread_local! {
@@ -36,6 +40,21 @@ thread_local! {
     static PROBES: RefCell<Option<PgHashMap<'static, Oid, Option<Rc<FkProbe>>>>> = const { RefCell::new(None) };
     /// Counts `forget_probes`: a lookup built across one is not kept.
     static FORGOTTEN: Cell<u64> = const { Cell::new(0) };
+    /// Counts the changes of what `may_probe` reads.
+    static RIGHTS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn rights_changed(_arg: Datum, _cacheid: i32, _hashvalue: u32) {
+    RIGHTS.with(|r| r.set(r.get() + 1));
+}
+
+/// The rows a right is read from: the table's, the schema's and the operators' functions', and the roles' (superuser,
+/// membership; pg_database_owner's is the database's owner).
+pub(crate) fn watch_rights() -> PgResult<()> {
+    for cache in [RELOID, NAMESPACEOID, PROCOID, AUTHOID, AUTHMEMROLEMEM, DATABASEOID] {
+        inval::invalidate::CacheRegisterSyscacheCallback(cache, rights_changed, Datum::null())?;
+    }
+    Ok(())
 }
 
 /// A constraint changed (REINDEX CONCURRENTLY gives it another index), or the session ends.
@@ -119,7 +138,12 @@ impl FkProbe {
         const NAMESPACE_RELATION_ID: Oid = 2615;
         const PROCEDURE_RELATION_ID: Oid = 1255;
         let owner = pk_rel.rd_rel.relowner;
+        let now = (owner, RIGHTS.with(Cell::get));
+        if self.may.get() == Some(now) {
+            return Ok(true);
+        }
         if superuser::superuser_arg(owner)? {
+            self.may.set(Some(now));
             return Ok(true);
         }
         let mut may = aclchk_seams::object_aclcheck::call(NAMESPACE_RELATION_ID, pk_rel.rd_rel.relnamespace, owner, ACL_USAGE)? == 0
@@ -127,6 +151,9 @@ impl FkProbe {
             && aclchk_seams::pg_class_aclcheck_ext::call(pk_rel.rd_id, owner, ACL_UPDATE)?.0 == 0;
         for key in &self.keys {
             may = may && aclchk_seams::object_aclcheck::call(PROCEDURE_RELATION_ID, key.sk_func.fn_oid, owner, ACL_EXECUTE)? == 0;
+        }
+        if may {
+            self.may.set(Some(now));
         }
         Ok(may)
     }
@@ -163,7 +190,7 @@ impl FkProbe {
             of.push(i);
             keys.push(key);
         }
-        Ok(Some(FkProbe { index: index.rd_id, of, keys }))
+        Ok(Some(FkProbe { index: index.rd_id, of, keys, may: Cell::new(None) }))
     }
 
     /// ri_FastPathProbeOne under the snapshot SPI would take: a row the snapshot sees with the key, locked as LockRows does.
