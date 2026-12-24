@@ -454,7 +454,10 @@ pub(crate) fn leaf_checks(mcx: Mcx<'static>, checks: &Option<Rc<[CheckSpec]>>, r
 /// G2(d) (RouteHost `checks_of`): the first result relation's own list (target 0), still in that relation's attnos; the
 /// leaf host maps it onto the leaf by name at its bind (WriteHost `checks_onto`: ExecInitPartitionInfo's map from
 /// firstResultRel). None when the first result relation has no list.
-fn first_list(checks: &Option<Rc<[CheckSpec]>>) -> Option<Rc<[CheckSpec]>> {
+pub(crate) fn first_list(checks: &Option<Rc<[CheckSpec]>>) -> Option<Rc<[CheckSpec]>> {
+    if checks.as_ref()?.iter().all(|s| s.target == 0) {
+        return checks.clone();
+    }
     let own: Vec<CheckSpec> = checks.as_ref()?.iter().filter(|s| s.target == 0).map(|s| CheckSpec { kind: s.kind, relname: s.relname.clone(), polname: s.polname.clone(), node: s.node, target: s.target, inits: Rc::clone(&s.inits) }).collect(); // alloc: Node
     if own.is_empty() {
         None
