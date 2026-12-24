@@ -68,6 +68,7 @@ pub static check_default_table_access_method: GucStringCheckHook = GucSlot::new(
 pub static check_default_tablespace: GucStringCheckHook = GucSlot::new("check_default_tablespace");
 pub static check_default_text_search_config: GucStringCheckHook = GucSlot::new("check_default_text_search_config");
 pub static check_default_with_oids: GucBoolCheckHook = GucSlot::new("check_default_with_oids");
+pub static check_standard_conforming_strings: GucBoolCheckHook = GucSlot::new("check_standard_conforming_strings");
 pub static check_huge_page_size: GucIntCheckHook = GucSlot::new("check_huge_page_size");
 pub static check_io_max_concurrency: GucIntCheckHook = GucSlot::new("check_io_max_concurrency");
 // pgrust-only (no C counterpart): refuses unported io methods; owner aio_core.

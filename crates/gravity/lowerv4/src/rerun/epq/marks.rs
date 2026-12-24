@@ -377,7 +377,15 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     let feeds_made = |made: &[usize], q: usize| gx.pipelines()[q].desc.consumes.iter().all(|&slot| { let f = fills(q, slot); !f.is_empty() && f.iter().all(|m| made.contains(m) && !skip.contains(m)) });
     let union_of = |q: usize| crate::rerun::union_arms::union_reader(&gx.pipelines()[q]);
     let union_reader = |made: &[usize], q: usize| union_of(q) && feeds_made(made, q);
-    while let Some(q) = (0..gx.pipelines().len()).find(|&q| (write || lock && union_reader(&made[..], q)) && q != k && !made.contains(&q) && !init.contains(&q) && reruns(&made[..], q)) {
+    // a RIGHT SEMI / RIGHT hash join's drain below the lock's Sort (`sorted_lock`): `free_lock`'s rerun, one breaker further
+    // down. Spooled only: the marks form hands a semi join's row on with the probe side's ctid NULL
+    let drain_reader = |q: usize| match gx.pipelines()[q].ops.split_first() {
+        Some((Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT, .. }), rest)) => {
+            rest.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_))) && gx.sorted_lock(k, q).is_some() && (0..q).any(|p| gx.spooled_drain(p) == Some((q, 0)))
+        }
+        _ => false,
+    };
+    while let Some(q) = (0..gx.pipelines().len()).find(|&q| (write || lock && (union_reader(&made[..], q) || drain_reader(q))) && q != k && !made.contains(&q) && !init.contains(&q) && reruns(&made[..], q)) {
         made.push_in(q);
     }
     // V4R-498: the planner's dummy relation (a partition-less root's target) never emits a row: nothing to rerun
@@ -967,7 +975,9 @@ fn own_pos(px: &mut Px<'_, '_>, k: usize, node: i32, m: &RowMark) -> MarkPos {
 pub fn nest_scan(gx: &Gx<'_, '_>, k: usize, m: &RowMark) -> Option<usize> {
     let ps = gx.pipelines();
     let inners = ps.inners();
-    let i = inners.iter().position(|x| scan_of(&x.1.source).is_some_and(|(r, relid)| r == m.rti && relid == m.relid))?;
+    let scans = |x: &((usize, usize), &gravity_decompose::PipelineNode<'_>)| scan_of(&x.1.source).is_some_and(|(r, relid)| r == m.rti && relid == m.relid);
+    // `k`'s own first: each arm of a union above the nest holds a copy of its inner
+    let i = inners.iter().position(|x| x.0 .0 == k && scans(x)).or_else(|| inners.iter().position(scans))?;
     let (q, j) = inners[i].0;
     // producerchain G2: or, for an UPDATE / DELETE nest_write.rs `dml_form` admits, a LEFT nest in its own pipeline
     // (`nest_left_joins`): a NULL row (the nest null-extended) gives `inner_pos`'s null_empty site no row, so the recheck
