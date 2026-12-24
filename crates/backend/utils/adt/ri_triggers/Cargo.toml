@@ -40,6 +40,7 @@ superuser = { path = "../../misc/superuser" }
 indexam = { path = "../../../access/index/indexam" }
 exectuples = { path = "../../../executor/exectuples" }
 types_scan = { path = "../../../../_support/types/types_scan" }
+types_relscan = { path = "../../../access/index/relscan" }
 types_slot = { path = "../../../../_support/types/types_slot" }
 guc = { path = "../../misc/guc" }
 types_guc = { path = "../../../../_support/types/types_guc" }

@@ -5,7 +5,7 @@ use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use datum::Datum;
-use mcx::{Mcx, PgHashMap};
+use mcx::PgHashMap;
 use tableam_vocab::{
     LockTupleMode, LockWaitPolicy, TM_FailureData, TM_Result, TUPLE_LOCK_FLAG_FIND_LAST_VERSION,
     TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS,
@@ -33,6 +33,15 @@ pub(crate) struct FkProbe {
     keys: Vec<ScanKeyData>,
     /// The owner found to have the query's rights, and `RIGHTS` as of then.
     may: Cell<Option<(Oid, u64)>>,
+    /// The last lookup's scan, for the next one.
+    ready: Cell<Option<Box<Ready>>>,
+}
+
+/// A lookup's scan, parked between two of them (`index_parkscan`), its slot and its keys.
+struct Ready {
+    scan: types_relscan::IndexScanDescData<'static>,
+    slot: types_slot::SlotData<'static>,
+    keys: Vec<ScanKeyData>,
 }
 
 thread_local! {
@@ -69,7 +78,7 @@ pub(crate) fn changes() -> u64 {
 }
 
 /// The referenced row exists and is locked; None: the constraint's query has to answer.
-pub(crate) fn referenced<'mcx>(mcx: Mcx<'mcx>, riinfo: &RiConstraintInfo, fk_rel: &Relation<'mcx>, pk_rel: &Relation<'mcx>, vals: &[Datum]) -> PgResult<Option<bool>> {
+pub(crate) fn referenced(riinfo: &RiConstraintInfo, fk_rel: &Relation<'_>, pk_rel: &Relation<'static>, vals: &[Datum]) -> PgResult<Option<bool>> {
     // a deferred check after SET TRANSACTION READ ONLY: the query reports it
     if xact::XactReadOnly() {
         return Ok(None);
@@ -91,7 +100,7 @@ pub(crate) fn referenced<'mcx>(mcx: Mcx<'mcx>, riinfo: &RiConstraintInfo, fk_rel
             return Ok(None);
         }
         let oid = kept.as_ref().map_or_else(|| fresh.as_ref().map_or(InvalidOid, |i| i.conindid), |p| p.index);
-        let index = match indexam::try_index_open(mcx, oid, AccessShareLock)? {
+        let index = match indexam::try_index_open(cache_mcx().mcx(), oid, AccessShareLock)? {
             Some(i) if i.rd_index.as_ref().is_some_and(|f| f.indrelid == pk_rel.rd_id && f.indisvalid && f.indisready) => i,
             gone => {
                 if let Some(i) = gone {
@@ -115,7 +124,7 @@ pub(crate) fn referenced<'mcx>(mcx: Mcx<'mcx>, riinfo: &RiConstraintInfo, fk_rel
         // an index whose HOT chains some snapshot may still see broken is not for every snapshot (get_relation_info)
         let probe = probe.filter(|_| index.rd_index.as_ref().is_some_and(|f| !f.indcheckxmin));
         let found = match probe {
-            Some(p) if p.may_probe(pk_rel)? => Some(p.look(mcx, riinfo, pk_rel, &index, vals)?),
+            Some(p) if p.may_probe(pk_rel)? => Some(p.look(riinfo, pk_rel, &index, vals)?),
             _ => None,
         };
         index.close(NoLock)?;
@@ -190,32 +199,45 @@ impl FkProbe {
             of.push(i);
             keys.push(key);
         }
-        Ok(Some(FkProbe { index: index.rd_id, of, keys, may: Cell::new(None) }))
+        Ok(Some(FkProbe { index: index.rd_id, of, keys, may: Cell::new(None), ready: Cell::new(None) }))
     }
 
     /// ri_FastPathProbeOne under the snapshot SPI would take: a row the snapshot sees with the key, locked as LockRows does.
-    fn look<'mcx>(&self, mcx: Mcx<'mcx>, riinfo: &RiConstraintInfo, pk_rel: &Relation<'mcx>, index: &Relation<'mcx>, vals: &[Datum]) -> PgResult<bool> {
-        let mut keys = self.keys.clone();
-        for (key, &i) in keys.iter_mut().zip(&self.of) {
-            key.sk_argument = vals[i];
-        }
+    /// `ready` is off its shelf meanwhile: an error leaves none behind.
+    fn look(&self, riinfo: &RiConstraintInfo, pk_rel: &Relation<'static>, index: &Relation<'static>, vals: &[Datum]) -> PgResult<bool> {
+        let mcx = cache_mcx().mcx();
         xact::CommandCounterIncrement()?;
         let snapshot = snapmgr::GetTransactionSnapshot()?;
         snapmgr::PushActiveSnapshot(&snapshot)?;
-        let mut slot = tableam::table_slot_create(mcx, pk_rel)?;
-        let mut scan = indexam::index_beginscan(mcx, pk_rel, index, snapshot.clone(), keys.len() as i32, 0)?;
-        indexam::index_rescan(&mut scan, Some(&keys), None)?;
+        // a relcache entry rebuilt since has another descriptor
+        let kept = self.ready.take().filter(|r| r.slot.base().tts_tupleDescriptor.as_ref().is_some_and(|d| Rc::ptr_eq(d, &pk_rel.rd_att)));
+        let mut ready = match kept {
+            Some(mut r) => {
+                indexam::index_rearmscan(&mut r.scan, pk_rel, index, snapshot.clone())?;
+                r
+            }
+            None => Box::new(Ready {
+                scan: indexam::index_beginscan(mcx, pk_rel, index, snapshot.clone(), self.keys.len() as i32, 0)?,
+                slot: tableam::table_slot_create(mcx, pk_rel)?,
+                keys: self.keys.clone(),
+            }),
+        };
+        let Ready { scan, slot, keys } = &mut *ready;
+        for (key, &i) in keys.iter_mut().zip(&self.of) {
+            key.sk_argument = vals[i];
+        }
+        indexam::index_rescan(scan, Some(keys), None)?;
         let own_snapshot = xact::IsolationUsesXactSnapshot();
         let flags = TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS | if own_snapshot { 0 } else { TUPLE_LOCK_FLAG_FIND_LAST_VERSION };
         let mut found = false;
-        while !found && indexam::index_getnext_slot(mcx, &mut scan, ScanDirection::ForwardScanDirection, &mut slot)? {
+        while !found && indexam::index_getnext_slot(mcx, scan, ScanDirection::ForwardScanDirection, slot)? {
             let tid = slot.base().tts_tid;
-            exectuples::exec_clear_tuple(&mut slot, mcx);
+            exectuples::exec_clear_tuple(slot, mcx);
             let mut tmfd = TM_FailureData::default();
             let cid = xact::GetCurrentCommandId(false)?;
-            found = match tableam::table_tuple_lock(mcx, pk_rel, &tid, &Some(snapshot.clone()), &mut slot, cid, LockTupleMode::LockTupleKeyShare, LockWaitPolicy::LockWaitBlock, flags, &mut tmfd)? {
+            found = match tableam::table_tuple_lock(mcx, pk_rel, &tid, &Some(snapshot.clone()), slot, cid, LockTupleMode::LockTupleKeyShare, LockWaitPolicy::LockWaitBlock, flags, &mut tmfd)? {
                 // the row moved on while its lock was waited for: its last version may hold another key
-                TM_Result::TM_Ok if tmfd.traversed => self.holds(mcx, riinfo, &mut slot, &mut keys)?,
+                TM_Result::TM_Ok if tmfd.traversed => self.holds(riinfo, slot, keys)?,
                 TM_Result::TM_Ok => true,
                 TM_Result::TM_Updated if own_snapshot => return Err(serialization_failure("update")),
                 TM_Result::TM_Deleted if own_snapshot => return Err(serialization_failure("delete")),
@@ -224,18 +246,21 @@ impl FkProbe {
                 r => return Err(Box::new(PgError::error(format!("unexpected table_tuple_lock status: {}", r as u32)))), // alloc: Cold
             };
         }
-        indexam::index_endscan(scan)?;
-        exectuples::exec_clear_tuple(&mut slot, mcx);
+        exectuples::exec_clear_tuple(slot, mcx);
+        // no pin, no relation and no snapshot stays with it: DDL and VACUUM find the table unused
+        indexam::index_parkscan(scan)?;
         snapmgr::PopActiveSnapshot()?;
+        self.ready.set(Some(ready));
         Ok(found)
     }
 
     /// recheck_matched_pk_tuple: the row of `slot` still has the key.
-    fn holds(&self, mcx: Mcx<'_>, riinfo: &RiConstraintInfo, slot: &mut types_slot::SlotData<'_>, keys: &mut [ScanKeyData]) -> PgResult<bool> {
+    fn holds(&self, riinfo: &RiConstraintInfo, slot: &mut types_slot::SlotData<'_>, keys: &mut [ScanKeyData]) -> PgResult<bool> {
+        let scratch = mcx::MemoryContext::new("ri-recheck");
         for (key, &i) in keys.iter_mut().zip(&self.of) {
             let mut isnull = false;
             let v = exectuples::slot_getattr(slot, riinfo.pk_attnums[i] as i32, &mut isnull);
-            if isnull || !types_fmgr::function_call2_coll_in(&mut key.sk_func, key.sk_collation, mcx, v, key.sk_argument)?.as_bool() {
+            if isnull || !types_fmgr::function_call2_coll_in(&mut key.sk_func, key.sk_collation, scratch.mcx(), v, key.sk_argument)?.as_bool() {
                 return Ok(false);
             }
         }
@@ -250,7 +275,7 @@ fn serialization_failure(change: &str) -> Box<PgError> {
 }
 
 #[cfg(test)]
-pub(crate) fn keep_for_test(mcx: Mcx<'static>, constraint: Oid) {
+pub(crate) fn keep_for_test(mcx: mcx::Mcx<'static>, constraint: Oid) {
     PROBES.with(|c| c.borrow_mut().get_or_insert_with(|| PgHashMap::new_in(mcx)).insert(constraint, None));
 }
 

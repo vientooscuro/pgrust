@@ -18531,6 +18531,7 @@ dependencies = [
  "types_guc",
  "types_nodes",
  "types_rel",
+ "types_relscan",
  "types_scan",
  "types_slot",
  "types_snapshot",

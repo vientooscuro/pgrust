@@ -404,7 +404,8 @@ fn RI_FKey_check<'mcx>(mcx: Mcx<'mcx>, tgdata: &RiTriggerData<'_, 'mcx>) -> PgRe
     }
 
     let fk_rel = tgdata.tg_relation;
-    let pk_rel = table::table_open(mcx, riinfo.pk_relid, RowShareLock)?;
+    // for the session: a parked lookup's scan is of its lifetime
+    let pk_rel = table::table_open(cache_mcx().mcx(), riinfo.pk_relid, RowShareLock)?;
 
     match ri_NullCheck(&fk_rel.rd_att, newtup, &riinfo, false) {
         RI_KEYS_ALL_NULL => {
@@ -425,7 +426,7 @@ fn RI_FKey_check<'mcx>(mcx: Mcx<'mcx>, tgdata: &RiTriggerData<'_, 'mcx>) -> PgRe
     let mut vals = [Datum::null(); RI_MAX_NUMKEYS];
     let mut nulls = [false; RI_MAX_NUMKEYS];
     ri_ExtractValues(fk_rel, newtup, &riinfo, false, &mut vals, &mut nulls);
-    if let Some(found) = probe::referenced(mcx, &riinfo, fk_rel, &pk_rel, &vals[..riinfo.nkeys])? {
+    if let Some(found) = probe::referenced(&riinfo, fk_rel, &pk_rel, &vals[..riinfo.nkeys])? {
         if !found {
             return Err(ri_ReportViolation(mcx, &riinfo, &pk_rel, fk_rel, newtup, None, RI_PLAN_CHECK_LOOKUPPK, false, false));
         }
