@@ -1345,6 +1345,8 @@ gravity/decompose/tests/core_zero_alloc.rs	ALLOCS	non-session
 gravity/decompose/tests/core_zero_alloc.rs	ON	non-session
 gravity/deps/src/lib.rs	ARMED	non-session
 gravity/deps/src/lib.rs	FREE	non-session
+gravity/deps/src/lib.rs	NOTED	non-session
+gravity/deps/src/lib.rs	TURN	non-session
 gravity/deps/src/lib.rs	STACK	non-session
 gravity/deps/src/lib.rs	SUPPRESS	non-session
 gravity/dict/src/once.rs	TOKEN	non-session
