@@ -137,6 +137,15 @@ def the_function(admin):
     finally:
         admin.run("grant execute on function pg_catalog.pg_advisory_unlock_all() to public")
     assert s.run(plain) == [UNLOCKED]
+    s.run("reset role")
+    # a schema named asks for USAGE on it, the search path's pg_catalog does not
+    admin.run("revoke usage on schema pg_catalog from public")
+    try:
+        for _ in range(2):
+            assert s.run(qualified) == ["42501"] and s.run(plain) == [UNLOCKED]
+    finally:
+        admin.run("grant usage on schema pg_catalog to public")
+    assert s.run(qualified) == [UNLOCKED]
 
 
 def look_alikes(admin):

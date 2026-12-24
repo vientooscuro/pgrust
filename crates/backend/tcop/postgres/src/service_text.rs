@@ -103,7 +103,12 @@ pub(crate) fn keep(text: &str, list: &[RawStmt<'_>]) {
     if text.len() > TEXT_MAX || list.is_empty() || !list.iter().all(|r| r.stmt.is_some_and(constant)) {
         return;
     }
-    // Nothing of the parse follows a setting: no string, no quoted or non-ASCII name.
+    // Nothing of the parse follows a setting: no string, no quoted or non-ASCII name. Nor has the parser a word to say each
+    // time: a name past its length is cut with a NOTICE.
+    let long = |w: &str| w.len() >= types_core::fmgr::NAMEDATALEN as usize;
+    if text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(long) {
+        return;
+    }
     if !text.bytes().all(|b| b.is_ascii() && !matches!(b, b'\'' | b'"' | b'\\' | b'$')) {
         return;
     }
@@ -154,7 +159,7 @@ fn constant(stmt: Node<'_>) -> bool {
     }
 }
 
-// SELECT pg_advisory_unlock_all(), with or without pg_catalog, and nothing else.
+// SELECT pg_advisory_unlock_all() and nothing else. With a schema named it takes the ordinary way: that asks for USAGE.
 fn unlocks_all(stmt: Node<'_>) -> bool {
     let Some(s) = stmt.as_select_stmt() else { return false };
     let plain = matches!(s.distinctClause, DistinctClause::None)
@@ -176,13 +181,8 @@ fn unlocks_all(stmt: Node<'_>) -> bool {
     let Some(f) = t.val.filter(|_| t.name.is_none() && t.indirection.is_nil()).and_then(|v| v.as_func_call()) else {
         return false;
     };
-    let named = |i: usize, name: &str| f.funcname.nth(i).as_string().is_some_and(|s| s.sval == name);
-    let name = match f.funcname.len() {
-        1 => named(0, PG_ADVISORY_UNLOCK_ALL),
-        2 => named(0, "pg_catalog") && named(1, PG_ADVISORY_UNLOCK_ALL),
-        _ => false,
-    };
-    name && f.args.is_nil() && f.agg_order.is_nil() && f.agg_filter.is_none() && f.over.is_none()
+    f.funcname.len() == 1 && f.funcname.nth(0).as_string().is_some_and(|s| s.sval == PG_ADVISORY_UNLOCK_ALL)
+        && f.args.is_nil() && f.agg_order.is_nil() && f.agg_filter.is_none() && f.over.is_none()
         && !f.agg_within_group && !f.agg_star && !f.agg_distinct && !f.func_variadic
 }
 
@@ -235,7 +235,7 @@ fn cleared(mcx: Mcx<'_>) -> PgResult<bool> {
     cleared_under(
         || (l2cache::view_moves(), sinval::SharedInvalidMessageCounter(), user, path),
         || {
-            // Every function a call without arguments could mean, a schema-qualified name's too.
+            // Every function a call without arguments could mean.
             let found = catalog_namespace::FuncnameGetCandidates(mcx, &[PG_ADVISORY_UNLOCK_ALL], 0, &[], true, true)?;
             Ok(matches!(&found[..], [f] if f.oid == F_PG_ADVISORY_UNLOCK_ALL)
                 && aclchk_seams::object_aclcheck::call(
@@ -328,7 +328,7 @@ mod tests {
         let mcx = ctx.mcx();
         let reset = "SET SESSION AUTHORIZATION DEFAULT;RESET ALL;CLOSE ALL;UNLISTEN *;SELECT pg_advisory_unlock_all();\
                      DISCARD SEQUENCES;DISCARD TEMP";
-        for text in [reset, "DISCARD ALL", "BEGIN ISOLATION LEVEL SERIALIZABLE", "COMMIT", "select pg_catalog.pg_advisory_unlock_all()"] {
+        for text in [reset, "DISCARD ALL", "BEGIN ISOLATION LEVEL SERIALIZABLE", "COMMIT", "select pg_advisory_unlock_all()"] {
             assert!(parsed(mcx, text).unwrap().is_none(), "{text}: nothing kept yet");
             let list = raw(mcx, text);
             for _ in 0..2 {
@@ -345,7 +345,7 @@ mod tests {
         }
         for text in [
             "SELECT 1", "RESET ALL;SELECT 1", "SELECT pg_advisory_unlock_all(), 1", "SELECT pg_advisory_unlock_all() LIMIT 1",
-            "SELECT pg_advisory_unlock_all() AS x", "SET work_mem = 1", "SAVEPOINT a", "CLOSE c", "UNLISTEN c", "RESET \"work_mem\"", "",
+            "SELECT pg_advisory_unlock_all() AS x", "SELECT pg_catalog.pg_advisory_unlock_all()", "SET work_mem = 1", "SAVEPOINT a", "CLOSE c", "UNLISTEN c", "RESET \"work_mem\"", "", &*format!("RESET {}", "a".repeat(64)),
         ] {
             keep(text, &raw(mcx, text));
             assert!(parsed(mcx, text).unwrap().is_none(), "{text}");

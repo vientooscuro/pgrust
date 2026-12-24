@@ -2381,6 +2381,38 @@ fn entries_sessions_read_are_counted_and_never_evicted() {
     assert_eq!(store.memory().outlived, outlived);
 }
 
+/// A catalog change kills every entry while sessions read them: the next publication past the budget takes the dead ones out,
+/// whoever reads them, and keeps what it made. What the readers keep is counted as outlived.
+#[test]
+fn dead_entries_make_room_while_sessions_read_them() {
+    let _serial = shared_setup();
+    let sql = |i: usize| format!("SELECT shared dead {i}");
+    let publish = |store: &TestStore, i: usize| {
+        let h = shared_source(&sql(i));
+        let (plan, _) = bound(h, 1);
+        assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Published);
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    };
+    let measure = TestStore::new(64 << 20);
+    publish(&measure, 1);
+    let one = measure.bytes();
+    let outlived = measure.memory().outlived;
+    drop(measure);
+
+    let store = TestStore::new(one * 4 + one / 2);
+    let candidates = |i: usize| store.candidates(&open_probe(), &sql(i), &[INT4OID]);
+    let readers: Vec<_> = (1..=4).map(|i| { publish(&store, i); adopt_saved(&candidates(i)) }).collect();
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+    publish(&store, 5);
+    let m = store.memory();
+    assert_eq!((store.len(), m.stored, m.outlived - outlived), (1, one, one * 4));
+    assert!(!candidates(5).is_empty(), "the live one is kept");
+    readers.into_iter().for_each(DropCachedPlan);
+    assert_eq!(store.memory().outlived, outlived);
+}
+
 /// Publishers replace, kill and evict entries while other threads adopt them, read them and leave them. What it finds is a
 /// sanitizer's to say; the answers are the statements' own either way.
 #[test]

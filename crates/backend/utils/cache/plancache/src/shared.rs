@@ -1168,22 +1168,28 @@ impl Store {
     // the ones every new connection takes. Least recently used first in each.
     // One a session reads stays: its going would free nothing. With nothing
     // else left the entry just made goes, `held` its publisher's reference.
+    // Dead entries all go before any, read or not: no lookup finds them again,
+    // and what their readers keep is `OUTLIVED`'s to bound.
     fn evict(&self, held: Option<&SharedStatement>) {
         let read = |e: &SharedStatement| {
             Arc::strong_count(&e.0) > 1 + usize::from(held.is_some_and(|h| Arc::ptr_eq(&h.0, &e.0)))
         };
-        let mut ages: Vec<((bool, u64), usize, u64, *const Entry)> = Vec::new();
+        let dead = |e: &SharedStatement| matches!(e.0.standing(), Standing::Dead);
+        let mut ages: Vec<((bool, (bool, u64)), usize, u64, *const Entry)> = Vec::new();
         for (s, shard) in self.shards.iter().enumerate() {
             let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
             for (&hash, group) in &shard.groups {
-                for e in group.iter().filter(|e| !read(e)) {
-                    ages.push((e.0.eviction_rank(), s, hash, Arc::as_ptr(&e.0)));
+                for e in group {
+                    let dead = dead(e);
+                    if dead || !read(e) {
+                        ages.push(((!dead, e.0.eviction_rank()), s, hash, Arc::as_ptr(&e.0)));
+                    }
                 }
             }
         }
         ages.sort_unstable_by_key(|a| a.0);
-        for (_, s, hash, ptr) in ages {
-            if self.bytes.load(Ordering::Relaxed) <= self.budget {
+        for ((alive, _), s, hash, ptr) in ages {
+            if alive && self.bytes.load(Ordering::Relaxed) <= self.budget {
                 break;
             }
             let gone = {
@@ -1191,7 +1197,7 @@ impl Store {
                 let mut shard = self.shards[s].lock().unwrap_or_else(|e| e.into_inner());
                 let Some(group) = shard.groups.get_mut(&hash) else { continue };
                 // Compared by address only: the entry may be gone already.
-                let Some(i) = group.iter().position(|e| Arc::as_ptr(&e.0) == ptr && !read(e)) else { continue };
+                let Some(i) = group.iter().position(|e| Arc::as_ptr(&e.0) == ptr && (!alive || !read(e))) else { continue };
                 let gone = group.swap_remove(i);
                 self.let_go(&gone, group);
                 if group.is_empty() {
@@ -2273,7 +2279,7 @@ pub fn AdoptCachedPlan(
         Ok(true) => {
             e.adopted.store(true, Ordering::Relaxed);
             if past_outlived() {
-                own_sources(h)?;
+                own_sources(h).inspect_err(|_| DropCachedPlan(h))?;
             }
             note(if e.env.of_function() { SharedEvent::FunctionSourceHit } else { SharedEvent::SourceHit });
             note_lazy(0);
