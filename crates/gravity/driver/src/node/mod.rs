@@ -712,6 +712,15 @@ impl Node {
         self.arena.bytes(self.image_bytes)
     }
 
+    /// Where in `image` the out block lies (its values, null flags and region, laid in a row): the one part an execution
+    /// leaves as it wrote it (`build_image`).
+    #[doc(hidden)]
+    pub fn out_block(&self) -> core::ops::Range<usize> {
+        let cells = self.program.layout.out_rows as usize * self.program.layout.out_natts as usize;
+        let at = self.arena.handle().offset_of(self.inner.out.values.ptr() as *const u8);
+        at..at + image::round8(cells * 8) + image::round8(cells) + image::round8(self.program.out_region as usize)
+    }
+
     pub fn arena_used(&self) -> usize {
         self.arena.handle().used()
     }
