@@ -2015,9 +2015,23 @@ impl MemoryContext {
     /// a context another owner named, hung under a product by mistake, must not move silently.
     #[cfg(feature = "std")]
     pub fn set_owner_tree(&self, o: memledger::Owner) {
+        self.take_owner_tree(memledger::charge::CtxOwner::named(o));
+    }
+
+    /// `set_owner_tree` of several contexts, the owner looked up once: a host's scratch at every bind of its Node.
+    #[cfg(feature = "std")]
+    pub fn set_owner_trees<'c>(contexts: impl Iterator<Item = &'c MemoryContext>, o: memledger::Owner) {
         let to = memledger::charge::CtxOwner::named(o);
+        contexts.for_each(|c| c.take_owner_tree(to));
+    }
+
+    #[cfg(feature = "std")]
+    fn take_owner_tree(&self, to: memledger::charge::CtxOwner) {
         let from = self.acct.led.owner();
         self.acct.led.retag(to);
+        if self.acct.children.borrow().is_empty() {
+            return;
+        }
         let mut work = alloc::vec::Vec::new();
         push_live_children(&self.acct, 0, &mut work);
         while let Some((_, c)) = work.pop() {

@@ -102,11 +102,7 @@ impl NodeScratch {
         if self.at == Some(to) {
             return;
         }
-        self.node.set_owner_tree(to);
-        self.exec.set_owner_tree(to);
-        if let Some(b) = self.bind.as_ref() {
-            b.set_owner_tree(to);
-        }
+        Root::set_owner_trees([Some(&self.node), Some(&self.exec), self.bind.as_ref()].into_iter().flatten(), to);
         self.at = Some(to);
     }
 

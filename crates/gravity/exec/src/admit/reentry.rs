@@ -309,7 +309,10 @@ fn run_at<R>(guard: &mut ManuallyDrop<Option<Box<Backend>>>, depth: usize, flush
     // D3375 N7: a statement nested in a compare (a SQL / PL comparator's own) may sort on this thread; the compare loop
     // under it gets its sort state back (kernels rowsort `SortThreadState`)
     // (D3620: kept in the level's slot, not in this frame)
-    gravity_kernels::ops::sort::save_at(depth);
+    // Nothing runs under the outermost: most statements save nothing
+    if outer.is_some() {
+        gravity_kernels::ops::sort::save_at(depth);
+    }
     let _level = AtLevel { outer, depth };
     // the run's stashed errors are its own (gravity_hosts `StashScope`): an outer level's wait aside, and one this run
     // left (an unwind) goes at its end
@@ -328,7 +331,10 @@ struct AtLevel {
 impl Drop for AtLevel {
     #[inline]
     fn drop(&mut self) {
-        gravity_kernels::ops::sort::restore_at(self.depth);
+        match self.outer {
+            Some(_) => gravity_kernels::ops::sort::restore_at(self.depth),
+            None => gravity_kernels::ops::sort::forget_thread_state(),
+        }
         CURRENT.set(self.outer);
     }
 }
