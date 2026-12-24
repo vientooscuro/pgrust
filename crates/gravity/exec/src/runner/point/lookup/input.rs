@@ -350,7 +350,13 @@ impl<'m> Input<'m> {
             },
             None if ssi => match &mut self.reader {
                 Reader::Index { scan, .. } => scan.as_mut().expect("open scan").seek_null_join_i32(self.mcx)?,
-                Reader::Lookup(_) | Reader::Heap(_) | Reader::Ordered(_) => unreachable!("SSI lookup requires an index"),
+                // No row can match, so none is read and the table stays
+                // unlocked until a key that is not NULL. The executor scans
+                // and locks it here all the same: what the statement returned
+                // does not depend on it, so a writer of it is no conflict,
+                // and PostgreSQL may abort (40001) where this does not.
+                Reader::Lookup(_) | Reader::Heap(_) => false,
+                Reader::Ordered(_) => unreachable!("only the driver can be ordered"),
             },
             None => false,
         };
