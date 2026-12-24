@@ -187,7 +187,7 @@ impl ProbeKept {
             }
         };
         let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
-        let why = select::relation_refusal(&heap, &index, s, &[], &mut ops);
+        let why = select::relation_refusal(&heap, &index, s, &[], &mut ops).map(|why| why.or_else(|| select::column_refusal(&heap, s)));
         let index = park(Some(index))?;
         let heap = park(Some(heap))?;
         if let Some(why) = why? {

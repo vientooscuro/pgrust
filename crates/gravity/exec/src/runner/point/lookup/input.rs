@@ -175,7 +175,8 @@ impl<'m> Input<'m> {
                 let index = indexam::index_open(mcx, i.scan.indexid, select::index_lockmode(i))?;
                 let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
                 if !accepts_driver(&heap, &i.scan.scan, s) { return Ok(None); }
-                if select::relation_refusal(&heap, &index, i, ps, &mut ops)?.is_some() {
+                // The driving key need not be among the columns `accepts_driver` tests.
+                if select::relation_refusal(&heap, &index, i, ps, &mut ops)?.or_else(|| select::column_refusal(&heap, i)).is_some() {
                     if s.ssi || s.order.is_some() || super::right_build(s.root) || !page_index(&heap, &index, i, ps, &mut ops)
                         || filters_rows && !rel::small_walk(&heap)?
                     {

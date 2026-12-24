@@ -1540,8 +1540,8 @@ pub(crate) fn bounded_rows(q: &gravity_decompose::PipelineNode<'_>, graph: &grav
     None
 }
 
-/// Every plan node of a tree by its id (the main tree's and each subplan's), for `Walk::entry_reads`.
-fn plan_nodes<'n>(root: Node<'n>, out: &mut Vec<(i32, Node<'n>)>) {
+/// Every plan node of a tree by its id (the main tree's and each subplan's), for `Walk::entry_reads` and `admit::row_types`.
+pub(crate) fn plan_nodes<'n>(root: Node<'n>, out: &mut Vec<(i32, Node<'n>)>) {
     stack_depth_core::check_stack_depth_or_panic();
     let Some(p) = root.as_plan() else { return };
     out.push((p.plan_node_id, root)); // alloc: Cold
