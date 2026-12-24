@@ -384,6 +384,8 @@ mod tests {
     /// frees it and the doors read 0.
     #[test]
     fn the_switch_starts_and_stops_the_drain() {
+        // another test's `consts::reset` between the set and the tick turns the switch off
+        let _one = pgsync::lock(&consts::TEST_LOCK);
         let t0 = value::track_now();
         consts::set(K::CacheTrack, 0);
         tick_at(t0, |_| 0);

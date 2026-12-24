@@ -248,6 +248,7 @@ mod tests {
     #[test]
     fn a_level_keeps_its_newest_and_no_more_than_its_bytes() {
         use crate::consts::{get, K};
+        let _one = pgsync::lock(&crate::consts::TEST_LOCK);
         let (nodes, plans) = (get(K::SessionNodesBytes), get(K::SessionPlansBytes));
         assert!(session_nodes_keep(SESSION_NEWEST + 1, nodes) && !session_nodes_keep(SESSION_NEWEST + 1, nodes + 1));
         assert!(session_nodes_keep(SESSION_NEWEST, u64::MAX), "a few heavy ones stay");
