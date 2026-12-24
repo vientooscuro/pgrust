@@ -161,7 +161,7 @@ pub(crate) fn shell() -> Option<Box<Backend>> {
 /// A kept execution's own bytes, an estimate: its admission, its bound words and host recipes (each a site's size), its
 /// InitPlan and Append arm runs, each program no level's filings or cache holds beside it, its parked Nodes. The regions it
 /// holds (`GraphWords::sets`) are charged to the grant pool.
-fn own_bytes(a: &Admitted, nodes: &[(PlanKey, Box<Node>)]) -> u64 {
+pub(crate) fn own_bytes(a: &Admitted, nodes: &[(PlanKey, Box<Node>)]) -> u64 {
     use core::mem::{size_of, size_of_val};
     fn program(p: &Arc<Program>) -> usize {
         if Arc::strong_count(p) == 1 { p.code_bytes() } else { 0 }

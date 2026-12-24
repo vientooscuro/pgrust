@@ -459,6 +459,14 @@ impl BitmapSource {
 }
 
 impl Source for BitmapSource {
+    fn rest(&mut self) {
+        self.scratch.rest();
+    }
+
+    fn context_bytes(&self) -> usize {
+        self.scratch.held_bytes()
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         self.scratch.home_statement();
         self.bind_recheck(b).map_err(crate::stash)?;

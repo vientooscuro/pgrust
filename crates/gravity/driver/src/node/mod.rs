@@ -715,14 +715,23 @@ impl Node {
         self.arena.bytes(self.image_bytes)
     }
 
+    /// Where in `image` the out block lies (its values, null flags and region, laid in a row): the one part an execution
+    /// leaves as it wrote it (`build_image`).
+    #[doc(hidden)]
+    pub fn out_block(&self) -> core::ops::Range<usize> {
+        let cells = self.program.layout.out_rows as usize * self.program.layout.out_natts as usize;
+        let at = self.arena.handle().offset_of(gravity_abi::PtrWord::ptr(self.inner.out.values) as *const u8);
+        at..at + image::round8(cells * 8) + image::round8(cells) + image::round8(self.program.out_region as usize)
+    }
+
     pub fn arena_used(&self) -> usize {
         self.arena.handle().used()
     }
 
-    /// The Node's capacity in bytes (the arena, the slot regions, the chunk pool, its sources' kept buffers, the workers it
+    /// The Node's bytes (the arena's block, a pool's whole runs, the slot regions, the chunk pool, its sources' kept buffers, the workers it
     /// holds): the park's cap counts it.
     pub fn bytes(&self) -> usize {
-        self.arena.handle().capacity() + self.slots.iter().map(|s| s.buf.len()).sum::<usize>() + self.inner.chunks.iter().map(|c| c.len()).sum::<usize>() + self.inner.kept_bytes() + self.workers.iter().map(WorkerSlot::bytes).sum::<usize>()
+        self.arena.ledger_bytes().0 as usize + self.slots.iter().map(|s| s.buf.len()).sum::<usize>() + self.inner.chunks.iter().map(|c| c.len()).sum::<usize>() + self.inner.kept_bytes() + self.workers.iter().map(WorkerSlot::bytes).sum::<usize>()
     }
 
     pub fn exec_arena(&self) -> ArenaRef {
@@ -2070,6 +2079,9 @@ impl Node {
         }
         self.inner.out.cap = self.program.layout.out_rows as i64;
         self.inner.rewind_ctx();
+        if cfg!(debug_assertions) || crate::sink::scribble() {
+            self.inner.poison_rows(self.program.layout.out_rows);
+        }
         crate::entry::end_lap(t, 6);
     }
 
@@ -2080,8 +2092,13 @@ impl Node {
         // back (`shed_regions`). Writers and lockers park as before.
         let warm = mempolicy::keep::keep_warm();
         let park = |h: HostRef<'_>| {
-            if !(warm && matches!(h, HostRef::Source(_))) {
-                h.park();
+            match h {
+                HostRef::Source(s) => {
+                    if !warm {
+                        s.park();
+                    }
+                }
+                h => h.park(),
             }
         };
         self.for_each_host(park);
@@ -2089,6 +2106,15 @@ impl Node {
             w.inner.for_each_host(&mut |h| park(h));
         }
         self.state = NodeState::Parked;
+    }
+
+    /// Its sources' contexts give their blocks back (`Source::rest`): a parked Node of a session that keeps many.
+    pub(crate) fn rest(&mut self) {
+        self.for_each_host(|h| {
+            if let HostRef::Source(s) = h {
+                s.rest();
+            }
+        });
     }
 
     /// D4630 / D4631: a parked Node's warm sources parked now (the keep-warm switch left their bind-sized buffers at its
@@ -2220,7 +2246,7 @@ impl Inner {
 
     /// D3213: the heap its sources keep between statements (`Source::kept_bytes`).
     pub(crate) fn kept_bytes(&self) -> usize {
-        self.sources.iter().flatten().map(|s| s.kept_bytes()).sum()
+        self.sources.iter().flatten().map(|s| s.kept_bytes() + s.context_bytes()).sum()
     }
 
     /// D4554: what its sources' parks would give back now (`Source::park_bytes`).

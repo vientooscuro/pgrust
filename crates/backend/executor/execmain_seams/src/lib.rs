@@ -42,7 +42,13 @@ seam_core::seam!(
 
 seam_core::seam!(
     // Abort-path reclamation: C frees the QueryDesc with the portal context and never runs ExecutorEnd.
+    // The plan the desc was made for may be gone already (AtAbort_Portals).
     pub fn release_query_desc(query_desc: QueryDescHandle)
+);
+
+seam_core::seam!(
+    // A desc still parked (`executor_finish_and_park`) goes with its shell, which holds the plan until this returns.
+    pub fn release_parked_query_desc(query_desc: QueryDescHandle)
 );
 
 seam_core::seam!(

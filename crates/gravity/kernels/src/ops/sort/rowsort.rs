@@ -336,6 +336,11 @@ pub fn trim_levels(levels: usize) {
     });
 }
 
+/// The outermost statement's end: under it no compare loop waits for its state, and one a raise left must not meet the next.
+pub fn forget_thread_state() {
+    restore_thread_state(SortThreadState::idle());
+}
+
 /// D3620: the state `save_at(level)` kept, put back.
 pub fn restore_at(level: usize) {
     if let Some(s) = SAVED.with(|v| v.borrow_mut().get_mut(level).map(|s| core::mem::replace(s, SortThreadState::idle()))) {
@@ -361,6 +366,28 @@ const _: () = assert!(size_of::<runmerge::RunMerge>() <= 64);
 pub const SPOOL_SPILLED_WHAT: &str = "a spool past its share (M8 L5a: the spilled spool)";
 
 pub(crate) static SPOOL_EMPTY: [u64; SORTRUN_HDR / 8 + 2] = [0; SORTRUN_HDR / 8 + 2];
+
+#[cfg(test)]
+mod thread_state_tests {
+    use super::*;
+
+    /// A compare that raised leaves its error behind: the outermost statement's end takes it, a nested one's puts back what
+    /// the loop under it had.
+    #[test]
+    fn a_raise_reaches_neither_the_loop_below_nor_the_next_statement() {
+        let err = || CMP_ERR.with(|c| c.get());
+        BIG.with(|c| c.set((3, core::ptr::null_mut(), 5, true, 7)));
+        save_at(1);
+        CMP_ERR.with(|c| c.set(true));
+        BIG.with(|c| c.set((0, core::ptr::null_mut(), 0, false, 0)));
+        restore_at(1);
+        assert_eq!((err(), BIG.with(|c| c.get()).2), (false, 5));
+        CMP_ERR.with(|c| c.set(true));
+        forget_thread_state();
+        assert_eq!((err(), BIG.with(|c| c.get()).2, STASH.with(|c| c.get()).1), (false, 0, 0));
+        trim_levels(0);
+    }
+}
 
 #[cfg(test)]
 mod d1328_stash_bound_tests {

@@ -59,6 +59,8 @@ pub struct Park {
     cap_bytes: usize,
     /// The sum of the entries' `bytes`.
     total: usize,
+    /// What `NODES_HELD` counts of it (`tell`).
+    told: usize,
     /// The occupied slots.
     live: usize,
     /// The last put's slot: when it still holds that entry (the newest of all) and the key matches, it is the newest of its key.
@@ -70,6 +72,15 @@ pub struct Park {
 }
 
 pub use mempolicy::keep::PARK_BYTES;
+
+/// What the parks of every session and level hold together: the sum of their `told`, each within `TELL_STEP` of its park's
+/// bytes after a put. A Node out for a run counts on, as it is held; one put back as large as it was taken writes nothing here.
+static NODES_HELD: AtomicU64 = AtomicU64::new(0);
+const TELL_STEP: usize = 64 << 10;
+
+pub fn nodes_held() -> u64 {
+    NODES_HELD.load(Ordering::Relaxed)
+}
 
 /// D3063 (b): what the pool holds for no running statement (the parked regions and the parked worker-slot sets: pages a
 /// statement touched, kept resident for the next one) trimmed, least recently put first, to a quarter of the pool at
@@ -109,12 +120,46 @@ impl Park {
     }
 
     pub fn with_bytes(capacity: usize, cap_bytes: usize) -> Park {
-        Park { slots: Vec::new(), cap: capacity.max(1), clock: 0, evictions: 0, cap_bytes, total: 0, live: 0, hint: 0, ix: Index::new(), visits: 0 } // alloc: Exec
+        Park { slots: Vec::new(), cap: capacity.max(1), clock: 0, evictions: 0, cap_bytes, total: 0, told: 0, live: 0, hint: 0, ix: Index::new(), visits: 0 } // alloc: Exec
     }
 
     pub fn bytes(&self) -> usize {
         debug_assert_eq!(self.total, self.slots.iter().flatten().map(|e| e.node.bytes()).sum::<usize>(), "the park's running byte total");
         self.total
+    }
+
+    /// `NODES_HELD` brought to the park's bytes, when they moved by `step`.
+    fn tell(&mut self, step: usize) {
+        if self.total.abs_diff(self.told) < step.max(1) {
+            return;
+        }
+        if self.total > self.told {
+            NODES_HELD.fetch_add((self.total - self.told) as u64, Ordering::Relaxed);
+        } else {
+            NODES_HELD.fetch_sub((self.told - self.total) as u64, Ordering::Relaxed);
+        }
+        self.told = self.total;
+    }
+
+    /// The process counts nothing of this park from now on (its session ends without dropping it).
+    pub fn untell(&mut self) {
+        NODES_HELD.fetch_sub(core::mem::take(&mut self.told) as u64, Ordering::Relaxed);
+    }
+
+    /// An idle session's: the Nodes past its least share go, least recently parked first, when the budget runs short.
+    pub fn trim_idle(&mut self) {
+        if !mempolicy::keep::idle_nodes_go(nodes_held()) {
+            return;
+        }
+        for _ in 0..self.live {
+            if mempolicy::keep::session_nodes_keep(self.live, self.total as u64, u64::MAX) {
+                break;
+            }
+            let Some(victim) = self.oldest() else { break };
+            self.remove(victim);
+            self.evictions += 1;
+        }
+        self.tell(1);
     }
 
     /// Slot `i`'s entry out of the park, the total and the count with it (and out of the index).
@@ -202,6 +247,9 @@ impl Park {
 
     pub fn put(&mut self, key: PlanKey, mut node: Box<Node>) -> bool {
         node.park();
+        if mempolicy::keep::parked_nodes_rest(self.total as u64) {
+            node.rest();
+        }
         self.put_parked(key, node)
     }
 
@@ -254,6 +302,16 @@ impl Park {
             self.remove(victim);
             self.evictions += 1;
         }
+        // each turn takes one out, so there are no more of them than Nodes
+        let others = nodes_held().saturating_sub(self.told as u64);
+        for _ in 0..self.live {
+            if mempolicy::keep::session_nodes_keep(self.live, self.total as u64, others + self.total as u64) {
+                break;
+            }
+            let Some(victim) = self.oldest() else { break };
+            self.remove(victim);
+            self.evictions += 1;
+        }
         // under a rail (the pool gated) a parked Node keeps its image, never its regions: another
         // backend's park is out of admission's reach, and the depot the regions go to is trimmable;
         // ungated, only over the park budget — largest first, the one just parked included
@@ -279,6 +337,7 @@ impl Park {
                 self.reread(i);
             }
         }
+        self.tell(TELL_STEP);
         // the put that grew the park's `PARK_INDEX_FROM`th slot builds its index
         self.sync_index();
         self.ix_checked("put");
@@ -314,15 +373,25 @@ impl Park {
     }
 
     pub fn drop_for(&mut self, handle: Handle) -> usize {
+        self.drop_where(|k| k.handle == handle)
+    }
+
+    /// The Nodes parked under `key` alone, not those of its handle's other plans.
+    pub fn drop_key(&mut self, key: PlanKey) -> usize {
+        self.drop_where(|k| k == key)
+    }
+
+    fn drop_where(&mut self, gone: impl Fn(PlanKey) -> bool) -> usize {
         self.sync_index();
         let mut dropped = 0;
         for i in 0..self.slots.len() {
-            if self.slots[i].as_ref().is_some_and(|e| e.key.handle == handle) {
+            if self.slots[i].as_ref().is_some_and(|e| gone(e.key)) {
                 self.remove(i);
                 dropped += 1;
             }
         }
         if dropped > 0 {
+            self.tell(TELL_STEP);
             self.ix_checked("drop_for");
         }
         dropped
@@ -361,6 +430,7 @@ impl Park {
         self.slots.iter_mut().for_each(|s| *s = None);
         self.total = 0;
         self.live = 0;
+        self.tell(1);
         self.ix_clear();
     }
 
@@ -369,6 +439,12 @@ impl Park {
         self.slots.capacity() * core::mem::size_of::<Option<Entry>>() + self.live * core::mem::size_of::<Node>() + self.ix.bytes()
     }
 
+}
+
+impl Drop for Park {
+    fn drop(&mut self) {
+        self.untell();
+    }
 }
 
 /// The process-wide region depot (partitioned-record.md §4.5 as landed): breaker regions parked by size class (a power of

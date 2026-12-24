@@ -1861,7 +1861,9 @@ fn source_is_published_without_a_plan_and_adopted_for_any_arguments() {
     }
     let all = store.candidates(&probe, sql, &[INT4OID]);
     assert_eq!(all.len(), 3, "the source and two bindings");
-    assert!(store.bytes() < alone + entry_bytes(&all[1]), "{} bytes over {alone}", store.bytes());
+    // Each entry counts the source part: a second copy of it anywhere would take more than `alone` spares.
+    let counted: usize = all.iter().map(entry_bytes).sum();
+    assert!(store.bytes() + alone < counted, "{} bytes of {counted}, the source {alone}", store.bytes());
     assert_eq!(store.publish_source(h, &probe, &[INT4OID]), SharedEvent::Duplicate);
     drop(all);
 
@@ -2067,6 +2069,56 @@ fn adopted_bound_plan_reads_the_entry_in_place_and_pins_it() {
     DropCachedPlan(h);
 }
 
+/// What one backend notes beside a published plan the next one finds, on the plan's own handle: never on a plan of its
+/// own, one note a place, and gone with the entry.
+#[test]
+fn a_published_plans_notes_are_every_readers_until_it_goes() {
+    struct Note(u32, std::sync::Arc<()>);
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let (h, plan, found) = published(&store, "SELECT shared noted");
+    assert!(CachedPlanNotes(plan).is_none(), "the publisher runs the plan it built, not the entry's copy");
+    let bound = |h2| {
+        with_int_param(7, |params| {
+            assert!(AdoptBoundPlan(h2, &found, params).unwrap());
+            GetBoundPlan(h2, params).unwrap().0
+        })
+    };
+    let seen = |notes: &PlanNotes| notes.all().iter().flatten().map(|n| n.get::<Note>().expect("a note").0).collect::<Vec<_>>();
+    let alive = std::sync::Arc::new(());
+    let first = adopt_saved(&found);
+    let read = bound(first);
+    let notes = CachedPlanNotes(read).expect("a plan read in place");
+    assert!(seen(notes).is_empty());
+    for i in 1..=4 {
+        assert!(!notes.keep(None, || std::sync::Arc::new(Note(i, alive.clone()))), "a free place");
+    }
+    // Full: a note its reader found spent goes first, else the oldest; a reader keeps what it holds.
+    let held = notes.all();
+    assert!(notes.keep(held[2].as_ref(), || std::sync::Arc::new(Note(5, alive.clone()))));
+    assert_eq!(seen(notes), [1, 2, 4, 5]);
+    assert!(notes.keep(held[2].as_ref(), || std::sync::Arc::new(Note(6, alive.clone()))));
+    assert_eq!(seen(notes), [2, 4, 5, 6]);
+    assert_eq!(held[0].as_ref().and_then(|n| n.get::<Note>()).map(|n| n.0), Some(1));
+    drop(held);
+    ReleaseCachedPlan(read);
+    DropCachedPlan(first);
+
+    let second = adopt_saved(&found);
+    let read = bound(second);
+    assert_eq!(seen(CachedPlanNotes(read).unwrap()), [2, 4, 5, 6]);
+    drop(found);
+    drop(store);
+    assert_eq!(std::sync::Arc::strong_count(&alive), 5, "the plan keeps its entry, and the entry its notes");
+    assert!(CachedPlanLives(read));
+    ReleaseCachedPlan(read);
+    DropCachedPlan(second);
+    assert!(!CachedPlanLives(read) && !CachedPlanLives(CachedPlanHandle::NULL));
+    assert_eq!(std::sync::Arc::strong_count(&alive), 1);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
 #[test]
 fn lazy_source_copies_its_trees_for_a_new_binding_and_only_once() {
     let _serial = shared_setup();
@@ -2148,6 +2200,349 @@ fn lazy_source_invalidated_before_its_first_read_is_analyzed_again() {
     for s in [h3, h2, h] {
         DropCachedPlan(s);
     }
+}
+
+/// An adopted source reads its entry's text, types and lists in place and has no arena. Whole, it holds nothing of the
+/// entry but the text, which a portal may still name after the entry is gone.
+#[test]
+fn an_adopted_source_has_no_arena_until_it_leaves_its_entry() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let sql = "SELECT shared source in place";
+    let (h, plan, found) = published(&store, sql);
+    let keep = found[0].clone();
+    let (h2, h3) = (adopt_saved(&found), adopt_saved(&found));
+    let same = |a, b| {
+        let of = |h| with_source(h, |s| (s.relation_oids.as_ptr(), s.inval_items.as_ptr(), s.planner_locks.map(<[_]>::as_ptr)));
+        of(a) == of(b)
+    };
+    assert!(same(h2, h3) && core::ptr::eq(CachedPlanQueryString(h2), CachedPlanQueryString(h3)), "both read the entry's");
+    for s in [h2, h3] {
+        assert!(with_source(s, |s| s.source_ctx.is_null() && s.query_ctx.is_null() && s.relation_oids == [TEST_RELID]));
+        assert_eq!((CachedPlanQueryString(s), CachedPlanParamTypes(s)), (sql, &[INT4OID][..]));
+    }
+    {
+        // The publisher's lies in its source's arena: not held past the source.
+        let (ours, theirs) = (CachedPlanResultDesc(h2).unwrap(), CachedPlanResultDesc(h).unwrap());
+        assert!(tupdesc::equalRowTypes(&ours, &theirs) && ours.tdtypmod == -1);
+    }
+
+    let text = CachedPlanQueryString(h2);
+    assert_eq!(CachedPlanQueryList(h2).unwrap().len(), 1);
+    assert!(with_source(h2, |s| {
+        s.lazy.is_none() && !s.source_ctx.is_null() && !s.query_ctx.is_null() && s.relation_oids == [TEST_RELID]
+    }));
+    assert!(!same(h2, h3));
+    // An invalid one keeps its raw tree and no list: the callbacks have no more to match.
+    PlanCacheRelCallback(datum::Datum::from_oid(types_core::InvalidOid), TEST_RELID);
+    assert!(CachedPlanRawParseTree(h3).unwrap().is_some());
+    assert!(with_source(h3, |s| s.lazy.is_none() && !s.is_valid && s.relation_oids.is_empty() && s.query_ctx.is_null()));
+    drop(found);
+    drop(store);
+    assert_eq!(entry_plan(&keep).1, 1, "neither source holds the entry");
+    drop(keep);
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+    assert_eq!((text, CachedPlanQueryString(h3), CachedPlanParamTypes(h3)), (sql, sql, &[INT4OID][..]));
+    DropCachedPlan(h2);
+    DropCachedPlan(h3);
+}
+
+/// Each reason a source has to stop reading its entry goes through `materialize`: the entry is let go, and the statement
+/// answers from what the source has of its own.
+#[test]
+fn every_reason_to_leave_the_entry_lets_it_go() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let zero = || datum::Datum::from_oid(types_core::InvalidOid);
+    let run = |h, key| {
+        let (plan, _) = bound(h, key);
+        ReleaseCachedPlan(plan);
+    };
+    type Reason<'r> = (&'r str, bool, &'r dyn Fn(CachedPlanSourceHandle));
+    let reasons: [Reason<'_>; 7] = [
+        ("its relation changed", false, &|h| { PlanCacheRelCallback(zero(), TEST_RELID); run(h, 7) }),
+        ("every relation may have", false, &|h| { PlanCacheRelCallback(zero(), types_core::InvalidOid); run(h, 7) }),
+        ("a catalog row all statements watch changed", false, &|h| { PlanCacheSysCallback(zero(), 0, 0); run(h, 7) }),
+        ("the plan cache was reset", false, &|h| { ResetPlanCache(); run(h, 7) }),
+        ("the entry is out of date, no callback run", false, &|h| {
+            l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+            assert!(CachedPlanQueryList(h).unwrap().is_empty());
+            run(h, 7)
+        }),
+        ("another binding is planned", true, &|h| run(h, 9)),
+        ("its raw tree is read", true, &|h| assert!(CachedPlanRawParseTree(h).unwrap().is_some())),
+    ];
+    for (i, (why, own_copy, leave)) in reasons.into_iter().enumerate() {
+        let sql = format!("SELECT shared leaves {i}");
+        l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+        let (h, plan, found) = published(&store, &sql);
+        let keep = found[0].clone();
+        let taker = adopt_saved(&found);
+        drop(found);
+        let refs = entry_plan(&keep).1;
+        leave(taker);
+        assert_eq!(entry_plan(&keep).1, refs - 1, "{why}");
+        assert!(with_source(taker, |s| {
+            s.lazy.is_none() && s.is_valid && s.raw_parse_tree.is_some() && !s.source_ctx.is_null() && !s.query_ctx.is_null()
+                && s.query_list.len() == 1 && (s.relation_oids == [TEST_RELID]) == own_copy
+        }), "{why}");
+        assert_eq!(CachedPlanQueryString(taker), sql, "{why}");
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+        DropCachedPlan(taker);
+    }
+}
+
+/// The publisher reads its own entry once the statement is out: its query arena goes, its plan and its row stay. Made whole
+/// again by another binding, it keeps its trees whatever it publishes next.
+#[test]
+fn the_publisher_reads_what_it_published_once() {
+    let _serial = shared_setup();
+    let sql = "SELECT shared by its publisher";
+    let probe = open_probe();
+    let h = shared_source(sql);
+    let (plan, _) = bound(h, 7);
+    let text = plan_text(plan);
+    assert!(ShareCachedPlan(h, plan, &probe, &[INT4OID]));
+    assert!(with_source(h, |s| {
+        s.lazy.is_some() && s.query_ctx.is_null() && !s.source_ctx.is_null() && s.relation_oids == [TEST_RELID] && s.search_path.is_some()
+    }));
+    let planned = PLANNER_CALLS.with(Cell::get);
+    let (again, hit) = bound(h, 7);
+    assert!(hit && again == plan && plan_text(again) == text);
+    assert_eq!(PLANNER_CALLS.with(Cell::get), planned);
+    assert!(CachedPlanResultDesc(h).is_some() && with_source(h, |s| s.lazy.is_some()));
+    ReleaseCachedPlan(again);
+
+    let (other, hit) = bound(h, 9);
+    assert!(!hit && with_source(h, |s| s.lazy.is_none() && s.query_list.len() == 1 && !s.query_ctx.is_null()));
+    assert!(ShareCachedPlan(h, other, &open_probe(), &[INT4OID]));
+    assert!(with_source(h, |s| s.lazy.is_none()), "its arguments change: the trees stay its own");
+    assert_eq!(plan_text(plan), text);
+    ReleaseCachedPlan(plan);
+    ReleaseCachedPlan(other);
+    DropCachedPlan(h);
+}
+
+/// The session that published a statement drops it, discards everything or ends, while another one reads its entry: the
+/// reader's text, lists, row and plan stay, and so does what it copies of the entry after.
+#[test]
+fn a_reader_outlives_its_publisher() {
+    let _serial = shared_setup();
+    let ends: [(&str, fn(CachedPlanSourceHandle)); 4] = [
+        ("dropped", |h| {
+            DropCachedPlan(h);
+            assert_eq!(PlanCacheCensus(), (0, 0, 0));
+        }),
+        ("DISCARD ALL", |h| {
+            DropCachedPlan(h);
+            DiscardPlans();
+        }),
+        ("DISCARD PLANS", |_| DiscardPlans()),
+        ("the connection closed", |_| ReleaseAllCachedPlansAtExit(0, 0)),
+    ];
+    for (i, (how, end)) in ends.into_iter().enumerate() {
+        let sql = format!("SELECT shared publisher ends {i}");
+        let (published, is_out) = std::sync::mpsc::channel::<Vec<String>>();
+        let (read, go) = std::sync::mpsc::channel::<()>();
+        let text = sql.clone();
+        let publisher = std::thread::spawn(move || {
+            install();
+            InitPlanCache().unwrap();
+            push_snapshot();
+            l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+            let probe = open_probe();
+            let h = shared_source(&text);
+            let (plan, _) = bound(h, 7);
+            assert!(ShareCachedPlan(h, plan, &probe, &[INT4OID]));
+            assert!(with_source(h, |s| s.lazy.is_some()), "the publisher reads the entry too");
+            published.send(plan_text(plan)).unwrap();
+            ReleaseCachedPlan(plan);
+            go.recv().unwrap();
+            end(h);
+            // The thread's own end is every session's.
+            ReleaseAllCachedPlansAtExit(0, 0);
+        });
+        let plan_was = is_out.recv().unwrap();
+        l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+        let probe = open_probe();
+        let found = SharedStatementCandidates(&probe, &sql, &[INT4OID]);
+        let readers = [adopt_saved(&found), adopt_saved(&found)];
+        let (plan, hit) = with_int_param(7, |params| {
+            assert!(AdoptBoundPlan(readers[0], &found, params).unwrap());
+            GetBoundPlan(readers[0], params).unwrap()
+        });
+        assert!(hit);
+        drop(found);
+        read.send(()).unwrap();
+        publisher.join().unwrap();
+
+        assert_eq!(plan_text(plan), plan_was, "{how}");
+        for h in readers {
+            assert_eq!((CachedPlanQueryString(h), CachedPlanParamTypes(h)), (&*sql, &[INT4OID][..]), "{how}");
+            assert!(CachedPlanIsValid(h) && with_source(h, |s| s.lazy.is_some() && s.relation_oids == [TEST_RELID]), "{how}");
+            assert!(CachedPlanResultDesc(h).is_some_and(|d| d.natts == 1), "{how}");
+            assert_eq!(CachedPlanQueryList(h).unwrap().len(), 1, "{how}");
+            assert!(with_source(h, |s| s.lazy.is_none() && s.is_valid), "{how}");
+        }
+        ReleaseCachedPlan(plan);
+        readers.into_iter().for_each(DropCachedPlan);
+    }
+}
+
+/// An entry a session reads is counted, stays in a store past its budget, and once a catalog change takes it out counts
+/// as outlived until its last reader is done.
+#[test]
+fn entries_sessions_read_are_counted_and_never_evicted() {
+    let _serial = shared_setup();
+    let sql = |i: usize| format!("SELECT shared read {i}");
+    let publish = |store: &TestStore, i: usize| {
+        let h = shared_source(&sql(i));
+        let (plan, _) = bound(h, 1);
+        assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Published);
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    };
+    let measure = TestStore::new(64 << 20);
+    publish(&measure, 0);
+    let one = measure.bytes();
+    let outlived = measure.memory().outlived;
+    drop(measure);
+
+    let store = TestStore::new(one * 4 + one / 2);
+    let read = |i: usize| adopt_saved(&store.candidates(&open_probe(), &sql(i), &[INT4OID]));
+    let held = |i: usize| !store.candidates(&open_probe(), &sql(i), &[INT4OID]).is_empty();
+    publish(&store, 1);
+    let mut readers = vec![read(1)];
+    for i in 2..=9 {
+        publish(&store, i);
+    }
+    assert!(held(1) && !held(2) && !held(6) && held(9));
+    let m = store.memory();
+    assert_eq!((m.stored, m.read, m.outlived - outlived), (one * 4, one, 0));
+    readers.extend([7, 8, 9].map(read));
+    assert_eq!(store.memory().read, one * 4);
+    // No entry could go: the one just made does.
+    publish(&store, 10);
+    assert!(!held(10) && [1, 7, 8, 9].into_iter().all(held));
+    assert_eq!(store.memory().stored, one * 4);
+
+    // Dead entries leave the store at the next lookup, their readers keep them.
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+    assert!(![1, 7, 8, 9].into_iter().any(held));
+    let m = store.memory();
+    assert_eq!((m.stored, m.read, m.outlived - outlived), (0, 0, one * 4));
+    assert_eq!(CachedPlanQueryString(readers[0]), sql(1));
+    // The use that finds a source out of date takes it off its entry, as the drop does.
+    assert!(CachedPlanQueryList(readers[0]).unwrap().is_empty());
+    assert_eq!(store.memory().outlived - outlived, one * 3);
+    readers.into_iter().for_each(DropCachedPlan);
+    assert_eq!(store.memory().outlived, outlived);
+}
+
+/// A catalog change kills every entry while sessions read them: the next publication past the budget takes the dead ones out,
+/// whoever reads them, and keeps what it made. What the readers keep is counted as outlived.
+#[test]
+fn dead_entries_make_room_while_sessions_read_them() {
+    let _serial = shared_setup();
+    let sql = |i: usize| format!("SELECT shared dead {i}");
+    let publish = |store: &TestStore, i: usize| {
+        let h = shared_source(&sql(i));
+        let (plan, _) = bound(h, 1);
+        assert_eq!(store.publish(h, plan, &open_probe(), &[INT4OID]), SharedEvent::Published);
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+    };
+    let measure = TestStore::new(64 << 20);
+    publish(&measure, 1);
+    let one = measure.bytes();
+    let outlived = measure.memory().outlived;
+    drop(measure);
+
+    let store = TestStore::new(one * 4 + one / 2);
+    let candidates = |i: usize| store.candidates(&open_probe(), &sql(i), &[INT4OID]);
+    let readers: Vec<_> = (1..=4).map(|i| { publish(&store, i); adopt_saved(&candidates(i)) }).collect();
+    l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+    l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+    publish(&store, 5);
+    let m = store.memory();
+    assert_eq!((store.len(), m.stored, m.outlived - outlived), (1, one, one * 4));
+    assert!(!candidates(5).is_empty(), "the live one is kept");
+    readers.into_iter().for_each(DropCachedPlan);
+    assert_eq!(store.memory().outlived, outlived);
+}
+
+/// Publishers replace, kill and evict entries while other threads adopt them, read them and leave them. What it finds is a
+/// sanitizer's to say; the answers are the statements' own either way.
+#[test]
+fn entries_go_while_other_threads_read_them() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const STATEMENTS: usize = 10;
+    let _serial = shared_setup();
+    let sql = |i: usize| format!("SELECT shared race {i}");
+    let measure = TestStore::new(64 << 20);
+    let first = published(&measure, &sql(0));
+    let one = measure.bytes();
+    ReleaseCachedPlan(first.1);
+    DropCachedPlan(first.0);
+    drop((first.2, measure));
+
+    let store = std::sync::Arc::new(TestStore::new(one * 5));
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let readers: Vec<_> = (0..3).map(|t| {
+        let (store, done) = (store.clone(), done.clone());
+        std::thread::spawn(move || {
+            install();
+            InitPlanCache().unwrap();
+            push_snapshot();
+            let mut kept: Vec<(CachedPlanSourceHandle, usize)> = Vec::new();
+            let mut adopted = 0;
+            for round in 0.. {
+                l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+                let (i, probe) = ((round * 7 + t) % STATEMENTS, open_probe());
+                let found = store.candidates(&probe, &sql(i), &[INT4OID]);
+                if let Some(h) = found.first().and_then(|f| AdoptCachedPlan(f, probe.moves()).unwrap()) {
+                    drop(found);
+                    SaveCachedPlan(h).unwrap();
+                    kept.push((h, i));
+                    adopted += 1;
+                }
+                if kept.len() > 4 || (done.load(Ordering::Relaxed) && !kept.is_empty()) {
+                    let (h, i) = kept.remove(0);
+                    assert!(with_source(h, |s| s.relation_oids == [TEST_RELID] || !s.is_valid));
+                    if round % 2 == 0 {
+                        // Its own copy, or the raw tree alone when the entry died.
+                        assert!(CachedPlanQueryList(h).unwrap().len() <= 1);
+                    }
+                    assert_eq!(CachedPlanQueryString(h), sql(i));
+                    DropCachedPlan(h);
+                } else if done.load(Ordering::Relaxed) {
+                    return adopted;
+                }
+            }
+            unreachable!()
+        })
+    }).collect();
+    for round in 0..400 {
+        if round % 50 == 49 {
+            l2cache::bump(l2cache::Domain::Rel(TEST_RELID));
+            l2cache::sync_view(l2cache::Domain::Rel(TEST_RELID));
+        }
+        let h = shared_source(&sql(round % STATEMENTS));
+        let (plan, _) = bound(h, 1);
+        let outcome = store.publish(h, plan, &open_probe(), &[INT4OID]);
+        assert!(matches!(outcome, SharedEvent::Published | SharedEvent::Duplicate), "{outcome:?}");
+        ReleaseCachedPlan(plan);
+        DropCachedPlan(h);
+        if round % 8 == 0 {
+            std::thread::yield_now();
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    let adopted: usize = readers.into_iter().map(|r| r.join().unwrap()).sum();
+    assert!(adopted > 0);
 }
 
 // Statements of SQL function bodies (shared.rs). Their entries live in the
