@@ -536,9 +536,23 @@ pub fn ExplainExecuteQuery<'mcx>(
             return Err(e);
         }
     };
+    // a write Gravity refuses under this plan runs under another one (pquery `run_replanned`)
+    let list = plancache::CachedPlanStmtList(cplan);
+    let instead = list.iter().try_fold(None, |_, stmt| pquery::plan_run_instead(stmt, cplan, None, query_string, param_li, query_env, list.len() == 1));
+    let instead = match instead {
+        Ok(instead) => instead,
+        Err(e) => {
+            plancache::ReleaseCachedPlan(cplan);
+            types_portal::params::free(param_li);
+            return Err(e);
+        }
+    };
     let planduration = planstart.elapsed();
 
-    let stmts = plancache::CachedPlanStmtList(cplan);
+    let stmts = match instead.as_ref().and_then(|p| p.stmt()) {
+        Some(stmt) => core::slice::from_ref(stmt),
+        None => plancache::CachedPlanStmtList(cplan),
+    };
     let last = stmts.len().saturating_sub(1);
     let mut result = Ok(());
     for (i, pstmt) in stmts.iter().enumerate() {

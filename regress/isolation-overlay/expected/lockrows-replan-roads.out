@@ -2,19 +2,20 @@ Parsed test spec with 3 sessions
 
 starting permutation: x b2 one free c2
 step x: EXPLAIN (COSTS OFF) SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
-QUERY PLAN                                 
--------------------------------------------
-LockRows                                   
-  ->  Sort                                 
-        Sort Key: o.id                     
-        ->  Hash Right Join                
-              Hash Cond: (i.oid = o.id)    
-              ->  Seq Scan on rpl_i i      
-                    Filter: (q > 34)       
-              ->  Hash                     
-                    ->  Seq Scan on rpl_o o
-                          Filter: (st = 0) 
-(10 rows)
+QUERY PLAN                           
+-------------------------------------
+LockRows                             
+  ->  Merge Left Join                
+        Merge Cond: (o.id = i.oid)   
+        ->  Sort                     
+              Sort Key: o.id         
+              ->  Seq Scan on rpl_o o
+                    Filter: (st = 0) 
+        ->  Sort                     
+              Sort Key: i.oid        
+              ->  Seq Scan on rpl_i i
+                    Filter: (q > 34) 
+(11 rows)
 
 step b2: BEGIN;
 step one: SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;

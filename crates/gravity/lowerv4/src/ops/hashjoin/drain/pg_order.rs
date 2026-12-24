@@ -1,5 +1,6 @@
-//! A spooled drain's rows in PostgreSQL's order, where an INSERT reads it: `ON CONFLICT` stores the first row of a key
-//! (rerun/spool/upsert.rs `order_free` says when no order matters), a LIMIT below the write the first rows. The drain
+//! A spooled drain's rows in PostgreSQL's order, where a write reads it: `ON CONFLICT` stores the first row of a key
+//! (rerun/spool/upsert.rs `order_free` says when no order matters), a LIMIT below the write the first rows, an UPDATE or
+//! DELETE writes a target row from the first row that reaches it (lower.rs `first_row_writes`). The drain
 //! hands its build's records on in record order; here the probe spools each joined row with its clauses' hash values, the
 //! reader (spool.rs) then puts every drained row there with its record's index too, and the host sorts them all as
 //! ExecHashJoin returns them: batch by batch, each batch's joined rows in the probe's order, then its unmatched rows as
@@ -7,7 +8,9 @@
 //! listed). The build runs serial and keeps its records in input order (`A_ORDER`). NULL-keyed rows come last, in input
 //! order, as PostgreSQL 19 returns the tuplestore it keeps them in. A RIGHT SEMI drain's probe hands each build row on at
 //! its first match (`semi_hands`), so its rows are all joined ones. One probe row's matches come in the chain's order of a
-//! table that did not grow, as in every served hash join. A helper file (no rows). Owner M7-DRAIN.
+//! table that did not grow, as in every served hash join. What is not placed: the order inside another hash join the drain's
+//! rows pass (its build may run parallel, chain_order.rs), and the first of several source rows where the target's own scan
+//! probes the source's hash with no drain. A helper file (no rows). Owner M7-DRAIN.
 use gravity_decompose::graph::DrainOrder;
 use gravity_decompose::join::JoinDesc;
 use gravity_decompose::Op;
@@ -47,20 +50,32 @@ impl<'g, 'p> Gx<'g, 'p> {
         !self.graph.drain_orders.is_empty() && !ps.inners().iter().any(|(_, p)| drains(&p.ops)) && (0..ps.len()).all(|d| !drains(&ps[d].ops) || self.drain_place(d).is_some())
     }
 
-    /// Graph drain `d`'s build and order when an INSERT over it reads its rows' order: its own, or the root's.
+    /// Graph drain `d`'s build and order when a write over it reads its rows' order: an INSERT's ON CONFLICT or LIMIT, an
+    /// UPDATE or DELETE that takes a target row's first source row; its own write, or the root's.
     pub(crate) fn sorted_drain(&self, d: usize) -> Option<(usize, &'g DrainOrder<'p>)> {
         let ps = self.pipelines();
         if d >= ps.len() || self.graph.drain_orders.is_empty() {
             return None;
         }
+        // asked for each op and record of a build and a drain
+        let (key, orders) = (crate::memo::key_of(&self.graph.pipelines), &self.graph.drain_orders);
+        if let Some(Some(known)) = crate::memo::read(key, |m| m.sorted.get(d).copied().flatten()) {
+            return known.map(|(b, i)| (b, &orders[i]));
+        }
         let reads = |q: usize| {
             let ops = &ps[q].ops[..];
             ops.iter().enumerate().any(|(j, o)| match o {
                 Op::Write(w) if w.cmd == Cmd::Insert => crate::rerun::spool::upsert::order_free(self, ops, j, w).is_err() || crate::frame::iface::holds_limit(&ops[..j]),
+                Op::Write(w) if matches!(w.cmd, Cmd::Update | Cmd::Delete) => self.first_row_writes(q),
                 _ => false,
             })
         };
-        (reads(d) || reads(self.graph.root as usize)).then(|| self.drain_place(d)).flatten()
+        let sorted = (reads(d) || reads(self.graph.root as usize)).then(|| self.drain_place(d)).flatten();
+        crate::memo::write(key, |m| {
+            m.sorted.resize(ps.len(), None);
+            m.sorted[d] = Some(sorted.map(|(b, o)| (b, orders.iter().position(|x| core::ptr::eq(x, o)).unwrap_or(0))));
+        });
+        sorted
     }
 
     /// Whether a drain of build `b` is sorted (`sorted_drain`): the build then keeps its input's order.
