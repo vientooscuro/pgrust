@@ -1,0 +1,285 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b1 touch left c1 seet
+step b1: BEGIN;
+step touch: UPDATE mj_t SET v = v + 1000 WHERE id IN (3, 4); UPDATE mj_p SET v = v + 1000 WHERE id IN (3, 4);
+step left: MERGE INTO mj_t t USING (SELECT a.id, coalesce(x.v, -1) AS v FROM mj_a a LEFT JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN UPDATE SET v = s.v; <waiting ...>
+step c1: COMMIT;
+step left: <... completed>
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|0| -1
+ 4|1|200
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+(10 rows)
+
+
+starting permutation: b1 out left c1 seet
+step b1: BEGIN;
+step out: UPDATE mj_t SET k = 9 WHERE id IN (3, 4); UPDATE mj_p SET k = 9 WHERE id IN (3, 4);
+step left: MERGE INTO mj_t t USING (SELECT a.id, coalesce(x.v, -1) AS v FROM mj_a a LEFT JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN UPDATE SET v = s.v; <waiting ...>
+step c1: COMMIT;
+step left: <... completed>
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|9|  3
+ 4|9|  4
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+(10 rows)
+
+
+starting permutation: b1 rekey left c1 seet
+step b1: BEGIN;
+step rekey: UPDATE mj_t SET id = 100 WHERE id = 4; UPDATE mj_p SET id = -1 WHERE id = 4;
+step left: MERGE INTO mj_t t USING (SELECT a.id, coalesce(x.v, -1) AS v FROM mj_a a LEFT JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN UPDATE SET v = s.v; <waiting ...>
+step c1: COMMIT;
+step left: <... completed>
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+ id|k|  v
+---+-+---
+  1|1| -1
+  2|2|100
+  3|0| -1
+  5|2| -1
+  6|0|300
+  7|1| -1
+  8|2|400
+  9|0| -1
+ 10|1|500
+100|1|  4
+(10 rows)
+
+
+starting permutation: b1 touch gone left c1 seet
+step b1: BEGIN;
+step touch: UPDATE mj_t SET v = v + 1000 WHERE id IN (3, 4); UPDATE mj_p SET v = v + 1000 WHERE id IN (3, 4);
+step gone: DELETE FROM mj_x WHERE id = 4; INSERT INTO mj_x VALUES (3, 1);
+step left: MERGE INTO mj_t t USING (SELECT a.id, coalesce(x.v, -1) AS v FROM mj_a a LEFT JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN UPDATE SET v = s.v; <waiting ...>
+step c1: COMMIT;
+step left: <... completed>
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|0| -1
+ 4|1|200
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+(10 rows)
+
+
+starting permutation: b1 touch lefti c1 seet
+step b1: BEGIN;
+step touch: UPDATE mj_t SET v = v + 1000 WHERE id IN (3, 4); UPDATE mj_p SET v = v + 1000 WHERE id IN (3, 4);
+step lefti: MERGE INTO mj_t t USING (SELECT a.id, coalesce(x.v, -1) AS v FROM mj_a a LEFT JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7, s.v); <waiting ...>
+step c1: COMMIT;
+step lefti: <... completed>
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|0| -1
+ 4|1|200
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|7| -1
+12|7|600
+(12 rows)
+
+
+starting permutation: b1 rekey lefti c1 seet
+step b1: BEGIN;
+step rekey: UPDATE mj_t SET id = 100 WHERE id = 4; UPDATE mj_p SET id = -1 WHERE id = 4;
+step lefti: MERGE INTO mj_t t USING (SELECT a.id, coalesce(x.v, -1) AS v FROM mj_a a LEFT JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7, s.v); <waiting ...>
+step c1: COMMIT;
+step lefti: <... completed>
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+ id|k|  v
+---+-+---
+  1|1| -1
+  2|2|100
+  3|0| -1
+  4|7|200
+  5|2| -1
+  6|0|300
+  7|1| -1
+  8|2|400
+  9|0| -1
+ 10|1|500
+ 11|7| -1
+ 12|7|600
+100|1|  4
+(13 rows)
+
+
+starting permutation: b1 out lefti c1 seet
+step b1: BEGIN;
+step out: UPDATE mj_t SET k = 9 WHERE id IN (3, 4); UPDATE mj_p SET k = 9 WHERE id IN (3, 4);
+step lefti: MERGE INTO mj_t t USING (SELECT a.id, coalesce(x.v, -1) AS v FROM mj_a a LEFT JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7, s.v); <waiting ...>
+step c1: COMMIT;
+step lefti: <... completed>
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+id|k|  v
+--+-+---
+ 1|1| -1
+ 2|2|100
+ 3|9|  3
+ 4|9|  4
+ 5|2| -1
+ 6|0|300
+ 7|1| -1
+ 8|2|400
+ 9|0| -1
+10|1|500
+11|7| -1
+12|7|600
+(12 rows)
+
+
+starting permutation: b1 rekey anti c1 seet
+step b1: BEGIN;
+step rekey: UPDATE mj_t SET id = 100 WHERE id = 4; UPDATE mj_p SET id = -1 WHERE id = 4;
+step anti: MERGE INTO mj_t t USING (SELECT * FROM mj_a a WHERE NOT EXISTS (SELECT FROM mj_x x WHERE x.id = a.id)) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7, s.v);
+step c1: COMMIT;
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+ id|k|  v
+---+-+---
+  2|2|  2
+  6|0|  6
+  8|2|  8
+ 10|1| 10
+ 11|7|110
+100|1|  4
+(6 rows)
+
+
+starting permutation: b1 touch anti c1 seet
+step b1: BEGIN;
+step touch: UPDATE mj_t SET v = v + 1000 WHERE id IN (3, 4); UPDATE mj_p SET v = v + 1000 WHERE id IN (3, 4);
+step anti: MERGE INTO mj_t t USING (SELECT * FROM mj_a a WHERE NOT EXISTS (SELECT FROM mj_x x WHERE x.id = a.id)) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7, s.v); <waiting ...>
+step c1: COMMIT;
+step anti: <... completed>
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+id|k|   v
+--+-+----
+ 2|2|   2
+ 4|1|1004
+ 6|0|   6
+ 8|2|   8
+10|1|  10
+11|7| 110
+(6 rows)
+
+
+starting permutation: b1 touch join c1 seet
+step b1: BEGIN;
+step touch: UPDATE mj_t SET v = v + 1000 WHERE id IN (3, 4); UPDATE mj_p SET v = v + 1000 WHERE id IN (3, 4);
+step join: MERGE INTO mj_t t USING (SELECT a.id, x.v FROM mj_a a JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k = 1 THEN UPDATE SET v = s.v WHEN MATCHED THEN DELETE; <waiting ...>
+step c1: COMMIT;
+step join: <... completed>
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+id|k|   v
+--+-+----
+ 1|1|   1
+ 3|0|1003
+ 4|1| 200
+ 5|2|   5
+ 7|1|   7
+ 9|0|   9
+10|1| 500
+(7 rows)
+
+
+starting permutation: b1 rekey join c1 seet
+step b1: BEGIN;
+step rekey: UPDATE mj_t SET id = 100 WHERE id = 4; UPDATE mj_p SET id = -1 WHERE id = 4;
+step join: MERGE INTO mj_t t USING (SELECT a.id, x.v FROM mj_a a JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k = 1 THEN UPDATE SET v = s.v WHEN MATCHED THEN DELETE; <waiting ...>
+step c1: COMMIT;
+step join: <... completed>
+step seet: SELECT * FROM mj_t ORDER BY id, k, v;
+ id|k|  v
+---+-+---
+  1|1|  1
+  3|0|  3
+  5|2|  5
+  7|1|  7
+  9|0|  9
+ 10|1|500
+100|1|  4
+(7 rows)
+
+
+starting permutation: b1 touch leftp c1 seep
+step b1: BEGIN;
+step touch: UPDATE mj_t SET v = v + 1000 WHERE id IN (3, 4); UPDATE mj_p SET v = v + 1000 WHERE id IN (3, 4);
+step leftp: MERGE INTO mj_p t USING (SELECT a.id, coalesce(x.v, -1) AS v FROM mj_a a LEFT JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7, s.v); <waiting ...>
+step c1: COMMIT;
+step leftp: <... completed>
+step seep: SELECT tableoid::regclass, * FROM mj_p ORDER BY id, k, v;
+tableoid|id|k|  v
+--------+--+-+---
+mj_p0   | 1|1| -1
+mj_p0   | 2|2|100
+mj_p0   | 3|0| -1
+mj_p0   | 4|1|200
+mj_p0   | 5|2| -1
+mj_p1   | 6|0|300
+mj_p1   | 7|1| -1
+mj_p1   | 8|2|400
+mj_p1   | 9|0| -1
+mj_p1   |10|1|500
+mj_p1   |11|7| -1
+mj_p1   |12|7|600
+(12 rows)
+
+
+starting permutation: b1 rekey leftp c1 seep
+step b1: BEGIN;
+step rekey: UPDATE mj_t SET id = 100 WHERE id = 4; UPDATE mj_p SET id = -1 WHERE id = 4;
+step leftp: MERGE INTO mj_p t USING (SELECT a.id, coalesce(x.v, -1) AS v FROM mj_a a LEFT JOIN mj_x x ON x.id = a.id) s ON s.id = t.id WHEN MATCHED AND t.k < 3 THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7, s.v); <waiting ...>
+step c1: COMMIT;
+step leftp: <... completed>
+step seep: SELECT tableoid::regclass, * FROM mj_p ORDER BY id, k, v;
+tableoid|id|k|  v
+--------+--+-+---
+mj_p0   |-1|1|  4
+mj_p0   | 1|1| -1
+mj_p0   | 2|2|100
+mj_p0   | 3|0| -1
+mj_p0   | 4|7|200
+mj_p0   | 5|2| -1
+mj_p1   | 6|0|300
+mj_p1   | 7|1| -1
+mj_p1   | 8|2|400
+mj_p1   | 9|0| -1
+mj_p1   |10|1|500
+mj_p1   |11|7| -1
+mj_p1   |12|7|600
+(13 rows)
+

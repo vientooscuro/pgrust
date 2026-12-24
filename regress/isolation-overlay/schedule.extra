@@ -500,3 +500,4 @@ test: not-null-old-snapshot
 test: late-unpack
 test: not-null-unnest
 test: stop-inside-row
+test: merge-joined-source-recheck
