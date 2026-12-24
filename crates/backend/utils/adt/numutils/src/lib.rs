@@ -1,5 +1,5 @@
 use types_error::{
-    ereturn, PgError, PgResult, SoftErrorContext, ERRCODE_INVALID_TEXT_REPRESENTATION,
+    ereturn_with, PgError, PgResult, SoftErrorContext, ERRCODE_INVALID_TEXT_REPRESENTATION,
     ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
@@ -229,7 +229,7 @@ fn strtoint_oor(
     typname: &'static str,
     escontext: Option<&mut SoftErrorContext>,
 ) -> PgResult<i64> {
-    ereturn(escontext, 0, out_of_range_err(s, typname))
+    ereturn_with(escontext, 0, || out_of_range_err(s, typname))
 }
 
 #[cold]
@@ -256,8 +256,8 @@ fn strtoint_slow(
     });
     match result {
         Ok(v) => Ok(v),
-        Err(NumErr::OutOfRange) => ereturn(escontext, 0, out_of_range_err(s, typname)),
-        Err(NumErr::InvalidSyntax) => ereturn(escontext, 0, invalid_syntax_err(s, typname)),
+        Err(NumErr::OutOfRange) => ereturn_with(escontext, 0, || out_of_range_err(s, typname)),
+        Err(NumErr::InvalidSyntax) => ereturn_with(escontext, 0, || invalid_syntax_err(s, typname)),
     }
 }
 
@@ -471,19 +471,19 @@ fn uintin_report<'a>(
     };
     match r {
         Ok(v) => Ok(v),
-        Err(NumErr::OutOfRange) => ereturn(
+        Err(NumErr::OutOfRange) => ereturn_with(
             escontext,
             (0, &b""[..]),
-            PgError::error_bytes("value \"", s, &format!("\" is out of range for type {typname}"))
-                .with_sqlstate(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
-                .with_location("numutils.c", range_line, funcname),
+            || PgError::error_bytes("value \"", s, &format!("\" is out of range for type {typname}"))
+                    .with_sqlstate(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
+                    .with_location("numutils.c", range_line, funcname),
         ),
-        Err(NumErr::InvalidSyntax) => ereturn(
+        Err(NumErr::InvalidSyntax) => ereturn_with(
             escontext,
             (0, &b""[..]),
-            PgError::error_bytes(&format!("invalid input syntax for type {typname}: \""), s, "\"")
-                .with_sqlstate(ERRCODE_INVALID_TEXT_REPRESENTATION)
-                .with_location("numutils.c", syntax_line, funcname),
+            || PgError::error_bytes(&format!("invalid input syntax for type {typname}: \""), s, "\"")
+                    .with_sqlstate(ERRCODE_INVALID_TEXT_REPRESENTATION)
+                    .with_location("numutils.c", syntax_line, funcname),
         ),
     }
 }
