@@ -1080,6 +1080,24 @@ pub fn AfterTriggerFireDeferred() -> PgResult<()> {
 }
 
 pub fn AfterTriggerEndXact(is_commit: bool) -> PgResult<()> {
+    // most transactions queued nothing: their end reads the emptiness and no more
+    let idle = TRANS_TABLES.with(|t| t.borrow().is_empty())
+        && FDW_TUPLES.with(|t| t.borrow().is_empty())
+        && XACT_EVENTS.with(|s| s.borrow().chunks.is_empty())
+        && IDENTS.with(|v| v.borrow().capacity() == 0)
+        && QUERY_STACK.with(|s| s.borrow().capacity() == 0)
+        && CON_STATE.with(|c| c.borrow().is_none())
+        && TRANS_STACK.with(|s| s.borrow().is_empty());
+    if !idle {
+        end_queues(is_commit)?;
+    }
+    QUERY_DEPTH.with(|c| c.set(-1));
+    crate::instr::at_xact_end();
+    Ok(())
+}
+
+#[inline(never)]
+fn end_queues(is_commit: bool) -> PgResult<()> {
     let ndepths = TRANS_TABLES.with(|t| t.borrow().len());
     for d in 0..ndepths {
         free_tables_at_depth(d);
@@ -1103,8 +1121,6 @@ pub fn AfterTriggerEndXact(is_commit: bool) -> PgResult<()> {
     });
     CON_STATE.with(|c| *c.borrow_mut() = None);
     TRANS_STACK.with(|s| drop(core::mem::take(&mut *s.borrow_mut())));
-    QUERY_DEPTH.with(|c| c.set(-1));
-    crate::instr::at_xact_end();
     Ok(())
 }
 
