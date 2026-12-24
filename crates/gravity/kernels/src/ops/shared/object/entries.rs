@@ -84,6 +84,8 @@ pub const OP_RERUN_PULL: u64 = 20;
 pub const OP_INIT_EPQ: u64 = 21;
 /// D2849: `m8_subhash_exact`'s code on a hashed set's object.
 pub const OP_SUBHASH_EXACT: u64 = 22;
+/// raw.rs `RerunHold`'s code on a rerun set's object.
+pub const OP_RERUN_HOLD: u64 = 23;
 /// D3274: `m8_init_epq`'s operand: bits 0..8 the operation (`INIT_EPQ_BACK`, `INIT_EPQ_ARM`, `INIT_EPQ_END`), bits 8.. the
 /// recheck's EvalPlanQual state key (`INIT_EPQ_KEY_SHIFT`; 0: D3272's, one state for the whole execution).
 pub const INIT_EPQ_BACK: u64 = 0;

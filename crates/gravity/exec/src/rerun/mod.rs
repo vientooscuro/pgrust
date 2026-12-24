@@ -28,7 +28,7 @@ use gravity_abi::Ctx;
 use gravity_kernels::ops::shared::object::entries as abi;
 use gravity_parallel::MorselSource;
 use gravity_program::lifetime::{rerun_set_of, Lifetimes, RunLife};
-use gravity_program::protos::{Proto, ProtoKind, NONE};
+use gravity_program::protos::{Proto, ProtoKind, NONE, SUBCTE_INEXACT, SUBCTE_INNER, SUBCTE_PULLED, SUBCTE_RESCANNED, SUBCTE_SAME, SUBCTE_SEEN};
 use memledger::{ChargedVec, Kind, Owner};
 use types_error::PgResult;
 use types_nodes::plannodes::PlannedStmt;
@@ -56,6 +56,34 @@ pub(crate) fn retain_direct(program: &gravity_program::Program, p: usize, member
     // a lazy build precedes its probe (lowerv4 frame/program.rs), so the walk ends
     let waits = |q: usize| core::iter::successors(Some(q), |&x| usize::try_from(program.pipelines[x].lazy_for).ok().filter(|&r| r > x && r < program.pipelines.len())).skip(1).any(rerun);
     members.retain(|&q| !rerun(q as usize) && !waits(q as usize));
+}
+
+/// A store's parameter words: its count, then its pull's budget, rows taken and end flag (lowerv4 ops/ctescan/lower.rs).
+type StoreWords = [u64; 4];
+
+/// The store of a CTE in a set (a SubCte proto).
+#[derive(Clone, Copy)]
+struct Store {
+    /// Its first word, `None` for a CTE read from its plan's own sort or group.
+    base: Option<usize>,
+    /// The word its readers mark (`SUBCTE_SEEN`), `None` where the mark would not be PostgreSQL's (`SUBCTE_INEXACT`).
+    seen: Option<usize>,
+    pulled: bool,
+    rescanned: bool,
+    same: bool,
+    inner: bool,
+}
+
+/// The word SubCte `p`'s readers mark, `None` for an inexact one.
+fn mark_of(p: &Proto) -> Option<u16> {
+    (p.words.n != 0 && p.arg & SUBCTE_INEXACT == 0).then_some((p.arg >> SUBCTE_SEEN) as u16)
+}
+
+impl Store {
+    fn of(p: &Proto) -> Store {
+        let base = (p.words.n != 0).then_some(p.words.base as usize);
+        Store { base, seen: mark_of(p).map(usize::from), pulled: p.arg & SUBCTE_PULLED != 0, rescanned: p.arg & SUBCTE_RESCANNED != 0, same: p.arg & SUBCTE_SAME != 0, inner: p.arg & SUBCTE_INNER != 0 }
+    }
 }
 
 /// The words of a set's object, a layout fact (not a capacity): the head (magic, op), then the state's address.
@@ -95,6 +123,21 @@ struct RerunRt {
     /// `rearm_windows`) and runs none of their pulled sets, so their next pull fills the emptied spool from the fill's start
     /// (PG's ExecReScanWindowAgg).
     windows: ChargedVec<usize>,
+    /// The stores of the set's CTEs (their SubCte protos), and the members of `run` and `again` that do not fill them: what a
+    /// recheck's run over the stores as the statement left them runs.
+    stores: ChargedVec<Store>,
+    unfed: [ChargedVec<u16>; 2],
+    /// The pipelines that fill `stores`, their slots passed by such a run (`OnDemand::pass_members`).
+    passed: ChargedVec<u16>,
+    /// A recheck of the execution is in progress: each of `stores`' words as it found them, or as a run of its own filled
+    /// them (`None`: only its readers know how far). PostgreSQL's EvalPlanQualStart copies the statement's exec params, a
+    /// CTE's leader CteScan among them, and only the statement's rescan clears that leader's store.
+    held: RefCell<Option<Vec<Option<StoreWords>>>>,
+    /// Whether the statement itself ran the set, not only its rechecks.
+    evaluated: Cell<bool>,
+    /// The statement's last run left the stores unread (`raw::hold` found it so): PostgreSQL's leader CteScan still has its
+    /// plan's changed parameters pending, and every scan a recheck starts over clears the store.
+    unread: Cell<bool>,
     /// The owner: the pipeline whose code calls `m8_rerun` (the protos' `peer`; RT-2e's `Plan::rerun_owner`).
     owner: usize,
     /// The runner's frame while it runs this execution's program (`Live::frame`).
@@ -231,7 +274,7 @@ fn prepare_in<A: gravity_program::Allocator + Clone>(p: &Proto, protos: &[Proto]
     let program = cx.program;
     let ps = prunes_of(p, protos, lifetimes, cx)?;
     let ws = program.sites.iter().position(|s| matches!(s.kind, gravity_program::SiteKind::Words { .. })).unwrap_or(usize::MAX);
-    lay_owned(p, protos, lifetimes, program.pipelines.len(), cx.words, cx.nulls, cx.nparams, ps, ws, cx.owner)
+    lay_owned(p, protos, lifetimes, program.pipelines.len(), cx.words, cx.nulls, cx.nparams, ps, ws, cx.owner, &|k| program.members(k as usize).members)
 }
 
 /// M8 (RT-2e): the Rerun lives of `program` alone, one per set, laid as exec's prepare lays them (the crate rig's, as
@@ -262,7 +305,7 @@ fn bare_in<A: gravity_program::Allocator + Clone>(program: &gravity_program::Pro
 fn lay<A: gravity_program::Allocator + Clone>(p: &Proto, protos: &[Proto], lifetimes: &Lifetimes<A>, npipelines: usize, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize, prunes: Vec<RerunPrune>, words_site: usize) -> PgResult<Option<Box<dyn Live>>> {
     let mut held: ChargedVec<RerunPrune> = ChargedVec::none();
     held.with_vec(|v| *v = prunes);
-    lay_owned(p, protos, lifetimes, npipelines, words, nulls, nparams, held, words_site, None)
+    lay_owned(p, protos, lifetimes, npipelines, words, nulls, nparams, held, words_site, None, &|k| vec![k])
 }
 
 /// The set's object and state, its handle laid in its word, when `p` is its set's first proto (the others share it). What a
@@ -272,7 +315,7 @@ fn lay<A: gravity_program::Allocator + Clone>(p: &Proto, protos: &[Proto], lifet
 /// spools, D4237 windows whose pulled fill it holds), each of whose run-again members the lowering checked the set holds.
 /// `ledger`: the prepare's owner (O6) the parts are charged to, when it is `Some`.
 #[allow(clippy::too_many_arguments)]
-fn lay_owned<A: gravity_program::Allocator + Clone>(p: &Proto, protos: &[Proto], lifetimes: &Lifetimes<A>, npipelines: usize, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize, prunes: ChargedVec<RerunPrune>, words_site: usize, ledger: Option<(Owner, Kind)>) -> PgResult<Option<Box<dyn Live>>> {
+fn lay_owned<A: gravity_program::Allocator + Clone>(p: &Proto, protos: &[Proto], lifetimes: &Lifetimes<A>, npipelines: usize, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize, prunes: ChargedVec<RerunPrune>, words_site: usize, ledger: Option<(Owner, Kind)>, fills: &dyn Fn(u16) -> Vec<u16>) -> PgResult<Option<Box<dyn Live>>> {
     let (o, k) = ledger.map_or((None, Kind::Region), |(o, k)| (Some(o), k));
     let same = |q: &&Proto| q.kind == ProtoKind::Rerun && q.words.base == p.words.base;
     let mut set: ChargedVec<&Proto> = ChargedVec::new(o, k); // alloc: Exec charged o
@@ -310,7 +353,21 @@ fn lay_owned<A: gravity_program::Allocator + Clone>(p: &Proto, protos: &[Proto],
     };
     let mut inits: ChargedVec<(usize, i32)> = ChargedVec::new(o, k); // alloc: Exec charged o
     inits.with_vec(|v| v.extend(re.inits.iter().map(|&(w, first)| (w as usize, first)))); // alloc: Exec charged o
-    let rt = Box::new(RerunRt { members, run, again, filled: Cell::new(false), stale: Cell::new(false), refills: words_of(&re.refills), inits, sets: words_of(&re.subhash), ctes: words_of(&re.ctes), spools: words_of(&re.spools), windows: words_of(&re.windows), owner, frame: Cell::new(None), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes, words_site }); // alloc: Exec
+    let mut stores: ChargedVec<Store> = ChargedVec::new(o, k); // alloc: Exec charged o
+    let ctes = || protos.iter().filter(|q| q.kind == ProtoKind::SubCte && members.binary_search(&q.pipeline).is_ok());
+    stores.with_vec(|v| v.extend(ctes().map(Store::of))); // alloc: Exec charged o
+    let fed: Vec<u16> = ctes().flat_map(|q| fills(q.pipeline)).collect(); // alloc: Exec
+    let unfed = [&run, &again].map(|from| {
+        let mut left: ChargedVec<u16> = ChargedVec::new(o, k); // alloc: Exec charged o
+        if !stores.is_empty() {
+            left.with_vec(|v| v.extend(from.iter().filter(|m| !fed.contains(m)))); // alloc: Exec charged o
+        }
+        left
+    });
+    let mut passed: ChargedVec<u16> = ChargedVec::new(o, k); // alloc: Exec charged o
+    passed.with_vec(|v| v.extend(ctes().map(|q| q.pipeline))); // alloc: Exec charged o
+    passed.sort_unstable();
+    let rt = Box::new(RerunRt { members, run, again, stores, unfed, passed, held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), stale: Cell::new(false), refills: words_of(&re.refills), inits, sets: words_of(&re.subhash), ctes: words_of(&re.ctes), spools: words_of(&re.spools), windows: words_of(&re.windows), owner, frame: Cell::new(None), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes, words_site }); // alloc: Exec
     let cell = raw::object(&rt);
     words[base] = cell.as_ptr() as u64;
     nulls[base] = 0;
@@ -441,10 +498,14 @@ fn run(rt: &RerunRt, ctx: *mut Ctx) -> PgResult<()> {
     decide(rt, ctx, false)?;
     // a LAZY hashed set the set builds is re-armed, never run here (subplan/raw.rs)
     crate::ops::subplan::raw::rearm_sets(ctx, &rt.sets)?;
+    // a CTE's store read as the statement left it: neither its plan nor its copies start again
+    let held = !rt.stores.is_empty() && raw::held(rt, ctx)?;
     // setop_rec-0043: a CTE the set re-arms, likewise: its next pull runs its plan again (ops/ctescan/raw.rs), into its
     // spools emptied (their counts the owner run's) with their copies restarted (ops/material/raw.rs)
-    crate::ops::ctescan::raw::rearm_ctes(ctx, &rt.ctes)?;
-    crate::ops::material::raw::restart_spools(ctx, &rt.spools)?;
+    if !held {
+        crate::ops::ctescan::raw::rearm_ctes(ctx, &rt.ctes)?;
+        crate::ops::material::raw::restart_spools(ctx, &rt.spools)?;
+    }
     // D4237: a window whose pulled fill is a member, likewise: its spool emptied, its next pull runs the fill again
     crate::ops::window::raw::rearm_windows(ctx, &rt.windows)?;
     raw::stale_sets(ctx, &rt.refills)?;
@@ -452,7 +513,14 @@ fn run(rt: &RerunRt, ctx: *mut Ctx) -> PgResult<()> {
     // unless a param its fill reads changed since (D4120: `stale`)
     let refill = rt.stale.get();
     let first = !rt.filled.get() || refill;
-    let members = if first { &rt.run } else { &rt.again };
+    let members = match (held, first) {
+        (false, true) => &rt.run,
+        (false, false) => &rt.again,
+        (true, first) => &rt.unfed[usize::from(!first)],
+    };
+    if held && !members.is_empty() {
+        raw::pass_members(f, &rt.passed).map_err(glue::pg_error)?;
+    }
     let r = match (members.is_empty(), refill) {
         (true, _) => Ok(()),
         (false, false) => run_set(f, &rt.running, members),
@@ -461,6 +529,9 @@ fn run(rt: &RerunRt, ctx: *mut Ctx) -> PgResult<()> {
     rt.filled.set(rt.filled.get() || r.is_ok());
     rt.stale.set(refill && r.is_err());
     rt.runs.set(rt.runs.get() + 1);
+    if !held && r.is_ok() && !rt.stores.is_empty() {
+        raw::refilled(rt, ctx)?;
+    }
     r.map_err(glue::pg_error)
 }
 
@@ -661,9 +732,91 @@ mod tests {
         // a pipeline the lifetimes give the set's run but the set does not hold is a declaration the lowering never makes
         let outside = Lifetimes::new(vec![member(0, Runner::Set(0), RunLife::EveryRun), member(1, Runner::Init(6), RunLife::EveryRun)]).unwrap().with_rearms(vec![SetRearms::default()]); // alloc: Cold
         assert!(lay(&ps[0], &ps, &outside, 6, &mut words, &mut nulls, &mut n, Vec::new(), usize::MAX).is_err()); // alloc: Cold
-        let rt = Box::new(RerunRt { members: cv(&[1u16, 2, 3]), run: cv(&[3u16]), again: cv(&[3u16]), filled: Cell::new(false), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(frame(&mut r))), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }); // alloc: Cold
+        let rt = Box::new(RerunRt { members: cv(&[1u16, 2, 3]), run: cv(&[3u16]), again: cv(&[3u16]), stores: ChargedVec::none(), unfed: [cv(&[]), cv(&[])], passed: cv(&[]), held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(frame(&mut r))), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }); // alloc: Cold
         run(&rt, ctx).expect("a set with nothing to re-arm");
         assert_eq!(r.runs, [vec![3u16]], "the set runs only its own members"); // alloc: Cold
+    }
+
+    /// A frame that records the members run and those passed.
+    #[derive(Default)]
+    struct Passing {
+        runs: Vec<Vec<u16>>,
+        passed: Vec<Vec<u16>>,
+    }
+
+    impl gravity_driver::OnDemand for Passing {
+        fn run_members(&mut self, _members: &[u16]) -> gravity_driver::Result<()> {
+            panic!("a rerun set runs through rerun_members")
+        }
+
+        fn rerun_members(&mut self, members: &[u16]) -> gravity_driver::Result<()> {
+            self.runs.push(members.to_vec()); // alloc: Cold
+            Ok(())
+        }
+
+        fn pass_members(&mut self, members: &[u16]) -> gravity_driver::Result<()> {
+            self.passed.push(members.to_vec()); // alloc: Cold
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_recheck_reads_a_ctes_store_as_far_as_the_statement_did() {
+        use gravity_program::protos::{SUBCTE_INEXACT, SUBCTE_PULLED, SUBCTE_RESCANNED, SUBCTE_SAME, SUBCTE_SEEN};
+        // set 0 = a CTE's fill 1 and its reader 2 on word 0, the store's words 2..6, its mark in 6
+        let sets = [proto(1, 0, 0), proto(2, 0, 0)];
+        // one run of the statement whose readers left `left` in the mark, then `runs` of a recheck, each read to its end
+        let recheck = |arg: u64, n: u16, left: u64, times: usize| {
+            let ps = [sets[0], sets[1], Proto::new(ProtoKind::SubCte, 1).words(2, n).arg(arg | 6 << SUBCTE_SEEN)];
+            let (mut words, mut nulls, mut np) = (vec![0u64; 8], vec![1u8; 8], 0usize); // alloc: Cold
+            let l = lay(&ps[0], &ps, &plain(&sets), 6, &mut words, &mut nulls, &mut np, Vec::new(), usize::MAX).unwrap().expect("the set's live"); // alloc: Cold
+            let p = words.as_mut_ptr();
+            let mut head = vec![0u64; gravity_abi::ctx::hdr::PARAMS / 8 + 1]; // alloc: Cold
+            head[gravity_abi::ctx::hdr::PARAMS / 8] = p as u64;
+            let ctx = head.as_mut_ptr() as u64;
+            let mut r = Passing::default();
+            let f: *mut (dyn gravity_driver::OnDemand + '_) = &mut r;
+            // SAFETY: `r` outlives every use of the frame, ended below
+            l.frame(NonNull::new(unsafe { core::mem::transmute::<*mut (dyn gravity_driver::OnDemand + '_), *mut (dyn gravity_driver::OnDemand + 'static)>(f) }));
+            // SAFETY: the words above, and `ctx` naming them; the owner's zeroes, the run, the store's words after it, the mark
+            let eval = |count: u64, mark: u64| unsafe {
+                (2..6).for_each(|w| p.add(w).write(0));
+                let st = abi::m8_rerun(ctx, *p);
+                let held = p.add(2).read();
+                if held == 0 {
+                    p.add(2).write(count);
+                }
+                p.add(6).write(mark);
+                (st, held)
+            };
+            assert_eq!(eval(7, left), (0, 0));
+            let got: Vec<_> = {
+                // SAFETY: as above
+                let _hold = raw::Hold::new(unsafe { core::slice::from_raw_parts(p, 8) }, [0].into_iter());
+                (0..times).map(|_| eval(9, 3)).collect() // alloc: Cold
+            };
+            let after = eval(8, 3);
+            l.frame(None);
+            (got, after, r.runs, r.passed)
+        };
+        let (fill, read) = (vec![1u16, 2], vec![2u16]); // alloc: Cold
+        // read to its end: the statement's rows, the fill left out; the statement's next run fills again
+        let (got, after, runs, passed) = recheck(0, 4, 2, 2);
+        assert_eq!((got, after), (vec![(0, 7), (0, 7)], (0, 0))); // alloc: Cold
+        assert_eq!((runs, passed), (vec![fill.clone(), read.clone(), read, fill.clone()], vec![vec![1u16], vec![1]])); // alloc: Cold
+        // unread and evaluated: every run of the recheck fills it again, but a reader a nested loop rescans is refused
+        assert_eq!(recheck(0, 4, 0, 2).0, [(0, 0), (0, 0)]);
+        assert_eq!(recheck(0, 4, 0, 2).2, vec![fill; 4]); // alloc: Cold
+        assert_eq!(recheck(SUBCTE_RESCANNED, 4, 0, 1).0[0].0, ERROR);
+        assert!(message().contains("(EvalPlanQual's CteScan)"));
+        // begun, not PostgreSQL's marks, no store: refused at the recheck alone
+        for (arg, n, left) in [(0, 4, 1), (SUBCTE_INEXACT, 4, 2), (SUBCTE_INEXACT, 0, 2)] {
+            let (got, after, runs, _) = recheck(arg, n, left, 1);
+            assert_eq!((got[0].0, after.0, runs.len()), (ERROR, 0, 2));
+            assert!(message().contains("(EvalPlanQual's CteScan)"));
+        }
+        assert_eq!(recheck(SUBCTE_PULLED, 4, 2, 1).0, [(0, 7)]);
+        assert_eq!(recheck(SUBCTE_SAME, 4, 1, 1).0, [(0, 7)], "begun, by a reader that asks for the same rows");
     }
 
     #[test]
@@ -681,7 +834,7 @@ mod tests {
         assert!(r.runs.is_empty(), "the re-arm ahead runs no member");
         // a set with nothing to re-arm: the re-arm ahead marks the coming run, which clears the mark (a failed gate leaves it
         // for the next re-open's re-arm, which marks it again)
-        let rt = Box::new(RerunRt { members: cv(&[3u16]), run: cv(&[3u16]), again: cv(&[3u16]), filled: Cell::new(false), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(frame(&mut r))), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }); // alloc: Cold
+        let rt = Box::new(RerunRt { members: cv(&[3u16]), run: cv(&[3u16]), again: cv(&[3u16]), stores: ChargedVec::none(), unfed: [cv(&[]), cv(&[])], passed: cv(&[]), held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(frame(&mut r))), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }); // alloc: Cold
         decide(&rt, ctx, true).expect("nothing to re-arm");
         decide(&rt, ctx, true).expect("a failed gate's re-open, then the next");
         assert!(rt.armed.get() && r.runs.is_empty());
@@ -788,7 +941,7 @@ mod tests {
     }
 
     fn rt_over(run: &[u16], again: &[u16], f: Frame) -> Box<RerunRt> {
-        Box::new(RerunRt { members: cv(run), run: cv(run), again: cv(again), filled: Cell::new(false), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(f)), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }) // alloc: Cold
+        Box::new(RerunRt { members: cv(run), run: cv(run), again: cv(again), stores: ChargedVec::none(), unfed: [cv(&[]), cv(&[])], passed: cv(&[]), held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(f)), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }) // alloc: Cold
     }
 
     #[test]

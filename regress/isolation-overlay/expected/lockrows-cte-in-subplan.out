@@ -1,0 +1,870 @@
+Parsed test spec with 3 sessions
+
+starting permutation: b1 up2 b2 inl c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step inl: SELECT a.id, a.k, (WITH c AS NOT MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step inl: <... completed>
+id| k|   s
+--+--+----
+ 1| 1| 203
+ 2|12|2403
+ 3| 3| 603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 mat c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step mat: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step mat: <... completed>
+id| k|  s
+--+--+---
+ 1| 1|203
+ 2|12|403
+ 3| 3|603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 self c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step self: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(c.v + d.v) FROM c JOIN c d ON d.v = c.v) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step self: <... completed>
+id| k|   s
+--+--+----
+ 1| 1| 406
+ 2|12| 806
+ 3| 3|1206
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 nest c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step nest: SELECT a.id, a.k, (WITH c AS MATERIALIZED (WITH e AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT v + 1 AS v FROM e) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step nest: <... completed>
+id| k|  s
+--+--+---
+ 1| 1|205
+ 2|12|405
+ 3| 3|605
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 rec c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step rec: SELECT a.id, a.k, (WITH RECURSIVE r(n) AS (SELECT a.k UNION ALL SELECT n + 1 FROM r WHERE n < a.k + 3) SELECT sum(n) FROM r) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step rec: <... completed>
+id| k| s
+--+--+--
+ 1| 1|10
+ 2|12|14
+ 3| 3|18
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 outer c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step outer: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v + a.k) FROM c WHERE v > a.k) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step outer: <... completed>
+id| k|  s
+--+--+---
+ 1| 1|205
+ 2|12|427
+ 3| 3|609
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 lmat c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step lmat: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a ORDER BY a.id LIMIT 3 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lmat: <... completed>
+id| k|  s
+--+--+---
+ 1| 1|203
+ 2|12|403
+ 3| 3|603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 lself c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step lself: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(c.v + d.v) FROM c JOIN c d ON d.v = c.v) AS s FROM csp_a a ORDER BY a.id LIMIT 3 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lself: <... completed>
+id| k|   s
+--+--+----
+ 1| 1| 406
+ 2|12| 806
+ 3| 3|1206
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 lrec c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step lrec: SELECT a.id, a.k, (WITH RECURSIVE r(n) AS (SELECT a.k UNION ALL SELECT n + 1 FROM r WHERE n < a.k + 3) SELECT sum(n) FROM r) AS s FROM csp_a a ORDER BY a.id LIMIT 3 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lrec: <... completed>
+id| k| s
+--+--+--
+ 1| 1|10
+ 2|12|14
+ 3| 3|18
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 fmat c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step fmat: SELECT a.id, a.k FROM csp_a a WHERE (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) < 1000 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step fmat: <... completed>
+id| k
+--+--
+ 1| 1
+ 2|12
+ 3| 3
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 frec c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step frec: SELECT a.id, a.k FROM csp_a a WHERE (WITH RECURSIVE r(n) AS (SELECT a.k UNION ALL SELECT n + 1 FROM r WHERE n < a.k + 3) SELECT sum(n) FROM r) < 40 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step frec: <... completed>
+id| k
+--+--
+ 1| 1
+ 2|12
+ 3| 3
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 flmat c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step flmat: SELECT a.id, a.k FROM csp_a a WHERE (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) < 1000 ORDER BY a.id LIMIT 3 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step flmat: <... completed>
+id| k
+--+--
+ 1| 1
+ 2|12
+ 3| 3
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 join c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step join: SELECT a.id, o.id, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a JOIN csp_o o ON o.id = a.id FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step join: <... completed>
+id|id|  s
+--+--+---
+ 1| 1|203
+ 2| 2|403
+ 3| 3|603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 umat c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step umat: UPDATE csp_a a SET s = (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) RETURNING id, k, s; <waiting ...>
+step c1: COMMIT;
+step umat: <... completed>
+id| k|  s
+--+--+---
+ 1| 1|203
+ 2|12|403
+ 3| 3|603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|  s
+--+--+---
+ 1| 1|203
+ 2|12|403
+ 3| 3|603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 urec c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step urec: UPDATE csp_a a SET s = (WITH RECURSIVE r(n) AS (SELECT a.k UNION ALL SELECT n + 1 FROM r WHERE n < a.k + 3) SELECT sum(n) FROM r) RETURNING id, k, s; <waiting ...>
+step c1: COMMIT;
+step urec: <... completed>
+id| k| s
+--+--+--
+ 1| 1|10
+ 2|12|14
+ 3| 3|18
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k| s
+--+--+--
+ 1| 1|10
+ 2|12|14
+ 3| 3|18
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 uret c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step uret: UPDATE csp_a a SET s = 5 RETURNING id, k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS r; <waiting ...>
+step c1: COMMIT;
+step uret: <... completed>
+id| k|   r
+--+--+----
+ 1| 1| 203
+ 2|12|2403
+ 3| 3| 603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|5
+ 2|12|5
+ 3| 3|5
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 uboth c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step uboth: UPDATE csp_a a SET s = (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) RETURNING id, k, s, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS r; <waiting ...>
+step c1: COMMIT;
+step uboth: <... completed>
+id| k|  s|   r
+--+--+---+----
+ 1| 1|203| 203
+ 2|12|403|2403
+ 3| 3|603| 603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|  s
+--+--+---
+ 1| 1|203
+ 2|12|403
+ 3| 3|603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 mset c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step mset: MERGE INTO csp_a a USING csp_o o ON o.id = a.id WHEN MATCHED AND (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) > 1000 THEN UPDATE SET s = -(WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) WHEN MATCHED THEN UPDATE SET s = (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) RETURNING a.id, a.k, a.s; <waiting ...>
+step c1: COMMIT;
+step mset: <... completed>
+id| k|    s
+--+--+-----
+ 1| 1|  203
+ 2|12|-2403
+ 3| 3|  603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|    s
+--+--+-----
+ 1| 1|  203
+ 2|12|-2403
+ 3| 3|  603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 dmat c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step dmat: DELETE FROM csp_a a WHERE (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) < 1000 RETURNING id, k; <waiting ...>
+step c1: COMMIT;
+step dmat: <... completed>
+id| k
+--+--
+ 1| 1
+ 2|12
+ 3| 3
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id|k|s
+--+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 dlist c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step dlist: DELETE FROM csp_a a RETURNING id, k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s; <waiting ...>
+step c1: COMMIT;
+step dlist: <... completed>
+id| k|   s
+--+--+----
+ 1| 1| 203
+ 2|12|2403
+ 3| 3| 603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id|k|s
+--+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 cur c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step cur: DECLARE cu CURSOR FOR SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; FETCH 2 FROM cu; FETCH ALL FROM cu; <waiting ...>
+step c1: COMMIT;
+step cur: <... completed>
+id| k|  s
+--+--+---
+ 1| 1|203
+ 2|12|403
+(2 rows)
+
+id|k|  s
+--+-+---
+ 3|3|603
+(1 row)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up1 up3 b2 mat c1 c2
+step b1: BEGIN;
+step up1: UPDATE csp_a SET k = k + 10 WHERE id = 1;
+step up3: UPDATE csp_a SET k = k + 10 WHERE id = 3;
+step b2: BEGIN;
+step mat: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step mat: <... completed>
+id| k|  s
+--+--+---
+ 1|11|203
+ 2| 2|403
+ 3|13|603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up1 up3 b2 lmat c1 c2
+step b1: BEGIN;
+step up1: UPDATE csp_a SET k = k + 10 WHERE id = 1;
+step up3: UPDATE csp_a SET k = k + 10 WHERE id = 3;
+step b2: BEGIN;
+step lmat: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a ORDER BY a.id LIMIT 3 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lmat: <... completed>
+id| k|  s
+--+--+---
+ 1|11|203
+ 2| 2|403
+ 3|13|603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up1 up3 b2 umat c1 look2 c2
+step b1: BEGIN;
+step up1: UPDATE csp_a SET k = k + 10 WHERE id = 1;
+step up3: UPDATE csp_a SET k = k + 10 WHERE id = 3;
+step b2: BEGIN;
+step umat: UPDATE csp_a a SET s = (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) RETURNING id, k, s; <waiting ...>
+step c1: COMMIT;
+step umat: <... completed>
+id| k|  s
+--+--+---
+ 1|11|203
+ 2| 2|403
+ 3|13|603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|  s
+--+--+---
+ 1|11|203
+ 2| 2|403
+ 3|13|603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 same2 b2 mat c1 c2
+step b1: BEGIN;
+step same2: UPDATE csp_a SET s = 1 WHERE id = 2;
+step b2: BEGIN;
+step mat: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step mat: <... completed>
+id|k|  s
+--+-+---
+ 1|1|203
+ 2|2|403
+ 3|3|603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up1 up3 b2 late c1 c2
+step b1: BEGIN;
+step up1: UPDATE csp_a SET k = k + 10 WHERE id = 1;
+step up3: UPDATE csp_a SET k = k + 10 WHERE id = 3;
+step b2: BEGIN;
+step late: SELECT a.id, a.k, CASE WHEN a.k > 10 THEN (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) END AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step late: <... completed>
+id| k|   s
+--+--+----
+ 1|11|2203
+ 2| 2|    
+ 3|13|2203
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 gone2 b2 mat c1 c2
+step b1: BEGIN;
+step gone2: DELETE FROM csp_a WHERE id = 2;
+step b2: BEGIN;
+step mat: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step mat: <... completed>
+id|k|  s
+--+-+---
+ 1|1|203
+ 3|3|603
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 sp2 div c1 back2 mat c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step sp2: SAVEPOINT s;
+step div: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s, 100 / (a.k - 12) AS d FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step div: <... completed>
+ERROR:  division by zero
+step back2: ROLLBACK TO s;
+step mat: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE;
+id| k|   s
+--+--+----
+ 1| 1| 203
+ 3| 3| 603
+ 2|12|2403
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b3 upz b2 fn c1 c3 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b3: BEGIN;
+step upz: UPDATE csp_z SET k = 5 WHERE id = 1;
+step b2: BEGIN;
+step fn: SELECT a.id, a.k, CASE WHEN a.k > 10 THEN csp_f(1) END AS f, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step c3: COMMIT;
+step fn: <... completed>
+id| k|  f|  s
+--+--+---+---
+ 1| 1|   |203
+ 2|12|803|403
+ 3| 3|   |603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 ser2 mat c1 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step ser2: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step mat: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step mat: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 gated c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step gated: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c WHERE a.k > 10) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step gated: <... completed>
+id| k|   s
+--+--+----
+ 1| 1|    
+ 2|12|2403
+ 3| 3|    
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 ungated c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step ungated: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c WHERE a.k < 10) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step ungated: <... completed>
+id| k|  s
+--+--+---
+ 1| 1|203
+ 2|12|   
+ 3| 3|603
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 inner2 c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step inner2: SELECT a.id, a.k, (SELECT count(*) FROM csp_e e WHERE e.g = a.k AND (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = e.k) SELECT sum(v) FROM c) = 203) AS n FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step inner2: <... completed>
+id| k|n
+--+--+-
+ 1| 1|0
+ 2|12|2
+ 3| 3|1
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|s
+--+--+-
+ 1| 1|0
+ 2|12|0
+ 3| 3|0
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 ugated c1 look2 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step ugated: UPDATE csp_a a SET s = (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c WHERE a.k > 10) RETURNING id, k, s; <waiting ...>
+step c1: COMMIT;
+step ugated: <... completed>
+id| k|   s
+--+--+----
+ 1| 1|    
+ 2|12|2403
+ 3| 3|    
+(3 rows)
+
+step look2: SELECT * FROM csp_a ORDER BY id;
+id| k|   s
+--+--+----
+ 1| 1|    
+ 2|12|2403
+ 3| 3|    
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up1 up3 b2 gated c1 c2
+step b1: BEGIN;
+step up1: UPDATE csp_a SET k = k + 10 WHERE id = 1;
+step up3: UPDATE csp_a SET k = k + 10 WHERE id = 3;
+step b2: BEGIN;
+step gated: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c WHERE a.k > 10) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step gated: <... completed>
+id| k|   s
+--+--+----
+ 1|11|2203
+ 2| 2|    
+ 3|13|2603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: hash b1 up2 b2 mat c1 c2
+step hash: SET enable_hashjoin = on; SET enable_nestloop = off;
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step mat: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step mat: <... completed>
+id| k|  s
+--+--+---
+ 1| 1|203
+ 2|12|403
+ 3| 3|603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 self c1 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step self: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(c.v + d.v) FROM c JOIN c d ON d.v = c.v) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step self: <... completed>
+id| k|   s
+--+--+----
+ 1| 1| 406
+ 2|12| 806
+ 3| 3|1206
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 lself c1 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step lself: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(c.v + d.v) FROM c JOIN c d ON d.v = c.v) AS s FROM csp_a a ORDER BY a.id LIMIT 3 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lself: <... completed>
+id| k|   s
+--+--+----
+ 1| 1| 406
+ 2|12| 806
+ 3| 3|1206
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 inner2 c1 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step inner2: SELECT a.id, a.k, (SELECT count(*) FROM csp_e e WHERE e.g = a.k AND (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = e.k) SELECT sum(v) FROM c) = 203) AS n FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step inner2: <... completed>
+id| k|n
+--+--+-
+ 1| 1|0
+ 2|12|2
+ 3| 3|1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: merge b1 up2 b2 mat c1 c2
+step merge: SET enable_hashjoin = off; SET enable_mergejoin = on;
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step mat: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step mat: <... completed>
+id| k|  s
+--+--+---
+ 1| 1|203
+ 2|12|403
+ 3| 3|603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 up2 b2 gated c1 c2
+step b1: BEGIN;
+step up2: UPDATE csp_a SET k = k + 10 WHERE id = 2;
+step b2: BEGIN;
+step gated: SELECT a.id, a.k, (WITH c AS MATERIALIZED (SELECT v FROM csp_b b WHERE b.k = a.k) SELECT sum(v) FROM c WHERE a.k > 10) AS s FROM csp_a a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step gated: <... completed>
+id| k|   s
+--+--+----
+ 1| 1|    
+ 2|12|2403
+ 3| 3|    
+(3 rows)
+
+step c2: COMMIT;

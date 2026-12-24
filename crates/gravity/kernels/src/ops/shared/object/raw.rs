@@ -5,7 +5,7 @@
 use gravity_abi::status::ERROR;
 use gravity_abi::Ctx;
 
-use super::entries::{ARRAY_MAGIC, CTE_MAGIC, INIT_MAGIC, MEMO_MAGIC, OP_ARRAY_BEGIN, OP_ARRAY_END, OP_ARRAY_PUSH, OP_CTE_PULL, OP_INIT_COPY, OP_INIT_EPQ, OP_INIT_RUN, OP_MEMO_DONE, OP_MEMO_MISS, OP_MEMO_STORE, OP_RERUN, OP_RERUN_PULL, OP_RERUN_REARM, OP_SPOOL_COPY, OP_SPOOL_GROW, OP_SUBHASH_EXACT, OP_SUBHASH_INSERT, OP_SUBHASH_PROBE, OP_SUBHASH_RESET, OP_SUBHASH_RUN, OP_SUBHASH_SEAL, OP_SUB_COPY, RAISE_CARDINALITY, RERUN_MAGIC, SPOOL_MAGIC, SUBHASH_MAGIC};
+use super::entries::{ARRAY_MAGIC, CTE_MAGIC, INIT_MAGIC, MEMO_MAGIC, OP_ARRAY_BEGIN, OP_ARRAY_END, OP_ARRAY_PUSH, OP_CTE_PULL, OP_INIT_COPY, OP_INIT_EPQ, OP_INIT_RUN, OP_MEMO_DONE, OP_MEMO_MISS, OP_MEMO_STORE, OP_RERUN, OP_RERUN_HOLD, OP_RERUN_PULL, OP_RERUN_REARM, OP_SPOOL_COPY, OP_SPOOL_GROW, OP_SUBHASH_EXACT, OP_SUBHASH_INSERT, OP_SUBHASH_PROBE, OP_SUBHASH_RESET, OP_SUBHASH_RUN, OP_SUBHASH_SEAL, OP_SUB_COPY, RAISE_CARDINALITY, RERUN_MAGIC, SPOOL_MAGIC, SUBHASH_MAGIC};
 use crate::contract::Host;
 
 /// The first field of every subquery runtime object a handle word points at.
@@ -243,6 +243,21 @@ impl Host for RerunPull {
     /// caller's context, bound for the call.
     unsafe fn run(ctx: *mut Ctx, (h, budget, first): (u64, u64, u64)) -> u64 {
         call(ctx, h, RERUN_MAGIC, OP_RERUN_PULL, budget, first, "m8_rerun_pull") as u64
+    }
+}
+
+/// `m8_rerun_hold`: the recheck the statement's own code runs (a row lock's or write's redo) begins (`on` 1) or ends (0)
+/// around a SubPlan evaluated again through its rerun set `h`: its CTEs' stores keep the rows the statement put in them.
+/// 0, else a status below zero with the error stashed.
+pub struct RerunHold;
+
+impl Host for RerunHold {
+    type Args = (u64, u64);
+    /// # Safety
+    /// As `RerunRearm`'s: `h` is a rerun set's handle word or a stale one, which its magic refuses by name; `ctx` is the
+    /// caller's context, bound for the call.
+    unsafe fn run(ctx: *mut Ctx, (h, on): (u64, u64)) -> u64 {
+        call(ctx, h, RERUN_MAGIC, OP_RERUN_HOLD, on, 0, "m8_rerun_hold") as u64
     }
 }
 

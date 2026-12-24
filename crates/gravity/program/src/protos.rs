@@ -181,6 +181,12 @@ kinds! {
     /// nest.prune (D2013): a nest inner union's run-time pruning object (exec ops/append/prune.rs `NestPrune`) in handle
     /// word `words.base`, decided at the union's first read after each re-open (`m8_prune`); `arg` = src.prune's arg.
     NestPrune = 8, "nest.prune";
+    /// nest.subplan.cte: the store of a CTE inside a correlated SubPlan, filled by pipeline `pipeline` at every run of its
+    /// rerun set, its four words from `words.base` (the count, then the pull's; none: the CTE has no store of its own).
+    /// `arg`: `SUBCTE_*` and, from `SUBCTE_SEEN`, the word its readers leave their way through the store in (0 unread, 1
+    /// begun, 2 and 3 read to the end), by which an EvalPlanQual recheck reads it as the statement left it (exec
+    /// rerun/raw.rs `held`).
+    SubCte = 8, "nest.subplan.cte";
     /// setop.recursive: the generation loop over the work table in slot `slot`.
     Generation = 9, "setop.recursive";
     /// setop.setop / setop.count: the INTERSECT / EXCEPT count table in slot `slot`.
@@ -549,6 +555,19 @@ pub fn literals_mark(coded: impl IntoIterator<Item = (usize, usize)>) -> u16 {
 }
 
 pub const NONE: u16 = u16::MAX;
+/// SubCte: PostgreSQL's readers may have left the store unread where these read it, or the other way: no recheck reads it.
+pub const SUBCTE_INEXACT: u64 = 1;
+/// SubCte: the readers pull the store's rows, none is there when a run of the set returns.
+pub const SUBCTE_PULLED: u64 = 2;
+/// SubCte: one evaluation may read the store several times over (a nested loop's inner side).
+pub const SUBCTE_RESCANNED: u64 = 4;
+/// SubCte: its one reader stops at the same row whatever the values, so a recheck of a store read in part asks no further.
+pub const SUBCTE_SAME: u64 = 8;
+/// SubCte: only other CTEs' plans in the set read it: a recheck runs those again or does not read this one.
+pub const SUBCTE_INNER: u64 = 16;
+/// SubCte: the first bit of the word its readers mark.
+pub const SUBCTE_SEEN: u32 = 16;
+
 pub const NO_SLOT: u8 = u8::MAX;
 
 /// One protocol a program declares on one pipeline; the field meanings per kind are `ProtoKind`'s.

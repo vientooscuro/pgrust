@@ -67,7 +67,7 @@ use gravity_decompose::{Op, Source};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{Block, HostFlags, IntBinOp, IntCond, Type, Value};
 use gravity_kernels::ops::shared::object::entries as m8;
-use gravity_program::protos::{Proto, ProtoKind};
+use gravity_program::protos::{Proto, ProtoKind, SUBCTE_INEXACT, SUBCTE_PULLED, SUBCTE_SEEN};
 use gravity_program::{Parallel, Pipeline, Reason as Why};
 use mcx::{CollectIn, GrowIn, PgBox, PgVec};
 use types_nodes::list::NodeList;
@@ -768,6 +768,12 @@ fn eager_resets(px: &mut Px<'_, '_>, k: usize, x: u16, node: i32) {
             bug(node, "a CTE's eager store words declared after its rerun set's owner captured its run, or in another role (D1385)");
         }
     }
+    if crate::rerun::sets::held(px.gx, set) {
+        let seen = px.proto_words(1);
+        let marks = crate::ops::ctescan::marks::of(px.gx, set, k);
+        let pulled = if px.protos.iter().any(|p| p.kind == ProtoKind::Cte && p.pipeline as usize == k) { SUBCTE_PULLED } else { 0 };
+        px.declare_proto(Proto::new(ProtoKind::SubCte, k as u16).words(x - 1, 4).arg(marks | pulled | u64::from(seen) << SUBCTE_SEEN));
+    }
 }
 
 impl<'g> EndMech for CteEnd<'g> {
@@ -827,6 +833,9 @@ struct CteRows<'g> {
     node: i32,
     /// D1385's eager form: the set ran the CTE whole before this reader; past the stored rows is the end (no pull).
     eager: bool,
+    /// The word this reader marks for a recheck (exec rerun/raw.rs `held`): begun at its first window, ended where
+    /// PostgreSQL's reads `eof_cte`.
+    mark: Option<u16>,
     /// D3256: a reader of a store filled whole and sealed (D3040 `CTE_FILL_PARALLEL`, an owned spool) whose rows no order
     /// changes (`claimable`) reads it by record claims (`nest.spool.chunks`, as gsets_spool.rs's reader): the fill's site,
     /// nominal; `None` reads the store in one stream on the leader.
@@ -1029,7 +1038,11 @@ fn make_source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 
         fires::fire("cte.claims"); // the road's own name, apart from cte.batch's in this file
     }
     let rows = gx.pipelines()[q].desc.predicted_rows;
-    mcx::pg_box_dyn!(px.mcx(), CteRows { rec, keep, h, x, pull, bound, cursor, win: Once::new(false), node: p.node_id, eager: rerun_member(gx, q) || filled, chunks, rows } => dyn SourceMech + 'g)
+    let mark = px.protos.iter().find(|p| p.kind == ProtoKind::SubCte && p.pipeline as usize == q && p.arg & SUBCTE_INEXACT == 0).map(|p| (p.arg >> SUBCTE_SEEN) as u16);
+    if mark.is_some() && chunks.is_some() {
+        bug(p.node_id, "a CTE a recheck reads as it was left, read by claims");
+    }
+    mcx::pg_box_dyn!(px.mcx(), CteRows { mark, rec, keep, h, x, pull, bound, cursor, win: Once::new(false), node: p.node_id, eager: rerun_member(gx, q) || filled, chunks, rows } => dyn SourceMech + 'g)
 }
 
 impl<'g> CteRows<'g> {
@@ -1065,11 +1078,20 @@ impl<'g> CteRows<'g> {
         b.select(over, rem, v)
     }
 
+    /// This reader's way through the store, `how` (1 begun, 2 ended), added to its mark.
+    fn seen(&self, b: &mut FunctionBuilder<'_>, env: &Env, how: i64) {
+        let Some(w) = self.mark else { return };
+        let (old, how) = (word(b, env, w), b.iconst(Type::I64, how));
+        let new = b.int_bin(IntBinOp::Or, old, how);
+        set_word(b, env, w, new);
+    }
+
     /// The window of stored rows from the read pointer `cur` (`l_win`'s parameter: the stored count), at most WINDOW rows.
-    fn window(&self, b: &mut FunctionBuilder<'_>, l_win: Block, cur: Value) -> Win {
+    fn window(&self, b: &mut FunctionBuilder<'_>, env: &Env, l_win: Block, cur: Value) -> Win {
         b.switch_to(l_win);
         let total = b.block_params(l_win)[0];
         self.win.set(true);
+        self.seen(b, env, 1);
         let w = b.iconst(Type::I64, WINDOW);
         let far = b.int_bin(IntBinOp::Add, cur, w);
         let past = b.icmp(IntCond::Sgt, far, total);
@@ -1110,12 +1132,21 @@ impl<'g> SourceMech for CteRows<'g> {
         b.cond_br(more, (l_win, &[n]), (l_past, &[]));
         b.switch_to(l_past);
         if self.eager {
+            self.seen(b, env, 2);
             b.br(l_eof, &[env.zero]);
-            return self.window(b, l_win, cur);
+            return self.window(b, env, l_win, cur);
         }
         let done = word(b, env, self.x + W_DONE);
         let (ended, l_pull) = (b.icmp(IntCond::Ne, done, env.zero), b.create_block(&[]));
-        b.cond_br(ended, (l_eof, &[env.zero]), (l_pull, &[]));
+        if self.mark.is_some() {
+            let l_ended = b.create_block(&[]);
+            b.cond_br(ended, (l_ended, &[]), (l_pull, &[]));
+            b.switch_to(l_ended);
+            self.seen(b, env, 2);
+            b.br(l_eof, &[env.zero]);
+        } else {
+            b.cond_br(ended, (l_eof, &[env.zero]), (l_pull, &[]));
+        }
         b.switch_to(l_pull);
         let budget = self.budget(b, env, n, cur);
         set_word(b, env, self.x + W_BUDGET, budget);
@@ -1143,6 +1174,7 @@ impl<'g> SourceMech for CteRows<'g> {
         b.cond_br(more, (l_win, &[n2]), (l_none, &[]));
         // HELD with no row stored before the error: a second pull answers the held error now (straight-line, no loop)
         b.switch_to(l_none);
+        self.seen(b, env, 2);
         let h = b.iconst(Type::I64, HELD);
         let (held, l_again) = (b.icmp(IntCond::Eq, r, h), b.create_block(&[]));
         b.mark_cold(l_again);
@@ -1151,7 +1183,7 @@ impl<'g> SourceMech for CteRows<'g> {
         let r2 = b.call_host(f, &[env.ctx, hv, budget], Some(Type::I64)).expect("m8_cte_pull returns its status");
         let bad2 = b.icmp(IntCond::Slt, r2, env.zero);
         b.cond_br(bad2, (l_bad, &[]), (l_eof, &[env.zero]));
-        self.window(b, l_win, cur)
+        self.window(b, env, l_win, cur)
     }
 
     /// Stored row `j` (by reference: the store's copy, alive to the statement's end); D2633: a narrowed store's cells at

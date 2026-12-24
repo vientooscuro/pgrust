@@ -87,6 +87,20 @@ fn fresh_spools(program: &Program) -> Vec<&gravity_program::protos::Proto> {
     protos().filter(|p| p.kind == ProtoKind::Spool && p.slot == NO_SLOT && rerun(p.peer) && !owned(p.peer)).collect() // alloc: Cold
 }
 
+/// The SubCte protos of `program`: the stores of its correlated SubPlans' CTEs.
+fn sub_ctes(program: &Program) -> impl Iterator<Item = &gravity_program::protos::Proto> {
+    program.v4.iter().flat_map(|d| d.protos.iter()).filter(|p| p.kind == gravity_program::protos::ProtoKind::SubCte)
+}
+
+/// The hold of a recheck whose program has a correlated SubPlan reading a CTE of its own; the recheck then runs over its
+/// own copy of the words, which that SubPlan's owner zeroes.
+fn hold_ctes(program: &Program, params: &[u64]) -> Option<super::raw::Hold> {
+    use gravity_program::protos::ProtoKind;
+    sub_ctes(program).next()?;
+    let sets = program.v4.iter().flat_map(|d| d.protos.iter()).filter(|p| p.kind == ProtoKind::Rerun);
+    Some(super::raw::Hold::new(params, sets.map(|p| p.words.base as usize)))
+}
+
 /// EvalPlanQual on the newest version at `pos` (docs/gravity/exec.md): same snapshot, second node, `site` substituted, the others held fixed.
 /// `positions`: the sites' positions the failing node settled (`Node::positions`), copied before it was released.
 /// `limit`: the stopped node's counts of the LIMIT / OFFSET above its lock (`Exec::limit_count`), which take the row; the
@@ -210,7 +224,9 @@ fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &m
     let memos: Vec<&gravity_program::protos::Proto> = program.v4.iter().flat_map(|d| d.protos.iter()).filter(|p| p.kind == gravity_program::protos::ProtoKind::Cache).collect(); // alloc: Cold
     // and a merge join's pulled inner (a Markable proto) an ended one: the rerun has run it whole (ops/mergejoin/proto.rs)
     let pulls: Vec<&gravity_program::protos::Proto> = program.v4.iter().flat_map(|d| d.protos.iter()).filter(|p| p.kind == gravity_program::protos::ProtoKind::Markable).collect(); // alloc: Cold
-    let copied = own_words(program) || !fresh.is_empty() || !memos.is_empty() || !pulls.is_empty();
+    // the stores of a correlated SubPlan's CTEs, read as the statement left them (raw.rs `held`)
+    let ctes_held = hold_ctes(program, binding.parts.params);
+    let copied = own_words(program) || ctes_held.is_some() || !fresh.is_empty() || !memos.is_empty() || !pulls.is_empty();
     let (mut words, mut nulls) = if copied { (binding.parts.params.to_vec(), binding.parts.param_nulls.to_vec()) } else { (Vec::new(), Vec::new()) }; // alloc: Cold
     // the recheck's own spools, alive until it returns (the copy covers every word they name)
     let need = fresh.iter().chain(memos.iter()).chain(pulls.iter()).map(|p| p.words.base as usize + p.words.n as usize).max().unwrap_or(0);
@@ -253,6 +269,10 @@ fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &m
         kept.for_each(|p| raw::put_back(binding.parts.params, &words, p.words.base as usize, p.words.n as usize));
     }
     let r = r.map_err(crate::glue::pg_error)?;
+    if ctes_held.is_some() {
+        let at = sub_ctes(program).filter(|p| p.words.n != 0).flat_map(|p| (p.words.base..p.words.base + 4).chain(super::mark_of(p)));
+        super::raw::keep_words(binding.parts.params.as_ptr(), &words, at.map(usize::from));
+    }
     // the surviving row at the LIMIT / OFFSET above its lock: skipped by the OFFSET, or counted
     if matches!(r, (Recheck::Pass, _)) && limit.is_some_and(|l| !l.takes()) {
         return Ok(0);

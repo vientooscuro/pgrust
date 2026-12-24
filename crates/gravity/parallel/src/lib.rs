@@ -943,6 +943,13 @@ impl<D: AsDerive + ?Sized> gravity_driver::OnDemand for Leader<'_, '_, D> {
         self.members(members, true, true)
     }
 
+    fn pass_members(&mut self, members: &[u16]) -> Result<()> {
+        // SAFETY: as `pull_members`: `run_body` owns the entry and execution for its whole run; this thread only.
+        let (e, x, _) = unsafe { self.at() };
+        let (entry, exec) = unsafe { (&mut *e, &mut *x) };
+        entry.pass_rerun(exec, members)
+    }
+
     /// D1035 step 2 (V4R-444): an eager Init's reader starts: when it runs as a section (width >= 2), the members run ahead
     /// by `run_arm` at their widths (the Init's own pipeline, the last, width 1: its end folds into the cell), then true.
     fn prerun_members(&mut self, reader: usize, members: &[u16]) -> Result<bool> {

@@ -502,3 +502,4 @@ test: not-null-unnest
 test: stop-inside-row
 test: merge-joined-source-recheck
 test: write-cte-runner-recheck
+test: lockrows-cte-in-subplan

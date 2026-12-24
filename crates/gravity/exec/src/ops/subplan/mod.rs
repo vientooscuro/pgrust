@@ -17,6 +17,19 @@ pub(crate) mod lazy;
 pub(crate) mod multi;
 pub(crate) mod raw;
 
+/// nest.subplan.cte names the store words a recheck holds (exec rerun/mod.rs `RerunRt::stores`, epq.rs): nothing to lay.
+pub struct SubCte;
+
+impl Protocol for SubCte {
+    fn kind(&self) -> ProtoKind {
+        ProtoKind::SubCte
+    }
+
+    fn prepare(&self, _p: &Proto, _cx: &mut Prepare<'_>) -> PgResult<Option<Box<dyn Live>>> {
+        Ok(None)
+    }
+}
+
 /// epq.copy_refused has a recheck refused (exec rerun/epq.rs `recheck_on`); nothing to lay.
 pub struct CopyRefused;
 

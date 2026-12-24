@@ -133,4 +133,10 @@ id| q
 
 starting permutation: cte
 step cte: SELECT o.id, (WITH x AS MATERIALIZED (SELECT i.q FROM rps_i i WHERE i.oid = o.id) SELECT sum(q) FROM x) AS s FROM rps_o o ORDER BY o.id LIMIT 3 FOR UPDATE;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a LIMIT / OFFSET above LockRows over a join (the runner's EPQ, L0-h) (node 1))
+id|  s
+--+---
+ 1|120
+ 2| 85
+ 3| 90
+(3 rows)
+

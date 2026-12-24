@@ -832,6 +832,12 @@ impl Node {
         Ok(())
     }
 
+    /// Never-run rerun member `m`'s slot opened empty, as run: what its readers read is not in the slot (a CTE's store).
+    pub(crate) fn pass_rerun(&mut self, m: usize, share: Share, images: u32) -> Result<()> {
+        let Some(slot) = self.program.pipelines[m].produces() else { return Ok(()) };
+        self.open_slot(slot, m, self.share_left(slot, m, share, images), images, 1)
+    }
+
     /// D3515: rerun member slot `slot` kept for the statement (`defer_rerun` keeps those of the members the runner steps
     /// past), from the set's first run on: `free_after` leaves it and `reset_in_place` resets it at every run.
     pub(crate) fn keep_member(&mut self, slot: u8) {

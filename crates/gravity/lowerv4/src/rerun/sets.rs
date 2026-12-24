@@ -47,7 +47,7 @@ use gravity_decompose::{Op, PipelineNode, Source};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{HostFlags, IntCond, Type, Value};
 use gravity_kernels::ops::shared::object::entries as m8;
-use gravity_kernels::ops::shared::object::raw::{RerunPull, RerunRearm};
+use gravity_kernels::ops::shared::object::raw::{RerunHold, RerunPull, RerunRearm};
 use gravity_program::protos::{Proto, ProtoKind, SUBHASH_LAZY};
 use mcx::{CollectIn, PgVec};
 use types_nodes::jointype::JoinType;
@@ -88,6 +88,38 @@ pub(crate) fn declare(px: &mut Px<'_, '_>, k: usize, node_id: i32, plan_id: i32)
     Some(Rerun::declare(px, k, set))
 }
 
+/// `m8_rerun_hold(ctx, h, on)`: a recheck in the statement's own code runs a SubPlan again through set `h`.
+pub(crate) fn hold(b: &mut FunctionBuilder<'_>, env: &Env, h: u16, on: bool) {
+    let hv = b.load(Type::I64, env.params, h as i32 * 8);
+    let addr = gravity_kernels::contract::entry2::<RerunHold> as *const () as usize;
+    let f = b.declare_host_once("m8_rerun_hold", &[Type::Ptr, Type::I64, Type::I64], Some(Type::I64), addr, HostFlags { touches_memory: true, may_error: true, ..HostFlags::default() });
+    let on = b.iconst(Type::I64, i64::from(on));
+    let st = b.call_host(f, &[env.ctx, hv, on], Some(Type::I64)).unwrap_or(env.zero);
+    raised(b, env, st);
+}
+
+/// Leaves by the host's error when `st` is below zero.
+fn raised(b: &mut FunctionBuilder<'_>, env: &Env, st: Value) {
+    let bad = b.icmp(IntCond::Slt, st, env.zero);
+    let (l_bad, l_ok) = (b.create_block(&[]), b.create_block(&[]));
+    b.mark_cold(l_bad);
+    b.cond_br(bad, (l_bad, &[]), (l_ok, &[]));
+    b.switch_to(l_bad);
+    let e = b.iconst(Type::I64, raise::bit(raise::HOST) as i64);
+    b.br(env.l_raise, &[e]);
+    b.switch_to(l_ok);
+}
+
+/// The handle words of the rerun sets that fill a CTE's store, those of the pipelines before the caller's: a recheck holds
+/// them all (`Eval::holds_ctes`), a SubPlan's plan evaluating others.
+pub(crate) fn cte_handles<'g>(px: &Px<'g, '_>) -> PgVec<'g, u16> {
+    let fills = |q: u16| px.protos.iter().any(|p| p.kind == ProtoKind::SubCte && p.pipeline == q);
+    let mut out: PgVec<'g, u16> = px.protos.iter().filter(|p| p.kind == ProtoKind::Rerun && fills(p.pipeline)).map(|p| p.words.base).collect_in(px.mcx());
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 impl Rerun {
     /// `declare` of graph.reruns entry `set` itself: the key `(node, plan)` is not unique where decompose maps a SubPlan
     /// once per reference (`sub_set_index`: a grouping-sets emit's copies, rr-0069), so a SubPlan's owner declares the copy
@@ -100,6 +132,13 @@ impl Rerun {
             return Rerun { set, h, resets: px.lifetimes.owner_run(set as u16), runs: true };
         }
         let members: PgVec<'_, usize> = gx.graph.reruns[set].pipelines.iter().map(|&q| q as usize).collect_in(px.mcx());
+        // a CTE read straight from its plan's own sort or group (decompose `sort::spool`) keeps no store a recheck can hold
+        let stored = |px: &Px<'_, '_>, k: u16| px.protos.iter().any(|p| matches!(p.kind, ProtoKind::Spool) && p.peer == k);
+        for i in gx.graph.init_plans.iter().filter(|i| matches!(i.link, SubLink::Cte) && members.contains(&(i.pipeline as usize))) {
+            if !stored(px, i.pipeline) && held(gx, set) {
+                px.declare_proto(Proto::new(ProtoKind::SubCte, i.pipeline).arg(crate::ops::ctescan::marks::of(gx, set, i.pipeline as usize) | gravity_program::protos::SUBCTE_INEXACT));
+            }
+        }
         let ps = &gx.graph.pipelines;
         // by life, not slot number: a slot an earlier pipeline's life left (an InitPlan's aggregate inside the inner) may be
         // refilled by a member, and that pipeline's read is of its own life
@@ -759,8 +798,37 @@ pub(crate) fn set_owner(gx: &crate::graph::Gx<'_, '_>, set: usize) -> Option<usi
     owner_op(gx, set).map(|(q, _)| root(gx, q))
 }
 
+/// Whether an EvalPlanQual recheck may run set `set` over the CTE stores the statement left: a statement that locks rows,
+/// updates, deletes or merges.
+pub(crate) fn held(gx: &crate::graph::Gx<'_, '_>, set: usize) -> bool {
+    use gravity_program::Cmd;
+    let ps = gx.pipelines();
+    let rechecks = |o: &Op<'_>| matches!(o, Op::Lock(_)) || matches!(o, Op::Write(w) if matches!(w.cmd, Cmd::Update | Cmd::Delete | Cmd::Merge));
+    (0..ps.end()).any(|q| ps.get(q).is_some_and(|p| p.ops.iter().any(rechecks))) && !past_recheck(gx, set)
+}
+
+/// Whether rerun set `set` runs for a list of the write's own (RETURNING, a check, a MERGE action), itself or inside such
+/// a list's SubPlan: PostgreSQL evaluates those in the statement's own state after EvalPlanQual, whose CTEs a rescan empties.
+pub(crate) fn past_recheck(gx: &crate::graph::Gx<'_, '_>, set: usize) -> bool {
+    crate::stack_check();
+    let ps = gx.pipelines();
+    let mut at = owner_op(gx, set);
+    while let Some((q, j)) = at {
+        let Some(p) = ps.get(q) else { return false };
+        if matches!(p.ops.get(j), Some(Op::SubPlan(d)) if p.ops.iter().any(|o| matches!(o, Op::Write(w) if w.reads_own(d.plan_id)))) {
+            return true;
+        }
+        if let Some(i) = q.checked_sub(ps.len()) {
+            at = ps.inners().get(i).map(|x| x.0);
+            continue;
+        }
+        return gx.graph.reruns.iter().enumerate().any(|(s, r)| s != set && r.pipelines.contains(&(q as u16)) && past_recheck(gx, s));
+    }
+    false
+}
+
 /// `set_owner`'s op itself: the graph pipeline or inner (`Pipes::end` numbering) holding it, and its index there.
-fn owner_op(gx: &crate::graph::Gx<'_, '_>, set: usize) -> Option<(usize, usize)> {
+pub(crate) fn owner_op(gx: &crate::graph::Gx<'_, '_>, set: usize) -> Option<(usize, usize)> {
     let r = &gx.graph.reruns[set];
     if r.plan_id == gravity_decompose::ops::shared::setop::RECURSIVE_SET {
         return None;
@@ -810,14 +878,7 @@ impl Rerun {
         let hv = b.load(Type::I64, env.params, self.h as i32 * 8);
         let f = b.declare_host_once(name, &[Type::Ptr, Type::I64], Some(Type::I64), addr, HostFlags { touches_memory: true, may_error: true, ..HostFlags::default() });
         let st = b.call_host(f, &[env.ctx, hv], Some(Type::I64)).unwrap_or(env.zero);
-        let bad = b.icmp(IntCond::Slt, st, env.zero);
-        let (l_bad, l_ok) = (b.create_block(&[]), b.create_block(&[]));
-        b.mark_cold(l_bad);
-        b.cond_br(bad, (l_bad, &[]), (l_ok, &[]));
-        b.switch_to(l_bad);
-        let e = b.iconst(Type::I64, raise::bit(raise::HOST) as i64);
-        b.br(env.l_raise, &[e]);
-        b.switch_to(l_ok);
+        raised(b, env, st);
     }
 
     /// The set re-run now, as `run`, for an owner that keeps the error itself (setop.recursive's generation hold): the

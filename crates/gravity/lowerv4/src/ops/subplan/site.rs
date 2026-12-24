@@ -35,6 +35,8 @@ pub(crate) struct Lent<'a> {
     e: &'a dyn Eval,
     row: Option<&'a RowVals<'a>>,
     source: bool,
+    /// Lent to a recheck's redo (`relend`): evaluated under a hold (`held`).
+    redo: bool,
 }
 
 /// A SubPlan step's body (per_row.rs's `Sub`, hashed.rs's probes): its words `(plan_id, value, flags)` pushed for the ops
@@ -43,11 +45,11 @@ pub(crate) fn lend<'e>(e: &dyn Eval, mode: Lend, (id, v, f): (i32, i32, i32), b:
     if mode == Lend::Source {
         return next(b, env, row); // lent by `early` since the prologue
     }
-    let lent = Some(Lent { e, row: (mode == Lend::Row).then_some(row), source: false });
+    let lent = Some(Lent { e, row: (mode == Lend::Row).then_some(row), source: false, redo: false });
     let at = if mode == Lend::Eager { unless_again(e, b, env, row, false); 0 } else { &lent as *const Option<Lent<'_>> as usize };
     env.subplans.push_in((id, v, f, at));
     // D652-S1 (modifytable): an eager step's body stays in reach of a write's EvalPlanQual redo in the IR (`redo`)
-    let again = Some(Lent { e, row: None, source: false });
+    let again = Some(Lent { e, row: None, source: false, redo: false });
     let eager = mode == Lend::Eager;
     if eager {
         env.redo_subs.push_in((id, &again as *const Option<Lent<'_>> as usize));
@@ -71,7 +73,7 @@ pub(crate) fn redo(b: &mut FunctionBuilder<'_>, env: &mut Env, id: i32, row: &Ro
     };
     let Some(lent) = raw::lent_at(at) else { return false };
     let memo = env.memo.set_aside();
-    lent.e.eval(b, env, row);
+    held(lent.e, b, env, |b, env| lent.e.eval(b, env, row));
     env.memo.restore(memo);
     true
 }
@@ -88,7 +90,7 @@ pub(crate) fn relend<R>(b: &mut FunctionBuilder<'_>, env: &mut Env, id: i32, row
     if old.source {
         return None;
     }
-    let lent = Some(Lent { e: old.e, row: old.row.map(|_| row), source: false });
+    let lent = Some(Lent { e: old.e, row: old.row.map(|_| row), source: false, redo: true });
     // every entry of `id` points at it while `rest` lowers (the readers look an entry up from either end), then back
     let held: PgVec<'_, (usize, usize)> = env.subplans.iter().enumerate().filter(|(_, s)| s.0 == id && s.3 != 0).map(|(i, s)| (i, s.3)).collect_in(env.mcx);
     for &(i, _) in held.iter() {
@@ -106,7 +108,18 @@ pub(crate) fn eval_at(b: &mut FunctionBuilder<'_>, env: &mut Env<'_, '_>, at: us
     let Some(lent) = raw::lent_at(at) else { crate::refuse!(env.node, Reason::Bug { payload: "a Source SubPlan read before its step's prologue" }) };
     let row = lent.row.unwrap_or(reader);
     // W6-D1112: a host-fed SubPlan runs at every read (the host stored its arguments; PG runs it per WCO read, EPQ's too)
-    if lent.e.fed() { lent.e.eval(b, env, row) } else { unless_again(lent.e, b, env, row, lent.source) }
+    match (lent.e.fed(), lent.redo) {
+        (true, _) => lent.e.eval(b, env, row),
+        (false, true) => held(lent.e, b, env, |b, env| unless_again(lent.e, b, env, row, lent.source)),
+        (false, false) => unless_again(lent.e, b, env, row, lent.source),
+    }
+}
+
+/// `eval` of a recheck's SubPlan `e`: the stores of its CTEs hold what the statement put in them (exec rerun/raw.rs `held`).
+fn held(e: &dyn Eval, b: &mut FunctionBuilder<'_>, env: &mut Env, eval: impl FnOnce(&mut FunctionBuilder<'_>, &mut Env)) {
+    e.holds_ctes().iter().for_each(|&set| crate::rerun::sets::hold(b, env, set, true));
+    eval(b, env);
+    e.holds_ctes().iter().for_each(|&set| crate::rerun::sets::hold(b, env, set, false));
 }
 
 /// D3374 `SubHolds`: whether the SubPlan lent at `at` is a row-lent one that may run where PG skips it (`Eval::holds`).
@@ -124,7 +137,7 @@ pub(crate) fn prologue(e: &dyn Eval, (mode, cell): (Lend, &Early), (id, v, f): (
     if mode != Lend::Source {
         return;
     }
-    cell.0.set(Some(raw::erase(Lent { e, row: None, source: true })));
+    cell.0.set(Some(raw::erase(Lent { e, row: None, source: true, redo: false })));
     env.subplans.push_in((id, v, f, cell.0.as_ptr() as usize));
 }
 

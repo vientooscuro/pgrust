@@ -83,6 +83,8 @@ enum Body<'g> {
 }
 
 struct Sub<'g> {
+    /// `Eval::holds_ctes`.
+    ctes: PgVec<'g, u16>,
     node: i32,
     plan_id: i32,
     link: Link,
@@ -663,7 +665,8 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let window_arg = d.site == SubSite::AggArg && p.ops[j..].iter().find(|o| !matches!(o, Op::SubPlan(_))).is_some_and(|o| matches!(o, Op::Window(_)));
     let lend = if (ordered || window_arg) && lend == Lend::Eager { Lend::Row } else { lend };
     let holds = !fed && d.quiet_but_rows && matches!(link, Link::Exists | Link::Expr | Link::Any | Link::All | Link::Array);
-    mcx::pg_box_dyn!(mcx, Sub { node, plan_id: d.plan_id, link, lend, early: site::Early::default(), fed, args, body, tfs, ids, test, row_fed, ex, acc, copy, val, flags, found, unk, decided, holds, ahead } => dyn StepMech + 'g)
+    let ctes = if set_at.is_some() { crate::rerun::sets::cte_handles(px) } else { PgVec::new_in(mcx) };
+    mcx::pg_box_dyn!(mcx, Sub { ctes, node, plan_id: d.plan_id, link, lend, early: site::Early::default(), fed, args, body, tfs, ids, test, row_fed, ex, acc, copy, val, flags, found, unk, decided, holds, ahead } => dyn StepMech + 'g)
 }
 
 /// D3506 EXISTS SORT (rerun/epq/sub_lock.rs `redo_subs`): SubPlan op `j` of pipeline `k` made again as a step of its
@@ -809,6 +812,8 @@ pub(crate) trait Eval {
     fn fed(&self) -> bool { false }
     /// D3374 (`SubHolds`): it may run where PG skips it, its second row held (`Env::hold_rows`).
     fn holds(&self) -> bool { false }
+    /// The handle words of the rerun sets whose CTE stores a recheck's evaluation holds.
+    fn holds_ctes(&self) -> &[u16] { &[] }
 }
 
 impl FedRow<'_> {
@@ -1080,6 +1085,7 @@ impl Eval for Sub<'_> {
     fn fed(&self) -> bool { self.fed }
 
     fn holds(&self) -> bool { self.holds }
+    fn holds_ctes(&self) -> &[u16] { &self.ctes }
 }
 
 impl StepMech for Sub<'_> {

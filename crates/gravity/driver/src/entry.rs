@@ -388,6 +388,11 @@ pub trait OnDemand {
     fn rerun_members(&mut self, _members: &[u16]) -> Result<()> {
         Err(Error::Refused("gravity: Bug: a rerun through a frame that runs none (M8 RT-2e)".into()))
     }
+    /// A CTE's fills among a rerun set's `members` (program order), left out of a recheck's run over the store as the
+    /// statement filled it: their slots count as run for the set's other members (`Entry::pass_rerun`).
+    fn pass_members(&mut self, _members: &[u16]) -> Result<()> {
+        Err(Error::Refused("gravity: Bug: a rerun set's members passed through a frame that runs none (M8 RT-2e)".into()))
+    }
     /// D4120: `rerun_members` whose kept members fill again (an enclosing owner changed a param their fill reads): their
     /// kept slots reset in place as every member's (`Entry::rerun_nested`'s `refill`). A frame that runs no rerun refuses
     /// by name.
@@ -1292,6 +1297,18 @@ impl Entry {
     /// zeroed now when `owner` reads it (`Node::defer_rerun`); `rerun_nested` runs it at each rerun, or nothing does.
     pub fn skip_rerun(&mut self, exec: &mut Exec, owner: usize) -> Result<()> {
         self.skip_kept(exec, &[owner], true)
+    }
+
+    /// `OnDemand::pass_members`: on a recheck's node, where no run of the set has opened them; elsewhere they are run already.
+    pub fn pass_rerun(&mut self, exec: &mut Exec, members: &[u16]) -> Result<()> {
+        for &m in members {
+            let m = m as usize;
+            if exec.node.program().pipelines.get(m).and_then(|p| p.produces()).is_some_and(|s| exec.node.is_rerun_unrun(s)) {
+                let split = exec.node.share(m, exec.grant(), 1);
+                exec.node.pass_rerun(m, split.breaker, split.images.bytes)?;
+            }
+        }
+        Ok(())
     }
 
     /// D2701: the slots the emits (the last pipelines, `rewound_emits`) read stay live for the statement, as a rerun

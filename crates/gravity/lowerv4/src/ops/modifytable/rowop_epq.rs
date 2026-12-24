@@ -1116,7 +1116,10 @@ fn subs_form(gx: &Gx<'_, '_>, k: usize, j: usize, w: &WriteDesc<'_>) -> Option<b
         let build = gx.pipelines()[q].ops.iter().any(|o| matches!(o, Op::SubPlan(d) if post.contains(&d.plan_id)));
         set || build || gx.graph.init_plans.iter().any(|i| i.pipeline as usize == q && !init_below(i))
     };
-    let inits = gx.graph.init_plans.iter().all(|i| !init_below(i)); // below the write: ROWC_INITPLAN's reason
+    // a CTE only a step's own plan reads, its set's member, is the redo's to hold (rerun/sets.rs `hold`): no InitPlan of
+    // the statement's
+    let sub_cte = |i: &gravity_decompose::graph::InitPlan<'_>| matches!(i.link, gravity_decompose::ops::shared::subplan::SubLink::Cte) && gx.graph.reruns.iter().any(|r| (ids.contains(&r.plan_id) || post.contains(&r.plan_id)) && r.pipelines.contains(&i.pipeline));
+    let inits = gx.graph.init_plans.iter().all(|i| sub_cte(i) || !init_below(i)); // below the write: ROWC_INITPLAN's reason
     // D652-H: the tables the pipeline reads that no rerun member and no post-write step makes, built once, under the steps'
     // licence
     let made_by = |s: u8, f: &dyn Fn(usize) -> bool| (0..gx.pipelines().len()).any(|q| f(q) && gx.pipelines()[q].desc.produces() == Some(s));
