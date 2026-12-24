@@ -35,6 +35,28 @@ pub(crate) fn rearm_ctes(ctx: *mut Ctx, ctes: &[usize]) -> PgResult<()> {
     Ok(())
 }
 
+/// The CTE whose object the handle word `h` names (proto.rs `lay`; 0: none laid) read on to its end (`read_on`). `words`:
+/// the first of its store's pull words (the budget, then the rows taken), two of the statement's parameter words.
+pub(crate) fn read_on(h: u64, words: *const u64) -> PgResult<()> {
+    let o = h as *const Head;
+    // SAFETY: a Cte proto's nonzero handle word is the object `lay` laid for this execution, live until its end; the magic
+    // is checked before any other read, and the trailing word names the state beside it
+    unsafe {
+        if o.is_null() {
+            return Ok(());
+        }
+        if (*o).magic != CTE_MAGIC {
+            return Err(glue::internal("gravity: a CTE's handle word is not its object before a recheck"));
+        }
+        let words = words as *mut u64;
+        // the words are the execution's own (`BindingParts::params`), written by the plan's IR alike; no reader runs now
+        super::proto::read_on(&*(*o.cast::<u64>().add(WORDS - 1) as *const CteRt), &mut |n| {
+            words.write(n);
+            words.add(1).write(0);
+        })
+    }
+}
+
 /// The runner's frame `f` a CTE object holds (published by the runner on this thread while it runs the program), for one
 /// call made inside one of the runner's calls, nothing else using the frame meanwhile.
 pub(crate) fn on_demand(f: &mut Frame) -> &mut (dyn gravity_driver::OnDemand + 'static) {

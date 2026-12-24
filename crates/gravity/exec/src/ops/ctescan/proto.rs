@@ -59,6 +59,8 @@ pub(crate) struct CteRt {
     failed: Cell<bool>,
     /// The plan's error held behind the rows its pull stored (`HELD`): the next pull answers it.
     held: Cell<Option<Box<types_error::PgError>>>,
+    /// The rows `read_on` has asked for.
+    ahead: Cell<u64>,
 }
 
 /// `OP_CTE_PULL`'s answer for an error held behind the rows the pull stored (lowerv4 ops/ctescan/lower.rs `HELD`).
@@ -199,7 +201,7 @@ fn lay(p: &Proto, program: &gravity_program::Program, memo: Option<&AdmitMemo>, 
         return Err(bad("nest.cte's declaration is not one handle word over one of the program's pipelines"));
     }
     let layout = layout(program, p.pipeline, memo)?;
-    let rt = Box::new(CteRt { layout, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None) }); // alloc: Exec
+    let rt = Box::new(CteRt { layout, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None), ahead: Cell::new(0) }); // alloc: Exec
     let mut cell = vec![0u64; WORDS].into_boxed_slice(); // alloc: Exec
     super::raw::lay_head(&mut cell, &rt);
     words[base] = cell.as_ptr() as u64;
@@ -252,6 +254,25 @@ pub(super) fn pull(rt: &CteRt, n: u64) -> PgResult<i64> {
     }
 }
 
+/// The rows one pull of `read_on` takes, and how many it takes of one CTE in all: a plan without an end (a recursive CTE its
+/// readers bound) stops there, and a recheck that reads past its rows refuses (driver `Entry::pull_nested`).
+const READ_ON: u64 = 4096;
+const READ_ON_MOST: u64 = 1 << 18;
+
+/// The CTE read on to its end by the statement itself, before a recheck that reads its store (rerun/epq.rs `forced`). An
+/// error of its plan stays held for the reader that gets there, and a CTE whose plan is running now is left as it is.
+/// `arm` lays the pull's words as a reader does (lowerv4 ops/ctescan/lower.rs `W_BUDGET`, `W_GOT`): the plan's end stops by them.
+pub(super) fn read_on(rt: &CteRt, arm: &mut dyn FnMut(u64)) -> PgResult<()> {
+    while !rt.done.get() && !rt.failed.get() && !rt.running.get() && rt.frame.get().is_some() && rt.ahead.get() < READ_ON_MOST {
+        rt.ahead.set(rt.ahead.get() + READ_ON);
+        arm(READ_ON);
+        let r = pull(rt, READ_ON);
+        arm(0);
+        r?;
+    }
+    Ok(())
+}
+
 /// An error a pull may hold behind its stored rows: an ERROR, not a cancel or shutdown (SQLSTATE class 57: a held one a
 /// reader never reaches would drop it).
 fn holds(e: &types_error::PgError) -> bool {
@@ -285,7 +306,7 @@ mod tests {
 
     fn rt(members: &[u16]) -> CteRt {
         let layout = Arc::new(CteLayout { members: members.into(), rearmed: None, readers: Box::default() }); // alloc: Cold
-        CteRt { layout, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None) } // alloc: Cold
+        CteRt { layout, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None), ahead: Cell::new(0) } // alloc: Cold
     }
 
     fn with_frame<R>(rt: &CteRt, rec: &mut Rec, f: impl FnOnce(&CteRt) -> R) -> R {
@@ -338,6 +359,38 @@ mod tests {
         let r = rt(&[3]);
         let mut rec = Rec { pulls: Vec::new(), answer: vec![Err(gravity_driver::Error::Host("boom".into()))] }; // alloc: Cold
         with_frame(&r, &mut rec, |r| assert!(pull(r, 1).unwrap_err().message().contains("boom")));
+    }
+
+    /// A CTE read on before a recheck runs to its end, keeps its plan's error for the reader that gets there, and a plan
+    /// without an end stops at the bound.
+    #[test]
+    fn a_cte_read_on_ends_holds_its_error_or_stops_at_the_bound() {
+        use gravity_driver::Pulled;
+        let mut armed = Vec::new(); // alloc: Cold
+        let r = rt(&[3]);
+        let mut rec = Rec { pulls: Vec::new(), answer: vec![Ok(Pulled::Stopped), Ok(Pulled::Done)] }; // alloc: Cold
+        with_frame(&r, &mut rec, |r| {
+            read_on(r, &mut |n| armed.push(n)).unwrap();
+            read_on(r, &mut |n| armed.push(n)).unwrap();
+            assert_eq!(pull(r, 1).unwrap(), 1);
+        });
+        assert_eq!(rec.pulls.len(), 2);
+        assert_eq!(armed, [READ_ON, 0, READ_ON, 0]);
+        let r = rt(&[3]);
+        let mut rec = Rec { pulls: Vec::new(), answer: vec![Err(gravity_driver::Error::Host("boom".into()))] }; // alloc: Cold
+        with_frame(&r, &mut rec, |r| {
+            read_on(r, &mut |n| armed.push(n)).unwrap();
+            read_on(r, &mut |n| armed.push(n)).unwrap();
+            assert!(pull(r, 1).unwrap_err().message().contains("boom"));
+        });
+        let r = rt(&[3]);
+        let most = (READ_ON_MOST / READ_ON) as usize;
+        let mut rec = Rec { pulls: Vec::new(), answer: (0..most).map(|_| Ok(Pulled::Stopped)).collect() }; // alloc: Cold
+        with_frame(&r, &mut rec, |r| {
+            read_on(r, &mut |n| armed.push(n)).unwrap();
+            read_on(r, &mut |n| armed.push(n)).unwrap();
+        });
+        assert_eq!(rec.pulls.len(), most);
     }
 
     /// A run-time refusal is never held (nor a cancel: `plan` takes only Raised and Host): a reader that stops before

@@ -933,6 +933,11 @@ pub const CTE_PRODUCERS_AHEAD: u64 = 1 << 34;
 /// fill runs what PostgreSQL's readers would pull; only the time and the rows' order (a CTE with no ORDER BY) change.
 pub const CTE_FILL_PARALLEL: u64 = 1 << 35;
 
+/// The Cte proto's `arg` bit of a CTE whose plan has no visible effect (no VOLATILE call, write or row lock): a recheck of
+/// a changed row reads the statement's own store of it, so the statement reads such a plan on before the recheck (exec
+/// rerun/epq.rs `forced`). Any other CTE is left where it is, and a recheck that reads past its rows refuses.
+pub const CTE_READS_ONLY: u64 = 1 << 36;
+
 /// D2605: the Cte proto's `arg` bits from here up hold a data-modifying CTE's drain rank, its plan id (PostgreSQL's
 /// `plannedstmt->subplans` index): ExecPostprocessPlan runs `es_auxmodifytables`, which ExecInitModifyTable builds with
 /// `lcons` as the CTE plans initialize in subplan order, so the statement-end drain runs the higher plan id first (exec

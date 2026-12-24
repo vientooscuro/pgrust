@@ -885,7 +885,7 @@ impl Serve {
         // frame (epq.rs `forced`: PostgreSQL's EvalPlanQualStart forces them before the recheck)
         if let Some(p) = self.producers.as_deref() {
             let registry: *mut gravity_hosts::HostRegistry = &mut self.a.registry;
-            self.run.with_open(|x, b| match crate::rerun::epq::forced(x.node().program(), b.parts.params) {
+            self.run.with_open(|x, b| match crate::rerun::epq::forced(x.node().program(), b.parts.params, x.next_pipeline()) {
                 cells if cells.is_empty() => Ok(()),
                 cells => p.with_frame(entry, x, b, registry, |_| crate::rerun::epq::force(&cells)),
             })?;

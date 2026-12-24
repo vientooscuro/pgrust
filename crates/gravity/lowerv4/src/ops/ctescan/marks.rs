@@ -39,8 +39,8 @@ fn inner(gx: &Gx<'_, '_>, set: usize, k: usize) -> bool {
         !t.is_empty() && t.iter().all(|&q| {
             let mut r = q;
             while let Some(i) = r.checked_sub(ps.len()) {
-                let Some(e) = ps.inners().get(i) else { return false };
-                r = e.0 .0;
+                let Some(outer) = ps.inners().get(i).map(|e| e.0 .0) else { return false };
+                r = outer;
             }
             r != k && (fills(r) || inner(gx, set, r))
         })

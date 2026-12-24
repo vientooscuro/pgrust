@@ -1056,6 +1056,25 @@ pub(crate) fn statement_user_code(gx: &Gx<'_, '_>, arena: gravity_program::Arena
     user
 }
 
+/// CTE `k`'s plan calls builtins alone and writes nothing, so it may run on before a recheck reads it, its error kept for
+/// the reader that gets there. A pull runs the CTE's own plan, the CTEs and SubPlans that names, and the InitPlans it may
+/// read: every InitPlan is asked, another CTE only where the walk reaches it.
+pub(crate) fn cte_runs_on(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, k: usize) -> bool {
+    use gravity_decompose::ops::shared::subplan::SubLink;
+    let Some(s) = gx.graph.stmt else { return false };
+    // a builtin over a user type's value (to_json, an array's comparison) may call that type's functions
+    if fed_user_code(gx, k) || gravity_decompose::rerun::of_all_plans_typed(s, gx.facts, arena).1 {
+        return false;
+    }
+    let plain = |id: i32| gravity_decompose::rerun::subplan_root(s, id).is_some_and(|r| {
+        let f = gravity_decompose::rerun::of_plan(s, gx.facts, arena, r);
+        !f.user_call && !f.may_write && !f.acts
+    });
+    let own = |i: &gravity_decompose::graph::InitPlan<'_>| matches!(i.link, SubLink::Cte) && i.pipeline as usize == k;
+    let mut plans = gx.graph.init_plans.iter().filter(|i| own(i) || !matches!(i.link, SubLink::Cte));
+    gx.graph.init_plans.iter().any(own) && plans.all(|i| plain(i.plan_id))
+}
+
 /// `hides_calls` and `hides_user_code`: `draws`, a TABLESAMPLE source hides a call (a rescan draws its sample again);
 /// `fed`, the pipelines feeding `b` (build_class `feed`) are read with it (`own_hides_user_code` reads `b` alone).
 fn hides_in(gx: &Gx<'_, '_>, b: usize, windows: bool, draws: bool, fed: bool) -> bool {

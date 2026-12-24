@@ -503,3 +503,6 @@ test: stop-inside-row
 test: merge-joined-source-recheck
 test: write-cte-runner-recheck
 test: lockrows-cte-in-subplan
+test: write-cte-recheck-guards
+test: write-merge-join-recheck
+test: recheck-reads-on-cte

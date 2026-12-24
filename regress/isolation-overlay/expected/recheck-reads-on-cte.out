@@ -1,0 +1,269 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b1 touch long c1 see
+step b1: BEGIN;
+step touch: UPDATE ro_t SET r = r + 2 WHERE id IN (3, 5);
+step long: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) MERGE INTO ro_t t USING (SELECT generate_series(1, 9) AS id OFFSET 0) s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q); <waiting ...>
+step c1: COMMIT;
+step long: <... completed>
+step see: SELECT * FROM ro_t ORDER BY id;
+id|r| v
+--+-+--
+ 1|1| 1
+ 2|2| 3
+ 3|5|15
+ 4|4|10
+ 5|7|28
+ 6|6|21
+ 7|7|28
+ 8|8|36
+ 9|9|45
+(9 rows)
+
+
+starting permutation: b1 far long c1 see
+step b1: BEGIN;
+step far: UPDATE ro_t SET r = 9000 WHERE id = 3;
+step long: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) MERGE INTO ro_t t USING (SELECT generate_series(1, 9) AS id OFFSET 0) s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q); <waiting ...>
+step c1: COMMIT;
+step long: <... completed>
+step see: SELECT * FROM ro_t ORDER BY id;
+id|   r|       v
+--+----+--------
+ 1|   1|       1
+ 2|   2|       3
+ 3|9000|40504500
+ 4|   4|      10
+ 5|   5|      15
+ 6|   6|      21
+ 7|   7|      28
+ 8|   8|      36
+ 9|   9|      45
+(9 rows)
+
+
+starting permutation: b1 touch upd c1 see
+step b1: BEGIN;
+step touch: UPDATE ro_t SET r = r + 2 WHERE id IN (3, 5);
+step upd: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) UPDATE ro_t t SET v = (SELECT count(*) * 100000 + sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM (SELECT generate_series(1, 9) AS id OFFSET 0) s WHERE s.id = t.id RETURNING t.*; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+id|r|     v
+--+-+------
+ 1|1|100001
+ 2|2|200003
+ 3|5|500009
+ 4|4|400007
+ 5|7|700016
+ 6|6|600012
+ 7|7|700016
+ 8|8|800020
+ 9|9|900025
+(9 rows)
+
+step see: SELECT * FROM ro_t ORDER BY id;
+id|r|     v
+--+-+------
+ 1|1|100001
+ 2|2|200003
+ 3|5|500009
+ 4|4|400007
+ 5|7|700016
+ 6|6|600012
+ 7|7|700016
+ 8|8|800020
+ 9|9|900025
+(9 rows)
+
+
+starting permutation: b1 far upd c1 see
+step b1: BEGIN;
+step far: UPDATE ro_t SET r = 9000 WHERE id = 3;
+step upd: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) UPDATE ro_t t SET v = (SELECT count(*) * 100000 + sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM (SELECT generate_series(1, 9) AS id OFFSET 0) s WHERE s.id = t.id RETURNING t.*; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+id|   r|        v
+--+----+---------
+ 1|   1|   100001
+ 2|   2|   200003
+ 3|9000|940477509
+ 4|   4|   400007
+ 5|   5|   500009
+ 6|   6|   600012
+ 7|   7|   700016
+ 8|   8|   800021
+ 9|   9|   900027
+(9 rows)
+
+step see: SELECT * FROM ro_t ORDER BY id;
+id|   r|        v
+--+----+---------
+ 1|   1|   100001
+ 2|   2|   200003
+ 3|9000|940477509
+ 4|   4|   400007
+ 5|   5|   500009
+ 6|   6|   600012
+ 7|   7|   700016
+ 8|   8|   800021
+ 9|   9|   900027
+(9 rows)
+
+
+starting permutation: b1 touch grow c1 see
+step b1: BEGIN;
+step touch: UPDATE ro_t SET r = r + 2 WHERE id IN (3, 5);
+step grow: WITH c AS MATERIALIZED (SELECT g AS n, 100 / (12 - g) AS d FROM generate_series(1, 20) g) MERGE INTO ro_t t USING (SELECT generate_series(1, 9) AS id OFFSET 0) s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = (SELECT sum(d) FROM (SELECT d FROM c LIMIT t.r) q) RETURNING t.*; <waiting ...>
+step c1: COMMIT;
+step grow: <... completed>
+id|r|  v
+--+-+---
+ 1|1|  9
+ 2|2| 19
+ 3|5| 56
+ 4|4| 42
+ 5|7| 92
+ 6|6| 72
+ 7|7| 92
+ 8|8|117
+ 9|9|150
+(9 rows)
+
+step see: SELECT * FROM ro_t ORDER BY id;
+id|r|  v
+--+-+---
+ 1|1|  9
+ 2|2| 19
+ 3|5| 56
+ 4|4| 42
+ 5|7| 92
+ 6|6| 72
+ 7|7| 92
+ 8|8|117
+ 9|9|150
+(9 rows)
+
+
+starting permutation: b1 far grow c1 see
+step b1: BEGIN;
+step far: UPDATE ro_t SET r = 9000 WHERE id = 3;
+step grow: WITH c AS MATERIALIZED (SELECT g AS n, 100 / (12 - g) AS d FROM generate_series(1, 20) g) MERGE INTO ro_t t USING (SELECT generate_series(1, 9) AS id OFFSET 0) s ON s.id = t.id WHEN MATCHED THEN UPDATE SET v = (SELECT sum(d) FROM (SELECT d FROM c LIMIT t.r) q) RETURNING t.*; <waiting ...>
+step c1: COMMIT;
+step grow: <... completed>
+ERROR:  division by zero
+step see: SELECT * FROM ro_t ORDER BY id;
+id|   r|v
+--+----+-
+ 1|   1|0
+ 2|   2|0
+ 3|9000|0
+ 4|   4|0
+ 5|   5|0
+ 6|   6|0
+ 7|   7|0
+ 8|   8|0
+ 9|   9|0
+(9 rows)
+
+
+starting permutation: b1 touch rec c1 see
+step b1: BEGIN;
+step touch: UPDATE ro_t SET r = r + 2 WHERE id IN (3, 5);
+step rec: WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c) UPDATE ro_t t SET v = (SELECT count(*) * 100000 + sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM (SELECT generate_series(1, 9) AS id OFFSET 0) s WHERE s.id = t.id RETURNING t.*; <waiting ...>
+step c1: COMMIT;
+step rec: <... completed>
+id|r|     v
+--+-+------
+ 1|1|100001
+ 2|2|200003
+ 3|5|500009
+ 4|4|400007
+ 5|7|700016
+ 6|6|600012
+ 7|7|700016
+ 8|8|800020
+ 9|9|900025
+(9 rows)
+
+step see: SELECT * FROM ro_t ORDER BY id;
+id|r|     v
+--+-+------
+ 1|1|100001
+ 2|2|200003
+ 3|5|500009
+ 4|4|400007
+ 5|7|700016
+ 6|6|600012
+ 7|7|700016
+ 8|8|800020
+ 9|9|900025
+(9 rows)
+
+
+starting permutation: b1 touch lock c1 see
+step b1: BEGIN;
+step touch: UPDATE ro_t SET r = r + 2 WHERE id IN (3, 5);
+step lock: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) SELECT t.*, (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM ro_t t ORDER BY id FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lock: <... completed>
+id|r|v|sum
+--+-+-+---
+ 1|1|0|  1
+ 2|2|0|  3
+ 3|5|0| 15
+ 4|4|0| 10
+ 5|7|0| 28
+ 6|6|0| 21
+ 7|7|0| 28
+ 8|8|0| 36
+ 9|9|0| 45
+(9 rows)
+
+step see: SELECT * FROM ro_t ORDER BY id;
+id|r|v
+--+-+-
+ 1|1|0
+ 2|2|0
+ 3|5|0
+ 4|4|0
+ 5|7|0
+ 6|6|0
+ 7|7|0
+ 8|8|0
+ 9|9|0
+(9 rows)
+
+
+starting permutation: b1 far lock c1 see
+step b1: BEGIN;
+step far: UPDATE ro_t SET r = 9000 WHERE id = 3;
+step lock: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) SELECT t.*, (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM ro_t t ORDER BY id FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lock: <... completed>
+id|   r|v|     sum
+--+----+-+--------
+ 1|   1|0|       1
+ 2|   2|0|       3
+ 3|9000|0|40423581
+ 4|   4|0|      10
+ 5|   5|0|      15
+ 6|   6|0|      21
+ 7|   7|0|      28
+ 8|   8|0|      36
+ 9|   9|0|      45
+(9 rows)
+
+step see: SELECT * FROM ro_t ORDER BY id;
+id|   r|v
+--+----+-
+ 1|   1|0
+ 2|   2|0
+ 3|9000|0
+ 4|   4|0
+ 5|   5|0
+ 6|   6|0
+ 7|   7|0
+ 8|   8|0
+ 9|   9|0
+(9 rows)
+

@@ -130,7 +130,7 @@ pub fn recheck_leader(entry: &mut Entry, exec: &mut Exec, binding: &mut Binding<
     let (pos, positions) = (exec.recheck_pos(), exec.node().positions().to_vec()); // alloc: Cold
     let stopped = entry.stopped_pipeline();
     // D2112 phase B: the pending InitPlans the recheck plan reads run first, in this execution (`forced`)
-    let cells = forced(&program, binding.parts.params);
+    let cells = forced(&program, binding.parts.params, exec.next_pipeline());
     if !cells.is_empty() {
         entry.with_current(exec, binding, || force(&cells)).map_err(gravity_hosts::stash)?;
     }
@@ -158,17 +158,38 @@ pub fn recheck_leader(entry: &mut Entry, exec: &mut Exec, binding: &mut Binding<
 /// execution, so neither the recheck nor a later row runs it again. The cells (`words[base]`) and first params of the Init
 /// protos lowerv4 flagged `INIT_RECHECK` (decompose `recheck_inits`); the caller reads each (`init::read_param`, a no-op
 /// for one this execution ran) with the execution published (`Entry::with_current`) for the frame's nested run.
-pub(crate) fn forced(program: &Program, words: &[u64]) -> Vec<(u64, i32)> {
+/// And the CTEs before the `stopped` pipeline a recheck may read (`CTE_READS_ONLY`): it reads the statement's one store, and
+/// a plan pulled on from the recheck's node would start over, so the statement reads each to its end first.
+pub(crate) fn forced(program: &Program, words: &[u64], stopped: usize) -> Vec<Forced> {
     use gravity_kernels::ops::shared::object::entries::{init_first, INIT_RECHECK};
-    use gravity_program::protos::ProtoKind;
-    let flagged = program.v4.iter().flat_map(|d| d.protos.iter()).filter(|p| p.kind == ProtoKind::Init && p.arg & INIT_RECHECK != 0);
-    flagged.filter_map(|p| words.get(p.words.base as usize).map(|&cell| (cell, init_first(p.arg)))).collect() // alloc: Cold
+    use gravity_program::protos::{ProtoKind, CTE_FILL_PARALLEL, CTE_READS_ONLY};
+    let read = |p: &gravity_program::protos::Proto| p.arg & (CTE_READS_ONLY | CTE_FILL_PARALLEL) == CTE_READS_ONLY && (p.pipeline as usize) < stopped;
+    let of = |p: &gravity_program::protos::Proto| {
+        let word = || words.get(p.words.base as usize).copied();
+        match p.kind {
+            ProtoKind::Init if p.arg & INIT_RECHECK != 0 => word().map(|cell| Forced::Init(cell, init_first(p.arg))),
+            // its `arg`'s low word: the first of its store's pull words
+            ProtoKind::Cte if read(p) => word().zip(words.get(p.arg as u32 as usize..p.arg as u32 as usize + 2)).map(|(h, w)| Forced::Cte(h, w.as_ptr())),
+            _ => None,
+        }
+    };
+    program.v4.iter().flat_map(|d| d.protos.iter()).filter_map(of).collect() // alloc: Cold
+}
+
+/// What the statement runs before a recheck reads it (`forced`): an InitPlan's cell and first param, a CTE's handle word
+/// and pull words.
+pub(crate) enum Forced {
+    Init(u64, i32),
+    Cte(u64, *const u64),
 }
 
 /// D2112 phase B: `forced`'s cells read in order (a no-op for one this execution ran), under a frame the caller publishes:
 /// `recheck_leader` under the runner's (`Entry::with_current`), the entry seam under its producers' (`Producers::with_frame`).
-pub(crate) fn force(cells: &[(u64, i32)]) -> PgResult<()> {
-    cells.iter().try_for_each(|&(cell, id)| crate::ops::subplan::initplan::init::read_param(cell, id).map(|_| ()))
+pub(crate) fn force(cells: &[Forced]) -> PgResult<()> {
+    cells.iter().try_for_each(|c| match *c {
+        Forced::Init(cell, id) => crate::ops::subplan::initplan::init::read_param(cell, id).map(|_| ()),
+        Forced::Cte(h, words) => crate::ops::ctescan::raw::read_on(h, words),
+    })
 }
 
 /// D2673: PostgreSQL's EvalPlanQualStart initializes every SubPlan's plan afresh in the recheck's EState (ExecInitSubPlan
@@ -242,6 +263,7 @@ fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &m
     // D2673: the InitPlans EvalPlanQualStart arms afresh (below the write or lock) run again where this recheck first reads
     // them, and the statement's run keeps its own values (`fresh_inits`)
     let armed = fresh_inits(program, binding.parts.params);
+    let stopped = entry.stopped_pipeline();
     let r = entry.recheck(
         key,
         program,
@@ -261,11 +283,11 @@ fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &m
         positions,
     );
     armed.into_iter().for_each(crate::ops::subplan::initplan::raw::epq_back);
-    // the stores the statement and the recheck share (`fresh_spools` leaves out): a row the recheck appended to a CTE's is
-    // the statement's, so its count goes back from the copy. After an error none does: the store holds no such row
+    // the store the stopped pipeline fills (a data-modifying CTE's): the row the recheck appended to it is the statement's,
+    // so its count goes back from the copy. After an error none does: the store holds no such row
     if copied && r.is_ok() {
         use gravity_program::protos::{ProtoKind, NO_SLOT};
-        let kept = program.v4.iter().flat_map(|d| d.protos.iter()).filter(|p| p.kind == ProtoKind::Spool && p.slot == NO_SLOT && !fresh.iter().any(|f| core::ptr::eq(*f, *p)));
+        let kept = program.v4.iter().flat_map(|d| d.protos.iter()).filter(|p| p.kind == ProtoKind::Spool && p.slot == NO_SLOT && p.peer as usize == stopped);
         kept.for_each(|p| raw::put_back(binding.parts.params, &words, p.words.base as usize, p.words.n as usize));
     }
     let r = r.map_err(crate::glue::pg_error)?;

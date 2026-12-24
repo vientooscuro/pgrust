@@ -1,0 +1,314 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b1 touch upd c1 log see
+step b1: BEGIN;
+step touch: UPDATE cg_t SET v = v + 1000 WHERE id IN (3, 4, 6);
+step upd: WITH w AS (UPDATE cg_t t SET v = t.v + x.v FROM cg_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, old.v AS o, t.v) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+id|   o|   v
+--+----+----
+ 1|   1| 102
+ 2|   2| 203
+ 4|1005|1406
+ 5|   5| 506
+ 6|1007|1608
+ 7|   7| 708
+ 8|   8| 809
+ 9|   9| 910
+10|  10|1011
+11|  11|1112
+12|  12|1213
+(11 rows)
+
+step log: SELECT what FROM cg_log ORDER BY n;
+what                  
+----------------------
+UPDATE before 3       
+UPDATE before 4       
+UPDATE before 6       
+UPDATE after 3 1004   
+UPDATE after 4 1005   
+UPDATE after 6 1007   
+UPDATE before 1       
+UPDATE before 2       
+UPDATE before 1004    
+UPDATE before 1005    
+UPDATE before 5       
+UPDATE before 1007    
+UPDATE before 7       
+UPDATE before 8       
+UPDATE before 9       
+UPDATE before 10      
+UPDATE before 11      
+UPDATE before 12      
+UPDATE after 1 102    
+UPDATE after 2 203    
+UPDATE after 1005 1406
+UPDATE after 5 506    
+UPDATE after 1007 1608
+UPDATE after 7 708    
+UPDATE after 8 809    
+UPDATE after 9 910    
+UPDATE after 10 1011  
+UPDATE after 11 1112  
+UPDATE after 12 1213  
+(29 rows)
+
+step see: SELECT * FROM cg_t ORDER BY id;
+id|k|   v
+--+-+----
+ 1|1| 102
+ 2|2| 203
+ 3|0|1004
+ 4|1|1406
+ 5|2| 506
+ 6|0|1608
+ 7|1| 708
+ 8|2| 809
+ 9|0| 910
+10|1|1011
+11|2|1112
+12|0|1213
+(12 rows)
+
+
+starting permutation: b1 touch del c1 log see
+step b1: BEGIN;
+step touch: UPDATE cg_t SET v = v + 1000 WHERE id IN (3, 4, 6);
+step del: WITH w AS (DELETE FROM cg_t t USING cg_x x WHERE x.id = t.id AND t.k < 3 RETURNING t.id, t.v) SELECT count(*), sum(v) FROM w; <waiting ...>
+step c1: COMMIT;
+step del: <... completed>
+count| sum
+-----+----
+   12|3081
+(1 row)
+
+step log: SELECT what FROM cg_log ORDER BY n;
+what               
+-------------------
+UPDATE before 3    
+UPDATE before 4    
+UPDATE before 6    
+UPDATE after 3 1004
+UPDATE after 4 1005
+UPDATE after 6 1007
+DELETE before 1    
+DELETE before 2    
+DELETE before 1004 
+DELETE before 1005 
+DELETE before 5    
+DELETE before 1007 
+DELETE before 7    
+DELETE before 8    
+DELETE before 9    
+DELETE before 10   
+DELETE before 11   
+DELETE before 12   
+DELETE after 1     
+DELETE after 2     
+DELETE after 1004  
+DELETE after 1005  
+DELETE after 5     
+DELETE after 1007  
+DELETE after 7     
+DELETE after 8     
+DELETE after 9     
+DELETE after 10    
+DELETE after 11    
+DELETE after 12    
+(30 rows)
+
+step see: SELECT * FROM cg_t ORDER BY id;
+id|k|v
+--+-+-
+(0 rows)
+
+
+starting permutation: user b1 rtouch rupd c1 reset rsee
+step user: SET ROLE regress_cg_user;
+step b1: BEGIN;
+step rtouch: UPDATE cg_r SET v = v + 1000 WHERE id = 3;
+step rupd: WITH w AS (UPDATE cg_r t SET v = t.v + x.v FROM cg_x x WHERE x.id = t.id AND t.id < 5 RETURNING t.id, t.v) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step rupd: <... completed>
+id|   v
+--+----
+ 1| 101
+ 2| 202
+ 3|1303
+ 4| 404
+(4 rows)
+
+step reset: RESET ROLE;
+step rsee: SELECT * FROM cg_r WHERE id < 6 ORDER BY id;
+id|k|   v
+--+-+----
+ 1|1| 101
+ 2|2| 202
+ 3|0|1303
+ 4|1| 404
+ 5|2|   5
+(5 rows)
+
+
+starting permutation: user b1 rfar rupd c1 reset rsee
+step user: SET ROLE regress_cg_user;
+step b1: BEGIN;
+step rfar: UPDATE cg_r SET v = v + 1000 WHERE id IN (3, 4);
+step rupd: WITH w AS (UPDATE cg_r t SET v = t.v + x.v FROM cg_x x WHERE x.id = t.id AND t.id < 5 RETURNING t.id, t.v) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step rupd: <... completed>
+ERROR:  new row violates row-level security policy for table "cg_r"
+step reset: RESET ROLE;
+step rsee: SELECT * FROM cg_r WHERE id < 6 ORDER BY id;
+id|k|   v
+--+-+----
+ 1|1|   1
+ 2|2|   2
+ 3|0|1003
+ 4|1|1004
+ 5|2|   5
+(5 rows)
+
+
+starting permutation: user b1 rhide rupd c1 reset rsee
+step user: SET ROLE regress_cg_user;
+step b1: BEGIN;
+step rhide: UPDATE cg_r SET k = 9 WHERE id IN (3, 4);
+step rupd: WITH w AS (UPDATE cg_r t SET v = t.v + x.v FROM cg_x x WHERE x.id = t.id AND t.id < 5 RETURNING t.id, t.v) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step rupd: <... completed>
+id|  v
+--+---
+ 1|101
+ 2|202
+(2 rows)
+
+step reset: RESET ROLE;
+step rsee: SELECT * FROM cg_r WHERE id < 6 ORDER BY id;
+id|k|  v
+--+-+---
+ 1|1|101
+ 2|2|202
+ 3|9|  3
+ 4|9|  4
+ 5|2|  5
+(5 rows)
+
+
+starting permutation: b1 rtouch vupd c1 rsee
+step b1: BEGIN;
+step rtouch: UPDATE cg_r SET v = v + 1000 WHERE id = 3;
+step vupd: WITH w AS (UPDATE cg_v t SET v = t.v + x.v * 2 FROM cg_x x WHERE x.id = t.id AND t.id < 5 RETURNING t.id, t.v) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step vupd: <... completed>
+ERROR:  new row violates check option for view "cg_v"
+step rsee: SELECT * FROM cg_r WHERE id < 6 ORDER BY id;
+id|k|   v
+--+-+----
+ 1|1|   1
+ 2|2|   2
+ 3|0|1003
+ 4|1|   4
+ 5|2|   5
+(5 rows)
+
+
+starting permutation: b1 rfar vupd c1 rsee
+step b1: BEGIN;
+step rfar: UPDATE cg_r SET v = v + 1000 WHERE id IN (3, 4);
+step vupd: WITH w AS (UPDATE cg_v t SET v = t.v + x.v * 2 FROM cg_x x WHERE x.id = t.id AND t.id < 5 RETURNING t.id, t.v) SELECT * FROM w; <waiting ...>
+step c1: COMMIT;
+step vupd: <... completed>
+ERROR:  new row violates check option for view "cg_v"
+step rsee: SELECT * FROM cg_r WHERE id < 6 ORDER BY id;
+id|k|   v
+--+-+----
+ 1|1|   1
+ 2|2|   2
+ 3|0|1003
+ 4|1|1004
+ 5|2|   5
+(5 rows)
+
+
+starting permutation: b1 ptouch pupd c1 psee
+step b1: BEGIN;
+step ptouch: UPDATE cg_p SET k = k + 10 WHERE id IN (3, 4, 6);
+step pupd: WITH w AS (UPDATE cg_p t SET v = t.v + x.v FROM cg_x x WHERE x.id = t.id AND t.id < 8 RETURNING t.tableoid::regclass, t.id, t.k, t.v) SELECT * FROM w ORDER BY id; <waiting ...>
+step c1: COMMIT;
+step pupd: <... completed>
+tableoid|id| k|  v
+--------+--+--+---
+cg_p0   | 1| 1|101
+cg_p0   | 2| 2|202
+cg_p0   | 3|10|303
+cg_p0   | 4|11|404
+cg_p0   | 5| 2|505
+cg_p0   | 6|10|606
+cg_p0   | 7| 1|707
+(7 rows)
+
+step psee: SELECT tableoid::regclass, * FROM cg_p WHERE id < 8 ORDER BY id;
+tableoid|id| k|  v
+--------+--+--+---
+cg_p0   | 1| 1|101
+cg_p0   | 2| 2|202
+cg_p0   | 3|10|303
+cg_p0   | 4|11|404
+cg_p0   | 5| 2|505
+cg_p0   | 6|10|606
+cg_p0   | 7| 1|707
+(7 rows)
+
+
+starting permutation: b1 phigh pupd c1 psee
+step b1: BEGIN;
+step phigh: UPDATE cg_p SET v = v + 500 WHERE id IN (3, 4, 6);
+step pupd: WITH w AS (UPDATE cg_p t SET v = t.v + x.v FROM cg_x x WHERE x.id = t.id AND t.id < 8 RETURNING t.tableoid::regclass, t.id, t.k, t.v) SELECT * FROM w ORDER BY id; <waiting ...>
+step c1: COMMIT;
+step pupd: <... completed>
+tableoid|id|k|   v
+--------+--+-+----
+cg_p0   | 1|1| 101
+cg_p0   | 2|2| 202
+cg_p0   | 3|0| 803
+cg_p0   | 4|1| 904
+cg_p0   | 5|2| 505
+cg_p1   | 6|0|1106
+cg_p0   | 7|1| 707
+(7 rows)
+
+step psee: SELECT tableoid::regclass, * FROM cg_p WHERE id < 8 ORDER BY id;
+tableoid|id|k|   v
+--------+--+-+----
+cg_p0   | 1|1| 101
+cg_p0   | 2|2| 202
+cg_p0   | 3|0| 803
+cg_p0   | 4|1| 904
+cg_p0   | 5|2| 505
+cg_p1   | 6|0|1106
+cg_p0   | 7|1| 707
+(7 rows)
+
+
+starting permutation: b1 pmoved pupd c1 psee
+step b1: BEGIN;
+step pmoved: UPDATE cg_p SET v = v + 5000 WHERE id = 4;
+step pupd: WITH w AS (UPDATE cg_p t SET v = t.v + x.v FROM cg_x x WHERE x.id = t.id AND t.id < 8 RETURNING t.tableoid::regclass, t.id, t.k, t.v) SELECT * FROM w ORDER BY id; <waiting ...>
+step c1: COMMIT;
+step pupd: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step psee: SELECT tableoid::regclass, * FROM cg_p WHERE id < 8 ORDER BY id;
+tableoid|id|k|   v
+--------+--+-+----
+cg_p0   | 1|1|   1
+cg_p0   | 2|2|   2
+cg_p0   | 3|0|   3
+cg_p1   | 4|1|5004
+cg_p0   | 5|2|   5
+cg_p0   | 6|0|   6
+cg_p0   | 7|1|   7
+(7 rows)
+
