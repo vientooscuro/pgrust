@@ -205,7 +205,9 @@ fn portable(set: &[RecipeTpl]) -> Option<Portable> {
 
 /// A bitmap tree's template whose recheck a front hit reads from its own plan (D2754 `TreeTpl::heap`), or a bitmap
 /// morsel's, with each index walk detached (`SiteRecipe::detached`, cells of its own); the rest of either is plain data
-/// (the tree's shape, the plan node ids, the morsel's range recipe as a `Range` recipe is). `None` for any other rung.
+/// (the tree's shape, the plan node ids, the morsel's range recipe as a `Range` recipe is). A computed-key walk that reads
+/// its keys from the hit's own plan (`param_key::portable`) and a TID site's recipe (plain data) cross too. `None` for any
+/// other rung: a sample's and a rows road site's name their plan node by address.
 fn rung_portable(r: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn core::any::Any + Send + Sync>> {
     use crate::ops::scan::sites_heap::{Local, MorselTpl, TreeTpl};
     use gravity_hosts::ops::scan::bitmap_morsel::MorselBitmap;
@@ -226,7 +228,10 @@ fn rung_portable(r: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn co
         };
         return Some(Arc::new(Local(MorselTpl { range: t.range.clone(), bitmap }))); // alloc: Cold
     }
-    None
+    if let Some(t) = r.downcast_ref::<gravity_hosts::ops::scan::tid_sample::TidRecipe>() {
+        return Some(Arc::new(t.clone())); // alloc: Cold
+    }
+    crate::ops::scan::param_key::portable(&**r)
 }
 
 /// This backend's recipe set from a published one, as `registry` makes one: in a root of the adopting statement, each
@@ -549,6 +554,41 @@ pub(super) mod tests {
         assert!(portable(&[tree(None)]).is_none(), "a graph-bound recheck stays private");
         let (_, other) = crate::ops::scan::front_kind::fixture_tpls();
         assert!(portable(&[other]).is_none(), "an unknown rung stays private");
+    }
+
+    /// A computed-key walk crosses backends when its keys are read from the hit's own plan: the tier's copy holds nothing
+    /// of the recipe set's root, and each adopter copies it again. One that binds from the graph stays private.
+    #[test]
+    fn a_plan_keyed_walk_is_portable_and_copied_per_reader() {
+        use crate::ops::scan::param_key::{fixture_read, fixture_tpl};
+        use gravity_hosts_rig as rig;
+        let leaf = || {
+            let ctx = mcx::MemoryContext::new("front tier key walk");
+            let mcx = ctx.mcx();
+            let heap = types_rel::Relation::open(rig::heap_relation_data(mcx), None);
+            let index = types_rel::Relation::open(rig::index_relation_data(mcx, true), None);
+            let none = types_nodes::NodeList::nil();
+            gravity_hosts::SiteRecipe::from_plan(&heap, &index, &none, &none, types_storage::lock::NoLock, &[1]).unwrap()
+        };
+        let tag = types_nodes::NodeTag::T_OpExpr;
+        let mut root = mcx::SendRoot::new("front tier key lists");
+        let (mut words, mut ids, mut at) = (raw::tpl_list(&mut root), raw::tpl_list(&mut root), raw::tpl_list(&mut root));
+        words.push(0u16);
+        ids.push(5i32);
+        at.push((0usize, 2usize, tag));
+        let mine = fixture_tpl(leaf(), words, ids, Some(at));
+        let p = portable(&[mine]).expect("its keys are the plan's");
+        drop(root);
+        let RecipeTpl::Rung(tier) = &p.0[0] else { panic!("a rung") };
+        assert_eq!(fixture_read(&**tier), (vec![0], vec![5], vec![(0, 2, tag)], 3, true));
+        let adopted = std::thread::scope(|s| s.spawn(|| rung_portable(tier).expect("an adopter copies it")).join().unwrap());
+        assert!(!Arc::ptr_eq(&adopted, tier), "each adopter has its own");
+        assert_eq!(fixture_read(&*adopted), fixture_read(&**tier));
+        let mut root = mcx::SendRoot::new("front tier key lists");
+        let bound = fixture_tpl(leaf(), raw::tpl_list(&mut root), raw::tpl_list(&mut root), None);
+        assert!(portable(&[bound]).is_none(), "keys of the graph alone stay private");
+        let tid = gravity_hosts::ops::scan::tid_sample::TidRecipe { heap: 1, heap_natts: 1, attnos: vec![1], clauses: Vec::new(), range: false };
+        assert!(portable(&[RecipeTpl::Rung(Arc::new(tid))]).is_some(), "a TID site is plain data");
     }
 
     /// The tier is bounded by keys and by bytes: past either the least recently used key goes.
