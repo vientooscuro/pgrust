@@ -50,6 +50,20 @@ right or refused
 (1 row)
 
 
+starting permutation: columns rowsfrom
+step columns: SELECT cam_columns('json_to_recordset(json_build_array(json_build_object(''n'', 1, ''d'', 7))) AS x(n int, d cam_dom)');
+cam_columns     
+----------------
+right or refused
+(1 row)
+
+step rowsfrom: SELECT cam_columns('ROWS FROM (generate_series(1, 1), json_to_recordset(json_build_array(json_build_object(''n'', 1, ''d'', 7))) AS (n int, d cam_dom)) AS x(n, m, d)');
+cam_columns     
+----------------
+right or refused
+(1 row)
+
+
 starting permutation: wide
 step wide: SET work_mem = '64kB'; SET temp_file_limit = '20MB'; SELECT cam_wide(); RESET temp_file_limit; RESET work_mem;
 cam_wide       
