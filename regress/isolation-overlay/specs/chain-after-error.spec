@@ -1,8 +1,10 @@
 # AND CHAIN after an error goes on with what the failed transaction ran with, not with the session's defaults.
+# A savepoint's READ ONLY ends with the savepoint.
 session s1
 step serial	{ BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE; }
 step plain	{ BEGIN; }
 step late	{ SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY; }
+step late0	{ BEGIN ISOLATION LEVEL REPEATABLE READ; }
 step save	{ SAVEPOINT a; }
 step subro	{ SET TRANSACTION READ ONLY; }
 step back	{ ROLLBACK TO a; }
@@ -20,3 +22,5 @@ permutation serial save err rchain show end
 permutation serial save err back err cchain show end
 permutation plain save subro err rchain show end
 permutation serial err end plain err rchain show end
+permutation plain save subro cchain show end
+permutation late0 save subro rchain show end

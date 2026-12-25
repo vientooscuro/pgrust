@@ -1158,6 +1158,8 @@ fn CommitTransactionCommandInternal() -> PgResult<bool> {
             }
             match cur_block_state() {
                 TBLOCK_END => {
+                    // a savepoint's READ ONLY ended with it
+                    let savetc = save_transaction_characteristics_in(xp);
                     CommitTransaction(xp)?;
                     xp.with(|s| s.current_mut().block_state = TBLOCK_DEFAULT);
                     if xp.with(|s| s.current().chain) {

@@ -120,3 +120,29 @@ read committed|off      |off
 (1 row)
 
 step end: COMMIT;
+
+starting permutation: plain save subro cchain show end
+step plain: BEGIN;
+step save: SAVEPOINT a;
+step subro: SET TRANSACTION READ ONLY;
+step cchain: COMMIT AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation     |read_only|deferrable
+--------------+---------+----------
+read committed|off      |off       
+(1 row)
+
+step end: COMMIT;
+
+starting permutation: late0 save subro rchain show end
+step late0: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step save: SAVEPOINT a;
+step subro: SET TRANSACTION READ ONLY;
+step rchain: ROLLBACK AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation      |read_only|deferrable
+---------------+---------+----------
+repeatable read|off      |off       
+(1 row)
+
+step end: COMMIT;
