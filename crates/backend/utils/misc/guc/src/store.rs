@@ -205,6 +205,16 @@ pub(crate) fn with_store_mut_reporting<R>(f: impl FnOnce(&mut GucRegistry) -> R)
     with_store_mut_if(false, f)
 }
 
+/// with_store_mut for a module's load defining its settings: one at its built-in default moves no plan setting
+/// (`plan_settings_fingerprint` leaves it out). Only what `f` says it took from a placeholder does.
+pub(crate) fn with_store_mut_defining<R>(f: impl FnOnce(&mut GucRegistry) -> R, took: impl FnOnce(&R) -> bool) -> Option<R> {
+    let r = with_store_mut_if(false, f)?;
+    if took(&r) {
+        note_backings_moved();
+    }
+    Some(r)
+}
+
 /// with_store_mut for AtEOXact_GUC's pop: the plan settings move only when the pop changes a stacked one's value (a SET
 /// LOCAL to the value it had restores it as it is).
 pub(crate) fn with_store_mut_popping<R>(f: impl FnOnce(&mut GucRegistry) -> R) -> Option<R> {

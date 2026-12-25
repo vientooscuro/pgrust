@@ -347,7 +347,7 @@ impl Probe {
         };
         let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
         let built = (|| -> PgResult<Result<(PgVec<'static, OutCol>, Rc<TupleDescData<'static>>, probe::Scan<'static>), &'static str>> {
-            if let Some(why) = select::relation_refusal(&heap, &index, s, params, &mut ops)? {
+            if let Some(why) = select::relation_refusal(&heap, &index, s, params, &mut ops)?.or_else(|| select::column_refusal(&heap, s)) {
                 return Ok(Err(why));
             }
             probe::key_gates(&s.scan.indexqual)?;

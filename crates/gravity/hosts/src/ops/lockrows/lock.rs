@@ -163,7 +163,8 @@ impl LockHost {
             }
             // ExecLockRows: a row this command or a later one of the transaction updated is skipped (the Halloween rule)
             TM_Result::TM_SelfModified => Ok(Outcome::Skipped),
-            TM_Result::TM_Updated | TM_Result::TM_Deleted if xact_snapshot => Err(crate::serialization_failure()),
+            TM_Result::TM_Updated if xact_snapshot => Err(crate::serialization_failure()),
+            TM_Result::TM_Deleted if xact_snapshot => Err(crate::concurrent_delete()),
             // ExecLockRows' elogs print the status number (%u)
             TM_Result::TM_Updated => Err(Box::new(PgError::error(format!("unexpected table_tuple_lock status: {}", TM_Result::TM_Updated as u32)))), // alloc: Cold
             TM_Result::TM_Deleted | TM_Result::TM_WouldBlock => Ok(Outcome::Skipped),

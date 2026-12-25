@@ -224,7 +224,7 @@ step s1db: DELETE FROM mb WHERE id = 2;
 step s3j: SELECT a.id, a.v, b.id, b.w FROM ma a JOIN mb b ON b.a_id = a.id WHERE a.v > 0 AND b.w < 50 FOR UPDATE; <waiting ...>
 step s1c: COMMIT;
 step s3j: <... completed>
-ERROR:  could not serialize access due to concurrent update
+ERROR:  could not serialize access due to concurrent delete
 step s3c: COMMIT;
 
 starting permutation: s3sr s3snap s1b s3j s1c s3c
@@ -254,5 +254,5 @@ step s1da: DELETE FROM ma WHERE id = 2;
 step s3j: SELECT a.id, a.v, b.id, b.w FROM ma a JOIN mb b ON b.a_id = a.id WHERE a.v > 0 AND b.w < 50 FOR UPDATE; <waiting ...>
 step s1c: COMMIT;
 step s3j: <... completed>
-ERROR:  could not serialize access due to concurrent update
+ERROR:  could not serialize access due to concurrent delete
 step s3c: COMMIT;

@@ -1,24 +1,30 @@
 Parsed test spec with 3 sessions
 
 starting permutation: x b2 one free c2
-step x: EXPLAIN (COSTS OFF) SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
-QUERY PLAN                           
--------------------------------------
-LockRows                             
-  ->  Merge Left Join                
-        Merge Cond: (o.id = i.oid)   
-        ->  Sort                     
-              Sort Key: o.id         
-              ->  Seq Scan on rpl_o o
-                    Filter: (st = 0) 
-        ->  Sort                     
-              Sort Key: i.oid        
-              ->  Seq Scan on rpl_i i
-                    Filter: (q > 34) 
-(11 rows)
+step x: EXPLAIN (COSTS OFF) SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+QUERY PLAN                                 
+-------------------------------------------
+LockRows                                   
+  ->  Merge Left Join                      
+        Merge Cond: (o.id = j.oid)         
+        ->  Merge Left Join                
+              Merge Cond: (o.id = i.oid)   
+              ->  Sort                     
+                    Sort Key: o.id         
+                    ->  Seq Scan on rpl_o o
+                          Filter: (st = 0) 
+              ->  Sort                     
+                    Sort Key: i.oid        
+                    ->  Seq Scan on rpl_i i
+                          Filter: (q > 34) 
+        ->  Sort                           
+              Sort Key: j.oid              
+              ->  Seq Scan on rpl_i j      
+                    Filter: (q < 4)        
+(17 rows)
 
 step b2: BEGIN;
-step one: SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step one: SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
 id| q
 --+--
  2|  
@@ -42,7 +48,7 @@ starting permutation: b1 odd2 b2 one c1 free c2
 step b1: BEGIN;
 step odd2: UPDATE rpl_o SET st = 1 WHERE id = 2;
 step b2: BEGIN;
-step one: SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; <waiting ...>
+step one: SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; <waiting ...>
 step c1: COMMIT;
 step one: <... completed>
 id| q
@@ -65,7 +71,7 @@ step c2: COMMIT;
 
 starting permutation: b2 many free c2
 step b2: BEGIN;
-step many: SELECT 1 AS one; SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; SELECT 3 AS three;
+step many: SELECT 1 AS one; SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; SELECT 3 AS three;
 one
 ---
   1
@@ -96,7 +102,7 @@ id
 step c2: COMMIT;
 
 starting permutation: prep b2 exec free c2 b1 touch2 b2 exec c1 free c2 dealloc
-step prep: PREPARE p (int) AS SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = $1 ORDER BY o.id FOR UPDATE OF o;
+step prep: PREPARE p (int) AS SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = $1 ORDER BY o.id FOR UPDATE OF o;
 step b2: BEGIN;
 step exec: EXECUTE p (0);
 id| q
@@ -145,7 +151,7 @@ step dealloc: DEALLOCATE p;
 
 starting permutation: b2 decl f1 free fall free c2
 step b2: BEGIN;
-step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
 step f1: FETCH 1 FROM c;
 id|q
 --+-
@@ -185,7 +191,7 @@ step c2: COMMIT;
 
 starting permutation: b2 declin f1 free fall free c2
 step b2: BEGIN;
-step declin: SELECT 1 AS one; DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step declin: SELECT 1 AS one; DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
 one
 ---
   1
@@ -230,7 +236,7 @@ step c2: COMMIT;
 
 starting permutation: b2 decllock fall free c2
 step b2: BEGIN;
-step decllock: SELECT id FROM rpl_o WHERE id = 7 FOR UPDATE; DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step decllock: SELECT id FROM rpl_o WHERE id = 7 FOR UPDATE; DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
 id
 --
  7
@@ -257,7 +263,7 @@ step c2: COMMIT;
 
 starting permutation: b2 whole free c2
 step b2: BEGIN;
-step whole: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; FETCH ALL FROM c;
+step whole: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; FETCH ALL FROM c;
 id| q
 --+--
  2|  
@@ -279,7 +285,7 @@ step c2: COMMIT;
 
 starting permutation: b2 decl f1 curof fall free c2
 step b2: BEGIN;
-step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
 step f1: FETCH 1 FROM c;
 id|q
 --+-
@@ -310,7 +316,7 @@ starting permutation: b1 odd2 b2 decl fall c1 free c2
 step b1: BEGIN;
 step odd2: UPDATE rpl_o SET st = 1 WHERE id = 2;
 step b2: BEGIN;
-step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
 step fall: FETCH ALL FROM c; <waiting ...>
 step c1: COMMIT;
 step fall: <... completed>
@@ -522,7 +528,7 @@ starting permutation: b1 touch2 ser2 decl fall c1 c2
 step b1: BEGIN;
 step touch2: UPDATE rpl_o SET st = st WHERE id = 2;
 step ser2: BEGIN ISOLATION LEVEL SERIALIZABLE;
-step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
+step decl: DECLARE c CURSOR FOR SELECT o.id, i.q FROM rpl_o o LEFT JOIN rpl_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rpl_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o;
 step fall: FETCH ALL FROM c; <waiting ...>
 step c1: COMMIT;
 step fall: <... completed>

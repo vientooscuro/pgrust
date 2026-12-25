@@ -169,7 +169,9 @@ fn verdict_held(gx: &Gx<'_, '_>, k: usize, marks: &[RowMark], road: Road<'_>, la
     // the lock's own pipeline (hashjoin drain/spool_admit.rs `free_lock`: its outer the nullable side, a drained build row
     // carrying the outer's NULL ctid, so the rerun probe has no outer row and the rerun drain null-extends it again)
     let refs = marks.iter().all(|m| m.lock != LockKind::None || m.mark == RowMarkType::ROW_MARK_REFERENCE);
-    let rdrain = |q: usize| refs && gx.free_lock(k, k).is_some() && gx.spooled_drain(q).is_some_and(|(d, _)| d == k);
+    // Or whose spooled drain fills the Sort the lock's pipeline reads (`sorted_lock`), that drain with it
+    let sorted = |d: usize| gx.sorted_lock(k, d).is_some() && (0..d).any(|p| gx.spooled_drain(p).is_some_and(|(x, _)| x == d));
+    let rdrain = |q: usize| refs && (sorted(q) || gx.spooled_drain(q).is_some_and(|(d, _)| sorted(d) || d == k && gx.free_lock(k, k).is_some()));
     let outer = |q: usize, o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Probe { jointype, .. } | JoinDesc::Merge { jointype, .. } | JoinDesc::Nest { jointype, .. } | JoinDesc::Drain { jointype, .. }) if !matches!(*jointype, JoinType::JOIN_INNER | JoinType::JOIN_SEMI | JoinType::JOIN_RIGHT_SEMI) && !(refs && *jointype == JoinType::JOIN_LEFT) && !(*jointype == JoinType::JOIN_RIGHT && rdrain(q)));
     // D3592: nor a LEFT nest whose inner enters a COPY mark's stored row (rerun/epq/marks.rs `producer_copy`): a
     // null-extended row's NULL whole row is the empty copy (D1685), the re-open's no row, so the rerun nest

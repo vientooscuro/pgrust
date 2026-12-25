@@ -155,6 +155,24 @@ fn check_slot(n: &Var, types: &[Oid], tdtypeid: Oid) -> PgResult<()> {
     Ok(())
 }
 
+/// Whether column `attno` of a table is there and of type `typ` (`check_column` with no error to raise).
+pub fn column_is(attno: i16, typ: Oid, desc: &types_tuple::TupleDescData<'_>) -> bool {
+    attno > 0 && i32::from(attno) <= desc.natts && desc.attrs.get(attno as usize - 1).is_some_and(|a| !a.attisdropped && a.atttypid == typ)
+}
+
+/// `check_slot` of a table's row before any is read: column `attno`, which a plan reads as `typ`.
+pub fn check_column(attno: i16, typ: Oid, desc: &types_tuple::TupleDescData<'_>) -> PgResult<()> {
+    let natts = desc.natts.max(0) as usize;
+    let Some(a) = desc.attrs.get(attno as usize - 1).filter(|_| attno as usize <= natts) else { return Err(out_of_range(attno, natts)) };
+    if a.attisdropped {
+        return Err(dropped(attno, desc.tdtypeid));
+    }
+    if a.atttypid != typ {
+        return Err(wrong_type(attno, desc.tdtypeid, a.atttypid, typ));
+    }
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 fn out_of_range(attno: i16, natts: usize) -> Box<PgError> {
