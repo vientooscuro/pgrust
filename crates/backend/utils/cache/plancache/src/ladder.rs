@@ -142,6 +142,7 @@ pub fn GetAdmittedPlan(
         hash.finish()
     });
     let at = tried_now();
+    let mut cut_short = false;
     let hint = if cursor { with_cache(|pc| pc.cursor_rungs.iter().find(|t| t.query == query).map(|t| (t.rung, t.at))) } else { None };
     if matches!(hint, Some((None, then)) if then == at && params.is_null()) {
         return Ok(None);
@@ -150,7 +151,10 @@ pub fn GetAdmittedPlan(
         for rung in rungs {
             with_source(h, |src| src.rung = Some(rung as u8));
             // The rungs built so far are still plans of the refused one's query.
-            let Some(plan) = build_instead(h, refused, bound, queryEnv)? else { break };
+            let Some(plan) = build_instead(h, refused, bound, queryEnv)? else {
+                cut_short = true;
+                break;
+            };
             with_cache(|pc| {
                 let saved = source_mut(pc, h).is_saved;
                 let p = plan_mut(pc, plan);
@@ -184,7 +188,7 @@ pub fn GetAdmittedPlan(
         ReleaseCachedPlan(plan);
     }
     found?;
-    if cursor && (chosen.is_some() || params.is_null()) {
+    if cursor && (chosen.is_some() || params.is_null() && !cut_short) {
         let rung = chosen.as_ref().map(|c| c.1 as u8);
         with_cache(|pc| {
             pc.cursor_rungs.retain(|t| t.query != query);
