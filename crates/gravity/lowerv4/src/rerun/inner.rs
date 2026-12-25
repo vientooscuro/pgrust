@@ -746,15 +746,9 @@ impl<'g> Inner<'g> {
             b.switch_to(l_copy);
             b.br(l_open, &[env.zero]);
             b.switch_to(l_src);
-            // D3592: an inner the nest's rerun set refills (Odoo's last-progress subquery, a LIMIT over a Sort) opens
-            // as below otherwise; under the stored row the set never runs, as EvalPlanQual never runs the subquery
-            let r = match self.rerun.is_some() {
-                true => self.open_src(b, env),
-                false => {
-                    self.source.reopen(b, env);
-                    self.source.open(b, env)
-                }
-            };
+            // any other open is the inner's own, its gates and its rerun set's run (D3592: Odoo's last-progress subquery, a
+            // LIMIT over a Sort) included; under the stored row none of them runs, as EvalPlanQual never runs the subquery
+            let r = self.open_src(b, env);
             b.br(l_open, &[r]);
             b.switch_to(l_open);
             let r = b.block_params(l_open)[0];
