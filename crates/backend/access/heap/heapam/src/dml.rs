@@ -742,7 +742,7 @@ fn heap_multi_insert_internal<'mcx>(
         }
     }
 
-    multi_insert_prepared(relation, &mut heaptuples, options, bistate)?;
+    multi_insert_prepared(relation, &mut heaptuples, xid, options, bistate)?;
 
     for (slot, t) in slots.iter_mut().zip(&heaptuples) {
         slot.base_mut().tts_tid = t.t_self;
@@ -784,7 +784,7 @@ pub fn heap_multi_insert_tuples(
                 HeapTupleData::from_raw_parts(t.header_ptr().cast_mut(), t.t_len, t.t_self, t.t_tableOid)
             });
         }
-        multi_insert_prepared(relation, &mut views, options, bistate)?;
+        multi_insert_prepared(relation, &mut views, xid, options, bistate)?;
         for (t, v) in tuples.iter_mut().zip(&views) {
             t.t_self = v.t_self;
         }
@@ -796,6 +796,7 @@ pub fn heap_multi_insert_tuples(
 fn multi_insert_prepared(
     relation: &RelationData<'_>,
     heaptuples: &mut [HeapTupleData<'_>],
+    xid: TransactionId,
     options: i32,
     mut bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
 ) -> PgResult<()> {
