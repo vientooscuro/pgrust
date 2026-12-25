@@ -479,8 +479,11 @@ test: markvis-snapshot
 test: markvis-dml
 test: markvis-abort
 test: markvis-ssi
+test: lateral-copy-recheck
 test: lockrows-concurrent-delete
 test: lockrows-claim-hash
 test: lockrows-sort-over-drain
 test: lockrows-partition-join
+test: setop-nest-resume
+test: spool-lock-rows
 test: listed-constant-length

@@ -142,7 +142,13 @@ pub fn resolve<'g>(px: &mut Px<'g, '_>) -> Vec<Mechs<'g>> {
             steps.iter_mut().for_each(|s| s.end_is(&*end));
             // D732-rest: a COPY-marked subquery's pipeline enters its stored row (copy_row.rs)
             let source = match if src == k { crate::rerun::epq::copy_row::entry(px, k) } else { None } {
-                Some(e) => crate::rerun::epq::copy_row::wrap(mcx, source, e),
+                Some(mut e) => {
+                    // a pull-form Material's reader runs this scan itself, past the entry
+                    if !matches!(crate::pipes::spool_fill(gx, k), Ok((_, true))) {
+                        e.refuses = crate::rerun::epq::marks::guard_copy(px, k, e.rti);
+                    }
+                    crate::rerun::epq::copy_row::wrap(mcx, source, e)
+                }
                 None => source,
             };
             out.push(Mechs::shaped(px, src, k, source, steps, end)); // alloc: Program

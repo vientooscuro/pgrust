@@ -680,6 +680,7 @@ impl Entry {
     }
 
     fn release(&mut self, key: Option<PlanKey>, mut node: Box<Node>) {
+        node.rechecks = false;
         if node.state() == NodeState::Bound {
             node.drop_error_locks();
         }
@@ -1739,6 +1740,7 @@ impl Entry {
         self.stats.rechecks += 1;
         let stopped_instr = core::mem::replace(&mut self.recheck_instr, core::ptr::null_mut());
         let mut node = self.acquire(key, program, derive)?;
+        node.rechecks = true;
         for i in 0..program.sites.len() {
             if let Some(s) = node.source_mut(i) {
                 substitute(i, s);
