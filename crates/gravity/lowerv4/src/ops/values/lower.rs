@@ -66,6 +66,8 @@ struct Values<'g> {
     /// D732: the copy site a write's / lock's COPY row mark on this scan stores its row in (`marks.rs`); under a recheck
     /// (`POS_COPY`) the source is that one row, read from the stored record (EvalPlanQualFetchRowMark's copy leg).
     copy: Option<std::rc::Rc<core::cell::Cell<usize>>>,
+    /// Whether a recheck without the stored row refuses (marks.rs `guard_copy`).
+    guard: crate::rerun::epq::marks::Guard,
     mcx: Mcx<'g>,
 }
 
@@ -169,7 +171,9 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
         false => PgVec::new_in(mcx),
     };
     let rti = u32::from(*scanrelid);
+    let mut guard = crate::rerun::epq::marks::Guard::default();
     let copy = crate::rerun::epq::marks::copied(gx, rti).then(|| {
+        guard = crate::rerun::epq::marks::guard_copy(px, k, rti);
         // mergecmd 9 (COPYROW): the site marks.rs `copy_pos` made first for a rechecking pipeline's own VALUES scan
         if let Some(at) = px.ext::<crate::rerun::epq::marks::CopySites>(crate::face::kinds::Face::End).and_then(|c| c.0.iter().find(|e| e.0 == rti)).map(|e| e.1.clone()) {
             return at;
@@ -178,7 +182,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
         px.ext_mut::<crate::rerun::epq::marks::CopySites>(crate::face::kinds::Face::End).0.push_in((rti, at.clone()));
         at
     });
-    mcx::pg_box_dyn!(mcx, Values { rows, gates, outs, code, lits: lit, xparams, node, copy, mcx } => dyn SourceMech + 'g)
+    mcx::pg_box_dyn!(mcx, Values { rows, gates, outs, code, lits: lit, xparams, node, copy, guard, mcx } => dyn SourceMech + 'g)
 }
 
 /// D4449: the slots of `cell_out`'s memo (a list's column types, by type OID modulo the count; a type that meets another
@@ -216,6 +220,9 @@ impl<'g> SourceMech for Values<'g> {
             None => b.iconst(Type::I64, self.rows.len() as i64),
         };
         if let Some(c) = self.copy.as_ref().map(|c| c.get()) {
+            if self.guard.get() {
+                crate::rerun::epq::copy_row::refuse_plain(b, env, Some(c));
+            }
             // D1685: the empty copy (a null-extended row's) is no row
             let one = b.iconst(Type::I64, 1);
             let none = crate::rerun::epq::copy_row::none(b, env, c);

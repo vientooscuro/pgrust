@@ -383,6 +383,8 @@ pub struct Node {
     /// D2881: the next `call_claim_at` is a later claim of its pipeline's run (`Entry::claim_at` sets it; the call takes it):
     /// the call carries `FLAG_LATER_CLAIM`.
     pub(crate) later_claim: bool,
+    /// The node serves an EvalPlanQual recheck (`Entry::recheck`, until its release): every call carries `FLAG_RECHECK`.
+    pub(crate) rechecks: bool,
     /// Sort give-back: the statement (`mcx::revoke::statement`) and revoke generation whose ask this Node's finished sorts last
     /// answered (`give_back_sorts`, between calls), apart from its home's cut (`Inner::revoke_seen`, set at a poll too).
     sorts_revoked: (usize, u32),
@@ -487,7 +489,7 @@ impl Node {
         let sched = crate::lives::Schedule::of_in(&program, a);
         let exec_mark = a.mark();
         let rels = inner.rels_read();
-        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, producers, later_claim: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
+        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, producers, later_claim: false, rechecks: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
         node.inner.spill = &mut *node.spill as *mut SpillTable;
         node.inner.spill_index = 0;
         node

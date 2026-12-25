@@ -5,7 +5,7 @@
 
 use gravity_abi::PtrWord;
 use gravity_abi::breaker::HashAgg;
-use gravity_abi::ctx::{FLAG_LATER_CLAIM, FLAG_RESUME, RESUME_NONE};
+use gravity_abi::ctx::{FLAG_LATER_CLAIM, FLAG_RECHECK, FLAG_RESUME, RESUME_NONE};
 use gravity_abi::status::Status;
 
 use crate::mem::spill::region_live;
@@ -248,7 +248,7 @@ impl Node {
             let n = &mut *this;
             assert_eq!(n.state, NodeState::Bound, "call on a {:?} node", n.state);
             let ctx = n.inner.ctx;
-            let arm = n.arm_flag(pipeline) | n.pending_flags(pipeline);
+            let arm = n.arm_flag(pipeline) | n.pending_flags(pipeline) | if n.rechecks { FLAG_RECHECK } else { 0 };
             let later = if core::mem::take(&mut n.later_claim) { FLAG_LATER_CLAIM } else { 0 };
             (*ctx).flags = arm | later | if resume { FLAG_RESUME } else { 0 };
             (*ctx).claim = claim;
@@ -306,7 +306,7 @@ impl Node {
             assert_eq!(n.state, NodeState::Bound, "call on a {:?} node", n.state);
             let ctx = n.inner.ctx;
             n.inner.out.cap = call.out_cap as i64;
-            let arm = n.arm_flag(pipeline);
+            let arm = n.arm_flag(pipeline) | if n.rechecks { FLAG_RECHECK } else { 0 };
             (*ctx).flags = arm | n.pending_flags(pipeline) | if call.resume { FLAG_RESUME } else { 0 };
             if !call.resume {
                 (*ctx).resume = RESUME_NONE;
