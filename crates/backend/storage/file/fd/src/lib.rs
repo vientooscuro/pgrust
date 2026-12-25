@@ -78,7 +78,7 @@ pub use vfd::{
     io_direct_flags, max_files_per_process, max_safe_fds, set_io_direct_flags, set_max_safe_fds,
     AcquireExternalFD, BasicOpenFile, BasicOpenFilePerm, InitFileAccess, InitTemporaryFileAccess,
     MakePGDirectory, MakePGDirectoryPath, ReattachRetainedFileAccess, ReleaseExternalFD,
-    ReserveExternalFD, ShedIdleFiles, FileAccessReady, TempFileAccessReady, temp_account, charge_temp_to,
+    ReserveExternalFD, ShedIdleFiles, FileAccessReady, TempFileAccessReady, temp_account, charge_temp_to, hold_temp_charge, TempHeld,
 };
 
 pub fn init_seams() {

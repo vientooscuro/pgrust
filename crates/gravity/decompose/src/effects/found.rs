@@ -58,15 +58,23 @@ pub struct Found {
     /// A call that advances a sequence or the PRNG, which an error does not take back (`types_core::quiet::outlives_abort`),
     /// or an unknown node.
     pub outlives_abort: bool,
+    /// A nextval call: its act stays inside the call but for the number, which is taken for good (`trace_of`).
+    pub takes_number: bool,
+    /// A current_setting call: it may read any setting, where another STABLE call reads the ones PostgreSQL's own functions do.
+    pub reads_any_setting: bool,
+    /// A call whose answer DDL moves (`types_core::quiet::reads_catalog`).
+    pub reads_catalog: bool,
+    /// A call that may answer otherwise later in the transaction (`types_core::quiet::moves_in_transaction`).
+    pub moves: bool,
 }
 
 impl Found {
-    pub const CLEAN: Found = Found { volatility: Volatility::Immutable, raise_free: true, rescan_stable: true, parallel: Parallel::Safe, user_call: false, acts_past_call: false, local_state: false, order_call: false, acts: false, may_write: false, insert_moves: false, outlives_abort: false };
+    pub const CLEAN: Found = Found { volatility: Volatility::Immutable, raise_free: true, rescan_stable: true, parallel: Parallel::Safe, user_call: false, acts_past_call: false, local_state: false, order_call: false, acts: false, may_write: false, insert_moves: false, outlives_abort: false, takes_number: false, reads_any_setting: false, reads_catalog: false, moves: false };
     /// A coercion to a domain: PostgreSQL 18.6 runs every CHECK of the domain chain at each one (ExecEvalConstraintCheck),
     /// and a CHECK may call user or VOLATILE code. One whose constraints the facts cannot read (`Facts::domain_checks`;
     /// D3796: the F4 walk reads those it can) fails closed: it acts, calls user code and may raise.
-    pub const DOMAIN_CHECK: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: true, parallel: Parallel::Safe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true, insert_moves: true, outlives_abort: true };
-    pub const UNKNOWN: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: false, parallel: Parallel::Unsafe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true, insert_moves: true, outlives_abort: true };
+    pub const DOMAIN_CHECK: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: true, parallel: Parallel::Safe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true, insert_moves: true, outlives_abort: true, takes_number: true, reads_any_setting: true, reads_catalog: true, moves: true };
+    pub const UNKNOWN: Found = Found { volatility: Volatility::Volatile, raise_free: false, rescan_stable: false, parallel: Parallel::Unsafe, user_call: true, acts_past_call: true, local_state: false, order_call: true, acts: true, may_write: true, insert_moves: true, outlives_abort: true, takes_number: true, reads_any_setting: true, reads_catalog: true, moves: true };
 
     pub(crate) fn add(&mut self, o: Found) {
         self.parallel = self.parallel.max(o.parallel);
@@ -81,6 +89,10 @@ impl Found {
         self.may_write |= o.may_write;
         self.insert_moves |= o.insert_moves;
         self.outlives_abort |= o.outlives_abort;
+        self.takes_number |= o.takes_number;
+        self.reads_any_setting |= o.reads_any_setting;
+        self.reads_catalog |= o.reads_catalog;
+        self.moves |= o.moves;
     }
 }
 
@@ -92,6 +104,10 @@ impl Found {
         self.local_state |= types_core::quiet::call_local_state(oid);
         self.insert_moves |= types_core::quiet::insert_moves(oid);
         self.outlives_abort |= types_core::quiet::outlives_abort(oid);
+        self.takes_number |= oid == types_core::quiet::NEXTVAL;
+        self.reads_any_setting |= types_core::quiet::CURRENT_SETTING.contains(&oid);
+        self.reads_catalog |= types_core::quiet::reads_catalog(oid);
+        self.moves |= types_core::quiet::moves_in_transaction(oid);
         let (act, draw) = (types_core::quiet::call_local_act(oid), types_core::quiet::call_local_draw(oid));
         self.order_call |= p.volatility == Volatility::Volatile && (crate::effects::user_code(oid) || act && !draw || types_core::quiet::call_local_state(oid));
     }
@@ -101,6 +117,94 @@ impl Found {
     pub fn stable_node(&mut self) {
         self.volatility = self.volatility.max(Volatility::Stable);
     }
+}
+
+/// What reading ahead of a reader may show (`trace_of`): what of the session its rows read, and whether a row may raise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ahead {
+    pub settings: Settings,
+    /// Names, definitions or privileges out of the catalogs.
+    pub catalog: bool,
+    pub may_raise: bool,
+}
+
+/// What a statement's rows may read of the session's settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settings {
+    /// No STABLE call: what an IMMUTABLE one still reads (`types_core::quiet::IMMUTABLE_READS`).
+    Immutable,
+    /// What STABLE functions and input / output calls read: any but those no value depends on.
+    Common,
+    /// current_setting: any at all.
+    Any,
+}
+
+/// Why reading rows of `stmt` that its reader never takes would leave a trace, `Ok` when it leaves none: a SELECT that
+/// writes and locks nothing and calls no user function, and no call of which answers otherwise at a later FETCH (the clock, a
+/// random draw, the transaction's xid), unless PostgreSQL makes them all at the first one too (`first_row_whole`). With `Ok`,
+/// the settings a row read ahead holds as they were.
+pub fn trace_of<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef) -> Result<Ahead, &'static str> {
+    if stmt.commandType != types_nodes::nodes_enums::CmdType::CMD_SELECT || stmt.hasModifyingCTE {
+        return Err("it writes");
+    }
+    if !stmt.rowMarks.is_nil() {
+        return Err("it locks the rows it reads (FOR UPDATE / FOR SHARE)");
+    }
+    // user code of any volatility: where its error is held for a row no one reads and then dropped, what it left (its owner's
+    // rights, its SET clause, its snapshot) would stay with the session
+    let (f, typed) = crate::rerun::of_all_plans_typed(stmt, facts, arena);
+    match (f.may_write || f.user_call || typed, f.takes_number, f.acts_past_call || f.local_state) {
+        (true, ..) => Err("it runs user code (a function, an operator, a cast or a type's own function)"),
+        (_, true, _) => Err("it takes sequence numbers (nextval)"),
+        (.., true) => Err("it calls a volatile function that leaves a trace"),
+        _ if (f.volatility == Volatility::Volatile || f.moves) && first_row_whole(stmt, facts, arena).is_none() => Err("it calls a function that answers otherwise at a later fetch"),
+        _ => Ok(Ahead {
+            settings: match f.volatility {
+                _ if f.reads_any_setting => Settings::Any,
+                Volatility::Immutable => Settings::Immutable,
+                _ => Settings::Common,
+            },
+            catalog: f.reads_catalog,
+            may_raise: !f.raise_free,
+        }),
+    }
+}
+
+/// What PostgreSQL's first FETCH of a statement has done (`first_row_whole`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Whole {
+    /// What is left to evaluate at each row's own FETCH raises nothing, or does so for the row an ORDER BY puts there.
+    pub raises_in_place: bool,
+}
+
+/// PostgreSQL's first FETCH of `stmt` reads all its input: its root is a Sort, or an Agg with no sorted input, under a LIMIT
+/// and projections. What it evaluates as it hands each row on (the projections, the Agg's target list and HAVING, per group)
+/// calls nothing whose answer moves.
+pub fn first_row_whole<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef) -> Option<Whole> {
+    let (mut at, mut quiet) = (stmt.planTree, true);
+    while let Some(n) = at {
+        if n.as_sort().is_some() {
+            return Some(Whole { raises_in_place: true });
+        }
+        let p = n.as_plan()?;
+        for e in p.targetlist.iter().chain(p.qual.iter()) {
+            let f = crate::rerun::of_expr(stmt, facts, arena, e);
+            if f.volatility == Volatility::Volatile || f.moves {
+                return None;
+            }
+            quiet &= f.raise_free;
+        }
+        if n.as_agg().is_some_and(|a| a.groupingSets.is_nil() && matches!(a.aggstrategy, crate::ops::shared::agg::AGG_PLAIN | crate::ops::shared::agg::AGG_HASHED)) {
+            return Some(Whole { raises_in_place: quiet });
+        }
+        at = match (n.as_result(), n.as_subquery_scan()) {
+            (Some(r), _) if r.resconstantqual.is_none() => p.lefttree,
+            (_, Some(s)) => s.subplan,
+            _ if n.as_limit().is_some() => p.lefttree,
+            _ => return None,
+        };
+    }
+    None
 }
 
 /// D3374: SubPlan `s` (`f`: rerun.rs `of_subplan`'s facts for it) may run where PostgreSQL skips it, unseen but for its

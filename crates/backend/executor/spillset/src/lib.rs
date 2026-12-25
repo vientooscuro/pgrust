@@ -41,8 +41,9 @@ const MAX_PHYSICAL_FILESIZE: i64 = 0x4000_0000; // buffile.rs segment size
 /// (`PrepareTempTablespaces`, `OpenTemporaryFile`: the session's temp tablespace, deleted at close and at abort). Its last
 /// byte is written first, so the whole length is charged against `temp_file_limit` (53400 past it, FileWrite's check, as a
 /// PostgreSQL spill of those bytes would be), then its blocks are allocated (`FileFallocate`: a mapped page written back
-/// never meets a full disk). `map` maps the descriptor; the file is closed after it, which unlinks it: a mapping keeps it.
-pub fn with_map_file<T>(bytes: u64, map: impl FnOnce(i32) -> T) -> PgResult<T> {
+/// never meets a full disk). `map` maps the descriptor; the file is closed after it, which unlinks it: a mapping keeps it,
+/// and holds its bytes' charge (`TempHeld`) as long: a store of many maps is one spill to the limit.
+pub fn with_map_file<T>(bytes: u64, map: impl FnOnce(i32) -> T) -> PgResult<(T, Option<::fd::TempHeld>)> {
     let _io = runtime::blocking_io_section();
     ::fd::PrepareTempTablespaces()?;
     let file = ::fd::OpenTemporaryFile(false)?;
@@ -66,7 +67,7 @@ pub fn with_map_file<T>(bytes: u64, map: impl FnOnce(i32) -> T) -> PgResult<T> {
             _ => Err(io_error("open", ::types_error::ERRCODE_IO_ERROR)),
         }
     })();
-    let mapped = laid.map(map);
+    let mapped = laid.map(|raw| (map(raw), ::fd::hold_temp_charge(file)));
     // the close deletes the file (a temporary file's FD_DELETE_AT_CLOSE); a mapping of it keeps its blocks until unmapped
     let closed = ::fd::FileClose(file);
     let t = mapped?;

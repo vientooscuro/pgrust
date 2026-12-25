@@ -267,18 +267,19 @@ pub fn start_write(plan: &PlannedStmt<'_>, query_desc: QueryDescHandle, eflags: 
 }
 
 /// The cheapest plan of `source`'s statement Gravity admits, pinned for the caller; `refused` the plan it did not,
-/// `nested`: a function's statement.
+/// `nested`: a function's statement; `cursor`: a cursor's plain read.
 pub fn admitted_plan(
     source: plancache::CachedPlanSourceHandle,
     params: ParamListHandle,
     query_env: QueryEnvHandle,
     refused: CachedPlanHandle,
     nested: bool,
+    cursor: bool,
 ) -> PgResult<Option<CachedPlanHandle>> {
     if !gravity_entry_seams::admit_whole::is_installed() {
         return Ok(None);
     }
-    plancache::GetAdmittedPlan(source, params, query_env, refused, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, nested))
+    plancache::GetAdmittedPlan(source, params, query_env, refused, cursor, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, nested))
 }
 
 /// A plan found for a refused write: its pin, and the plan source made for the search, released on every road.
@@ -348,7 +349,7 @@ pub fn plan_run_instead<'s>(
         }
     };
     // (a locking SELECT's as `start_other_plan` asks)
-    held.0 = admitted_plan(source, params, query_env, cplan, !write)?;
+    held.0 = admitted_plan(source, params, query_env, cplan, !write, false)?;
     if held.0.is_none() {
         warn()?;
         return Ok(None);
@@ -401,7 +402,7 @@ fn run_replanned(
     let mut held = Replanned(None, None);
     let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
     held.1 = own.then_some(source);
-    let Some(new) = admitted_plan(source, params, query_env, cplan, false)? else { return Err(error) };
+    let Some(new) = admitted_plan(source, params, query_env, cplan, false, false)? else { return Err(error) };
     held.0 = Some(new);
     let Some(stmt) = held.stmt() else { return Err(error) };
     if execmain_seams::note_cplan_for_query_desc::is_installed() {
@@ -578,15 +579,18 @@ pub fn PortalStartFrom(
     statement: Option<StatementSource<'_>>,
 ) -> PgResult<()> {
     let stmts = portal.borrow().stmts;
-    let locks = !stmts.is_null() && matches!(stmt_list::resolve(stmts), [s] if plancache::replannable_lock(s));
-    match portal_start(portal, params, eflags, snapshot.clone(), locks)? {
+    // A cursor's plan is its own (cursor_tuple_fraction), so one Gravity refuses may have an ordinary query's beside it. The
+    // protocol's unnamed portal of a plain read looks for another plan at Bind (tcop `bind_alternative`).
+    let named = !portal.borrow().name.is_empty();
+    let again = !stmts.is_null() && matches!(stmt_list::resolve(stmts), [s] if plancache::replannable_lock(s) || named && plancache::plain_read(s));
+    match portal_start(portal, params, eflags, snapshot.clone(), again)? {
         gravity_entry_seams::BindOutcome::Alternative { error, .. } => start_other_plan(portal, params, eflags, snapshot, statement, error),
         gravity_entry_seams::BindOutcome::Bound(_) => Ok(()),
     }
 }
 
-/// A portal's row-locking SELECT Gravity refused at its admission (`error`), started under another plan of it, which takes
-/// the refused one's place in the portal.
+/// A portal's row-locking SELECT or a cursor's, which Gravity refused at its admission (`error`), started under another plan,
+/// which takes the refused one's place in the portal.
 #[cold]
 fn start_other_plan(
     portal: &Portal<'static>,
@@ -596,6 +600,7 @@ fn start_other_plan(
     statement: Option<StatementSource<'_>>,
     error: Box<types_error::PgError>,
 ) -> PgResult<()> {
+    let read = matches!(stmt_list::resolve(portal.borrow().stmts), [s] if plancache::plain_read(s)).then(|| error.clone());
     // a function the planner folds may CLOSE this very cursor, which PostgreSQL has not opened yet when it plans
     portalmem::PinPortal(portal)?;
     let found = run_protected(portal, false, || {
@@ -605,7 +610,7 @@ fn start_other_plan(
                 (p.cplan, p.queryEnv)
             };
             let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
-            let found = admitted_plan(source, params, query_env, cplan, true);
+            let found = admitted_plan(source, params, query_env, cplan, true, read.is_some());
             // a pinned plan outlives its dropped source (plancache `DropCachedPlan`)
             if own {
                 plancache::DropCachedPlan(source);
@@ -625,7 +630,11 @@ fn start_other_plan(
     if !old_plan.is_null() {
         plancache::ReleaseCachedPlan(old_plan);
     }
-    portal_start(portal, params, eflags, snapshot, false).map(|_| ())
+    portal_start(portal, params, eflags, snapshot, false)?;
+    if let Some(refusal) = read {
+        gravity_entry_seams::cursor_replanned::call(portal.borrow().queryDesc, refusal);
+    }
+    Ok(())
 }
 
 pub fn PortalStartBound(

@@ -1,0 +1,79 @@
+Parsed test spec with 2 sessions
+
+starting permutation: digits quotes zone user named xid seq draw
+step digits: SELECT cam('id / 7.0::float8', 'SET LOCAL extra_float_digits = 0', '2 / 7.0::float8');
+cam             
+----------------
+right or refused
+(1 row)
+
+step quotes: SELECT cam('quote_ident(''a'' || id)', 'SET LOCAL quote_all_identifiers = on', 'quote_ident(''a2'')');
+cam             
+----------------
+right or refused
+(1 row)
+
+step zone: SELECT cam('to_char(''2024-01-01 12:00+00''::timestamptz + id * interval ''1 hour'', ''HH24 TZH'')', 'SET LOCAL TimeZone = ''Asia/Tokyo''', 'to_char(''2024-01-01 14:00+00''::timestamptz, ''HH24 TZH'')');
+cam             
+----------------
+right or refused
+(1 row)
+
+step user: SELECT cam('current_user', 'SET LOCAL ROLE cam_role', 'current_user');
+cam             
+----------------
+right or refused
+(1 row)
+
+step named: SELECT cam('current_setting(''application_name'')', 'SET LOCAL application_name = ''moved''', 'current_setting(''application_name'')');
+cam             
+----------------
+right or refused
+(1 row)
+
+step xid: SELECT cam('pg_current_xact_id_if_assigned() IS NULL', 'INSERT INTO cam_log VALUES (1)', 'pg_current_xact_id_if_assigned() IS NULL');
+cam             
+----------------
+right or refused
+(1 row)
+
+step seq: SELECT cam('nextval(''cam_s'')', 'SELECT setval(''cam_s'', 100)', '101');
+cam             
+----------------
+right or refused
+(1 row)
+
+step draw: SELECT cam('random()', 'SELECT setseed(0.5)', 'SELECT random() FROM (SELECT setseed(0.5) OFFSET 0) s');
+cam             
+----------------
+right or refused
+(1 row)
+
+
+starting permutation: wide
+step wide: SET work_mem = '64kB'; SET temp_file_limit = '20MB'; SELECT cam_wide(); RESET temp_file_limit; RESET work_mem;
+cam_wide       
+---------------
+rows or refused
+(1 row)
+
+
+starting permutation: b1 open b2 r2 w2 w1 c2 c1
+step b1: SET enable_seqscan = off; BEGIN ISOLATION LEVEL SERIALIZABLE;
+step open: SELECT cam_open();
+cam_open       
+---------------
+read or refused
+(1 row)
+
+step b2: SET enable_seqscan = off; BEGIN ISOLATION LEVEL SERIALIZABLE;
+step r2: SELECT n FROM cam_w WHERE id = 1;
+n
+-
+0
+(1 row)
+
+step w2: UPDATE cam_t SET p = p WHERE id = 1900;
+step w1: UPDATE cam_w SET n = 1 WHERE id = 1;
+step c2: COMMIT;
+step c1: COMMIT;

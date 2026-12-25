@@ -155,6 +155,27 @@ pub fn plan_settings_fingerprint_uncached() -> Option<u64> {
     with_store(|reg| fingerprint_walk(reg, false))
 }
 
+/// The current values of every setting but those named in `but` and the two that show live counters.
+pub fn settings_fingerprint_but(but: &[&str]) -> u64 {
+    let live = ["in_hot_standby", "pgrust.resource_counters"];
+    with_store(|reg| {
+        let mut h = 0u64;
+        reg.iter().filter(|v| !but.contains(&v.name()) && !live.contains(&v.name())).for_each(|v| crate::registry::mix_current_value(v, &mut h));
+        h
+    })
+    .unwrap_or(0)
+}
+
+/// The current values of the settings named in `of`.
+pub fn settings_fingerprint_of(of: &[&str]) -> u64 {
+    with_store(|reg| {
+        let mut h = 0u64;
+        reg.iter().filter(|v| of.contains(&v.name())).for_each(|v| crate::registry::mix_current_value(v, &mut h));
+        h
+    })
+    .unwrap_or(0)
+}
+
 /// A mark that moves whenever any setting but a transaction option or the socket's may have moved on this thread (every
 /// store mutation but those `plan_settings_fingerprint` leaves out, a claim's carried backings, a new registry). The key
 /// for a memo of settings that reads none of `outside_plans`: unlike `store_mutation_count` it holds across a BEGIN that

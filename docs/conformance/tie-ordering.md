@@ -148,6 +148,43 @@ equal-sort-key groups on both sides before diffing):
   it (groups unrecoverable from the output) is compared by row count within
   the boundary tie group.
 
+## Rule 4: a statement with no ORDER BY has no row order
+
+The order of rows is not set by the query, so it is no surface at all: neither the order of the result, nor which rows a
+bare LIMIT, a cursor's `FETCH n` or an Execute's max_rows takes. A gate over such a statement compares the whole set as
+a multiset, and under a LIMIT the row count and each row's membership in the set without the LIMIT.
+
+Where this differs from the rules above: there the query names an order and only rows equal under it may move.
+
+Seen in the OzmaDB view census (cursor against PostgreSQL 19, 2026-12-24): of the 1348 views 23 return other rows or
+another order. In 7 the rows of an equal-key group are in another order, in 11 a LIMIT cuts such a group at another row,
+and 5 have no ORDER BY.
+
+A cursor whose plan has no program runs another plan of its statement (plancache `ladder.rs`). Under this rule it may return
+other rows of a bare LIMIT, and under rule 1 another order among rows equal under the ORDER BY; the ORDER BY itself holds. It
+is refused where the statement leaves a trace (nextval, a user function, a volatile call), and where a row's error could come
+at another FETCH: unless PostgreSQL's plan and the other one both read all their input for the first row (a Sort or a whole
+Agg at the root, under a LIMIT and projections).
+
+## Known difference: an error of a row read ahead of a cursor
+
+A cursor over a recursive CTE read through another CTE reads the recursion whole at its first FETCH. An error of its term is
+kept, and is the FETCH's where the statement has fewer rows before it than the FETCH asks for. Otherwise the FETCH is refused
+(0A000), though PostgreSQL may return its rows (the error lies past them) or raise the error itself (the rows counted come
+from a later arm of a UNION ALL, or the error is a hash build's, run before the term's first row). A cursor that
+runs another plan (rule 4) is refused at any error before its last row. A `FETCH ALL` raises the error, as PostgreSQL does.
+`scripts/cursor-ahead.py` ("raises at the fourth row") and `scripts/cursor-raises.py` show both.
+
+## When a cursor's rows are read ahead at all
+
+Reading ahead must not show. It is refused, at DECLARE, for a statement that writes, locks rows, runs user code, takes
+sequence numbers or calls anything that answers otherwise at a later FETCH (the clock, random, statement_timestamp, the
+transaction's xid, pg_cursors ..), unless PostgreSQL makes those calls at the first FETCH too; and under SERIALIZABLE, where a
+row the cursor never takes would count as read (`serializable-locks.md`). It is refused at the FETCH, or at the COMMIT of a
+WITH HOLD cursor, when a setting its expressions read has moved since the rows were computed: PostgreSQL gives the rows
+returned before in the old setting and the rest in the new one. And it is refused past a bound on memory and on temp files.
+`scripts/cursor-ahead.py` has a case of each.
+
 ## Note: ties inside an incremental sort's group (gravity)
 
 Which rows of an equal-full-key tie group come first out of an Incremental Sort

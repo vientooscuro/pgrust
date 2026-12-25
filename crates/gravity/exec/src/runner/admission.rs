@@ -363,6 +363,25 @@ pub(super) fn admit_any(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static Plan
 /// join only drops rows of (`IterDesc::thin`) is served: its pull asks for the rows each run owes (`thin_pull`).
 const COUNTED_PULL: &str = "Shape: a recursive union read through another CTE's plan no breaker reads whole, under a pull that may count its rows (a cursor FETCH n, an SPI cursor or a PL/pgSQL FOR loop, a SQL function's lazy row, a bounded Execute): the lowering runs that plan's seed whole before its first row, which a non-terminating union never ends, where PG returns the first n rows at once (D2230)";
 
+/// `COUNTED_PULL` as an error: what a run read ahead of its reader gives when it meets its bound (admit/entry `run_ahead`).
+pub(crate) fn counted_pull_error() -> Box<types_error::PgError> {
+    refused(&format!("graph: protocol: {COUNTED_PULL}")) // alloc: Cold
+}
+
+/// `why` is `COUNTED_PULL`'s refusal.
+pub(crate) fn counted_pull_refused(why: &str) -> bool {
+    why.contains(COUNTED_PULL)
+}
+
+/// `a` returns rows before an error PostgreSQL's reader may never reach (D2732, D2805): not served ahead of a reader that may
+/// stop.
+pub(crate) fn loud_pull(a: &Admitted) -> Option<&'static str> {
+    if seed_pull(a) {
+        return Some(LOUD_PULL);
+    }
+    set_pull(a).then_some(LOUD_SET_PULL)
+}
+
 /// lowerv4 ops/setop/recursive.rs names such a union (`IterDesc::through`) in the Generation protocol's `peer`.
 fn counted_pull(a: &Admitted) -> bool {
     use gravity_program::protos::{ProtoKind, NONE};

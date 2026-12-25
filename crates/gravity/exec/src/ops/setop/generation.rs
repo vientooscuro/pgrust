@@ -20,7 +20,7 @@
 //!
 //! The object lives in the protocol's `Live`, made at each execution's prepare (its handle laid in its word) and dropped at
 //! its end. Created by W8-RECURSE (owner M9-HOSTS).
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use gravity_abi::status::ERROR;
@@ -40,6 +40,8 @@ pub(super) const WORDS: usize = core::mem::size_of::<abi::GenCell>() / 8 + 1;
 pub(super) struct GenRt {
     held: RefCell<Option<Box<PgError>>>,
     seen: RefCell<Seen>,
+    /// A probe's (driver `mem::ahead`): a term error ended the union.
+    ended: Cell<bool>,
 }
 
 /// A recursive UNION's rows seen so far, by key image: each image's words once in `words` (every image `n` words, fixed by
@@ -132,14 +134,17 @@ impl Seen {
     /// Its capacity's growth since the last bill billed (`overdraw`: the pool hold of that many bytes; `None` where there is
     /// no execution to bill, a unit test's object), the hold kept to the set's end. Panic-free as `op`: a hold the list has no
     /// room for goes back at once (the bill is skipped, never an abort).
-    fn bill(&mut self, overdraw: &mut dyn FnMut(u64) -> Option<gravity_driver::Held>) {
+    /// Whether it grew.
+    fn bill(&mut self, overdraw: &mut dyn FnMut(u64) -> Option<gravity_driver::Held>) -> bool {
         let b = self.bytes();
-        if b > self.billed && self.holds.try_reserve(1).is_ok() {
+        let grew = b > self.billed;
+        if grew && self.holds.try_reserve(1).is_ok() {
             if let Some(h) = overdraw(b - self.billed) {
                 self.holds.push(h); // alloc: Exec (reserved above)
             }
             self.billed = b;
         }
+        grew
     }
 }
 
@@ -165,6 +170,7 @@ impl Live for GenLive {
             let Ok(mut held) = self.rt.held.try_borrow_mut() else { return Err(bad("setop.recursive: its object re-armed inside its own call")) };
             held.take();
             self.held_word.clear();
+            self.rt.ended.set(false);
             *self.rt.seen.borrow_mut() = Seen::default();
         }
         Ok(())
@@ -192,7 +198,7 @@ impl Protocol for Gen {
 
 /// A fresh object: its cell (nothing held) and its state, both kept by the `Live` to the execution's end.
 fn lay() -> (Box<[u64]>, Box<GenRt>) {
-    let rt = Box::new(GenRt { held: RefCell::new(None), seen: RefCell::new(Seen::default()) }); // alloc: Exec
+    let rt = Box::new(GenRt { held: RefCell::new(None), seen: RefCell::new(Seen::default()), ended: Cell::new(false) }); // alloc: Exec
     let cell = super::raw::lay_cell(&*rt as *const GenRt as u64);
     (cell, rt)
 }
@@ -202,7 +208,7 @@ fn handle(cell: &[u64]) -> u64 {
 }
 
 /// F1: an error PostgreSQL raises at the term row that raised it, kept until the rows before it are returned.
-fn holdable(e: &PgError) -> bool {
+pub(crate) fn holdable(e: &PgError) -> bool {
     use types_error::{errcode_to_category as class, ERRCODE_INSUFFICIENT_RESOURCES, ERRCODE_INTERNAL_ERROR, ERRCODE_QUERY_CANCELED, ERRCODE_SYSTEM_ERROR};
     let c = class(e.sqlstate());
     e.level() == types_error::ERROR
@@ -225,6 +231,10 @@ pub(super) fn op(rt: &GenRt, held_word: &super::raw::HeldWord, code: u64, img: O
         abi::OP_GEN_HOLD => match gravity_fn::take_error() {
             // no error stashed (a parked unwind resumes past the program): nothing kept, the IR raises at once
             None => ERROR,
+            Some(e) if holdable(&e) && gravity_driver::mem::ahead::cut() => {
+                rt.ended.set(true);
+                0
+            }
             Some(e) if holdable(&e) => {
                 *held = Some(e);
                 held_word.set(1);
@@ -241,6 +251,13 @@ pub(super) fn op(rt: &GenRt, held_word: &super::raw::HeldWord, code: u64, img: O
         },
         // D2231: the runner's D743 check (a statement_timeout past its deadline fires though the timer thread has not run),
         // then CHECK_FOR_INTERRUPTS
+        // a run read ahead of its reader met its memory bound (driver `mem::ahead`): the union ends here, whatever took the
+        // refused draw's place (the caller gives the cursor's refusal for this error)
+        abi::OP_GEN_CHECK if rt.ended.get() => {
+            gravity_driver::mem::ahead::end_next();
+            0
+        }
+        abi::OP_GEN_CHECK if gravity_driver::mem::ahead::met() => fail(outgrown()),
         abi::OP_GEN_CHECK => match crate::runner::check_after_teardown() {
             Ok(()) => 0,
             Err(e) => fail(e),
@@ -258,7 +275,10 @@ fn seen(rt: &GenRt, words: Option<&[u64]>, n: u64, overdraw: &mut dyn FnMut(u64)
     let Ok(mut set) = rt.seen.try_borrow_mut() else { return fail(bad("setop.recursive: its set entered inside its own call")) };
     match set.offer(h, img) {
         Ok(true) => {
-            set.bill(overdraw);
+            // one generation may be the endless part: asked at each growth too, not at the next generation alone
+            if set.bill(overdraw) && gravity_driver::mem::ahead::met() {
+                return fail(outgrown());
+            }
             if !set.owned {
                 set.own(owner());
             }
@@ -276,6 +296,20 @@ fn has(rt: &GenRt, words: Option<&[u64]>, n: u64) -> i64 {
     let Some((&h, img)) = words.and_then(|w| w.split_first()) else { return fail(bad(&format!("m9_gen_has: no image of {n} words"))) }; // alloc: Cold
     let Ok(set) = rt.seen.try_borrow() else { return fail(bad("setop.recursive: its set entered inside its own call")) };
     i64::from(set.holds(h, img))
+}
+
+/// A run read ahead of its reader met its memory bound (driver `mem::ahead`).
+#[cold]
+#[inline(never)]
+fn outgrown() -> Box<PgError> {
+    Box::new(PgError::error(OUTGROWN).with_sqlstate(types_error::ERRCODE_OUT_OF_MEMORY)) // alloc: Cold
+}
+
+use gravity_driver::mem::ahead::OUTGROWN;
+
+/// `e` is `outgrown`'s, not the server's own out of memory.
+pub(crate) fn outgrew(e: &PgError) -> bool {
+    e.sqlstate() == types_error::ERRCODE_OUT_OF_MEMORY && e.message() == OUTGROWN
 }
 
 #[cold]
