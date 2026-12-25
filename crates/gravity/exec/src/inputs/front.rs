@@ -1792,11 +1792,11 @@ pub fn fill_lowered_reading_est(f: &Front<'_>, key: ContentKey, nodes: &[Node<'_
 
 /// D4786: the walk's by-reference word positions holding the class-keyed lists `lists` (their image addresses, lower
 /// key.rs `class_keyed_lists`); `None` when a list is at none of them (its bytes no hit could compare).
-pub fn list_positions(f: &Front<'_>, lists: &[usize]) -> Option<Vec<u32>> {
+pub fn list_positions(f: &Front<'_>, lists: &[gravity_lower::inputs::key::Listed]) -> Option<Vec<u32>> {
     let mut out = Vec::with_capacity(lists.len()); // alloc: Cold
-    for &a in lists {
+    for a in lists {
         let at = out.len();
-        out.extend(f.byref.iter().copied().filter(|&p| f.nodes[p as usize].as_const().is_some_and(|k| k.constvalue.as_usize() == a)));
+        out.extend(f.byref.iter().copied().filter(|&p| f.nodes[p as usize].as_const().is_some_and(|k| k.constvalue.as_usize() == a.image)));
         if out.len() == at {
             return None;
         }
