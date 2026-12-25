@@ -21,22 +21,24 @@ pub(crate) const PICKS_UPDATE: &str = "an INSERT .. ON CONFLICT DO UPDATE whose 
 /// Hash Right / Right Anti Join goes bucket by bucket (DECISIONS 6b frees which row gets which VOLATILE value, never which
 /// row is stored). No ON CONFLICT: a plain INSERT (D2247). A BEFORE ROW trigger may rewrite a row first: refused.
 ///
+/// Under either action the rows must be the source's alone: a VOLATILE call in a column gives its value to whichever row
+/// comes next, so the order picks the row that meets a taken key (a row the table holds, or another session's), a partial
+/// index or a CHECK. And every unique index must be an arbiter: past one that is not, the order picks whether a row is
+/// skipped or raises 23505.
+///
 /// DO UPDATE: a key two rows reach raises 21000 at the second whichever comes first (heap_lock_tuple's TM_Invisible on a
 /// version this command wrote), and a WHERE that leaves the existing row as it was keeps it locked and unchanged for the
-/// next row of its key, which tests the same row. So the order picks nothing unless the WHERE reads EXCLUDED or acts, or
-/// the update moves an arbiter's key (a SET of a key column, a generated key, an expression or partial arbiter): a later
-/// row of the old key then inserts.
+/// next row of its key, which tests the same row. So the order picks nothing unless the WHERE reads EXCLUDED or acts, the
+/// SET calls a VOLATILE function, or the update moves an arbiter's key (a SET of a key column, a generated key, an
+/// expression or partial arbiter): a later row of the old key then inserts.
 ///
 /// DO NOTHING: the first of two rows that one arbiter takes for one key is stored, the next skipped. The order picks
-/// nothing when, for each arbiter (every unique index with no conflict target), two rows of one key store one row: every
-/// column the projection reads is a plain key column of it whose equal values are one image (`keysem::one_image` under
-/// its collation and the type's own built-in operator class), so equal keys mean equal reads and the rows differ only by
-/// their VOLATILE calls (which row gets which `nextval` is DECISIONS 6b's). A key a sequence fills proves nothing, though
-/// its calls are distinct: a row the table holds, or another session's, may have the value, and the row that draws it is
-/// the one skipped.
+/// nothing when, for each arbiter, two rows of one key store one row: every column the projection reads is a plain key
+/// column of it whose equal values are one image (`keysem::one_image` under its collation and the type's own built-in
+/// operator class), so equal keys mean equal reads.
 ///
 /// A partitioned root's arbiters are its own indexes, each leaf holding its partition of every one; a leaf's BEFORE ROW
-/// trigger refuses as the root's does, and with no conflict target so does a leaf that may hold an index of its own.
+/// trigger refuses as the root's does, and so does a leaf that may hold an index of its own.
 pub(crate) fn order_free(gx: &Gx<'_, '_>, ops: &[Op<'_>], j: usize, w: &WriteDesc<'_>) -> Result<(), &'static str> {
     let Some(oc) = &w.on_conflict else { return Ok(()) };
     let why = if oc.update { PICKS_UPDATE } else { PICKS_NOTHING };
@@ -45,15 +47,21 @@ pub(crate) fn order_free(gx: &Gx<'_, '_>, ops: &[Op<'_>], j: usize, w: &WriteDes
     if rewrites(gx.facts.trig_ext(t.relid)) || w.route.is_some() && (!w.leaves_known || w.leaves.iter().any(|l| rewrites(l.trig))) {
         return Err(why);
     }
-    let arbiters: PgVec<'_, u32> = if !oc.arbiter.is_nil() {
-        oc.arbiter.iter().collect_in(gx.mcx)
-    } else if w.route.is_some() {
+    let arbiters: PgVec<'_, u32> = if w.route.is_some() {
         root_arbiters(gx, w, t.relid).ok_or(why)?
     } else if t.indexes.iter().all(|i| i.known) {
         t.indexes.iter().filter(|i| i.unique || i.exclusion).map(|i| i.indexid).collect_in(gx.mcx)
     } else {
         return Err(why);
     };
+    if !oc.arbiter.is_nil() && !arbiters.iter().all(|&a| oc.arbiter.iter().any(|o| o == a)) {
+        return Err(why);
+    }
+    let Some(proj) = ops[..j].iter().rev().find_map(|o| if let Op::Project(l) = o { Some(*l) } else { None }) else { return Err(why) };
+    let cols: PgVec<'_, (i16, Node<'_>)> = proj.iter().filter_map(|n| n.as_target_entry()).filter(|e| !e.resjunk).map(|e| (e.resno, e.expr)).collect_in(gx.mcx);
+    if cols.iter().any(|c| crate::effects::volatile(gx, c.1)) {
+        return Err(why);
+    }
     // each arbiter's index facts: a valid, immediate unique btree, its key columns past the INCLUDE ones dropped
     let mut idx = mcx::reserved_in(arbiters.len(), gx.mcx);
     for &id in arbiters.iter() {
@@ -65,12 +73,10 @@ pub(crate) fn order_free(gx: &Gx<'_, '_>, ops: &[Op<'_>], j: usize, w: &WriteDes
         idx.push_in((id, i, n));
     }
     if oc.update {
-        let picks = oc.filter.is_some_and(|f| quals(gx.mcx, f).into_iter().any(|q| reads_inner(q) || !crate::effects::expr_quiet(gx, q)));
+        let picks = oc.filter.is_some_and(|f| quals(gx.mcx, f).into_iter().any(|q| reads_inner(q) || !crate::effects::expr_quiet(gx, q))) || oc.set.iter().any(|e| crate::effects::volatile(gx, e));
         let moves = idx.iter().any(|(_, i, n)| i.partial || i.keys[..*n].iter().any(|&a| a <= 0 || oc.cols.iter().any(|c| c == i32::from(a)) || gx.facts.att_generated(t.relid, a) != 0));
         return if picks || moves { Err(why) } else { Ok(()) };
     }
-    let Some(proj) = ops[..j].iter().rev().find_map(|o| if let Op::Project(l) = o { Some(*l) } else { None }) else { return Err(why) };
-    let cols: PgVec<'_, (i16, Node<'_>)> = proj.iter().filter_map(|n| n.as_target_entry()).filter(|e| !e.resjunk).map(|e| (e.resno, e.expr)).collect_in(gx.mcx);
     let col = |a: i16| cols.iter().find(|c| c.0 == a).map(|c| c.1);
     // every Var the stored row reads, or none when it reads a row some other way (an outer level, a SubPlan, an exec Param)
     let reads = row_vars(gx.mcx, &cols[..]);

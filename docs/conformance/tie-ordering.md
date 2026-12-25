@@ -200,3 +200,28 @@ is not a surface (baseline section) and is not PostgreSQL's here:
 
 Key order, the multiset of rows per tie group and LIMIT/OFFSET boundaries of the
 keys are PostgreSQL's.
+
+## Known difference: which rows ON CONFLICT keeps above a hash join of several batches, or a GROUP BY
+
+`INSERT .. SELECT .. ON CONFLICT` stores, skips or updates by the order its rows come in: the first row of a key wins, and a
+`nextval` in the key goes to whichever row is next. Above the unmatched rows of a hash join's build (Hash Right, Full, Right
+Anti Join) the rows are put into PostgreSQL's order (`lowerv4` `hashjoin/drain/pg_order.rs`), whatever fills the key, unless
+the order cannot show (`rerun/spool/upsert.rs` `order_free`). Not PostgreSQL's order, so other rows may be kept:
+
+- **A Hash Full Join of more than one batch.** The unmatched rows of its probe side carry no build key, so they are all placed
+  in the first batch. A join of one batch is exact.
+- **A hash join with no unmatched build rows to return (inner, left, semi, anti) of more than one batch.** Its rows come in the
+  probe's order; PostgreSQL returns them batch by batch. The batch count follows `work_mem` and the planner's estimates.
+- **A GROUP BY by hashing.** The groups come in gravity's order, not that of PostgreSQL's hash table.
+
+An `ORDER BY` in the SELECT that orders every row gives the same rows in both.
+
+## Known difference: a sequence after a failed bulk INSERT
+
+A plain INSERT of many rows goes into a heap table in batches (`WritePlan::batch`), and a batch's rows are computed before the
+first of them goes in. When each unique index of the table has a key column its own row's `nextval` fills, the statement
+batches although it advances a sequence (`decompose` `unique_by_sequence`). If a row then meets a key the table already holds
+(ids set by hand, a sequence behind its table, one that cycles), the statement fails with PostgreSQL's error, but the sequence
+is ahead by the rest of the batch: 50 rows with id 5 taken leave `last_value` 50, PostgreSQL's is 5. Sequences promise no gapless
+values, and a retry takes later ids here than there. Inserting such rows one by one would slow every bulk load of a table with
+a serial or identity key.
