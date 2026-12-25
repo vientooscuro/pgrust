@@ -1,0 +1,220 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b1 del rr lock c1 c2
+step b1: BEGIN;
+step del: DELETE FROM lcd_a WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step lock: SELECT * FROM lcd_a WHERE id = 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lock: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+
+starting permutation: b1 del rr nokey c1 c2
+step b1: BEGIN;
+step del: DELETE FROM lcd_a WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step nokey: SELECT * FROM lcd_a WHERE id = 2 FOR NO KEY UPDATE; <waiting ...>
+step c1: COMMIT;
+step nokey: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+
+starting permutation: b1 del rr share c1 c2
+step b1: BEGIN;
+step del: DELETE FROM lcd_a WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step share: SELECT * FROM lcd_a WHERE id = 2 FOR SHARE; <waiting ...>
+step c1: COMMIT;
+step share: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+
+starting permutation: b1 del rr keysh c1 c2
+step b1: BEGIN;
+step del: DELETE FROM lcd_a WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step keysh: SELECT * FROM lcd_a WHERE id = 2 FOR KEY SHARE; <waiting ...>
+step c1: COMMIT;
+step keysh: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+
+starting permutation: b1 del rr top c1 c2
+step b1: BEGIN;
+step del: DELETE FROM lcd_a WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step top: SELECT * FROM lcd_a ORDER BY v LIMIT 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step top: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+
+starting permutation: b1 del rr fk c1 c2
+step b1: BEGIN;
+step del: DELETE FROM lcd_a WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step fk: INSERT INTO lcd_c VALUES (2); <waiting ...>
+step c1: COMMIT;
+step fk: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+
+starting permutation: b1 del ser lock c1 c2
+step b1: BEGIN;
+step del: DELETE FROM lcd_a WHERE id = 2;
+step ser: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step lock: SELECT * FROM lcd_a WHERE id = 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lock: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+
+starting permutation: b1 del rc lock c1 c2
+step b1: BEGIN;
+step del: DELETE FROM lcd_a WHERE id = 2;
+step rc: BEGIN; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step lock: SELECT * FROM lcd_a WHERE id = 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lock: <... completed>
+id|v
+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: rr del lock c2
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step del: DELETE FROM lcd_a WHERE id = 2;
+step lock: SELECT * FROM lcd_a WHERE id = 2 FOR UPDATE;
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+
+starting permutation: rr del nowait c2
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step del: DELETE FROM lcd_a WHERE id = 2;
+step nowait: SELECT * FROM lcd_a WHERE id = 2 FOR UPDATE NOWAIT;
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+
+starting permutation: rr del skip c2
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step del: DELETE FROM lcd_a WHERE id = 2;
+step skip: SELECT * FROM lcd_a WHERE id = 2 FOR UPDATE SKIP LOCKED;
+ERROR:  could not serialize access due to concurrent delete
+step c2: COMMIT;
+
+starting permutation: b1 upd rr lock c1 c2
+step b1: BEGIN;
+step upd: UPDATE lcd_a SET v = 9 WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step lock: SELECT * FROM lcd_a WHERE id = 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step lock: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;
+
+starting permutation: rr upd skip c2
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step upd: UPDATE lcd_a SET v = 9 WHERE id = 2;
+step skip: SELECT * FROM lcd_a WHERE id = 2 FOR UPDATE SKIP LOCKED;
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;
+
+starting permutation: b1 upd rr keysh c1 c2
+step b1: BEGIN;
+step upd: UPDATE lcd_a SET v = 9 WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step keysh: SELECT * FROM lcd_a WHERE id = 2 FOR KEY SHARE;
+id|v
+--+-
+ 2|2
+(1 row)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: b1 key rr keysh c1 c2
+step b1: BEGIN;
+step key: UPDATE lcd_a SET id = 9 WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM lcd_a;
+count
+-----
+    3
+(1 row)
+
+step keysh: SELECT * FROM lcd_a WHERE id = 2 FOR KEY SHARE; <waiting ...>
+step c1: COMMIT;
+step keysh: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;

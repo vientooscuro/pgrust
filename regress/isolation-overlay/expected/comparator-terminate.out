@@ -1,0 +1,15 @@
+Parsed test spec with 2 sessions
+
+starting permutation: sort check
+step sort: SELECT id FROM crt_t ORDER BY a, id;
+FATAL:  terminating connection due to administrator command
+server closed the connection unexpectedly
+	This probably means the server terminated abnormally
+	before or while processing the request.
+
+step check: SELECT h.is_called AS terminated, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crt_hit h, crt_late l;
+terminated|calls_after
+----------+-----------
+t         |          0
+(1 row)
+

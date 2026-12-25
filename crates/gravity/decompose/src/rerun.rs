@@ -15,6 +15,7 @@ use types_nodes::primnodes::{SubLinkType, SubPlan};
 use types_nodes::{Node, NodeTag};
 
 use crate::admit::Refusal;
+use crate::catalog::typefacts::FIRST_NORMAL_OID;
 use crate::catalog::Facts;
 use crate::effects::Parallel;
 pub use crate::effects::found::{dump_f5, Found};
@@ -26,6 +27,10 @@ use crate::walk::Builder;
 
 /// D3796 (`Walk::domain`): how many domains' CHECK expressions a walk reads inside one another before it fails closed.
 const DOMAIN_DEPTH: usize = 8;
+
+/// pg_proc: every domain's typinput, every enum's.
+const DOMAIN_IN: u32 = 2597;
+const ENUM_IN: u32 = 3504;
 
 struct Walk<'a, 'p> {
     /// None: a reader with no statement (lowering's): every SubPlan and scanned relation is then unknown.
@@ -51,6 +56,8 @@ struct Walk<'a, 'p> {
     domains: &'a [u32],
     /// `of_source`: a NextValueExpr is its sequence's nextval, not an unknown node.
     identity: bool,
+    /// `of_all_plans_typed`: whether an expression of a user type was met; none: not looked for.
+    user_type: Option<bool>,
 }
 
 /// What a walk leaves out of the subtree it reads.
@@ -82,19 +89,17 @@ pub fn of_source<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaR
 /// CTE's plan is walked once, through its call or alone.
 pub fn of_all_plans<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef) -> Found {
     let mut w = Walk::new(Some(stmt), facts, arena);
-    if let Some(r) = stmt.planTree {
-        w.plan(r);
-    }
-    for id in 1..=stmt.subplans.len() as i32 {
-        if w.seen.contains(&id) {
-            continue;
-        }
-        w.seen.push(id); // alloc: Cold
-        if let Some(r) = subplan_root(stmt, id) {
-            w.plan(r);
-        }
-    }
+    w.whole();
     w.found
+}
+
+/// The whole statement (`of_all_plans`), and whether a value of a user type is in it: a builtin may call that type's own
+/// functions (an array's or a row's comparison, concat, to_json, a sort), which `Found::user_call` does not tell.
+pub fn of_all_plans_typed<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef) -> (Found, bool) {
+    let mut w = Walk::new(Some(stmt), facts, arena);
+    w.user_type = Some(false);
+    w.whole();
+    (w.found, w.user_type == Some(true))
 }
 
 /// D3749 (River's JobSchedule with few due jobs: a Nested Loop Left Join whose inner is a Materialize of a join that
@@ -457,7 +462,24 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, user_type: None } // alloc: Cold
+    }
+
+    /// `of_all_plans`: the tree, then each subplan it did not reach.
+    fn whole(&mut self) {
+        let Some(stmt) = self.stmt else { return self.unknown() };
+        if let Some(r) = stmt.planTree {
+            self.plan(r);
+        }
+        for id in 1..=stmt.subplans.len() as i32 {
+            if self.seen.contains(&id) {
+                continue;
+            }
+            self.seen.push(id); // alloc: Cold
+            if let Some(r) = subplan_root(stmt, id) {
+                self.plan(r);
+            }
+        }
     }
 
     fn unknown(&mut self) {
@@ -554,6 +576,27 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.found.add(if read { found } else { Found::DOMAIN_CHECK });
     }
 
+    /// A column of type `ty` a function fills by its column definition list (json_to_recordset .. AS x(n int, d t)): the
+    /// type's input function runs for every row, whether or not the plan reads the column. A domain's runs its CHECKs over
+    /// its base type's; an enum's is PostgreSQL's own; any other user type's may run user code.
+    fn filled(&mut self, ty: u32) {
+        if ty < FIRST_NORMAL_OID {
+            return;
+        }
+        if let Some(user) = self.user_type.as_mut() {
+            *user = true;
+        }
+        let builtin = |out: u32| out < FIRST_NORMAL_OID && types_core::quiet::dispatch(out).is_none();
+        match self.facts.type_io(ty) {
+            Some((DOMAIN_IN, out)) if builtin(out) => {
+                self.raises();
+                self.domain(ty);
+            }
+            Some((ENUM_IN, _)) => self.func(ENUM_IN),
+            _ => self.found.add(Found::DOMAIN_CHECK),
+        }
+    }
+
     /// An operator call: its function as the node names it, else the operator's `oprcode`.
     fn oper(&mut self, opno: u32, funcid: u32) {
         self.oper_over(opno, funcid, None);
@@ -593,7 +636,8 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     fn list(&mut self, l: &'p NodeList<'p>) {
         // D4449: a Const calls, raises and writes nothing and has no child (a literal table's cells: one test each)
-        for n in l.iter().filter(|n| n.as_const().is_none()) {
+        let consts = self.user_type.is_some();
+        for n in l.iter().filter(|n| consts || n.as_const().is_none()) {
             self.expr(n);
         }
     }
@@ -618,6 +662,12 @@ impl<'a, 'p> Walk<'a, 'p> {
         crate::walk::stack_check(); // D3748
         if let Some(l) = n.as_list() {
             return self.list(l); // a VALUES row
+        }
+        if let Some(user) = self.user_type.as_mut() {
+            // a clause (its operators and children read below) has no type; any other node of no known type counts as a
+            // user type's (an ARRAY sublink over one, `type_of`)
+            let clause = matches!(n.node_tag(), NodeTag::T_SortGroupClause | NodeTag::T_WindowFuncRunCondition | NodeTag::T_CaseWhen);
+            *user |= crate::catalog::expr_type::type_of(n).map_or(!clause, |ty| ty >= FIRST_NORMAL_OID);
         }
         if self.identity && n.node_tag() == NodeTag::T_NextValueExpr {
             return self.call(crate::catalog::casts::NEXTVAL, None);
@@ -872,6 +922,9 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.raises();
                 }
                 if let Some(t) = clause {
+                    if let Some(user) = self.user_type.as_mut() {
+                        *user |= t.tsmhandler >= FIRST_NORMAL_OID;
+                    }
                     self.list(&t.args);
                     self.opt(t.repeatable);
                 }
@@ -881,7 +934,10 @@ impl<'a, 'p> Walk<'a, 'p> {
                     match f.as_range_tbl_function() {
                         // `kept`: ExecReScanFunctionScan keeps the tuplestore while none of its funcparams changed
                         Some(r) if self.kept.is_some_and(|c| !r.funcparams.iter().any(|q| c.contains(&q))) => {}
-                        Some(r) => self.opt(r.funcexpr),
+                        Some(r) => {
+                            self.opt(r.funcexpr);
+                            r.funccoltypes.iter().for_each(|ty| self.filled(ty));
+                        }
                         None => self.unknown(),
                     }
                 }

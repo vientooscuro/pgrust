@@ -183,7 +183,10 @@ impl Led {
         if p != 0 {
             o.post_pool(-p);
         }
-        o.transfer(to, self.posted.get());
+        match self.posted.get() {
+            0 => o = to,
+            posted => o.transfer(to, posted),
+        }
         if p != 0 {
             o.post_pool(p);
         }

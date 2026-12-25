@@ -322,8 +322,17 @@ fn idle_shed() {
 /// start cannot see count (the protocol's unnamed portal): an Execute's max_rows on it starts it again as a partial reader
 /// or refuses it (admit/entry `counted_partial`, `counted_whole_read`).
 pub fn whole_read(a: &Admitted) -> bool {
+    whole_pipelines(a) || super::admission::counted_refused(a)
+}
+
+/// `whole_read` for a reader a recursive union run whole through another CTE's plan (D2230) is no reason to refuse.
+pub(crate) fn whole_read_but_union(a: &Admitted) -> bool {
+    whole_pipelines(a) || super::admission::loud_pull(a).is_some()
+}
+
+fn whole_pipelines(a: &Admitted) -> bool {
     let whole = |p: &Program| p.pipelines.iter().any(|x| x.whole_read);
-    whole(&a.program) || a.graph.as_ref().is_some_and(|g| g.arms.iter().any(|x| whole(&x.program)) || g.inits.iter().any(|x| whole(&x.program))) || super::admission::counted_refused(a)
+    whole(&a.program) || a.graph.as_ref().is_some_and(|g| g.arms.iter().any(|x| whole(&x.program)) || g.inits.iter().any(|x| whole(&x.program)))
 }
 
 /// D2044: a program of the statement's declares a Volatile proto tagged `VOLATILE_ONCE_STORE` (lowerv4 srf/function_store.rs).

@@ -145,7 +145,7 @@ fn refusal(s: &select::Shape<'_>, heap: &Relation<'_>, index: &Relation<'_>) -> 
         return Ok(Some(why));
     }
     let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
-    select::relation_refusal(heap, index, s, &[], &mut ops)
+    Ok(select::relation_refusal(heap, index, s, &[], &mut ops)?.or_else(|| select::column_refusal(heap, s)))
 }
 
 /// The pieces a memo slot keeps for its DELETE (`run_in`'s opens and tests, then the walk's recipe and the hosts), the

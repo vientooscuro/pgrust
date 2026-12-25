@@ -595,7 +595,7 @@ fn define_custom_variable(mut var: GucVariable) -> PgResult<()> {
     let name = var.name().to_owned();
     let name = name.as_str();
     registry::initialize_one_guc_option_hooks(&mut var, true)?;
-    let holder = store::with_store_mut(|reg| reg.define_custom_variable(var))
+    let holder = store::with_store_mut_defining(|reg| reg.define_custom_variable(var), |r| !matches!(r, Ok(None)))
         .unwrap_or_else(|| Err(Box::new(PgError::error("GUC store is not initialized"))))?;
     let Some(holder) = holder else {
         return Ok(());
@@ -712,7 +712,7 @@ const GUC_HASHTAB_INIT_BUCKETS: u32 = 512;
 // prefix (WARNING each), then reserve the prefix against future placeholders.
 pub fn MarkGUCPrefixReserved(class_name: &str) {
     let mut removed =
-        store::with_store_mut(|reg| reg.remove_reserved_placeholders(class_name)).unwrap_or_default();
+        store::with_store_mut_defining(|reg| reg.remove_reserved_placeholders(class_name), |removed| !removed.is_empty()).unwrap_or_default();
     // guc.c:5298 walks guc_hashtab: dynahash bucket order (guc_name_hash
     // over the 512-bucket table build_guc_variables sizes for 18.6; a bucket
     // chain keeps insertion order). Exact until the table's first split.

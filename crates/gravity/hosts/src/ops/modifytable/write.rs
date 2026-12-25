@@ -13,7 +13,7 @@ use tableam_vocab::{LockTupleMode, LockWaitPolicy, TM_FailureData, TM_Result, TU
 use types_core::{CommandId, Oid};
 use types_nodes::nodes_enums::CmdType;
 use types_nodes::parsenodes::WCOKind;
-use types_error::{PgError, PgResult, ERRCODE_CARDINALITY_VIOLATION, ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION, ERRCODE_T_R_SERIALIZATION_FAILURE, ERRCODE_WRONG_OBJECT_TYPE};
+use types_error::{PgError, PgResult, ERRCODE_CARDINALITY_VIOLATION, ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION, ERRCODE_WRONG_OBJECT_TYPE};
 use types_rel::{Relation, RelationData, RELKIND_MATVIEW, RELKIND_PARTITIONED_TABLE, RELKIND_RELATION, RELKIND_TOASTVALUE, RELKIND_VIEW};
 use types_slot::SlotData;
 use types_snapshot::SnapshotData;
@@ -267,12 +267,6 @@ pub(crate) fn merge_self_modified(tmfd: &TM_FailureData, cid: CommandId) -> Box<
         PgError::error("attempted to update or delete invisible tuple".to_string()) // alloc: Cold
     };
     Box::<PgError>::new(e) // alloc: Cold
-}
-
-/// TM_Deleted under a transaction snapshot (ExecDelete / ExecUpdate / ExecOnConflictUpdate): 40001 naming the delete;
-/// TM_Updated's twin is `crate::serialization_failure()` (D246).
-fn concurrent_delete() -> Box<PgError> {
-    Box::new(PgError::error("could not serialize access due to concurrent delete".to_string()).with_sqlstate(ERRCODE_T_R_SERIALIZATION_FAILURE)) // alloc: Cold
 }
 
 fn tm_error(what: &'static str, r: TM_Result, tmfd: &TM_FailureData, cid: CommandId) -> Box<PgError> {
@@ -769,7 +763,7 @@ impl WriteHost {
         match r {
             TM_Result::TM_Ok => Ok(Outcome::Done),
             TM_Result::TM_Updated if xact_snapshot => Err(crate::serialization_failure()),
-            TM_Result::TM_Deleted if xact_snapshot => Err(concurrent_delete()),
+            TM_Result::TM_Deleted if xact_snapshot => Err(crate::concurrent_delete()),
             // W6: a MERGE's MATCHED action over a deleted row: the row is NOT MATCHED now (ExecMergeMatched)
             TM_Result::TM_Deleted if self.recipe.cmd == Cmd::Merge => Ok(Outcome::NotMatched),
             TM_Result::TM_Deleted => Ok(Outcome::Skipped),
@@ -1427,7 +1421,7 @@ impl WriteHost {
                             TM_Result::TM_SelfModified => return Err(Box::new(PgError::error("unexpected self-updated tuple".to_string()))), // alloc: Cold
                             r @ (TM_Result::TM_Updated | TM_Result::TM_Deleted) => {
                                 if crate::xact_snapshot() {
-                                    return Err(if r == TM_Result::TM_Updated { crate::serialization_failure() } else { concurrent_delete() });
+                                    return Err(if r == TM_Result::TM_Updated { crate::serialization_failure() } else { crate::concurrent_delete() });
                                 }
                                 exectuples::exec_clear_tuple(existing, host_mcx);
                                 continue;

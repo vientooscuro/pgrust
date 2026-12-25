@@ -1181,7 +1181,7 @@ pub(crate) fn reserved_share(bytes: u32, reserve: usize, w: Option<&mut u64>, st
         let len = crate::park::region_bytes(share as usize);
         if s.grow_fits(len as u64) && pool.take_trimming(len as u64) {
             s.note_grown(len as u64);
-            let Some(buf) = reserved_with(None, len, reserve, crate::mem::grant::Held::pool(len as u64), floor) else { return Err(e) };
+            let Some(buf) = reserved_with(None, len, reserve, crate::mem::grant::Held::pool(len as u64).past_ahead(), floor) else { return Err(e) };
             s.note_refused(0);
             OPENED_SMALLER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             return Ok((buf, (share as u32) & !7));
@@ -1565,7 +1565,7 @@ pub fn scratch_draw(bytes: u64) -> crate::mem::grant::Held {
     // D4324 step 3: with the ladder on, no room climbs and waits (`take_wait`); the overdraft only once its budget ends
     let pool = &crate::mem::grant::POOL;
     if !past_cap(None, true, bytes) && (if mcx::ladder::on() { pool.take_wait_at(bytes, true, mcx::ladder::Gate::Scratch) } else { pool.take_trimming(bytes) }) {
-        return crate::mem::grant::Held::pool(bytes);
+        return crate::mem::grant::Held::pool(bytes).past_ahead();
     }
     SCRATCH_PAST.fetch_add(1, Relaxed);
     crate::mem::grant::POOL.overdraw_pool(bytes, crate::mem::grant::Overdraw::Scratch)
@@ -1651,7 +1651,7 @@ pub(crate) fn share_at_room(bytes: u32, stmt: Option<&crate::mem::grant::Reserva
         let len = crate::park::region_bytes(share as usize);
         if s.grow_fits(len as u64) && pool.take_trimming(len as u64) {
             s.note_grown(len as u64);
-            if let Some(buf) = held_region(len, crate::mem::grant::Held::pool(len as u64), false) {
+            if let Some(buf) = held_region(len, crate::mem::grant::Held::pool(len as u64).past_ahead(), false) {
                 // the refused draw is served: a later scratch refusal is not named after it (D2845)
                 s.note_refused(0);
                 OPENED_SMALLER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

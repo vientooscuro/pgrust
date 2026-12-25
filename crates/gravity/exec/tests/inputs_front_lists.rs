@@ -21,7 +21,7 @@ fn class_keyed_lists_are_by_reference_words_of_the_front_walk() {
         }
         let at = front::list_positions(&f, &lists).unwrap_or_else(|| panic!("{name}: a class-keyed list outside the walk's words"));
         assert!(at.len() >= lists.len() && at.iter().all(|p| f.byref.contains(p)), "{name}");
-        let foreign = [lists[0], 1usize];
+        let foreign = [lists[0], gravity_lower::inputs::key::Listed { image: 1, len: -1 }];
         assert_eq!(front::list_positions(&f, &foreign), None, "{name}: an image the walk never met");
         listed += 1;
     }

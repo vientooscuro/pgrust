@@ -2136,6 +2136,32 @@ fn file_charged_for_life_counts_until_deleted() {
     crate::sync::AtEOXact_Files(true).unwrap();
 }
 
+/// A file closed under a mapping of it keeps its bytes counted until the mapping goes: many small maps are one spill.
+#[test]
+fn a_held_charge_outlives_its_file() {
+    let (_dir, _cwd) = fileset_scaffold("held");
+    let base = temp_charged();
+    let charged = || temp_charged() - base;
+    let saved = guc_tables::vars::temp_file_limit.read();
+    guc_tables::vars::temp_file_limit.write(4); // kB
+    let fs = crate::fileset::FileSet::init().unwrap();
+    let a = fs.create("a").unwrap();
+    assert_eq!(crate::io::FileWrite(a, &[1u8; 3072], 0, 0).unwrap(), 3072);
+    let held = crate::vfd::hold_temp_charge(a).expect("a charged file");
+    crate::io::FileClose(a).unwrap();
+    assert_eq!(charged(), 3072);
+    let b = fs.create("b").unwrap();
+    let err = crate::io::FileWrite(b, &[2u8; 2048], 0, 0).unwrap_err();
+    assert_eq!(err.sqlstate(), ::types_error::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+    drop(held);
+    assert_eq!(charged(), 0);
+    assert_eq!(crate::io::FileWrite(b, &[2u8; 2048], 0, 0).unwrap(), 2048);
+    crate::io::FileClose(b).unwrap();
+    guc_tables::vars::temp_file_limit.write(saved);
+    drop(fs);
+    crate::sync::AtEOXact_Files(true).unwrap();
+}
+
 #[test]
 fn delete_temporary_files_with_fans_the_unlinks() {
     setup();

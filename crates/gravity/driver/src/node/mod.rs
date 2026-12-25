@@ -383,6 +383,8 @@ pub struct Node {
     /// D2881: the next `call_claim_at` is a later claim of its pipeline's run (`Entry::claim_at` sets it; the call takes it):
     /// the call carries `FLAG_LATER_CLAIM`.
     pub(crate) later_claim: bool,
+    /// The node serves an EvalPlanQual recheck (`Entry::recheck`, until its release): every call carries `FLAG_RECHECK`.
+    pub(crate) rechecks: bool,
     /// Sort give-back: the statement (`mcx::revoke::statement`) and revoke generation whose ask this Node's finished sorts last
     /// answered (`give_back_sorts`, between calls), apart from its home's cut (`Inner::revoke_seen`, set at a poll too).
     sorts_revoked: (usize, u32),
@@ -487,7 +489,7 @@ impl Node {
         let sched = crate::lives::Schedule::of_in(&program, a);
         let exec_mark = a.mark();
         let rels = inner.rels_read();
-        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, producers, later_claim: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
+        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, producers, later_claim: false, rechecks: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
         node.inner.spill = &mut *node.spill as *mut SpillTable;
         node.inner.spill_index = 0;
         node
@@ -713,6 +715,15 @@ impl Node {
 
     pub fn image(&self) -> &[u8] {
         self.arena.bytes(self.image_bytes)
+    }
+
+    /// Where in `image` the out block lies (its values, null flags and region, laid in a row): the one part an execution
+    /// leaves as it wrote it (`build_image`).
+    #[doc(hidden)]
+    pub fn out_block(&self) -> core::ops::Range<usize> {
+        let cells = self.program.layout.out_rows as usize * self.program.layout.out_natts as usize;
+        let at = self.arena.handle().offset_of(gravity_abi::PtrWord::ptr(self.inner.out.values) as *const u8);
+        at..at + image::round8(cells * 8) + image::round8(cells) + image::round8(self.program.out_region as usize)
     }
 
     pub fn arena_used(&self) -> usize {
@@ -2070,6 +2081,9 @@ impl Node {
         }
         self.inner.out.cap = self.program.layout.out_rows as i64;
         self.inner.rewind_ctx();
+        if cfg!(debug_assertions) || crate::sink::scribble() {
+            self.inner.poison_rows(self.program.layout.out_rows);
+        }
         crate::entry::end_lap(t, 6);
     }
 
@@ -2085,7 +2099,6 @@ impl Node {
                     if !warm {
                         s.park();
                     }
-                    s.rest();
                 }
                 h => h.park(),
             }
@@ -2095,6 +2108,15 @@ impl Node {
             w.inner.for_each_host(&mut |h| park(h));
         }
         self.state = NodeState::Parked;
+    }
+
+    /// Its sources' contexts give their blocks back (`Source::rest`): a parked Node of a session that keeps many.
+    pub(crate) fn rest(&mut self) {
+        self.for_each_host(|h| {
+            if let HostRef::Source(s) = h {
+                s.rest();
+            }
+        });
     }
 
     /// D4630 / D4631: a parked Node's warm sources parked now (the keep-warm switch left their bind-sized buffers at its

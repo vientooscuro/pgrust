@@ -106,6 +106,12 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
+    /// Cursor desc `h` was started under another plan than the one refused as `refusal`: where a FETCH of it meets a row's
+    /// error, PostgreSQL's plan may not.
+    pub fn cursor_replanned(h: types_portal::QueryDescHandle, refusal: Box<types_error::PgError>)
+);
+
+seam_core::seam!(
     /// The statement's plans built without the planner (`Ok`), or its queries handed back for `pg_plan_queries` (`Err`).
     pub fn plan_skip<'mcx>(mcx: Mcx<'mcx>, querytrees: PgVec<'mcx, Query<'mcx>>, dest: CommandDest) -> PgResult<Result<PgVec<'mcx, PlannedStmt<'mcx>>, PgVec<'mcx, Query<'mcx>>>>
 );

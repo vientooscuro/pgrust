@@ -2,10 +2,12 @@
 
 use super::*;
 
-/// The by-reference region's size for `nbyref` by-reference output columns over `out_rows`-row blocks: room for the block at 64 bytes a datum, never under two heap pages (every on-page or fetched datum fits an
-/// empty region; a row wider than the region itself has the sink regrow it from the grant, D645's `out_grow`).
+/// The by-reference region's size for `nbyref` by-reference output columns over `out_rows`-row blocks: 16 bytes a cell, at
+/// least two pages. A block whose images fill it first is handed on with the rows it has (every image fits an
+/// empty region; a row wider than the region itself has the sink regrow it from the grant, D645's `out_grow`). Room for a
+/// block of 64-byte images was half of a wide join's Node, zeroed at its making.
 pub const fn out_region_bytes(nbyref: u32, out_rows: u32) -> u32 {
-    let want = nbyref.saturating_mul(out_rows).saturating_mul(64);
+    let want = nbyref.saturating_mul(out_rows).saturating_mul(16);
     if want < 2 * 8192 { 2 * 8192 } else { want }
 }
 

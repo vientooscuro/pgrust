@@ -16,7 +16,7 @@ gravity_abi::host! {
         // the host ABI takes every pointer as a 64-bit word (gravity_abi::host; wasm32: the word, not an i32)
         let out = out as *mut u64;
         let buf = buf as *mut u8;
-        // SAFETY: `img` is the stored row's live varlena (marks.rs `store`; the stopped node keeps it through the recheck);
+        // SAFETY: `img` is the stored row's live varlena (marks.rs `store`; the recheck owns its copy: exec rerun/epq/raw.rs `own_copies`);
         // `buf` is the caller's COPY_BUF-byte slot.
         let img = unsafe {
             let h = *(img as usize as *const u8);
@@ -49,5 +49,14 @@ gravity_abi::host! {
                 0
             }
         }
+    }
+}
+
+gravity_abi::host! {
+    /// The refusal of `refuse_plain`, stashed for the raise.
+    pub(super) fn copy_refused() -> i64 {
+        let e = gravity_fn::PgError::error("gravity: refused (a recheck of a concurrently updated row beside a subquery's row (EvalPlanQual takes the row it had))");
+        gravity_fn::stash_error(Box::new(e.with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED))); // alloc: Cold
+        0
     }
 }

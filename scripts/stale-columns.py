@@ -118,6 +118,7 @@ KEYED = {
     "an update": "update sc_kw set v = 'x' where {c} = {x}",
     "a delete": "delete from sc_kw where {c} = {x}",
     "an index alone": "select {c} from sc_kw where {c} >= {x} order by {c} limit 3",
+    "groups of an index alone": "select {c}, count(*) from sc_kw where {c} >= {x} group by {c}",
     "a bitmap": "select /* bitmap */ v from sc_kw where {c} = {x}",
 }
 

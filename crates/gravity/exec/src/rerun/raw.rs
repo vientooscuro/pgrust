@@ -79,6 +79,9 @@ unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: u64) -> i64
     // SAFETY: the trailing word names the state `lay` made beside this object; both live until the execution's end.
     let rt = &*(*h.cast::<u64>().add(WORDS - 1) as *const RerunRt);
     match code {
+        // a probe's union that an error ended: its term adds no row (driver `mem::ahead`)
+        abi::OP_RERUN if gravity_driver::mem::ahead::take_end() => 0,
+        abi::OP_RERUN_PULL if gravity_driver::mem::ahead::take_end() => 1,
         abi::OP_RERUN => match run(rt, ctx) {
             Ok(()) => 0,
             Err(e) => {

@@ -212,6 +212,7 @@ struct PlanCache {
     plan_free: Vec<u32>,
     saved_plan_list: Vec<CachedPlanSourceHandle>,
     handle_gen: u32,
+    cursor_rungs: Vec<ladder::Tried>,
     // Those releases are C's abandoned refcounts: no-ops, never staleness.
     torn_down: bool,
     // What a lazy source has of its own: its search path matcher and its row.
@@ -228,6 +229,7 @@ thread_local! {
             plan_free: Vec::new(),
             saved_plan_list: Vec::new(),
             handle_gen: 0,
+            cursor_rungs: Vec::new(),
             torn_down: false,
             lazy_ctx: core::ptr::null_mut(),
         }))

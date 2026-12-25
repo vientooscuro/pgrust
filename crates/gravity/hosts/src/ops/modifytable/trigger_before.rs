@@ -7,7 +7,7 @@ use mcx::Mcx;
 use tableam_vocab::{LockTupleMode, LockWaitPolicy, TM_FailureData, TM_Result, TUPLE_LOCK_FLAG_FIND_LAST_VERSION};
 use trigger::{TriggerFmgrCache, TriggerWhenCache, TriggerWhenEval};
 use types_core::CommandId;
-use types_error::{PgError, PgResult, ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION, ERRCODE_T_R_SERIALIZATION_FAILURE};
+use types_error::{PgError, PgResult, ERRCODE_TRIGGERED_DATA_CHANGE_VIOLATION};
 use types_rel::Relation;
 use types_slot::SlotData;
 use types_snapshot::SnapshotData;
@@ -164,7 +164,7 @@ impl BeforeRow {
             TM_Result::TM_SelfModified if self.merge => Err(crate::ops::modifytable::write::merge_self_modified(&tmfd, cid)),
             TM_Result::TM_SelfModified => Ok(Pre::Skip),
             TM_Result::TM_Updated if xact_snapshot => Err(crate::serialization_failure()),
-            TM_Result::TM_Deleted if xact_snapshot => Err(Box::new(PgError::error("could not serialize access due to concurrent delete".to_string()).with_sqlstate(ERRCODE_T_R_SERIALIZATION_FAILURE))), // alloc: Cold
+            TM_Result::TM_Deleted if xact_snapshot => Err(crate::concurrent_delete()),
             // D2042: GetTupleForTrigger hands TM_Deleted to ExecMergeMatched, which takes the row as no longer matched
             TM_Result::TM_Deleted if self.merge => Ok(Pre::NotMatched),
             TM_Result::TM_Deleted => Ok(Pre::Skip),

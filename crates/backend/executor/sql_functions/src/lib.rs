@@ -1265,7 +1265,7 @@ fn start_replanned(state: &mut SqlFcacheState<'_>, i: usize, eflags: i32, origin
         return Err(original);
     }
     let params = state.params_h;
-    let found = plancache::GetAdmittedPlan(source, params, QueryEnvHandle::NULL, state.cplan, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, true))?;
+    let found = plancache::GetAdmittedPlan(source, params, QueryEnvHandle::NULL, state.cplan, false, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, true))?;
     let Some(new) = found else { return Err(original) };
     let old = std::mem::replace(&mut state.cplan, new);
     plancache::ReleaseCachedPlan(old);
