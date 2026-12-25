@@ -5,6 +5,8 @@
 
 A cursor may stop before its end. A program lowered for a reader that takes every row serves it all the same, a count at a
 time, when what it reads ahead leaves no trace; else the cursor is refused (0A000: FOR UPDATE, nextval, user functions)."""
+import itertools
+import re
 import sys
 import threading
 import time
@@ -82,7 +84,9 @@ OWNED_IN = {
 
 
 def main():
-    con = psycopg.connect(sys.argv[1], autocommit=True)
+    global OTHER
+    OTHER = sys.argv[1]
+    con = psycopg.connect(OTHER, autocommit=True)
     c = con.pgconn
 
     def show(label, r):
@@ -141,6 +145,7 @@ def main():
     late = "with recursive r(n) as (select 1 union all select n + 1 + 0 / (n - 3) from r where n < 9), x as materialized (select n from r) select n from x union all select n from r"
     for k in 3, 5, 7, "all":
         run(f"raises at the fourth row: fetch {k}", "begin", f"declare c cursor for {late}", f"fetch {k} from c", "rollback")
+    moving(c, run, show)
     # the disk is bounded as PostgreSQL's is: a finite store past the limit
     run("temp_file_limit", "set work_mem = '64kB'", "set temp_file_limit = '20MB'", "begin", "declare c cursor for with x as materialized (select g, repeat('x', 1000) w from generate_series(1, 200000) g) select x.g, length(x.w) from x union all select g, 0 from x", "fetch 2 from c", "fetch all from c", "rollback", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
     run("parallel", *PARALLEL, "begin", f"declare c cursor for {q}", "fetch 2 from c", "fetch 2 from c", "fetch all from c", "commit", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
@@ -176,6 +181,78 @@ def main():
         run(f"{n}: traced", "begin", f"declare c cursor for {q}", "fetch 1 from c", "rollback", "select last_value, is_called from sq", "select count(*) from log")
         show("plain", c.exec_(f"select count(*) from ({q}) x".encode() if n != "for update" else q.encode()))
         c.exec_(b"truncate log; alter sequence sq restart")
+
+
+def moving(c, run, show):
+    """What a row read ahead would hold as it was at the first FETCH, where PostgreSQL computes it at the FETCH that returns it."""
+    few = "with recursive r(id) as (select 1 union all select id + 1 from r where id < 9)"
+    ahead = lambda e: few + f", b as materialized (select id, ({e})::text v from r) select * from b union all select id, null from r"
+    seed = lambda e: re.sub(r"\bid\b", "1", e)
+    # the value is the recursion's own, which is read whole
+    within = lambda e: f"with recursive r(id, v) as (select 1, ({seed(e)})::text union all select id + 1, ({e})::text from r where id < 9), b as materialized (select id, v from r) select * from b union all select id, null from r"
+    # the clock and the statement's own time: the second row is read half a second later
+    clocks = {"clock_timestamp": "extract(epoch from clock_timestamp())", "timeofday": "extract(epoch from timeofday()::timestamptz)", "statement_timestamp": "extract(epoch from statement_timestamp())"}
+    for (name, e), (where, shape) in itertools.product(clocks.items(), (("read through", ahead), ("in the recursion", within))):
+        got = []
+        print(f"moves between fetches: {name}, {where}")
+        for step in ("begin", f"declare c cursor for {shape(e)}", "fetch 1 from c", "select pg_sleep(0.5)", "fetch 1 from c", "rollback"):
+            r = c.exec_(step.encode())
+            if r.status == pq.ExecStatus.FATAL_ERROR:
+                show(step[:40], r)
+            elif step.startswith("fetch"):
+                got.append(float(r.get_value(0, 1)))
+        if len(got) == 2:
+            print("  later at the second fetch:", got[1] - got[0] > 0.4)
+    for name, e, between in (
+        ("random", "random()", "select setseed(0.5)"),
+        ("random over a range", "random(1, 1000000)", "select setseed(0.5)"),
+        ("float8 to text", "id / 7.0::float8", "set local extra_float_digits = 0"),
+        ("point to text", "point(id / 7.0, 0)", "set local extra_float_digits = 0"),
+        ("bytea to text", "decode('0a', 'hex')", "set local bytea_output = 'escape'"),
+        ("quote_ident", "quote_ident('a' || id)", "set local quote_all_identifiers = on"),
+        ("xid if assigned", "pg_current_xact_id_if_assigned() is null", "insert into log values (1)"),
+        ("prepared statements", "(select count(*) from pg_prepared_statements)", "prepare moved as select 1"),
+        ("its own cursors", "(select count(*) from pg_cursors)", "declare d cursor for select 1"),
+    ):
+        first = ["select setseed(0.1)"] if "setseed" in between else []
+        for where, shape in ("read through", ahead), ("in the recursion", within):
+            run(f"moves between fetches: {name}, {where}", "begin", *first, f"declare c cursor for {shape(e)}", "fetch 2 from c", between, "fetch 2 from c", "rollback", "deallocate all")
+    # an ordinary cursor computes a block of rows ahead too
+    run("moves between fetches: an ordinary cursor", "begin", "declare c cursor for select id, (id / 7.0::float8)::text from t", "fetch 2 from c", "set local extra_float_digits = 0", "fetch 2 from c", "rollback")
+    # held at the commit: the rows left are computed then
+    for scroll in "scroll", "no scroll":
+        run(f"held after a setting moved, {scroll}", "begin", f"declare c {scroll} cursor with hold for {ahead("to_char('2024-01-01 12:00+00'::timestamptz, 'HH24')")}", "fetch 2 from c", "set timezone = 'Asia/Tokyo'", "commit", "fetch 2 from c", *(["fetch backward 3 from c"] if scroll == "scroll" else []), "close c", "set timezone = 'UTC'")
+    # a finite input PostgreSQL streams: read ahead it would fill the disk
+    wide = few + ", x as materialized (select r.id, g, repeat('x', 1000) w from r, generate_series(1, 200000) g) select id, g, length(w) from x union all select id, 0, 0 from r"
+    late = "with recursive r(id) as (select g from generate_series(1, 9) g union select id from r), s(id, g, w) as (select r.id, g, repeat('x', 1000) from r, generate_series(1, 200000) g union all select r.id, s.g, s.w from s join r on r.id = s.id where s.g is null) select id, g, length(w) from s"
+    for name, q in ("read through", wide), ("a recursion's seed", late):
+        for limit in "40MB", "-1":
+            run(f"a wide finite input, {name}, temp_file_limit {limit}", "set work_mem = '64kB'", f"set temp_file_limit = '{limit}'", "begin", f"declare c cursor for {q}", "fetch 2 from c", "rollback", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
+    # another plan of a refused cursor: PostgreSQL's raises, or takes a number, at another row
+    for q in ("create table ma(k int primary key, v int); insert into ma select g, g % 7 from generate_series(1, 3000) g; create table mb(k int primary key, v int); insert into mb select g, g % 5 from generate_series(1, 3000) g",
+              "create table mp(k int, v int) partition by range (k); create table mp1 partition of mp for values from (0) to (1000); create table mp2 partition of mp for values from (1000) to (4000); insert into mp select g, g % 3 from generate_series(1, 3000) g; create index on mp(k)", "vacuum analyze ma, mb, mp"):
+        c.exec_(q.encode())
+    three = "select ma.k from ma join mb on mb.k = ma.k where {a} union select mb.k from mb where {b} union select mp.k from mp"
+    for name, a, b in (("quiet", "true", "true"), ("raises", "ma.k / (ma.k - 1501) > -9000", "true"), ("nextval", "nextval('sq') > 0", "true")):
+        run(f"three arms, {name}", "begin", f"declare c cursor for {three.format(a=a, b=b)}", "fetch 3 from c", "fetch 3 from c", "rollback", "select is_called from sq")
+        c.exec_(b"alter sequence sq restart")
+    serializable(c, run)
+
+
+def serializable(c, run):
+    """A cursor stopped early under SERIALIZABLE: a row it did not return is no conflict."""
+    other = psycopg.connect(OTHER, autocommit=True).pgconn
+    o = lambda s: other.exec_(s.encode())
+    o("set search_path = cur_ahead")
+    run("serializable: tables", "create table sa(id int primary key, p int)", "insert into sa select g, nullif(g - 1, 0) from generate_series(1, 2000) g", "create index on sa(p)", "create table sb(id int primary key, n int)", "insert into sb values (1, 0)", "vacuum analyze sa, sb")
+    q = "with recursive r(id) as (select id from sa where id = 1 union all select sa.id from r join sa on sa.p = r.id), b as materialized (select id from r) select id from b union all select id from r"
+    run("serializable: the reader", "set enable_seqscan = off", "begin isolation level serializable", f"declare c cursor for {q}", "fetch 2 from c")
+    for s in ("begin isolation level serializable", "select n from sb where id = 1", "update sa set p = p where id = 1900"):
+        o(s)
+    run("serializable: its write", "update sb set n = 1 where id = 1")
+    r = o("commit")
+    print("  the writer:", r.command_status.decode() or r.error_field(pq.DiagnosticField.SQLSTATE).decode())
+    run("serializable: the end", "commit", "reset enable_seqscan")
 
 
 PARALLEL = ("set parallel_setup_cost = 0", "set parallel_tuple_cost = 0", "set min_parallel_table_scan_size = 0")
