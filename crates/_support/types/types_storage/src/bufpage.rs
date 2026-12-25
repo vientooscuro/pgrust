@@ -178,6 +178,12 @@ pub const MovedPartitionsOffsetNumber: OffsetNumber = 0xfffd;
 pub const MovedPartitionsBlockNumber: BlockNumber = InvalidBlockNumber;
 
 pub const PD_HAS_FREE_LINES: uint16 = 0x0001;
+/// `pd_prune_xid` of a heap page whose rows were all live and which the read that found so may not mark all visible: nothing
+/// to prune, only a read that marks has work here. FrozenTransactionId, which no page hints otherwise. PostgreSQL
+/// opening the page takes it for an old xid, or in the upper half of the xid space for a future one it never replaces: then it
+/// prunes the page only at VACUUM.
+pub const PRUNE_ALL_LIVE: uint32 = 2;
+
 pub const PD_PAGE_FULL: uint16 = 0x0002;
 pub const PD_ALL_VISIBLE: uint16 = 0x0004;
 pub const PD_VALID_FLAG_BITS: uint16 = 0x0007;
@@ -534,6 +540,16 @@ impl<'a> PageMut<'a> {
         let v = PageXLogRecPtr::from_lsn(lsn);
         // SAFETY: in-bounds at offset 0; two 4-aligned u32 stores.
         unsafe { self.ptr.as_ptr().cast::<PageXLogRecPtr>().write(v) }
+    }
+
+    /// PageSetPrunable: the oldest xid whose end may leave something to prune; it replaces no hint and `PRUNE_ALL_LIVE`.
+    #[inline]
+    pub fn set_prunable(&mut self, xid: uint32) {
+        debug_assert!(xid > PRUNE_ALL_LIVE);
+        let old = self.as_ref().prune_xid();
+        if old <= PRUNE_ALL_LIVE || (xid.wrapping_sub(old) as i32) < 0 {
+            self.set_prune_xid(xid);
+        }
     }
 
     #[inline]

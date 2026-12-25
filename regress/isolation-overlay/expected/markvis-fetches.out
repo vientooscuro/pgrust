@@ -1,0 +1,93 @@
+Parsed test spec with 3 sessions
+
+starting permutation: wi hf hf
+step wi: INSERT INTO markfetch SELECT g, 0, repeat('x', 200) FROM generate_series(1, 1000) g;
+step hf: SELECT markfetch_heap();
+markfetch_heap  
+----------------
+Heap Fetches: 40
+(1 row)
+
+step hf: SELECT markfetch_heap();
+markfetch_heap  
+----------------
+Heap Fetches: 10
+(1 row)
+
+
+starting permutation: wi rseq hf
+step wi: INSERT INTO markfetch SELECT g, 0, repeat('x', 200) FROM generate_series(1, 1000) g;
+step rseq: SELECT count(pad) FROM markfetch;
+count
+-----
+ 1000
+(1 row)
+
+step hf: SELECT markfetch_heap();
+markfetch_heap  
+----------------
+Heap Fetches: 10
+(1 row)
+
+
+starting permutation: wi rindex hf
+step wi: INSERT INTO markfetch SELECT g, 0, repeat('x', 200) FROM generate_series(1, 1000) g;
+step rindex: SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT count(pad) FROM markfetch WHERE id > 0; RESET ALL;
+count
+-----
+ 1000
+(1 row)
+
+step hf: SELECT markfetch_heap();
+markfetch_heap  
+----------------
+Heap Fetches: 10
+(1 row)
+
+
+starting permutation: wi rbitmap hf
+step wi: INSERT INTO markfetch SELECT g, 0, repeat('x', 200) FROM generate_series(1, 1000) g;
+step rbitmap: SET enable_seqscan = off; SET enable_indexscan = off; SELECT count(pad) FROM markfetch WHERE id > 0; RESET ALL;
+count
+-----
+ 1000
+(1 row)
+
+step hf: SELECT markfetch_heap();
+markfetch_heap  
+----------------
+Heap Fetches: 10
+(1 row)
+
+
+starting permutation: wi rsample hf
+step wi: INSERT INTO markfetch SELECT g, 0, repeat('x', 200) FROM generate_series(1, 1000) g;
+step rsample: SELECT count(pad) FROM markfetch TABLESAMPLE system (100);
+count
+-----
+ 1000
+(1 row)
+
+step hf: SELECT markfetch_heap();
+markfetch_heap  
+----------------
+Heap Fetches: 10
+(1 row)
+
+
+starting permutation: wb wi rseq wc hf
+step wb: BEGIN;
+step wi: INSERT INTO markfetch SELECT g, 0, repeat('x', 200) FROM generate_series(1, 1000) g;
+step rseq: SELECT count(pad) FROM markfetch;
+count
+-----
+    0
+(1 row)
+
+step wc: COMMIT;
+step hf: SELECT markfetch_heap();
+markfetch_heap  
+----------------
+Heap Fetches: 40
+(1 row)
+

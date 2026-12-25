@@ -189,7 +189,7 @@ fn install_seams() {
         predicate_seams::predicate_lock_relation::set(|_rel, _snap| Ok(()));
         predicate_seams::predicate_lock_tid::set(|_rel, _tid, _snap, _xid| Ok(()));
 
-        pruneheap_seams::heap_page_prune_opt::set(|_rel, _buf| Ok(()));
+        pruneheap_seams::heap_page_prune_opt::set(|_rel, _buf, _| Ok(()));
         procarray_seams::global_vis_test_for::set(|_rel| {
             ::types_core::GlobalVisStateHandle::new(0)
         });
@@ -1464,6 +1464,13 @@ fn page_tuple_at(oid: Oid, page_idx: usize, off: u16) -> HeapTupleData<'static> 
     }
 }
 
+/// `pd_prune_xid` of the table's block `blk`.
+fn hint_at(oid: Oid, blk: usize) -> u32 {
+    let addr = with_fake(|f| f.pages[(f.tables[&oid][blk] - 1) as usize]);
+    // SAFETY: leaked test page.
+    unsafe { PageRef::from_raw(NonNull::new(addr as *mut u8).unwrap()) }.prune_xid()
+}
+
 #[test]
 fn dml_insert_extends_stamps_and_logs() {
     install_dml_seams();
@@ -1478,6 +1485,7 @@ fn dml_insert_extends_stamps_and_logs() {
     let mut tup = make_writable_tuple(&tuple_image(0, 0, 41));
     dml::heap_insert(&rel, &mut tup, 7, 0, None).unwrap();
     assert_eq!(tup.t_self, ItemPointerData::new(0, 1));
+    assert_eq!(hint_at(oid, 0), FAKE_XID, "an insert hints its xid");
 
     let stored = page_tuple_at(oid, 0, 1);
     assert_eq!(stored.t_data().xmin_raw(), FAKE_XID);
@@ -1896,6 +1904,7 @@ fn dml_update_moves_to_new_page_when_full() {
     assert_eq!(old.t_data().t_ctid, newtup.t_self);
     let new = page_tuple_at(oid, 1, 1);
     assert!(!new.t_data().is_heap_only());
+    assert_eq!(hint_at(oid, 1), FAKE_XID, "the new version's page is hinted as an insert's");
 
     let old_buf = with_fake(|f| f.tables[&oid][0]);
     let addr = with_fake(|f| f.pages[(old_buf - 1) as usize]);
@@ -2089,6 +2098,7 @@ fn multi_insert_places_stamped_tuples() {
     let mut s2 = heap_slot_with(mcx, &tuple_image(0, 0, 42));
     let mut slots = [&mut s1, &mut s2];
     dml::heap_multi_insert(mcx, &rel, &mut slots, 7, 0, None).unwrap();
+    assert_eq!(hint_at(oid, 0), FAKE_XID, "a multi-insert hints its xid");
 
     for (i, val) in [(1u16, 41i32), (2, 42)] {
         let stored = page_tuple_at(oid, 0, i);

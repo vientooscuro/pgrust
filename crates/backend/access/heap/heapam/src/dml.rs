@@ -7,7 +7,7 @@ use ::bufmgr_seams::{BufferPin, BUFFER_LOCK_EXCLUSIVE, BUFFER_LOCK_UNLOCK};
 use ::tableam_vocab::{
     BulkInsertStateData, LockTupleMode, LockWaitPolicy, TM_FailureData, TM_Result, TU_UpdateIndexes,
 };
-use ::types_core::xact::{InvalidTransactionId, InvalidXLogRecPtr, TransactionIdIsValid};
+use ::types_core::xact::{InvalidTransactionId, InvalidXLogRecPtr, TransactionIdIsNormal, TransactionIdIsValid};
 use ::types_core::{CommandId, InvalidBlockNumber, MultiXactId, TransactionId};
 use ::types_error::{PgError, PgResult, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE};
 use ::types_rel::{
@@ -214,12 +214,13 @@ fn vm_page_set_lsn(vmb: &visibilitymap::VmBuffer, lsn: ::types_core::XLogRecPtr)
     vp.set_lsn(lsn);
 }
 
-// PageSetPrunable(page, xid).
-fn page_set_prunable(page: &mut PageMut<'_>, xid: TransactionId) {
-    debug_assert!(TransactionIdIsValid(xid));
-    let old = page.as_ref().prune_xid();
-    if !TransactionIdIsValid(old) || ::types_core::xact::TransactionIdPrecedes(xid, old) {
-        page.set_prune_xid(xid);
+/// PG19's hint on an insert: a full page is looked at by its next reader, who marks it all visible or, the inserter
+/// having failed, takes its rows away. Not for frozen rows nor in bootstrap mode. The page is pinned and locked exclusively.
+fn set_insert_prunable(pin: &BufferPin, xid: TransactionId, options: i32) {
+    if TransactionIdIsNormal(xid) && options & crate::hio::HEAP_INSERT_FROZEN == 0 {
+        // SAFETY: the caller's pin and exclusive content lock.
+        let mut pm = unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
+        pm.set_prunable(xid);
     }
 }
 
@@ -404,6 +405,7 @@ fn heap_insert_internal(
                 unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
             pm.clear_all_visible();
         }
+        set_insert_prunable(&pin, xid, options);
 
         bufmgr_seams::mark_buffer_dirty::call(pin.buffer())?;
         if init_small::globals::crash_test_park_pid() != 0 {
@@ -731,7 +733,7 @@ fn heap_multi_insert_internal<'mcx>(
         }
     }
 
-    multi_insert_prepared(relation, &mut heaptuples, options, bistate)?;
+    multi_insert_prepared(relation, &mut heaptuples, xid, options, bistate)?;
 
     for (slot, t) in slots.iter_mut().zip(&heaptuples) {
         slot.base_mut().tts_tid = t.t_self;
@@ -773,7 +775,7 @@ pub fn heap_multi_insert_tuples(
                 HeapTupleData::from_raw_parts(t.header_ptr().cast_mut(), t.t_len, t.t_self, t.t_tableOid)
             });
         }
-        multi_insert_prepared(relation, &mut views, options, bistate)?;
+        multi_insert_prepared(relation, &mut views, xid, options, bistate)?;
         for (t, v) in tuples.iter_mut().zip(&views) {
             t.t_self = v.t_self;
         }
@@ -785,6 +787,7 @@ pub fn heap_multi_insert_tuples(
 fn multi_insert_prepared(
     relation: &RelationData<'_>,
     heaptuples: &mut [HeapTupleData<'_>],
+    xid: TransactionId,
     options: i32,
     mut bistate: Option<&mut ::tableam_vocab::BulkInsertStateData>,
 ) -> PgResult<()> {
@@ -901,7 +904,9 @@ fn multi_insert_prepared(
                 let mut pm =
                     unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
                 pm.set_all_visible();
+                pm.set_prune_xid(InvalidTransactionId);
             }
+            set_insert_prunable(&pin, xid, options);
 
             bufmgr_seams::mark_buffer_dirty::call(pin.buffer())?;
 
@@ -1833,7 +1838,7 @@ fn heap_delete_internal(
             // SAFETY: pin + exclusive lock held.
             let mut pm =
                 unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
-            page_set_prunable(&mut pm, xid);
+            pm.set_prunable(xid);
             if clear_all_visible {
                 // It's possible the VM bits were already clear.
                 if visibilitymap::visibilitymap_clear_locked(
@@ -2622,7 +2627,7 @@ fn heap_abort_speculative_internal(relation: &RelationData<'_>, tid: &ItemPointe
             // SAFETY: pin + exclusive lock held.
             let mut pm =
                 unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
-            page_set_prunable(&mut pm, prune_xid);
+            pm.set_prunable(prune_xid);
         }
 
         let self_tid = tp.t_self;
@@ -3484,7 +3489,13 @@ fn heap_update_internal(
             // SAFETY: pin + exclusive lock held.
             let mut pm =
                 unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
-            page_set_prunable(&mut pm, xid);
+            pm.set_prunable(xid);
+        }
+        if let Some(np) = newpin.as_ref() {
+            // SAFETY: pin + exclusive lock held.
+            let mut pm =
+                unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(np.buffer())) };
+            pm.set_prunable(xid);
         }
 
         if use_hot_update {

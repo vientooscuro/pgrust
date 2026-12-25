@@ -467,6 +467,7 @@ impl AmRowsSource {
                     None => tableam::table_beginscan(mcx, heap, snapshot, 0, mcx::PgVec::new_in(mcx))?,
                     Some((strat, sync, page)) => tableam::table_beginscan_sampling(mcx, heap, snapshot, 0, mcx::PgVec::new_in(mcx), strat, sync, page)?,
                 };
+                tableam::table_scan_for_query(&mut s);
                 tableam::table_scan_set_needed_attrs(&mut s, &self.recipe.needed());
                 tableam::table_scan_set_tid_need(&mut s, self.recipe.tid);
                 self.scan = Some(s);

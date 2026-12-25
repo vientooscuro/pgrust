@@ -1,0 +1,438 @@
+Parsed test spec with 3 sessions
+
+starting permutation: wi rs ri wc ri rs ri
+step wi: INSERT INTO markdml SELECT g, 0, repeat('x', 200) FROM generate_series(201, 400) g;
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wc: COMMIT;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  400|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+
+starting permutation: wi rs ri wa ri rs ri
+step wi: INSERT INTO markdml SELECT g, 0, repeat('x', 200) FROM generate_series(201, 400) g;
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wa: ROLLBACK;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+
+starting permutation: wu rs ri wc ri rs ri
+step wu: UPDATE markdml SET v = 1 WHERE id % 10 = 0;
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wc: COMMIT;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200| 20
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+
+starting permutation: wu rs ri wa ri rs ri
+step wu: UPDATE markdml SET v = 1 WHERE id % 10 = 0;
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wa: ROLLBACK;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+
+starting permutation: wk rs ri wc ri rs ri
+step wk: UPDATE markdml SET id = id + 1000 WHERE id % 10 = 0;
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wc: COMMIT;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count| max
+-----+----
+  200|1200
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count| max
+-----+----
+  200|1200
+(1 row)
+
+
+starting permutation: wk rs ri wa ri rs ri
+step wk: UPDATE markdml SET id = id + 1000 WHERE id % 10 = 0;
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wa: ROLLBACK;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+
+starting permutation: wd rs ri wc ri rs ri
+step wd: DELETE FROM markdml WHERE id % 10 = 0;
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wc: COMMIT;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  180|199
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  180|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  180|199
+(1 row)
+
+
+starting permutation: wd rs ri wa ri rs ri
+step wd: DELETE FROM markdml WHERE id % 10 = 0;
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wa: ROLLBACK;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+
+starting permutation: wl rs ri wc ri rs ri
+step wl: SELECT count(*) FROM (SELECT id FROM markdml WHERE id % 10 = 0 FOR SHARE) s;
+count
+-----
+   20
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wc: COMMIT;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+
+starting permutation: rs ri wd ri wc ri rs ri
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wd: DELETE FROM markdml WHERE id % 10 = 0;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wc: COMMIT;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  180|199
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  180|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  180|199
+(1 row)
+
+
+starting permutation: rs ri wk ri wa ri rs ri
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wk: UPDATE markdml SET id = id + 1000 WHERE id % 10 = 0;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wa: ROLLBACK;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+
+starting permutation: rs ri wl wd ri wc ri rs ri
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wl: SELECT count(*) FROM (SELECT id FROM markdml WHERE id % 10 = 0 FOR SHARE) s;
+count
+-----
+   20
+(1 row)
+
+step wd: DELETE FROM markdml WHERE id % 10 = 0;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wc: COMMIT;
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  180|199
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markdml;
+count|sum
+-----+---
+  180|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markdml WHERE id > 0;
+count|max
+-----+---
+  180|199
+(1 row)
+

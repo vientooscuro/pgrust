@@ -227,7 +227,7 @@ impl<'m> Side<'m> {
         // Execute has pushed the snapshot registered at Bind. An empty
         // build never begins a probe scan, and Describe alone begins neither.
         if self.desc.is_none() {
-            self.desc = Some(tableam::table_beginscan(self.mcx, &self.heap, Some(snapmgr::GetActiveSnapshot()), 0, PgVec::new_in(self.mcx))?);
+            self.desc = Some(super::small::begin_query_scan(self.mcx, &self.heap)?);
         }
         let scan = self.desc.as_mut().expect("open heap scan");
         tableam::table_scan_getnextslot(self.mcx, scan, ScanDirection::ForwardScanDirection, &mut self.slot)

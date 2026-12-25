@@ -1014,6 +1014,7 @@ impl IndexSource {
         }
         if let Some(scan) = self.scan.as_mut() {
             scan.xs_want_itup = self.recipe.only;
+            indexam::index_scan_for_query(scan);
             if !heap_am(&heap) {
                 if let Some(indexam::IndexFetchTableData::Table(f)) = scan.xs_heapfetch.as_mut() {
                     tableam::table_index_fetch_set_needed_attrs(f, self.recipe.fetch_needed(heap.rd_att.natts as usize));

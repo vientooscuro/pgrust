@@ -349,7 +349,7 @@ pub fn install() {
         predicate_seams::predicate_lock_page::set(|_r, _b, _s| Ok(()));
         predicate_seams::predicate_lock_tid::set(|_r, _t, _s, _x| Ok(()));
         predicate_seams::predicate_lock_page_split::set(|_r, _o, _n| Ok(()));
-        pruneheap_seams::heap_page_prune_opt::set(|_r, _b| Ok(()));
+        pruneheap_seams::heap_page_prune_opt::set(|_r, _b, _| Ok(()));
         freespace_seams::get_page_with_free_space::set(|_rel, _need| Ok(InvalidBlockNumber));
         freespace_seams::record_and_get_page_with_free_space::set(|_rel, _old, _avail, _need| {
             Ok(InvalidBlockNumber)

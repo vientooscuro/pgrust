@@ -138,11 +138,11 @@ fn guard_chain_early_exits() {
     let rel = test_relation(mcx_owner.mcx());
 
     IN_RECOVERY.store(true, Ordering::SeqCst);
-    pruneheap_seams::heap_page_prune_opt::call(&rel, 1).unwrap();
+    pruneheap_seams::heap_page_prune_opt::call(&rel, 1, false).unwrap();
 
     // Invalid pd_prune_xid: exits before the (uninstalled) vistest seam.
     IN_RECOVERY.store(false, Ordering::SeqCst);
-    pruneheap_seams::heap_page_prune_opt::call(&rel, 1).unwrap();
+    pruneheap_seams::heap_page_prune_opt::call(&rel, 1, false).unwrap();
 }
 
 fn empty_prstate<'a>() -> super::PruneState<'a> {
@@ -182,6 +182,8 @@ fn empty_prstate<'a>() -> super::PruneState<'a> {
         all_visible: false,
         all_frozen: false,
         visibility_cutoff_xid: super::InvalidTransactionId,
+        all_live: true,
+        newest_live_xid: super::InvalidTransactionId,
     }
 }
 
@@ -255,6 +257,7 @@ fn prune_refuses_line_pointer_count_beyond_max_heap_tuples_as_data_corrupted() {
         &mut presult,
         super::PruneReason::PruneVacuumScan,
         &mut off_loc,
+        None,
         None,
         None,
     )

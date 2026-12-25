@@ -2058,6 +2058,11 @@ pub fn table_scan_set_tid_need(scan: &mut TableScanDesc<'_>, need: PgrcTidNeed) 
     }
 }
 
+/// The scan is a query's own read of the table (`SO_QUERY_READ`); a rescan keeps it.
+pub fn table_scan_for_query(scan: &mut TableScanDesc<'_>) {
+    scan.base_mut().rs_flags |= SO_QUERY_READ;
+}
+
 /// pgrcolumnar post-qual materialization (pgrcolumnar_prewhere): granule decode
 /// becomes per-column on demand — deform pulls only the columns it fills,
 /// store_slot completes the needed set for surviving rows. Heap no-op.
@@ -2738,6 +2743,14 @@ pub fn table_beginscan_parallel<'mcx>(
 }
 
 // --- Index scan related functions (tableam.h / tableam.c) ---
+
+/// The fetches are a query's own read of the table: a page found all visible may be marked so
+/// (`heap_page_prune_opt`'s `query`).
+pub fn table_index_fetch_for_query(fetch: &mut IndexFetchTableData<'_>) {
+    if let IndexFetchTableData::Heap(h) = fetch {
+        h.xs_query = true;
+    }
+}
 
 pub fn table_index_fetch_begin<'mcx>(rel: &Relation<'mcx>) -> PgResult<IndexFetchTableData<'mcx>> {
     match am(rel) {
