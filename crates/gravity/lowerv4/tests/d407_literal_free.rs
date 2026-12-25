@@ -111,7 +111,7 @@ fn content_of(text: &str) -> Option<(u128, Vec<Vec<u8>>)> {
     let lists = gravity_lower::inputs::key::class_keyed_lists(&graph).into_iter().map(|a| {
         // SAFETY: a class-keyed list is a non-null by-reference array image of the loaded plan (4-byte or short header).
         unsafe {
-            let p = a as *const u8;
+            let p = a.image as *const u8;
             let len = if *p & 1 == 1 { (*p >> 1) as usize } else { (u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]) >> 2) as usize };
             core::slice::from_raw_parts(p, len).to_vec()
         }
