@@ -65,6 +65,7 @@ pub fn init_seams() {
     gravity_entry_seams::start_bound::set(start_bound);
     gravity_entry_seams::admit_nested::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, true));
     gravity_entry_seams::admit_whole::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, false));
+    gravity_entry_seams::cursor_replanned::set(cursor_replanned);
     es::executor_run::set(executor_run);
     es::executor_finish::set(executor_finish);
     es::executor_finish_and_park::set(executor_finish_and_park);
@@ -261,6 +262,9 @@ pub struct QueryDesc {
     ahead_of: Option<Box<types_error::PgError>>,
     /// What `ahead` runs before its reader asks may raise, at a row PostgreSQL's reader may never come to (`reached`).
     ahead_raises: bool,
+    /// The refusal of the plan this cursor's stands in for (pquery `start_other_plan`): PostgreSQL's reads other rows before
+    /// a FETCH returns, so an error of one is not known to be its answer (`replanned_error`).
+    replan_of: Option<Box<types_error::PgError>>,
     /// What `ahead`'s runs hold past the grant, under one bound (driver `mem::ahead`).
     ahead_run: Option<std::sync::Arc<gravity_driver::mem::ahead::Run>>,
     /// What of the session `ahead`'s first run read its rows under (`session_moved`).
@@ -431,6 +435,7 @@ fn create_query_desc(
         ahead_how: None,
         ahead_of: None,
         ahead_raises: false,
+        replan_of: None,
         ahead_run: None,
         ahead_set: None,
         trig_level: None,
@@ -1841,10 +1846,35 @@ fn finish_pin(qd: &mut QueryDesc) -> PgResult<()> {
 /// the run tap, InstrStartNode(totaltime), the run, InstrStopNode(totaltime, es_processed) and es_total_processed, the
 /// run-leave tap on every way out (PG_FINALLY).
 fn executor_run(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mut DestReceiver<'_>) -> PgResult<()> {
-    if !is_ours(h) || !with_desc(h, |qd| qd.hooked && qd.state == State::Serving) {
-        return run_entry(h, direction, count, dest);
+    let r = if !is_ours(h) || !with_desc(h, |qd| qd.hooked && qd.state == State::Serving) {
+        run_entry(h, direction, count, dest)
+    } else {
+        executor_run_hooked(h, direction, count, dest)
+    };
+    r.map_err(|e| replanned_error(h, count, e))
+}
+
+/// `cursor_replanned`'s desc met error `e` before the end of its rows: the refusal again. A run to the end (`count` 0)
+/// reads what PostgreSQL's plan does, and its error is the statement's.
+#[cold]
+fn replanned_error(h: QueryDescHandle, count: u64, e: Box<types_error::PgError>) -> Box<types_error::PgError> {
+    if count == 0 || !is_ours(h) || !crate::ops::setop::generation::holdable(&e) {
+        return e;
     }
-    executor_run_hooked(h, direction, count, dest)
+    match with_desc(h, |qd| qd.replan_of.take()) {
+        Some(refusal) => row_ahead_error(refusal, &e),
+        None => e,
+    }
+}
+
+fn row_ahead_error(refusal: Box<types_error::PgError>, e: &types_error::PgError) -> Box<types_error::PgError> {
+    Box::new((*refusal).with_detail(format!("A row read ahead of the cursor raised: {}", e.message()))) // alloc: Cold
+}
+
+fn cursor_replanned(h: QueryDescHandle, refusal: Box<types_error::PgError>) {
+    if is_ours(h) {
+        with_desc(h, |qd| qd.replan_of = Some(refusal));
+    }
 }
 
 /// `executor_run` of a hooked statement. D3620: out of line, so an unhooked run (every level of a nested statement's
@@ -1974,7 +2004,7 @@ fn reached(h: QueryDescHandle, eflags: i32, counted: bool, want: u64, e: Box<typ
         Ok(true) => e,
         // a cancel, a timeout, a resource error: the statement's own
         Err(x) if !crate::ops::setop::generation::holdable(&x) && crate::runner::refusal_of(&x).is_none() => x,
-        _ => Box::new((*refusal).with_detail(format!("A row read ahead of the cursor raised: {}", e.message()))), // alloc: Cold
+        _ => row_ahead_error(refusal, &e),
     }
 }
 

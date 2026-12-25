@@ -599,6 +599,7 @@ fn start_other_plan(
     statement: Option<StatementSource<'_>>,
     error: Box<types_error::PgError>,
 ) -> PgResult<()> {
+    let read = matches!(stmt_list::resolve(portal.borrow().stmts), [s] if plancache::plain_read(s)).then(|| error.clone());
     // a function the planner folds may CLOSE this very cursor, which PostgreSQL has not opened yet when it plans
     portalmem::PinPortal(portal)?;
     let found = run_protected(portal, false, || {
@@ -628,7 +629,11 @@ fn start_other_plan(
     if !old_plan.is_null() {
         plancache::ReleaseCachedPlan(old_plan);
     }
-    portal_start(portal, params, eflags, snapshot, false).map(|_| ())
+    portal_start(portal, params, eflags, snapshot, false)?;
+    if let Some(refusal) = read {
+        gravity_entry_seams::cursor_replanned::call(portal.borrow().queryDesc, refusal);
+    }
+    Ok(())
 }
 
 pub fn PortalStartBound(
