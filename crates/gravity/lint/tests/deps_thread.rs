@@ -9,7 +9,10 @@ use gravity_lint::*;
 
 const LOWERING_CRATES: &[&str] = &["decompose", "lower", "lowerv4", "fn", "expr"];
 const HANDOFFS: &[&str] = &["thread::spawn", "thread::scope", "thread::Builder", "rayon::", "gravity_pool::"];
-const CODEGEN: &[&str] = &["gravity_tpde::compile(", "gravity_tpde::compile_owned(", "gravity_tpde::compile_tagged(", "gravity_wasm::compile_entries("];
+const CODEGEN: &[&str] = &["gravity_tpde::compile(", "gravity_tpde::compile_owned(", "gravity_tpde::compile_tagged(", "gravity_tpde::compile_exporting(", "gravity_wasm::compile_entries("];
+
+/// The backend's own TPDE compile of a module.
+const TPDE_COMPILE: &str = "fn tpde_compile(";
 
 /// The lines of `text` outside `#[cfg(test)]` items (brace-matched from the attribute's item).
 fn production_lines(text: &str) -> Vec<(usize, &str)> {
@@ -86,15 +89,24 @@ fn enclosing_fn(lines: &[(usize, &str)], n: usize) -> String {
 #[test]
 fn the_code_generator_runs_catalog_free() {
     let mut failures = Vec::new();
-    let mut calls = 0;
+    let (mut calls, mut helped) = (0, 0);
     for (path, text) in gravity_sources() {
         let lines = production_lines(&text);
+        let backend = rel(&path) == "crates/gravity/backend/src/lib.rs";
         for &(n, code) in &lines {
+            // `tpde_compile` compiles for the code cache alone: each of its calls is in a cache compile
+            if code.contains("tpde_compile(") && !code.contains(TPDE_COMPILE) {
+                helped += 1;
+                if !backend || !enclosing_fn(&lines, n).contains("cache::get_or_compile_") {
+                    failures.push(format!("{}:{n}: a `tpde_compile` call outside the code cache's compile", rel(&path)));
+                }
+            }
             if !CODEGEN.iter().any(|c| code.contains(c)) {
                 continue;
             }
             calls += 1;
-            let via_cache = rel(&path) == "crates/gravity/backend/src/lib.rs" && enclosing_fn(&lines, n).contains("cache::get_or_compile_");
+            let owner = if backend { enclosing_fn(&lines, n) } else { String::new() };
+            let via_cache = owner.contains("cache::get_or_compile_") || owner.contains(TPDE_COMPILE);
             if !code.contains("gravity_deps::catalog_free(") && !via_cache {
                 failures.push(format!("{}:{n}: a code generator call outside `gravity_deps::catalog_free` and the code cache's compile", rel(&path)));
             }
@@ -109,6 +121,6 @@ fn the_code_generator_runs_catalog_free() {
     if invokes.len() != 1 || !invokes[0].1.contains("gravity_deps::catalog_free(|| compile(") {
         failures.push(format!("{}: the code cache calls its compile outside one `gravity_deps::catalog_free`: {invokes:?}", rel(&cache)));
     }
-    assert!(calls >= 4, "the scan found the code generator's callers ({calls})");
+    assert!(calls >= 4 && helped >= 3, "the scan found the code generator's callers ({calls}, {helped} through `tpde_compile`)");
     assert!(failures.is_empty(), "the code generator can read the catalog off the lowering's recording:\n{}", failures.join("\n"));
 }
