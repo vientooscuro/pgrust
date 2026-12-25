@@ -678,7 +678,8 @@ pub struct JoinPath<'mcx> {
     pub inner_unique: bool,
     pub outerjoinpath: Option<PathId>,
     pub innerjoinpath: Option<PathId>,
-    pub joinrestrictinfo: PgVec<'mcx, RinfoId>,
+    /// The joined pair's list, shared by its paths as C shares it; a path that adds or drops clauses has its own.
+    pub joinrestrictinfo: &'mcx [RinfoId],
 }
 
 #[derive(Clone, Debug)]
@@ -2978,7 +2979,7 @@ mod tests {
                 inner_unique: false,
                 outerjoinpath: None,
                 innerjoinpath: None,
-                joinrestrictinfo: PgVec::new_in(cx.mcx()),
+                joinrestrictinfo: &[],
             },
             path_hashclauses: PgVec::new_in(cx.mcx()),
             num_batches: 0,

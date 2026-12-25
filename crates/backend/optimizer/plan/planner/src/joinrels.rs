@@ -480,7 +480,8 @@ pub fn make_join_rel(
     if is_dummy_rel(&run.root, joinrel) {
         return Ok(Some(joinrel));
     }
-    populate_joinrel_with_paths(run, rel1, rel2, joinrel, &sjinfo, &restrictlist)?;
+    let restrictlist = mcx::vec_borrow_in(run.mcx, restrictlist)?;
+    populate_joinrel_with_paths(run, rel1, rel2, joinrel, &sjinfo, restrictlist)?;
     Ok(Some(joinrel))
 }
 
@@ -566,7 +567,7 @@ pub(crate) fn populate_joinrel_with_paths<'mcx>(
     rel2: RelId,
     joinrel: RelId,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &PgVec<'mcx, types_pathnodes::RinfoId>,
+    restrictlist: &'mcx [types_pathnodes::RinfoId],
 ) -> PgResult<()> {
     'switch: {
         match sjinfo.jointype {
@@ -1227,7 +1228,7 @@ fn try_partitionwise_join<'mcx>(
     rel2: RelId,
     joinrel: RelId,
     parent_sjinfo: &SpecialJoinInfo<'mcx>,
-    parent_restrictlist: &PgVec<'mcx, types_pathnodes::RinfoId>,
+    parent_restrictlist: &'mcx [types_pathnodes::RinfoId],
 ) -> PgResult<()> {
     use types_pathnodes::{JOIN_ANTI, JOIN_FULL, JOIN_SEMI};
     // C joinrels.c:1435.
@@ -1335,6 +1336,7 @@ fn try_partitionwise_join<'mcx>(
         for &rid in parent_restrictlist.iter() {
             child_restrictlist.push(crate::inherit::adjust_child_rinfo(run, rid, &appinfos)?);
         }
+        let child_restrictlist = mcx::vec_borrow_in(mcx, child_restrictlist)?;
 
         let child_joinrel = match run.root.rel(joinrel).part_rels[cnt_parts] {
             Some(cj) => cj,
@@ -1344,7 +1346,7 @@ fn try_partitionwise_join<'mcx>(
                     child_rel1,
                     child_rel2,
                     joinrel,
-                    &child_restrictlist,
+                    child_restrictlist,
                     &child_sjinfo,
                     &appinfos,
                 )?;
@@ -1374,7 +1376,7 @@ fn try_partitionwise_join<'mcx>(
             child_rel2,
             child_joinrel,
             &child_sjinfo,
-            &child_restrictlist,
+            child_restrictlist,
         )?;
         // C frees appinfos/child_relids/child_sjinfo per iteration; ours are
         // arena-owned and dropped as handles here.

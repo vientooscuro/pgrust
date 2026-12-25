@@ -5975,6 +5975,7 @@ fn reparameterize_path_by_child<'mcx>(
                 return Ok(None);
             }
             let new_rl = adjust_rinfos(run, &restrictinfo, child_rel, top_parent)?;
+            let new_rl = mcx::vec_borrow_in(run.mcx, new_rl)?;
             let new_cl = match clauses {
                 Some(cl) => Some(adjust_rinfos(run, &cl, child_rel, top_parent)?),
                 None => None,

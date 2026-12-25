@@ -59,7 +59,7 @@ pub fn add_paths_to_joinrel<'mcx>(
     innerrel: RelId,
     jointype: u32,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
 ) -> PgResult<()> {
     use types_pathnodes::{
         JOIN_ANTI, JOIN_RIGHT_ANTI, JOIN_RIGHT_SEMI, JOIN_SEMI, JOIN_UNIQUE_INNER,
@@ -215,7 +215,7 @@ fn compute_semi_anti_join_factors<'mcx>(
     innerrel: RelId,
     jointype: u32,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
 ) -> PgResult<SemiAntiJoinFactors> {
     use types_pathnodes::{JOIN_ANTI, JOIN_SEMI};
     let mcx = run.mcx;
@@ -270,7 +270,7 @@ fn select_mergejoin_clauses<'mcx>(
     outerrel: RelId,
     innerrel: RelId,
     jointype: u32,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
 ) -> PgResult<(PgVec<'mcx, RinfoId>, bool)> {
     let isouterjoin = is_outer_join(jointype);
     let joinrelids = crate::relnode::relids_copy(run.mcx, &run.root.rel(joinrel).relids);
@@ -346,7 +346,7 @@ fn sort_inner_and_outer<'mcx>(
     mut jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     mergeclause_list: &[RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
@@ -466,7 +466,7 @@ fn generate_mergejoin_paths<'mcx>(
     mut jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     mergeclause_list: &[RinfoId],
     useallclauses: bool,
     inner_cheapest_total: PathId,
@@ -650,7 +650,7 @@ fn match_unsorted_outer<'mcx>(
     mut jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     mergeclause_list: &[RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
@@ -830,7 +830,7 @@ fn consider_parallel_nestloop<'mcx>(
     mut jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<()> {
@@ -908,7 +908,7 @@ fn consider_parallel_mergejoin<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     mergeclause_list: &[RinfoId],
     inner_cheapest_total: PathId,
     semifactors: Option<SemiAntiJoinFactors>,
@@ -1225,7 +1225,7 @@ fn get_memoize_path<'mcx>(
     outer_path: PathId,
     jointype: u32,
     inner_unique: bool,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
 ) -> PgResult<Option<PathId>> {
     use types_pathnodes::{JOIN_ANTI, JOIN_SEMI};
     if !gucs::enable_memoize() {
@@ -1346,7 +1346,7 @@ fn try_nestloop_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
     estimate: Option<&mut crate::costsize::MemoRescan>,
@@ -1466,7 +1466,7 @@ fn try_partial_nestloop_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     _param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<()> {
@@ -1540,7 +1540,7 @@ fn try_mergejoin_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     param_source_rels: &Relids<'mcx>,
     _semifactors: Option<SemiAntiJoinFactors>,
     is_partial: bool,
@@ -1636,7 +1636,7 @@ fn try_partial_mergejoin_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
 ) -> PgResult<()> {
     use crate::relnode::relids_is_empty;
     debug_assert!(relids_is_empty(&run.root.rel(joinrel).lateral_relids));
@@ -1720,7 +1720,7 @@ fn hash_inner_and_outer<'mcx>(
     mut jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<()> {
@@ -2052,7 +2052,7 @@ fn gated_anti_has_mirror(
         };
         join.jointype == JOIN_ANTI && join.path.disabled_nodes == 0 && join.path.param_info.is_none()
             && join.outerjoinpath == Some(inner) && join.innerjoinpath == Some(outer)
-            && join.joinrestrictinfo.as_slice() == restrict
+            && join.joinrestrictinfo == restrict
     })
 }
 
@@ -2066,7 +2066,7 @@ fn try_hashjoin_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<()> {
@@ -2148,7 +2148,7 @@ fn try_partial_hashjoin_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     semifactors: Option<SemiAntiJoinFactors>,
     parallel_hash: bool,
 ) -> PgResult<()> {
