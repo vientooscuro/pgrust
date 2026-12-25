@@ -599,7 +599,7 @@ mod tests {
             attrs: mcx::PgVec::new_in(m), compact_attrs: mcx::PgVec::new_in(m),
         });
         let reader = Rc::new(PageLayout {
-            key, cols: Vec::new(), projection: Default::default(), desc: desc.clone(), bytes: 256, _held: memledger::Charge::NONE,
+            key, cols: Vec::new(), projection: Default::default(), desc: desc.clone(), bytes: 256, _held: memledger::Charge::NONE, // alloc: Cold
         });
         KEEP.with(|cell| {
             let mut keep = cell.borrow_mut();

@@ -402,12 +402,7 @@ fn start_idle_in_transaction_timer(state: &mut LoopState) -> PgResult<()> {
 }
 
 fn arm_idle_timer(state: &mut LoopState, in_xact: bool) -> PgResult<()> {
-    let idle_ms = crate::passivate::arm_idle_timer_ms(in_xact);
-    if idle_ms > 0 {
-        init_small::globals::SetIdlePassivateTimeoutPending(false);
-        state.idle_passivate_timeout_enabled = true;
-        timeout_seams::enable_timeout_after::call(timeout_seams::IDLE_PASSIVATE_TIMEOUT, idle_ms)?;
-    }
+    state.idle_passivate_timeout_enabled |= crate::passivate::wait_begins(in_xact)?;
     Ok(())
 }
 
@@ -1179,7 +1174,9 @@ fn run_one_iteration_inner<'mcx>(mcx: Mcx<'mcx>, state: &mut LoopState) -> PgRes
         state.idle_session_timeout_enabled = false;
     }
     if state.idle_passivate_timeout_enabled {
-        timeout_seams::disable_timeout::call(timeout_seams::IDLE_PASSIVATE_TIMEOUT, false)?;
+        if crate::passivate::wait_ends() {
+            timeout_seams::disable_timeout::call(timeout_seams::IDLE_PASSIVATE_TIMEOUT, false)?;
+        }
         state.idle_passivate_timeout_enabled = false;
         // A fire that raced the arriving command must not passivate right
         // before we execute it.

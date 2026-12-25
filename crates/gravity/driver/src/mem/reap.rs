@@ -275,7 +275,7 @@ fn await_idle(mut stop: impl FnMut() -> bool) {
     // bounded("other: each turn ends the wait, empties the queue here, or sleeps 2 ms of at most `reap_wait_ms`")
     while q.busy != 0 || !q.jobs.is_empty() {
         if !q.thread && !q.jobs.is_empty() {
-            let mut duty = Duty { batch: Vec::new(), on: false, thread: false };
+            let mut duty = Duty { batch: Vec::new(), on: false, thread: false }; // alloc: Cold
             duty.take(&mut q);
             drop(q);
             duty.run();
@@ -434,7 +434,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_new_threads_batch_does_not_end_a_waiters() {
-        let mut waiter = Duty { batch: Vec::new(), on: false, thread: false };
+        let mut waiter = Duty { batch: Vec::new(), on: false, thread: false }; // alloc: Cold
         waiter.take(&mut QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
         let reaped = REAPED.load(Ordering::Relaxed);
         drop(crate::mem::region::reserved_region(REAP_MIN, 90 << 20, None, None, true).expect("a reservation"));

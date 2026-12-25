@@ -14,7 +14,7 @@ use ::types_nodes::rawnodes::RawStmt;
 use ::types_nodes::NodeTag;
 use ::scan_fgram::gucs::Reading;
 use ::types_portal::{
-    CachedPlanHandle, ParamListHandle, QueryCompletion, QueryEnvHandle, CURSOR_OPT_PARALLEL_OK,
+    CachedPlanHandle, ParamListHandle, QueryCompletion, QueryEnvHandle, CMDTAG_UNKNOWN, CURSOR_OPT_PARALLEL_OK,
     FETCH_ALL,
 };
 
@@ -985,6 +985,13 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
             explicit_block |= stmt.node_tag() == NodeTag::T_TransactionStmt;
         }
 
+        if stmt.node_tag() == NodeTag::T_TransactionStmt && matches!(dest, CommandDest::Remote | CommandDest::Debug) && !shows_utility_plans() {
+            let qc = run_transaction_stmt(mcx, parsetree, query_string, command_tag)?;
+            end_parsetree(stmt, is_last, use_implicit_block)?;
+            tcop_dest::EndCommand(&qc, dest, false)?;
+            continue;
+        }
+
         if analyze_seams::analyze_requires_snapshot::call(parsetree) {
             let snap = snapmgr::GetTransactionSnapshot()?;
             snapmgr::PushActiveSnapshot(&snap)?;
@@ -1193,6 +1200,54 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
     _debug_query.finish();
 
     Ok(())
+}
+
+/// Whether something reads what analysis and a portal make of a utility statement: a query id (and the hook that takes
+/// it), the printed trees, the phases' statistics.
+fn shows_utility_plans() -> bool {
+    use guc_tables::backing as g;
+    queryjumble::IsQueryIdEnabled() || g::Debug_print_parse() || g::Debug_print_rewritten() || log_parser_stats() || g::log_executor_stats()
+}
+
+/// BEGIN, COMMIT and the like, run as PortalRunUtility runs them but with no analysis (theirs only wraps the tree) and no
+/// portal: a transaction begins and ends with one each, after a wait, so every line of code on the way is read cold.
+fn run_transaction_stmt<'mcx>(
+    mcx: Mcx<'mcx>,
+    parsetree: &RawStmt<'mcx>,
+    query_string: &str,
+    command_tag: CommandTag,
+) -> PgResult<QueryCompletion> {
+    // an unnamed portal the extended protocol left goes, as CreatePortal("", true, true) has it
+    let held = portalmem::HoldUnnamedPortal()?;
+    let plan = PlannedStmt {
+        commandType: CmdType::CMD_UTILITY,
+        canSetTag: true,
+        utilityStmt: parsetree.stmt,
+        stmt_location: parsetree.stmt_location,
+        stmt_len: parsetree.stmt_len,
+        ..PlannedStmt::default()
+    };
+    let mut qc = QueryCompletion::default();
+    let ran = utility_seams::process_utility::call(
+        mcx,
+        &plan,
+        query_string,
+        false,
+        utility_seams::PROCESS_UTILITY_TOPLEVEL,
+        ParamListHandle::NULL,
+        QueryEnvHandle::NULL,
+        &mut tcop_dest::DestReceiver::DoNothing,
+        Some(&mut qc),
+    );
+    drop(held);
+    if ran.is_err() {
+        leave_failed_unnamed_portal(query_string, command_tag);
+    }
+    ran?;
+    if qc.commandTag == CMDTAG_UNKNOWN {
+        qc = QueryCompletion { commandTag: command_tag, nprocessed: 0 };
+    }
+    Ok(qc)
 }
 
 fn end_parsetree(stmt: Node<'_>, is_last: bool, use_implicit_block: bool) -> PgResult<()> {

@@ -99,6 +99,8 @@ pub(crate) struct XactState {
     pub XactReadOnly: bool,
     pub DefaultXactDeferrable: bool,
     pub XactDeferrable: bool,
+    /// What a transaction that failed ran with, until its block ends (`TBLOCK_ABORT`).
+    pub failed_characteristics: Option<SavedTransactionCharacteristics>,
     pub synchronous_commit: i32,
     pub CheckXidAlive: TransactionId,
     pub bsysscan: bool,
@@ -204,6 +206,7 @@ impl XactState {
             XactReadOnly: false,
             DefaultXactDeferrable: false,
             XactDeferrable: false,
+            failed_characteristics: None,
             synchronous_commit: SYNCHRONOUS_COMMIT_ON,
             CheckXidAlive: InvalidTransactionId,
             bsysscan: false,

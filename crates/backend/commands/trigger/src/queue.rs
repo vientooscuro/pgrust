@@ -1080,10 +1080,29 @@ pub fn AfterTriggerFireDeferred() -> PgResult<()> {
 }
 
 pub fn AfterTriggerEndXact(is_commit: bool) -> PgResult<()> {
+    // most transactions queued nothing: their end reads the emptiness and no more
+    let idle = TRANS_TABLES.with(|t| t.borrow().is_empty())
+        && FDW_TUPLES.with(|t| t.borrow().is_empty())
+        && XACT_EVENTS.with(|s| s.borrow().chunks.is_empty())
+        && IDENTS.with(|v| v.borrow().capacity() == 0)
+        && QUERY_STACK.with(|s| s.borrow().capacity() == 0)
+        && CON_STATE.with(|c| c.borrow().is_none())
+        && TRANS_STACK.with(|s| s.borrow().is_empty());
+    if !idle {
+        end_queues(is_commit)?;
+    }
+    QUERY_DEPTH.with(|c| c.set(-1));
+    crate::instr::at_xact_end();
+    Ok(())
+}
+
+#[inline(never)]
+fn end_queues(is_commit: bool) -> PgResult<()> {
     let ndepths = TRANS_TABLES.with(|t| t.borrow().len());
     for d in 0..ndepths {
         free_tables_at_depth(d);
     }
+    TRANS_TABLES.with(|t| t.borrow_mut().clear());
     // trigger.c:3991: the foreign-tuple stores live in CurTransactionContext,
     // so an abort mid-firing cannot hand its unread rows to the next xact.
     let ndepths = FDW_TUPLES.with(|t| t.borrow().len());
@@ -1103,8 +1122,6 @@ pub fn AfterTriggerEndXact(is_commit: bool) -> PgResult<()> {
     });
     CON_STATE.with(|c| *c.borrow_mut() = None);
     TRANS_STACK.with(|s| drop(core::mem::take(&mut *s.borrow_mut())));
-    QUERY_DEPTH.with(|c| c.set(-1));
-    crate::instr::at_xact_end();
     Ok(())
 }
 
@@ -2572,6 +2589,38 @@ mod tests {
         assert_eq!(got(TGOID + 1), Some((None, 99, 98)));
         AfterTriggerEndXact(false).unwrap();
         assert!(IDENTS.with(|v| v.borrow().is_empty()), "the side store ends with the transaction");
+    }
+
+    // BEGIN; SAVEPOINT s; <a deferred event>; ROLLBACK TO s; COMMIT: the savepoint's level alone tells the end there is
+    // something to free.
+    #[test]
+    fn a_rolled_back_savepoints_event_leaves_nothing_past_the_transaction() {
+        AfterTriggerBeginXact().unwrap();
+        AfterTriggerBeginSubXact().unwrap();
+        with_list(EvList::Xact, |evs| {
+            evs.push(
+                0,
+                ItemPointerData::default(),
+                ItemPointerData::default(),
+                EvShared {
+                    event: TRIGGER_EVENT_DELETE | TRIGGER_EVENT_ROW | AFTER_TRIGGER_DEFERRABLE | AFTER_TRIGGER_INITDEFERRED,
+                    tgoid: 424_260,
+                    relid: 424_261,
+                    firing_id: 0,
+                    table_idx: u32::MAX,
+                    src_part: 0,
+                    dst_part: 0,
+                    rolid: 10,
+                    modifiedcols: None,
+                },
+            );
+        });
+        AfterTriggerEndSubXact(false).unwrap();
+        assert!(XACT_EVENTS.with(|s| s.borrow().chunks.is_empty() && !s.borrow().shared.is_empty()));
+        assert!(CON_STATE.with(|c| c.borrow().is_none()) && QUERY_STACK.with(|s| s.borrow().capacity()) == 0);
+        AfterTriggerEndXact(true).unwrap();
+        assert!(TRANS_STACK.with(|s| s.borrow().capacity()) == 0);
+        assert!(XACT_EVENTS.with(|s| s.borrow().shared.capacity()) == 0, "the event's record ends with the transaction");
     }
 }
 

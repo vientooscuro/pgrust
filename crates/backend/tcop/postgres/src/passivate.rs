@@ -114,9 +114,80 @@ std::thread_local! {
     // pppress card 10: an idle tail cut stopped at its budget with runs left, so the timer's next fire goes on with it;
     // the ms of the passivation delay to arm once it is done (0: none). -1: no cut pending.
     static TAIL_REST: core::cell::Cell<i32> = const { core::cell::Cell::new(-1) };
+    static SLIDE: core::cell::Cell<Slide> = const { core::cell::Cell::new(Slide::NONE) };
+}
+
+/// The idle timer's first stage, armed once and left to run while commands come and go: a short command arms and disarms
+/// nothing. A fire that finds a command came since starts the delay anew, so a session is served one to two delays after
+/// its last command.
+#[derive(Clone, Copy)]
+struct Slide {
+    /// The delay the timer runs with; 0: not in its first stage.
+    armed: i32,
+    /// The delay of the wait the session is in; 0: nothing to do in it.
+    period: i32,
+    /// A wait began after the timer was armed.
+    late: bool,
+}
+
+impl Slide {
+    const NONE: Slide = Slide { armed: 0, period: 0, late: false };
+
+    /// A wait begins. True: the timer is to be armed with `period`, unless that is 0.
+    fn begin(&mut self, period: i32, runs: bool) -> bool {
+        let keep = runs && self.armed > 0 && (period == 0 || period >= self.armed);
+        *self = if keep { Slide { period, late: true, ..*self } } else { Slide { armed: period, period, late: false } };
+        !keep
+    }
+
+    /// A command came: what fires from here to the next wait is not served, not even between two messages of the
+    /// extended protocol. True: the timer is past its first stage and has to be stopped.
+    fn end(&mut self) -> bool {
+        self.period = 0;
+        self.armed == 0
+    }
+
+    /// The timer fired in a wait: `None` to serve it, else the delay to arm it with again (0: the next wait does).
+    fn fire(&mut self) -> Option<i32> {
+        let was = core::mem::replace(self, Slide::NONE);
+        if was.armed == 0 || (was.period > 0 && !was.late) {
+            return None;
+        }
+        *self = Slide { armed: was.period, period: was.period, late: false };
+        Some(was.period)
+    }
+}
+
+fn slide<R>(f: impl FnOnce(&mut Slide) -> R) -> R {
+    SLIDE.with(|c| {
+        let mut s = c.get();
+        let r = f(&mut s);
+        c.set(s);
+        r
+    })
+}
+
+/// The session begins to wait for a command. Whether its idle timer runs.
+pub(crate) fn wait_begins(in_xact: bool) -> PgResult<bool> {
+    let period = arm_idle_timer_ms(in_xact);
+    let runs = timeout_seams::get_timeout_active::call(timeout_seams::IDLE_PASSIVATE_TIMEOUT);
+    if !slide(|s| s.begin(period, runs)) {
+        return Ok(true);
+    }
+    if period > 0 {
+        init_small::globals::SetIdlePassivateTimeoutPending(false);
+        timeout_seams::enable_timeout_after::call(timeout_seams::IDLE_PASSIVATE_TIMEOUT, period)?;
+    }
+    Ok(period > 0)
+}
+
+/// A command came. True when the timer has to be stopped.
+pub(crate) fn wait_ends() -> bool {
+    slide(Slide::end)
 }
 
 pub(crate) fn reset_release_stage() {
+    SLIDE.with(|s| s.set(Slide::NONE));
     RELEASE_STAGE.with(|c| c.set(false));
     TAIL_REST.with(|c| c.set(-1));
 }
@@ -154,6 +225,12 @@ pub(crate) fn arm_idle_timer_ms(in_xact: bool) -> i32 {
 /// of the passivation delay; the passivation stage passivates, outside a
 /// transaction only. Statements without an idle gap never pay the release.
 pub(crate) fn idle_timer_fired(in_xact: bool) -> PgResult<()> {
+    if let Some(again) = slide(Slide::fire) {
+        if again > 0 {
+            timeout_seams::enable_timeout_after::call(timeout_seams::IDLE_PASSIVATE_TIMEOUT, again)?;
+        }
+        return Ok(());
+    }
     // pppress card 10: the next slice of an idle tail cut that stopped at its budget
     let rest = TAIL_REST.with(|c| c.replace(-1));
     if rest >= 0 {
@@ -231,4 +308,123 @@ fn release_after_statement_slow(freed: usize) -> PgResult<()> {
             if released { "done" } else { "unavailable" }
         ),
     )
+}
+
+#[cfg(test)]
+mod slide_tests {
+    use super::Slide;
+
+    /// A session by the clock: its timer, and when it was served.
+    struct Session {
+        slide: Slide,
+        now: i32,
+        timer: Option<i32>,
+        reads: bool,
+        served: Vec<i32>,
+    }
+
+    impl Session {
+        fn new() -> Session {
+            Session { slide: Slide::NONE, now: 0, timer: None, reads: false, served: Vec::new() }
+        }
+
+        fn pass(&mut self, ms: i32) {
+            let end = self.now + ms;
+            while let Some(at) = self.timer.filter(|&at| at <= end) {
+                (self.now, self.timer) = (at, None);
+                // ProcessInterrupts drops a fire outside DoingCommandRead
+                if self.reads {
+                    match self.slide.fire() {
+                        None => self.served.push(at),
+                        Some(again) => self.timer = (again > 0).then_some(at + again),
+                    }
+                }
+            }
+            self.now = end;
+        }
+
+        fn wait(&mut self, period: i32, ms: i32) {
+            self.reads = true;
+            if self.slide.begin(period, self.timer.is_some()) {
+                self.timer = (period > 0).then_some(self.now + period);
+            }
+            self.pass(ms);
+        }
+
+        fn command(&mut self, ms: i32) {
+            if self.slide.end() {
+                self.timer = None;
+            }
+            self.reads = false;
+            self.pass(ms);
+        }
+    }
+
+    #[test]
+    fn a_session_gone_idle_is_served_once_within_two_delays() {
+        // the last wait begins at every phase of the timer, inside a fire of it and out
+        for busy in 0..250 {
+            for run in [0, 1, 30, 150] {
+                let mut s = Session::new();
+                for _ in 0..busy {
+                    s.wait(100, 1);
+                    s.command(run);
+                }
+                let last = s.now;
+                s.wait(100, 1000);
+                assert_eq!(s.served.len(), 1, "busy {busy} run {run}");
+                assert!((100..=200).contains(&(s.served[0] - last)), "busy {busy} run {run}: {}", s.served[0] - last);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wait_with_nothing_to_do_leaves_the_next_one_served() {
+        for held in [0, 50, 99, 100, 101, 500] {
+            let mut s = Session::new();
+            s.wait(100, 10);
+            s.command(1);
+            s.wait(0, held);
+            assert!(s.served.is_empty(), "served in a transaction");
+            s.command(1);
+            let last = s.now;
+            s.wait(100, 1000);
+            assert_eq!(s.served.len(), 1, "held {held}");
+            assert!((100..=200).contains(&(s.served[0] - last)), "held {held}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_served_between_two_messages_before_a_sync() {
+        let mut s = Session::new();
+        s.wait(100, 10);
+        s.command(1);
+        // the next message of the same command: read as one, with no wait begun
+        s.reads = true;
+        s.pass(1000);
+        assert!(s.served.is_empty());
+        s.command(0);
+        s.wait(100, 1000);
+        assert_eq!(s.served.len(), 1);
+    }
+
+    #[test]
+    fn a_shorter_delay_counts_from_its_own_wait() {
+        let mut s = Session::new();
+        s.wait(1000, 10);
+        s.command(1);
+        s.wait(100, 500);
+        assert_eq!(s.served, [111]);
+    }
+
+    #[test]
+    fn a_later_stage_is_stopped_by_a_command() {
+        let mut s = Session::new();
+        s.wait(100, 150);
+        // the handler arms the next stage by itself
+        s.timer = Some(400);
+        assert_eq!((s.served.as_slice(), s.slide.armed), ([100].as_slice(), 0));
+        s.command(1);
+        assert!(s.timer.is_none());
+    }
 }

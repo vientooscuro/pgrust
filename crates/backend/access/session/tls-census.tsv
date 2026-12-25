@@ -824,6 +824,7 @@ backend/tcop/postgres/src/lib.rs	USE_SEMI_NEWLINE_NEWLINE	non-session
 backend/tcop/postgres/src/lib.rs	XACT_STARTED	non-session
 backend/tcop/postgres/src/passivate.rs	RELEASE_STAGE	non-session
 backend/tcop/postgres/src/passivate.rs	TAIL_REST	non-session
+backend/tcop/postgres/src/passivate.rs	SLIDE	non-session
 backend/tcop/postgres/src/service_text.rs	BLOCKS	non-session
 backend/tcop/postgres/src/service_text.rs	CLEARED	non-session	keyed by the invalidations the thread took in, the role and the search path's generation
 backend/tcop/postgres/src/service_text.rs	NET	non-session
@@ -837,6 +838,7 @@ backend/tcop/postgres/src/session_tests.rs	PUBLICATIONS	non-session
 backend/tcop/postgres/src/session_tests.rs	SNAPSHOT_REFS	non-session
 backend/tcop/postgres/src/session_tests.rs	THREAD_UP	non-session
 backend/tcop/postgres/src/session_tests.rs	WIRE	non-session
+backend/tcop/postgres/src/session_tests.rs	QUERY_IDS	non-session
 backend/tcop/postgres/src/sim_net.rs	SENT_LOG	non-session
 backend/tcop/postgres/src/simple_query.rs	HOG_CTX	non-session
 backend/tcop/postgres/src/stack_mem.rs	RELEASED	non-session
@@ -1500,6 +1502,7 @@ gravity/hosts/src/facts.rs	HEAPS	non-session	the files of heaps asked for their 
 gravity/hosts/src/facts.rs	LEAD	non-session
 gravity/hosts/src/facts.rs	WLEAD	non-session
 gravity/hosts/src/lib.rs	PENDING	non-session
+gravity/hosts/src/lib.rs	ABORT_PENDING	non-session	test: the backend's abort-class interrupt pending, per test thread
 gravity/hosts/src/ops/modifytable/trigger_stmt.rs	AM_WRITTEN	non-session
 gravity/hosts/src/ops/modifytable/trigger_stmt.rs	CROSSCHECK	non-session
 gravity/hosts/src/ops/modifytable/trigger_stmt.rs	EARLY	non-session
@@ -1547,6 +1550,7 @@ gravity/kernels/src/ops/sort/rowsort.rs	BIG	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	CMP_ERR	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	HEAPS	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	HEAPS_SWEPT	non-session
+gravity/kernels/src/ops/sort/rowsort.rs	RAISED	non-session	cleared as a sort, a put or a merge step begins, saved and restored around a comparator's own statements
 gravity/kernels/src/ops/sort/rowsort.rs	SAVED	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	STASH	non-session
 gravity/kernels/src/ops/sort/rowsort.rs	WANT	non-session

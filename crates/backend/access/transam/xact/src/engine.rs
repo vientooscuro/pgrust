@@ -1101,13 +1101,14 @@ fn CommitTransactionCommandInternal() -> PgResult<bool> {
         TBLOCK_ABORT_END => {
             CleanupTransaction(xp)?;
             xp.with(|s| s.current_mut().block_state = TBLOCK_DEFAULT);
+            let failed = xp.with(|s| s.failed_characteristics.take());
             if xp.with(|s| s.current().chain) {
                 StartTransaction(xp)?;
                 xp.with(|s| {
                     s.current_mut().block_state = TBLOCK_INPROGRESS;
                     s.current_mut().chain = false;
                 });
-                RestoreTransactionCharacteristics(savetc);
+                RestoreTransactionCharacteristics(failed.unwrap_or(savetc));
             }
         }
 
@@ -1157,6 +1158,8 @@ fn CommitTransactionCommandInternal() -> PgResult<bool> {
             }
             match cur_block_state() {
                 TBLOCK_END => {
+                    // a savepoint's READ ONLY ended with it
+                    let savetc = save_transaction_characteristics_in(xp);
                     CommitTransaction(xp)?;
                     xp.with(|s| s.current_mut().block_state = TBLOCK_DEFAULT);
                     if xp.with(|s| s.current().chain) {
@@ -1264,6 +1267,9 @@ fn AbortCurrentTransactionInternal() -> PgResult<bool> {
         }
 
         TBLOCK_INPROGRESS | TBLOCK_PARALLEL_INPROGRESS => {
+            // The abort puts the settings back: what AND CHAIN is to go on with.
+            let failed = save_transaction_characteristics_in(xp);
+            xp.with(|s| s.failed_characteristics = Some(failed));
             AbortTransaction(xp)?;
             xp.with(|s| s.current_mut().block_state = TBLOCK_ABORT);
             // CleanupTransaction happens when we exit TBLOCK_ABORT_END

@@ -784,7 +784,7 @@ mod tests {
     fn a_windows_valid_words_mark_exactly_its_null_cells() {
         use gravity_abi::{Lane, ScanPos};
         let n = 3;
-        let mut b = super::IosBatch::with_byref(vec![0, -1, 0], &[1, 2, 3], None, None);
+        let mut b = super::IosBatch::with_byref(vec![0, -1, 0], &[1, 2, 3], None, None); // alloc: Cold
         let texts: Vec<Vec<u8>> = (0..70u8).map(|i| vec![(3 << 1) | 1, b'a' + i % 26, b'z']).collect(); // alloc: Cold
         let null_at = |k: usize, r: usize| match k {
             0 => false,

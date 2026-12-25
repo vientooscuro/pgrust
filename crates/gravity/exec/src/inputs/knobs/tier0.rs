@@ -1419,7 +1419,7 @@ fn shaped_entries(
             if page_rows(count, offset, lim.limitOption != LimitOption::LIMIT_OPTION_COUNT)? > SMALL_ROWS {
                 return None;
             }
-            walk.small_entries(graph, lowered, SmallPlan::Split(Vec::new()))
+            walk.small_entries(graph, lowered, SmallPlan::Split(Vec::new())) // alloc: Cold
         })?;
     let ceiling = lowered.descs.pipelines.iter().map(|p| p.predicted_rows.max(p.build_rows)).max()?.max(1);
     Some(gravity_backend::PagePrice::Entries { visits, ceiling })

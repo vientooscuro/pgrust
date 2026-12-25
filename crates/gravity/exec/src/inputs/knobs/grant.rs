@@ -1260,7 +1260,7 @@ mod tests {
             clear_narrow();
             assert_eq!(note_narrow(None), None);
             assert!(crate::with_existing_backend(|_| ()).is_none(), "no level was built");
-            let _ = crate::admit::reentry::enter(Some(|_| Box::new(crate::Backend::new_for_test())), None, false, |_, _| ());
+            let _ = crate::admit::reentry::enter(Some(|_| Box::new(crate::Backend::new_for_test())), None, false, |_, _| ()); // alloc: Cold
             assert_eq!(note_narrow(Some((8, 4))), None);
             assert_eq!(note_narrow(Some((8, 2))), Some((8, 4)));
             assert_eq!(note_narrow(None), Some((8, 2)));
