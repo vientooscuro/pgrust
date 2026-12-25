@@ -609,7 +609,7 @@ pub(super) mod tests {
         drop(mine);
         drop(root);
         let RecipeTpl::Rung(tier) = &p.0[0] else { panic!("a rung") };
-        assert_eq!(fixture_read(&**tier), (vec![0], vec![5], vec![(0, 2, tag)], 3, true));
+        assert_eq!(fixture_read(&**tier), (vec![0], vec![5], vec![(0, 2, tag)], 3, true)); // alloc: Cold
         let adopted = std::thread::scope(|s| s.spawn(|| rung_portable(tier).expect("an adopter copies it")).join().unwrap());
         assert!(!Arc::ptr_eq(&adopted, tier), "each adopter has its own");
         assert_eq!(fixture_read(&*adopted), fixture_read(&**tier));
@@ -627,7 +627,7 @@ pub(super) mod tests {
         let mut root = mcx::SendRoot::new("front tier key lists");
         let bound = fixture_tpl(leaf(), raw::tpl_list(&mut root), raw::tpl_list(&mut root), None);
         assert!(portable(&[bound]).is_none(), "keys of the graph alone stay private");
-        let tid = gravity_hosts::ops::scan::tid_sample::TidRecipe { heap: 1, heap_natts: 1, attnos: vec![1], clauses: Vec::new(), range: false };
+        let tid = gravity_hosts::ops::scan::tid_sample::TidRecipe { heap: 1, heap_natts: 1, attnos: vec![1], clauses: Vec::new(), range: false }; // alloc: Cold
         assert!(portable(&[RecipeTpl::Rung(Arc::new(tid))]).is_some(), "a TID site is plain data");
     }
 
