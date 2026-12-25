@@ -101,6 +101,9 @@ pub struct OnConflict<'p> {
     pub cols: &'p IntList<'p>,
     pub filter: Option<Node<'p>>,
     pub excl_rti: u32,
+    /// DO NOTHING's target columns (bit attno - 1, the first 64) a sequence that never cycles fills
+    /// (modifytable/fresh.rs); the content key holds it.
+    pub fresh: u64,
 }
 
 /// The write op (oltp-kernels.md's shapes, ir-probe §18): the pipeline's rows are the source (an

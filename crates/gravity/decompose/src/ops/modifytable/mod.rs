@@ -18,10 +18,14 @@ use crate::walk::{Builder, Open, STMT_NODE};
 use crate::ops::shared::modifytable::{refers, CheckOpt, IndexDesc, LockDesc, Member, MemberSet, MergeAction, MergeActions, MergeDesc, OldNew, OnConflict, RouteDesc, RowMark, Target, TargetKind, WriteDesc};
 pub mod carry;
 pub mod lockrows;
+mod fresh;
 pub mod merge;
 pub mod partwrite;
 pub mod route_leaves;
 pub mod trig_facts;
+
+pub use fresh::is_fresh;
+pub(crate) use fresh::note as note_fresh;
 
 impl Member {
     /// Every member, in declaration order.
@@ -635,7 +639,7 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
         0 => None,
         1 | 2 => {
             c.add(if mt.onConflictAction == 2 { Member::ConflictUpdate } else { Member::ConflictNothing });
-            Some(OnConflict { update: mt.onConflictAction == 2, arbiter: &mt.arbiterIndexes, set: &mt.onConflictSet, cols: &mt.onConflictCols, filter: mt.onConflictWhere, excl_rti: mt.exclRelRTI })
+            Some(OnConflict { update: mt.onConflictAction == 2, arbiter: &mt.arbiterIndexes, set: &mt.onConflictSet, cols: &mt.onConflictCols, filter: mt.onConflictWhere, excl_rti: mt.exclRelRTI, fresh: 0 })
         }
         _ => return Err(Refusal::shape(k, id, "an unknown ON CONFLICT action")),
     };

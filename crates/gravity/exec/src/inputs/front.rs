@@ -177,6 +177,9 @@ struct W<'a, 'p> {
     f: Front<'p>,
     site: Site,
     trace: Option<Trace<'a, 'p>>,
+    /// The statement has an ON CONFLICT DO NOTHING: whether a sequence cycles picks its program (decompose
+    /// `OnConflict::fresh`), so its nextvals' sequences are keyed.
+    nothing: bool,
     /// V4R-566 (`pin`): the plan nodes whose clauses key their Consts by value.
     pins: ArenaVec<usize>,
     /// PM3a: the first construct the walk does not key (`refusal`, the census of what makes no key).
@@ -288,7 +291,7 @@ fn run<'p>(arena: ArenaRef, stmt: &'p PlannedStmt<'p>, trace: Option<Trace<'_, '
     // D3047: the session's serial class (`Facts::serial`, read by decompose's grouping-sets form pick)
     let serial = gravity_hosts::inputs::serial_session();
     ZONE_ASKED.set(false);
-    let mut w = W { h: Lane::new(0), tl: Lane::new(1), zone: Lane::new(2), f, site, trace, pins: ArenaVec::new_in(arena), why: None, stmt, serial };
+    let mut w = W { h: Lane::new(0), tl: Lane::new(1), zone: Lane::new(2), f, site, trace, nothing: false, pins: ArenaVec::new_in(arena), why: None, stmt, serial };
     if w.stmt(stmt).is_none() {
         // a node of an unexpected type where the walk expects another (a cast failed): named by the site the walk was at
         return Err(w.why.unwrap_or((w.site.plan, w.site.field)));
@@ -948,6 +951,7 @@ impl<'p> W<'_, 'p> {
             return self.no(tag, "fdwPrivLists");
         }
         self.put((m.operation as u32, m.canSetTag, m.nominalRelation, m.rootRelation, m.partColsUpdated, m.epqParam, m.onConflictAction, m.exclRelRTI, m.fdwPrivLists.len()));
+        self.nothing |= m.onConflictAction == 1;
         self.put((m.returningOldAlias, m.returningNewAlias));
         self.ints(&m.resultRelations);
         self.put(m.updateColnosLists.len());
@@ -1182,8 +1186,9 @@ impl<'p> W<'_, 'p> {
                 // a cast's trailing arguments are its typmod / explicitness: part of the type, never a literal's word; so is
                 // round / trunc (numeric, int4)'s scale (PS4-13: decompose reads it as the result's dscale)
                 let cast = matches!(x.funcformat, CoercionForm::COERCE_EXPLICIT_CAST | CoercionForm::COERCE_IMPLICIT_CAST) || gravity_decompose::catalog::casts::numeric_typmod_cast(x.funcid) || gravity_decompose::catalog::numeric::numeric_scale_arg(x.funcid);
+                let sequence = self.nothing && gravity_decompose::catalog::casts::nextval(x.funcid);
                 for (i, a) in x.args.iter().enumerate() {
-                    self.expr(a, if cast && i > 0 { Class::Key } else { c }, tag)?;
+                    self.expr(a, if cast && i > 0 || sequence { Class::Key } else { c }, tag)?;
                 }
             }
             T_BoolExpr => {

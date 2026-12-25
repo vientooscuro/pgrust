@@ -1302,7 +1302,7 @@ fn pipeline_body<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, p: &PipelineNode<'p>, few
                     nodes(h, v, r);
                 }
                 if let Some(c) = &d.on_conflict {
-                    (c.update, c.excl_rti, c.arbiter.len() as u32).hash(h);
+                    (c.update, c.excl_rti, c.arbiter.len() as u32, c.fresh).hash(h);
                     // the arbiter indexes themselves: the frozen plan takes them at bind (`write::write_plan`), so two
                     // statements of one shape with different conflict targets must not share a program
                     for a in c.arbiter.iter() {

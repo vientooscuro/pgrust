@@ -47,6 +47,8 @@ mod t_inputs_front_lists;
 mod t_inputs_front_lit_guard;
 #[path = "inputs_front_nest_params.rs"]
 mod t_inputs_front_nest_params;
+#[path = "inputs_front_sequence.rs"]
+mod t_inputs_front_sequence;
 #[path = "inputs_front_uniq.rs"]
 mod t_inputs_front_uniq;
 #[path = "inputs_front_varies.rs"]
