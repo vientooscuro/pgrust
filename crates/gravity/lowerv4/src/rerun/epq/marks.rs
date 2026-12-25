@@ -232,7 +232,12 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
         // ORIGINAL source row (ExecMergeMatched's ecxt_innertuple stays context->planSlot), and its target is the outer
         // side, so the members' re-joined rows decide nothing: the union's record row re-joins the stored row (`copy_pos`)
         let original = merge && wd.is_some_and(|w| w.merge.as_ref().is_some_and(|mm| mm.join_cond.is_some())) && gx.graph.record_rows.iter().any(|r| r.scanrelid == m.rti);
-        if m.mark == RowMarkType::ROW_MARK_COPY && arms.clone().next().is_some() && !original {
+        let mut arms: PgVec<'_, usize> = arms.collect_in(mcx);
+        // or a union none of whose members is a bare relation: its feeds by its Append (update_built.rs `copied_feeds`)
+        if write && arms.is_empty() && m.mark == RowMarkType::ROW_MARK_COPY && !gx.graph.record_rows.iter().any(|r| r.scanrelid == m.rti) {
+            arms.extend_in(crate::ops::modifytable::update_built::copied_feeds(gx, k, m.rti).into_iter().flatten());
+        }
+        if m.mark == RowMarkType::ROW_MARK_COPY && !arms.is_empty() && !original {
             // D3641: PostgreSQL's MERGE actions and a write's RETURNING read the ORIGINAL plan row after EvalPlanQual
             // (ExecMergeMatched's and ExecProcessReturning's context->planSlot), never the members' re-joined row: a MERGE
             // of WHEN MATCHED actions alone reads the mark's stored record as the settled leg's (merge/settled.rs), and so
@@ -250,8 +255,11 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
                 kin.push_in(false);
                 px.ext_mut::<CopySites>(Face::End).3.push_in(m.rti);
             }
-            let arms: PgVec<'_, usize> = arms.collect_in(mcx);
             for &q in arms.iter() {
+                if matches!(gx.pipelines()[q].source, Source::Const) {
+                    made.push_in(q);
+                    continue;
+                }
                 let Some(s) = px.pipeline_site(q) else { crate::refuse!(node, Reason::Bug { payload: "a union member's producer made after the rechecking pipeline" }) };
                 made.push_in(q);
                 rescan.push_in(Rc::new(Cell::new(s))); // alloc: Program
@@ -888,13 +896,16 @@ pub type Guard = Rc<Cell<bool>>; // alloc: Program
 /// reads the stored row itself (ops/values/lower.rs).
 pub(crate) fn guard_inner<'g>(px: &mut Px<'g, '_>, ik: usize, entered: bool) -> PgVec<'g, Guard> {
     let gx = px.gx;
+    let rows = gx.graph.record_rows.iter().filter(|r| copied(gx, r.scanrelid));
+    if rows.clone().next().is_none() {
+        return PgVec::new_in(gx.mcx);
+    }
     let ps = gx.pipelines();
     let fill = match ps[ik].source {
         Source::Breaker { slot } => gx.life_of(ik, slot).map(|l| l.0 as usize).filter(|&f| matches!(crate::pipes::spool_fill(gx, f), Ok((_, true)))),
         _ => None,
     };
     let xs = (!entered).then_some(ik).into_iter().chain(fill);
-    let rows = gx.graph.record_rows.iter().filter(|r| copied(gx, r.scanrelid));
     let found: PgVec<'_, (usize, u32)> = xs.flat_map(|x| rows.clone().filter(move |r| !own_values(gx, x, r.scanrelid) && crate::rerun::epq::copy_row::boundary(gx, x, r).is_some()).map(move |r| (x, r.scanrelid))).collect_in(gx.mcx);
     found.iter().map(|&(x, rti)| guard_copy(px, x, rti)).collect_in(gx.mcx)
 }
@@ -941,9 +952,9 @@ fn lock_held(gx: &Gx<'_, '_>, k: usize, others: &[&RowMark]) -> bool {
 }
 
 /// An INNER nested loop whose inner is a subquery's row made of no scan (`LATERAL (SELECT a.k + 1 AS x OFFSET 0)`: a
-/// Result with no child) under filters and projections.
+/// Result with no child) under filters and projections, its own one-time gate (`.. WHERE a.k > 0 OFFSET 0`) among them.
 pub(crate) fn nest_result(o: &Op<'_>) -> bool {
-    matches!(o, Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_INNER, inner, .. }) if matches!(inner.source, Source::Const) && inner.ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_))))
+    matches!(o, Op::Join(JoinDesc::Nest { jointype: JoinType::JOIN_INNER, inner, .. }) if matches!(inner.source, Source::Const) && inner.ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_))))
 }
 
 /// The nest inner of row lock `k` running COPY mark `m`'s Subquery Scan over one heap scan (`nest_joins`) or a Result
@@ -953,9 +964,11 @@ fn lock_nest(gx: &Gx<'_, '_>, k: usize, m: &RowMark) -> Option<usize> {
     let ps = gx.pipelines();
     let r = gx.graph.record_rows.iter().find(|r| r.scanrelid == m.rti && r.node_id >= 0)?;
     let inners = ps.inners();
-    let i = (0..inners.len()).find(|&i| crate::rerun::epq::copy_row::boundary(gx, ps.len() + i, r).is_some())?;
+    let (i, at) = (0..inners.len()).find_map(|i| crate::rerun::epq::copy_row::boundary(gx, ps.len() + i, r).map(|at| (i, at)))?;
     let (q, j) = inners[i].0;
-    let ok = q == k && ps[k].ops.iter().any(|o| matches!(o, Op::Lock(_))) && (nest_joins(&ps[k].ops[j]) || nest_result(&ps[k].ops[j])) && ps[k].ops[..j].iter().all(one_row);
+    // a gate past the entry is the scan's own: the stored row would pass it unasked
+    let entered = !inners[i].1.ops.iter().skip(at).any(|o| matches!(o, Op::Gate(_)));
+    let ok = q == k && entered && ps[k].ops.iter().any(|o| matches!(o, Op::Lock(_))) && (nest_joins(&ps[k].ops[j]) || nest_result(&ps[k].ops[j])) && ps[k].ops[..j].iter().all(one_row);
     ok.then_some(ps.len() + i)
 }
 

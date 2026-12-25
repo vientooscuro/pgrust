@@ -167,7 +167,8 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
     // does the statement's own write beside post pipelines (the CTE's source sites are numbered before its own); D3278
     // (DRAINED): and beside drained CTEs (made first, their sources numbered before its own); D3643: and a write whose
     // recheck scans a union's members again (no position stored, their sites still numbered before its own scan's)
-    let over_join = !marks.pos.is_empty() || !marks.rescan.is_empty();
+    // or a union of constant rows alone, which has no site (`marks.tid`: the marks of a write reading a product)
+    let over_join = marks.tid.is_some();
     let site = match late || arm || set || init || over_join || super::post::apart(px.gx, k) || !plan.cte && ctes_drained(px.gx) {
         true => px.add_late_site(SiteDesc::write(relid, natts)),
         false => std::rc::Rc::new(core::cell::Cell::new(px.add_site(SiteDesc::write(relid, natts)))),

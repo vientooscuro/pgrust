@@ -23,7 +23,7 @@ use gravity_decompose::catalog::typefacts::{self, TypeFacts};
 use gravity_decompose::{Am, Op, Source};
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{IntBinOp, IntCond, Type, Value};
-use mcx::{GrowIn, PgVec};
+use mcx::{CollectIn, GrowIn, PgVec};
 use types_nodes::jointype::JoinType;
 
 use crate::cell::TIDOID;
@@ -321,6 +321,43 @@ pub(crate) fn copied_settled(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> Op
     let simple = |q: &gravity_decompose::PipelineNode<'_>| q.ops.split_last().is_some_and(|(last, body)| !matches!(last, Op::Filter(_) | Op::Project(_)) && body.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_))));
     let ok = |f: usize| source(&ps[f]) && ps[f].desc.consumes.is_empty() && feed_of(&ps[f]) == Some(slot) && simple(&ps[f]);
     (!feeds.is_empty() && feeds.iter().all(|&f| ok(f))).then_some(feeds)
+}
+
+/// The pipelines of the flattened UNION ALL whose COPY mark is `rti` (decompose graph `copy_unions`: its Append) when a
+/// producer other than `k` takes its rows: the feeds of the settled union a producer emits (under a hash build or a
+/// sort), an arm over an Append of its own by that one's, or the arms streamed into one. Each a heap range, index or bitmap scan or a Result with no child, under filters
+/// and projections, reading no slot: EvalPlanQual scans the members again, whole (`copied_settled`'s reason), whether or
+/// not one is a bare relation the statement's member list names. `None` for any other form.
+pub(crate) fn copied_feeds<'g>(gx: &Gx<'g, '_>, k: usize, rti: u32) -> Option<PgVec<'g, usize>> {
+    use crate::rerun::union_arms::{feed_of, union_of};
+    let ps = gx.pipelines();
+    let mut appends = gx.graph.copy_unions.iter().filter(|e| e.0 == rti);
+    let (Some(&(_, node)), None) = (appends.next(), appends.next()) else { return None };
+    let source = |s: &Source<'_>| matches!(s, Source::Range { am: Am::Heap, .. } | Source::Index { am: Am::Heap, only: false, .. } | Source::Bitmap { am: Am::Heap, .. } | Source::Const);
+    let quiet = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Project(_));
+    let hands = |q: usize| ps[q].ops.last().is_some_and(|o| !quiet(o)) && ps[q].desc.produces().is_some();
+    let ok = |q: usize| q != k && source(&ps[q].source) && ps[q].desc.consumes.is_empty() && hands(q);
+    let body = |q: usize| ps[q].ops.split_last().map_or(&[][..], |x| x.1);
+    let at = |q: usize, j: usize| crate::rerun::inner::op_node(&ps[q], j) == node;
+    let emit = (0..ps.len()).find(|&e| union_of(&ps[e]).is_some_and(|u| !u.1) && ps[e].ops.first().is_some_and(|o| crate::graph::step_kind(o) == KindId::SrcAppend && !crate::graph::is_arm(o)) && at(e, 0));
+    if let Some(e) = emit.filter(|&e| e != k) {
+        let slot = union_of(&ps[e])?.0;
+        let feeds = crate::rerun::union_join_arms::feeds(gx, e, slot);
+        let fit = |f: usize| ok(f) && feed_of(&ps[f]) == Some(slot) && body(f).iter().all(quiet);
+        // an arm over an Append of its own (`nested_arm`): that union's feeds, its emit rerun after them (marks.rs fixpoint)
+        let mut out: PgVec<'g, usize> = PgVec::new_in(gx.mcx);
+        for &f in feeds.iter() {
+            match fit(f) {
+                true => out.push_in(f),
+                false => out.extend_in(nested_arm(gx, f, slot)?),
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    let arm = |q: usize| body(q).iter().enumerate().any(|(j, o)| crate::graph::is_arm(o) && at(q, j));
+    let arms: PgVec<'g, usize> = (0..ps.len()).filter(|&q| arm(q)).collect_in(gx.mcx);
+    let fit = |q: usize| ok(q) && body(q).iter().all(|o| quiet(o) || crate::graph::is_arm(o));
+    (emit.is_none() && !arms.is_empty() && arms.iter().all(|&q| fit(q))).then_some(arms)
 }
 
 /// D3497: pipeline `k` of an UPDATE / DELETE of one target scans, as its own source, the one live member of a flattened
