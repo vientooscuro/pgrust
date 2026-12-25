@@ -2058,6 +2058,11 @@ pub fn table_scan_set_tid_need(scan: &mut TableScanDesc<'_>, need: PgrcTidNeed) 
     }
 }
 
+/// The scan is a query's own read of the table (`SO_QUERY_READ`); a rescan keeps it.
+pub fn table_scan_for_query(scan: &mut TableScanDesc<'_>) {
+    scan.base_mut().rs_flags |= SO_QUERY_READ;
+}
+
 /// pgrcolumnar post-qual materialization (pgrcolumnar_prewhere): granule decode
 /// becomes per-column on demand — deform pulls only the columns it fills,
 /// store_slot completes the needed set for surviving rows. Heap no-op.
