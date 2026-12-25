@@ -1324,11 +1324,11 @@ mod tests {
         let mark = |lock, ctid_col| RowMark { rti: 2, relid: 16384, mark: RowMarkType::ROW_MARK_REFERENCE, lock, wait: WaitPolicy::Block, parent: false, prti: 2, ctid_col, toid_col: 0 };
         match v {
             W::Merge | W::MergeView | W::MergeHeap(_) => w.merge = Some(MergeDesc { join_cond: None, actions: ArenaVec::new_in(a), rowid_col: 0, target_cols: ArenaVec::new_in(a), returning_action: false }),
-            W::Conflict => w.on_conflict = Some(OnConflict { update: true, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3, fresh: 0 }),
-            W::Upsert(update) | W::PlacedUpsert(update) => w.on_conflict = Some(OnConflict { update, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3, fresh: 0 }),
+            W::Conflict => w.on_conflict = Some(OnConflict { update: true, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3 }),
+            W::Upsert(update) | W::PlacedUpsert(update) => w.on_conflict = Some(OnConflict { update, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3 }),
             W::RootInsert(true) => {
                 w.route = Some(RouteDesc { root_rti: 1, root_relid: 16390, root_natts: 3, cross_partition: false });
-                w.on_conflict = Some(OnConflict { update: false, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3, fresh: 0 });
+                w.on_conflict = Some(OnConflict { update: false, arbiter: oids, set: nil, cols: ints, filter: None, excl_rti: 3 });
             }
             W::Route | W::RootInsert(false) | W::ArmsRootInsert | W::ArmsPruned(_) => w.route = Some(RouteDesc { root_rti: 1, root_relid: 16390, root_natts: 3, cross_partition: false }),
             W::DrainedRouted => {

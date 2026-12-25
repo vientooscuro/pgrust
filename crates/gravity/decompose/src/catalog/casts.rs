@@ -70,23 +70,19 @@ pub const fn zext4(t: u32) -> bool {
     matches!(t, 26 | 28 | 29 | 24 | 2202 | 2203 | 2204 | 2205 | 2206 | 3734 | 3769 | 4089 | 4096 | 4191)
 }
 
-/// A column a sequence fills: an identity's NextValueExpr or `nextval(regclass)` (a serial's default), through binary
+/// Whether a sequence fills the column: an identity's NextValueExpr or `nextval(regclass)` (a serial's default), through binary
 /// relabels and the integer narrowing casts (`int_narrowing`: `int4(int8)` / `int2(int8)` raise rather
-/// than map two values to one): its sequence.
-pub fn sequence_of(mut e: types_nodes::Node<'_>) -> Option<u32> {
+/// than map two values to one).
+pub fn takes_nextval(mut e: types_nodes::Node<'_>) -> bool {
     loop {
         if let Some(r) = e.as_relabel_type() {
             e = r.arg;
         } else if let Some(f) = e.as_func_expr().filter(|f| int_narrowing(f.funcid) && f.args.len() == 1) {
-            e = f.args.iter().next()?;
+            e = f.args.nth(0);
         } else {
             break;
         }
     }
-    if let Some(n) = e.as_variant::<types_nodes::primnodes::NextValueExpr>() {
-        return Some(n.seqid);
-    }
-    let f = e.as_func_expr().filter(|f| nextval(f.funcid) && f.args.len() == 1)?;
-    let c = f.args.iter().next()?.as_const().filter(|c| !c.constisnull)?;
-    Some(c.constvalue.as_oid())
+    e.as_variant::<types_nodes::primnodes::NextValueExpr>().is_some()
+        || e.as_func_expr().is_some_and(|f| nextval(f.funcid) && f.args.len() == 1 && f.args.nth(0).as_const().is_some_and(|c| !c.constisnull))
 }

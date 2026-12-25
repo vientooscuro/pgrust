@@ -18,14 +18,10 @@ use crate::walk::{Builder, Open, STMT_NODE};
 use crate::ops::shared::modifytable::{refers, CheckOpt, IndexDesc, LockDesc, Member, MemberSet, MergeAction, MergeActions, MergeDesc, OldNew, OnConflict, RouteDesc, RowMark, Target, TargetKind, WriteDesc};
 pub mod carry;
 pub mod lockrows;
-mod fresh;
 pub mod merge;
 pub mod partwrite;
 pub mod route_leaves;
 pub mod trig_facts;
-
-pub use fresh::is_fresh;
-pub(crate) use fresh::note as note_fresh;
 
 impl Member {
     /// Every member, in declaration order.
@@ -639,7 +635,7 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
         0 => None,
         1 | 2 => {
             c.add(if mt.onConflictAction == 2 { Member::ConflictUpdate } else { Member::ConflictNothing });
-            Some(OnConflict { update: mt.onConflictAction == 2, arbiter: &mt.arbiterIndexes, set: &mt.onConflictSet, cols: &mt.onConflictCols, filter: mt.onConflictWhere, excl_rti: mt.exclRelRTI, fresh: 0 })
+            Some(OnConflict { update: mt.onConflictAction == 2, arbiter: &mt.arbiterIndexes, set: &mt.onConflictSet, cols: &mt.onConflictCols, filter: mt.onConflictWhere, excl_rti: mt.exclRelRTI })
         }
         _ => return Err(Refusal::shape(k, id, "an unknown ON CONFLICT action")),
     };
@@ -695,7 +691,7 @@ fn insert_apart<'p>(b: &Builder<'p, '_>, mt: &'p ModifyTable<'p>, target: &Targe
 /// a key column its own row's nextval fills (a serial's, an identity's), whose values do not repeat.
 fn unique_by_sequence(mt: &ModifyTable<'_>, target: &Target<'_>) -> bool {
     let Some(src) = mt.plan.lefttree.and_then(|p| p.as_plan()) else { return false };
-    let filled = |a: i16| src.targetlist.iter().filter_map(|n| n.as_target_entry()).any(|te| te.resno == a && crate::catalog::casts::sequence_of(te.expr).is_some());
+    let filled = |a: i16| src.targetlist.iter().filter_map(|n| n.as_target_entry()).any(|te| te.resno == a && crate::catalog::casts::takes_nextval(te.expr));
     target.indexes.iter().filter(|i| i.unique || i.exclusion).all(|i| target.plan.indexes().iter().any(|p| p.index_oid == i.indexid && p.keys().iter().take(i.nkeys as usize).any(|&a| filled(a))))
 }
 
