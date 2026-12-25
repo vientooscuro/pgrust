@@ -20,7 +20,7 @@ thread_local! {
     static WIRE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static INPUT_POS: Cell<usize> = const { Cell::new(0) };
-    // every query id reported, 0 the reset at a statement's start
+    // the query ids an analysis handed to the hook that takes them
     static QUERY_IDS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
     // param_text_is_kept_when_the_input_function_enables_logging: int4in
     // flips log_parameter_max_length_on_error, int4out errors.
@@ -251,7 +251,7 @@ fn install_xact_periphery_seams() {
     origin_seams::replorigin_session_origin_timestamp::set(|| 0);
     origin_seams::set_replorigin_session_origin_timestamp::set(|_| {});
     backend_status_seams::pgstat_report_xact_timestamp::set(|_| {});
-    backend_status_seams::pgstat_report_query_id::set(|id, _| QUERY_IDS.with(|q| q.borrow_mut().push(id)));
+    backend_status_seams::pgstat_report_query_id::set(|_, _| {});
     backend_status_seams::pgstat_report_plan_id::set(|_, _| {});
     backend_status_seams::pgstat_clear_backend_status_snapshot::set(|| {});
     if !guc_tables::vars::cpu_operator_cost.installed() {
@@ -2054,10 +2054,15 @@ fn a_commit_of_a_failed_block_answers_rollback() {
     );
 }
 
-/// The path with no analysis is not for a session that computes query ids: BEGIN and COMMIT report theirs.
+/// The path with no analysis is not for a session that computes query ids: BEGIN and COMMIT have theirs.
 #[test]
-fn a_transaction_statement_reports_its_query_id() {
+fn a_transaction_statement_gets_its_query_id() {
     install_generate_series_fixture();
+    fn note(query: &mut types_nodes::parsenodes::Query<'_>, _: &queryjumble::JumbleState<'_>, _: &str) -> types_error::PgResult<()> {
+        QUERY_IDS.with(|q| q.borrow_mut().push(query.queryId));
+        Ok(())
+    }
+    parser_analyze::tap_post_parse_analyze::install(note);
     // a thread's first session resets the settings
     outcomes(&[]);
     let ids = |on: i32| {
@@ -2065,11 +2070,8 @@ fn a_transaction_statement_reports_its_query_id() {
         QUERY_IDS.with(|q| q.borrow_mut().clear());
         assert_eq!(outcomes(&[simple_query_msg("BEGIN"), simple_query_msg("COMMIT")]), ["BEGIN", "COMMIT"]);
         guc_tables::backing::set_compute_query_id(guc_tables::consts::COMPUTE_QUERY_ID_AUTO);
-        let mut ids = QUERY_IDS.with(|q| q.take());
-        ids.retain(|&id| id != 0);
-        ids.dedup();
-        ids.len()
+        QUERY_IDS.with(|q| q.take())
     };
-    assert_eq!(ids(guc_tables::consts::COMPUTE_QUERY_ID_ON), 2);
-    assert_eq!(ids(guc_tables::consts::COMPUTE_QUERY_ID_OFF), 0);
+    assert!(matches!(ids(guc_tables::consts::COMPUTE_QUERY_ID_ON)[..], [begin, commit] if begin != 0 && commit != 0 && begin != commit));
+    assert!(ids(guc_tables::consts::COMPUTE_QUERY_ID_OFF).is_empty());
 }
