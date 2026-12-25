@@ -648,6 +648,68 @@ id|k|x|n
 
 step c2: COMMIT;
 
+starting permutation: b1 touch b2 listl c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step listl: SELECT a.id, a.k, y.x FROM lcr_a a, LATERAL (VALUES (a.k), (a.k + 1)) y(x) FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step listl: <... completed>
+id|k|x
+--+-+-
+ 1|1|1
+ 1|1|2
+ 2|2|2
+ 2|2|3
+ 3|3|3
+ 3|3|4
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 move b2 listl c1 c2
+step b1: BEGIN;
+step move: UPDATE lcr_a SET k = 12 WHERE id = 2;
+step b2: BEGIN;
+step listl: SELECT a.id, a.k, y.x FROM lcr_a a, LATERAL (VALUES (a.k), (a.k + 1)) y(x) FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step listl: <... completed>
+id| k|x
+--+--+-
+ 1| 1|1
+ 1| 1|2
+ 2|12|2
+ 2|12|3
+ 3| 3|3
+ 3| 3|4
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 listw c1 c2 look
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step listw: UPDATE lcr_a a SET t = y.x::text FROM lcr_a z, LATERAL (VALUES (z.k), (z.k + 400)) y(x) WHERE z.id = a.id AND y.x > 400 RETURNING a.id, a.k, a.t; <waiting ...>
+step c1: COMMIT;
+step listw: <... completed>
+id|k|  t
+--+-+---
+ 1|1|401
+ 2|2|402
+ 3|3|403
+(3 rows)
+
+step c2: COMMIT;
+step look: SELECT * FROM lcr_a ORDER BY id;
+id|k|  t
+--+-+---
+ 1|1|401
+ 2|2|402
+ 3|3|403
+(3 rows)
+
+
 starting permutation: b1 touch b2 nulls c1 c2
 step b1: BEGIN;
 step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
