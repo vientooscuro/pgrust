@@ -80,7 +80,7 @@ pub(crate) fn order_free(gx: &Gx<'_, '_>, ops: &[Op<'_>], j: usize, w: &WriteDes
             let a = i.keys[k];
             opc.known && opc.builtin & (1 << k) != 0 && gx.facts.index_family(id, k as u8) == 0 && a > 0 && gx.facts.att(t.relid, a).zip(gx.facts.index_coll(id, k as u8)).is_some_and(|(att, c)| gravity_decompose::catalog::keysem::one_image(gx.facts, att.base, c))
         };
-        let fresh = (0..n).any(|k| image(k) && col(i.keys[k]).and_then(gravity_decompose::catalog::casts::sequence_of).is_some_and(|s| gx.facts.seq_cycles(s) == Some(false)));
+        let fresh = (0..n).any(|k| image(k) && gravity_decompose::ops::modifytable::is_fresh(oc, i.keys[k]));
         let covered = |v: (i32, i16)| (0..n).any(|k| image(k) && col(i.keys[k]).and_then(bare_var) == Some(v));
         if !fresh && !reads.as_ref().is_some_and(|r| r.iter().all(|&v| covered(v))) {
             return Err(why);

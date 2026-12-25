@@ -26,7 +26,7 @@ gravity_abi::host! {
     /// `ERROR` with the error stashed.
     /// # Safety — `h` is a live spool cell whose records `[0, to)` are written, each `shape`'s columns wide.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn drain_pg_order(ctx: *mut Ctx, h: u64, from: u64, to: u64, total: u64, est: u64, width: u64, shape: u64) -> i64 {
+    pub(crate) unsafe fn drain_pg_order(ctx: u64, h: u64, from: u64, to: u64, total: u64, est: u64, width: u64, shape: u64) -> i64 {
         use gravity_program::cost::pg_hash::{hash_sizes, Unmatched};
         if to <= from + 1 {
             return 0;
@@ -37,7 +37,7 @@ gravity_abi::host! {
         let (rec, n) = (nc + nc.div_ceil(8), (to - from) as usize);
         let base = (h as usize as *const u8).add(gravity_kernels::ops::shared::object::entries::SPOOL_BASE).cast::<u64>().read();
         let spool = core::slice::from_raw_parts_mut((base as usize as *mut u64).add(from as usize * rec), n * rec);
-        let owner = || crate::rep::varlena::raw::value::owner(ctx as u64, usize::MAX);
+        let owner = || crate::rep::varlena::raw::value::owner(ctx, usize::MAX);
         let kind = |o: Option<(memledger::Owner, memledger::Kind)>| o.map_or(memledger::Kind::Region, |o| o.1);
         let mut work = gravity_fn::arena::ChargedVec::new(owner().map(|o| o.0), kind(owner()));
         work.with_vec(|w| {

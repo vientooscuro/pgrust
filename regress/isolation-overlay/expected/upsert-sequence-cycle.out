@@ -1,0 +1,101 @@
+Parsed test spec with 2 sessions
+
+starting permutation: inc count clear cyc rows
+step inc: INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING;
+step count: SELECT count(*), count(DISTINCT v) FROM usc_t;
+count|count
+-----+-----
+   50|   50
+(1 row)
+
+step clear: TRUNCATE usc_t;
+step cyc: INSERT INTO usc_t SELECT nextval('usc_cyc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING;
+step rows: SELECT count(*), min(v) FILTER (WHERE id = 1) AS first, min(v) FILTER (WHERE id = 2) AS second FROM usc_t;
+count|first|second
+-----+-----+------
+    2|   20|    25
+(1 row)
+
+
+starting permutation: cyc rows clear inc count
+step cyc: INSERT INTO usc_t SELECT nextval('usc_cyc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING;
+step rows: SELECT count(*), min(v) FILTER (WHERE id = 1) AS first, min(v) FILTER (WHERE id = 2) AS second FROM usc_t;
+count|first|second
+-----+-----+------
+    2|   20|    25
+(1 row)
+
+step clear: TRUNCATE usc_t;
+step inc: INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING;
+step count: SELECT count(*), count(DISTINCT v) FROM usc_t;
+count|count
+-----+-----
+   50|   50
+(1 row)
+
+
+starting permutation: inc count clear cycle inc rows clear nocycle inc count
+step inc: INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING;
+step count: SELECT count(*), count(DISTINCT v) FROM usc_t;
+count|count
+-----+-----
+   50|   50
+(1 row)
+
+step clear: TRUNCATE usc_t;
+step cycle: ALTER SEQUENCE usc_inc MAXVALUE 2 CYCLE RESTART 1;
+step inc: INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING;
+step rows: SELECT count(*), min(v) FILTER (WHERE id = 1) AS first, min(v) FILTER (WHERE id = 2) AS second FROM usc_t;
+count|first|second
+-----+-----+------
+    2|   20|    25
+(1 row)
+
+step clear: TRUNCATE usc_t;
+step nocycle: ALTER SEQUENCE usc_inc NO MAXVALUE NO CYCLE RESTART 1;
+step inc: INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING;
+step count: SELECT count(*), count(DISTINCT v) FROM usc_t;
+count|count
+-----+-----
+   50|   50
+(1 row)
+
+
+starting permutation: prep exec exec count clear cycle exec rows clear nocycle exec count clear cycle exec rows dealloc
+step prep: PREPARE usc_p AS INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING;
+step exec: EXECUTE usc_p;
+step exec: EXECUTE usc_p;
+step count: SELECT count(*), count(DISTINCT v) FROM usc_t;
+count|count
+-----+-----
+  100|   50
+(1 row)
+
+step clear: TRUNCATE usc_t;
+step cycle: ALTER SEQUENCE usc_inc MAXVALUE 2 CYCLE RESTART 1;
+step exec: EXECUTE usc_p;
+step rows: SELECT count(*), min(v) FILTER (WHERE id = 1) AS first, min(v) FILTER (WHERE id = 2) AS second FROM usc_t;
+count|first|second
+-----+-----+------
+    2|   20|    25
+(1 row)
+
+step clear: TRUNCATE usc_t;
+step nocycle: ALTER SEQUENCE usc_inc NO MAXVALUE NO CYCLE RESTART 1;
+step exec: EXECUTE usc_p;
+step count: SELECT count(*), count(DISTINCT v) FROM usc_t;
+count|count
+-----+-----
+   50|   50
+(1 row)
+
+step clear: TRUNCATE usc_t;
+step cycle: ALTER SEQUENCE usc_inc MAXVALUE 2 CYCLE RESTART 1;
+step exec: EXECUTE usc_p;
+step rows: SELECT count(*), min(v) FILTER (WHERE id = 1) AS first, min(v) FILTER (WHERE id = 2) AS second FROM usc_t;
+count|first|second
+-----+-----+------
+    2|   20|    25
+(1 row)
+
+step dealloc: DEALLOCATE usc_p;

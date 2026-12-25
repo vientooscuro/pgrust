@@ -160,6 +160,7 @@ impl<'p, 'f> Builder<'p, 'f> {
         if g.pipelines.len() > gravity_program::limits::PIPELINES {
             return Err(Refusal::shape(Kind::Append, STMT_NODE, "more than 65535 pipelines (the u16 pipeline id)"));
         }
+        crate::ops::modifytable::note_fresh(&mut g, facts);
         crate::outs::annotate(&mut g, facts);
         crate::outs::param_reps(&mut g, facts);
         Ok(g)
