@@ -99,7 +99,9 @@ pub(super) fn track(
         t.push(entry);
         old
     });
-    drop(displaced);
+    if let Some(displaced) = displaced {
+        plancache::StopCachedPlanReads(displaced.source);
+    }
 }
 
 /// Before a Bind takes the source's bound plan: copy in the plan another
@@ -193,6 +195,7 @@ pub(super) fn after_execute(source: CachedPlanSourceHandle, plan: CachedPlanHand
     });
     let Some((plan_due, source_due, probe, declared)) = pending else { return };
     if !transaction_shares() {
+        plancache::DropCachedPlanReads(source);
         return;
     }
     let offer = Offer { source, plan, plan_due, source_due, probe, declared, args: kept_args(source) };
@@ -214,6 +217,7 @@ pub(super) fn publish() {
     // An XID since the Execute: the transaction may see its own catalog changes.
     if xact::GetTopTransactionIdIfAny() != InvalidTransactionId {
         plancache::NoteSharedStatement(SharedEvent::Transaction);
+        plancache::DropCachedPlanReads(source);
         return;
     }
     // Offered once, whatever comes of it.
@@ -245,6 +249,7 @@ pub(super) fn publish() {
         // A plan for other arguments: the journal's are the latest execution's.
         journal(&probe, source, &declared, args, false);
     }
+    plancache::DropCachedPlanReads(source);
 }
 
 thread_local! {
@@ -330,7 +335,7 @@ pub fn warm(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], plan: bool) -> PgRes
             return Ok((Warmed::Present, false));
         }
         let Some(taken) = refresh(taken, mcx)? else { break };
-        let dropping = Dropping(super::parse_plansource(sql, declared)?);
+        let dropping = Dropping(super::parse_recorded(sql, declared)?);
         let source = dropping.0;
         let outcome = (|| -> PgResult<Option<(Warmed, bool)>> {
             plancache::SaveCachedPlan(source)?;
@@ -426,7 +431,7 @@ pub fn warm_bound(mcx: mcx::Mcx<'_>, sql: &str, declared: &[Oid], args: &[u8]) -
             return Ok((Warmed::Present, None));
         }
         let Some(taken) = refresh(taken, mcx)? else { break };
-        let dropping = Dropping(super::parse_plansource(sql, declared)?);
+        let dropping = Dropping(super::parse_recorded(sql, declared)?);
         let source = dropping.0;
         let outcome = (|| -> PgResult<Option<(Warmed, Option<Bound>)>> {
             plancache::SaveCachedPlan(source)?;

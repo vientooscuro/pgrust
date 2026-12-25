@@ -506,13 +506,13 @@ fn offer_plan(expr_id: u32) {
         Some((e.plan, spi::SPI_plan_single_source(e.plan)?.0, share))
     });
     let Some((plan, psrc, mut share)) = taken else { return };
-    // What was analyzed before the view moved is never published; a source still reading the published trees took
-    // everything it ran from there.
-    if !share.probe.current() || plancache::CachedPlanSharedSelect(psrc) {
+    // What was analyzed before the view moved is never published.
+    if !share.probe.current() {
         return;
     }
     let generic = plancache::CachedPlanSlotGeneric(psrc);
     let open = match generic.filter(|&cplan| !plancache::CachedPlanIsOwn(cplan)) {
+        Some(cplan) if plancache::CachedPlanIsCopied(cplan) => false,
         Some(cplan) => matches!(
             plancache::ShareFunctionPlan(psrc, cplan, &share.probe, 0),
             SharedEvent::Transaction | SharedEvent::Private
@@ -520,7 +520,9 @@ fn offer_plan(expr_id: u32) {
         None => {
             if !share.source_offered {
                 share.source_offered = true;
-                plancache::ShareFunctionSource(psrc, &share.probe, 0);
+                if !plancache::CachedPlanSharedSelect(psrc) {
+                    plancache::ShareFunctionSource(psrc, &share.probe, 0);
+                }
             }
             generic.is_none()
         }

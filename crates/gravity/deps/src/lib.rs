@@ -190,6 +190,23 @@ impl Deps {
         self.items.iter().any(|&(d, g)| !matches!(d, Dep::Setting(_)) && !stands(d, g, committed(d, db)))
     }
 
+    /// `current` for a thread that lags behind no generation (l2cache `views_level`) of reads the committed generations
+    /// stand by (`superseded_in`): what is left to ask is this thread's own uncommitted DDL.
+    pub fn current_when_level(&self) -> bool {
+        self.shareable() && (!l2cache::private_build_mode() || l2cache::private_by_own_ddl_only() && !self.touched_by_own_ddl())
+    }
+
+    /// What was read is the committed catalog state's: it may be shared (`committed_stamp`'s question).
+    pub fn shareable(&self) -> bool {
+        !self.lagged && self.own == 0 && self.until == 0
+    }
+
+    /// Only the reads `keep` names stay: the holder answers for the rest itself, or needs no answer.
+    pub fn retain(&mut self, keep: impl Fn(Dep) -> bool) {
+        self.items.retain(|e| keep(e.0));
+        self.items.shrink_to_fit();
+    }
+
     /// Why `current` answers false, for a report (cold: a retired entry's next lowering costs far more): the first
     /// cause it meets, in its order: a lagged read, an OID wrap, this thread's own DDL, a private build, or the first
     /// dependency whose generation moved (`Dep@read->now`). `None` while current.
@@ -427,12 +444,29 @@ leader_tls::leader_tls! {
         static STACK: RefCell<Vec<Deps>> = const { RefCell::new(Vec::new()) };
         /// Inside a catalog-free region (`catalog_free`).
         static FREE: Cell<u32> = const { Cell::new(0) };
+        /// Reads the innermost recording holds already, by their hash (`noted_before`): the recording's turn and the read.
+        static NOTED: [Cell<(u64, u64)>; NOTED_READS] = const { [const { Cell::new((0, 0)) }; NOTED_READS] };
+        /// Moves at each start and end of a recording: the innermost is another.
+        static TURN: Cell<u64> = const { Cell::new(1) };
     }
 }
 
 /// Catalog reads inside a catalog-free region, process-wide, and the first one (`encode`): `take_free_read`.
 static FREE_READS: AtomicU64 = AtomicU64::new(0);
 static FREE_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// A planning reads the same few hundred rows some thousands of times, each a search of the recording's sorted reads.
+const NOTED_READS: usize = 256;
+
+/// `d` was noted in this recording since it became the innermost: a read held once is held (`Deps::add`).
+#[inline]
+fn noted_before(d: Dep) -> bool {
+    let e = encode(d);
+    // a row's read is by its hash already, a relation's by its OID
+    let at = (e ^ (e >> 32)) as usize % NOTED_READS;
+    let now = (TURN.with(Cell::get), e);
+    NOTED.with(|n| n[at].replace(now) == now)
+}
 
 fn rearm() {
     let open = STACK.with(|s| s.try_borrow().map_or(true, |s| !s.is_empty())) || FREE.with(Cell::get) > 0;
@@ -460,6 +494,7 @@ impl Recording {
             s.push(Deps::default()); // alloc: Cold
             s.len()
         });
+        TURN.with(|t| t.set(t.get() + 1));
         rearm();
         // the first read of a view counts as a move
         l2cache::view_gen(l2cache::Domain::Cat(0));
@@ -491,6 +526,7 @@ fn pop(depth: usize, since: u64) -> Deps {
         }
         mine
     });
+    TURN.with(|t| t.set(t.get() + 1));
     rearm();
     mine
 }
@@ -737,6 +773,9 @@ fn note(d: Dep) {
         let _ = FREE_FIRST.compare_exchange(0, encode(d), Relaxed, Relaxed);
         return;
     }
+    if noted_before(d) {
+        return;
+    }
     STACK.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
             if let Some(top) = s.last_mut() {
@@ -834,6 +873,24 @@ mod tests {
 
     fn path_now(key: u32) -> Option<u64> {
         (key == SETTING_SEARCH_PATH).then(|| PATH_NOW.load(Relaxed)).filter(|&v| v != u64::MAX)
+    }
+
+    /// A read noted again adds nothing, and each recording notes for itself: an inner one what the outer has, the outer
+    /// again what it read before the inner began.
+    #[test]
+    fn a_repeated_read_is_held_once_by_each_recording() {
+        let rows: Vec<u32> = (0..3 * NOTED_READS as u32).map(|i| 0x7a00_0000 + i).collect();
+        let read = || rows.iter().chain(&rows).for_each(|&h| note_cat(82, h));
+        let (inner, outer) = recording(|| {
+            read();
+            let ((), inner) = recording(read);
+            note_cat(82, rows[0]);
+            note_rel(0xFFFF_E6A2);
+            inner
+        });
+        assert_eq!((inner.len(), outer.len()), (rows.len(), rows.len() + 1));
+        let ((), next) = recording(|| note_cat(82, rows[0]));
+        assert_eq!(next.len(), 1);
     }
 
     /// Reads made since a view count need no check at it; past it they are checked, and a lagging one at once.
