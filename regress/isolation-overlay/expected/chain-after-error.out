@@ -1,0 +1,148 @@
+Parsed test spec with 1 sessions
+
+starting permutation: serial err rchain show err cchain show end show
+step serial: BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE;
+step err: SELECT 1/0;
+ERROR:  division by zero
+step rchain: ROLLBACK AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation   |read_only|deferrable
+------------+---------+----------
+serializable|on       |on        
+(1 row)
+
+step err: SELECT 1/0;
+ERROR:  division by zero
+step cchain: COMMIT AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation   |read_only|deferrable
+------------+---------+----------
+serializable|on       |on        
+(1 row)
+
+step end: COMMIT;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation     |read_only|deferrable
+--------------+---------+----------
+read committed|off      |off       
+(1 row)
+
+
+starting permutation: serial err err cchain rw show end
+step serial: BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE;
+step err: SELECT 1/0;
+ERROR:  division by zero
+step err: SELECT 1/0;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+step cchain: COMMIT AND CHAIN;
+step rw: SET TRANSACTION READ WRITE;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation   |read_only|deferrable
+------------+---------+----------
+serializable|off      |on        
+(1 row)
+
+step end: COMMIT;
+
+starting permutation: plain late err rchain show end
+step plain: BEGIN;
+step late: SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+step err: SELECT 1/0;
+ERROR:  division by zero
+step rchain: ROLLBACK AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation      |read_only|deferrable
+---------------+---------+----------
+repeatable read|on       |off       
+(1 row)
+
+step end: COMMIT;
+
+starting permutation: serial save err rchain show end
+step serial: BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE;
+step save: SAVEPOINT a;
+step err: SELECT 1/0;
+ERROR:  division by zero
+step rchain: ROLLBACK AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation   |read_only|deferrable
+------------+---------+----------
+serializable|on       |on        
+(1 row)
+
+step end: COMMIT;
+
+starting permutation: serial save err back err cchain show end
+step serial: BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE;
+step save: SAVEPOINT a;
+step err: SELECT 1/0;
+ERROR:  division by zero
+step back: ROLLBACK TO a;
+step err: SELECT 1/0;
+ERROR:  division by zero
+step cchain: COMMIT AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation   |read_only|deferrable
+------------+---------+----------
+serializable|on       |on        
+(1 row)
+
+step end: COMMIT;
+
+starting permutation: plain save subro err rchain show end
+step plain: BEGIN;
+step save: SAVEPOINT a;
+step subro: SET TRANSACTION READ ONLY;
+step err: SELECT 1/0;
+ERROR:  division by zero
+step rchain: ROLLBACK AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation     |read_only|deferrable
+--------------+---------+----------
+read committed|off      |off       
+(1 row)
+
+step end: COMMIT;
+
+starting permutation: serial err end plain err rchain show end
+step serial: BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE;
+step err: SELECT 1/0;
+ERROR:  division by zero
+step end: COMMIT;
+step plain: BEGIN;
+step err: SELECT 1/0;
+ERROR:  division by zero
+step rchain: ROLLBACK AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation     |read_only|deferrable
+--------------+---------+----------
+read committed|off      |off       
+(1 row)
+
+step end: COMMIT;
+
+starting permutation: plain save subro cchain show end
+step plain: BEGIN;
+step save: SAVEPOINT a;
+step subro: SET TRANSACTION READ ONLY;
+step cchain: COMMIT AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation     |read_only|deferrable
+--------------+---------+----------
+read committed|off      |off       
+(1 row)
+
+step end: COMMIT;
+
+starting permutation: late0 save subro rchain show end
+step late0: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step save: SAVEPOINT a;
+step subro: SET TRANSACTION READ ONLY;
+step rchain: ROLLBACK AND CHAIN;
+step show: SELECT current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS read_only, current_setting('transaction_deferrable') AS deferrable;
+isolation      |read_only|deferrable
+---------------+---------+----------
+repeatable read|off      |off       
+(1 row)
+
+step end: COMMIT;

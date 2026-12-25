@@ -53,7 +53,7 @@ const END: u8 = 4;
 /// Per ledger account: `ON` while a run is entered on it, `MET` once that run met its limit.
 static STATE: [AtomicU8; memledger::ACCOUNT_SLOTS] = [const { AtomicU8::new(0) }; memledger::ACCOUNT_SLOTS];
 /// The runs entered now, by account (locked only under `ON`: at a draw past the grant, never per row).
-static RUNS: pgsync::Mutex<Vec<(u32, Arc<Run>)>> = pgsync::Mutex::new(Vec::new());
+static RUNS: pgsync::Mutex<Vec<(u32, Arc<Run>)>> = pgsync::Mutex::new(Vec::new()); // alloc: Cold
 
 fn runs() -> pgsync::MutexGuard<'static, Vec<(u32, Arc<Run>)>> {
     RUNS.lock().unwrap_or_else(|e| e.into_inner())

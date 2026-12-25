@@ -220,7 +220,7 @@ mod heap_tests {
         let key = |i: u32| (i % 8 != 0).then_some(core::cmp::Reverse((i * 11) % 7));
         CMP_ERR.with(|c| c.set(false));
         for chunk in [27, 113, 257, 6811] {
-            let mut rows = Vec::new();
+            let mut rows = Vec::new(); // alloc: Cold
             let mut poll = Poll::new(&|| false);
             for start in (1..=6811).step_by(chunk) {
                 rows.extend(start..=(start + chunk as u32 - 1).min(6811));

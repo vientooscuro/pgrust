@@ -178,7 +178,7 @@ mod stop_tests {
         let stash_of = |code| {
             cancelpoll::scoped(&byte, || {
                 assert!(cancelpoll::canceled() && cancelpoll::seen());
-                stash(Box::new(PgError::error("e".to_string()).with_sqlstate(code)))
+                stash(Box::new(PgError::error("e".to_string()).with_sqlstate(code))) // alloc: Cold
             })
         };
         assert!(matches!(stash_of(types_error::ERRCODE_INTERNAL_ERROR), Error::Cancelled) && take_error().is_none());

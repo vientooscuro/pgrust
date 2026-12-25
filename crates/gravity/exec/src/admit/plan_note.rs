@@ -235,7 +235,7 @@ mod tests {
             gravity_deps::note_rel(rel);
         });
         let w = front_tier::tests::wide(100, 0, deps.clone());
-        (Note { at: HERE, main: 7, key: ContentKey(100), nodes: Box::new([]), est: None, genp: None, deps, wide: Arc::downgrade(&w) }, w)
+        (Note { at: HERE, main: 7, key: ContentKey(100), nodes: Box::new([]), est: None, genp: None, deps, wide: Arc::downgrade(&w) }, w) // alloc: Cold
     }
 
     /// Each thing that may make a session's first walk of the plan come out otherwise turns the note down, and its return

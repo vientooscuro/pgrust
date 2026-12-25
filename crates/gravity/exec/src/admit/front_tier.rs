@@ -475,7 +475,7 @@ pub(super) mod tests {
 
     /// A variant under content key `key` whose baked image is `image`, with `deps` its reads.
     pub(in crate::admit) fn wide(key: u128, image: u8, deps: gravity_deps::Deps) -> Arc<Wide> {
-        let body = Body { program: program(), tpl: tpl(deps.clone()), recipes: Portable(Box::new([])) };
+        let body = Body { program: program(), tpl: tpl(deps.clone()), recipes: Portable(Box::new([])) }; // alloc: Cold
         Wide::new(front::shape_for_test(ContentKey(key), image), deps, 0, Some(body))
     }
 
@@ -537,7 +537,7 @@ pub(super) mod tests {
     fn a_plan_rechecked_bitmap_tree_is_portable_and_copied_per_reader() {
         use crate::ops::scan::sites_heap::{Local, TreeTpl};
         use gravity_hosts::ops::scan::bitmap_window::{Shape, TreeRecipe};
-        let tree = |heap| RecipeTpl::Rung(Arc::new(Local(TreeTpl { tree: TreeRecipe { leaves: Vec::new(), shape: Shape::And(vec![Shape::Leaf(0), Shape::Leaf(1)]) }, relid: 1, root: 2, heap, words: None })));
+        let tree = |heap| RecipeTpl::Rung(Arc::new(Local(TreeTpl { tree: TreeRecipe { leaves: Vec::new(), shape: Shape::And(vec![Shape::Leaf(0), Shape::Leaf(1)]) }, relid: 1, root: 2, heap, words: None }))); // alloc: Cold
         let planned = tree(Some(3));
         let p = portable(core::slice::from_ref(&planned)).expect("a plan-rechecked tree is portable");
         let copied = |t: &AdmitTpl| match t {
@@ -545,7 +545,7 @@ pub(super) mod tests {
             _ => None,
         };
         let (shape, relid, root, heap, at) = copied(&p.0[0]).expect("a tree template");
-        assert_eq!((shape, relid, root, heap), (Shape::And(vec![Shape::Leaf(0), Shape::Leaf(1)]), 1, 2, Some(3)));
+        assert_eq!((shape, relid, root, heap), (Shape::And(vec![Shape::Leaf(0), Shape::Leaf(1)]), 1, 2, Some(3))); // alloc: Cold
         let RecipeTpl::Rung(orig) = &planned else { unreachable!() };
         assert_ne!(at, Arc::as_ptr(orig) as *const () as usize, "the tier holds a copy");
         let RecipeTpl::Rung(tier) = &p.0[0] else { unreachable!() };

@@ -557,7 +557,7 @@ fn pull_region_tracks_actual_payload_and_keeps_earlier_references() {
     let p = small.as_ptr() as Datum + 1;
     buf.push(BorrowedBatch { natts: 2, rows: 2, values: &[p, p, p, p], isnull: &[0, 0, 1, 0], region: small }).unwrap();
     assert!(buf.region_capacity() <= REGION_KEEP);
-    let big = vec![b'x'; REGION_KEEP * 2];
+    let big = vec![b'x'; REGION_KEEP * 2]; // alloc: Cold
     let q = big.as_ptr() as Datum + 1;
     buf.push(BorrowedBatch { natts: 2, rows: 1, values: &[q, q], isnull: &[0, 0], region: &big }).unwrap();
     let first = buf.region.as_ptr() as Datum + 1;

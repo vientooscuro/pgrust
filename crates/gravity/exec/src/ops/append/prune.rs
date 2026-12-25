@@ -720,7 +720,7 @@ mod tests {
         let (key, params) = (0x5eed_0101usize, ParamListHandle(7));
         let step = std::sync::Barrier::new(2);
         let backend = |arm: i32| {
-            let held = hold_key(key, params, vec![Some(vec![arm])], vec![arm as u32]);
+            let held = hold_key(key, params, vec![Some(vec![arm])], vec![arm as u32]); // alloc: Cold
             step.wait();
             let mine = decided_key(key, 0, params);
             step.wait();

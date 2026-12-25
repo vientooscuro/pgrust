@@ -1161,7 +1161,7 @@ mod d1789_slot_owners {
             assert_eq!(b.weight, sum(&b));
         }
         let newest = mempolicy::keep::SESSION_NEWEST as u64;
-        assert_eq!(held(&mut b), [vec![0, 1], (20 - (newest - 1)..20).collect()].concat());
+        assert_eq!(held(&mut b), [vec![0, 1], (20 - (newest - 1)..20).collect()].concat()); // alloc: Cold
         assert_eq!(b.weight, (newest + 1) * heavy as u64);
         // the plan out comes back to its slot
         b.file_back(key(1), lent);
