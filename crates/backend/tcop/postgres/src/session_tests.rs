@@ -20,6 +20,8 @@ thread_local! {
     static WIRE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static INPUT_POS: Cell<usize> = const { Cell::new(0) };
+    // every query id reported, 0 the reset at a statement's start
+    static QUERY_IDS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
     // param_text_is_kept_when_the_input_function_enables_logging: int4in
     // flips log_parameter_max_length_on_error, int4out errors.
     static PARAM_LOG_PROBE: Cell<bool> = const { Cell::new(false) };
@@ -249,7 +251,7 @@ fn install_xact_periphery_seams() {
     origin_seams::replorigin_session_origin_timestamp::set(|| 0);
     origin_seams::set_replorigin_session_origin_timestamp::set(|_| {});
     backend_status_seams::pgstat_report_xact_timestamp::set(|_| {});
-    backend_status_seams::pgstat_report_query_id::set(|_, _| {});
+    backend_status_seams::pgstat_report_query_id::set(|id, _| QUERY_IDS.with(|q| q.borrow_mut().push(id)));
     backend_status_seams::pgstat_report_plan_id::set(|_, _| {});
     backend_status_seams::pgstat_clear_backend_status_snapshot::set(|| {});
     if !guc_tables::vars::cpu_operator_cost.installed() {
@@ -2011,4 +2013,61 @@ fn client_eof_sets_disconnect_client_eof_cause() {
     pgstat_set_session_end_cause(SessionEndType::DisconnectNormal);
     run_session(simple_query_msg("SELECT 1"));
     assert_eq!(pgstat_session_end_cause(), SessionEndType::DisconnectClientEof);
+}
+
+/// Each error's SQLSTATE and each command tag of a session's replies.
+fn outcomes(input: &[Vec<u8>]) -> Vec<String> {
+    let wire = run_session([input.concat(), msg(b'X', &[])].concat());
+    let text = |(t, b): (u8, Vec<u8>)| match t {
+        b'E' => error_field(&b, b'C'),
+        b'C' => Some(String::from_utf8_lossy(&b[..b.len() - 1]).into_owned()),
+        _ => None,
+    };
+    frames(&wire).into_iter().filter_map(text).collect()
+}
+
+// Against PG 19: the unnamed portal of a transaction statement that failed in a block stays, failed, to the block's end.
+#[test]
+fn a_failed_transaction_statement_leaves_its_unnamed_portal_to_the_block() {
+    install_generate_series_fixture();
+    let execute = || [execute_msg("", 0), sync_msg()].concat();
+    for (failing, state, after) in [
+        ("COMMIT AND CHAIN", "25P01", "34000"),
+        ("ROLLBACK AND CHAIN", "25P01", "34000"),
+        ("BEGIN; RELEASE nosuch", "3B001", "25P02"),
+        ("BEGIN; ROLLBACK TO nosuch", "3B001", "55000"),
+    ] {
+        let got = outcomes(&[simple_query_msg(failing), execute(), execute(), simple_query_msg("ROLLBACK"), execute()]);
+        let block = failing.starts_with("BEGIN").then_some("BEGIN");
+        let want: Vec<&str> = block.into_iter().chain([state, after, after, "ROLLBACK", "34000"]).collect();
+        assert_eq!(got, want, "{failing}");
+    }
+}
+
+#[test]
+fn a_commit_of_a_failed_block_answers_rollback() {
+    install_generate_series_fixture();
+    let q = simple_query_msg;
+    assert_eq!(
+        outcomes(&[q("BEGIN"), q("RELEASE nosuch"), q("COMMIT"), q("BEGIN"), q("COMMIT"), q("BEGIN; RELEASE nosuch"), q("END")]),
+        ["BEGIN", "3B001", "ROLLBACK", "BEGIN", "COMMIT", "BEGIN", "3B001", "ROLLBACK"]
+    );
+}
+
+/// The path with no analysis is not for a session that computes query ids: BEGIN and COMMIT report theirs.
+#[test]
+fn a_transaction_statement_reports_its_query_id() {
+    install_generate_series_fixture();
+    let ids = |on: i32| {
+        guc_tables::backing::set_compute_query_id(on);
+        QUERY_IDS.with(|q| q.borrow_mut().clear());
+        assert_eq!(outcomes(&[simple_query_msg("BEGIN"), simple_query_msg("COMMIT")]), ["BEGIN", "COMMIT"]);
+        guc_tables::backing::set_compute_query_id(guc_tables::consts::COMPUTE_QUERY_ID_AUTO);
+        let mut ids = QUERY_IDS.with(|q| q.take());
+        ids.retain(|&id| id != 0);
+        ids.dedup();
+        ids.len()
+    };
+    assert_eq!(ids(guc_tables::consts::COMPUTE_QUERY_ID_ON), 2);
+    assert_eq!(ids(guc_tables::consts::COMPUTE_QUERY_ID_OFF), 0);
 }

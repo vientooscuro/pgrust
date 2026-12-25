@@ -1470,8 +1470,11 @@ pub fn exec_execute_message<'mcx>(
 
     if xact::IsAbortedTransactionBlockState() {
         let stmts = portal.borrow().stmts;
-        let exit_ok = !stmts.is_null()
-            && pquery::stmt_list::with(stmts, IsTransactionExitStmtList);
+        let exit_ok = match stmts.is_null() {
+            // the failed portal a simple transaction statement leaves has no list: its tag tells an exit
+            true => matches!(cmdtag::GetCommandTagNameAndLen(command_tag).0, "COMMIT" | "ROLLBACK" | "PREPARE TRANSACTION"),
+            false => pquery::stmt_list::with(stmts, IsTransactionExitStmtList),
+        };
         if !exit_ok {
             return Err(aborted_xact_error("exec_execute_message"));
         }
