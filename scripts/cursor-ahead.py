@@ -236,6 +236,12 @@ def moving(c, run, show):
     for name, a, b in (("quiet", "true", "true"), ("raises", "ma.k / (ma.k - 1501) > -9000", "true"), ("nextval", "nextval('sq') > 0", "true")):
         run(f"three arms, {name}", "begin", f"declare c cursor for {three.format(a=a, b=b)}", "fetch 3 from c", "fetch 3 from c", "rollback", "select is_called from sq")
         c.exec_(b"alter sequence sq restart")
+    # a whole Agg hands its groups on one a FETCH: its target list is evaluated then
+    arms = "select ma.k from ma join mb on mb.k = ma.k union all select mb.k from mb union all select mp.k from mp"
+    for name, e in (("raises late", "100 / (k - 1501)"), ("draws", "nextval('sq')")):
+        for off in "enable_sort", "enable_hashagg":
+            run(f"grouped arms, {name}, {off} off", f"set {off} = off", "begin", f"declare c cursor for select count(*) n, {e} e from ({arms}) x group by k", "fetch 1 from c", "rollback", "select last_value < 5 from sq", f"reset {off}")
+            c.exec_(b"alter sequence sq restart")
     serializable(c, run)
 
 
