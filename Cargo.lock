@@ -7991,6 +7991,7 @@ dependencies = [
 name = "gravity_exec"
 version = "0.0.0"
 dependencies = [
+ "aclchk_seams",
  "allocator-api2",
  "bufmgr_seams",
  "cancelpoll",

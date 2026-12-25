@@ -104,6 +104,26 @@ pub(crate) fn fixture_read(any: &(dyn core::any::Any + Send + Sync)) -> (Vec<u16
     (t.words.to_vec(), t.ids.to_vec(), t.plan.as_ref().expect("bound from a plan").at.to_vec(), t.node_id, t.leader)
 }
 
+/// The cells an execution writes through a computed-key template's walk: its heap fetches and its run bound.
+#[cfg(test)]
+pub(crate) fn fixture_cells(any: &(dyn core::any::Any + Send + Sync)) -> [Arc<core::sync::atomic::AtomicU64>; 2] {
+    let leaf = &any.downcast_ref::<Tpl>().expect("a computed-key template").leaf;
+    [leaf.heap_fetch_cell(), leaf.run_cell().expect("a bounded walk")]
+}
+
+/// A front-key hit's bind of a computed-key template over `pstmt`: the key expressions it compiled, or `None` when refused.
+#[cfg(test)]
+pub(crate) fn fixture_bind(any: Arc<dyn core::any::Any + Send + Sync>, mcx: mcx::Mcx<'static>, pstmt: &'static types_nodes::plannodes::PlannedStmt<'static>) -> Option<Vec<(u16, Node<'static>)>> {
+    let mut reg = HostRegistry::new();
+    let cx = BindCx { graph: None, mcx, front: Some(pstmt), plan: Some(pstmt), owner: None };
+    match bind(&RecipeTpl::Rung(any.clone()), &mut reg, &cx, &mut shapes::key_exprs_for(0)).expect("a bind") {
+        Ok(bound) => assert!(bound && reg.len() == 1, "one recipe bound"),
+        Err(_) => return None,
+    }
+    let (t, mut keys) = (any.downcast_ref::<Tpl>()?, Vec::new()); // alloc: Cold
+    plan_found(pstmt, t, t.plan.as_ref()?, &mut |w, v| keys.push((w, v)), &mut |_| {}).then_some(keys) // alloc: Cold
+}
+
 /// Whether `t` is a computed-key template a front-key hit binds from the statement's plan (`Tpl::plan`): admit/mod.rs
 /// `graph_bound` takes it out of D411's graph-bound recipes (scan/front_kind.rs answers any rung it does not know as one).
 pub(crate) fn plan_keyed(t: &RecipeTpl) -> bool {
