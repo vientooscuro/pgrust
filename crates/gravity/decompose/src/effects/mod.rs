@@ -1063,6 +1063,16 @@ mod tests {
             }
             true
         }
+        /// Every domain's over int4, but 70_020's over a composite; 70_021 an enum, 70_022 a composite.
+        fn type_io(&self, typid: u32) -> Option<(u32, u32)> {
+            match typid {
+                70_010..=70_016 => Some((2597, 43)),
+                70_020 => Some((2597, 2291)),
+                70_021 => Some((3504, 3507)),
+                70_022 => Some((2290, 2291)),
+                _ => builtin_type_io(typid),
+            }
+        }
     }
 
     /// D3796: the F4 walk reads a domain coercion by the constraints the facts hand it: any constraint may raise, a CHECK
@@ -1094,6 +1104,35 @@ mod tests {
         assert_eq!(walk(70_016), Effects::UNKNOWN, "a domain the facts cannot read: fail closed");
         let found = crate::rerun::of_expr_alone(&f, arena.handle(), domain(70_010, param()));
         assert!(!found.user_call, "int4ge is no user code");
+    }
+
+    /// The types a column definition list names (json_to_recordset(..) AS x(n int, d <type>)) run their input functions for
+    /// every row, though the scan's target list has no column of them.
+    #[test]
+    fn a_filled_column_runs_its_types_code() {
+        use types_nodes::plannodes::{FunctionScan, PlannedStmt};
+        use types_nodes::primnodes::{CoerceToDomainValue, FuncExpr};
+        use types_nodes::{Node, NodeList};
+        let m = Box::leak(Box::new(mcx::MemoryContext::new("filled"))).mcx(); // alloc: Cold
+        let arena = gravity_program::Arena::new(1 << 12);
+        let call = |funcid: u32, args| Node::mk(m, FuncExpr { funcid, funcresulttype: 16, args, ..Default::default() }).unwrap();
+        let value = Node::mk(m, CoerceToDomainValue { typeId: 23, typeMod: -1, collation: 0, location: -1 }).unwrap();
+        let (builtin, user) = (call(1598, NodeList::nil()), call(70_000, NodeList::make1(m, value).unwrap()));
+        let f: &'static Doms<'static> = Box::leak(Box::new(Doms { ge: call(150, NodeList::make2(m, value, value).unwrap()), random: builtin, unknown: user, itself: user })); // alloc: Cold
+        let filled = |types: &[u32]| Node::mk(m, types_nodes::parsenodes::RangeTblFunction { funcexpr: Some(call(3205, NodeList::nil())), funccolcount: types.len() as i32, funccoltypes: types_nodes::OidList::from_slice(m, types).unwrap(), ..Default::default() }).unwrap();
+        let read = |functions: NodeList<'static>| {
+            let stmt: &'static PlannedStmt<'static> = Box::leak(Box::new(PlannedStmt { commandType: types_nodes::nodes_enums::CmdType::CMD_SELECT, planTree: Some(Node::mk(m, FunctionScan { functions, ..Default::default() }).unwrap()), ..Default::default() })); // alloc: Cold
+            let (found, typed) = crate::rerun::of_all_plans_typed(stmt, f, arena.handle());
+            (found.user_call, typed, found.raise_free, found::trace_of(stmt, f, arena.handle()).is_ok())
+        };
+        let one = |types: &[u32]| read(NodeList::make1(m, filled(types)).unwrap());
+        assert_eq!(one(&[23, 25]), (false, false, false, true), "builtin types");
+        assert_eq!(one(&[23, 70_010]), (false, true, false, false), "a domain whose CHECK calls a builtin");
+        assert_eq!(one(&[23, 70_013]), (true, true, false, false), "a domain whose CHECK calls a user function");
+        assert_eq!(one(&[23, 70_020]), (true, true, false, false), "a domain over a user type");
+        assert_eq!(one(&[23, 70_021]), (false, true, false, false), "an enum");
+        assert_eq!(one(&[23, 70_022]), (true, true, false, false), "a composite");
+        assert_eq!(read(NodeList::make2(m, filled(&[23]), filled(&[70_013])).unwrap()), (true, true, false, false), "ROWS FROM's second function");
     }
 
     /// u9 (m6_sem_call_counts 90): text_pattern_ops' `~<~` 2314 is a non-default family's builtin operator calling

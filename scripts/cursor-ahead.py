@@ -236,6 +236,20 @@ def moving(c, run, show):
     for name, a, b in (("quiet", "true", "true"), ("raises", "ma.k / (ma.k - 1501) > -9000", "true"), ("nextval", "nextval('sq') > 0", "true")):
         run(f"three arms, {name}", "begin", f"declare c cursor for {three.format(a=a, b=b)}", "fetch 3 from c", "fetch 3 from c", "rollback", "select is_called from sq")
         c.exec_(b"alter sequence sq restart")
+    # a column definition list's types run their input functions for every row, columns no one reads too
+    for q in ("create sequence filled", "create function counted(v int) returns bool language plpgsql as $$ begin perform nextval('filled'); return true; end $$", "create domain counted_int as int check (counted(value))", "create type holder as (d counted_int)"):
+        c.exec_(q.encode())
+    data = '[{"n": 1, "d": 7, "h": {"d": 1}}, {"n": 2, "d": 8, "h": {"d": 2}}]'
+    for name, f in {
+        "a domain": f"json_to_recordset('{data}') as x(n int, d counted_int)",
+        "a composite over it": f"json_to_recordset('{data}') as x(n int, h holder)",
+        "rows from": f"rows from (generate_series(1, 2), json_to_recordset('{data}') as (n int, d counted_int)) as x(n, m, d)",
+        "json_table": f"json_table('{data}', '$[*]' columns (n int path '$.n', d counted_int path '$.d')) as x",
+        "builtin types": f"json_to_recordset('{data}') as x(n int, d int)",
+    }.items():
+        q = f"with recursive r(id) as (select 1 union all select r.id + 1 from r join (select x.n from {f} offset 0) y on y.n = 1 where r.id < 9), b as materialized (select id from r) select id from b union all select id from r"
+        run(f"columns filled and not read: {name}", "begin", f"declare c cursor for {q}", "fetch 1 from c", "select is_called from filled", "rollback")
+        c.exec_(b"alter sequence filled restart")
     # a whole Agg hands its groups on one a FETCH: its target list is evaluated then
     arms = "select ma.k from ma join mb on mb.k = ma.k union all select mb.k from mb union all select mp.k from mp"
     for name, e in (("raises late", "100 / (k - 1501)"), ("draws", "nextval('sq')")):
