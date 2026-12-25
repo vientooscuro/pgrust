@@ -9,8 +9,8 @@ use core::cmp::Ordering;
 use core::mem::MaybeUninit;
 
 use gravity_abi::breaker::SortRun;
-use gravity_abi::ctx::{lane, Ctx, Lane};
-use gravity_abi::status::{unsupported, ERROR, UNSUPPORTED_SHAPE};
+use gravity_abi::ctx::{cancel_pending, lane, Ctx, Lane, POLL_BATCH};
+use gravity_abi::status::{unsupported, CANCELLED, ERROR, UNSUPPORTED_SHAPE};
 use gravity_fn::arena::{Kind, OpArena};
 use gravity_kernels::host_abi::{self as h, cmp_rows, var_shape, RowCmp, SortSpec};
 
@@ -22,7 +22,7 @@ gravity_abi::host! {
     /// Rows `[from, to)` of sort run `run` ordered in place by the full row compare (`cmp_rows` over `nkey` keys and `spec`,
     /// or a var row's `RowCmp` over its emit table `tbl`): a closed prefix group. A var column's slot (`[size u32, off u32]`,
     /// the copy `off` bytes past the slot; the slot offsets are the table's var section, `var_shape`) is re-pointed as its row
-    /// moves. 0, or `ERROR` when a large group's scratch cannot be allocated or a collation compare fails (stashed).
+    /// moves. 0, `ERROR` when a large group's scratch cannot be allocated or a compare raises (stashed), or `CANCELLED`.
     /// D3294: under the landing pad. A hosted key's comparator is the user's function (a PL body), whose unwinds (a memory
     /// limit's or the governor's out of memory, a FATAL's thread exit) must not cross this `extern "C"` frame: the server
     /// would abort. The pad parks the unwind and answers `ERROR`; it resumes once the program returns.
@@ -43,27 +43,36 @@ gravity_abi::host! {
         let (n, base) = (to - from, r.row(from) as *mut u8);
         // never zeroed: `span` writes every index and every scratch byte before it reads it
         let (mut si, mut sb) = ([MaybeUninit::<u32>::uninit(); SPAN_ROWS], [MaybeUninit::<u8>::uninit(); SPAN_BYTES]);
-        // past the stack scratch: one carve, the `n` indexes then the `n * rb` row bytes; the arena lives to the return
+        // past the stack scratch: one carve, the `n` indexes, the sort's scratch, then the `n * rb` row bytes; the arena
+        // lives to the return
         let mut held: Option<OpArena> = None;
         let (idx, tmp): (*mut u32, *mut u8) = if n <= SPAN_ROWS && n * rb <= SPAN_BYTES {
             (si.as_mut_ptr() as *mut u32, sb.as_mut_ptr() as *mut u8)
         } else {
             let a = held.insert(OpArena::scratch_of(OpArena::slot_owner(ctx), Kind::Sort));
-            let at = n * core::mem::size_of::<u32>();
+            let at = (n + h::span_scratch(n)) * core::mem::size_of::<u32>();
             let Some(p) = n.checked_mul(rb).and_then(|b| b.checked_add(at)).and_then(|s| Layout::from_size_align(s, 4).ok()).and_then(|l| a.alloc(l).ok()) else {
                 return gravity_abi::status::ERROR;
             };
             (p.as_ptr() as *mut u32, p.as_ptr().add(at))
         };
         (0..n).for_each(|i| idx.add(i).write(i as u32));
-        // SAFETY: `idx` holds `n` initialised u32s; `tmp` has `n * rb` writable bytes (the stack arrays, or the arena's carve)
+        (0..h::span_scratch(n)).for_each(|i| idx.add(n + i).write(0));
+        // SAFETY: `idx` holds `n` initialised u32s, then the scratch's (none on the stack); `tmp` has `n * rb` writable bytes (the stack arrays, or the arena's carve)
         let tbl = tbl as usize as *const u32;
         let rc = (!tbl.is_null()).then(|| RowCmp::of(tbl));
         let vars = if tbl.is_null() { None } else { var_shape(tbl) };
         let vars: &[u32] = vars.map_or(&[], |v| core::slice::from_raw_parts(v.slots, 2 * v.nvar));
         let cmp = |a: *const u8, b: *const u8| rc.as_ref().map_or_else(|| cmp_rows(nkey as usize, SortSpec(spec), a, b), |c| c.cmp(a, b));
         RowCmp::failed();
-        span(base, rb, core::slice::from_raw_parts_mut(idx, n), tmp, &cmp, vars);
+        let (idx, scratch) = core::slice::from_raw_parts_mut(idx, n + h::span_scratch(n)).split_at_mut(n);
+        let stopped = h::sort_span(ctx, rc.as_ref(), idx, scratch, |i| base.add(i as usize * rb) as *const u8, &cmp);
+        if RowCmp::failed() {
+            return gravity_abi::status::ERROR;
+        }
+        if stopped || !span(ctx, base, rb, idx, tmp, vars) {
+            return CANCELLED;
+        }
         // group_core-0259 (`COUNT`): the sorted group's distinct rows, adjacent rows unequal under the same compare, plus one
         let row = |i: usize| base.add(i * rb) as *const u8;
         let d = if count { 1 + (1..n).filter(|&i| cmp(row(i - 1), row(i)) != Ordering::Equal).count() as i64 } else { 0 };
@@ -74,19 +83,18 @@ gravity_abi::host! {
 /// `incsort_span`'s key-word flag (group_core-0259, a stop's `Batches`): answer the sorted group's distinct rows, not 0.
 pub(crate) const COUNT: u64 = 1 << 32;
 
-/// `incsort_span`'s sort of the `idx.len()` rows at `base` (`idx`: `0..n` on entry) through `tmp` (`idx.len() * rb` writable
-/// bytes); `vars`: `(col, slot offset)` per var column.
-unsafe fn span(base: *mut u8, rb: usize, idx: &mut [u32], tmp: *mut u8, cmp: &dyn Fn(*const u8, *const u8) -> Ordering, vars: &[u32]) {
+/// `incsort_span`'s rows at `base` laid in `idx`'s order through `tmp` (`idx.len() * rb` writable bytes); `vars`: `(col, slot
+/// offset)` per var column. False: the statement's abort is pending, the rows as they lay.
+unsafe fn span(ctx: *mut Ctx, base: *mut u8, rb: usize, idx: &[u32], tmp: *mut u8, vars: &[u32]) -> bool {
     let n = idx.len();
     let row = |i: u32| base.add(i as usize * rb) as *const u8;
-    idx.sort_unstable_by(|&a, &b| match cmp(row(a), row(b)) {
-        Ordering::Equal => a.cmp(&b),
-        o => o,
-    });
     if idx.iter().enumerate().all(|(i, &j)| j as usize == i) {
-        return;
+        return true;
     }
     for (at, &j) in idx.iter().enumerate() {
+        if at % POLL_BATCH == POLL_BATCH - 1 && !ctx.is_null() && cancel_pending(ctx) {
+            return false;
+        }
         let dst = tmp.add(at * rb);
         core::ptr::copy_nonoverlapping(row(j), dst, rb);
         // the copy stays where it is: its slot's offset moves by the row's shift
@@ -100,6 +108,7 @@ unsafe fn span(base: *mut u8, rb: usize, idx: &mut [u32], tmp: *mut u8, cmp: &dy
         }
     }
     core::ptr::copy_nonoverlapping(tmp, base, n * rb);
+    true
 }
 
 gravity_abi::host! {
@@ -183,6 +192,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A group past the polled sort's run (`POLL_SORT_RUN` rows) comes out in key order, rows tied on the key as they came;
+    /// with the statement's abort pending it stops, every row where it lay.
+    #[test]
+    fn a_large_span_sorts_as_a_small_one_and_stops_on_a_pending_abort() {
+        let (rows, rb) = (gravity_abi::ctx::POLL_SORT_RUN + 5000, 24usize);
+        let mut buf = vec![0u64; (SORTRUN_HDR + rows * rb) / 8]; // alloc: Exec
+        let run = buf.as_mut_ptr() as *mut u8;
+        let key = |i: u64| i.wrapping_mul(2_654_435_761) % 9_973;
+        let fill = || unsafe {
+            let r = &mut *(run as *mut SortRun);
+            (r.cap, r.len, r.row_bytes) = (rows as u32, rows as u32, rb as u32);
+            (0..rows).for_each(|i| (run.add(SORTRUN_HDR + i * rb) as *mut [u64; 3]).write([1, key(i as u64), i as u64]));
+        };
+        let read = || -> Vec<(u64, u64)> { (0..rows).map(|i| unsafe { (run.add(SORTRUN_HDR + i * rb) as *const [u64; 3]).read() }).map(|r| (r[1], r[2])).collect() }; // alloc: Exec
+        let came: Vec<(u64, u64)> = (0..rows as u64).map(|i| (key(i), i)).collect(); // alloc: Exec
+        fill();
+        assert_eq!(unsafe { incsort_span(core::ptr::null_mut(), run, 0, rows as u64, 1, 0, 0) }, 0);
+        let mut want = came.clone(); // alloc: Exec
+        want.sort_unstable();
+        assert_eq!(read(), want);
+        fill();
+        // SAFETY: a ctx is plain words; zero is its closed state, its abort byte the only word read here
+        let mut ctx: Ctx = unsafe { core::mem::zeroed() };
+        let abort = core::sync::atomic::AtomicU8::new(gravity_abi::ctx::ABORT_BIT);
+        ctx.cancel = gravity_abi::word(&abort as *const _ as *const u8);
+        assert_eq!(unsafe { incsort_span(&mut ctx, run, 0, rows as u64, 1, 0, 0) }, CANCELLED);
+        assert_eq!(read(), came);
     }
 
     /// group_core-0259: under `COUNT` the span answers the group's distinct rows by the full compare once sorted (adjacent

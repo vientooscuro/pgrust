@@ -105,7 +105,7 @@ crate::contract::host! {
             let mode = match cmp.order() {
                 Order::Exact => CUT_EXACT,
                 Order::Lenient => CUT_LENIENT,
-                Order::Images => 0,
+                Order::Images | Order::Qsort => 0,
             };
             CMP_ERR.with(|c| c.set(false));
             let st = cut_top(run, n, &mut |n, out| super::cut(ctx, run, tbl_shape(tbl).1, &|a, b| cmp.cmp(a, b), Some(v), n, flags & CUT_NATURAL | CUT_FINAL | mode, out));
@@ -206,8 +206,8 @@ unsafe fn put_at(ctx: *mut Ctx, run: *mut SortRun, region: i64) -> i64 {
 }
 
 pub(super) fn run_order(bits: u8, order: Order) -> Order {
-    // Lenient uses pg_qsort, including PostgreSQL's presorted check.
-    if bits & RUN_PG_SORT != 0 && order == Order::Images { Order::Lenient } else { order }
+    // pg_qsort, including PostgreSQL's presorted check
+    if bits & RUN_PG_SORT != 0 && order == Order::Images { Order::Qsort } else { order }
 }
 
 /// The run's rows in key order: kept as they are (`RUN_ORDERED`), by key 0's radix (`RUN_KEYLANE`), else compared. D4373:
@@ -1020,7 +1020,7 @@ mod small_road_tests {
                     let cmp = |x: *const u8, y: *const u8| -> Ordering {
                         match order {
                             // a collation's order: key 0's pair, then images equal past their low bit (distinct bytes tie)
-                            Order::Images => pair(x, y).then_with(|| unsafe { (*(x as *const u64).add(4) | 1 << 56).cmp(&(*(y as *const u64).add(4) | 1 << 56)) }),
+                            Order::Images | Order::Qsort => pair(x, y).then_with(|| unsafe { (*(x as *const u64).add(4) | 1 << 56).cmp(&(*(y as *const u64).add(4) | 1 << 56)) }),
                             // an order that is not total: a pure function of the pair, neither transitive nor antisymmetric
                             Order::Lenient => pair(x, y).then_with(|| [Ordering::Less, Ordering::Equal, Ordering::Greater][((mix(x) ^ mix(y).rotate_left(7)) % 3) as usize]),
                             // a comparator that raises at its 40th call (its error flagged, the pair equal)

@@ -1,0 +1,166 @@
+Parsed test spec with 1 sessions
+
+starting permutation: b through f2 f2 all r
+step b: BEGIN;
+step through: DECLARE c CURSOR FOR WITH RECURSIVE r AS (SELECT id, p, 1 AS n FROM cut_t WHERE p IS NULL UNION ALL SELECT t.id, t.p, r.n + 1 FROM cut_t t JOIN r ON t.p = r.id), b AS MATERIALIZED (SELECT id, n FROM r WHERE n > 1) SELECT * FROM b UNION ALL SELECT id, n FROM r;
+step f2: FETCH 2 FROM c;
+id|n
+--+-
+ 2|2
+ 8|2
+(2 rows)
+
+step f2: FETCH 2 FROM c;
+id|n
+--+-
+ 3|3
+ 9|3
+(2 rows)
+
+step all: FETCH ALL FROM c;
+id|n
+--+-
+ 4|4
+10|4
+ 5|5
+11|5
+ 6|6
+12|6
+ 1|1
+ 7|1
+ 2|2
+ 8|2
+ 3|3
+ 9|3
+ 4|4
+10|4
+ 5|5
+11|5
+ 6|6
+12|6
+(18 rows)
+
+step r: ROLLBACK;
+
+starting permutation: b scroll f5 back all r
+step b: BEGIN;
+step scroll: DECLARE c SCROLL CURSOR FOR WITH RECURSIVE r AS (SELECT id, p, 1 AS n FROM cut_t WHERE p IS NULL UNION ALL SELECT t.id, t.p, r.n + 1 FROM cut_t t JOIN r ON t.p = r.id), b AS MATERIALIZED (SELECT id, n FROM r WHERE n > 1) SELECT * FROM b UNION ALL SELECT id, n FROM r;
+step f5: FETCH 5 FROM c;
+id|n
+--+-
+ 2|2
+ 8|2
+ 3|3
+ 9|3
+ 4|4
+(5 rows)
+
+step back: FETCH BACKWARD 2 FROM c;
+id|n
+--+-
+ 9|3
+ 3|3
+(2 rows)
+
+step all: FETCH ALL FROM c;
+id|n
+--+-
+ 9|3
+ 4|4
+10|4
+ 5|5
+11|5
+ 6|6
+12|6
+ 1|1
+ 7|1
+ 2|2
+ 8|2
+ 3|3
+ 9|3
+ 4|4
+10|4
+ 5|5
+11|5
+ 6|6
+12|6
+(19 rows)
+
+step r: ROLLBACK;
+
+starting permutation: b raises all r
+step b: BEGIN;
+step raises: DECLARE c CURSOR FOR WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 + 0 / (n - 3) FROM r WHERE n < 9), x AS MATERIALIZED (SELECT n FROM r) SELECT n FROM x UNION ALL SELECT n FROM r;
+step all: FETCH ALL FROM c;
+ERROR:  division by zero
+step r: ROLLBACK;
+
+starting permutation: b limited f2 f2 all r
+step b: BEGIN;
+step limited: DECLARE c CURSOR FOR WITH RECURSIVE r AS (SELECT id, p, 1 AS n FROM cut_t WHERE p IS NULL UNION ALL SELECT t.id, t.p, r.n + 1 FROM cut_t t JOIN r ON t.p = r.id), b AS MATERIALIZED (SELECT id, n FROM r ORDER BY id) SELECT id, n FROM b LIMIT 7;
+step f2: FETCH 2 FROM c;
+id|n
+--+-
+ 1|1
+ 2|2
+(2 rows)
+
+step f2: FETCH 2 FROM c;
+id|n
+--+-
+ 3|3
+ 4|4
+(2 rows)
+
+step all: FETCH ALL FROM c;
+id|n
+--+-
+ 5|5
+ 6|6
+ 7|1
+(3 rows)
+
+step r: ROLLBACK;
+
+starting permutation: b sorted f2 f5 all r
+step b: BEGIN;
+step sorted: DECLARE c CURSOR FOR WITH RECURSIVE r AS (SELECT id, p, 1 AS n FROM cut_t WHERE p IS NULL UNION ALL SELECT t.id, t.p, r.n + 1 FROM cut_t t JOIN r ON t.p = r.id), b AS MATERIALIZED (SELECT id, n FROM r ORDER BY id) SELECT id, n FROM b;
+step f2: FETCH 2 FROM c;
+id|n
+--+-
+ 1|1
+ 2|2
+(2 rows)
+
+step f5: FETCH 5 FROM c;
+id|n
+--+-
+ 3|3
+ 4|4
+ 5|5
+ 6|6
+ 7|1
+(5 rows)
+
+step all: FETCH ALL FROM c;
+id|n
+--+-
+ 8|2
+ 9|3
+10|4
+11|5
+12|6
+(5 rows)
+
+step r: ROLLBACK;
+
+starting permutation: b sortraises f2 r
+step b: BEGIN;
+step sortraises: DECLARE c CURSOR FOR WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 + 0 / (n - 5) FROM r WHERE n < 9), x AS MATERIALIZED (SELECT n FROM r ORDER BY n) SELECT n FROM x LIMIT 7;
+step f2: FETCH 2 FROM c;
+ERROR:  division by zero
+step r: ROLLBACK;
+
+starting permutation: loop
+s1: NOTICE:  rows 4
+step loop: DO $$ DECLARE x record; got int := 0; BEGIN FOR x IN WITH RECURSIVE r AS (SELECT id, p, 1 AS n FROM cut_t WHERE p IS NULL UNION ALL SELECT t.id, t.p, r.n + 1 FROM cut_t t JOIN r ON t.p = r.id), b AS MATERIALIZED (SELECT id, n FROM r WHERE n > 1) SELECT * FROM b UNION ALL SELECT id, n FROM r LOOP got := got + 1; EXIT WHEN got = 4; END LOOP; RAISE NOTICE 'rows %', got; END $$;

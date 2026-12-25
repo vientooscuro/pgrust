@@ -110,8 +110,8 @@ fn a_by_value_hosted_key_orders_by_its_comparator_over_the_datum_word() {
 }
 
 /// aggtrans 0387 (`keysem::call::order_seen`): under no collation equal copies call their comparator until it ran clean on the value,
-/// then tie without a call; a value one comparator remembered never ties under another (that one still raises), and a
-/// call that raised is never remembered (each equal pair raises again, as each of PostgreSQL's compares would).
+/// then tie without a call; a value one comparator remembered never ties under another (that one still raises). A
+/// comparator that raised is called no more in its sort (PostgreSQL's error leaves it), and raises again in the next.
 #[test]
 fn an_equal_copy_under_no_collation_ties_once_its_comparator_ran_clean() {
     let (x, x2) = (Row::new(b"x"), Row::new(b"x"));
@@ -123,9 +123,13 @@ fn an_equal_copy_under_no_collation_ties_once_its_comparator_ran_clean() {
     assert_eq!(eq(&bytea), Ordering::Equal, "'x' remembered: ties");
     assert!(!RowCmp::failed());
     for i in 0..2 {
-        assert_eq!(eq(&text), Ordering::Equal);
-        assert!(RowCmp::failed(), "bttextcmp under no collation raises on equal copies (pair {i}), whatever byteacmp saw");
+        let next = unsafe { RowCmp::of(tt.as_ptr()) };
+        let rc = if i == 0 { &text } else { &next };
+        assert_eq!(eq(rc), Ordering::Equal);
+        assert!(RowCmp::failed(), "bttextcmp under no collation raises on equal copies (sort {i}), whatever byteacmp saw");
         assert!(gravity_fn::take_error().expect("stashed").message().contains("collation"));
+        assert_eq!(eq(rc), Ordering::Equal);
+        assert!(!RowCmp::failed(), "no call after the raise (sort {i})");
     }
 }
 

@@ -156,7 +156,7 @@ for _t in ('regproc', 'regprocedure', 'regoper', 'regoperator', 'regclass', 'reg
     BYVAL[_t] = 'u32'
 VIEW = {'text', 'varchar', 'bpchar', 'bytea', 'name', 'cstring'}
 BYREF = {'numeric', 'interval'}
-# a `void` result is a by-value zero datum (an ordinary host call: P1 item 2); a `void` argument (void_out / void_send) stays a handler row
+# a `void` result is a by-value zero datum (an ordinary host call: P1 item 2); a `void` argument (void_out / void_send: a cast from void) is that datum
 HANDLER = {'internal', 'trigger', 'event_trigger', 'language_handler', 'fdw_handler', 'index_am_handler', 'tsm_handler',
            'table_am_handler', 'pg_ddl_command'}
 POLY_IMG = {'anyarray', 'anycompatiblearray', 'anyrange', 'anycompatiblerange', 'anymultirange', 'anycompatiblemultirange',
@@ -3262,10 +3262,12 @@ for oid, prosrc, cnargs, cstrict, cretset in CANONICAL:
         C('procedure: CALL only')
     elif kind == 'a':
         C('aggregate')
-    elif any(t in HANDLER for t in args + [ret]) or 'void' in args:
+    elif any(t in HANDLER for t in args + [ret]):
         C('handler/internal: support function, AM handler or trigger')
     elif ret == 'void':
         C('context: a void result (the call is its side effect; the fmgr wrapper returns the zero datum)')
+    elif 'void' in args:
+        C('context: a void argument (the by-value zero datum)')
     elif not strict:
         C('non-strict: the null semantics live in the body')
     elif any(m in p.get('proargmodes', '') for m in ('o', 't', 'b')):

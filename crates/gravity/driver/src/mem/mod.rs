@@ -1,5 +1,6 @@
 //! `mem` (v5 serial step, landing 5: module lines written by modexit.py). The lowerer's memory adapter lives here too:
 //! the leases a pipeline holds and the reset unit (moved from lowerv4 mem.rs; the driver makes every context).
+pub mod ahead;
 pub mod arena;
 pub mod batch;
 pub mod feedback;
