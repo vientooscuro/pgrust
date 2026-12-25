@@ -1,0 +1,157 @@
+Parsed test spec with 3 sessions
+
+starting permutation: b2 old freeold c2
+step b2: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off;
+step old: SELECT a.id, a.t, y.v FROM slr_old a CROSS JOIN (SELECT v FROM slr_b b WHERE v = 2 OFFSET 0) y WHERE a.id < 6 FOR UPDATE OF a;
+id|t|v
+--+-+-
+ 1| |2
+ 2| |2
+ 3| |2
+ 4| |2
+ 5| |2
+(5 rows)
+
+step freeold: SELECT array_agg(id ORDER BY id) AS locked FROM slr_old WHERE id NOT IN (SELECT id FROM (SELECT id FROM slr_old FOR UPDATE SKIP LOCKED) f);
+locked     
+-----------
+{1,2,3,4,5}
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 told b2 old c1 freeold c2
+step b1: BEGIN;
+step told: UPDATE slr_old SET t = 'touched' WHERE id = 2;
+step b2: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off;
+step old: SELECT a.id, a.t, y.v FROM slr_old a CROSS JOIN (SELECT v FROM slr_b b WHERE v = 2 OFFSET 0) y WHERE a.id < 6 FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step old: <... completed>
+id|t      |v
+--+-------+-
+ 1|       |2
+ 2|touched|2
+ 3|       |2
+ 4|       |2
+ 5|       |2
+(5 rows)
+
+step freeold: SELECT array_agg(id ORDER BY id) AS locked FROM slr_old WHERE id NOT IN (SELECT id FROM (SELECT id FROM slr_old FOR UPDATE SKIP LOCKED) f);
+locked     
+-----------
+{1,2,3,4,5}
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 tnew b2 new c1 freenew c2
+step b1: BEGIN;
+step tnew: UPDATE slr_new SET t = 'touched' WHERE id = 2;
+step b2: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off;
+step new: SELECT a.id, a.t, y.v FROM slr_new a CROSS JOIN (SELECT v FROM slr_b b WHERE v = 2 OFFSET 0) y WHERE a.id < 6 FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step new: <... completed>
+id|t      |v
+--+-------+-
+ 1|       |2
+ 2|touched|2
+ 3|       |2
+ 4|       |2
+ 5|       |2
+(5 rows)
+
+step freenew: SELECT array_agg(id ORDER BY id) AS locked FROM slr_new WHERE id NOT IN (SELECT id FROM (SELECT id FROM slr_new FOR UPDATE SKIP LOCKED) f);
+locked     
+-----------
+{1,2,3,4,5}
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 tnew b2 several c1 freenew c2
+step b1: BEGIN;
+step tnew: UPDATE slr_new SET t = 'touched' WHERE id = 2;
+step b2: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off;
+step several: SELECT a.id, a.t, y.v FROM slr_new a CROSS JOIN (SELECT v FROM slr_b b WHERE v % 1000 = 2 OFFSET 0) y WHERE a.id < 4 FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step several: <... completed>
+id|t      |   v
+--+-------+----
+ 1|       |   2
+ 2|touched|   2
+ 3|       |   2
+ 1|       |1002
+ 2|touched|1002
+ 3|       |1002
+ 1|       |2002
+ 2|touched|2002
+ 3|       |2002
+(9 rows)
+
+step freenew: SELECT array_agg(id ORDER BY id) AS locked FROM slr_new WHERE id NOT IN (SELECT id FROM (SELECT id FROM slr_new FOR UPDATE SKIP LOCKED) f);
+locked 
+-------
+{1,2,3}
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 told b2 plain c1 freeold c2
+step b1: BEGIN;
+step told: UPDATE slr_old SET t = 'touched' WHERE id = 2;
+step b2: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off;
+step plain: SELECT a.id, a.t, b.v FROM slr_old a JOIN slr_b b ON b.v > a.id - 50 WHERE a.id < 6 AND b.v % 3000 = 2 FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step plain: <... completed>
+id|t      |v
+--+-------+-
+ 1|       |2
+ 2|touched|2
+ 3|       |2
+ 4|       |2
+ 5|       |2
+(5 rows)
+
+step freeold: SELECT array_agg(id ORDER BY id) AS locked FROM slr_old WHERE id NOT IN (SELECT id FROM (SELECT id FROM slr_old FOR UPDATE SKIP LOCKED) f);
+locked     
+-----------
+{1,2,3,4,5}
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 told b2 both c1 freeold c2
+step b1: BEGIN;
+step told: UPDATE slr_old SET t = 'touched' WHERE id = 2;
+step b2: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off;
+step both: SELECT a.id, a.t, b.v FROM slr_old a JOIN slr_b b ON b.v > a.id - 50 WHERE a.id < 6 AND b.v % 3000 = 2 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step both: <... completed>
+id|t      |v
+--+-------+-
+ 1|       |2
+ 2|touched|2
+ 3|       |2
+ 4|       |2
+ 5|       |2
+(5 rows)
+
+step freeold: SELECT array_agg(id ORDER BY id) AS locked FROM slr_old WHERE id NOT IN (SELECT id FROM (SELECT id FROM slr_old FOR UPDATE SKIP LOCKED) f);
+locked     
+-----------
+{1,2,3,4,5}
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 told tnew c1 pages
+step b1: BEGIN;
+step told: UPDATE slr_old SET t = 'touched' WHERE id = 2;
+step tnew: UPDATE slr_new SET t = 'touched' WHERE id = 2;
+step c1: COMMIT;
+step pages: SELECT (SELECT ctid FROM slr_old WHERE id = 2) AS old, (SELECT max(ctid) FROM slr_old WHERE id <> 2) AS last_old, (SELECT ctid FROM slr_new WHERE id = 2) AS new, (SELECT max(ctid) FROM slr_new WHERE id <> 2) AS last_new;
+old   |last_old|new  |last_new
+------+--------+-----+--------
+(3,36)|(3,35)  |(3,1)|(2,65)  
+(1 row)
+

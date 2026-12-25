@@ -313,6 +313,15 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
         if pq.desc.produces().is_none() || pq.ops.iter().any(|o| matches!(o, Op::Write(_) | Op::Lock(_))) {
             shape(node, crate::admit::refusal::READS_PRODUCT);
         }
+        // a pull-form Material's fill, whose scan its reader goes on with after this row: the row is kept in a RowOf site of
+        // the scan's, as `inner_pos` does, for the scan reads its rows' addresses at its own position (a lock's newest
+        // version there moved the rows read next to another page)
+        if matches!(crate::pipes::spool_fill(gx, q), Ok((_, true))) {
+            out.push_in(inner_pos(px, node, m, q));
+            made.push_in(q);
+            kin.push_in(child(m) || kin_col(m) > 0);
+            continue;
+        }
         if sample_of(&pq.source, m) {
             fires::fire("epq.sample_ref"); // shapecheck fire signal (D3278 SAMPLE): a recheck substitutes a mark's row in a TABLESAMPLE scan
         }
