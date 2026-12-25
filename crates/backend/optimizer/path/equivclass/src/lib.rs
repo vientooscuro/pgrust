@@ -1429,6 +1429,13 @@ pub fn reconsider_outer_join_clauses(run: &mut PlannerRun<'_>) -> PgResult<()> {
 // clauseless: throw back constant-TRUE with the same required_relids.
 fn throw_back_dummy_clause(run: &mut PlannerRun<'_>, rinfo: RinfoId) -> PgResult<()> {
     let mcx = run.mcx;
+    // A clone may be applied above a commuted join that already null-extended OUTERVAR: it stays, to reject those rows.
+    if run.root.rinfo(rinfo).has_clone || run.root.rinfo(rinfo).is_clone {
+        let r = run.root.rinfo_mut(rinfo);
+        r.norm_selec = 2.0; // redundant: no selectivity of its own
+        r.outer_selec = 1.0;
+        return planner_seams::distribute_restrictinfo_to_rels::call(run, rinfo);
+    }
     let (is_pushed_down, has_clone, is_clone, required, incompatible, outer) = {
         let ri = run.root.rinfo(rinfo);
         (
