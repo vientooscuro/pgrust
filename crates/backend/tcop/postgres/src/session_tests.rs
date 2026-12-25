@@ -2058,6 +2058,8 @@ fn a_commit_of_a_failed_block_answers_rollback() {
 #[test]
 fn a_transaction_statement_reports_its_query_id() {
     install_generate_series_fixture();
+    // a thread's first session resets the settings
+    outcomes(&[]);
     let ids = |on: i32| {
         guc_tables::backing::set_compute_query_id(on);
         QUERY_IDS.with(|q| q.borrow_mut().clear());

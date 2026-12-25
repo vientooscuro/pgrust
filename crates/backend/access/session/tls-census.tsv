@@ -838,6 +838,7 @@ backend/tcop/postgres/src/session_tests.rs	PUBLICATIONS	non-session
 backend/tcop/postgres/src/session_tests.rs	SNAPSHOT_REFS	non-session
 backend/tcop/postgres/src/session_tests.rs	THREAD_UP	non-session
 backend/tcop/postgres/src/session_tests.rs	WIRE	non-session
+backend/tcop/postgres/src/session_tests.rs	QUERY_IDS	non-session
 backend/tcop/postgres/src/sim_net.rs	SENT_LOG	non-session
 backend/tcop/postgres/src/simple_query.rs	HOG_CTX	non-session
 backend/tcop/postgres/src/stack_mem.rs	RELEASED	non-session
