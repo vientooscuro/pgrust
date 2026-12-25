@@ -3,6 +3,7 @@
 
 use mcx::PgVec;
 use types_error::PgResult;
+use types_pathnodes::relids::RelidsKey;
 use types_pathnodes::{
     JoinlistNode, RelId, Relids, SpecialJoinInfo, JOIN_INNER, JOIN_LEFT, JOIN_RIGHT,
     RELOPT_JOINREL,
@@ -527,7 +528,7 @@ pub fn find_join_rel(
     relids: &Relids<'_>,
 ) -> Option<RelId> {
     if let Some(hash) = &root.join_rel_hash {
-        return hash.get(&join_rel_hash_key(root.mcx, relids)).copied();
+        return hash.get(types_pathnodes::relids::relids_canonical_words(relids)).copied();
     }
     root.join_rel_list.iter().copied().find(|&jr| relids_equal(&root.rel(jr).relids, relids))
 }
@@ -538,15 +539,9 @@ fn build_join_rel_hash<'mcx>(root: &mut types_pathnodes::PlannerInfo<'mcx>) {
     let mcx = root.mcx;
     let mut hash = mcx::PgFxHashMap::with_capacity_and_hasher_in(256, Default::default(), mcx);
     for &jr in root.join_rel_list.iter() {
-        hash.insert(join_rel_hash_key(mcx, &root.rel(jr).relids), jr);
+        hash.insert(RelidsKey::of(mcx, &root.rel(jr).relids), jr);
     }
     root.join_rel_hash = Some(hash);
-}
-
-fn join_rel_hash_key<'mcx>(mcx: mcx::Mcx<'mcx>, relids: &Relids<'_>) -> PgVec<'mcx, u64> {
-    let mut key: PgVec<'mcx, u64> = PgVec::new_in(mcx);
-    key.extend_from_slice(types_pathnodes::relids::relids_canonical_words(relids));
-    key
 }
 
 // add_join_rel (relnode.c): append to join_rel_list and the hash once the
@@ -560,7 +555,7 @@ pub(crate) fn add_join_rel<'mcx>(
     if root.join_rel_hash.is_none() && root.join_rel_list.len() > 32 {
         build_join_rel_hash(root);
     } else if root.join_rel_hash.is_some() {
-        let key = join_rel_hash_key(mcx, &root.rel(joinrel).relids);
+        let key = RelidsKey::of(mcx, &root.rel(joinrel).relids);
         root.join_rel_hash.as_mut().unwrap().insert(key, joinrel);
     }
 }
@@ -1031,6 +1026,7 @@ fn build_joinrel_tlist<'mcx>(
         mcx,
         &run.root.rel_reltarget(input_rel).exprs,
     );
+    run.root.rel_reltarget_mut(joinrel).exprs.reserve(exprs.len());
     for &id in exprs.iter() {
         let node = *run.root.expr_node(id);
         if let Some(phv) = node.as_place_holder_var() {

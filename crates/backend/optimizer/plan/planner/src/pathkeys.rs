@@ -13,6 +13,7 @@ pub use types_pathnodes::{
 };
 
 use crate::run::PlannerRun;
+use crate::short::{Clauses, Keys, Short, NO_KEY};
 
 pub fn get_sortgroupclause_expr<'mcx>(
     sortcl: &SortGroupClause,
@@ -837,8 +838,8 @@ pub fn find_mergeclauses_for_outer_pathkeys<'mcx>(
     run: &mut PlannerRun<'mcx>,
     pathkeys: &[PathKey],
     restrictinfos: &[types_pathnodes::RinfoId],
-) -> PgResult<PgVec<'mcx, types_pathnodes::RinfoId>> {
-    let mut mergeclauses: PgVec<'mcx, types_pathnodes::RinfoId> = PgVec::new_in(run.mcx);
+) -> PgResult<Clauses<'mcx>> {
+    let mut mergeclauses = Clauses::new(run.mcx, types_pathnodes::RinfoId(0));
     for &rid in restrictinfos {
         update_mergeclause_eclasses(run, rid)?;
     }
@@ -862,21 +863,21 @@ pub fn select_outer_pathkeys_for_merge<'mcx>(
     run: &mut PlannerRun<'mcx>,
     mergeclauses: &[types_pathnodes::RinfoId],
     joinrel: types_pathnodes::RelId,
-) -> PgResult<PgVec<'mcx, PathKey>> {
+) -> PgResult<Keys<'mcx>> {
     let mcx = run.mcx;
     let n_clauses = mergeclauses.len();
-    let mut pathkeys: PgVec<'mcx, PathKey> = PgVec::new_in(mcx);
+    let mut pathkeys = Keys::new(mcx, NO_KEY);
     if n_clauses == 0 {
         return Ok(pathkeys);
     }
 
-    let mut ecs: PgVec<'mcx, EcId> = PgVec::new_in(mcx);
-    let mut scores: PgVec<'mcx, i32> = PgVec::new_in(mcx);
+    // (the class, its score; -1 once its pathkey is out)
+    let mut ecs: Short<'mcx, (EcId, i32), 4> = Short::new(mcx, (EcId(0), 0));
     for &rid in mergeclauses {
         update_mergeclause_eclasses(run, rid)?;
         let (oec, _) = mergeclause_outer_inner_ecs(run, rid);
         let oeclass = oec.expect("mergeclause has an outer EC");
-        if ecs.contains(&oeclass) {
+        if ecs.iter().any(|e| e.0 == oeclass) {
             continue;
         }
         let mut score = 0;
@@ -889,8 +890,7 @@ pub fn select_outer_pathkeys_for_merge<'mcx>(
                 score += 1;
             }
         }
-        ecs.push(oeclass);
-        scores.push(score);
+        ecs.push((oeclass, score));
     }
 
     if !run.root.query_pathkeys.is_empty() {
@@ -899,7 +899,7 @@ pub fn select_outer_pathkeys_for_merge<'mcx>(
         let mut have_all = true;
         for qpk in query_pathkeys.iter() {
             let qec = qpk.pk_eclass.expect("canonical pathkey has an eclass");
-            if ecs.contains(&qec) {
+            if ecs.iter().any(|e| e.0 == qec) {
                 matches += 1;
             } else {
                 have_all = false;
@@ -907,33 +907,33 @@ pub fn select_outer_pathkeys_for_merge<'mcx>(
             }
         }
         if have_all {
-            pathkeys.extend(query_pathkeys.iter().copied());
+            pathkeys.extend_from(query_pathkeys);
             for qpk in query_pathkeys.iter() {
                 let qec = qpk.pk_eclass.unwrap();
-                if let Some(j) = ecs.iter().position(|&e| e == qec) {
-                    scores[j] = -1;
+                if let Some(e) = ecs.iter_mut().find(|e| e.0 == qec) {
+                    e.1 = -1;
                 }
             }
         } else if matches == n_clauses {
-            pathkeys.extend(query_pathkeys.iter().take(matches).copied());
+            pathkeys.extend_from(&query_pathkeys[..matches]);
             return Ok(pathkeys);
         }
     }
 
     loop {
         let mut best_j = 0usize;
-        let mut best_score = scores[0];
+        let mut best_score = ecs[0].1;
         for j in 1..ecs.len() {
-            if scores[j] > best_score {
+            if ecs[j].1 > best_score {
                 best_j = j;
-                best_score = scores[j];
+                best_score = ecs[j].1;
             }
         }
         if best_score < 0 {
             break;
         }
-        let ec = ecs[best_j];
-        scores[best_j] = -1;
+        let ec = ecs[best_j].0;
+        ecs[best_j].1 = -1;
         let opfamily = run.root.ec(ec).ec_opfamilies[0];
         let pathkey = make_canonical_pathkey(run, ec, opfamily, COMPARE_LT, false);
         debug_assert!(!pathkey_is_redundant(run, pathkey, &pathkeys));
@@ -946,8 +946,8 @@ pub fn make_inner_pathkeys_for_merge<'mcx>(
     run: &mut PlannerRun<'mcx>,
     mergeclauses: &[types_pathnodes::RinfoId],
     outer_pathkeys: &[PathKey],
-) -> PgResult<PgVec<'mcx, PathKey>> {
-    let mut pathkeys: PgVec<'mcx, PathKey> = PgVec::new_in(run.mcx);
+) -> PgResult<Keys<'mcx>> {
+    let mut pathkeys = Keys::new(run.mcx, NO_KEY);
     let mut lastoeclass: Option<EcId> = None;
     let mut opathkey: Option<PathKey> = None;
     let mut lop = outer_pathkeys.iter();
@@ -1023,19 +1023,19 @@ pub fn trim_mergeclauses_for_inner_pathkeys<'mcx>(
 
 // build_join_pathkeys (pathkeys.c); FULL/RIGHT/RIGHT_ANTI (NIL result) are
 // loud upstream of add_paths_to_joinrel.
-pub fn build_join_pathkeys<'mcx>(
-    run: &mut PlannerRun<'mcx>,
+pub fn build_join_pathkeys<'k>(
+    run: &mut PlannerRun<'_>,
     joinrel: types_pathnodes::RelId,
     jointype: u32,
-    outer_pathkeys: &[PathKey],
-) -> PgResult<PgVec<'mcx, PathKey>> {
+    outer_pathkeys: &'k [PathKey],
+) -> PgResult<&'k [PathKey]> {
     if matches!(
         jointype,
         types_pathnodes::JOIN_FULL | types_pathnodes::JOIN_RIGHT | types_pathnodes::JOIN_RIGHT_ANTI
     ) {
-        return Ok(PgVec::new_in(run.mcx));
+        return Ok(&[]);
     }
-    truncate_useless_pathkeys(run, joinrel, outer_pathkeys)
+    Ok(&outer_pathkeys[..useful_pathkeys(run, joinrel, outer_pathkeys)?])
 }
 
 pub fn truncate_useless_pathkeys<'mcx>(
@@ -1043,14 +1043,22 @@ pub fn truncate_useless_pathkeys<'mcx>(
     rel: types_pathnodes::RelId,
     pathkeys: &[PathKey],
 ) -> PgResult<PgVec<'mcx, PathKey>> {
+    let nuseful = useful_pathkeys(run, rel, pathkeys)?;
+    let mut out: PgVec<'mcx, PathKey> = PgVec::new_in(run.mcx);
+    out.extend(pathkeys.iter().take(nuseful).copied());
+    Ok(out)
+}
+
+/// How many of the leading `pathkeys` something above `rel` can use.
+fn useful_pathkeys(run: &mut PlannerRun<'_>, rel: types_pathnodes::RelId, pathkeys: &[PathKey]) -> PgResult<usize> {
+    if pathkeys.is_empty() {
+        return Ok(0);
+    }
     let mut nuseful = pathkeys_useful_for_merging(run, rel, pathkeys)?;
     nuseful = nuseful.max(pathkeys_useful_for_ordering(run, pathkeys));
     nuseful = nuseful.max(pathkeys_useful_for_grouping(run, pathkeys));
     nuseful = nuseful.max(pathkeys_useful_for_distinct(run, pathkeys));
-    nuseful = nuseful.max(pathkeys_useful_for_setop(run, pathkeys));
-    let mut out: PgVec<'mcx, PathKey> = PgVec::new_in(run.mcx);
-    out.extend(pathkeys.iter().take(nuseful).copied());
-    Ok(out)
+    Ok(nuseful.max(pathkeys_useful_for_setop(run, pathkeys)))
 }
 
 /// D4568 part 2 (`pgrust.pgrc_merge_skip_hash_group`, default on): whether a sorted pgrcolumnar path's `pathkeys`

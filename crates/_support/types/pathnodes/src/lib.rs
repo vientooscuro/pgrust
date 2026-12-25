@@ -29,6 +29,7 @@ extern crate alloc;
 
 pub mod optimizer_plan;
 pub mod relids;
+use relids::RelidsKey;
 pub mod run;
 #[cfg(test)]
 mod relids_differential_tests;
@@ -2092,7 +2093,7 @@ pub struct PlannerInfo<'mcx> {
     pub join_rel_list: PgVec<'mcx, RelId>,
     // C's join_rel_hash HTAB; keyed by the relids word slice, built lazily
     // by find_join_rel once join_rel_list outgrows the linear probe.
-    pub join_rel_hash: Option<mcx::PgFxHashMap<'mcx, mcx::PgVec<'mcx, u64>, RelId>>,
+    pub join_rel_hash: Option<mcx::PgFxHashMap<'mcx, crate::relids::RelidsKey<'mcx>, RelId>>,
     pub join_rel_level: PgVec<'mcx, PgVec<'mcx, RelId>>,
     pub join_cur_level: i32,
     pub init_plans: PgVec<'mcx, NodeId>,
@@ -2956,6 +2957,7 @@ mcx::forget_safe_nodrop!(
 mcx::forget_safe_struct!(
     DerivesHash<'_> { size, sizemask, members, grow_threshold, data },
     PathStore<'_> { mcx, segments, len, freed, whole_frees },
+    RelidsKey<'_> { words },
     PartitionBoundInfoData<'_> { strategy, ndatums, nindexes, null_index, default_index, indexes, datums, kind, interleaved_parts },
     JoinDomain<'_> { jd_relids },
     AppendRelInfo<'_> { parent_relid, child_relid, parent_reltype, child_reltype, translated_vars, num_child_cols, parent_colnos, parent_reloid },

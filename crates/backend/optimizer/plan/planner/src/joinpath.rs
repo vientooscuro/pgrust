@@ -29,24 +29,26 @@ use crate::pathnode::{
 pub use types_pathnodes::{is_outer_join, SemiAntiJoinFactors};
 use crate::pathkeys::get_cheapest_parallel_safe_total_inner;
 use crate::run::PlannerRun;
+use crate::short::{Keys, NO_KEY};
 
 mod ordered_probe;
 
 // PATH_PARAM_BY_PARENT (joinpath.c): paths parameterized by a parent rel
 // count as parameterized by any of its children during partitionwise joins.
+#[inline]
 pub(crate) fn path_param_by_parent(run: &PlannerRun<'_>, path: PathId, rel: RelId) -> bool {
-    crate::relnode::relids_overlap(
-        crate::pathnode::path_req_outer(run.root.path(path).base()),
-        &run.root.rel(rel).top_parent_relids,
-    )
+    run.root.path(path).base().param_info.as_ref()
+        .is_some_and(|ppi| crate::relnode::relids_overlap(&ppi.ppi_req_outer, &run.root.rel(rel).top_parent_relids))
 }
 
 // PATH_PARAM_BY_REL (joinpath.c).
+#[inline]
 fn path_param_by_rel(run: &PlannerRun<'_>, path: PathId, rel: RelId) -> bool {
-    crate::relnode::relids_overlap(
-        crate::pathnode::path_req_outer(run.root.path(path).base()),
-        &run.root.rel(rel).relids,
-    ) || path_param_by_parent(run, path, rel)
+    run.root.path(path).base().param_info.as_ref().is_some_and(|ppi| {
+        let rel = run.root.rel(rel);
+        crate::relnode::relids_overlap(&ppi.ppi_req_outer, &rel.relids)
+            || crate::relnode::relids_overlap(&ppi.ppi_req_outer, &rel.top_parent_relids)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -408,19 +410,10 @@ fn sort_inner_and_outer<'mcx>(
     let all_pathkeys = select_outer_pathkeys_for_merge(run, mergeclause_list, joinrel)?;
 
     for i in 0..all_pathkeys.len() {
-        let mut outerkeys: PgVec<'mcx, PathKey> = PgVec::new_in(run.mcx);
-        if i == 0 {
-            outerkeys.extend(all_pathkeys.iter().copied());
-        } else {
-            outerkeys.push(all_pathkeys[i]);
-            outerkeys.extend(
-                all_pathkeys
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != i)
-                    .map(|(_, &pk)| pk),
-            );
-        }
+        let mut outerkeys = Keys::new(run.mcx, NO_KEY);
+        outerkeys.push(all_pathkeys[i]);
+        outerkeys.extend_from(&all_pathkeys[..i]);
+        outerkeys.extend_from(&all_pathkeys[i + 1..]);
         let cur_mergeclauses =
             find_mergeclauses_for_outer_pathkeys(run, &outerkeys, mergeclause_list)?;
         debug_assert_eq!(cur_mergeclauses.len(), mergeclause_list.len());
@@ -490,8 +483,8 @@ fn generate_mergejoin_paths<'mcx>(
     ) {
         jointype = JOIN_INNER;
     }
-    let outer_pathkeys =
-        crate::relnode::pgvec_clone_shallow(mcx, &run.root.path(outerpath).base().pathkeys);
+    let mut outer_pathkeys = Keys::new(run.mcx, NO_KEY);
+    outer_pathkeys.extend_from(&run.root.path(outerpath).base().pathkeys);
     let mergeclauses =
         find_mergeclauses_for_outer_pathkeys(run, &outer_pathkeys, mergeclause_list)?;
     // FULL may try a clauseless merge join (its only legal plan for e.g.
@@ -720,10 +713,8 @@ fn match_unsorted_outer<'mcx>(
             outerpath = crate::pathnode::create_unique_path(run, outerrel, outerpath, sjinfo)?
                 .expect("unique-ify was proven possible");
         }
-        let outer_pathkeys = crate::relnode::pgvec_clone_shallow(
-            run.mcx,
-            &run.root.path(outerpath).base().pathkeys,
-        );
+        let mut outer_pathkeys = Keys::new(run.mcx, NO_KEY);
+        outer_pathkeys.extend_from(&run.root.path(outerpath).base().pathkeys);
         let merge_pathkeys = build_join_pathkeys(run, joinrel, jointype, &outer_pathkeys)?;
         if save_jointype == JOIN_UNIQUE_INNER {
             let ict = inner_cheapest_total.expect("checked above");
@@ -865,8 +856,8 @@ fn consider_parallel_nestloop<'mcx>(
 
     for k in 0..run.root.rel(outerrel).partial_pathlist.len() {
         let outerpath = run.root.rel(outerrel).partial_pathlist[k];
-        let outer_pathkeys =
-            crate::relnode::pgvec_clone_shallow(run.mcx, &run.root.path(outerpath).base().pathkeys);
+        let mut outer_pathkeys = Keys::new(run.mcx, NO_KEY);
+        outer_pathkeys.extend_from(&run.root.path(outerpath).base().pathkeys);
         let pathkeys = build_join_pathkeys(run, joinrel, jointype, &outer_pathkeys)?;
         for c in 0..run.root.rel(innerrel).cheapest_parameterized_paths.len() {
             let raw_inner = run.root.rel(innerrel).cheapest_parameterized_paths[c];
@@ -924,8 +915,8 @@ fn consider_parallel_mergejoin<'mcx>(
 ) -> PgResult<()> {
     for k in 0..run.root.rel(outerrel).partial_pathlist.len() {
         let outerpath = run.root.rel(outerrel).partial_pathlist[k];
-        let outer_pathkeys =
-            crate::relnode::pgvec_clone_shallow(run.mcx, &run.root.path(outerpath).base().pathkeys);
+        let mut outer_pathkeys = Keys::new(run.mcx, NO_KEY);
+        outer_pathkeys.extend_from(&run.root.path(outerpath).base().pathkeys);
         let merge_pathkeys = build_join_pathkeys(run, joinrel, jointype, &outer_pathkeys)?;
         generate_mergejoin_paths(
             run,

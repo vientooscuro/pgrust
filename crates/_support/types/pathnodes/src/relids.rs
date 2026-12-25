@@ -442,6 +442,27 @@ pub fn relids_canonical_words<'a>(a: &'a Relids<'_>) -> &'a [u64] {
     &w[..n]
 }
 
+/// A set as the key of `join_rel_hash`: its canonical words, asked by the words alone.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct RelidsKey<'mcx> {
+    pub(crate) words: PgVec<'mcx, u64>,
+}
+
+impl<'mcx> RelidsKey<'mcx> {
+    pub fn of(mcx: Mcx<'mcx>, a: &Relids<'_>) -> Self {
+        let words = relids_canonical_words(a);
+        let mut key = PgVec::with_capacity_in(words.len(), mcx);
+        key.extend_from_slice(words);
+        RelidsKey { words: key }
+    }
+}
+
+impl core::borrow::Borrow<[u64]> for RelidsKey<'_> {
+    fn borrow(&self) -> &[u64] {
+        &self.words
+    }
+}
+
 // bms_equal: membership equality, whatever word count or unset/all-zero
 // form either side carries.
 #[inline]
