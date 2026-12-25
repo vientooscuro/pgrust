@@ -157,7 +157,7 @@ pub fn trace_of<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRe
         (true, ..) => Err("it runs user code (a function, an operator, a cast or a type's own function)"),
         (_, true, _) => Err("it takes sequence numbers (nextval)"),
         (.., true) => Err("it calls a volatile function that leaves a trace"),
-        _ if (f.volatility == Volatility::Volatile || f.moves) && !first_row_whole(stmt, facts, arena) => Err("it calls a function that answers otherwise at a later fetch"),
+        _ if (f.volatility == Volatility::Volatile || f.moves) && first_row_whole(stmt, facts, arena).is_none() => Err("it calls a function that answers otherwise at a later fetch"),
         _ => Ok(Ahead {
             settings: match f.volatility {
                 _ if f.reads_any_setting => Settings::Any,
@@ -170,30 +170,41 @@ pub fn trace_of<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRe
     }
 }
 
+/// What PostgreSQL's first FETCH of a statement has done (`first_row_whole`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Whole {
+    /// What is left to evaluate at each row's own FETCH raises nothing, or does so for the row an ORDER BY puts there.
+    pub raises_in_place: bool,
+}
+
 /// PostgreSQL's first FETCH of `stmt` reads all its input: its root is a Sort, or an Agg with no sorted input, under a LIMIT
-/// and projections that call nothing whose answer moves.
-pub fn first_row_whole<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef) -> bool {
-    let mut at = stmt.planTree;
+/// and projections. What it evaluates as it hands each row on (the projections, the Agg's target list and HAVING, per group)
+/// calls nothing whose answer moves.
+pub fn first_row_whole<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef) -> Option<Whole> {
+    let (mut at, mut quiet) = (stmt.planTree, true);
     while let Some(n) = at {
-        if n.as_sort().is_some() || n.as_agg().is_some_and(|a| a.groupingSets.is_nil() && matches!(a.aggstrategy, crate::ops::shared::agg::AGG_PLAIN | crate::ops::shared::agg::AGG_HASHED)) {
-            return true;
+        if n.as_sort().is_some() {
+            return Some(Whole { raises_in_place: true });
         }
-        let Some(p) = n.as_plan() else { return false };
-        let still = |e| {
+        let p = n.as_plan()?;
+        for e in p.targetlist.iter().chain(p.qual.iter()) {
             let f = crate::rerun::of_expr(stmt, facts, arena, e);
-            f.volatility != Volatility::Volatile && !f.moves
-        };
-        if !p.targetlist.iter().chain(p.qual.iter()).all(still) {
-            return false;
+            if f.volatility == Volatility::Volatile || f.moves {
+                return None;
+            }
+            quiet &= f.raise_free;
+        }
+        if n.as_agg().is_some_and(|a| a.groupingSets.is_nil() && matches!(a.aggstrategy, crate::ops::shared::agg::AGG_PLAIN | crate::ops::shared::agg::AGG_HASHED)) {
+            return Some(Whole { raises_in_place: quiet });
         }
         at = match (n.as_result(), n.as_subquery_scan()) {
             (Some(r), _) if r.resconstantqual.is_none() => p.lefttree,
             (_, Some(s)) => s.subplan,
             _ if n.as_limit().is_some() => p.lefttree,
-            _ => return false,
+            _ => return None,
         };
     }
-    false
+    None
 }
 
 /// D3374: SubPlan `s` (`f`: rerun.rs `of_subplan`'s facts for it) may run where PostgreSQL skips it, unseen but for its

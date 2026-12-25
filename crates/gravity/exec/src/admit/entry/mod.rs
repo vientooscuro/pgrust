@@ -263,6 +263,8 @@ pub struct QueryDesc {
     ahead_of: Option<Box<types_error::PgError>>,
     /// What `ahead` runs before its reader asks may raise, at a row PostgreSQL's reader may never come to (`reached`).
     ahead_raises: bool,
+    /// `total_processed` at the last rewind: the rows before it are asked for again (`reached`).
+    rewound_at: u64,
     /// The refusal of the plan this cursor's stands in for (pquery `start_other_plan`): PostgreSQL's reads other rows before
     /// a FETCH returns, so an error of one is not known to be its answer (`replanned_error`).
     replan_of: Option<Box<types_error::PgError>>,
@@ -436,6 +438,7 @@ fn create_query_desc(
         ahead_how: None,
         ahead_of: None,
         ahead_raises: false,
+        rewound_at: 0,
         replan_of: None,
         ahead_run: None,
         ahead_set: None,
@@ -659,6 +662,23 @@ fn stops_between(pstmt: &'static PlannedStmt<'static>) -> bool {
     named_cursor(pstmt) || counted_start(pstmt)
 }
 
+impl QueryDesc {
+    /// The next start or execution of this desc decides afresh whether it reads ahead of its reader (`run_ahead`,
+    /// `read_ahead`: the trace, the isolation level), under the session as it is then.
+    fn forget_ahead(&mut self) {
+        (self.ahead, self.ahead_how, self.ahead_raises, self.ahead_of) = (false, None, false, None);
+        (self.ahead_run, self.ahead_set) = (None, None);
+    }
+
+    /// A retained desc's next execution (`rearm`) starts as a new desc's: what the last one read ahead, and under which
+    /// settings, isolation level and user, is not its own. A `rearm` without it does not build.
+    #[deny(dead_code)]
+    fn next_execution(&mut self) {
+        (self.fetched, self.parked, self.replan_of, self.rewound_at) = (i64::MIN, false, None, 0);
+        self.forget_ahead();
+    }
+}
+
 /// How a refused start is made again (`QueryDesc::ahead`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ahead {
@@ -729,7 +749,7 @@ fn replans(pstmt: &'static PlannedStmt<'static>) -> bool {
     let (ctx, arena) = (mcx::MemoryContext::new_bump("cursor replan"), gravity_program::Arena::new(1 << 16)); // alloc: Cold
     let facts = gravity_hosts::facts::RelcacheFacts::new(ctx.mcx());
     gravity_decompose::effects::found::trace_of(pstmt, &facts, arena.handle())
-        .is_ok_and(|a| !a.may_raise || gravity_decompose::effects::found::first_row_whole(pstmt, &facts, arena.handle()))
+        .is_ok_and(|a| !a.may_raise || gravity_decompose::effects::found::first_row_whole(pstmt, &facts, arena.handle()).is_some_and(|w| w.raises_in_place))
 }
 
 /// The most a statement served ahead of its reader may take past its grant from the pool all sessions share (or work_mem,
@@ -1057,7 +1077,7 @@ fn run_counted(h: QueryDescHandle, eflags: i32, direction: ScanDirection, count:
         scope.declined()
     };
     if declined {
-        with_desc(h, |qd| (qd.ahead, qd.ahead_how, qd.ahead_raises, qd.ahead_of) = (false, None, false, None));
+        with_desc(h, QueryDesc::forget_ahead);
         executor_start(h, eflags)?;
     }
     run_entry(h, direction, count, dest)
@@ -1377,7 +1397,7 @@ fn start_impl(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
                         Some(WholeScope::enter(qd.plannedstmt(), how))
                     });
                     match start_ours(h, eflags, &mut None) {
-                        Err(e) if crate::runner::refusal_of(&e).is_some() => with_desc(h, |qd| (qd.ahead, qd.ahead_how, qd.ahead_raises, qd.ahead_of) = (false, None, false, None)),
+                        Err(e) if crate::runner::refusal_of(&e).is_some() => with_desc(h, QueryDesc::forget_ahead),
                         again => {
                             *alternative = None;
                             r = again;
@@ -1957,7 +1977,7 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
                 // an error of a row read ahead: a reader of every row comes to it, one that stops may not (`reached`)
                 if qd.ahead_raises && count > 0 && crate::ops::setop::generation::holdable(&e) {
                     let Some(refusal) = qd.ahead_of.take() else { return Err(e) };
-                    let want = qd.total_processed.saturating_add(count);
+                    let want = (qd.total_processed - qd.rewound_at).saturating_add(count);
                     if !pl.kept() {
                         return Err(refusal);
                     }
@@ -2208,6 +2228,7 @@ fn executor_rewind(h: QueryDescHandle) -> PgResult<()> {
     }
     with_desc(h, |qd| {
         qd.shelf_ok = false; // S2: a rewound serve is never shelved
+        qd.rewound_at = qd.total_processed;
         run::rewind(qd)
     })
 }
@@ -2309,8 +2330,7 @@ fn rearm(qd: &mut QueryDesc, snapshot: Option<Snapshot>, params: ParamListHandle
     prologue(pstmt, &qd.serve.as_ref().expect("retained").a, None)?;
     qd.snapshot = snapmgr::RegisterSnapshot(snapshot.as_ref())?;
     qd.params = params;
-    qd.fetched = i64::MIN;
-    qd.parked = false;
+    qd.next_execution();
     qd.serve.as_mut().expect("retained").rearm();
     qd.serve.as_mut().expect("retained").named_cursor = named_cursor(pstmt);
     // B2-31 / D2890: the portal a rearm starts already holds this desc (PortalStartParked), where a fresh start finds
@@ -2581,6 +2601,22 @@ mod ahead_tests {
         let pull = crate::runner::refusal_of(&pull).unwrap();
         assert!(ways(pull, true) == [Ahead::Union] && ways(pull, false) == [Ahead::Union, Ahead::Whole]);
         assert!(ways(super::WHOLE_READ, true).is_empty() && ways(super::WHOLE_READ, false) == [Ahead::Whole]);
+    }
+
+    /// A named statement's bounded Execute read ahead; its next Bind takes the retained desc (scripts/cursor-rearm.py).
+    #[test]
+    fn a_retained_descs_next_execution_reads_nothing_ahead() {
+        let p: &'static PlannedStmt<'static> = Box::leak(Box::default());
+        let h = super::create_query_desc(p, "", None, None, types_dest::CommandDest::None, types_portal::ParamListHandle::NULL, super::QueryEnvHandle::NULL, 0).unwrap();
+        super::with_desc(h, |qd| {
+            (qd.ahead, qd.ahead_how, qd.ahead_raises, qd.ahead_of) = (true, Some(Ahead::Union), true, Some(crate::runner::counted_pull_error()));
+            qd.ahead_run = Some(gravity_driver::mem::ahead::Run::new(1));
+            (qd.replan_of, qd.rewound_at) = (Some(crate::runner::counted_pull_error()), 7);
+            qd.next_execution();
+            assert!(!qd.ahead && qd.ahead_how.is_none() && !qd.ahead_raises && qd.ahead_of.is_none());
+            assert!(qd.ahead_run.is_none() && qd.ahead_set.is_none() && qd.replan_of.is_none() && qd.rewound_at == 0);
+        });
+        super::remove(h);
     }
 
     #[test]
