@@ -1,0 +1,344 @@
+Parsed test spec with 4 sessions
+
+starting permutation: ob oi wi rseq ri oi os oc rseq ri
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wi: INSERT INTO markvis SELECT g, 0, repeat('x', 200) FROM generate_series(201, 400) g;
+step rseq: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  400|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step os: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step oc: COMMIT;
+step rseq: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  400|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+
+starting permutation: ob oi wi rindex ri oi oc rindex ri
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wi: INSERT INTO markvis SELECT g, 0, repeat('x', 200) FROM generate_series(201, 400) g;
+step rindex: SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT count(pad), sum(v) FROM markvis WHERE id > 0; RESET ALL;
+count|sum
+-----+---
+  400|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step oc: COMMIT;
+step rindex: SET enable_seqscan = off; SET enable_bitmapscan = off; SELECT count(pad), sum(v) FROM markvis WHERE id > 0; RESET ALL;
+count|sum
+-----+---
+  400|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+
+starting permutation: ob oi wi rbitmap ri oi oc rbitmap ri
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wi: INSERT INTO markvis SELECT g, 0, repeat('x', 200) FROM generate_series(201, 400) g;
+step rbitmap: SET enable_seqscan = off; SET enable_indexscan = off; SELECT count(pad), sum(v) FROM markvis WHERE id > 0; RESET ALL;
+count|sum
+-----+---
+  400|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step oc: COMMIT;
+step rbitmap: SET enable_seqscan = off; SET enable_indexscan = off; SELECT count(pad), sum(v) FROM markvis WHERE id > 0; RESET ALL;
+count|sum
+-----+---
+  400|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+
+starting permutation: ob oi wi rsample rpoint ri oi oc rsample rpoint ri
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wi: INSERT INTO markvis SELECT g, 0, repeat('x', 200) FROM generate_series(201, 400) g;
+step rsample: SELECT count(pad), sum(v) FROM markvis TABLESAMPLE system (100);
+count|sum
+-----+---
+  400|  0
+(1 row)
+
+step rpoint: SELECT length(pad) FROM markvis WHERE id = 230;
+length
+------
+   200
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step oc: COMMIT;
+step rsample: SELECT count(pad), sum(v) FROM markvis TABLESAMPLE system (100);
+count|sum
+-----+---
+  400|  0
+(1 row)
+
+step rpoint: SELECT length(pad) FROM markvis WHERE id = 230;
+length
+------
+   200
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+
+starting permutation: rseq ri ob oi wd rseq ri oi os oc rseq ri
+step rseq: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wd: DELETE FROM markvis WHERE id % 4 = 0;
+step rseq: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  150|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  150|199
+(1 row)
+
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step os: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step oc: COMMIT;
+step rseq: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  150|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  150|199
+(1 row)
+
+
+starting permutation: rseq ri ob oi wu rseq ri oi os oc rseq ri
+step rseq: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step wu: UPDATE markvis SET v = 1 WHERE id % 4 = 1;
+step rseq: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  200| 50
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+step os: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step oc: COMMIT;
+step rseq: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  200| 50
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  200|200
+(1 row)
+
+
+starting permutation: wi rseq ri ob oi wd wu ri oi oc ri
+step wi: INSERT INTO markvis SELECT g, 0, repeat('x', 200) FROM generate_series(201, 400) g;
+step rseq: SELECT count(pad), sum(v) FROM markvis;
+count|sum
+-----+---
+  400|  0
+(1 row)
+
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+step ob: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+step wd: DELETE FROM markvis WHERE id % 4 = 0;
+step wu: UPDATE markvis SET v = 1 WHERE id % 4 = 1;
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  300|399
+(1 row)
+
+step oi: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  400|400
+(1 row)
+
+step oc: COMMIT;
+step ri: SELECT count(id), max(id) FROM markvis WHERE id > 0;
+count|max
+-----+---
+  300|399
+(1 row)
+
