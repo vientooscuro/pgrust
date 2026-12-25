@@ -14,9 +14,10 @@ use ::types_core::{
     XLogRecPtr, BLCKSZ,
 };
 use ::types_error::PgResult;
-use ::types_rel::RelationData;
+use ::types_rel::{RelationData, RELKIND_TOASTVALUE};
 use ::types_snapshot::HTSV_Result;
-use ::types_storage::bufpage::{ItemIdData, MaxHeapTuplesPerPage, PageMut, PageRef};
+use ::types_storage::bufpage::{ItemIdData, MaxHeapTuplesPerPage, PageMut, PageRef, PRUNE_ALL_LIVE};
+use ::types_storage::lock::RowShareLock;
 use ::types_tuple::{
     FirstOffsetNumber, HeapTupleData, HeapTupleHeaderData, ItemPointerData,
     ItemPointerGetBlockNumber, ItemPointerGetOffsetNumber,
@@ -28,6 +29,7 @@ use ::heapam::freeze::{
 };
 use ::heapam::{HeapTupleHeaderAdvanceConflictHorizon, HeapTupleHeaderGetUpdateXid};
 use ::heapam_visibility::HeapTupleSatisfiesVacuumHorizon;
+use ::visibilitymap::VmBuffer;
 
 const HEAP_DEFAULT_FILLFACTOR: i32 = 100;
 
@@ -70,6 +72,8 @@ pub struct PruneFreezeResult {
     pub vm_conflict_horizon: TransactionId,
     pub hastup: bool,
     pub lpdead_items: i32,
+    /// On access: this visit set the page's bit in the map.
+    pub newly_all_visible: bool,
     pub deadoffsets: [OffsetNumber; MaxHeapTuplesPerPage],
 }
 
@@ -86,6 +90,7 @@ impl Default for PruneFreezeResult {
             vm_conflict_horizon: InvalidTransactionId,
             hastup: false,
             lpdead_items: 0,
+            newly_all_visible: false,
             deadoffsets: [0; MaxHeapTuplesPerPage],
         }
     }
@@ -129,10 +134,18 @@ struct PruneState<'a> {
     all_visible: bool,
     all_frozen: bool,
     visibility_cutoff_xid: TransactionId,
+
+    // every row kept is live, and the newest of their xmins, hinted or not
+    all_live: bool,
+    newest_live_xid: TransactionId,
 }
 
-/// `heap_page_prune_opt`: opportunistic prune; caller holds a pin and no lock.
-pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer) -> PgResult<()> {
+/// `heap_page_prune_opt`: opportunistic prune; caller holds a pin and no lock. `query`: the read is
+/// a query's own, not a catalog lookup's or an index build's. When its transaction has no lock on the table that a
+/// writer or a row locker takes, a page found all visible is marked so: PG19 asks the plan, which no scan here carries,
+/// and one about to be changed again is not worth the record. A page of live rows left unmarked keeps a hint,
+/// where PG19 drops it and leaves the page to vacuum.
+pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer, query: bool) -> PgResult<()> {
     if transam_xlog_seams::recovery_in_progress::call() {
         return Ok(());
     }
@@ -143,9 +156,13 @@ pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer) -> PgResult<(
     if !TransactionIdIsValid(prune_xid) {
         return Ok(());
     }
+    let only_mark = prune_xid == PRUNE_ALL_LIVE;
+    if only_mark && !query {
+        return Ok(());
+    }
 
     let vistest = procarray_seams::global_vis_test_for::call(rel);
-    if !procarray_seams::global_vis_test_is_removable_xid::call(vistest, prune_xid)? {
+    if !only_mark && !procarray_seams::global_vis_test_is_removable_xid::call(vistest, prune_xid)? {
         return Ok(());
     }
 
@@ -154,10 +171,20 @@ pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer) -> PgResult<(
         .max(BLCKSZ / 10);
 
     if page.is_full() || page.heap_free_space() < minfree {
+        // the map's page is pinned before the heap page's lock is asked for: it may have to be read
+        let mut vmbuf = VmBuffer::default();
+        let mark = query && !lmgr::CheckRelationLockedByMe(rel, RowShareLock, true);
+        if only_mark && (!mark || mark_needs_image(rel, buffer)) {
+            return Ok(());
+        }
+        if mark {
+            visibilitymap::visibilitymap_pin(rel, bufmgr_seams::buffer_get_block_number::call(buffer), &mut vmbuf)?;
+        }
         if !bufmgr_seams::conditional_lock_buffer_for_cleanup::call(buffer)? {
             return Ok(());
         }
 
+        let mut freespace = None;
         if page.is_full() || page.heap_free_space() < minfree {
             let mut presult = PruneFreezeResult::default();
             let mut dummy_off_loc = InvalidOffsetNumber;
@@ -172,6 +199,7 @@ pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer) -> PgResult<(
                 &mut dummy_off_loc,
                 None,
                 None,
+                mark.then_some(&vmbuf),
             )?;
 
             if presult.ndeleted > presult.nnewlpdead && rel.pgstat_enabled.get() {
@@ -181,9 +209,17 @@ pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer) -> PgResult<(
                     presult.ndeleted - presult.nnewlpdead,
                 );
             }
+            if presult.newly_all_visible {
+                freespace = Some(page.heap_free_space());
+            }
         }
 
         bufmgr_seams::lock_buffer::call(buffer, bufmgr_seams::BUFFER_LOCK_UNLOCK)?;
+        // vacuum may skip the page from now on, and its free space with it
+        if let Some(space) = freespace {
+            let blk = bufmgr_seams::buffer_get_block_number::call(buffer);
+            freespace_seams::record_page_with_free_space::call(rel, blk, space)?;
+        }
     }
     Ok(())
 }
@@ -202,7 +238,10 @@ pub fn heap_page_prune_and_freeze(
     off_loc: &mut OffsetNumber,
     mut new_relfrozen_xid: Option<&mut TransactionId>,
     mut new_relmin_mxid: Option<&mut MultiXactId>,
+    // on access, by a statement that only reads: the map's page, pinned, to mark the page in
+    vmbuf: Option<&VmBuffer>,
 ) -> PgResult<()> {
+    debug_assert!(vmbuf.is_none() || options & HEAP_PAGE_PRUNE_FREEZE == 0);
     let page_ptr = bufmgr_seams::buffer_get_page::call(buffer);
     // SAFETY: caller holds a pin + the buffer cleanup lock for the whole call.
     let page = unsafe { PageRef::from_raw(page_ptr) };
@@ -261,9 +300,11 @@ pub fn heap_page_prune_and_freeze(
         // With FREEZE, all_visible/all_frozen start true and are cleared by
         // any tuple that precludes them; without it they start false so the
         // tracking body stays dead.
-        all_visible: freeze,
+        all_visible: freeze || vmbuf.is_some(),
         all_frozen: freeze,
         visibility_cutoff_xid: InvalidTransactionId,
+        all_live: true,
+        newest_live_xid: InvalidTransactionId,
     };
     debug_assert!(!freeze || cutoffs.is_some());
 
@@ -396,6 +437,28 @@ pub fn heap_page_prune_and_freeze(
     *off_loc = InvalidOffsetNumber;
 
     let do_prune = prstate.nredirected > 0 || prstate.ndead > 0 || prstate.nunused > 0;
+    // PG19 heap_page_will_set_vm. `visibility_cutoff_xid` is the newest live row's: a snapshot may still not see it.
+    let newest = prstate.visibility_cutoff_xid;
+    let markable = vmbuf.is_some()
+        && prstate.all_visible
+        && prstate.lpdead_items == 0
+        && (!TransactionIdIsNormal(newest) || procarray_seams::global_vis_test_is_removable_xid::call(vistest, newest)?);
+    let set_vm = markable && (do_prune || !mark_needs_image(relation, buffer));
+    // Every row is live and the page is not marked: a later read may. One that tried and found the newest inserter still
+    // running to some snapshot, or its commit not flushed, waits for that xid (vacuum's too); else only a read that marks
+    // has work here, and the page is not written again for it. No read marks a catalog or a TOAST table.
+    let left_unmarked = if freeze { !prstate.all_visible } else { !set_vm && reason == PruneReason::PruneOnAccess };
+    if left_unmarked
+        && prstate.all_live
+        && prstate.lpdead_items == 0
+        && !page.is_all_visible()
+        && relation.rd_rel.relkind != RELKIND_TOASTVALUE
+        && !catalog_seams::is_catalog_relation::call(relation)
+    {
+        debug_assert!(!TransactionIdIsValid(prstate.new_prune_xid));
+        let waits = freeze || (vmbuf.is_some() && !markable);
+        prstate.new_prune_xid = if waits { prstate.newest_live_xid } else { PRUNE_ALL_LIVE };
+    }
     let do_hint = page.prune_xid() != prstate.new_prune_xid || page.is_full();
 
     let mut do_freeze = false;
@@ -435,7 +498,19 @@ pub fn heap_page_prune_and_freeze(
     CritSection::run(|| {
         prune_apply(
             relation, buffer, page_ptr, &mut prstate, reason, do_prune, do_hint, do_freeze,
-        )
+        )?;
+        let Some(vmbuf) = vmbuf.filter(|_| set_vm) else { return Ok(()) };
+        // SAFETY: cleanup lock held by the caller.
+        let mut pm = unsafe { PageMut::from_raw(page_ptr) };
+        // with hint bits logged the map's record moves this page's LSN too, so the buffer must be dirty
+        if !pm.as_ref().is_all_visible() || xlog_hint_bit_is_needed() {
+            pm.set_all_visible();
+            bufmgr_seams::mark_buffer_dirty::call(buffer)?;
+        }
+        let (cutoff, visible) = (prstate.visibility_cutoff_xid, visibilitymap::VISIBILITYMAP_ALL_VISIBLE);
+        let old = visibilitymap::visibilitymap_set(relation, blockno, buffer, 0, vmbuf, cutoff, visible)?;
+        presult.newly_all_visible = old & visible == 0;
+        Ok(())
     })?;
 
     presult.ndeleted = prstate.ndeleted;
@@ -465,6 +540,15 @@ pub fn heap_page_prune_and_freeze(
         }
     }
     Ok(())
+}
+
+/// Whether marking the page, nothing else of it changing, would bring a full image of it into the WAL: PG19 does not mark
+/// then. Asked before the page is locked too, where a stale answer only puts the mark off.
+fn mark_needs_image(rel: &RelationData<'_>, buffer: Buffer) -> bool {
+    relation_needs_wal(rel)
+        && xlog_hint_bit_is_needed()
+        && bufmgr_seams::buffer_is_dirty::call(buffer)
+        && xloginsert_seams::xlog_check_buffer_needs_backup::call(buffer)
 }
 
 // XLogHintBitIsNeeded() (xlog.h); uninstalled slots read as boot defaults.
@@ -830,15 +914,18 @@ fn heap_prune_record_unchanged_lp_normal(
     match htsv_get_valid_status(prstate.htsv[offnum as usize])? {
         HTSV_Result::HEAPTUPLE_LIVE => {
             prstate.live_tuples += 1;
+            let xmin = htup.xmin();
+            if TransactionIdIsNormal(xmin) && TransactionIdFollows(xmin, prstate.newest_live_xid) {
+                prstate.newest_live_xid = xmin;
+            }
             if prstate.all_visible {
                 // As with hint bits, PD_ALL_VISIBLE must not be set off an
                 // async-committed inserter; require the hinted bit.
                 if !htup.xmin_committed() {
                     prstate.all_visible = false;
                 } else {
-                    let xmin = htup.xmin();
-                    let cutoffs = prstate.cutoffs.expect("all_visible only tracked with FREEZE");
-                    if !TransactionIdPrecedes(xmin, cutoffs.OldestXmin) {
+                    // on access the newest one is tested once the page is read
+                    if prstate.cutoffs.is_some_and(|c| !TransactionIdPrecedes(xmin, c.OldestXmin)) {
                         prstate.all_visible = false;
                     } else if TransactionIdFollows(xmin, prstate.visibility_cutoff_xid)
                         && TransactionIdIsNormal(xmin)
@@ -850,17 +937,19 @@ fn heap_prune_record_unchanged_lp_normal(
         }
         HTSV_Result::HEAPTUPLE_RECENTLY_DEAD => {
             prstate.recently_dead_tuples += 1;
-            prstate.all_visible = false;
+            (prstate.all_visible, prstate.all_live) = (false, false);
             let xid = HeapTupleHeaderGetUpdateXid(htup)?;
             heap_prune_record_prunable(prstate, xid);
         }
         HTSV_Result::HEAPTUPLE_INSERT_IN_PROGRESS => {
             // Not counted live (acquire_sample_rows parity).
-            prstate.all_visible = false;
+            (prstate.all_visible, prstate.all_live) = (false, false);
+            // Nothing to prune, but the next look may find the page all visible.
+            heap_prune_record_prunable(prstate, htup.xmin());
         }
         HTSV_Result::HEAPTUPLE_DELETE_IN_PROGRESS => {
             prstate.live_tuples += 1;
-            prstate.all_visible = false;
+            (prstate.all_visible, prstate.all_live) = (false, false);
             let xid = HeapTupleHeaderGetUpdateXid(htup)?;
             heap_prune_record_prunable(prstate, xid);
         }

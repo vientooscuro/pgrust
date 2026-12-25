@@ -1808,6 +1808,7 @@ fn lazy_scan_prune(
         &mut off_loc,
         Some(&mut new_relfrozen_xid),
         Some(&mut new_relmin_mxid),
+        None,
     );
     folds.err.offnum.set(off_loc);
     pruned?;

@@ -222,6 +222,9 @@ impl BitmapSource {
         let (mcx, smcx) = (self.scratch.mcx(), self.scratch.bind_mcx());
         self.scan = Some(indexam::index_beginscan_bitmap(smcx, index, snapshot.clone(), self.recipe.nkeys as i32)?);
         self.hscan = Some(tableam::table_beginscan_bm(smcx, heap, Some(snapshot.clone()))?);
+        if let Some(h) = self.hscan.as_mut() {
+            tableam::table_scan_for_query(h);
+        }
         self.pages = heap_am(heap);
         if let (false, Some(h)) = (self.pages, self.hscan.as_mut()) {
             let mut needed = vec![false; heap.rd_att.natts as usize]; // alloc: Node

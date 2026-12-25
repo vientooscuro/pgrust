@@ -179,7 +179,8 @@ impl TidSource {
             Some(s) => tableam::table_rescan_tidrange(mcx, s, &lo, &hi)?,
             None => {
                 let heap = self.heap.as_ref().ok_or_else(|| crate::pg_err("gravity: seek on an unbound tid source"))?;
-                self.scan = Some(tableam::table_beginscan_tidrange(mcx, heap, self.snapshot.clone(), &lo, &hi)?);
+                let scan = self.scan.insert(tableam::table_beginscan_tidrange(mcx, heap, self.snapshot.clone(), &lo, &hi)?);
+                tableam::table_scan_for_query(scan);
             }
         }
         Ok(true)

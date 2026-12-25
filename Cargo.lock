@@ -17382,6 +17382,7 @@ dependencies = [
  "init_small",
  "ipc_seams",
  "latch_seams",
+ "lmgr",
  "lmgr_proc",
  "lock_seams",
  "lwlock",

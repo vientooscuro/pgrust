@@ -476,6 +476,12 @@ test: insert-batch-order
 test: fk-check-probe
 test: write-left-join-recheck
 test: merge-inherit-rls
+# A read marks a full page all visible (heap_page_prune_opt): old snapshots, open and aborted writers, SSI
+test: markvis-snapshot
+test: markvis-dml
+test: markvis-abort
+test: markvis-ssi
+test: markvis-fetches
 test: lateral-copy-recheck
 test: lockrows-concurrent-delete
 test: lockrows-claim-hash

@@ -327,7 +327,7 @@ fn install_xact_periphery_seams() {
     predicate_seams::check_for_serializable_conflict_out_needed::set(|_r, _s| Ok(false));
     predicate_seams::predicate_lock_relation::set(|_r, _s| Ok(()));
     predicate_seams::predicate_lock_tid::set(|_r, _t, _s, _x| Ok(()));
-    pruneheap_seams::heap_page_prune_opt::set(|_r, _b| Ok(()));
+    pruneheap_seams::heap_page_prune_opt::set(|_r, _b, _| Ok(()));
     freespace_seams::get_page_with_free_space::set(|_rel, _need| Ok(InvalidBlockNumber));
     freespace_seams::record_and_get_page_with_free_space::set(|_rel, _old, _avail, _need| {
         Ok(InvalidBlockNumber)

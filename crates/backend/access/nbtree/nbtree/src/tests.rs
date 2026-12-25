@@ -309,7 +309,7 @@ fn install() -> std::sync::MutexGuard<'static, ()> {
             }
             Ok(())
         });
-        pruneheap_seams::heap_page_prune_opt::set(|_rel, _buf| Ok(()));
+        pruneheap_seams::heap_page_prune_opt::set(|_rel, _buf, _| Ok(()));
         bufmgr_seams::relation_smgr_locator::set(|rel| ::types_storage::RelFileLocatorBackend {
             locator: ::types_storage::RelFileLocator {
                 spcOid: 0,

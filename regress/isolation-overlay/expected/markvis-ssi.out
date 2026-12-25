@@ -1,0 +1,185 @@
+Parsed test spec with 4 sessions
+
+starting permutation: rs r1 r2 d1 d2 c1 c2 ra
+step rs: SELECT count(pad), sum(v) FROM markssi;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step r1: SELECT count(id) FROM markssi WHERE id BETWEEN 1 AND 100;
+count
+-----
+  100
+(1 row)
+
+step r2: SELECT count(id) FROM markssi WHERE id BETWEEN 101 AND 2000;
+count
+-----
+  100
+(1 row)
+
+step d1: DELETE FROM markssi WHERE id = 150;
+step d2: DELETE FROM markssi WHERE id = 50;
+step c1: COMMIT;
+step c2: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step ra: SELECT count(*), max(id) FROM markssi;
+count|max
+-----+---
+  199|200
+(1 row)
+
+
+starting permutation: rs r1 r2 i1 d2 c1 c2 ra
+step rs: SELECT count(pad), sum(v) FROM markssi;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step r1: SELECT count(id) FROM markssi WHERE id BETWEEN 1 AND 100;
+count
+-----
+  100
+(1 row)
+
+step r2: SELECT count(id) FROM markssi WHERE id BETWEEN 101 AND 2000;
+count
+-----
+  100
+(1 row)
+
+step i1: INSERT INTO markssi VALUES (1001, 1, 'one');
+step d2: DELETE FROM markssi WHERE id = 50;
+step c1: COMMIT;
+step c2: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step ra: SELECT count(*), max(id) FROM markssi;
+count| max
+-----+----
+  201|1001
+(1 row)
+
+
+starting permutation: rs r1 r2 d2 d1 c2 c1 ra
+step rs: SELECT count(pad), sum(v) FROM markssi;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step r1: SELECT count(id) FROM markssi WHERE id BETWEEN 1 AND 100;
+count
+-----
+  100
+(1 row)
+
+step r2: SELECT count(id) FROM markssi WHERE id BETWEEN 101 AND 2000;
+count
+-----
+  100
+(1 row)
+
+step d2: DELETE FROM markssi WHERE id = 50;
+step d1: DELETE FROM markssi WHERE id = 150;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step ra: SELECT count(*), max(id) FROM markssi;
+count|max
+-----+---
+  199|200
+(1 row)
+
+
+starting permutation: rs r1 d1 r2 d2 c1 c2 ra
+step rs: SELECT count(pad), sum(v) FROM markssi;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step r1: SELECT count(id) FROM markssi WHERE id BETWEEN 1 AND 100;
+count
+-----
+  100
+(1 row)
+
+step d1: DELETE FROM markssi WHERE id = 150;
+step r2: SELECT count(id) FROM markssi WHERE id BETWEEN 101 AND 2000;
+count
+-----
+  100
+(1 row)
+
+step d2: DELETE FROM markssi WHERE id = 50;
+step c1: COMMIT;
+step c2: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step ra: SELECT count(*), max(id) FROM markssi;
+count|max
+-----+---
+  199|200
+(1 row)
+
+
+starting permutation: r1 r2 rs d1 d2 c1 c2 ra
+step r1: SELECT count(id) FROM markssi WHERE id BETWEEN 1 AND 100;
+count
+-----
+  100
+(1 row)
+
+step r2: SELECT count(id) FROM markssi WHERE id BETWEEN 101 AND 2000;
+count
+-----
+  100
+(1 row)
+
+step rs: SELECT count(pad), sum(v) FROM markssi;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step d1: DELETE FROM markssi WHERE id = 150;
+step d2: DELETE FROM markssi WHERE id = 50;
+step c1: COMMIT;
+step c2: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step ra: SELECT count(*), max(id) FROM markssi;
+count|max
+-----+---
+  199|200
+(1 row)
+
+
+starting permutation: rs r1 r2 d1 c1 c2 ra
+step rs: SELECT count(pad), sum(v) FROM markssi;
+count|sum
+-----+---
+  200|  0
+(1 row)
+
+step r1: SELECT count(id) FROM markssi WHERE id BETWEEN 1 AND 100;
+count
+-----
+  100
+(1 row)
+
+step r2: SELECT count(id) FROM markssi WHERE id BETWEEN 101 AND 2000;
+count
+-----
+  100
+(1 row)
+
+step d1: DELETE FROM markssi WHERE id = 150;
+step c1: COMMIT;
+step c2: COMMIT;
+step ra: SELECT count(*), max(id) FROM markssi;
+count|max
+-----+---
+  199|200
+(1 row)
+

@@ -88,6 +88,13 @@ impl Shape<'_> {
     }
 }
 
+/// A heap scan of the statement's own under the active snapshot.
+pub(super) fn begin_query_scan<'m>(mcx: Mcx<'m>, heap: &Relation<'m>) -> PgResult<tableam::TableScanDesc<'m>> {
+    let mut scan = tableam::table_beginscan(mcx, heap, Some(snapmgr::GetActiveSnapshot()), 0, PgVec::new_in(mcx))?;
+    tableam::table_scan_for_query(&mut scan);
+    Ok(scan)
+}
+
 pub(super) struct Scan<'m> {
     mcx: Mcx<'m>,
     desc: Option<tableam::TableScanDesc<'m>>,
@@ -105,7 +112,7 @@ impl<'m> Scan<'m> {
     // For joins, the plan-wide gate walk covers this expression as well.
     pub(super) fn begin_checked(mcx: Mcx<'m>, heap: &Relation<'m>, attno: i16, key: i32) -> PgResult<PgBox<'m, Self>> {
         let mut scan = Self::pending(mcx, heap, attno, key)?;
-        scan.desc = Some(tableam::table_beginscan(mcx, heap, Some(snapmgr::GetActiveSnapshot()), 0, PgVec::new_in(mcx))?);
+        scan.desc = Some(begin_query_scan(mcx, heap)?);
         Ok(scan)
     }
 
@@ -122,7 +129,7 @@ impl<'m> Scan<'m> {
             exectuples::exec_clear_tuple(&mut self.slot, self.mcx);
             tableam::table_rescan(self.mcx, desc, None)?;
         } else {
-            self.desc = Some(tableam::table_beginscan(self.mcx, heap, Some(snapmgr::GetActiveSnapshot()), 0, PgVec::new_in(self.mcx))?);
+            self.desc = Some(begin_query_scan(self.mcx, heap)?);
         }
         Ok(self.next()?.is_some())
     }

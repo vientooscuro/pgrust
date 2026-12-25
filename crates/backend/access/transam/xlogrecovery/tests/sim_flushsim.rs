@@ -561,7 +561,7 @@ fn install_stub_seams() {
     predicate_seams::predicate_lock_page_combine::set(|_rel, _o, _n| Ok(()));
     predicate_seams::check_for_serializable_conflict_out_needed::set(|_r, _s| Ok(false));
     predicate_seams::register_predicate_locking_xid::set(|_| Ok(()));
-    pruneheap_seams::heap_page_prune_opt::set(|_r, _b| Ok(()));
+    pruneheap_seams::heap_page_prune_opt::set(|_r, _b, _| Ok(()));
     freespace_seams::get_page_with_free_space::set(|_rel, _need| {
         Ok(types_core::InvalidBlockNumber)
     });

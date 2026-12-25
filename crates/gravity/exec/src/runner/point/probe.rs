@@ -295,7 +295,8 @@ impl<'m> Scan<'m> {
             sk.sk_argument = value;
             keys.push(sk);
         }
-        let scan = indexam::index_beginscan(mcx, heap, index, snap, n as i32, 0)?;
+        let mut scan = indexam::index_beginscan(mcx, heap, index, snap, n as i32, 0)?;
+        indexam::index_scan_for_query(&mut scan);
         let slot = tableam::table_slot_create(mcx, heap)?;
         Ok(Scan { scan, slot, keys })
     }
@@ -312,7 +313,8 @@ impl<'m> Scan<'m> {
         keys.try_reserve_exact(1).map_err(|_| mcx.oom(core::mem::size_of::<ScanKeyData>()))?;
         keys.push(sk);
         let slot = tableam::table_slot_create(mcx, heap)?;
-        let scan = indexam::index_beginscan(mcx, heap, index, snapmgr::GetActiveSnapshot(), 1, 0)?;
+        let mut scan = indexam::index_beginscan(mcx, heap, index, snapmgr::GetActiveSnapshot(), 1, 0)?;
+        indexam::index_scan_for_query(&mut scan);
         Ok(Self { scan, slot, keys })
     }
 
@@ -369,6 +371,7 @@ impl<'m> Scan<'m> {
     /// pkeep.rs; a statement's keys are its constants, `&[]`). `rescan` follows.
     pub(super) fn rearm(&mut self, heap: &Relation<'m>, index: &Relation<'m>, indexqual: &NodeList<'_>, params: &[ParamExternData], snap: Rc<SnapshotData<'m>>) -> PgResult<()> {
         indexam::index_rearmscan(&mut self.scan, heap, index, snap)?;
+        indexam::index_scan_for_query(&mut self.scan);
         for (sk, clause) in self.keys.iter_mut().zip(indexqual.iter()) {
             let k = key_of(clause).ok_or_else(no_value)?;
             let (value, isnull) = k.value.get(params).ok_or_else(no_value)?;

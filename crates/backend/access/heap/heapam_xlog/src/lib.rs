@@ -15,6 +15,7 @@ use types_storage::bufpage::{
     PAI_IS_HEAP, PAI_OVERWRITE,
 };
 use types_tuple::{
+    HEAP_XMIN_FROZEN,
     HeapTupleHeaderData, ItemPointerData, HEAP_KEYS_UPDATED, HEAP_MOVED, HEAP_XMAX_BITS,
     HEAP_XMAX_EXCL_LOCK, HEAP_XMAX_IS_LOCKED_ONLY, HEAP_XMAX_IS_MULTI, HEAP_XMAX_KEYSHR_LOCK,
     HEAP_XMAX_LOCK_ONLY,
@@ -306,11 +307,14 @@ fn heap_xlog_vm_clear(
     res
 }
 
-fn page_set_prunable(pm: &mut PageMut<'_>, xid: TransactionId) {
-    debug_assert!(xid != 0);
-    let old = pm.as_ref().prune_xid();
-    if old == 0 || types_core::xact::TransactionIdPrecedes(xid, old) {
-        pm.set_prune_xid(xid);
+fn xmin_frozen(infomask: u16) -> bool {
+    infomask & HEAP_XMIN_FROZEN == HEAP_XMIN_FROZEN
+}
+
+// heap_insert's hint (heapam dml.rs, `set_insert_prunable`), replayed.
+fn page_set_inserted(pm: &mut PageMut<'_>, xid: TransactionId, frozen: bool) {
+    if !frozen && types_core::xact::TransactionIdIsNormal(xid) {
+        pm.set_prunable(xid);
     }
 }
 
@@ -369,7 +373,7 @@ fn heap_xlog_delete(record: &mut XLogReaderState) -> PgResult<()> {
         }
         htup.set_cmax(FirstCommandId, false);
 
-        page_set_prunable(&mut pm, record_xid(record));
+        pm.set_prunable(record_xid(record));
 
         if flags & XLH_DELETE_ALL_VISIBLE_CLEARED != 0 {
             pm.clear_all_visible();
@@ -478,6 +482,7 @@ fn heap_xlog_insert(record: &mut XLogReaderState) -> PgResult<()> {
         if flags & XLH_INSERT_ALL_VISIBLE_CLEARED != 0 {
             pm.clear_all_visible();
         }
+        page_set_inserted(&mut pm, record_xid(record), xmin_frozen(xl_infomask));
 
         bufmgr_seams::mark_buffer_dirty::call(buffer)?;
     }
@@ -552,6 +557,7 @@ fn heap_xlog_multi_insert(record: &mut XLogReaderState) -> PgResult<()> {
         let mut pm = unsafe { page_mut(buffer) };
 
         let mut off = 0usize;
+        let mut rows_frozen = false;
         for i in 0..ntuples {
             let offnum = if isinit {
                 i as u16 + 1
@@ -577,6 +583,7 @@ fn heap_xlog_multi_insert(record: &mut XLogReaderState) -> PgResult<()> {
             let datalen = u16::from_ne_bytes(tupdata[off..off + 2].try_into().unwrap()) as usize;
             let xl_infomask2 = u16::from_ne_bytes(tupdata[off + 2..off + 4].try_into().unwrap());
             let xl_infomask = u16::from_ne_bytes(tupdata[off + 4..off + 6].try_into().unwrap());
+            rows_frozen = xmin_frozen(xl_infomask);
             let xl_hoff = tupdata[off + 6];
             off += SizeOfMultiInsertTuple;
             if datalen > MaxHeapTupleSize {
@@ -630,6 +637,9 @@ fn heap_xlog_multi_insert(record: &mut XLogReaderState) -> PgResult<()> {
         }
         if flags & XLH_INSERT_ALL_FROZEN_SET != 0 {
             pm.set_all_visible();
+            pm.set_prune_xid(0);
+        } else {
+            page_set_inserted(&mut pm, record_xid(record), rows_frozen);
         }
 
         bufmgr_seams::mark_buffer_dirty::call(buffer)?;
@@ -848,7 +858,7 @@ fn heap_xlog_update(record: &mut XLogReaderState, hot_update: bool) -> PgResult<
         htup.set_cmax(FirstCommandId, false);
         htup.t_ctid = newtid;
 
-        page_set_prunable(&mut pm, record_xid(record));
+        pm.set_prunable(record_xid(record));
 
         if old_cleared {
             pm.clear_all_visible();
@@ -973,6 +983,7 @@ fn heap_xlog_update(record: &mut XLogReaderState, hot_update: bool) -> PgResult<
         freespace = pm.as_ref().heap_free_space();
 
         pm.set_lsn(lsn);
+        page_set_inserted(&mut pm, record_xid(record), false);
         bufmgr_seams::mark_buffer_dirty::call(nbuffer)?;
     }
 
@@ -1302,6 +1313,7 @@ fn heap_xlog_visible(record: &mut XLogReaderState) -> PgResult<()> {
         // SAFETY: pin + exclusive lock per the redo protocol (module contract).
         let mut pm = unsafe { page_mut(buffer) };
         pm.set_all_visible();
+        pm.set_prune_xid(0);
         if visibilitymap::xlog_hint_bit_is_needed() {
             pm.set_lsn(lsn);
         }

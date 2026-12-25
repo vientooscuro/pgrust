@@ -11,12 +11,12 @@ use gravity_abi::{Datum as Word, Lane, ScanPos};
 use gravity_driver::{BindingRef, Cursor, Error, Result, Source, Window, WindowBase};
 use gravity_program::LaneId;
 use heapam::{HeapCheckForSerializableConflictOut, HeapCheckForSharedConflictOut};
-use types_core::{BlockNumber, Buffer, ForkNumber, Oid, BLCKSZ, RELPERSISTENCE_PERMANENT, RELPERSISTENCE_TEMP, RELPERSISTENCE_UNLOGGED};
+use types_core::{xact::TransactionIdPrecedes, BlockNumber, Buffer, ForkNumber, Oid, TransactionId, BLCKSZ, RELPERSISTENCE_PERMANENT, RELPERSISTENCE_TEMP, RELPERSISTENCE_UNLOGGED};
 use types_error::{PgError, PgResult, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE};
 use types_rel::{Relation, RelationData, RELKIND_MATVIEW, RELKIND_RELATION, RELKIND_SEQUENCE, RELKIND_TOASTVALUE};
 use types_snapshot::{SnapshotData, XidVisMemo};
 use types_storage::buf::{BufferAccessStrategy, BufferAccessStrategyType};
-use types_storage::bufpage::{MaxHeapTuplesPerPage, PageRef};
+use types_storage::bufpage::{MaxHeapTuplesPerPage, PageRef, PRUNE_ALL_LIVE};
 use types_storage::{ReadBufferMode, RelFileLocator};
 use types_tuple::tupdesc::CompactAttribute;
 use types_tuple::{HeapTupleData, ItemPointerData, HEAP_HASNULL};
@@ -255,6 +255,43 @@ struct SetRel {
     /// `(relisshared, pgstat_enabled)`.
     shared: bool,
     stats: bool,
+    minfree: usize,
+}
+
+/// The pages a source's claims leave to the bind thread's prune, at most: each is work the statement waits for.
+const PRUNE_DEFER_MAX: usize = 1024;
+
+/// A page left to the bind thread's prune: the set's relation, the buffer that held it and its `pd_prune_xid`.
+#[derive(Clone, Copy)]
+struct Deferred {
+    rel: u32,
+    blk: BlockNumber,
+    buf: Buffer,
+    xid: TransactionId,
+}
+
+/// The free space under which heap_page_prune_opt prunes a page of `rel`.
+fn prune_minfree(rel: &RelationData<'_>) -> usize {
+    rel.get_target_page_free_space(100).max(BLCKSZ / 10)
+}
+
+/// `pages` of `rel` pruned, on its relcache's thread; false: canceled. A page whose xid some snapshot still holds, or one
+/// gone from its buffer, is left to a later read: no page is read in again. Each is pinned alone (heap_page_prune_opt
+/// takes its cleanup lock conditionally, as heapam's page scan).
+fn prune_pages(step: &mut cancelpoll::Step, rel: &RelationData<'_>, locator: RelFileLocator, pages: &[Deferred]) -> PgResult<bool> {
+    let vistest = procarray_seams::global_vis_test_for::call(rel);
+    for p in pages {
+        if step.tick().is_err() {
+            return Ok(false);
+        }
+        if p.xid != PRUNE_ALL_LIVE && !procarray_seams::global_vis_test_is_removable_xid::call(vistest, p.xid)? || !read_recent_buffer::call(locator, ForkNumber::MAIN_FORKNUM, p.blk, p.buf)? {
+            continue;
+        }
+        let pruned = pruneheap_seams::heap_page_prune_opt::call(rel, p.buf, true);
+        release_buffer::call(p.buf)?;
+        pruned?;
+    }
+    Ok(true)
 }
 
 impl RelSet {
@@ -281,7 +318,7 @@ impl RelSet {
                 true => snap.map_or(Ok(()), |s| predicate_lock(&heap, s)).and_then(|()| relation_get_number_of_blocks_in_fork::call(&heap, ForkNumber::MAIN_FORKNUM)),
                 false => Ok(0),
             };
-            let r = SetRel { oid, locator: heap.rd_locator.get(), nblocks: 0, shared: heap.rd_rel.relisshared, stats: heap.pgstat_enabled.get() };
+            let r = SetRel { oid, locator: heap.rd_locator.get(), nblocks: 0, shared: heap.rd_rel.relisshared, stats: heap.pgstat_enabled.get(), minfree: prune_minfree(&heap) };
             heap.close(types_storage::lock::NoLock)?;
             if !same {
                 return Err(err("gravity: relation changed under the parked plan"));
@@ -585,10 +622,13 @@ pub struct HeapRangeSource<S: SampleFilter = NoSample> {
     strategy: BufferAccessStrategy,
     /// Road `heap.stream`: the statement's read-ahead window over the relation (`v4::m2::heap::ReadAhead`), shared by its workers.
     ahead: Option<Arc<crate::ops::scan::heap_window::ReadAhead>>,
-    /// D865: blocks a claim off the bind thread staged with a valid `pd_prune_xid`. PostgreSQL's parallel workers prune every
+    /// D865: pages a claim off the bind thread staged that look worth a prune, of `deferred` seen. PostgreSQL's parallel workers prune every
     /// page they visit (heap_prepare_pagescan -> heap_page_prune_opt); the prune needs the backend's relation, GlobalVis horizons,
     /// WAL and pgstat state, which live on the bind thread, so these pages are pruned there at the unbind, once the claims are done.
-    defer_prune: Vec<BlockNumber>,
+    defer_prune: Vec<Deferred>,
+    deferred: usize,
+    /// `prune_minfree` of the relation the walk reads.
+    minfree: usize,
     /// D3014O: a worker's frozen-image index probe (`index_probe.rs`): the site is an index site a worker calls
     /// (`Source::serves_worker`), whose lanes are the attribute lanes then the index site's RowId lane (no offset lane):
     /// each kept row's heap tid (`tid_word`), as `IosBatch` publishes it.
@@ -612,8 +652,6 @@ pub struct HeapRangeSource<S: SampleFilter = NoSample> {
     /// The counts of the set's relations the walk left, landed at the unbind: `(relation, relisshared, tuples, blocks
     /// fetched, blocks hit)`.
     set_counts: Vec<(Oid, bool, u64, u64, u64)>,
-    /// D865 for a set: the pages a claim off the bind thread staged with a prune xid, by relation index.
-    set_prune: Vec<(u32, BlockNumber)>,
     /// D3586: the source's registry index (`at_site`; `usize::MAX`: a source built outside a program's registry), which
     /// the bind asks the binding's `Resolved` about (`site_pruned`).
     site: usize,
@@ -688,6 +726,8 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             strategy: None,
             ahead: None,
             defer_prune: Vec::new(), // alloc: Node
+            deferred: 0,
+            minfree: 0,
             worker: false,
             tids: Vec::new(), // alloc: Node
             walk: None,
@@ -698,7 +738,6 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             set_hi: 0,
             leader: true,
             set_counts: Vec::new(), // alloc: Node
-            set_prune: Vec::new(), // alloc: Node
             site: usize::MAX,
         }
     }
@@ -782,7 +821,6 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             self.set_cur = usize::MAX;
             self.set_hi = 0;
             self.set_counts.clear();
-            self.set_prune.clear();
             self.leader = b.ordinal.is_none();
         }
         let heap = open_heap(self.scratch.mcx(), &self.parked, self.recipe.heap)?;
@@ -796,6 +834,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             return Err(e);
         }
         self.locator = heap.rd_locator.get();
+        self.minfree = prune_minfree(&heap);
         self.local = heap.uses_local_buffers();
         self.permanent = match heap.rd_rel.relpersistence {
             RELPERSISTENCE_PERMANENT => true,
@@ -882,6 +921,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         }
         self.cur.clear();
         self.defer_prune.clear();
+        self.deferred = 0;
         self.hi = 0;
         self.block = 0;
         self.bound = true;
@@ -914,6 +954,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         self.ahead = None;
         self.cur.clear();
         self.defer_prune.clear();
+        self.deferred = 0;
         self.hi = 0;
         self.block = 0;
         self.bound = true;
@@ -998,6 +1039,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         self.stats = e.stats.then_some((e.shared, 0, 0, 0));
         self.recipe.heap = e.oid;
         self.locator = e.locator;
+        self.minfree = e.minfree;
         self.nblocks = e.nblocks;
         self.set_cur = r;
         self.guess = 0;
@@ -1061,83 +1103,52 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         Ok(true)
     }
 
-    /// D865: a page staged off the bind thread whose `pd_prune_xid` is set (read unlocked under the pin, as heap_page_prune_opt's
-    /// first test) is pruned on the bind thread at the unbind (`prune_deferred`).
-    fn note_prune(&mut self, blk: BlockNumber, buf: Buffer) {
+    /// D865: a page staged off the bind thread that heap_page_prune_opt's first tests (read unlocked under the pin, as it
+    /// reads them) pass is pruned on the bind thread at the unbind (`prune_deferred`). The horizon there is behind the
+    /// scan's own snapshot, which holds it back. The latest `PRUNE_DEFER_MAX` are kept.
+    fn note_prune(&mut self, blk: BlockNumber, buf: Buffer, snapshot: &SnapshotData<'_>) {
         // `buf` is pinned by this thread
-        if raw::pinned_page(buf).prune_xid() != 0 {
-            match self.set {
-                Some(_) => self.set_prune.push((self.set_cur as u32, blk)), // alloc: Node
-                None => self.defer_prune.push(blk), // alloc: Node
-            }
+        let page = raw::pinned_page(buf);
+        let xid = page.prune_xid();
+        if xid == 0 || !TransactionIdPrecedes(xid, snapshot.xmin) || !(page.is_full() || page.heap_free_space() < self.minfree) {
+            return;
         }
+        let d = Deferred { rel: if self.set.is_some() { self.set_cur as u32 } else { 0 }, blk, buf, xid };
+        match self.defer_prune.len() < PRUNE_DEFER_MAX {
+            true => self.defer_prune.push(d), // alloc: Node
+            false => self.defer_prune[self.deferred % PRUNE_DEFER_MAX] = d,
+        }
+        self.deferred += 1;
     }
 
-    /// D865: the pages pool-thread claims staged with a prune xid, pruned on the bind thread through the parked relation, each
-    /// pinned alone (heap_page_prune_opt takes its cleanup lock conditionally, as heapam's page scan). Off the bind thread (a
-    /// drop elsewhere) or with the relation gone the list is dropped: nothing a prune leaves is needed for correctness.
+    /// D865: the pages pool-thread claims staged for a prune, pruned on the bind thread through the parked relation, or a
+    /// set's through each relation's own relcache entry. Off the bind thread (a drop elsewhere), under a cancel or with the
+    /// relation gone the list is dropped: nothing a prune leaves is needed for correctness.
     fn prune_deferred(&mut self) -> PgResult<()> {
-        if !self.set_prune.is_empty() {
-            self.prune_deferred_set()?;
-        }
+        self.deferred = 0;
         if self.defer_prune.is_empty() {
             return Ok(());
         }
-        let blocks = core::mem::take(&mut self.defer_prune);
+        let mut pages = core::mem::take(&mut self.defer_prune);
         if self.local || self.bind_thread != Some(me()) {
             return Ok(());
         }
-        let Some(rel) = self.parked.as_ref().and_then(|w| w.upgrade()) else { return Ok(()) };
-        // a page's prune is the unit; a canceled statement drops the rest of its list, as a drop off the bind thread does
+        // bounded("small-fixed: at most PRUNE_DEFER_MAX pages")
+        pages.sort_unstable_by_key(|p| (p.rel, p.blk));
         let mut step = cancelpoll::step("heap_source prune_deferred: a deferred page's prune");
-        for blk in blocks {
-            if step.tick().is_err() {
+        let Some(set) = self.set.clone() else {
+            let Some(rel) = self.parked.as_ref().and_then(|w| w.upgrade()) else { return Ok(()) };
+            return prune_pages(&mut step, &rel, self.locator, &pages).map(|_| ());
+        };
+        // bounded("small-fixed: at most PRUNE_DEFER_MAX pages, a relation's at a time")
+        for run in pages.chunk_by(|a, b| a.rel == b.rel) {
+            let Some(e) = set.rels.get(run[0].rel as usize).copied() else { break };
+            let rel = table::table_open(self.scratch.mcx(), e.oid, types_storage::lock::NoLock)?;
+            let more = prune_pages(&mut step, &rel, e.locator, run);
+            rel.close(types_storage::lock::NoLock)?;
+            if !more? {
                 break;
             }
-            if blk >= self.nblocks {
-                continue;
-            }
-            let buf = read_buffer_without_relcache::call(self.locator, ForkNumber::MAIN_FORKNUM, blk, ReadBufferMode::Normal, self.strategy.clone(), self.permanent)?;
-            let pruned = pruneheap_seams::heap_page_prune_opt::call(&rel, buf);
-            release_buffer::call(buf)?;
-            pruned?;
-        }
-        Ok(())
-    }
-
-    /// D865 for a set (`set_prune`): each relation's deferred pages pruned through its own relcache entry, on the bind thread.
-    fn prune_deferred_set(&mut self) -> PgResult<()> {
-        let mut pages = core::mem::take(&mut self.set_prune);
-        let Some(set) = self.set.clone().filter(|_| self.bind_thread == Some(me())) else { return Ok(()) };
-        // the sort and a page's prune are the units; a canceled statement drops the rest of its list (`prune_deferred`)
-        let mut step = cancelpoll::step("heap_source prune_deferred_set: a deferred page's prune");
-        // a refused scratch drops the list, as a cancel does
-        let mut scratch = charged_scratch(self.held.owner());
-        if pages.len() > cancelpoll::SORT_RUN && scratch.resize(pages.len(), pages[0]).is_err() {
-            return Ok(());
-        }
-        if cancelpoll::sort_by(&mut step, &mut pages, scratch.as_mut_slice(), |a, b| a.cmp(b)).is_err() {
-            return Ok(());
-        }
-        drop(scratch);
-        let (mut i, mut stopped) = (0, false);
-        while i < pages.len() && !stopped {
-            let r = pages[i].0;
-            let j = i + pages[i..].partition_point(|p| p.0 == r);
-            let Some(e) = set.rels.get(r as usize).copied() else { break };
-            let rel = table::table_open(self.scratch.mcx(), e.oid, types_storage::lock::NoLock)?;
-            for &(_, blk) in pages[i..j].iter().filter(|p| p.1 < e.nblocks) {
-                if step.tick().is_err() {
-                    stopped = true;
-                    break;
-                }
-                let buf = read_buffer_without_relcache::call(e.locator, ForkNumber::MAIN_FORKNUM, blk, ReadBufferMode::Normal, self.strategy.clone(), true)?;
-                let pruned = pruneheap_seams::heap_page_prune_opt::call(&rel, buf);
-                release_buffer::call(buf)?;
-                pruned?;
-            }
-            rel.close(types_storage::lock::NoLock)?;
-            i = j;
         }
         Ok(())
     }
@@ -1204,11 +1215,11 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             // its ONE pin, so the cleanup lock succeeds; without it a hot page under a served seq-scan write bloats (C21).
             let ssi = match self.rel.as_deref() {
                 Some(rel) => {
-                    pruneheap_seams::heap_page_prune_opt::call(rel, buf)?;
+                    pruneheap_seams::heap_page_prune_opt::call(rel, buf, true)?;
                     if self.ssi && predicate_seams::check_for_serializable_conflict_out_needed::call(rel, snapshot)? { Ssi::Backend(rel) } else { Ssi::Off }
                 }
                 None => {
-                    self.note_prune(blk, buf);
+                    self.note_prune(blk, buf, snapshot);
                     if self.ssi && predicate_seams::shared_conflict_out_needed::call()? { Ssi::Claim } else { Ssi::Off }
                 }
             };
@@ -1254,11 +1265,11 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             let buf = self.read_block(blk)?;
             let ssi = match self.rel.as_deref() {
                 Some(rel) => {
-                    pruneheap_seams::heap_page_prune_opt::call(rel, buf)?;
+                    pruneheap_seams::heap_page_prune_opt::call(rel, buf, true)?;
                     if self.ssi && predicate_seams::check_for_serializable_conflict_out_needed::call(rel, snapshot)? { Ssi::Backend(rel) } else { Ssi::Off }
                 }
                 None => {
-                    self.note_prune(blk, buf);
+                    self.note_prune(blk, buf, snapshot);
                     if self.ssi && predicate_seams::shared_conflict_out_needed::call()? { Ssi::Claim } else { Ssi::Off }
                 }
             };
@@ -1710,7 +1721,7 @@ impl<S: SampleFilter> Source for HeapRangeSource<S> {
     /// D3213: the lanes and the deform buffers, kept between statements.
     fn kept_bytes(&self) -> usize {
         use gravity_driver::vec_bytes as v;
-        v(&self.lanes) + v(&self.valid) + v(&self.vals) + v(&self.nulls) + v(&self.sel_rows) + v(&self.defer_prune) + v(&self.tids) + v(&self.set_counts) + v(&self.set_prune)
+        v(&self.lanes) + v(&self.valid) + v(&self.vals) + v(&self.nulls) + v(&self.sel_rows) + v(&self.defer_prune) + v(&self.tids) + v(&self.set_counts)
     }
 
     fn pins(&self) -> u64 {
@@ -1824,7 +1835,7 @@ mod tests {
         for &b in blocks {
             starts.push(starts.last().copied().unwrap_or(0) + b as u64); // alloc: Cold
         }
-        let rels = blocks.iter().enumerate().map(|(i, &nblocks)| super::SetRel { oid: i as u32 + 1, locator: super::RelFileLocator::new(0, 0, 0), nblocks, shared: false, stats: true });
+        let rels = blocks.iter().enumerate().map(|(i, &nblocks)| super::SetRel { oid: i as u32 + 1, locator: super::RelFileLocator::new(0, 0, 0), nblocks, shared: false, stats: true, minfree: 0 });
         super::RelSet { rels: rels.collect(), starts: starts.into_boxed_slice() }
     }
 

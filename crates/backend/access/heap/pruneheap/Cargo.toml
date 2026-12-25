@@ -9,6 +9,8 @@ name = "pruneheap"
 path = "src/lib.rs"
 
 [dependencies]
+lmgr = { path = "../../../storage/lmgr/lmgr" }
+visibilitymap = { path = "../visibilitymap" }
 bufmgr_seams = { path = "../../../storage/buffer/bufmgr_seams" }
 procarray_seams = { path = "../../../storage/ipc/procarray_seams" }
 pruneheap_seams = { path = "../pruneheap_seams" }
@@ -29,10 +31,11 @@ elog = { path = "../../../utils/error/elog" }
 pgstat = { path = "../../../utils/activity/pgstat" }
 rmgr = { path = "../../transam/rmgr" }
 multixact_seams = { path = "../../transam/multixact_seams" }
+freespace_seams = { path = "../../../storage/freespace/freespace_seams" }
+catalog_seams = { path = "../../../catalog/catalog_seams" }
 
 [dev-dependencies]
 mcx = { path = "../../../../_support/mcx" }
-visibilitymap = { path = "../visibilitymap" }
 smgr_seams = { path = "../../../storage/smgr/smgr_seams" }
 xlogutils_seams = { path = "../../transam/xlogutils_seams" }
 heapam_visibility_seams = { path = "../heapam_visibility_seams" }
@@ -42,9 +45,7 @@ transam_seams = { path = "../../transam/transam_seams" }
 subtrans_seams = { path = "../../transam/subtrans_seams" }
 combocid_seams = { path = "../../../utils/time/combocid_seams" }
 predicate_seams = { path = "../../../storage/lmgr/predicate_seams" }
-freespace_seams = { path = "../../../storage/freespace/freespace_seams" }
 miscinit_seams = { path = "../../../utils/init/miscinit_seams" }
-catalog_seams = { path = "../../../catalog/catalog_seams" }
 heaptuple = { path = "../../common/heaptuple" }
 xact = { path = "../../transam/xact" }
 xloginsert = { path = "../../transam/xloginsert" }

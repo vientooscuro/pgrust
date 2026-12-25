@@ -37,6 +37,9 @@ pub const SO_ALLOW_PAGEMODE: u32 = 1 << 8;
 pub const SO_TEMP_SNAPSHOT: u32 = 1 << 9;
 /// pgrcolumnar only: an index build scan, which reads segment heaps under SnapshotNonVacuumable.
 pub const SO_PGRC_INDEX_BUILD: u32 = 1 << 10;
+/// A query's own read of the table (C's SO_HINT_REL_READ_ONLY, but for what the lock held tells): see
+/// `heap_page_prune_opt`.
+pub const SO_QUERY_READ: u32 = 1 << 11;
 
 pub const TABLE_INSERT_SKIP_FSM: i32 = 0x0002;
 pub const TABLE_INSERT_FROZEN: i32 = 0x0004;
