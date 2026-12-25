@@ -863,36 +863,9 @@ fn generate_base_implied_equalities_no_const(run: &mut PlannerRun<'_>, ec: EcId)
         debug_assert!((relid as i32) < run.root.simple_rel_array_size);
 
         if let Some(prev_em) = prev_ems[relid as usize] {
-            let eq_op = select_equality_operator(
-                run,
-                ec,
-                run.root.em(prev_em).em_datatype,
-                run.root.em(cur_em).em_datatype,
-            )?;
-            if eq_op == 0 {
-                run.root.ec_mut(ec).ec_broken = true;
+            generate_base_implied_equality(run, ec, prev_em, cur_em)?;
+            if run.root.ec(ec).ec_broken {
                 break;
-            }
-            let (collation, min_security) = {
-                let e = run.root.ec(ec);
-                (e.ec_collation, e.ec_min_security)
-            };
-            let qualscope = relids_copy(mcx, &run.root.em(cur_em).em_relids);
-            let prev_expr = *run.root.expr_node(run.root.em(prev_em).em_expr);
-            let cur_expr = *run.root.expr_node(run.root.em(cur_em).em_expr);
-            let rinfo = planner_seams::process_implied_equality::call(
-                run, eq_op, collation, prev_expr, cur_expr, qualscope, min_security, false,
-            )?;
-            // Not recorded as a derived clause: non-join clauses are never
-            // re-found via ec_derives.
-            if let Some(rid) = rinfo {
-                if !run.root.rinfo(rid).mergeopfamilies.is_empty() {
-                    let r = run.root.rinfo_mut(rid);
-                    r.left_ec = Some(ec);
-                    r.right_ec = Some(ec);
-                    r.left_em = Some(prev_em);
-                    r.right_em = Some(cur_em);
-                }
             }
         }
         prev_ems[relid as usize] = Some(cur_em);
@@ -906,6 +879,47 @@ fn generate_base_implied_equalities_no_const(run: &mut PlannerRun<'_>, ec: EcId)
         let mut vars: PgVec<'_, Node<'_>> = PgVec::new_in(mcx);
         planner_seams::pull_var_nodes::call(expr, &mut vars);
         planner_seams::add_vars_to_targetlist::call(run, &vars, &ec_relids)?;
+    }
+    Ok(())
+}
+
+/// The clause that two members of `ec` at one base relation are equal; without an operator for it `ec` is broken.
+fn generate_base_implied_equality(
+    run: &mut PlannerRun<'_>,
+    ec: EcId,
+    prev_em: EmId,
+    cur_em: EmId,
+) -> PgResult<()> {
+    let eq_op = select_equality_operator(
+        run,
+        ec,
+        run.root.em(prev_em).em_datatype,
+        run.root.em(cur_em).em_datatype,
+    )?;
+    if eq_op == 0 {
+        run.root.ec_mut(ec).ec_broken = true;
+        return Ok(());
+    }
+    let (collation, min_security) = {
+        let e = run.root.ec(ec);
+        (e.ec_collation, e.ec_min_security)
+    };
+    let qualscope = relids_copy(run.mcx, &run.root.em(cur_em).em_relids);
+    let prev_expr = *run.root.expr_node(run.root.em(prev_em).em_expr);
+    let cur_expr = *run.root.expr_node(run.root.em(cur_em).em_expr);
+    let rinfo = planner_seams::process_implied_equality::call(
+        run, eq_op, collation, prev_expr, cur_expr, qualscope, min_security, false,
+    )?;
+    // Not recorded as a derived clause: non-join clauses are never
+    // re-found via ec_derives.
+    if let Some(rid) = rinfo {
+        if !run.root.rinfo(rid).mergeopfamilies.is_empty() {
+            let r = run.root.rinfo_mut(rid);
+            r.left_ec = Some(ec);
+            r.right_ec = Some(ec);
+            r.left_em = Some(prev_em);
+            r.right_em = Some(cur_em);
+        }
     }
     Ok(())
 }
@@ -1732,7 +1746,7 @@ pub fn rebuild_eclass_attr_needed(run: &mut PlannerRun<'_>) -> PgResult<()> {
 }
 
 // remove_rel_from_eclass (analyzejoins.c), delete-member (subst < 0) form.
-pub fn remove_rel_from_eclasses(run: &mut PlannerRun<'_>, relid: i32, ojrelid: i32) {
+pub fn remove_rel_from_eclasses(run: &mut PlannerRun<'_>, relid: i32, ojrelid: i32) -> PgResult<()> {
     let mcx = run.mcx;
     for i in 0..run.root.eq_classes.len() {
         let ec = EcId(i as u32);
@@ -1753,6 +1767,7 @@ pub fn remove_rel_from_eclasses(run: &mut PlannerRun<'_>, relid: i32, ojrelid: i
             );
             run.root.ec_mut(ec).ec_relids = stripped;
         }
+        let mut shrunk: PgVec<'_, EmId> = PgVec::new_in(mcx);
         let mut m = 0;
         while m < run.root.ec(ec).ec_members.len() {
             let em_id = run.root.ec(ec).ec_members[m];
@@ -1770,15 +1785,47 @@ pub fn remove_rel_from_eclasses(run: &mut PlannerRun<'_>, relid: i32, ojrelid: i
                     run.root.ec_mut(ec).ec_members.remove(m);
                     continue;
                 }
+                shrunk.push(em_id);
             }
             m += 1;
         }
+        let mut single: PgVec<'_, RinfoId> = PgVec::new_in(mcx);
         for s in 0..run.root.ec(ec).ec_sources.len() {
             let rid = run.root.ec(ec).ec_sources[s];
+            let joined = relids_num_members(&run.root.rinfo(rid).required_relids) > 1;
             planner_seams::remove_rel_from_restrictinfo::call(run, rid, relid, ojrelid);
+            if joined && relids_num_members(&run.root.rinfo(rid).required_relids) <= 1 {
+                single.push(rid);
+            }
         }
         ec_clear_derived_clauses(run, ec);
+        // The base clauses are out already: members the removal leaves at one relation still need theirs. (A class with
+        // a constant had its clauses distributed, and the caller moves those.) PostgreSQL 9f25197 derives everything anew.
+        if run.root.ec(ec).ec_has_const {
+            continue;
+        }
+        for (i, &cur_em) in shrunk.iter().enumerate() {
+            let relids = &run.root.em(cur_em).em_relids;
+            if relids_num_members(relids) != 1 {
+                continue;
+            }
+            let partner = run.root.ec(ec).ec_members.iter().copied().find(|em| {
+                !shrunk[i..].contains(em)
+                    && types_pathnodes::relids::relids_equal(&run.root.em(*em).em_relids, relids)
+            });
+            if let Some(em) = partner {
+                if !run.root.ec(ec).ec_broken {
+                    generate_base_implied_equality(run, ec, em, cur_em)?;
+                }
+            }
+        }
+        if run.root.ec(ec).ec_broken {
+            for &rid in single.iter() {
+                planner_seams::distribute_restrictinfo_to_rels::call(run, rid)?;
+            }
+        }
     }
+    Ok(())
 }
 
 // find_join_domain (equivclass.c:2618-2630): the first (smallest) domain
