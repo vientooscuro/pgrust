@@ -10,7 +10,7 @@ use gravity_abi::status::CANCELLED;
 use crate::table::emit::{Road, Work};
 
 use super::super::polled::{Poll, Stopped};
-use super::super::rowsort::{order_failed, polled_scratch, sort_by_order_polled, var_alloc, var_cmp_as, want_begin, Order, SortSpec, VarShape, BIG, CMP_ERR, KFLAG_BPCHAR, KFLAG_EQTIE, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, KFLAG_TOTAL, KFLAG_USER, KFLAG_WORDEXACT, ROWCMP_KEYS, SEALED, SMALL_SORT_ROWS, SMALL_SORT_ROW_BYTES, SORTRUN_BIG, SORT_MODE_MEM, SORT_MODE_MERGE, SORT_TBL_HDR, SPOOL_EMPTY, SPOOL_SPILLED_WHAT, STASH, VAR_TBL, VAR_WIDTH, WANT, WANT_GEN, WORD_WIDTH};
+use super::super::rowsort::{order_failed, polled_scratch, sort_by_order_polled, var_alloc, var_cmp_as, want_begin, Order, RAISED, SortSpec, VarShape, BIG, CMP_ERR, KFLAG_BPCHAR, KFLAG_EQTIE, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, KFLAG_TOTAL, KFLAG_USER, KFLAG_WORDEXACT, ROWCMP_KEYS, SEALED, SMALL_SORT_ROWS, SMALL_SORT_ROW_BYTES, SORTRUN_BIG, SORT_MODE_MEM, SORT_MODE_MERGE, SORT_TBL_HDR, SPOOL_EMPTY, SPOOL_SPILLED_WHAT, STASH, VAR_TBL, VAR_WIDTH, WANT, WANT_GEN, WORD_WIDTH};
 
 /// The run row comparator of a table: the key words, then a fixed image's bytes or a variable image's tail (the equal-short-key shortcut, the bytes under a bytes-ordered collation, `varstr_cmp` through the collation once per tie).
 #[derive(Clone, Copy)]
@@ -714,6 +714,7 @@ impl RowCmp {
     /// `tbl` is an emit table.
     pub unsafe fn of(tbl: *const u32) -> RowCmp {
         call::forget_seen(); // `order_seen`'s values are a comparator's own
+        RAISED.with(|r| r.set(false));
         let (_, nkey, _, spec) = tbl_shape(tbl);
         let mut c = RowCmp::fixed(nkey / 2, spec);
         if let Some(v) = var_shape(tbl) {
@@ -860,6 +861,9 @@ impl RowCmp {
     /// hosted key's comparator (the table's hosted section), a var copy's payloads (`var_cmp_as`).
     unsafe fn far_tail(&self, k: usize, coll: u32, f: u32, sa: *const u8, sb: *const u8, len: usize) -> Ordering {
         if f & KFLAG_HOSTED != 0 {
+            if self.raised() {
+                return Ordering::Equal;
+            }
             return tail_pair(*(self.far as *const u32).add(2 * self.nkey + k), coll, f & KFLAG_EQTIE != 0, f & KFLAG_USER != 0, sa, sb, len);
         }
         if len < WORD_WIDTH as usize {
@@ -916,10 +920,20 @@ impl RowCmp {
         }
     }
 
+    /// A comparator that may reach user code raised under this compare: it is called no more (every pair ties), as
+    /// PostgreSQL's ERROR leaves the sort at once where a heap or a merge step here still runs to its end.
+    #[inline(always)]
+    fn raised(&self) -> bool {
+        (self.lenient || self.exact) && RAISED.with(|r| r.get())
+    }
+
     /// A hosted key's tail (out of line: a non-hosted sort's compare keeps its code).
     #[cold]
     #[inline(never)]
     unsafe fn hosted_tail(&self, k: usize, sa: *const u8, sb: *const u8, len: usize) -> Ordering {
+        if self.raised() {
+            return Ordering::Equal;
+        }
         tail_pair(*(self.procs as *const u32).add(k), self.coll[k], self.eqtie >> k & 1 != 0, self.user >> k & 1 != 0, sa, sb, len)
     }
 

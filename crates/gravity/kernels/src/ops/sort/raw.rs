@@ -473,7 +473,7 @@ unsafe fn span_cut(ctx: *mut Ctx, run: *mut SortRun, from: usize, k: usize, dist
     let row = |i: usize| base.add(i * rb) as *const u8;
     let Some(mut idx) = Work::scratch(ctx, len - from, |i| (from + i) as u32, true) else { return ERROR };
     super::rowsort::sort_by_order(&mut idx, order, &|a: u32, b: u32| cmp(row(a as usize), row(b as usize)).then(a.cmp(&b)));
-    if order == Order::Exact && crate::host_abi::CMP_ERR.with(|c| c.get()) {
+    if order != Order::Images && crate::host_abi::CMP_ERR.with(|c| c.get()) {
         return ERROR; // the run untouched, the error stashed (no further call, as PostgreSQL's ERROR leaves the sort)
     }
     let mut kept = Work::scratch(ctx, k.min(idx.len()), |_| 0u32, false).expect("an infallible scratch");
@@ -601,7 +601,7 @@ crate::contract::host! {
                 let mode = match cmp.order() {
                     Order::Exact => CUT_EXACT,
                     Order::Lenient => CUT_LENIENT,
-                    Order::Images => 0,
+                    Order::Images | Order::Qsort => 0,
                 };
                 cut(ctx, run as *mut SortRun, tbl_shape(tbl).1, &|a, b| cmp.cmp(a, b), Some(v), n, flags & !(CUT_EXACT | CUT_LENIENT) | mode, out)
             };
@@ -660,7 +660,7 @@ unsafe fn cut(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, cmp: &dyn Fn(*const
     };
     let row = |i: usize| base.add(idx.as_ref().map_or(i, |x| x[i] as usize) * rb) as *const u8;
     let mut keep = len.min(n as usize);
-    if exact && CMP_ERR.with(|c| c.get()) {
+    if order != Order::Images && CMP_ERR.with(|c| c.get()) {
         return ERROR; // the run untouched, the error stashed (no further call, as PostgreSQL's ERROR leaves the sort)
     }
     if flags & CUT_TIES != 0 && keep > 0 {
