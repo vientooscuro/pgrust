@@ -2,11 +2,13 @@
 # error leaves the sort at once, so a slow comparator does not hold up a cancel or
 # a statement_timeout. The comparator is a composite type's default btree class in
 # PL/pgSQL. Its hundredth call ends in an error (bad) or cancels its own backend
-# (cancel); any call after that one is counted: check gives whether the hundredth
+# (cancel) or waits past statement_timeout (timeout); any call after that one is counted: check gives whether the hundredth
 # call came, and the calls after it. incr sorts each group of an incremental sort
 # by it, where a raise, or a comparator that answers without order (wild: its rows
 # may come in any order, but all come), could abort the server. recur's cancel
-# comes out of the hash function of a recursive UNION's key.
+# comes out of the hash function of a recursive UNION's key. caught sorts again
+# after a PL/pgSQL block caught a sort's raise, and nested sorts by a comparator
+# that catches one of a sort of its own: both come out in order.
 
 setup
 {
@@ -18,6 +20,19 @@ setup
     BEGIN
       IF current_setting('crs.act') = 'wild' THEN
         RETURN (a.v * 7 + b.v * 13) % 3 - 1;
+      ELSIF current_setting('crs.act') = 'nested' THEN
+        CASE nextval('public.crs_n')
+          WHEN 100 THEN
+            BEGIN
+              PERFORM id FROM public.crs_t ORDER BY crs_t.a;
+              RAISE NOTICE 'not raised';
+            EXCEPTION WHEN raise_exception THEN
+              RAISE NOTICE 'caught: %', SQLERRM;
+            END;
+          WHEN 150 THEN RAISE EXCEPTION 'bad pair';
+          ELSE NULL;
+        END CASE;
+        RETURN sign(a.v - b.v)::int;
       END IF;
       IF (SELECT is_called FROM public.crs_hit) THEN
         PERFORM nextval('public.crs_late');
@@ -26,6 +41,8 @@ setup
         IF current_setting('crs.act') = 'cancel' THEN
           PERFORM pg_cancel_backend(pg_backend_pid());
           PERFORM pg_sleep(10);
+        ELSIF current_setting('crs.act') = 'timeout' THEN
+          PERFORM pg_sleep(60);
         END IF;
         RAISE EXCEPTION 'bad pair';
       END IF;
@@ -53,11 +70,24 @@ setup
     SELECT ROW((g * 7919) % 1000)::crs_v AS a, g AS id, g % 2 AS p FROM generate_series(1, 400) g;
   CREATE INDEX ON crs_i (p);
   ANALYZE crs_i (id, p);
+  CREATE FUNCTION crs_ordered() RETURNS bool LANGUAGE sql AS
+    'SELECT array_agg((a).v) = (SELECT array_agg((a).v ORDER BY (a).v) FROM crs_t) FROM (SELECT a FROM crs_t ORDER BY a OFFSET 0) q';
+  CREATE FUNCTION crs_caught() RETURNS text LANGUAGE plpgsql AS $$
+    BEGIN
+      BEGIN
+        PERFORM id FROM crs_t ORDER BY a;
+        RETURN 'not raised';
+      EXCEPTION WHEN raise_exception THEN
+        PERFORM setval('crs_hit', 1, false);
+      END;
+      RETURN 'caught, then in order: ' || crs_ordered();
+    END $$;
 }
 
 teardown
 {
   DROP TABLE crs_t, crs_i;
+  DROP FUNCTION crs_ordered, crs_caught;
   DROP TYPE crs_v CASCADE;
   DROP SEQUENCE crs_n, crs_hit, crs_late;
 }
@@ -66,6 +96,8 @@ session s1
 step bad    { SET crs.act = 'raise'; }
 step wild   { SET crs.act = 'wild'; SET enable_seqscan = off; }
 step byp    { SET enable_seqscan = off; }
+step timeout { SET crs.act = 'timeout'; SET statement_timeout = '2s'; }
+step nested { SET crs.act = 'nested'; }
 step cancel { SET crs.act = 'cancel'; }
 step from0  { SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset; }
 step check  { SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l; }
@@ -87,6 +119,8 @@ step incr   { SELECT id FROM crs_i ORDER BY p, a; }
 step plan   { EXPLAIN (COSTS OFF) SELECT id FROM crs_i ORDER BY p, a; }
 step all    { SELECT count(*), sum(id) FROM (SELECT id FROM crs_i ORDER BY p, a OFFSET 0) q; }
 step recur  { WITH RECURSIVE r(a) AS (SELECT a FROM crs_t UNION SELECT a FROM r) SELECT count(*) FROM r; }
+step caught { SELECT crs_caught(); }
+step order  { SELECT crs_ordered(); }
 step index  { CREATE INDEX ON crs_t (a); }
 
 permutation bad from0 sort check
@@ -123,4 +157,10 @@ permutation bad byp from0 plan incr check
 permutation cancel byp from0 incr check
 permutation bad from0 recur check
 permutation cancel from0 recur check
+permutation timeout from0 sort check
+permutation timeout byp from0 incr check
+permutation timeout from0 merge check
+permutation timeout from0 recur check
+permutation bad from0 caught
+permutation nested from0 order
 permutation wild all

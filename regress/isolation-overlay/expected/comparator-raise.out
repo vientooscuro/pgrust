@@ -589,6 +589,106 @@ t     |          0
 (1 row)
 
 
+starting permutation: timeout from0 sort check
+step timeout: SET crs.act = 'timeout'; SET statement_timeout = '2s';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step sort: SELECT id FROM crs_t ORDER BY a, id;
+ERROR:  canceling statement due to statement timeout
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: timeout byp from0 incr check
+step timeout: SET crs.act = 'timeout'; SET statement_timeout = '2s';
+step byp: SET enable_seqscan = off;
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step incr: SELECT id FROM crs_i ORDER BY p, a;
+ERROR:  canceling statement due to statement timeout
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: timeout from0 merge check
+step timeout: SET crs.act = 'timeout'; SET statement_timeout = '2s';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step merge: SELECT x.id FROM crs_t x JOIN crs_t y ON x.a = y.a;
+ERROR:  canceling statement due to statement timeout
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: timeout from0 recur check
+step timeout: SET crs.act = 'timeout'; SET statement_timeout = '2s';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step recur: WITH RECURSIVE r(a) AS (SELECT a FROM crs_t UNION SELECT a FROM r) SELECT count(*) FROM r;
+ERROR:  canceling statement due to statement timeout
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 caught
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step caught: SELECT crs_caught();
+crs_caught                 
+---------------------------
+caught, then in order: true
+(1 row)
+
+
+starting permutation: nested from0 order
+step nested: SET crs.act = 'nested';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+s1: NOTICE:  caught: bad pair
+step order: SELECT crs_ordered();
+crs_ordered
+-----------
+t          
+(1 row)
+
+
 starting permutation: wild all
 step wild: SET crs.act = 'wild'; SET enable_seqscan = off;
 step all: SELECT count(*), sum(id) FROM (SELECT id FROM crs_i ORDER BY p, a OFFSET 0) q;

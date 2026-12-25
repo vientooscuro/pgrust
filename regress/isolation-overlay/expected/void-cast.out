@@ -43,3 +43,49 @@ id|c
  3|   
 (3 rows)
 
+
+starting permutation: nulls nrows dom drows
+step nulls: SELECT vc_s(1)::text IS NULL AS s, vc_strict(NULL)::text IS NULL AS strict, vc_strict(1)::text = '' AS called, coalesce(vc_s(1)::varchar, 'null') AS v, 'x' || vc_s(1) AS cat;
+s|strict|called|v   |cat
+-+------+------+----+---
+t|t     |t     |null|   
+(1 row)
+
+step nrows: SELECT id, coalesce(vc_s(id)::text, 'null') AS s FROM vc_t ORDER BY vc_s(id)::text NULLS FIRST, vc_strict(nullif(id, 2))::text NULLS FIRST, id;
+id|s   
+--+----
+ 2|null
+ 1|null
+ 3|null
+(3 rows)
+
+step dom: SELECT '<' || vc_f(1)::vc_d || '>' AS d, '<' || vc_f(1)::vc_short || '>' AS short, vc_s(1)::vc_d IS NULL AS n;
+d |short|n
+--+-----+-
+<>|<>   |t
+(1 row)
+
+step drows: SELECT id, vc_f(id)::vc_short = '' AS short FROM vc_t ORDER BY vc_f(id)::vc_d, id;
+id|short
+--+-----
+ 1|t    
+ 2|t    
+ 3|t    
+(3 rows)
+
+
+starting permutation: full nn arr iarr int json bytea
+step full: SELECT vc_f(id)::vc_full FROM vc_t;
+ERROR:  value for domain vc_full violates check constraint "vc_full_check"
+step nn: SELECT vc_s(id)::vc_nn FROM vc_t;
+ERROR:  domain vc_nn does not allow null values
+step arr: SELECT vc_f(1)::text[];
+ERROR:  cannot cast type void to text[]
+step iarr: SELECT vc_f(id)::int[] FROM vc_t;
+ERROR:  cannot cast type void to integer[]
+step int: SELECT vc_f(1)::int;
+ERROR:  cannot cast type void to integer
+step json: SELECT vc_f(id)::json FROM vc_t;
+ERROR:  cannot cast type void to json
+step bytea: SELECT vc_f(id)::bytea FROM vc_t;
+ERROR:  cannot cast type void to bytea
