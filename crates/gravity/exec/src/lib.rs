@@ -61,6 +61,13 @@ pub struct Served {
     pub served: Box<Admitted>,
 }
 
+/// An owned slot's plan, there or out for an execution: its bytes (0: not weighed) and the level's clock at its last use.
+#[derive(Clone, Copy, Default)]
+struct Weight {
+    bytes: u32,
+    used: u32,
+}
+
 /// The program installer (milestone-2.md §2.6 step 2): another program of the same `Program::front_key` to run instead.
 pub type Installer = fn(&Admitted) -> Option<Arc<Program>>;
 
@@ -99,6 +106,10 @@ pub struct Backend {
     // No owner at or above this boundary. A lent slot can own a plan even
     // when its Served is absent, and a pinned one survives invalidation.
     owner_end: usize,
+    /// By slot, with their sum and the clock: `trim`.
+    weights: Vec<Weight>,
+    weight: u64,
+    clock: u32,
     pub execs: Vec<Option<Box<ExecSlot>>>,
     /// D3547: the exec slots (one bit each, `MAX_EXECS` <= 32) holding a live named portal's SELECT at this level: a
     /// statement started here sends them away first (`runner::send_away`), so a nested level can still FETCH them.
@@ -159,6 +170,7 @@ fn no_reads() -> (gravity_deps::Deps, core::cell::Cell<u64>) {
     (gravity_deps::Deps::default(), core::cell::Cell::new(gravity_deps::UNCHECKED))
 }
 
+
 impl Backend {
     #[doc(hidden)]
     pub fn new_for_test() -> Backend {
@@ -194,11 +206,12 @@ impl Backend {
         let mut execs = Vec::with_capacity(MAX_EXECS); // alloc: Cold charged held
         execs.resize_with(MAX_EXECS, || None); // alloc: Cold charged held
         let owners: Vec<Option<PlanKey>> = vec![None; nplans]; // alloc: Cold charged held
+        let weights = vec![Weight::default(); nplans]; // alloc: Cold charged held
         let admit_ctx = admit_root();
-        // the three tables and the root's block are allocated (on this thread): their bytes move to the holder now, once
+        // the four tables and the root's block are allocated (on this thread): their bytes move to the holder now, once
         let held = {
             use core::mem::size_of;
-            let tables = plans.capacity() * size_of::<Option<Served>>() + owners.capacity() * size_of::<Option<PlanKey>>() + execs.capacity() * size_of::<Option<Box<ExecSlot>>>();
+            let tables = plans.capacity() * size_of::<Option<Served>>() + owners.capacity() * size_of::<Option<PlanKey>>() + weights.capacity() * size_of::<Weight>() + execs.capacity() * size_of::<Option<Box<ExecSlot>>>();
             let bytes = tables as u64 + memledger::arc_bytes::<gravity_driver::mem::root::Root>();
             memledger::Charge::open(BACKEND_OWNER, memledger::charge::release_of(BACKEND_OWNER), memledger::Kind::Region, memledger::charge::Door::Heap, bytes)
         };
@@ -206,7 +219,7 @@ impl Backend {
         // the seed once per backend (a process the postmaster did not draw for: single-user mode, a rig); a one-word read after the first
         gravity_hosts::dict::text_hosts::fp_seed();
         // PGRUST_GRAVITY_REPORT is read once per backend (a deep level's: once per thread); never per execution.
-        Backend { _held: held, fetch_seen: [0; 2], entry: Entry::new(park_nodes), cache: ProgramCache::new(64 << 20, cached), memo, plans, owners, owner_end: 0, execs, named_home: 0, next_gen: 1, served: 0, fallthrough: 0, narrow: None, admissions: 0, relowered: 0, graph_arena: None, graph_kept: gravity_driver::Held::NONE, graph_words: HashMap::with_hasher(admit::lean::KeyFold::new()), graph_registry: HashMap::with_hasher(admit::lean::KeyFold::new()), report, victim: 0, admit_ctx, refused_reads: no_reads(), off_refusals: memledger::ChargedVec::new(Some(BACKEND_OWNER), memledger::Kind::Region), plan_scratch: crate::runner::PlanScratch::new() } // alloc: Cold
+        Backend { _held: held, fetch_seen: [0; 2], entry: Entry::new(park_nodes), cache: ProgramCache::new(64 << 20, cached), memo, plans, owners, owner_end: 0, weights, weight: 0, clock: 0, execs, named_home: 0, next_gen: 1, served: 0, fallthrough: 0, narrow: None, admissions: 0, relowered: 0, graph_arena: None, graph_kept: gravity_driver::Held::NONE, graph_words: HashMap::with_hasher(admit::lean::KeyFold::new()), graph_registry: HashMap::with_hasher(admit::lean::KeyFold::new()), report, victim: 0, admit_ctx, refused_reads: no_reads(), off_refusals: memledger::ChargedVec::new(Some(BACKEND_OWNER), memledger::Kind::Region), plan_scratch: crate::runner::PlanScratch::new() } // alloc: Cold
     }
 
     /// D2845: the admission arena's handle, mapped on first use; a refused mapping (an address-space rail: `RLIMIT_AS`, no
@@ -232,11 +245,16 @@ impl Backend {
         self.admit_ctx.clone()
     }
 
+    /// The admissions' context now: the bytes placed in it, and its blocks'.
+    pub(crate) fn admit_ctx_bytes(&self) -> (usize, usize) {
+        (self.admit_ctx.used(), self.admit_ctx.held_bytes())
+    }
+
     /// D3881: a freed deep level's state emptied for the next deep level built (`admit::kept`'s shells), as `new_deep`
     /// builds it with its tables' allocations kept and its handle generations going on; its parked Nodes drop before its
     /// plans (D2190), its admission context is reset, or made anew while kept executions share it.
     pub(crate) fn empty_deep(&mut self) {
-        let Backend { _held: _, entry, fetch_seen, cache, memo, plans, owners, owner_end, execs, named_home, next_gen: _, served, fallthrough, narrow, admissions, relowered, graph_arena, graph_kept, graph_words, graph_registry, report: _, victim, admit_ctx, refused_reads, off_refusals, plan_scratch } = self;
+        let Backend { _held: _, entry, fetch_seen, cache, memo, plans, owners, owner_end, weights, weight, clock: _, execs, named_home, next_gen: _, served, fallthrough, narrow, admissions, relowered, graph_arena, graph_kept, graph_words, graph_registry, report: _, victim, admit_ctx, refused_reads, off_refusals, plan_scratch } = self;
         entry.empty();
         plan_scratch.drain();
         *fetch_seen = [0; 2];
@@ -245,6 +263,8 @@ impl Backend {
         plans.iter_mut().for_each(|p| *p = None);
         owners.iter_mut().for_each(|o| *o = None);
         *owner_end = 0;
+        weights.fill(Weight::default());
+        *weight = 0;
         execs.iter_mut().for_each(|e| *e = None);
         *named_home = 0;
         (*served, *fallthrough, *admissions, *relowered, *victim) = (0, 0, 0, 0, 0);
@@ -264,7 +284,7 @@ impl Backend {
     /// D3881: an emptied deep level's own bytes, an estimate: its state and its tables' slots.
     pub(crate) fn shell_bytes(&self) -> u64 {
         use core::mem::size_of;
-        let tables = self.plans.capacity() * size_of::<Option<Served>>() + self.owners.capacity() * size_of::<Option<PlanKey>>() + self.execs.capacity() * size_of::<Option<Box<ExecSlot>>>() + self.memo.slot_bytes() + self.entry.park_slot_bytes();
+        let tables = self.plans.capacity() * size_of::<Option<Served>>() + self.owners.capacity() * size_of::<Option<PlanKey>>() + self.weights.capacity() * size_of::<Weight>() + self.execs.capacity() * size_of::<Option<Box<ExecSlot>>>() + self.memo.slot_bytes() + self.entry.park_slot_bytes();
         (size_of::<Backend>() + tables) as u64
     }
 
@@ -460,10 +480,12 @@ impl Backend {
     }
 
     pub fn admitted(&mut self, idx: usize, key: PlanKey) -> Option<&mut Admitted> {
+        self.touch(idx);
         self.plans.get_mut(idx).and_then(Option::as_mut).filter(|s| s.key == key).map(|s| s.served.as_mut())
     }
 
     pub fn remember_refusal(&mut self, key: PlanKey) {
+        self.unlend(key); // the refusal takes the place of the verdict that names a lent slot
         let displaced = self.memo.insert(key, Verdict::Refused);
         self.release(displaced);
     }
@@ -528,20 +550,15 @@ impl Backend {
                 // D3579: never a plan a live portal runs (`pinned`)
                 let i = (0..n).map(|k| (from + k) % n).find(|&i| self.plans[i].is_some() && !self.pinned(i))?;
                 self.victim = i + 1;
-                if let Some(v) = self.plans[i].take() {
-                    // D4081: the victim's own verdict only, never one naming its key's other slot
-                    if self.memo.peek(v.key) == Some(Verdict::Served(i as u16)) {
-                        self.memo.remove(v.key);
-                    }
-                    self.forget(v.key.handle);
-                }
+                self.evict(i);
                 i
             }
         };
         // D2190: the plan replaced in the key's own slot drops after the Nodes parked under its key
         if let Some(old) = self.plans[idx].take() {
-            self.drop_admission(old.key, old.served);
+            self.drop_parked(old.key, old.served);
         }
+        self.unweigh(idx);
         self.file(idx, key, served);
         self.owners[idx] = Some(key);
         self.owner_end = self.owner_end.max(idx + 1);
@@ -557,7 +574,6 @@ impl Backend {
         // D2663: its catalog reads moved: dropped with the Nodes parked under its key, as a failed run's admission, its
         // slot freed
         if Backend::catalog_stale(&served) {
-            self.unlend(key);
             return self.drop_admission(key, served);
         }
         match self.lookup(key) {
@@ -580,10 +596,7 @@ impl Backend {
     pub fn give_back_away(&mut self, key: PlanKey, served: Box<Admitted>) {
         match self.lookup(key) {
             Some(Verdict::Served(i)) if self.lent(i as usize, key) && !Backend::catalog_stale(&served) => self.file(i as usize, key, served),
-            _ => {
-                self.unlend(key);
-                self.drop_admission(key, served)
-            }
+            _ => self.drop_admission(key, served),
         }
     }
 
@@ -596,24 +609,120 @@ impl Backend {
         if let Some(g) = served.graph.as_mut() {
             g.adopt_sets();
         }
+        if self.weights[i].bytes == 0 {
+            // measured where it was admitted; the parts' sizes for one that came another way (`admit::kept`), at least
+            let bytes = admit::kept::own_bytes(&served, &[]).max(served.memo.kept.get() as u64).min(u32::MAX as u64) as u32;
+            self.weights[i].bytes = bytes;
+            self.weight += bytes as u64;
+            self.drop_older(key);
+        }
+        self.touch(i);
         self.plans[i] = Some(Served { key, served });
+        self.trim(i);
     }
 
-    /// C3 S4c: `key`'s slot, lent to the execution giving back a plan the memo no longer takes (its catalog reads moved),
-    /// freed with its verdict; nothing when the slot is not lent for `key`.
+    /// A plan of `key`'s source filed for the first time: a source holds one plan, so the admissions of the ones before it
+    /// go, each after its own parked Nodes (D2190), but for one a live portal runs.
+    #[inline(never)]
+    fn drop_older(&mut self, key: PlanKey) {
+        // the statement's place in the plan's list aside (glue `plan_key`'s high bits)
+        let plan = |k: PlanKey| k.generation.0 & (PlanKey::IDENTITY - 1);
+        for i in 0..self.owner_end {
+            let Some(old) = self.plans[i].as_ref().map(|s| s.key) else { continue };
+            if old.handle != key.handle || plan(old) == plan(key) || self.pinned(i) {
+                continue;
+            }
+            if self.memo.peek(old) == Some(Verdict::Served(i as u16)) {
+                self.memo.remove(old);
+            }
+            self.entry.park().drop_key(old);
+            self.plans[i] = None;
+            self.free(i);
+        }
+    }
+
+    #[inline]
+    fn touch(&mut self, i: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(w) = self.weights.get_mut(i) {
+            w.used = self.clock;
+        }
+    }
+
+    /// The least recently run plans go while the level's hold more than its share (`keep::session_plans_keep`), never one of
+    /// the newest few, the one just filed, one out for an execution or one a live portal runs.
+    #[inline]
+    fn trim(&mut self, filed: usize) {
+        if !mempolicy::keep::session_plans_keep(self.weight) {
+            self.trim_past(filed);
+        }
+    }
+
+    #[inline(never)]
+    fn trim_past(&mut self, filed: usize) {
+        // each turn evicts one, so there are no more of them than slots
+        for _ in 0..self.owner_end {
+            if mempolicy::keep::session_plans_keep(self.weight) {
+                return;
+            }
+            let (mut n, mut oldest) = (0, None);
+            for i in 0..self.owner_end {
+                if i != filed && self.plans[i].is_some() && !self.pinned(i) {
+                    n += 1;
+                    let age = self.clock.wrapping_sub(self.weights[i].used);
+                    if oldest.is_none_or(|(a, _)| age > a) {
+                        oldest = Some((age, i));
+                    }
+                }
+            }
+            match oldest {
+                Some((_, i)) if n >= mempolicy::keep::SESSION_NEWEST => self.evict(i),
+                _ => return,
+            }
+        }
+    }
+
+    /// Slot `i`'s plan goes, with its verdict and after the Nodes parked under its key (D2190).
+    fn evict(&mut self, i: usize) {
+        let Some(v) = self.plans[i].take() else { return };
+        // D4081: the victim's own verdict only, never one naming its key's other slot
+        if self.memo.peek(v.key) == Some(Verdict::Served(i as u16)) {
+            self.memo.remove(v.key);
+        }
+        self.forget(v.key.handle);
+        self.free(i);
+    }
+
+    fn free(&mut self, i: usize) {
+        self.owners[i] = None;
+        self.unweigh(i);
+    }
+
+    fn unweigh(&mut self, i: usize) {
+        self.weight -= core::mem::take(&mut self.weights[i].bytes) as u64;
+    }
+
+    /// `key`'s slot, lent to the execution whose plan does not come back, freed with its verdict; nothing when the slot is
+    /// not lent for `key`.
     fn unlend(&mut self, key: PlanKey) {
         if let Some(Verdict::Served(i)) = self.memo.probe(key) {
             if self.lent(i as usize, key) {
                 self.memo.remove(key);
-                self.owners[i as usize] = None;
+                self.free(i as usize);
             }
         }
     }
 
     /// D2190: an execution's admission dropped rather than filed back (its run failed, or another execution of the key
     /// filed first). A Node parked under the key may have been built over it (a recipe reading its parameter copy), so
-    /// the key's parked Nodes drop too: the next execution builds its Node over its own admission.
+    /// the key's parked Nodes drop too: the next execution builds its Node over its own admission. The slot it was lent
+    /// from is freed: left owned and empty, `MAX_PLANS` such keys left every Bind without a slot.
     pub fn drop_admission(&mut self, key: PlanKey, served: Box<Admitted>) {
+        self.unlend(key);
+        self.drop_parked(key, served);
+    }
+
+    fn drop_parked(&mut self, key: PlanKey, served: Box<Admitted>) {
         self.entry.park().drop_for(key.handle);
         drop(served);
     }
@@ -626,7 +735,7 @@ impl Backend {
                 self.forget(key.handle);
                 if !self.orphan(i as usize) {
                     self.plans[i as usize] = None;
-                    self.owners[i as usize] = None;
+                    self.free(i as usize);
                 }
             }
         }
@@ -658,7 +767,7 @@ impl Backend {
             // D3579: a plan a live portal runs stays (`orphan`)
             if self.owners[i].is_some_and(|k| handle.is_none_or(|h| k.handle == h)) && !self.orphan(i) {
                 self.plans[i] = None;
-                self.owners[i] = None;
+                self.free(i);
             }
         }
         while self.owner_end > 0 && self.owners[self.owner_end - 1].is_none() {
@@ -694,7 +803,7 @@ impl Backend {
         if !kept || self.memo.probe(key) == Some(Verdict::Served(i as u16)) || self.pinned(i) {
             return;
         }
-        self.owners[i] = None;
+        self.free(i);
         if let Some(s) = self.plans[i].take() {
             self.drop_admission(key, s.served);
         }
@@ -913,10 +1022,10 @@ mod d1789_slot_owners {
     fn e_hold_a_levels_tables_are_the_per_backend_holders() {
         use core::mem::size_of;
         let mut b = Backend::new_for_test();
-        let tables = b.plans.capacity() * size_of::<Option<Served>>() + b.owners.capacity() * size_of::<Option<PlanKey>>() + b.execs.capacity() * size_of::<Option<Box<ExecSlot>>>();
+        let tables = b.plans.capacity() * size_of::<Option<Served>>() + b.owners.capacity() * size_of::<Option<PlanKey>>() + b.weights.capacity() * size_of::<Weight>() + b.execs.capacity() * size_of::<Option<Box<ExecSlot>>>();
         assert!(tables > 0);
         let held = tables as u64 + memledger::arc_bytes::<gravity_driver::mem::root::Root>();
-        assert_eq!((b._held.owner(), b._held.committed()), (BACKEND_OWNER, held), "the three tables and the admission root's block, charged once");
+        assert_eq!((b._held.owner(), b._held.committed()), (BACKEND_OWNER, held), "the four tables and the admission root's block, charged once");
         assert_eq!(b.off_refusals.owner(), Some(BACKEND_OWNER));
         b.empty_deep();
         assert_eq!(b._held.committed(), held, "an emptied deep level keeps its tables and their charge");
@@ -1001,6 +1110,90 @@ mod d1789_slot_owners {
         assert!(b.remember_served(key(2), admitted(&p)).is_some_and(|j| j != i), "the memo has room for another key");
         b.drop_plans(None);
         assert_eq!(Arc::strong_count(&p), 1, "no plan leaked");
+    }
+
+    /// An execution whose plan does not come back (it failed, its statement was replanned) frees the slot it was lent
+    /// from: more keys than the memo has slots go through one after another and none is refused a slot.
+    #[test]
+    fn a_dropped_admission_frees_the_slot_it_was_lent_from() {
+        let mut b = Backend::new_for_test();
+        let p = program();
+        for h in 0..=MAX_PLANS as u64 {
+            let i = b.remember_served(key(h), admitted(&p)).unwrap_or_else(|| panic!("key {h}: no slot"));
+            let out = b.plans[i].take().expect("filed").served; // checked out, as `take_served`
+            b.drop_admission(key(h), out);
+            assert_eq!((b.lookup(key(h)), b.owners[i]), (None, None), "key {h}: verdict and slot freed");
+        }
+        assert_eq!(Arc::strong_count(&p), 1);
+        // an execution of the key that did come back keeps its plan
+        let i = b.remember_served(key(1), admitted(&p)).expect("filed");
+        b.drop_admission(key(1), admitted(&p));
+        assert!(b.plans[i].is_some() && b.owners[i] == Some(key(1)) && b.lookup(key(1)) == Some(Verdict::Served(i as u16)));
+        // a refusal over a lent slot's verdict frees the slot too: the plan out finds the refusal and is dropped
+        let out = b.plans[i].take().expect("filed").served;
+        b.remember_refusal(key(1));
+        assert_eq!(b.owners[i], None);
+        b.file_back(key(1), out);
+        assert_eq!((b.lookup(key(1)), Arc::strong_count(&p)), (Some(Verdict::Refused), 1));
+    }
+
+    /// Past the level's bytes the least recently run plans go, with their verdicts, slots and weight; the newest few, a plan
+    /// out for an execution and the one just filed stay.
+    #[test]
+    fn past_its_bytes_a_level_keeps_the_plans_it_runs() {
+        let mut b = Backend::new_for_test();
+        let p = program();
+        let heavy = (mempolicy::consts::get(mempolicy::consts::K::SessionPlansBytes) / 6) as u32;
+        let file = |b: &mut Backend, h: u64| {
+            let i = b.remember_served(key(h), admitted(&p)).unwrap_or_else(|| panic!("key {h}: no slot"));
+            b.weight += (heavy - b.weights[i].bytes) as u64;
+            b.weights[i].bytes = heavy;
+            i
+        };
+        let sum = |b: &Backend| b.weights.iter().map(|w| w.bytes as u64).sum::<u64>();
+        let held = |b: &mut Backend| (0..40).filter(|&h| matches!(b.lookup(key(h)), Some(Verdict::Served(_)))).collect::<Vec<u64>>();
+        let first = file(&mut b, 0);
+        let out = file(&mut b, 1);
+        let lent = b.plans[out].take().expect("filed").served; // checked out, as `take_served`
+        for h in 2..20 {
+            file(&mut b, h);
+            assert!(b.admitted(first, key(0)).is_some(), "key {h}: the plan run before every filing stays");
+            assert_eq!(b.weight, sum(&b));
+        }
+        let newest = mempolicy::keep::SESSION_NEWEST as u64;
+        assert_eq!(held(&mut b), [vec![0, 1], (20 - (newest - 1)..20).collect()].concat());
+        assert_eq!(b.weight, (newest + 1) * heavy as u64);
+        // the plan out comes back to its slot
+        b.file_back(key(1), lent);
+        assert!(b.plans[out].as_ref().is_some_and(|s| s.key == key(1)) && b.weights[out].bytes == heavy);
+        b.drop_plans(None);
+        assert_eq!((b.weight, sum(&b), Arc::strong_count(&p)), (0, 0, 1));
+    }
+
+    /// More statements than the memo has slots, each retained by a parked portal that the next ones evict
+    /// (`keyed::unpark`): each plan goes back to its slot, so every later turn finds it filed or takes an evictable slot.
+    #[test]
+    fn evicted_portals_give_their_plans_back() {
+        let mut b = Backend::new_for_test();
+        let p = program();
+        let mut parked = std::collections::VecDeque::new(); // alloc: Cold
+        let (mut admitted_now, turns) = (0, 3 * MAX_PLANS as u64);
+        for h in (0..turns).map(|t| t % (MAX_PLANS as u64 / 2)) {
+            let i = match b.lookup(key(h)) {
+                Some(Verdict::Served(i)) if b.admitted(i as usize, key(h)).is_some() => i as usize,
+                _ => {
+                    admitted_now += 1;
+                    b.remember_served(key(h), admitted(&p)).expect("a slot")
+                }
+            };
+            parked.push_back((key(h), b.plans[i].take().expect("filed").served)); // alloc: Cold
+            if parked.len() > 8 {
+                let (k, a) = parked.pop_front().expect("parked");
+                b.give_back_away(k, a);
+            }
+        }
+        assert_eq!(admitted_now, MAX_PLANS / 2, "each statement admitted once");
+        assert_eq!(b.owners.iter().flatten().count(), MAX_PLANS / 2);
     }
 
     /// W8-EQUIVCLASS-SORTOP (code review r1 S1): an admission holding the no-order-proc raise is never filed (no verdict,

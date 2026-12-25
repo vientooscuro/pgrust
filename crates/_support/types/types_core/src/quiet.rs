@@ -963,6 +963,40 @@ pub const CALL_LOCAL_ACT: [Fact; 10] = [
     (274, "timeofday", "backend/utils/adt/timestamp.c timeofday: gettimeofday formatted as text"),
 ];
 
+/// nextval (`CALL_LOCAL_ACT`): the one row whose act outlasts the call, a number no other call gets.
+pub const NEXTVAL: u32 = 1574;
+
+/// current_setting(text) and (text, bool), pg_show_all_settings.
+pub const CURRENT_SETTING: [u32; 3] = [2077, 3294, 2084];
+
+/// STABLE builtins whose answer DDL between two calls moves: an object's name, definition, comment, visibility or
+/// privileges read from the catalogs (reg* input and output, to_reg*, format_type, pg_get_*def, obj_description,
+/// has_*_privilege, pg_has_role, ..). Those that print another type's value through its output function (concat,
+/// to_json, array_out) and the enum functions are not listed.
+pub fn reads_catalog(funcid: u32) -> bool {
+    matches!(
+        funcid,
+        44 | 45 | 638 | 1079 | 1081 | 1215 | 1216 | 1348 | 1349 | 1387 | 1402 | 1403 | 1573 | 1640..=1643 | 1662 | 1665 | 1716
+            | 1922..=1927 | 1993 | 2079..=2083 | 2093 | 2098 | 2162 | 2165 | 2181..=2186 | 2212..=2221 | 2232 | 2250..=2273
+            | 2390..=2395 | 2504..=2509 | 2705..=2710 | 2730 | 2999 | 3000..=3029 | 3034 | 3138..=3143 | 3159 | 3298 | 3299
+            | 3352 | 3382 | 3403 | 3408 | 3415 | 3454 | 3476 | 3479 | 3492..=3495 | 3537 | 3736 | 3737 | 3756..=3758 | 3768
+            | 3771 | 3772 | 3808 | 3815 | 3829 | 3839 | 3842 | 3843 | 3954 | 4084..=4086 | 4092 | 4093 | 4098 | 4193..=4195
+            | 6120 | 6121 | 6173 | 6174 | 6197 | 6205..=6207 | 6317 | 6348..=6350 | 6385
+    )
+}
+
+/// The settings an IMMUTABLE builtin of PostgreSQL reads all the same: float4out / float8out and the geometric types' output
+/// (extra_float_digits), byteaout, quote_ident (quote_all_identifiers), interval_out, the xml functions.
+pub const IMMUTABLE_READS: [&str; 8] = ["extra_float_digits", "bytea_output", "quote_all_identifiers", "IntervalStyle", "DateStyle", "TimeZone", "xmlbinary", "xmloption"];
+
+/// Not VOLATILE, yet two calls in one transaction may answer differently: an `INSERT_MOVES` builtin, statement_timestamp,
+/// pg_current_xact_id / txid_current (the first call assigns the xid), pg_conf_load_time, pg_cursor,
+/// pg_prepared_statement, pg_listening_channels, pg_my_temp_schema, pg_is_other_temp_schema, pg_trigger_depth,
+/// pg_sequence_parameters.
+pub fn moves_in_transaction(funcid: u32) -> bool {
+    insert_moves(funcid) || matches!(funcid, 2648 | 5059 | 2943 | 2034 | 2511 | 2510 | 3035 | 2854 | 2855 | 3163 | 3078)
+}
+
 /// Builtin `funcid` acts only inside its call (`CALL_LOCAL_ACT`).
 pub fn call_local_act(funcid: u32) -> bool {
     has(&CALL_LOCAL_ACT, funcid)

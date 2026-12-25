@@ -446,6 +446,20 @@ impl TempCharge {
     }
 }
 
+/// A temp file's bytes counted against `temp_file_limit` past its close: held by what keeps its blocks (a mapping of it).
+pub struct TempHeld(Arc<TempCharge>);
+
+impl Drop for TempHeld {
+    fn drop(&mut self) {
+        self.0.shrink_to(0);
+    }
+}
+
+/// Takes the charge of open temp file `file`, which its close then does not credit; the file is written no more.
+pub fn hold_temp_charge(file: File) -> Option<TempHeld> {
+    with_fd(|fd| fd.vfd_cache[file.0 as usize].temp.take().map(TempHeld))
+}
+
 static NAMED_TEMP: pgsync::Mutex<BTreeMap<String, Arc<TempCharge>>> = pgsync::Mutex::new(BTreeMap::new());
 
 fn named_temp() -> pgsync::MutexGuard<'static, BTreeMap<String, Arc<TempCharge>>> {

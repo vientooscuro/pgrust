@@ -132,6 +132,8 @@ pub struct Exec {
     /// the members running), `NO_OWNER` outside one. `defer_fed` passes it by: it keeps its members' slots for the
     /// statement (D3515) and reads none of their rows.
     nest_owner: usize,
+    /// A recheck's: the CTEs whose one store it reads as the statement left it (`skip_shared`), by pulled pipeline.
+    shared: Vec<u16>,
 }
 
 /// `Exec::nest_owner` outside an out-of-order run.
@@ -678,6 +680,7 @@ impl Entry {
     }
 
     fn release(&mut self, key: Option<PlanKey>, mut node: Box<Node>) {
+        node.rechecks = false;
         if node.state() == NodeState::Bound {
             node.drop_error_locks();
         }
@@ -728,7 +731,7 @@ impl Entry {
             return Err(e);
         }
         let empty_past = past_words(program.pipelines.len());
-        Ok(Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id: binding as *const Binding<'_> as *const (), slot_salt: None, lease, empty: 0, empty_past, resume_next: false, nest_owner: NO_OWNER })
+        Ok(Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id: binding as *const Binding<'_> as *const (), slot_salt: None, lease, empty: 0, empty_past, resume_next: false, nest_owner: NO_OWNER, shared: Vec::new() })
     }
 
     pub fn run(&mut self, exec: &mut Exec, binding: &mut Binding<'_>, call: Call) -> Result<Step> {
@@ -1137,6 +1140,9 @@ impl Entry {
         if exec.node.program().pipelines.get(last as usize).is_none_or(|x| crate::pull::is_emit(exec.node.program(), last as usize) || x.produces().is_none()) {
             return Err(Error::Refused(format!("gravity: Bug: pulled pipeline {last} does not end in a breaker (its store; M8 RT-2f)").into())); // alloc: Cold
         }
+        if exec.shared.contains(&last) {
+            return Err(Error::Refused("gravity: a recheck of a changed row reads past the rows of a CTE the statement has read".into())); // alloc: Cold
+        }
         match exec.node.pull_phase(last) {
             1 => return Ok(Pulled::Done),
             2 => return Err(Error::Refused(format!("gravity: a pulled set (pipeline {last}) read again after its error (M8 RT-2f)").into())), // alloc: Cold
@@ -1308,6 +1314,14 @@ impl Entry {
     /// pull.
     pub fn skip_pulled(&mut self, exec: &mut Exec, readers: &[usize]) -> Result<()> {
         self.skip_kept(exec, readers, false)
+    }
+
+    /// `skip_pulled` on a recheck node: the store is the statement's, and so is how far its plan ran, which this node does not
+    /// know. A pull from here would run the plan from its first row and append to the rows the statement stored, so
+    /// `pull_nested` refuses one.
+    pub fn skip_shared(&mut self, exec: &mut Exec, readers: &[usize]) -> Result<()> {
+        exec.shared.push(exec.next_pipeline as u16); // alloc: Cold
+        self.skip_pulled(exec, readers)
     }
 
     /// setop_rec-0043: the next pipeline is a CTE's plan a rerun set re-arms (its member, owned by `owner`, pulled by
@@ -1726,6 +1740,7 @@ impl Entry {
         self.stats.rechecks += 1;
         let stopped_instr = core::mem::replace(&mut self.recheck_instr, core::ptr::null_mut());
         let mut node = self.acquire(key, program, derive)?;
+        node.rechecks = true;
         for i in 0..program.sites.len() {
             if let Some(s) = node.source_mut(i) {
                 substitute(i, s);
@@ -1798,7 +1813,7 @@ impl Entry {
         // D732: a COPY mark's scan emits the stopped row's stored datum alone
         node.set_copies(Some(r.positions));
         let empty_past = past_words(node.program().pipelines.len());
-        let mut exec = Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id, slot_salt: None, lease: r.lease, empty: 0, empty_past, resume_next: false, nest_owner: NO_OWNER };
+        let mut exec = Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id, slot_salt: None, lease: r.lease, empty: 0, empty_past, resume_next: false, nest_owner: NO_OWNER, shared: Vec::new() };
         let mut ran = Ok(());
         while exec.next_pipeline < stopped && ran.is_ok() {
             let q = exec.next_pipeline;

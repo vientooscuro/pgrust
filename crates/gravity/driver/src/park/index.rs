@@ -194,6 +194,14 @@ impl Park {
         got
     }
 
+    /// The entry put least recently of a park that may have empty slots, which `lru_victim` would take for the oldest.
+    pub(super) fn oldest(&self) -> Option<usize> {
+        if self.ix.on && !index_check() {
+            return (self.live != 0).then_some(self.ix.oldest as usize);
+        }
+        (0..self.slots.len()).filter_map(|i| self.slots[i].as_ref().map(|e| (e.stamp, i))).min().map(|(_, i)| i)
+    }
+
     fn at(&self, i: u32) -> &Entry {
         self.slots[i as usize].as_ref().expect("an indexed slot holds its entry")
     }

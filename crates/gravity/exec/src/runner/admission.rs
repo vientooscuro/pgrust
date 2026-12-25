@@ -86,7 +86,7 @@ pub(super) fn lookup_or_admit(b: &mut Backend, key: PlanKey, cplan: CachedPlanHa
     // (`whole_read`) is routed to the entry, whose start reads the portal's kind and whose first run reads an Execute's
     // max_rows (admit/entry `start_counts`, `counted_partial`, `counted_whole_read`)
     let mut slot = None;
-    admit_any(b, b.admit_mcx(), pstmt, params, true, false, WORDS, &mut slot)?;
+    admit_any(b, b.admit_mcx(), pstmt, params, plancache::CachedPlanNotes(cplan), true, false, WORDS, &mut slot)?;
     match slot {
         Some(a) => {
             b.cache.insert(Some(key), a.program.clone());
@@ -116,9 +116,10 @@ const NO_PROC_UNFILED: &str = "bind: a plan raising a missing order proc is neve
 /// D2663, C3 S4c: bind's fallthrough line for an admission a catalog change overtook (the memo never files it).
 const CATALOG_UNFILED: &str = "bind: a catalog row the admission read changed during it: the plan is not filed in the memo";
 
-/// The memo key of `pstmt` under `cplan` (its place in the plan's list), `None` for a custom plan or none.
+/// The memo key of `pstmt` under `cplan` (its place in the plan's list), `None` for a custom plan or none, and for a plan
+/// that is gone: a cleanup asks after the abort released the portal's plan.
 pub fn entry_key(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>) -> Option<PlanKey> {
-    if cplan.is_null() {
+    if cplan.is_null() || !plancache::CachedPlanLives(cplan) {
         return None;
     }
     let i = plancache::CachedPlanStmtList(cplan).iter().position(|s| core::ptr::eq(s as *const PlannedStmt<'_> as *const u8, pstmt as *const PlannedStmt<'_> as *const u8))?;
@@ -235,6 +236,16 @@ pub fn admissions() -> u64 {
 /// nor does a reader the start cannot see count (admit/entry `start_counts`: the protocol's unnamed portal is a whole reader
 /// until an Execute's max_rows reaches its first run).
 pub fn admit_unkeyed(b: &mut Backend, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, completion: bool, explain: bool) -> PgResult<Option<Admitted>> {
+    admit_noted(b, pstmt, params, None, completion, explain)
+}
+
+/// `admit_unkeyed` of `cplan`'s own statement (never a copy of it), which may be a published plan with notes.
+pub fn admit_keyed(b: &mut Backend, cplan: CachedPlanHandle, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, completion: bool) -> PgResult<Option<Admitted>> {
+    let own = plancache::CachedPlanStmtList(cplan).first().is_some_and(|s| core::ptr::eq(s, pstmt));
+    admit_noted(b, pstmt, params, own.then(|| plancache::CachedPlanNotes(cplan)).flatten(), completion, false)
+}
+
+fn admit_noted(b: &mut Backend, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, notes: Option<&'static plancache::PlanNotes>, completion: bool, explain: bool) -> PgResult<Option<Admitted>> {
     prime_once();
     if !admit::offered(pstmt) {
         b.note_fallthrough(admit::NOT_OFFERED);
@@ -242,7 +253,7 @@ pub fn admit_unkeyed(b: &mut Backend, pstmt: &'static PlannedStmt<'static>, para
     }
     let counted = !completion && !explain && crate::admit::entry::start_counts(pstmt);
     let mut slot = None;
-    admit_any(b, b.admit_mcx(), pstmt, params, !completion, counted, WORDS, &mut slot)?;
+    admit_any(b, b.admit_mcx(), pstmt, params, notes, !completion, counted, WORDS, &mut slot)?;
     Ok(slot)
 }
 
@@ -305,11 +316,12 @@ const OFF: &str = "admit: the graph admission is off (pgrust.gravity_admit = sha
 /// into the caller's slot `out` (admit `graph`), `Some` exactly when this answers `Ok(true)`; a refusal or an error leaves
 /// it empty.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn admit_any(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, extended: bool, counted: bool, words: usize, out: &mut Option<Admitted>) -> PgResult<bool> {
+pub(super) fn admit_any(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, notes: Option<&'static plancache::PlanNotes>, extended: bool, counted: bool, words: usize, out: &mut Option<Admitted>) -> PgResult<bool> {
     // H16 (d): a code-cache miss in this admission is tier 0 only under the rows the statement reads (knobs/tier0.rs; computed
     // at the first miss, never on a hit)
     let rows = || crate::inputs::knobs::tier0::rows_read(pstmt, mcx);
-    match admit::redelivering(|| gravity_backend::with_row_estimate(&rows, || admit_either(b, mcx, pstmt, params, extended, counted, words, &mut *out))) {
+    let (net, (used, blocks), memo) = (memledger::net_now(), b.admit_ctx_bytes(), b.graph_words.len());
+    match admit::redelivering(|| gravity_backend::with_row_estimate(&rows, || admit_either(b, mcx, pstmt, params, notes, extended, counted, words, &mut *out))) {
         Ok(true) => {}
         r => {
             *out = None;
@@ -330,6 +342,18 @@ pub(super) fn admit_any(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static Plan
             a.registry.set_merge_ops(crate::ops::modifytable::statement::merge_ops(pstmt));
         }
     }
+    if let Some(a) = a.as_ref() {
+        let (used_now, blocks_now) = b.admit_ctx_bytes();
+        let placed = used_now as i64 - used as i64;
+        // a program new to this level: its cache and the memos by its content took their part of the account too, which
+        // outlives the admission, so its own parts are summed (`admit::kept`)
+        let own = if b.graph_words.len() != memo {
+            admit::kept::own_bytes(a, &[]) as i64
+        } else {
+            memledger::net_now() - net - (blocks_now as i64 - blocks as i64) + core::mem::size_of::<Admitted>() as i64
+        };
+        a.memo.kept.set((own + placed).clamp(0, u32::MAX as i64) as u32);
+    }
     Ok(true)
 }
 
@@ -338,6 +362,25 @@ pub(super) fn admit_any(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static Plan
 /// `IterDesc::through`); the simple protocol's run is whole. A Shape by its text, as lowerv4's walls. A union a qual or a
 /// join only drops rows of (`IterDesc::thin`) is served: its pull asks for the rows each run owes (`thin_pull`).
 const COUNTED_PULL: &str = "Shape: a recursive union read through another CTE's plan no breaker reads whole, under a pull that may count its rows (a cursor FETCH n, an SPI cursor or a PL/pgSQL FOR loop, a SQL function's lazy row, a bounded Execute): the lowering runs that plan's seed whole before its first row, which a non-terminating union never ends, where PG returns the first n rows at once (D2230)";
+
+/// `COUNTED_PULL` as an error: what a run read ahead of its reader gives when it meets its bound (admit/entry `run_ahead`).
+pub(crate) fn counted_pull_error() -> Box<types_error::PgError> {
+    refused(&format!("graph: protocol: {COUNTED_PULL}")) // alloc: Cold
+}
+
+/// `why` is `COUNTED_PULL`'s refusal.
+pub(crate) fn counted_pull_refused(why: &str) -> bool {
+    why.contains(COUNTED_PULL)
+}
+
+/// `a` returns rows before an error PostgreSQL's reader may never reach (D2732, D2805): not served ahead of a reader that may
+/// stop.
+pub(crate) fn loud_pull(a: &Admitted) -> Option<&'static str> {
+    if seed_pull(a) {
+        return Some(LOUD_PULL);
+    }
+    set_pull(a).then_some(LOUD_SET_PULL)
+}
 
 /// lowerv4 ops/setop/recursive.rs names such a union (`IterDesc::through`) in the Generation protocol's `peer`.
 fn counted_pull(a: &Admitted) -> bool {
@@ -389,7 +432,7 @@ pub(crate) fn counted_refused(a: &Admitted) -> bool {
 /// D4454: a refused admission leaves `out` empty (its admission dropped where the by-value one was); an error leaves it to
 /// `admit_any`, which empties it.
 #[allow(clippy::too_many_arguments)]
-fn admit_either(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, extended: bool, counted: bool, words: usize, out: &mut Option<Admitted>) -> PgResult<bool> {
+fn admit_either(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamListHandle, notes: Option<&'static plancache::PlanNotes>, extended: bool, counted: bool, words: usize, out: &mut Option<Admitted>) -> PgResult<bool> {
     // a Foreign Scan, a Custom Scan or a foreign result relation: the statement's 0A000, never lowered nor handed off.
     // D4600 (`lean`): under the graph admission the check runs where a front hit does not answer it (admit `admit_in`:
     // on every road but a front hit), and again ahead of any refusal or error the admission ends in, so such a statement
@@ -402,7 +445,7 @@ fn admit_either(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static PlannedStmt<
     b.admissions += 1;
     let graph = if graph_mode {
         let admit_graph = || {
-            let r = admit::graph(b, mcx, pstmt, params, &mut *out);
+            let r = admit::graph(b, mcx, pstmt, params, notes, &mut *out);
             if !matches!(r, Ok(Ok(()))) {
                 *out = None;
                 if late {

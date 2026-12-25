@@ -41,12 +41,22 @@ fn bind_writes_the_header_cells_and_hands_identity_to_the_sources() {
     let _ = Snapshot(0);
 }
 
+/// Every byte of the image is as it was built, the out block's aside: a block's rows are written over the last ones, so
+/// what an execution left there is read by none (`Node::out_block`).
 #[test]
 fn apply_then_remove_leaves_the_node_bit_identical() {
     let program = Arc::new(p_join(4));
     let mut derive = FakeDerive::new([orders, order_lines, no_rows, no_rows]);
     let mut node = Node::build(program, &mut derive);
     let built = node.image().to_vec();
+    let out = node.out_block();
+    assert_eq!(out.len(), 4 * 6 * 9, "four rows of six columns, a word and a flag each, and nothing by reference");
+    let as_built = |node: &Node| {
+        assert_eq!(node.out_block(), out);
+        assert_eq!(node.image().len(), built.len());
+        assert_eq!(node.image()[..out.start], built[..out.start]);
+        assert_eq!(node.image()[out.end..], built[out.end..]);
+    };
     let flag = AtomicU8::new(0);
     for _ in 0..20 {
         let sink = FakeSink::new();
@@ -58,11 +68,11 @@ fn apply_then_remove_leaves_the_node_bit_identical() {
         assert_ne!(node.image(), &built[..]);
         node.remove();
         node.reset();
-        assert_eq!(node.image(), &built[..]);
+        as_built(&node);
         node.park();
         assert_eq!(node.state(), NodeState::Parked);
         node.unpark();
-        assert_eq!(node.image(), &built[..]);
+        as_built(&node);
     }
 }
 

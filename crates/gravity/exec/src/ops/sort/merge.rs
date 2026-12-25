@@ -383,6 +383,7 @@ impl Merge for Resident {
             Err(Error::OutOfMemory { .. }) => return Err(Error::Unsupported(gravity_abi::status::UNSUPPORTED_SPILL)),
             r => r?,
         };
+        RunShape::begin();
         let cmp = |a: usize, b: usize| raw::cmp_rows(&s, a, b);
         let mut cut_runs: ChargedVec<cut::Run<'_>> = ChargedVec::new(o, Kind::Sort); // alloc: Exec charged o
         cut_runs.with_vec(|v| v.extend(runs.iter().map(|&(base, rows)| cut::Run::Mem { base, rows: rows as u64, rb: rbu }))); // alloc: Exec charged o
@@ -398,6 +399,9 @@ impl Merge for Resident {
             cut::cut_into(r, splitters, &cmp, pos.as_mut_slice(&a))?;
             // a resident run's positions are under its rows (u32)
             at.with_vec(|v| v.extend(pos.as_slice(&a).iter().map(|&x| x as u32))); // alloc: Exec charged o
+        }
+        if RunShape::failed() {
+            return Err(Error::host("gravity: runs.sort: a merge compare failed"));
         }
         let out = (0..=parts).map(|p| (0..runs.len()).map(|r| at[r * (parts + 1) + p] as u64).sum()).collect();
         let mut vsum: ChargedVec<u64> = ChargedVec::new(o, Kind::Sort); // alloc: Exec charged o

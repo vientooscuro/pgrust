@@ -308,7 +308,10 @@ fn mem_wait_end() {
 /// session that has gone quiet (H0: 5.6 GB of 14.7 GB held idle).
 fn idle_shed() {
     let _ = crate::with_existing_backend(|b| b.entry.park().shed_all());
-    crate::admit::reentry::for_each_idle(|b| b.plan_scratch.drain());
+    crate::admit::reentry::for_each_idle(|b| {
+        b.entry.park().trim_idle();
+        b.plan_scratch.drain();
+    });
     // D4550: S5's plan memo (a per-backend cache) trims at idle too: dropped whole
     super::point::idle_release();
 }
@@ -319,8 +322,17 @@ fn idle_shed() {
 /// start cannot see count (the protocol's unnamed portal): an Execute's max_rows on it starts it again as a partial reader
 /// or refuses it (admit/entry `counted_partial`, `counted_whole_read`).
 pub fn whole_read(a: &Admitted) -> bool {
+    whole_pipelines(a) || super::admission::counted_refused(a)
+}
+
+/// `whole_read` for a reader a recursive union run whole through another CTE's plan (D2230) is no reason to refuse.
+pub(crate) fn whole_read_but_union(a: &Admitted) -> bool {
+    whole_pipelines(a) || super::admission::loud_pull(a).is_some()
+}
+
+fn whole_pipelines(a: &Admitted) -> bool {
     let whole = |p: &Program| p.pipelines.iter().any(|x| x.whole_read);
-    whole(&a.program) || a.graph.as_ref().is_some_and(|g| g.arms.iter().any(|x| whole(&x.program)) || g.inits.iter().any(|x| whole(&x.program))) || super::admission::counted_refused(a)
+    whole(&a.program) || a.graph.as_ref().is_some_and(|g| g.arms.iter().any(|x| whole(&x.program)) || g.inits.iter().any(|x| whole(&x.program)))
 }
 
 /// D2044: a program of the statement's declares a Volatile proto tagged `VOLATILE_ONCE_STORE` (lowerv4 srf/function_store.rs).

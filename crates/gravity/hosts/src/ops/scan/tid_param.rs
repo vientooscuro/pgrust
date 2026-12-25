@@ -62,6 +62,15 @@ pub struct ParamTid {
 }
 
 impl Source for ParamTid {
+    fn rest(&mut self) {
+        self.inner.rest();
+        self.scratch.rest();
+    }
+
+    fn context_bytes(&self) -> usize {
+        self.inner.context_bytes() + self.scratch.held_bytes()
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         self.scratch.home_statement();
         self.inner.bind(b)

@@ -2,7 +2,7 @@ use crate::host_abi::*;
 use super::polled::{sort_by, Poll, Stopped, SORT_RUN};
 
 pub use super::raw::rowsort::{cmp_rows, sort_adopt, sort_begin, sort_begin_at, sort_held_end, sort_full, sort_full_var, sort_image, sort_image_raw, sort_last, sort_last_var, sort_next, sort_next_at, sort_open, sort_open_put, sort_open_var, sort_open_var_put, sort_stop, sort_stop_at, sort_total, sort_total_at, spool_begin, spool_full, spool_last, spool_open, spool_view, spool_view_slice, var_shape, RowCmp};
-pub use super::raw::rowsort::{begin_slices, next_slices, slices_area_bytes};
+pub use super::raw::rowsort::{begin_slices, next_slices, slices_area_bytes, sort_span, span_scratch};
 pub(crate) use super::raw::rowsort::{big_put, full_var_by, hosted_procs, last, last_big, next_in, open_big, permute_rows, permute_small, point_images, put, reader_of, relaid, sort_rows_by, spool_pointed, stash_of, stash_row, tbl_shape, VarPrep, VarPut, Head};
 
 // ---- the full sort's entries (rowsort.rs h_rowsort_open / full / last, begin / next / stop) ----
@@ -42,12 +42,13 @@ impl SortSpec {
 /// `Lenient`, any other key ordered by its comparator through fmgr (`KFLAG_HOSTED`: a support function that may reach user
 /// code, as a record's, an array's or a range's over a user type does), where std's sort (Rust 1.81+) panics on an order
 /// that is not total ("user-provided comparison function does not correctly implement a total order"), so PostgreSQL's
-/// qsort orders them (`pg_qsort`: a permutation of the input whatever the comparator answers, no panic, no read out of
-/// bounds); `Exact`, a user comparator's key (`KFLAG_USER`): PostgreSQL's qsort over the rows in arrival order, stopping at
-/// the first raise (`sort_exact`).
+/// qsort orders them (`sort_exact`: a permutation of the input whatever the comparator answers, no panic, no read out of
+/// bounds, stopping at the first raise); `Exact`, a user comparator's key (`KFLAG_USER`): the same over the rows in arrival
+/// order; `Qsort`, an `Images` compare in PostgreSQL's qsort order (`RUN_PG_SORT`), which reads no failure per compare.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Order {
     Images,
+    Qsort,
     Lenient,
     Exact,
 }
@@ -55,22 +56,21 @@ pub(crate) enum Order {
 /// `idx` in `cmp`'s order under `order` (`Order`): never a panic on a comparator whose order is not total, but `Images`'s.
 pub(crate) fn sort_by_order<T: Copy>(idx: &mut [T], order: Order, cmp: &dyn Fn(T, T) -> Ordering) {
     match order {
-        Order::Exact => sort_exact(idx, cmp),
-        Order::Lenient => gravity_fn::pg_qsort::pg_qsort(idx, |&a, &b| cmp(a, b) as i32),
+        Order::Exact | Order::Lenient => sort_exact(idx, cmp),
+        Order::Qsort => gravity_fn::pg_qsort::pg_qsort(idx, |&a, &b| cmp(a, b) as i32),
         Order::Images => idx.sort_unstable_by(|&a, &b| cmp(a, b)),
     }
 }
 
 /// D4411: `sort_by_order` as a polled step (polled.rs): a run's full sort was one kernel call with no poll, so a cancel
 /// waited for all of it (seconds on a large run). `Images` is `polled::sort_by` (runs of `SORT_RUN`
-/// by std's sort, merged into `scratch`: up to `SORT_RUN` elements it orders as `sort_by_order` does); `Lenient` and
-/// `Exact` are PostgreSQL's qsort with its interrupt check (the same compares in the same order as `sort_by_order`'s, the
+/// by std's sort, merged into `scratch`: up to `SORT_RUN` elements it orders as `sort_by_order` does); the others are PostgreSQL's qsort with its interrupt check (the same compares in the same order as `sort_by_order`'s, the
 /// check where sort_template.h's CHECK_FOR_INTERRUPTS sits), a tick per `BATCH` checks. `scratch` holds `idx.len()`
 /// elements for an `Images` sort past `SORT_RUN` (`polled_scratch`), else none. `Err`: `idx` holds its elements in no order.
 pub(crate) fn sort_by_order_polled<T: Copy>(poll: &mut Poll<'_>, idx: &mut [T], scratch: &mut [T], order: Order, cmp: &dyn Fn(T, T) -> Ordering) -> Result<(), Stopped> {
     let mut k = 0usize;
     match order {
-        Order::Exact => {
+        Order::Exact | Order::Lenient => {
             let r = gravity_fn::pg_qsort::pg_qsort_arg_interruptible(
                 idx,
                 |&a, &b| {
@@ -88,7 +88,7 @@ pub(crate) fn sort_by_order_polled<T: Copy>(poll: &mut Poll<'_>, idx: &mut [T], 
                 _ => Ok(()),
             }
         }
-        Order::Lenient => gravity_fn::pg_qsort::pg_qsort_interruptible(idx, |&a, &b| cmp(a, b) as i32, || {
+        Order::Qsort => gravity_fn::pg_qsort::pg_qsort_interruptible(idx, |&a, &b| cmp(a, b) as i32, || {
             k += 1;
             poll.batch(k)
         }),
@@ -208,6 +208,9 @@ pub struct VarShape {
 
 thread_local! {
     pub(crate) static CMP_ERR: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// A comparator raised since the last `RowCmp::of` (a sort's, a put's or a merge step's start): beside `CMP_ERR`, whose
+    /// flag a statement that ended may leave set. Not in `RowCmp`: a cell there would have every compare re-read its fields.
+    pub(crate) static RAISED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 gravity_fn::leader_tls::leader_tls! {
@@ -234,15 +237,11 @@ pub(crate) fn var_cmp_as(coll: u32, bpchar: bool, x: &[u8], y: &[u8]) -> Orderin
     }
     match gravity_fn::typesem::collation::sort_compare(x, y, coll) {
         Ok(c) => c.cmp(&0),
-        Err(e) => {
-            gravity_fn::stash_error(e);
-            CMP_ERR.with(|c| c.set(true));
-            Ordering::Equal
-        }
+        Err(e) => order_failed(e),
     }
 }
 
-/// USEROP (`KFLAG_USER`): `idx` (a run's rows in arrival order) in PostgreSQL's qsort order (pg_qsort_arg: port/qsort.c's
+/// USEROP (`KFLAG_USER`) and `Lenient`: `idx` (a run's rows in arrival order) in PostgreSQL's qsort order (pg_qsort_arg: port/qsort.c's
 /// sort_template, the same pairs in the same order as PG's tuplesort over its memtuples), stopping at the first compare
 /// that raised (`CMP_ERR` set, its error stashed for the caller), as PG's error leaves the sort.
 pub(crate) fn sort_exact<T: Copy>(idx: &mut [T], cmp: &dyn Fn(T, T) -> Ordering) {
@@ -252,11 +251,12 @@ pub(crate) fn sort_exact<T: Copy>(idx: &mut [T], cmp: &dyn Fn(T, T) -> Ordering)
     });
 }
 
-/// A sort's key comparator that failed to bind or raised (`keysem::call::order`'s `Err`): its error stashed and `CMP_ERR`
+/// A sort's key comparator that failed to bind or raised (`keysem::call::order`'s `Err`, a collation's): its error stashed and `CMP_ERR`
 /// set (the caller reports it after the sort); the pair compares equal.
 pub(crate) fn order_failed(e: Box<gravity_fn::PgError>) -> Ordering {
     gravity_fn::stash_error(e);
     CMP_ERR.with(|c| c.set(true));
+    RAISED.with(|r| r.set(true));
     Ordering::Equal
 }
 
@@ -268,13 +268,14 @@ thread_local! {
     pub(crate) static BIG: core::cell::Cell<(usize, *mut u8, usize, bool, usize)> = const { core::cell::Cell::new((0, core::ptr::null_mut(), 0, false, 0)) };
 }
 
-/// D3375 N7: this thread's sort state that lives across a compare: `CMP_ERR`, a merge emit's `STASH` / `BIG`, and D1330's
+/// D3375 N7: this thread's sort state that lives across a compare: `CMP_ERR` and `RAISED`, a merge emit's `STASH` / `BIG`, and D1330's
 /// `WANT` arm with its generation. A SQL / PL comparator's own statements are served (gravity_fn keysem `call` holds no
 /// borrow across the call) and may sort on this thread in turn; the exec entry saves this before a statement runs at a
 /// level and puts it back after (exec admit reentry `run_at`), so a nested sort never hands its flag, its stash or its
 /// arm to the compare loop it ran under (a comparator that caught its body's sort error compares on, as in PostgreSQL).
 pub struct SortThreadState {
     cmp_err: bool,
+    raised: bool,
     stash: (*mut u8, usize, usize, usize),
     big: (usize, *mut u8, usize, bool, usize),
     want: (usize, u64, usize),
@@ -285,6 +286,7 @@ pub struct SortThreadState {
 pub fn save_thread_state() -> SortThreadState {
     SortThreadState {
         cmp_err: CMP_ERR.with(|c| c.get()),
+        raised: RAISED.with(|c| c.get()),
         stash: STASH.with(|c| c.get()),
         big: BIG.with(|c| c.get()),
         want: WANT.with(|c| c.get()),
@@ -295,6 +297,7 @@ pub fn save_thread_state() -> SortThreadState {
 /// D3375 N7: `s` put back (the statement that ran since `save_thread_state` has ended or suspended).
 pub fn restore_thread_state(s: SortThreadState) {
     CMP_ERR.with(|c| c.set(s.cmp_err));
+    RAISED.with(|c| c.set(s.raised));
     STASH.with(|c| c.set(s.stash));
     BIG.with(|c| c.set(s.big));
     WANT.with(|c| c.set(s.want));
@@ -336,6 +339,11 @@ pub fn trim_levels(levels: usize) {
     });
 }
 
+/// The outermost statement's end: under it no compare loop waits for its state, and one a raise left must not meet the next.
+pub fn forget_thread_state() {
+    restore_thread_state(SortThreadState::idle());
+}
+
 /// D3620: the state `save_at(level)` kept, put back.
 pub fn restore_at(level: usize) {
     if let Some(s) = SAVED.with(|v| v.borrow_mut().get_mut(level).map(|s| core::mem::replace(s, SortThreadState::idle()))) {
@@ -346,7 +354,7 @@ pub fn restore_at(level: usize) {
 impl SortThreadState {
     /// A slot no save has filled (`save_at`'s growth).
     fn idle() -> SortThreadState {
-        SortThreadState { cmp_err: false, stash: (core::ptr::null_mut(), 0, 0, 0), big: (0, core::ptr::null_mut(), 0, false, 0), want: (0, 0, 0), want_gen: 0 }
+        SortThreadState { cmp_err: false, raised: false, stash: (core::ptr::null_mut(), 0, 0, 0), big: (0, core::ptr::null_mut(), 0, false, 0), want: (0, 0, 0), want_gen: 0 }
     }
 }
 
@@ -361,6 +369,28 @@ const _: () = assert!(size_of::<runmerge::RunMerge>() <= 64);
 pub const SPOOL_SPILLED_WHAT: &str = "a spool past its share (M8 L5a: the spilled spool)";
 
 pub(crate) static SPOOL_EMPTY: [u64; SORTRUN_HDR / 8 + 2] = [0; SORTRUN_HDR / 8 + 2];
+
+#[cfg(test)]
+mod thread_state_tests {
+    use super::*;
+
+    /// A compare that raised leaves its error behind: the outermost statement's end takes it, a nested one's puts back what
+    /// the loop under it had.
+    #[test]
+    fn a_raise_reaches_neither_the_loop_below_nor_the_next_statement() {
+        let err = || CMP_ERR.with(|c| c.get());
+        BIG.with(|c| c.set((3, core::ptr::null_mut(), 5, true, 7)));
+        save_at(1);
+        CMP_ERR.with(|c| c.set(true));
+        BIG.with(|c| c.set((0, core::ptr::null_mut(), 0, false, 0)));
+        restore_at(1);
+        assert_eq!((err(), BIG.with(|c| c.get()).2), (false, 5));
+        CMP_ERR.with(|c| c.set(true));
+        forget_thread_state();
+        assert_eq!((err(), BIG.with(|c| c.get()).2, STASH.with(|c| c.get()).1), (false, 0, 0));
+        trim_levels(0);
+    }
+}
 
 #[cfg(test)]
 mod d1328_stash_bound_tests {
@@ -635,6 +665,71 @@ mod total_order {
         let mut idx: Vec<u32> = (0..300).rev().collect(); // alloc: Exec
         sort_by_order(&mut idx, Order::Images, &|a, b| a.cmp(&b));
         assert!(idx.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// A comparator's first raise ends a `Lenient` sort as it ends an `Exact` one (no later compare, the elements kept),
+    /// polled or not; a `Qsort` one, whose compare never raises, reads no flag.
+    #[test]
+    fn the_first_raise_is_a_lenient_sorts_last_compare() {
+        for n in [12usize, 300, 5000] {
+            for order in [Order::Lenient, Order::Exact, Order::Qsort] {
+                for polled in [false, true] {
+                    CMP_ERR.with(|c| c.set(false));
+                    let calls = core::cell::Cell::new(0);
+                    let mut idx: Vec<u32> = (0..n as u32).rev().collect(); // alloc: Exec
+                    let cmp = |a: u32, b: u32| {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 9 {
+                            CMP_ERR.with(|c| c.set(true));
+                        }
+                        a.cmp(&b)
+                    };
+                    match polled {
+                        true => assert_eq!(sort_by_order_polled(&mut Poll::new(&|| false), &mut idx, &mut [], order, &cmp), Ok(())),
+                        false => sort_by_order(&mut idx, order, &cmp),
+                    }
+                    assert_eq!(calls.get() == 9, order != Order::Qsort, "{order:?} over {n}, polled {polled}: {} compares", calls.get());
+                    idx.sort_unstable();
+                    assert_eq!(idx, (0..n as u32).collect::<Vec<u32>>(), "{order:?} over {n}: a permutation");
+                }
+            }
+        }
+        CMP_ERR.with(|c| c.set(false));
+    }
+
+    /// A key's comparator that raised is not called again by the same table's compare (a heap's or a merge's later pairs);
+    /// the next table's compare calls it, whatever flag a statement before it left.
+    #[test]
+    fn a_comparator_that_raised_is_not_called_again() {
+        // no lowering resolved id 7: every call raises
+        let t: Vec<u32> = vec![40, 2, 1 | VAR_TBL, 0, (WORD_WIDTH as u32) << 8 | 2, 0, 0, 32, 0, KFLAG_HOSTED, 7]; // alloc: Exec
+        let rows = [[1u64, 0, 5, 0, 0], [1, 0, 6, 0, 0]];
+        let cmp = |c: &RowCmp| unsafe { c.cmp(rows[0].as_ptr() as *const u8, rows[1].as_ptr() as *const u8) };
+        for _ in 0..2 {
+            let c = unsafe { RowCmp::of(t.as_ptr()) };
+            CMP_ERR.with(|c| c.set(false));
+            assert_eq!(cmp(&c), Ordering::Equal);
+            assert!(RowCmp::failed() && gravity_fn::take_error().is_some(), "the first call raises");
+            assert_eq!(cmp(&c), Ordering::Equal);
+            assert!(!RowCmp::failed() && gravity_fn::take_error().is_none(), "no second call");
+        }
+    }
+
+    /// A merge calls its comparator whatever flags an earlier compare on the thread left (a pool thread's partition merge
+    /// takes a shape another thread read).
+    #[test]
+    fn a_merge_meets_no_raise_but_its_own() {
+        // no lowering resolved id 7: a call raises
+        let t: Vec<u32> = vec![40, 2, 1 | VAR_TBL, 0, (WORD_WIDTH as u32) << 8 | 2, 0, 0, 32, 0, KFLAG_HOSTED, 7]; // alloc: Exec
+        let rows = [[1u64, 0, 5, 0, 0], [1, 0, 6, 0, 0]];
+        let s = crate::ops::sort::entries::RunShape { cmp: unsafe { RowCmp::of(t.as_ptr()) }, rb: 40, var: None };
+        let mut out = [[0u64; 5]; 2];
+        CMP_ERR.with(|c| c.set(true));
+        RAISED.with(|c| c.set(true));
+        let merged = unsafe { s.merge(&mut [(rows[0].as_ptr() as usize, 1), (rows[1].as_ptr() as usize, 1)], out.as_mut_ptr() as *mut u8, core::ptr::null_mut()) };
+        assert!(!merged && gravity_fn::take_error().is_some(), "the comparator was called and raised");
+        crate::ops::sort::entries::RunShape::begin();
+        assert!(!RowCmp::failed() && !RAISED.with(|c| c.get()));
     }
 
     /// TOTAL-ORDER (b): only a hosted key without `KFLAG_TOTAL` (a comparator that may reach user code) orders leniently,

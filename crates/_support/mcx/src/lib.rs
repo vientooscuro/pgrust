@@ -2015,9 +2015,23 @@ impl MemoryContext {
     /// a context another owner named, hung under a product by mistake, must not move silently.
     #[cfg(feature = "std")]
     pub fn set_owner_tree(&self, o: memledger::Owner) {
+        self.take_owner_tree(memledger::charge::CtxOwner::named(o));
+    }
+
+    /// `set_owner_tree` of several contexts, the owner looked up once: a host's scratch at every bind of its Node.
+    #[cfg(feature = "std")]
+    pub fn set_owner_trees<'c>(contexts: impl Iterator<Item = &'c MemoryContext>, o: memledger::Owner) {
         let to = memledger::charge::CtxOwner::named(o);
+        contexts.for_each(|c| c.take_owner_tree(to));
+    }
+
+    #[cfg(feature = "std")]
+    fn take_owner_tree(&self, to: memledger::charge::CtxOwner) {
         let from = self.acct.led.owner();
         self.acct.led.retag(to);
+        if self.acct.children.borrow().is_empty() {
+            return;
+        }
         let mut work = alloc::vec::Vec::new();
         push_live_children(&self.acct, 0, &mut work);
         while let Some((_, c)) = work.pop() {
@@ -2334,6 +2348,24 @@ impl MemoryContext {
         acct.free_chunks.set(0);
     }
 
+    /// Every block back while the context holds nothing: fresh, or reset and not allocated from since. A first block goes to
+    /// the thread's pool, where the context's next allocation finds one. For a context kept between uses that needs its
+    /// memory during them alone, or never.
+    pub fn rest(&mut self) {
+        if *self.is_reset.get_mut() && self.arena_mem() != 0 {
+            self.release_arena();
+        }
+    }
+
+    // The blocks held, charged or not yet (a keeper no allocation claimed).
+    fn arena_mem(&mut self) -> usize {
+        match &mut self.backend {
+            Backend::Aset(a) => a.get_mut().footprint(),
+            Backend::Bump(a) | Backend::BumpDrop(a, _) | Backend::BumpForget(a) => a.get_mut().footprint(),
+            _ => 0,
+        }
+    }
+
     /// For a retired session root it converts a use-after-teardown into a deterministic panic in debug builds.
     #[inline(always)]
     fn check_live(&self) {
@@ -2469,6 +2501,11 @@ impl MemoryContext {
 
     pub fn limit(&self) -> usize {
         self.acct.limit.get()
+    }
+
+    /// The bytes of its blocks, those of no allocation yet left out (`rest`).
+    pub fn held_bytes(&self) -> usize {
+        self.acct.arena_footprint.get()
     }
 
     pub fn register_reset_callback(&self, cb: impl FnOnce() + 'static) {

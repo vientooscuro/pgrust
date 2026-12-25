@@ -95,7 +95,7 @@ const C_REASONS: &[&str] = &["set-returning", "window", "procedure", "aggregate"
 /// The only grounds on which a pure builtin stays on the function manager as `context` (ruling
 /// 6.1, pass 2): session / transaction state, the catalog, the soft-error context, FmgrInfo state
 /// across calls, the executor's fcinfo->context.
-const CONTEXT_GROUNDS: &[&str] = &["session/transaction state", "catalog", "soft-error context", "FmgrInfo state across calls", "fcinfo->context", "a void result"];
+const CONTEXT_GROUNDS: &[&str] = &["session/transaction state", "catalog", "soft-error context", "FmgrInfo state across calls", "fcinfo->context", "a void result", "a void argument"];
 const POLY_GROUNDS: &[&str] = &["OUT arguments", "VARIADIC \"any\"", "an element-type result", "record result", "unknown result"];
 
 #[test]

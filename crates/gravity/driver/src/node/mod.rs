@@ -48,6 +48,9 @@ pub trait Derive {
     fn derive_worker_source(&mut self, desc: &SiteDesc, a: ArenaRef) -> SourceBox {
         self.derive_source(desc, a)
     }
+    /// Site `desc` keeps no source in a worker's image (`slots::unread_sites`): a deriver that counts sites in program order
+    /// steps over it.
+    fn skip_source(&mut self, _desc: &SiteDesc) {}
     fn writer_size_hint(&self) -> usize;
     fn derive_writer(&mut self, plan: &WritePlan, a: ArenaRef) -> ArenaBox<dyn Writer>;
     /// D1687: the writer of a write plan beside the program's `write` (a writing CTE's); by default `derive_writer`'s.
@@ -380,6 +383,8 @@ pub struct Node {
     /// D2881: the next `call_claim_at` is a later claim of its pipeline's run (`Entry::claim_at` sets it; the call takes it):
     /// the call carries `FLAG_LATER_CLAIM`.
     pub(crate) later_claim: bool,
+    /// The node serves an EvalPlanQual recheck (`Entry::recheck`, until its release): every call carries `FLAG_RECHECK`.
+    pub(crate) rechecks: bool,
     /// Sort give-back: the statement (`mcx::revoke::statement`) and revoke generation whose ask this Node's finished sorts last
     /// answered (`give_back_sorts`, between calls), apart from its home's cut (`Inner::revoke_seen`, set at a poll too).
     sorts_revoked: (usize, u32),
@@ -484,7 +489,7 @@ impl Node {
         let sched = crate::lives::Schedule::of_in(&program, a);
         let exec_mark = a.mark();
         let rels = inner.rels_read();
-        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, producers, later_claim: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
+        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, producers, later_claim: false, rechecks: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
         node.inner.spill = &mut *node.spill as *mut SpillTable;
         node.inner.spill_index = 0;
         node
@@ -712,14 +717,23 @@ impl Node {
         self.arena.bytes(self.image_bytes)
     }
 
+    /// Where in `image` the out block lies (its values, null flags and region, laid in a row): the one part an execution
+    /// leaves as it wrote it (`build_image`).
+    #[doc(hidden)]
+    pub fn out_block(&self) -> core::ops::Range<usize> {
+        let cells = self.program.layout.out_rows as usize * self.program.layout.out_natts as usize;
+        let at = self.arena.handle().offset_of(gravity_abi::PtrWord::ptr(self.inner.out.values) as *const u8);
+        at..at + image::round8(cells * 8) + image::round8(cells) + image::round8(self.program.out_region as usize)
+    }
+
     pub fn arena_used(&self) -> usize {
         self.arena.handle().used()
     }
 
-    /// The Node's capacity in bytes (the arena, the slot regions, the chunk pool, its sources' kept buffers, the workers it
+    /// The Node's bytes (the arena's block, a pool's whole runs, the slot regions, the chunk pool, its sources' kept buffers, the workers it
     /// holds): the park's cap counts it.
     pub fn bytes(&self) -> usize {
-        self.arena.handle().capacity() + self.slots.iter().map(|s| s.buf.len()).sum::<usize>() + self.inner.chunks.iter().map(|c| c.len()).sum::<usize>() + self.inner.kept_bytes() + self.workers.iter().map(WorkerSlot::bytes).sum::<usize>()
+        self.arena.ledger_bytes().0 as usize + self.slots.iter().map(|s| s.buf.len()).sum::<usize>() + self.inner.chunks.iter().map(|c| c.len()).sum::<usize>() + self.inner.kept_bytes() + self.workers.iter().map(WorkerSlot::bytes).sum::<usize>()
     }
 
     pub fn exec_arena(&self) -> ArenaRef {
@@ -2067,6 +2081,9 @@ impl Node {
         }
         self.inner.out.cap = self.program.layout.out_rows as i64;
         self.inner.rewind_ctx();
+        if cfg!(debug_assertions) || crate::sink::scribble() {
+            self.inner.poison_rows(self.program.layout.out_rows);
+        }
         crate::entry::end_lap(t, 6);
     }
 
@@ -2077,8 +2094,13 @@ impl Node {
         // back (`shed_regions`). Writers and lockers park as before.
         let warm = mempolicy::keep::keep_warm();
         let park = |h: HostRef<'_>| {
-            if !(warm && matches!(h, HostRef::Source(_))) {
-                h.park();
+            match h {
+                HostRef::Source(s) => {
+                    if !warm {
+                        s.park();
+                    }
+                }
+                h => h.park(),
             }
         };
         self.for_each_host(park);
@@ -2086,6 +2108,15 @@ impl Node {
             w.inner.for_each_host(&mut |h| park(h));
         }
         self.state = NodeState::Parked;
+    }
+
+    /// Its sources' contexts give their blocks back (`Source::rest`): a parked Node of a session that keeps many.
+    pub(crate) fn rest(&mut self) {
+        self.for_each_host(|h| {
+            if let HostRef::Source(s) = h {
+                s.rest();
+            }
+        });
     }
 
     /// D4630 / D4631: a parked Node's warm sources parked now (the keep-warm switch left their bind-sized buffers at its
@@ -2217,7 +2248,7 @@ impl Inner {
 
     /// D3213: the heap its sources keep between statements (`Source::kept_bytes`).
     pub(crate) fn kept_bytes(&self) -> usize {
-        self.sources.iter().flatten().map(|s| s.kept_bytes()).sum()
+        self.sources.iter().flatten().map(|s| s.kept_bytes() + s.context_bytes()).sum()
     }
 
     /// D4554: what its sources' parks would give back now (`Source::park_bytes`).

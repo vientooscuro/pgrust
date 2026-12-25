@@ -55,12 +55,11 @@ pub mod gucs {
     #[derive(Clone, Copy)]
     pub struct Reading {
         backslash_quote: i32,
-        standard_conforming_strings: bool,
     }
 
     impl Reading {
         pub fn now() -> Reading {
-            Reading { backslash_quote: backslash_quote(), standard_conforming_strings: standard_conforming_strings() }
+            Reading { backslash_quote: backslash_quote() }
         }
 
         /// `parse` under this reading, the session's put back after it; no warning of the first parse is raised again.
@@ -78,7 +77,6 @@ pub mod gucs {
 
         fn set(self, warn: bool) {
             set_backslash_quote(self.backslash_quote);
-            set_standard_conforming_strings(self.standard_conforming_strings);
             set_escape_string_warning(warn);
         }
     }

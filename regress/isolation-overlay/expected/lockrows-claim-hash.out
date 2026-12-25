@@ -1,0 +1,532 @@
+Parsed test spec with 2 sessions
+
+starting permutation: xclaim b1 touch b2 claim c1 run c2
+step xclaim: EXPLAIN (COSTS OFF) WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+QUERY PLAN                                              
+--------------------------------------------------------
+Update on clm_job t                                     
+  CTE c                                                 
+    ->  Limit                                           
+          ->  LockRows                                  
+                ->  Sort                                
+                      Sort Key: clm_job.prio, clm_job.id
+                      ->  Seq Scan on clm_job           
+                            Filter: (st = 'new'::text)  
+  ->  Hash Join                                         
+        Hash Cond: (t.id = c.id)                        
+        ->  Seq Scan on clm_job t                       
+        ->  Hash                                        
+              ->  CTE Scan on c                         
+(13 rows)
+
+step b1: BEGIN;
+step touch: UPDATE clm_job SET n = 100 WHERE id = 10;
+step b2: BEGIN;
+step claim: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step claim: <... completed>
+id|  n|was
+--+---+---
+10|101|100
+20|  1|  0
+30|  1|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st |  n
+--+----+---+---
+10|   0|run|101
+20|   0|run|  1
+30|   0|run|  1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 done b2 claim c1 run c2
+step b1: BEGIN;
+step done: UPDATE clm_job SET st = 'done' WHERE id = 10;
+step b2: BEGIN;
+step claim: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step claim: <... completed>
+id|n|was
+--+-+---
+20|1|  0
+30|1|  0
+40|1|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st  |n
+--+----+----+-
+10|   0|done|0
+20|   0|run |1
+30|   0|run |1
+40|   0|run |1
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 late b2 claim c1 run c2
+step b1: BEGIN;
+step late: UPDATE clm_job SET prio = 9 WHERE id = 10;
+step b2: BEGIN;
+step claim: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step claim: <... completed>
+id|n|was
+--+-+---
+10|1|  0
+20|1|  0
+30|1|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st |n
+--+----+---+-
+10|   9|run|1
+20|   0|run|1
+30|   0|run|1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 gone b2 claim c1 run c2
+step b1: BEGIN;
+step gone: DELETE FROM clm_job WHERE id = 10;
+step b2: BEGIN;
+step claim: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step claim: <... completed>
+id|n|was
+--+-+---
+20|1|  0
+30|1|  0
+40|1|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st |n
+--+----+---+-
+20|   0|run|1
+30|   0|run|1
+40|   0|run|1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 skip run c2 c1
+step b1: BEGIN;
+step touch: UPDATE clm_job SET n = 100 WHERE id = 10;
+step b2: BEGIN;
+step skip: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE SKIP LOCKED) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+id|n|was
+--+-+---
+20|1|  0
+30|1|  0
+40|1|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st |n
+--+----+---+-
+20|   0|run|1
+30|   0|run|1
+40|   0|run|1
+(3 rows)
+
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: b1 touch b2 sub c1 run c2
+step b1: BEGIN;
+step touch: UPDATE clm_job SET n = 100 WHERE id = 10;
+step b2: BEGIN;
+step sub: UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step sub: <... completed>
+id|  n|was
+--+---+---
+10|101|100
+20|  1|  0
+30|  1|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st |  n
+--+----+---+---
+10|   0|run|101
+20|   0|run|  1
+30|   0|run|  1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 done b2 sub c1 run c2
+step b1: BEGIN;
+step done: UPDATE clm_job SET st = 'done' WHERE id = 10;
+step b2: BEGIN;
+step sub: UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step sub: <... completed>
+id|n|was
+--+-+---
+20|1|  0
+30|1|  0
+40|1|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st  |n
+--+----+----+-
+10|   0|done|0
+20|   0|run |1
+30|   0|run |1
+40|   0|run |1
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 del c1 run c2
+step b1: BEGIN;
+step touch: UPDATE clm_job SET n = 100 WHERE id = 10;
+step b2: BEGIN;
+step del: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) DELETE FROM clm_job t USING c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step del: <... completed>
+id|  n|was
+--+---+---
+10|100|100
+20|  0|  0
+30|  0|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st|n
+--+----+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 done b2 del c1 run c2
+step b1: BEGIN;
+step done: UPDATE clm_job SET st = 'done' WHERE id = 10;
+step b2: BEGIN;
+step del: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) DELETE FROM clm_job t USING c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step del: <... completed>
+id|n|was
+--+-+---
+20|0|  0
+30|0|  0
+40|0|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st  |n
+--+----+----+-
+10|   0|done|0
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 few b2 all c1 runfew c2
+step b1: BEGIN;
+step few: UPDATE clm_few SET n = 100 WHERE id = 1;
+step b2: BEGIN;
+step all: WITH c AS (SELECT id, n FROM clm_few WHERE st = 'new' ORDER BY prio, id LIMIT 10 FOR UPDATE) UPDATE clm_few t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step all: <... completed>
+id|  n|was
+--+---+---
+ 1|101|100
+ 2|  1|  0
+ 3|  1|  0
+(3 rows)
+
+step runfew: SELECT * FROM clm_few ORDER BY id;
+id|prio|st |  n
+--+----+---+---
+ 1|   1|run|101
+ 2|   2|run|  1
+ 3|   3|run|  1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 fewdone b2 all c1 runfew c2
+step b1: BEGIN;
+step fewdone: UPDATE clm_few SET st = 'done' WHERE id = 1;
+step b2: BEGIN;
+step all: WITH c AS (SELECT id, n FROM clm_few WHERE st = 'new' ORDER BY prio, id LIMIT 10 FOR UPDATE) UPDATE clm_few t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step all: <... completed>
+id|n|was
+--+-+---
+ 2|1|  0
+ 3|1|  0
+(2 rows)
+
+step runfew: SELECT * FROM clm_few ORDER BY id;
+id|prio|st  |n
+--+----+----+-
+ 1|   1|done|0
+ 2|   2|run |1
+ 3|   3|run |1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 few b2 alldel c1 runfew c2
+step b1: BEGIN;
+step few: UPDATE clm_few SET n = 100 WHERE id = 1;
+step b2: BEGIN;
+step alldel: WITH c AS (SELECT id, n FROM clm_few WHERE st = 'new' ORDER BY prio, id LIMIT 10 FOR UPDATE) DELETE FROM clm_few t USING c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step alldel: <... completed>
+id|  n|was
+--+---+---
+ 1|100|100
+ 2|  0|  0
+ 3|  0|  0
+(3 rows)
+
+step runfew: SELECT * FROM clm_few ORDER BY id;
+id|prio|st|n
+--+----+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 now c2 c1
+step b1: BEGIN;
+step touch: UPDATE clm_job SET n = 100 WHERE id = 10;
+step b2: BEGIN;
+step now: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE NOWAIT) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+ERROR:  could not obtain lock on row in relation "clm_job"
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: b1 few b2 allnow c2 c1
+step b1: BEGIN;
+step few: UPDATE clm_few SET n = 100 WHERE id = 1;
+step b2: BEGIN;
+step allnow: WITH c AS (SELECT id, n FROM clm_few WHERE st = 'new' ORDER BY prio, id LIMIT 10 FOR UPDATE NOWAIT) UPDATE clm_few t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+ERROR:  could not obtain lock on row in relation "clm_few"
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: b1 few b2 allskip runfew c2 c1
+step b1: BEGIN;
+step few: UPDATE clm_few SET n = 100 WHERE id = 1;
+step b2: BEGIN;
+step allskip: WITH c AS (SELECT id, n FROM clm_few WHERE st = 'new' ORDER BY prio, id LIMIT 10 FOR UPDATE SKIP LOCKED) UPDATE clm_few t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+id|n|was
+--+-+---
+ 2|1|  0
+ 3|1|  0
+(2 rows)
+
+step runfew: SELECT * FROM clm_few ORDER BY id;
+id|prio|st |n
+--+----+---+-
+ 1|   1|new|0
+ 2|   2|run|1
+ 3|   3|run|1
+(3 rows)
+
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: b2 now run c2
+step b2: BEGIN;
+step now: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE NOWAIT) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+id|n|was
+--+-+---
+10|1|  0
+20|1|  0
+30|1|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st |n
+--+----+---+-
+10|   0|run|1
+20|   0|run|1
+30|   0|run|1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 mine b2 claim c1 run c2
+step b1: BEGIN;
+step mine: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+id|n|was
+--+-+---
+10|1|  0
+20|1|  0
+30|1|  0
+(3 rows)
+
+step b2: BEGIN;
+step claim: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step claim: <... completed>
+id|n|was
+--+-+---
+ 1|1|  0
+11|1|  0
+40|1|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st |n
+--+----+---+-
+ 1|   1|run|1
+10|   0|run|1
+11|   1|run|1
+20|   0|run|1
+30|   0|run|1
+40|   0|run|1
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 mine b2 claim rb1 run c2
+step b1: BEGIN;
+step mine: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+id|n|was
+--+-+---
+10|1|  0
+20|1|  0
+30|1|  0
+(3 rows)
+
+step b2: BEGIN;
+step claim: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step rb1: ROLLBACK;
+step claim: <... completed>
+id|n|was
+--+-+---
+10|1|  0
+20|1|  0
+30|1|  0
+(3 rows)
+
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st |n
+--+----+---+-
+10|   0|run|1
+20|   0|run|1
+30|   0|run|1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 mine b2 skip c1 run c2
+step b1: BEGIN;
+step mine: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+id|n|was
+--+-+---
+10|1|  0
+20|1|  0
+30|1|  0
+(3 rows)
+
+step b2: BEGIN;
+step skip: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE SKIP LOCKED) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+id|n|was
+--+-+---
+ 1|1|  0
+11|1|  0
+40|1|  0
+(3 rows)
+
+step c1: COMMIT;
+step run: SELECT * FROM clm_job WHERE st <> 'new' OR n > 0 ORDER BY id;
+id|prio|st |n
+--+----+---+-
+ 1|   1|run|1
+10|   0|run|1
+11|   1|run|1
+20|   0|run|1
+30|   0|run|1
+40|   0|run|1
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 mine b2 now c2 c1
+step b1: BEGIN;
+step mine: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+id|n|was
+--+-+---
+10|1|  0
+20|1|  0
+30|1|  0
+(3 rows)
+
+step b2: BEGIN;
+step now: WITH c AS (SELECT id, n FROM clm_job WHERE st = 'new' ORDER BY prio, id LIMIT 3 FOR UPDATE NOWAIT) UPDATE clm_job t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+ERROR:  could not obtain lock on row in relation "clm_job"
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: b1 mineall b2 all c1 runfew c2
+step b1: BEGIN;
+step mineall: WITH c AS (SELECT id, n FROM clm_few WHERE st = 'new' ORDER BY prio, id LIMIT 10 FOR UPDATE) UPDATE clm_few t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+id|n|was
+--+-+---
+ 1|1|  0
+ 2|1|  0
+ 3|1|  0
+(3 rows)
+
+step b2: BEGIN;
+step all: WITH c AS (SELECT id, n FROM clm_few WHERE st = 'new' ORDER BY prio, id LIMIT 10 FOR UPDATE) UPDATE clm_few t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step c1: COMMIT;
+step all: <... completed>
+id|n|was
+--+-+---
+(0 rows)
+
+step runfew: SELECT * FROM clm_few ORDER BY id;
+id|prio|st |n
+--+----+---+-
+ 1|   1|run|1
+ 2|   2|run|1
+ 3|   3|run|1
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 mineall b2 all rb1 runfew c2
+step b1: BEGIN;
+step mineall: WITH c AS (SELECT id, n FROM clm_few WHERE st = 'new' ORDER BY prio, id LIMIT 10 FOR UPDATE) UPDATE clm_few t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was;
+id|n|was
+--+-+---
+ 1|1|  0
+ 2|1|  0
+ 3|1|  0
+(3 rows)
+
+step b2: BEGIN;
+step all: WITH c AS (SELECT id, n FROM clm_few WHERE st = 'new' ORDER BY prio, id LIMIT 10 FOR UPDATE) UPDATE clm_few t SET st = 'run', n = t.n + 1 FROM c WHERE t.id = c.id RETURNING t.id, t.n, c.n AS was; <waiting ...>
+step rb1: ROLLBACK;
+step all: <... completed>
+id|n|was
+--+-+---
+ 1|1|  0
+ 2|1|  0
+ 3|1|  0
+(3 rows)
+
+step runfew: SELECT * FROM clm_few ORDER BY id;
+id|prio|st |n
+--+----+---+-
+ 1|   1|run|1
+ 2|   2|run|1
+ 3|   3|run|1
+(3 rows)
+
+step c2: COMMIT;

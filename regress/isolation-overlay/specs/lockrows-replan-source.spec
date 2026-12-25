@@ -2,9 +2,6 @@
 # the reading its message was parsed with; user code its analysis and planning
 # run (a domain's CHECK, a folded function) finds a snapshot; and a function
 # that closes the cursor being opened does not take it from under its planning.
-# The last permutation is a refusal kept: a CTE inside a correlated subquery
-# under a LIMIT, whose rows at a recheck PostgreSQL reads from the store filled
-# for the row's old version.
 
 setup
 {
@@ -32,30 +29,29 @@ teardown { DROP TABLE rps_o, rps_i, rps_w, rps_lim; DROP DOMAIN rps_dloop, rps_d
 
 session s1
 setup       { SET enable_mergejoin = off; SET enable_nestloop = off; }
-# plpgsql loaded, and each function compiled
-step warm   { SELECT rps_loop(1), rps_query(1), rps_sql(1), rps_close(); }
-step loop   { SELECT o.id, i.q, U&'\007B1\007D'::rps_dloop[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
-step query  { SELECT o.id, i.q, U&'\007B1\007D'::rps_dquery[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
-step sql    { SELECT o.id, i.q, U&'\007B1\007D'::rps_dsql[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
+# the session's first call loads plpgsql
+step loop   { SELECT o.id, i.q, U&'\007B1\007D'::rps_dloop[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rps_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
+step query  { SELECT o.id, i.q, U&'\007B1\007D'::rps_dquery[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rps_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
+step sql    { SELECT o.id, i.q, U&'\007B1\007D'::rps_dsql[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rps_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
 step b      { BEGIN; }
-step decl   { DECLARE c CURSOR FOR SELECT o.id, i.q, U&'\007B1\007D'::rps_dloop[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
-step shut   { DECLARE c CURSOR FOR SELECT o.id, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = rps_close() ORDER BY o.id FOR UPDATE OF o; }
+step decl   { DECLARE c CURSOR FOR SELECT o.id, i.q, U&'\007B1\007D'::rps_dloop[] AS d FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rps_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
+step shut   { DECLARE c CURSOR FOR SELECT o.id, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rps_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = rps_close() ORDER BY o.id FOR UPDATE OF o; }
 step fall   { FETCH ALL FROM c; }
 step c      { COMMIT; }
-step off    { SET escape_string_warning = off; SET standard_conforming_strings = off; SELECT 'a\\b' AS s; SELECT o.id, 'a\\b' AS s, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
-step on     { SET standard_conforming_strings = on; SELECT 'a\\b' AS s; SELECT o.id, 'a\\b' AS s, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
+step off    { SET backslash_quote = off; SELECT E'a\'b' AS s; SELECT o.id, E'a\'b' AS s, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rps_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
+step nostd  { SET standard_conforming_strings = off; }
 # writes, and a WITH: its CTE's parse tree is replaced by the first analysis
-step woff   { SET escape_string_warning = off; SET enable_hashjoin = off; SET standard_conforming_strings = off; UPDATE rps_w SET s = 'a\\b' WHERE NOT EXISTS (SELECT 1 FROM rps_o o WHERE o.id = rps_w.id AND o.st = 1) RETURNING id, s; }
+step woff   { SET backslash_quote = off; SET enable_hashjoin = off; UPDATE rps_w SET s = E'a\'b' WHERE NOT EXISTS (SELECT 1 FROM rps_o o WHERE o.id = rps_w.id AND o.st = 1) RETURNING id, s; }
 step wwith  { SET enable_hashjoin = off; WITH c AS (SELECT 1 AS x) UPDATE rps_w SET s = 'y' WHERE NOT EXISTS (SELECT 1 FROM rps_o o WHERE o.id = rps_w.id AND o.st = 1) RETURNING id, s; }
-step with   { WITH c AS (SELECT 1 AS x) SELECT o.id, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
+step with   { WITH c AS (SELECT 1 AS x) SELECT o.id, i.q FROM rps_o o LEFT JOIN rps_i i ON i.oid = o.id AND i.q > 34 LEFT JOIN rps_i j ON j.oid = o.id AND j.q < 4 WHERE o.st = 0 ORDER BY o.id FOR UPDATE OF o; }
 step cte    { SELECT o.id, (WITH x AS MATERIALIZED (SELECT i.q FROM rps_i i WHERE i.oid = o.id) SELECT sum(q) FROM x) AS s FROM rps_o o ORDER BY o.id LIMIT 3 FOR UPDATE; }
 
-permutation warm loop loop
-permutation warm query query
-permutation warm sql sql
-permutation warm b decl fall c
-permutation warm b shut fall c
-permutation off on
+permutation loop loop
+permutation query query
+permutation sql sql
+permutation b decl fall c
+permutation b shut fall c
+permutation off nostd
 permutation woff
 permutation wwith
 permutation with

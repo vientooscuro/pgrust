@@ -109,10 +109,16 @@ fn content_of(text: &str) -> Option<(u128, Vec<Vec<u8>>)> {
     let fx = corpus::load(ctx.mcx(), text).ok()?;
     let graph = gravity_decompose::decompose_in(arena.handle(), fx.stmt, &fx.facts, fx.mcx).ok()?;
     let lists = gravity_lower::inputs::key::class_keyed_lists(&graph).into_iter().map(|a| {
-        // SAFETY: a class-keyed list is a non-null by-reference array image of the loaded plan (4-byte or short header).
+        let p = a.image as *const u8;
+        // SAFETY: a class-keyed constant is a non-null by-reference image of the loaded plan, as long as its type says: a
+        // varlena by its header (4-byte or short), a cstring to its NUL, else the fixed length.
         unsafe {
-            let p = a as *const u8;
-            let len = if *p & 1 == 1 { (*p >> 1) as usize } else { (u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]) >> 2) as usize };
+            let len = match a.len {
+                -1 if *p & 1 == 1 => (*p >> 1) as usize,
+                -1 => (u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]) >> 2) as usize,
+                -2 => core::ffi::CStr::from_ptr(p.cast()).count_bytes(),
+                n => n as usize,
+            };
             core::slice::from_raw_parts(p, len).to_vec()
         }
     });

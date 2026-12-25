@@ -26,7 +26,6 @@ nodes_params = { path = "../../nodes/params" }
 # elog_node_display over outfuncs nodeToStringWithLocations).
 nodes_core = { path = "../../nodes/nodes_core" }
 outfuncs = { path = "../../nodes/outfuncs" }
-queryjumble = { path = "../../nodes/queryjumble" }
 types_nodes = { path = "../../../_support/types/nodes" }
 types_dest = { path = "../../../_support/types/types_dest" }
 stringinfo = { path = "../../../_support/types/stringinfo" }
@@ -137,6 +136,11 @@ types_guc = { path = "../../../_support/types/types_guc" }
 
 event_trigger_seams = { path = "../../commands/event_trigger_seams" }
 logical_worker_seams = { path = "../../replication/logical_worker_seams" }
+catalog_namespace = { path = "../../catalog/catalog_namespace" }
+aclchk_seams = { path = "../../catalog/aclchk_seams" }
+queryjumble = { path = "../../nodes/queryjumble" }
+copyfuncs = { path = "../../nodes/copyfuncs" }
+execmain_seams = { path = "../../executor/execmain_seams" }
 lwlock = { path = "../../storage/lmgr/lwlock" }
 
 [dev-dependencies]

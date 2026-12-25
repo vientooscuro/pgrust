@@ -615,6 +615,14 @@ impl AmRowsSource {
 }
 
 impl Source for AmRowsSource {
+    fn rest(&mut self) {
+        self.scratch.rest();
+    }
+
+    fn context_bytes(&self) -> usize {
+        self.scratch.held_bytes()
+    }
+
     fn bind(&mut self, b: &BindingRef<'_>) -> Result<()> {
         self.bind_pg(snapshot_of(b)).map_err(crate::stash)
     }

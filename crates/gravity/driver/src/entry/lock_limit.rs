@@ -53,10 +53,14 @@ impl Exec {
     }
 }
 
-/// Whether recheck node `node`'s OFFSET above the lock of pipeline `stopped` passes every row (`on`: for the recheck's
-/// call; off before the node serves anything else).
+/// Whether recheck node `node`'s LIMIT / OFFSET above the lock of pipeline `stopped` passes every row (`on`: for the
+/// recheck's call; off before the node serves anything else). An Append's arms share its count, which only the union's
+/// first open clears: an earlier recheck's row is taken off it here.
 pub(super) fn pass_offset(node: &Node, stopped: usize, on: bool) {
-    if let Some(o) = limit_words(node, stopped).and_then(|w| w.offset) {
+    let Some(w) = limit_words(node, stopped) else { return };
+    set_frame_word(node, w.emitted, 0);
+    if let Some(o) = w.offset {
+        set_frame_word(node, o.skipped, 0);
         set_frame_word(node, o.pass, if on { OFFSET_PASSED } else { 0 });
     }
 }

@@ -3,3 +3,4 @@ gravity/exec/src/inputs/knobs/grant.rs	SLOTS	memory	key:the GUC registry generat
 gravity/exec/src/inputs/knobs/grant.rs	RUNNING	memory	at:set_running	leader	admission knobs and grants: running pool leases on this thread (D622); set_running(false) at a lease's park or GrantLease drop brings it back to 0
 gravity/exec/src/inputs/knobs/grant.rs	HANDED	memory	scope:Restore	leader	admission knobs and grants: per reentry level, grants hand gives a nested statement's sites (D622); Restore puts the previous back on every exit
 gravity/exec/src/inputs/knobs/grant.rs	OVERDRAW_LOGGED	memory	exit	leader	admission knobs and grants: statement start timestamp of the last D622 overdraw LOG line; a log throttle, never reset
+gravity/exec/src/inputs/knobs/grant.rs	NARROW_NOTES	memory	at:note_narrow	leader	admission knobs and grants: narrowing notes held by this thread's levels (D3034 (f3)); 0 = a start or a lease's end enters no level to clear one

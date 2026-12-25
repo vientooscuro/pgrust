@@ -49,6 +49,8 @@ mod t_inputs_front_lit_guard;
 mod t_inputs_front_nest_params;
 #[path = "inputs_front_uniq.rs"]
 mod t_inputs_front_uniq;
+#[path = "inputs_front_varies.rs"]
+mod t_inputs_front_varies;
 #[path = "owner_fold_jit.rs"]
 mod t_owner_fold_jit;
 #[path = "rearm_e2_lives_answers.rs"]

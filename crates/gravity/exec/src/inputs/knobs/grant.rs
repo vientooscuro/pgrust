@@ -442,19 +442,7 @@ fn queued(program: &gravity_program::Program, pipelines: &[gravity_program::Pipe
     let ask = ask(program, pipelines, width, plan);
     let wait = core::time::Duration::from_millis(knobs.wait_ms);
     let pool = &gravity_driver::POOL;
-    // the reservation is what the Node draws at each grant tried (D192: the shares follow each slot's peak); D4403: the
-    // ask's own read once (the small test and the big lane's first try both read it)
-    let want_need: core::cell::Cell<Option<u64>> = core::cell::Cell::new(None);
-    let need = &|g: gravity_driver::Grant| match want_need.get().filter(|_| g == ask.want) {
-        Some(n) => n,
-        None => {
-            let n = gravity_driver::footprint(g, program, width.max(1));
-            if g == ask.want {
-                want_need.set(Some(n));
-            }
-            n
-        }
-    };
+    let need = &need_of(program, width, ask.want);
     // NEW-50: a streamed Incremental Sort's raise, only if the pool seats it at once; else today's ask below
     if let Some(a) = ask.raise.and_then(|r| raise_now(pool, r, need)) {
         return Ok(granted(a, ask.estimate, ask.mode).with_feedback(fb));
@@ -475,6 +463,22 @@ fn queued(program: &gravity_program::Program, pipelines: &[gravity_program::Pipe
         }
     };
     Ok(granted(a, ask.estimate, ask.mode).with_feedback(fb))
+}
+
+/// The reservation of a grant tried is what the Node draws at it (D192: the shares follow each slot's peak); D4403: the
+/// ask's own (`want`) read once (the small test and the lane's first try both read it).
+fn need_of(program: &gravity_program::Program, width: u16, want: gravity_driver::Grant) -> impl Fn(gravity_driver::Grant) -> u64 + '_ {
+    let want_need: core::cell::Cell<Option<u64>> = core::cell::Cell::new(None);
+    move |g| match want_need.get().filter(|_| g == want) {
+        Some(n) => n,
+        None => {
+            let n = gravity_driver::footprint(g, program, width.max(1));
+            if g == want {
+                want_need.set(Some(n));
+            }
+            n
+        }
+    }
 }
 
 /// Step 3a: `program`'s share breakers at `width` take their starts for this statement (`mem::feedback::begin`), each at
@@ -754,7 +758,7 @@ pub(crate) fn narrow_past_pool(program: &gravity_program::Program, width: u16) -
     let mut w = width / 2;
     while w >= 1 {
         if !floor_past_pool(program, w) {
-            if crate::with_backend(|b| b.narrow.replace((width, w))).is_some_and(|was| was.is_none()) {
+            if note_narrow(Some((width, w))).is_none() {
                 NARROWED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
             return w;
@@ -766,7 +770,18 @@ pub(crate) fn narrow_past_pool(program: &gravity_program::Program, width: u16) -
 
 /// D3034 (f3): forget a narrowing no lease reported (a statement refused after its width was asked).
 pub(crate) fn clear_narrow() {
-    let _ = crate::with_backend(|b| b.narrow = None);
+    let _ = note_narrow(None);
+}
+
+/// The level's narrowing note replaced by `note`, and what it was. Every start and every lease's end asks to clear it, so a
+/// level is entered for that only while some note is out.
+fn note_narrow(note: Option<(u16, u16)>) -> Option<(u16, u16)> {
+    if note.is_none() && NARROW_NOTES.get() == 0 {
+        return None;
+    }
+    let was = crate::with_backend(|b| core::mem::replace(&mut b.narrow, note)).flatten();
+    NARROW_NOTES.set((NARROW_NOTES.get() + note.is_some() as u32).saturating_sub(was.is_some() as u32));
+    was
 }
 
 /// D3034 (f3): the statements this process ran narrower than their granted width because the floor at that width was past
@@ -856,7 +871,7 @@ pub(crate) fn kept(program: &std::sync::Arc<gravity_program::Program>, width: u1
 fn reserve_now(program: &gravity_program::Program, width: u16) -> Option<GrantLease> {
     let pool = &gravity_driver::POOL;
     let ask = ask(program, &program.pipelines, width, None);
-    let need = &|g: gravity_driver::Grant| gravity_driver::footprint(g, program, width.max(1));
+    let need = &need_of(program, width, ask.want);
     // D4403: a small site takes the small buffer first (no wait: a nested site never waits)
     let a = match small_ask(pool, &ask, need).and_then(|g| pool.admit_small_need(g, need(g))) {
         Some(a) => a,
@@ -879,6 +894,8 @@ leader_tls::leader_tls! {
         /// D622 (A): the client statement (its start timestamp) whose nested overdraw was last logged (`note_overdraw`): a log
         /// throttle, not session state.
         static OVERDRAW_LOGGED: core::cell::Cell<i64> = const { core::cell::Cell::new(i64::MIN) };
+        /// The narrowing notes this thread's levels hold (`note_narrow`); one that went with its level stays counted.
+        static NARROW_NOTES: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
     }
 }
 
@@ -1203,7 +1220,7 @@ impl Drop for GrantLease {
             }
         }
         let (n, live) = (LIVE[0].fetch_sub(1, core::sync::atomic::Ordering::Relaxed), LIVE[1].fetch_sub(self.res.reserved, core::sync::atomic::Ordering::Relaxed));
-        let narrow = crate::with_backend(|b| b.narrow.take()).flatten();
+        let narrow = note_narrow(None);
         if grant_report() {
             let s = gravity_driver::POOL.stats();
             let d = gravity_driver::REGIONS.stats();
@@ -1235,6 +1252,22 @@ fn report_feedback(l: &gravity_driver::mem::feedback::Live) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A level is entered (here: built) only for a narrowing that was noted, and the note reaches the next to ask.
+    #[test]
+    fn no_level_is_entered_while_nothing_was_narrowed() {
+        let on_its_own = || {
+            clear_narrow();
+            assert_eq!(note_narrow(None), None);
+            assert!(crate::with_existing_backend(|_| ()).is_none(), "no level was built");
+            let _ = crate::admit::reentry::enter(Some(|_| Box::new(crate::Backend::new_for_test())), None, false, |_, _| ());
+            assert_eq!(note_narrow(Some((8, 4))), None);
+            assert_eq!(note_narrow(Some((8, 2))), Some((8, 4)));
+            assert_eq!(note_narrow(None), Some((8, 2)));
+            assert_eq!((note_narrow(None), NARROW_NOTES.get()), (None, 0));
+        };
+        std::thread::spawn(on_its_own).join().unwrap();
+    }
 
     /// E-hold: the handed grants' stack is the thread's, kept across statements, so it is on the per-backend holder from
     /// its first growth, by its capacity.

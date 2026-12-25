@@ -25,14 +25,21 @@ pub(crate) fn max_consumes(program: &Program) -> usize {
     program.pipelines.iter().map(|p| p.consumes.len()).max().unwrap_or(0)
 }
 
+/// Whether a role's image leaves site `i` without a source (`slots::unread_sites`: a worker's).
+fn skipped(program: &Program, role: &Role) -> impl Fn(usize) -> bool {
+    let unread = if matches!(role, Role::Worker) { crate::slots::unread_sites(program) } else { 0 };
+    move |i| i < 64 && unread >> i & 1 != 0
+}
+
 pub(crate) fn image_bytes(program: &Program, derive: &dyn Derive, role: Role) -> usize {
     let l = program.layout;
     let nsites = program.sites.len();
+    let skip = skipped(program, &role);
     let out = l.out_rows as usize * l.out_natts as usize;
     let mut bytes = l.ctx_size() + round8(out * 8) + round8(out) + round8(program.out_region as usize) + round8(l.scratch_bytes as usize) + PARTIALS_SIZE + 8 * max_consumes(program) + IDENTITY_SIZE + 8 * program.instr.len();
-    for d in program.sites.iter() {
+    for (i, d) in program.sites.iter().enumerate() {
         bytes += round8(d.natts() * 8) + round8(d.natts()) + round8(d.nkeys() * 8) + round8(d.nkeys()) + d.nlanes() * LANE_SIZE + d.arena_bytes();
-        if d.is_source() {
+        if d.is_source() && !skip(i) {
             bytes += round8(derive.size_hint(d)) + 8;
         }
     }
@@ -138,6 +145,15 @@ pub fn owner_running(owner: *const u8) -> bool {
     })
 }
 
+/// `n` bytes at `off` are zeroed for each execution, with the region before them when they follow it.
+fn zeroed(regions: &mut ArenaVec<(usize, usize)>, off: usize, n: usize) {
+    match regions.last_mut() {
+        _ if n == 0 => {}
+        Some((at, len)) if *at + round8(*len) == off => *len = off - *at + n,
+        _ => regions.push((off, n)),
+    }
+}
+
 pub(crate) fn build_image(a: ArenaRef, program: &Program, derive: &mut dyn Derive, role: Role, owner: *mut u8) -> Image {
     let l = program.layout;
     let nsites = program.sites.len();
@@ -148,12 +164,15 @@ pub(crate) fn build_image(a: ArenaRef, program: &Program, derive: &mut dyn Deriv
     let mut regions: ArenaVec<(usize, usize)> = ArenaVec::with_capacity_in(nregions(nsites), a);
     let take = |regions: &mut ArenaVec<(usize, usize)>, n: usize| {
         let p = a.alloc(n);
-        regions.push((a.offset_of(p), n));
+        zeroed(regions, a.offset_of(p), n);
         p
     };
-    let out_values = take(&mut regions, out_rows * out_natts * 8) as *mut Datum;
-    let out_isnull = take(&mut regions, out_rows * out_natts);
-    let out_region = take(&mut regions, program.out_region as usize);
+    // The out block is no exec region: a statement's second block is written over its first, so nothing reads a cell or a
+    // byte its own rows did not write (R1D's poison between a worker's claims, `Node::reset`'s between executions). Zeroed
+    // at every execution's end, it was most of what a one-row statement's end cost
+    let out_values = a.alloc(out_rows * out_natts * 8) as *mut Datum;
+    let out_isnull = a.alloc(out_rows * out_natts);
+    let out_region = a.alloc(program.out_region as usize);
     let scratch = take(&mut regions, l.scratch_bytes as usize);
     let partials = take(&mut regions, PARTIALS_SIZE) as *mut Partials;
     let consumed_more = take(&mut regions, 8 * max_consumes(program)) as *mut gravity_abi::Word<*mut u8>;
@@ -170,7 +189,7 @@ pub(crate) fn build_image(a: ArenaRef, program: &Program, derive: &mut dyn Deriv
         let keys_null = take(&mut regions, d.nkeys());
         let lanes = take(&mut regions, d.nlanes() * LANE_SIZE) as *mut Lane;
         let s = raw::lay_site(ctx, i, (values, isnull, keys, keys_null, lanes), d.nlanes() as u16); // D1340: table_lane's bound (the array is the descriptor's)
-        regions.push((a.offset_of(s as *const u8) + site::WINDOW_CELLS.0, site::WINDOW_CELLS.1));
+        zeroed(&mut regions, a.offset_of(s as *const u8) + site::WINDOW_CELLS.0, site::WINDOW_CELLS.1);
         descs.push(d.copy_in(a));
     }
     let mut positions: ArenaVec<ScanPos> = ArenaVec::with_capacity_in(nsites, a);
@@ -190,8 +209,12 @@ pub(crate) fn build_image(a: ArenaRef, program: &Program, derive: &mut dyn Deriv
         v
     };
     let mut sources: ArenaVec<Option<SourceBox>> = ArenaVec::with_capacity_in(nsites, a);
-    for d in program.sites.iter() {
-        sources.push(if d.is_source() {
+    let skip = skipped(program, &role);
+    for (i, d) in program.sites.iter().enumerate() {
+        sources.push(if d.is_source() && skip(i) {
+            derive.skip_source(d);
+            None
+        } else if d.is_source() {
             // D3014O: a worker's copy of a site a worker probes is the host's worker form (a frozen-image btree probe); a
             // worker's copy of an index-only site the pool reads, its share of the leaf walk; of an ordered site the pool
             // reads in key ranges, its claims' ranges
@@ -305,9 +328,9 @@ pub(crate) fn build_image(a: ArenaRef, program: &Program, derive: &mut dyn Deriv
     inner.block = crate::bind::program_block(role, partials, env as *mut u8, owner);
     inner.block.instr = gravity_abi::word(if program.instr.is_empty() { core::ptr::null_mut() } else { instr });
     raw::bind_image(env, ctx, role, (scratch, inner.scratch_end), nsites as u16);
-    regions.push((hdr::FLAGS, 4));
-    regions.push((hdr::RESUME, 8));
-    assert_eq!(regions.len(), nregions(nsites));
+    zeroed(&mut regions, hdr::FLAGS, 4);
+    zeroed(&mut regions, hdr::RESUME, 8);
+    assert!(regions.len() <= nregions(nsites));
     Image { inner, regions, image_bytes }
 }
 
@@ -352,5 +375,34 @@ mod owner_run_tests {
         }
         assert!((0..n).all(|i| !owner_running(at(i))));
         assert!(super::RUNNING.with(|r| r.borrow().1.is_empty()), "every counted call came off");
+    }
+}
+
+#[cfg(test)]
+mod zeroed_tests {
+    use super::{zeroed, ArenaRef, ArenaVec};
+    use crate::mem::arena::Arena;
+
+    /// Regions that follow one another are one, whole words between them in; an empty one is none; a gap ends it.
+    #[test]
+    fn regions_laid_one_after_another_are_zeroed_at_once() {
+        let arena = Arena::new(4096);
+        let a: ArenaRef = arena.handle();
+        let mut r: ArenaVec<(usize, usize)> = ArenaVec::with_capacity_in(8, a);
+        for (off, n) in [(0, 13), (16, 8), (24, 0), (24, 5), (48, 8), (56, 1), (8, 4)] {
+            zeroed(&mut r, off, n);
+        }
+        assert_eq!(r[..], [(0, 29), (48, 9), (8, 4)]);
+        let p = a.alloc(64);
+        let at = a.offset_of(p);
+        // SAFETY: the 64 bytes just allocated.
+        #[allow(unsafe_code)]
+        unsafe {
+            core::ptr::write_bytes(p, 7, 64);
+        }
+        a.zero(at, 29);
+        #[allow(unsafe_code)]
+        let bytes = unsafe { core::slice::from_raw_parts(p, 64) };
+        assert!(bytes[..32].iter().all(|&b| b == 0) && bytes[32..].iter().all(|&b| b == 7), "whole words, no more");
     }
 }
