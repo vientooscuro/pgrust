@@ -714,6 +714,9 @@ fn copy_entry_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, x: &
     }
     b.br(x.l_done, &[]);
     b.switch_to(l_src);
+    if e.refuses.get() {
+        crate::rerun::epq::copy_row::refuse_plain(b, env, None);
+    }
 }
 
 /// Road `hoist` (H35): the steps' entries of scope `at` computed where the frame is (the call's entry, a window's start),

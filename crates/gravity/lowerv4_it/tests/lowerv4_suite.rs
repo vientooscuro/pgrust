@@ -77,6 +77,8 @@ mod t_d407_literal_free;
 mod t_dump_fixture;
 #[path = "../../lowerv4/tests/effects_guard_user_fn.rs"]
 mod t_effects_guard_user_fn;
+#[path = "../../lowerv4/tests/epq_copy_refused.rs"]
+mod t_epq_copy_refused;
 #[path = "../../lowerv4/tests/expr_r336_anti_junk.rs"]
 mod t_expr_r336_anti_junk;
 #[path = "../../lowerv4/tests/group_d2855_absorb_keeps_rewind.rs"]

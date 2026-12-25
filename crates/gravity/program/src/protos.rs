@@ -172,6 +172,12 @@ kinds! {
     /// relation of a SubPlan's own plan, which no PlanRowMark names: an EvalPlanQual recheck runs it again under the
     /// statement's snapshot, never at a substituted row (exec epq.rs; an InitPlan's and a hashed set's pipelines alike).
     Rescan = 8, "nest.subplan.rescan";
+    /// epq.copy_refused: pipeline `pipeline`'s write or lock carries a subquery's row as a copy (ROW_MARK_COPY) which a
+    /// recheck would make again instead of taking: the runner refuses the recheck (exec rerun/epq.rs `recheck_on`).
+    CopyRefused = 8, "epq.copy_refused";
+    /// epq.copy_row: pipeline `pipeline`'s write or lock stores a COPY mark's row at site `site` before its host call: its
+    /// recheck reads that site, no other pipeline's (exec rerun/epq/raw.rs `own_copies`).
+    CopyRow = 8, "epq.copy_row";
     /// nest.prune (D2013): a nest inner union's run-time pruning object (exec ops/append/prune.rs `NestPrune`) in handle
     /// word `words.base`, decided at the union's first read after each re-open (`m8_prune`); `arg` = src.prune's arg.
     NestPrune = 8, "nest.prune";

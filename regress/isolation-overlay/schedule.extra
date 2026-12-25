@@ -474,7 +474,10 @@ test: insert-batch-order
 test: fk-check-probe
 test: write-left-join-recheck
 test: merge-inherit-rls
+test: lateral-copy-recheck
 test: lockrows-concurrent-delete
 test: lockrows-claim-hash
 test: lockrows-sort-over-drain
 test: lockrows-partition-join
+test: setop-nest-resume
+test: spool-lock-rows

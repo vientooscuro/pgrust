@@ -895,6 +895,7 @@ impl<'g, 'p> Px<'g, 'p> {
             crate::rerun::epq::marks::place_rows(self, &mut s);
             at.set(self.add_site(s));
         }
+        crate::rerun::epq::marks::place_copies(self);
     }
 
     /// The words site, after every other (a driving-site-less pipeline's site 0 stays a source's): `None` without words.
