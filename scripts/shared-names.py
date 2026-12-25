@@ -4,8 +4,12 @@ Each case runs its query under its own text three times, makes the change, and a
 and once by a text nobody published. The two answers, or their SQLSTATEs, are the same on PostgreSQL by its nature.
 Then the change comes at worse moments of the publishing session: between its Parse and its Bind, in and out of a block, and
 while its Parse waits for a lock of the changing transaction.
+With SERVER_LOG naming the server's stderr (started with PGRUST_SHARED_STATEMENTS_LOG=1), the changes that move no answer
+must also leave the text served: the new session's own count of store hits is read at its exit.
 Connects by the PG* environment as a superuser; `python3 shared-names.py [case...]`.
 """
+import os
+import re
 import sys
 import threading
 import time
@@ -28,14 +32,18 @@ create function sn_b.inl(x int) returns int language sql immutable as $$ select 
 create function sn_b.lt(a text, b text) returns bool language sql immutable as $$ select a = b $$;
 create operator sn_b.=== (leftarg = text, rightarg = text, function = sn_b.lt);
 create view sn_b.w as select id, v from sn_b.t where id < 4;
+create table sn_b.p(id int, v text) partition by range (id); create table sn_b.p1 partition of sn_b.p for values from (0) to (10);
+create table sn_b.p2(id int, v text); insert into sn_b.p values (1, 'p1'); insert into sn_b.p2 values (11, 'p2');
 alter table sn_b.t owner to sn_owner; alter view sn_b.w owner to sn_owner;
 grant select on all tables in schema sn_b to sn_user; analyze sn_b.t;
 """
 T = "select * from t where id = %s"
+P = "select * from p where id = %s"
 USER_PATH = '"$user", sn_b'
 # name: (query, its arguments, the change, the role that asks[, its search path[, the role that asks after]])
 CASES = {
     "nothing": (T, (1,), "select 1", None),
+    "a table nobody reads": (T, (1,), "create table sn_b.unread(id int)", None),
     "a table in front": (T, (1,), "create table sn_a.t as select 1 as id, 'a' as v", None),
     "a view in front": (T, (1,), "create view sn_a.t as select 1 as id, 'view' as v", None),
     "a matview in front": (T, (1,), "create materialized view sn_a.t as select 1 as id, 'mat' as v", None),
@@ -70,6 +78,11 @@ CASES = {
     "a column's type": ("select v from t where n = %s", (1,), "alter table sn_b.t alter n type int", None),
     "a table recreated": (T, (1,), "drop view sn_b.w; drop table sn_b.t; create table sn_b.t as select 1 as id, 'new' as v", None),
     "a view replaced": ("select * from w where id = %s", (4,), "create or replace view sn_b.w as select id, v from sn_b.t where id < 5", None),
+    "a partition attached": (P, (11,), "alter table sn_b.p attach partition sn_b.p2 for values from (10) to (20)", None),
+    "a partition created": (P, (21,), "create table sn_b.p3 partition of sn_b.p for values from (20) to (30); insert into sn_b.p values (21, 'p3')", None),
+    "a partition detached": (P, (1,), "alter table sn_b.p detach partition sn_b.p1", None),
+    "a child created": (T, (1,), "create table sn_b.tc() inherits (sn_b.t); insert into sn_b.tc values (1, 'child')", None),
+    "a table made a child": (T, (1,), "create table sn_b.tc(like sn_b.t); insert into sn_b.tc values (1, 'child'); alter table sn_b.tc inherit sn_b.t", None),
     "truncate": (T, (1,), "truncate sn_b.t", None),
     "analyze": (T, (1,), "insert into sn_b.t select g, 'x', 1, 1 from generate_series(1, 5000) g; analyze sn_b.t", None),
     "select revoked": (T, (1,), "revoke select on sn_b.t from sn_user", "sn_user"),
@@ -87,6 +100,7 @@ CASES = {
     "row security under a view": ("select * from w where id = %s", (1,), "alter view sn_b.w set (security_invoker = true); alter table sn_b.t enable row level security", "sn_user"),
 }
 
+SERVED = ("nothing", "a table nobody reads")  # the changes a published text outlives
 
 # A database dropped and made again under its OID, from a template where `t` is the same relation: the change it has there.
 REBORN = {
@@ -95,6 +109,7 @@ REBORN = {
     "a database again, row security": ("alter table sn_b.t enable row level security", "sn_user"),
 }
 REBORN_OID = 3000000001
+RENAMED = "a database renamed"
 
 
 def connect(role, path="sn_a, sn_b", **where):
@@ -115,8 +130,34 @@ def answer(c, query, args):
 
 def seen(role, path, query, args):
     """What a new session answers by the published text, and one that never saw it."""
-    with connect(role, path) as after, connect(role, path) as fresh:
-        return answer(after, query, args), answer(fresh, query + " /* unseen */", args)
+    with connect(role, path) as after:
+        got = answer(after, query, args)
+    with connect(role, path) as fresh:
+        return got, answer(fresh, query + " /* unseen */", args)
+
+
+def exits():
+    """The `source_hits` of each session gone so far, by the server's log."""
+    with open(os.environ["SERVER_LOG"], errors="replace") as f:
+        return [int(n) for n in re.findall(r"shared statements: source_hits=(\d+)", f.read())]
+
+
+def settled():
+    """`exits`, once no session's line is on its way."""
+    was, now = None, exits()
+    while was != now:
+        time.sleep(0.5)
+        was, now = now, exits()
+    return now
+
+
+def served(role, path, query, args):
+    """Whether the store served the published text to the next session: asked first after the change, for whoever misses publishes."""
+    before = settled()
+    with connect(role, path) as after:
+        answer(after, query, args)
+    new = settled()[len(before):]
+    return len(new) == 1 and new[0] > 0
 
 
 def parsed_before(c, admin, query, args, change, when):
@@ -185,6 +226,34 @@ def reborn(admin, change, role):
             admin.execute(f"drop database if exists {db}")
 
 
+def renamed(admin):
+    """Two databases of one origin trade a name: what new sessions answer in each by the texts published before, and by new ones."""
+    names = ("sn_db", "sn_v1", "sn_v2")
+    texts = (T, "select current_database()::text, id from t where id = %s")
+    for db in names:
+        admin.execute(f"drop database if exists {db}")
+    try:
+        admin.execute("create database sn_v1")
+        with connect(None, dbname="sn_v1") as c:
+            c.execute(SETUP)
+        admin.execute("create database sn_v2 template sn_v1")
+        with connect(None, dbname="sn_v2") as c:
+            c.execute("alter table sn_b.t add x int default 5")
+        with connect(None, dbname="sn_v1") as c:
+            was = [[answer(c, t, (1,)) for t in texts] for _ in range(3)][0]
+        admin.execute("alter database sn_v1 rename to sn_db")
+        admin.execute("alter database sn_v2 rename to sn_v1")
+        got, want = [], []
+        for db in ("sn_v1", "sn_db"):
+            with connect(None, dbname=db) as after, connect(None, dbname=db) as fresh:
+                got.append([answer(after, t, (1,)) for t in texts])
+                want.append([answer(fresh, t + " /* unseen */", (1,)) for t in texts])
+        return was, got, want
+    finally:
+        for db in names:
+            admin.execute(f"drop database if exists {db}")
+
+
 def main():
     names = [n for n in sys.argv[1:] or CASES if n in CASES]
     admin = psycopg.connect(autocommit=True)
@@ -199,9 +268,12 @@ def main():
         with connect(role, path) as open_session:
             answer(open_session, query, args)
             admin.execute(change)
+            hit = name not in SERVED or "SERVER_LOG" not in os.environ or served(role_after, path, query, args)
             got, want = seen(role_after, path, query, args)
         ok = got == want and all(w == was[0] for w in was)
-        bad += not ok
+        bad += not ok or not hit
+        if not hit:
+            print(name, "WRONG: the published text was not served from the store", flush=True)
         print(name, "ok" if ok else f"WRONG: {got}, a session that never saw it: {want}; before: {was[0]}", flush=True)
         for when in ("after Parse", "in a block", "during"):
             if when == "during" and " t " not in query + " ":
@@ -223,6 +295,14 @@ def main():
         ok = got == want != was
         bad += not ok
         print(name, "ok" if ok else f"WRONG: {got}, a session that never saw it: {want}; before: {was}", flush=True)
+    if not sys.argv[1:] or RENAMED in sys.argv[1:]:
+        was, got, want = renamed(admin)
+        # Both show: the other database's column under the old name, the same database's new name.
+        ok = got == want and got[0][0] != was[0] and got[1][0] == was[0] and got[1][1] != was[1]
+        bad += not ok
+        print(RENAMED, "ok" if ok else f"WRONG: {got}, sessions that never saw it: {want}; before: {was}", flush=True)
+    if "SERVER_LOG" not in os.environ:
+        print("whether the store served a text: not checked, no SERVER_LOG", flush=True)
     # A table only its session sees moves nobody's answers, its own session's alone.
     if not sys.argv[1:]:
         admin.execute(SETUP)
