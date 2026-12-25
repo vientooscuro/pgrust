@@ -103,11 +103,18 @@ pub(super) fn ondisk_image(ptr: usize) -> Option<&'static [u8]> {
 }
 
 /// D4786 (`list_salted`): the bytes of the class-keyed constant list at `image` (gravity_lower `class_keyed_lists`: a
-/// non-null by-reference plan Const's in-line array image, its count read through the same header by `list_class`),
-/// alive with the plan the admission reads.
-pub(super) fn list_image(image: usize) -> &'static [u8] {
-    let p = image as *const u8;
-    // SAFETY: a live in-line varlena (an external one is never class-keyed: `konst::list_len` refuses it): `varsize_any`
-    // bytes from its header
-    unsafe { core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p)) }
+/// non-null by-reference plan Const's image: an array, a literal table's cell, a set function's argument), alive with the
+/// plan the admission reads. Its length is its type's: only a varlena has a header to read it from (an untyped literal
+/// is a cstring, an interval 16 bytes).
+pub(super) fn list_image(l: gravity_lower::inputs::key::Listed) -> &'static [u8] {
+    let p = l.image as *const u8;
+    // SAFETY: a live constant's whole image: `varsize_any` bytes from a varlena's header, a cstring to its NUL, else the
+    // type's fixed length
+    unsafe {
+        match l.len {
+            -1 => core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p)),
+            -2 => core::ffi::CStr::from_ptr(p.cast()).to_bytes(),
+            n => core::slice::from_raw_parts(p, n.max(0) as usize),
+        }
+    }
 }

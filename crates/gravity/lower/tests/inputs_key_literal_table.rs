@@ -141,8 +141,9 @@ fn a_lowering_that_bakes_a_cell_files_no_program() {
         // the three cells' images are logged with the class-keyed lists
         let listed = class_keyed_lists(g);
         for c in &cells {
-            let at = c.as_const().unwrap().constvalue.as_usize();
-            assert!(listed.contains(&at), "a cell's image is not logged as keyed by its class");
+            let k = c.as_const().unwrap();
+            let cell = gravity_lower::inputs::key::Listed { image: k.constvalue.as_usize(), len: k.constlen };
+            assert!(listed.contains(&cell), "a cell's image is not logged, with its type's length, as keyed by its class");
         }
         // a lowering that reads a cell (the plan-tree bake, gravity_decompose; the IR's, gravity_expr) is its literals':
         // lowerv4 lib.rs sets `Descs::no_cache` from this flag, so it is run once and never filed
@@ -176,7 +177,7 @@ fn the_key_walk_visits_each_values_cell_once() {
             }
             let images: Vec<usize> = cells.iter().filter_map(|c| c.as_const().filter(|k| !k.constbyval && !k.constisnull)).map(|k| k.constvalue.as_usize()).collect();
             let listed = class_keyed_lists(g);
-            assert_eq!(listed.iter().filter(|a| images.contains(a)).count(), images.len(), "each by-reference cell logged once");
+            assert_eq!(listed.iter().filter(|l| images.contains(&l.image)).count(), images.len(), "each by-reference cell logged once");
         });
     }
 }

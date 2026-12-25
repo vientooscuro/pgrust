@@ -42,7 +42,7 @@ struct Fnv128 {
     /// the scratch is the admission's, reset with the graph at its scope's end.
     a: ArenaRef,
     /// Every list image keyed by its class so far.
-    listed: ArenaVec<usize>,
+    listed: ArenaVec<Listed>,
     /// M4-INSERT (cards/M4.md L0-m): the walk is in a literal table's VALUES lists (`literal_table`): its by-reference
     /// cells are keyed by their class, their images read from the table's words per execution, never compiled.
     lit: bool,
@@ -167,7 +167,7 @@ fn node<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, n: Node<'p>) {
                     // a literal table's by-reference cell (`literal_table`), or NEW-72 entry B a pgrcolumnar comparand bound per
                     // execution (`bound_refs`): keyed by its class, logged with the lists, so a lowering that baked it files no
                     // program (`lowering_reads_lists`)
-                    h.listed.push(c.constvalue.as_usize());
+                    h.listed.push(Listed { image: c.constvalue.as_usize(), len: c.constlen });
                 } else if c.constlen == -1 {
                     // SAFETY: a non-null by-reference constant of a varlena type points at its image.
                     unsafe { varlena_image(c.constvalue.as_usize() as *const u8) }.hash(h);
@@ -457,7 +457,7 @@ fn list_class(h: &mut Fnv128, value: Node<'_>) {
         gravity_expr::nodes::konst::list_class(n).hash(h);
         fires::fire("key.list_class");
         h.list = image;
-        h.listed.push(image);
+        h.listed.push(Listed { image, len: c.constlen });
     }
 }
 
@@ -1581,9 +1581,17 @@ pub fn key_nodes_runs<'p>(graph: &PipelineGraph<'p>, visit: Visit<'_, 'p>) -> (C
     (k, runs)
 }
 
-/// V4R-110: the image addresses of the constant lists the content key keys by their class (`list_class`), not their
+/// A by-reference constant the content key keys by its class: its image and its type's length (`constlen`), without which
+/// the image's end is not known: a literal table's cell or a set function's argument is of any type, not a varlena only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub image: usize,
+    pub len: i32,
+}
+
+/// V4R-110: the images of the constant lists the content key keys by their class (`list_class`), not their
 /// bytes: a lowering that read one files no program (lowerv4 lib.rs `lower_graph`). In the graph's arena (`walk_graph`).
-pub fn class_keyed_lists(graph: &PipelineGraph<'_>) -> ArenaVec<usize> {
+pub fn class_keyed_lists(graph: &PipelineGraph<'_>) -> ArenaVec<Listed> {
     walk_graph(graph, &mut |_| {}).1
 }
 
@@ -1599,7 +1607,7 @@ pub fn lowering_reads_lists<T>(graph: &PipelineGraph<'_>, lower: impl FnOnce() -
     rd.iter().for_each(|&a| gravity_decompose::bake::note(a));
     let read = !(re.is_empty() && rd.is_empty()) && {
         let lists = class_keyed_lists(graph);
-        re.iter().chain(rd.iter()).any(|a| lists.contains(a))
+        re.iter().chain(rd.iter()).any(|a| lists.iter().any(|l| l.image == *a))
     };
     (r, read)
 }
@@ -1633,7 +1641,7 @@ fn heap_source(p: &PipelineNode<'_>) -> bool {
 
 /// The walk's scratch is the graph's arena (its pipelines' allocator): the admission's, reset with the graph at the end of
 /// its scope, so nothing the walk keeps outlives the statement and every byte of it has the arena's owner.
-fn walk_graph<'p>(graph: &PipelineGraph<'p>, visit: Visit<'_, 'p>) -> (ContentKey, ArenaVec<usize>, Runs) {
+fn walk_graph<'p>(graph: &PipelineGraph<'p>, visit: Visit<'_, 'p>) -> (ContentKey, ArenaVec<Listed>, Runs) {
     let a = *graph.pipelines.allocator();
     let mut h = Fnv128::new(0x6c6f_7765_7232_0002, 0x84222325_cbf29ce4, a);
     let mut at: ArenaVec<Node<'p>> = ArenaVec::new_in(a);
