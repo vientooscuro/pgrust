@@ -159,3 +159,12 @@ Where this differs from the rules above: there the query names an order and only
 Seen in the OzmaDB view census (cursor against PostgreSQL 19, 2026-12-24): of the 1348 views 23 return other rows or
 another order. In 7 the rows of an equal-key group are in another order, in 11 a LIMIT cuts such a group at another row,
 and 5 have no ORDER BY.
+
+## Known difference: an error of a row read ahead of a cursor
+
+A cursor over a recursive CTE read through another CTE reads the recursion whole at its first FETCH. An error of its term is
+kept, and is the FETCH's where the statement has fewer rows before it than the FETCH asks for. Otherwise the FETCH is refused
+(0A000), though PostgreSQL may return its rows (the error lies past them) or raise the error itself (the rows counted come
+from a later arm of a UNION ALL, or the error is a hash build's, run before the term's first row). A cursor whose plan was
+refused and that runs another one is refused at any such error too. A `FETCH ALL` raises the error, as PostgreSQL does.
+`scripts/cursor-ahead.py` ("raises at the fourth row") and `scripts/cursor-raises.py` show both.

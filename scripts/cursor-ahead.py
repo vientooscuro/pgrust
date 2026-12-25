@@ -136,6 +136,11 @@ def main():
     stable("'renamed'::regclass", ["create table renamed(i int)"], "alter table renamed rename to other")
     stable("to_char(now(), 'YYYY') is null", ["create table renamed(i int)"], "alter table renamed rename to other")
     stable("current_user", ["create role cur_ahead_r", "create function definer() returns text language plpgsql security definer as $$ declare c refcursor := 'c'; r record; begin fetch c into r; return r.a; end $$", "alter function definer() owner to cur_ahead_r", "grant usage on schema cur_ahead to cur_ahead_r"], "select 1", "select definer()")
+    # a term that raises after its third row, read through a CTE and then alone: PostgreSQL returns the three rows and raises at
+    # the fourth; where the second arm's rows would fill the FETCH, ours cannot tell and refuses (docs/conformance/tie-ordering.md)
+    late = "with recursive r(n) as (select 1 union all select n + 1 + 0 / (n - 3) from r where n < 9), x as materialized (select n from r) select n from x union all select n from r"
+    for k in 3, 5, 7, "all":
+        run(f"raises at the fourth row: fetch {k}", "begin", f"declare c cursor for {late}", f"fetch {k} from c", "rollback")
     # the disk is bounded as PostgreSQL's is: a finite store past the limit
     run("temp_file_limit", "set work_mem = '64kB'", "set temp_file_limit = '20MB'", "begin", "declare c cursor for with x as materialized (select g, repeat('x', 1000) w from generate_series(1, 200000) g) select x.g, length(x.w) from x union all select g, 0 from x", "fetch 2 from c", "fetch all from c", "rollback", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
     run("parallel", *PARALLEL, "begin", f"declare c cursor for {q}", "fetch 2 from c", "fetch 2 from c", "fetch all from c", "commit", "reset all", "set search_path = cur_ahead", "set timezone = 'UTC'")
