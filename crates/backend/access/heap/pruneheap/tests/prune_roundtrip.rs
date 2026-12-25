@@ -5,6 +5,8 @@
 // vs the C reference TU (bench/cref/prune_page_ref.c), the
 // XLOG_HEAP2_PRUNE_ON_ACCESS record decoded off disk with the real xlogreader,
 // and a visibilitymap set/clear round trip through the real WAL path.
+mod proc_boot;
+
 use std::cell::Cell;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -273,45 +275,6 @@ fn install_seams() {
     });
 }
 
-fn install_proc_boot_seams() {
-    use init_small::globals as g;
-    g::SetMaxConnections(16);
-    g::set_max_worker_processes(2);
-    g::SetMaxBackends(16 + 3 + 2 + 2 + 2);
-    g::SetMyProcPid(781);
-
-    pg_sema_seams::pg_semaphore_create::set(|_| {});
-    pg_sema_seams::pg_semaphore_reset::set(|_| {});
-    pg_sema_seams::pg_semaphore_lock::set(|_| {});
-    pg_sema_seams::pg_semaphore_unlock::set(|_| {});
-    s_lock_seams::perform_spin_delay::set(|_| std::thread::yield_now());
-    s_lock_seams::finish_spin_delay::set(|_| {});
-    s_lock_seams::set_spins_per_delay::set(|_| {});
-    s_lock_seams::update_spins_per_delay::set(|v| v);
-    latch_seams::own_latch::set(|_| {});
-    latch_seams::disown_latch::set(|_| {});
-    latch_seams::set_latch::set(|_| {});
-    latch_seams::set_latch_my_latch::set(|| {});
-    latch_seams::wait_latch_my_latch::set(|_, _, _| 0);
-    latch_seams::reset_latch_my_latch::set(|| {});
-    miscinit_seams::switch_to_shared_latch::set(|| {});
-    miscinit_seams::switch_back_to_local_latch::set(|| {});
-    waitevent_seams::pgstat_set_wait_event_storage::set(|_| {});
-    waitevent_seams::pgstat_report_wait_start::set(|_| {});
-    waitevent_seams::pgstat_report_wait_end::set(|| {});
-    waitevent_seams::pgstat_reset_wait_event_storage::set(|| {});
-    ipc_seams::on_shmem_exit::set(|_, _| {});
-    deadlock_seams::init_dead_lock_checking::set(|| Ok(()));
-    pmsignal_seams::register_postmaster_child_active::set(|| {});
-    syncrep_seams::sync_rep_cleanup_at_proc_exit::set(|| {});
-    condition_variable_seams::condition_variable_cancel_sleep::set(|| false);
-    autovacuum_seams::wake_autovacuum_launcher::set(|| {});
-    lock_seams::abort_strong_lock_acquire::set(|| {});
-    lock_seams::get_awaited_lock_hashcode::set(|| None);
-    lock_seams::lock_release_all::set(|_, _| Ok(()));
-    timeout_seams::disable_timeouts::set(|_| {});
-}
-
 fn int4_tupdesc<'mcx>(mcx: Mcx<'mcx>) -> Rc<TupleDescData<'mcx>> {
     let att = FormData_pg_attribute {
         attnum: 1,
@@ -501,7 +464,7 @@ fn prune_dead_hot_chain_wal_and_page_parity() {
     init_small::globals::SetDataDir(dir.to_str().unwrap());
     init_small::globals::set_enableFsync(false);
 
-    install_proc_boot_seams();
+    proc_boot::install_seams();
     shmem::init_seams();
     guc_tables::init_seams();
     transam_xlog::init_seams();
@@ -510,26 +473,7 @@ fn prune_dead_hot_chain_wal_and_page_parity() {
     pruneheap::init_seams();
     install_seams();
     fd::InitFileAccess();
-    lwlock::CreateLWLocks(false).unwrap();
-    lmgr_proc::init_seams();
-    lmgr_proc::InitProcGlobal(&lmgr_proc::ProcGlobalConfig {
-        autovacuum_worker_slots: 3,
-        max_wal_senders: 2,
-        max_prepared_xacts: 2,
-        fastpath_lock_groups_per_backend: 1,
-    });
-    procarray::init_seams();
-    varsup::VarsupShmemInit();
-    // StartupXLOG's latestCompletedXid = nextXid - 1 seeding: xids 3..5 are
-    // assigned; the procarray alone governs their progress.
-    {
-        use std::sync::atomic::Ordering::Relaxed as R;
-        let tv = procarray::TransamVariables();
-        tv.nextXid.store(types_core::FullTransactionId::from_epoch_and_xid(0, 6).value, R);
-        tv.latestCompletedXid
-            .store(types_core::FullTransactionId::from_epoch_and_xid(0, 5).value, R);
-    }
-    procarray::ProcArrayShmemInit();
+    proc_boot::create_shmem(6);
     lmgr_proc::InitProcess(BackendType::Backend).unwrap();
     let myproc = lmgr_proc::MyProc().unwrap();
 
@@ -619,7 +563,9 @@ fn prune_dead_hot_chain_wal_and_page_parity() {
         let mut pm = page0_mut();
         pm.set_full(); // C: an UPDATE that couldn't fit marks the page full
     }
-    assert_eq!(page0_ref().prune_xid(), UPDATER_XID);
+    // the hint is the oldest inserter; the updater's here, so that the prune waits for it alone
+    assert_eq!(page0_ref().prune_xid(), COMMITTED_XID);
+    page0_mut().set_prune_xid(UPDATER_XID);
     {
         let mut snap = mvcc_snapshot(mcx);
         procarray::GetSnapshotData(&mut snap, mcx).unwrap();

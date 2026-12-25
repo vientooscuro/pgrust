@@ -31,6 +31,9 @@ elog = { path = "../../../utils/error/elog" }
 pgstat = { path = "../../../utils/activity/pgstat" }
 rmgr = { path = "../../transam/rmgr" }
 multixact_seams = { path = "../../transam/multixact_seams" }
+freespace_seams = { path = "../../../storage/freespace/freespace_seams" }
+catalog_seams = { path = "../../../catalog/catalog_seams" }
+varsup_seams = { path = "../../transam/varsup_seams" }
 
 [dev-dependencies]
 mcx = { path = "../../../../_support/mcx" }
@@ -43,9 +46,7 @@ transam_seams = { path = "../../transam/transam_seams" }
 subtrans_seams = { path = "../../transam/subtrans_seams" }
 combocid_seams = { path = "../../../utils/time/combocid_seams" }
 predicate_seams = { path = "../../../storage/lmgr/predicate_seams" }
-freespace_seams = { path = "../../../storage/freespace/freespace_seams" }
 miscinit_seams = { path = "../../../utils/init/miscinit_seams" }
-catalog_seams = { path = "../../../catalog/catalog_seams" }
 heaptuple = { path = "../../common/heaptuple" }
 xact = { path = "../../transam/xact" }
 xloginsert = { path = "../../transam/xloginsert" }

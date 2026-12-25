@@ -182,6 +182,8 @@ fn empty_prstate<'a>() -> super::PruneState<'a> {
         all_visible: false,
         all_frozen: false,
         visibility_cutoff_xid: super::InvalidTransactionId,
+        all_live: true,
+        newest_live_xid: super::InvalidTransactionId,
     }
 }
 
