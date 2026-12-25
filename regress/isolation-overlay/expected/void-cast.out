@@ -1,0 +1,45 @@
+Parsed test spec with 1 sessions
+
+starting permutation: types order rows group aggs cases
+step types: SELECT vc_f(1)::text = '' AS t, vc_f(1)::varchar(3) = '' AS v, '<' || vc_f(1)::char(4) || '>' AS c, vc_f(1)::name = '' AS n, '<' || vc_f(1) || '>' AS cat, vc_f(1) IS NULL AS isnull;
+t|v|c |n|cat|isnull
+-+-+--+-+---+------
+t|t|<>|t|<> |f     
+(1 row)
+
+step order: SELECT id FROM vc_t ORDER BY pg_sleep(0)::text, id;
+id
+--
+ 1
+ 2
+ 3
+(3 rows)
+
+step rows: SELECT id, length(vc_f(id)::text) FROM vc_t WHERE vc_f(id)::text = '' ORDER BY id;
+id|length
+--+------
+ 1|     0
+ 2|     0
+ 3|     0
+(3 rows)
+
+step group: SELECT vc_f(id)::text = '' AS empty, count(*) FROM vc_t GROUP BY vc_f(id)::text;
+empty|count
+-----+-----
+t    |    3
+(1 row)
+
+step aggs: SELECT count(vc_f(id)::text), max(length(vc_f(id)::text)), string_agg(vc_f(id)::text, ',') FROM vc_t;
+count|max|string_agg
+-----+---+----------
+    3|  0|,,        
+(1 row)
+
+step cases: SELECT id, CASE WHEN id > 1 THEN vc_f(id)::text ELSE 'one' END AS c FROM vc_t ORDER BY id;
+id|c  
+--+---
+ 1|one
+ 2|   
+ 3|   
+(3 rows)
+

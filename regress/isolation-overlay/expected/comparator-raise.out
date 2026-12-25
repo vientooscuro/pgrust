@@ -1,0 +1,599 @@
+Parsed test spec with 1 sessions
+
+starting permutation: bad from0 sort check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step sort: SELECT id FROM crs_t ORDER BY a, id;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 desc check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step desc: SELECT id FROM crs_t ORDER BY a DESC;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 second check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step second: SELECT id FROM crs_t ORDER BY id % 3, a;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 top check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step top: SELECT id FROM crs_t ORDER BY a LIMIT 5;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 ties check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step ties: SELECT id FROM crs_t ORDER BY a FETCH FIRST 5 ROWS WITH TIES;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 window check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step window: SELECT id, rank() OVER (ORDER BY a) FROM crs_t;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 part check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step part: SELECT id, count(*) OVER (PARTITION BY a) FROM crs_t;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 agg check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step agg: SELECT string_agg(id::text, ',' ORDER BY a) FROM crs_t;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 aggby check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step aggby: SELECT id % 3, string_agg(id::text, ',' ORDER BY a) FROM crs_t GROUP BY 1;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 count check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step count: SELECT count(DISTINCT a) FROM crs_t;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 on check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step on: SELECT DISTINCT ON (a) a, id FROM crs_t ORDER BY a, id;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 group check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step group: SELECT a, count(*) FROM crs_t GROUP BY a;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 merge check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step merge: SELECT x.id FROM crs_t x JOIN crs_t y ON x.a = y.a;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 arms check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step arms: (SELECT a FROM crs_t ORDER BY a) UNION ALL (SELECT a FROM crs_t ORDER BY a DESC);
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 index check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step index: CREATE INDEX ON crs_t (a);
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 sort check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step sort: SELECT id FROM crs_t ORDER BY a, id;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 desc check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step desc: SELECT id FROM crs_t ORDER BY a DESC;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 second check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step second: SELECT id FROM crs_t ORDER BY id % 3, a;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 top check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step top: SELECT id FROM crs_t ORDER BY a LIMIT 5;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 ties check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step ties: SELECT id FROM crs_t ORDER BY a FETCH FIRST 5 ROWS WITH TIES;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 window check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step window: SELECT id, rank() OVER (ORDER BY a) FROM crs_t;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 part check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step part: SELECT id, count(*) OVER (PARTITION BY a) FROM crs_t;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 agg check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step agg: SELECT string_agg(id::text, ',' ORDER BY a) FROM crs_t;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 aggby check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step aggby: SELECT id % 3, string_agg(id::text, ',' ORDER BY a) FROM crs_t GROUP BY 1;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 count check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step count: SELECT count(DISTINCT a) FROM crs_t;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 on check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step on: SELECT DISTINCT ON (a) a, id FROM crs_t ORDER BY a, id;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 group check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step group: SELECT a, count(*) FROM crs_t GROUP BY a;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 merge check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step merge: SELECT x.id FROM crs_t x JOIN crs_t y ON x.a = y.a;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 arms check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step arms: (SELECT a FROM crs_t ORDER BY a) UNION ALL (SELECT a FROM crs_t ORDER BY a DESC);
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 index check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step index: CREATE INDEX ON crs_t (a);
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad byp from0 plan incr check
+step bad: SET crs.act = 'raise';
+step byp: SET enable_seqscan = off;
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step plan: EXPLAIN (COSTS OFF) SELECT id FROM crs_i ORDER BY p, a;
+QUERY PLAN                                 
+-------------------------------------------
+Incremental Sort                           
+  Sort Key: p, a                           
+  Presorted Key: p                         
+  ->  Index Scan using crs_i_p_idx on crs_i
+(4 rows)
+
+step incr: SELECT id FROM crs_i ORDER BY p, a;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel byp from0 incr check
+step cancel: SET crs.act = 'cancel';
+step byp: SET enable_seqscan = off;
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step incr: SELECT id FROM crs_i ORDER BY p, a;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: bad from0 recur check
+step bad: SET crs.act = 'raise';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step recur: WITH RECURSIVE r(a) AS (SELECT a FROM crs_t UNION SELECT a FROM r) SELECT count(*) FROM r;
+ERROR:  bad pair
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: cancel from0 recur check
+step cancel: SET crs.act = 'cancel';
+step from0: SELECT setval('crs_n', 1, false) + setval('crs_hit', 1, false) + setval('crs_late', 1, false) AS reset;
+reset
+-----
+    3
+(1 row)
+
+step recur: WITH RECURSIVE r(a) AS (SELECT a FROM crs_t UNION SELECT a FROM r) SELECT count(*) FROM r;
+ERROR:  canceling statement due to user request
+step check: SELECT h.is_called AS raised, CASE WHEN l.is_called THEN l.last_value ELSE 0 END AS calls_after FROM crs_hit h, crs_late l;
+raised|calls_after
+------+-----------
+t     |          0
+(1 row)
+
+
+starting permutation: wild all
+step wild: SET crs.act = 'wild'; SET enable_seqscan = off;
+step all: SELECT count(*), sum(id) FROM (SELECT id FROM crs_i ORDER BY p, a OFFSET 0) q;
+count|  sum
+-----+-----
+  400|80200
+(1 row)
+
