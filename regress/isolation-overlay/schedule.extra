@@ -479,6 +479,7 @@ test: markvis-snapshot
 test: markvis-dml
 test: markvis-abort
 test: markvis-ssi
+test: markvis-fetches
 test: lateral-copy-recheck
 test: lockrows-concurrent-delete
 test: lockrows-claim-hash
