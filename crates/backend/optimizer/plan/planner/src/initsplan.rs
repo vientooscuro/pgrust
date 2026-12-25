@@ -1368,22 +1368,16 @@ fn deconstruct_recurse<'mcx>(
                         &child_relids,
                     );
                     let mut qualscope = relids_union(mcx, &l_relids, &r_relids);
-                    // An ANTI join derived from a SEMI (pull_up_sublinks)
-                    // lacks an rtindex; a LEFT or reduced-LEFT ANTI has one.
-                    if j.jointype == types_nodes::JoinType::JOIN_LEFT {
-                        assert!(j.rtindex != 0, "LEFT JoinExpr lacks an rtindex");
-                    }
-                    if j.rtindex != 0 {
-                        run.root.join_domains[parent_domain].jd_relids = relids_add_member(
-                            mcx,
-                            &run.root.join_domains[parent_domain].jd_relids,
-                            j.rtindex as u32,
-                        );
-                        qualscope = relids_add_member(mcx, &qualscope, j.rtindex as u32);
-                        run.root.outer_join_rels =
-                            relids_add_member(mcx, &run.root.outer_join_rels, j.rtindex as u32);
-                        mark_rels_nulled_by_join(run, j.rtindex, &r_relids);
-                    }
+                    assert!(j.rtindex != 0, "LEFT or ANTI JoinExpr lacks an rtindex");
+                    run.root.join_domains[parent_domain].jd_relids = relids_add_member(
+                        mcx,
+                        &run.root.join_domains[parent_domain].jd_relids,
+                        j.rtindex as u32,
+                    );
+                    qualscope = relids_add_member(mcx, &qualscope, j.rtindex as u32);
+                    run.root.outer_join_rels =
+                        relids_add_member(mcx, &run.root.outer_join_rels, j.rtindex as u32);
+                    mark_rels_nulled_by_join(run, j.rtindex, &r_relids);
                     let inner_join_rels = relids_union(mcx, &l_inner, &r_inner);
                     items.push(JtItem::Sj {
                         jointype: if j.jointype == types_nodes::JoinType::JOIN_LEFT {
