@@ -1307,7 +1307,7 @@ fn short_rows(
     let _running = Running::enter();
     let rows = match recordset::fetch(stmt, params, env, count, desc)? {
         None => return Ok(None),
-        Some(Fetch::Empty) => Vec::new(),
+        Some(Fetch::Empty) => Vec::new(), // alloc: Exec
         Some(Fetch::One(row)) => vec![row], // alloc: Exec
         Some(Fetch::Few(rows)) => rows,
     };

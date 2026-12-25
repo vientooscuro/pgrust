@@ -25,7 +25,7 @@ use crate::inputs::knobs::tier0::plan_nodes;
 const ROUTINE: &str = "CheckVarSlotCompatibility";
 
 pub(super) fn check(pstmt: &PlannedStmt<'_>, nodes: &[Node<'_>], mcx: Mcx<'_>) -> PgResult<()> {
-    checked(pstmt, nodes, mcx).map_err(|e| Box::new((*e).with_funcname(ROUTINE)))
+    checked(pstmt, nodes, mcx).map_err(|e| Box::new((*e).with_funcname(ROUTINE))) // alloc: Cold
 }
 
 /// `e` is `check`'s: PostgreSQL's EXPLAIN evaluates no Var and forms no row, and prints the plan.

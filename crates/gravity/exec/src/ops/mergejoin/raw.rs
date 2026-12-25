@@ -102,12 +102,12 @@ mod tests {
     fn a_recheck_pulls_nothing_and_leaves_the_statements_pull() {
         let asked = Rc::new(Cell::new(0));
         let seen = asked.clone();
-        let own = PullCell::new(Box::new(move || {
+        let own = PullCell::new(Box::new(move || { // alloc: Cold
             seen.set(seen.get() + 1);
             Ok(true)
         }));
         let statement = [7, own.handle()];
-        let (mut words, mut nulls) = (statement.to_vec(), vec![1, 1]);
+        let (mut words, mut nulls) = (statement.to_vec(), vec![1, 1]); // alloc: Cold
         let p = Proto::new(ProtoKind::Markable, 1).words(1, 1).arg(MERGE_PULLED);
         let ended = super::super::proto::fresh(&p, &mut words, &mut nulls).expect("one handle word");
         assert_eq!((words[0], &nulls[..]), (7, &[1, 0][..]));

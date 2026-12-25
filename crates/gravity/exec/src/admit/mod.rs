@@ -1659,7 +1659,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
         // D4786: the front key keys a constant list by its class too, so a program filed under its class-keyed lists'
         // bytes is filed there with those lists baked (a hit compares their images), when each is a word the walk met
         Some(f) => {
-            let listed = if t.salted { crate::inputs::front::list_positions(f, &gravity_lower::inputs::key::class_keyed_lists(&graph)) } else { Some(Vec::new()) };
+            let listed = if t.salted { crate::inputs::front::list_positions(f, &gravity_lower::inputs::key::class_keyed_lists(&graph)) } else { Some(Vec::new()) }; // alloc: Program
             match (listed, b.graph_words.get(&key).map(|e| &e.0)) {
                 (None, _) => Some("a class-keyed list of a program filed under its lists' bytes is no by-reference word of the front walk"),
                 (_, None) => Some("no words template under the key"),
@@ -2097,7 +2097,7 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
         let shape: Vec<String> = graph.pipelines.iter().map(|q| { // alloc: Cold
             let src = match &q.source { Source::Range { .. } => "range", Source::Index { .. } => "index", Source::Const => "const", Source::Values { .. } => "values", Source::Breaker { .. } => "breaker", Source::Named { .. } => "named", Source::Bitmap { .. } => "bitmap", Source::Tid { .. } => "tid", Source::Sample { .. } => "sample", Source::TableFunc { .. } => "tablefunc" };
             let ops: Vec<&str> = q.ops.iter().map(|o| match o { Op::Filter(_) => "filter", Op::Gate(_) => "gate", Op::Project(_) => "project", Op::Limit { .. } => "limit", Op::Sort(_) => "sort", Op::Join(_) => "join", Op::Window(_) => "window", Op::SetOp(_) => "setop", Op::SubPlan(_) => "subplan", Op::Append(_) => "append", Op::Write(_) => "write", Op::Lock(_) => "lock", Op::Srf(_) => "srf", Op::FirstOfRun(_) => "firstofrun", Op::GroupRun(_) => "grouprun" }).collect(); // alloc: Cold
-            format!("{src}>{}", ops.join(","))
+            format!("{src}>{}", ops.join(",")) // alloc: Cold
         }).collect();
         eprintln!("TIERLOG graph {:?}", shape);
         let rows: Vec<(i64, i64)> = lowered.descs.pipelines.iter().map(|p| (p.predicted_rows as i64, p.build_rows as i64)).collect(); // alloc: Cold

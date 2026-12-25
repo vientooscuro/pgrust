@@ -396,7 +396,7 @@ pub struct Carried(Vec<CarriedInit>);
 impl Carried {
     /// A value of no cell: `carry_in` refuses it.
     pub(crate) fn stray() -> Carried {
-        Carried(vec![CarriedInit { base: usize::MAX, pairs: Box::new([]), copies: Copies::new(None) }])
+        Carried(vec![CarriedInit { base: usize::MAX, pairs: Box::new([]), copies: Copies::new(None) }]) // alloc: Cold
     }
 }
 

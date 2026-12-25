@@ -2175,7 +2175,7 @@ mod forget_tests {
         assert_eq!(memo_len(), 2);
         forget(ContentKey(7));
         assert_eq!(memo_len(), 1, "shape 1 held key 7 alone");
-        assert_eq!(MEMO.with(|m| m.borrow().get(&2).map(|v| v.iter().map(|e| e.s.key.0).collect::<Vec<_>>())), Some(vec![8]));
+        assert_eq!(MEMO.with(|m| m.borrow().get(&2).map(|v| v.iter().map(|e| e.s.key.0).collect::<Vec<_>>())), Some(vec![8])); // alloc: Cold
         forget(ContentKey(7));
         assert_eq!(memo_len(), 1);
         insert(3, shape_for_test(ContentKey(7), 0), &deps);

@@ -1111,7 +1111,7 @@ pub mod reuse {
         fn a_give_past_the_cap_ends_at_an_empty_pool() {
             let lock = || super::POOL.lock().unwrap_or_else(|e| e.into_inner());
             lock().words += super::pool_bytes() / 8 + 1;
-            super::give(vec![0u64; super::MIN_WORDS]);
+            super::give(vec![0u64; super::MIN_WORDS]); // alloc: Cold
             let p = lock();
             assert_eq!(p.words, p.bufs.iter().map(|k| k.buf.len()).sum::<usize>());
         }
