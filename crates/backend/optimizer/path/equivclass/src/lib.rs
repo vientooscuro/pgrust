@@ -1336,18 +1336,20 @@ pub(crate) fn create_join_clause<'mcx>(
     let rinfo = planner_seams::build_implied_join_equality::call(
         run, opno, collation, left_expr, right_expr, qualscope, min_security,
     )?;
-    // A pseudoconstant-translated child EM (UNION ALL const output) may leave
-    // its relids out of clause_relids; force them in so
-    // join_clause_is_movable_into evaluates the clause at the right place.
-    if run.root.em(leftem).em_is_child {
-        let add = relids_copy(mcx, &run.root.em(leftem).em_relids);
+    // A child EM's expression may name no rel (UNION ALL const output) or name
+    // rels its lateral references need, which the child's parameterization
+    // supplies: take the members' relids, so that join_clause_is_movable_into
+    // evaluates the clause at the right place.
+    if run.root.em(leftem).em_is_child || run.root.em(rightem).em_is_child {
+        let relids = relids_union(
+            mcx,
+            &run.root.em(leftem).em_relids,
+            &run.root.em(rightem).em_relids,
+        );
+        let baserels = types_pathnodes::relids::relids_difference(mcx, &relids, &run.root.outer_join_rels);
         let r = run.root.rinfo_mut(rinfo);
-        r.clause_relids = relids_union(mcx, &r.clause_relids.clone(), &add);
-    }
-    if run.root.em(rightem).em_is_child {
-        let add = relids_copy(mcx, &run.root.em(rightem).em_relids);
-        let r = run.root.rinfo_mut(rinfo);
-        r.clause_relids = relids_union(mcx, &r.clause_relids.clone(), &add);
+        r.num_base_rels = relids_num_members(&baserels);
+        r.clause_relids = relids;
     }
     {
         let serial = parent_rinfo.map(|pr| run.root.rinfo(pr).rinfo_serial);
