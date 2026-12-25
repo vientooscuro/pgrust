@@ -191,6 +191,12 @@ pub(super) fn entry(te: &TargetEntry<'_>) -> bool {
     named && (column || te.expr.as_const().is_some())
 }
 
+/// The columns' test of what is made once for a plan (`rel::columns_fit`).
+pub(super) fn column_refusal(heap: &Relation<'_>, s: &Shape<'_>) -> Option<&'static str> {
+    let plan = &s.scan.scan.plan;
+    (!rel::columns_fit(heap, plan.targetlist.as_slice(), &s.scan.indexqualorig)).then_some(rel::OTHER_TYPES)
+}
+
 /// The table's and the index's tests (`None`: S1 takes them): `rel::table_refusal`, the index the table's, and a point
 /// probe's (`probe::index_refusal`, the keys' values from `params`, their properties into `ops`).
 pub(super) fn relation_refusal(heap: &Relation<'_>, index: &Relation<'_>, s: &Shape<'_>, params: &[ParamExternData], ops: &mut probe::KeyOps) -> PgResult<Option<&'static str>> {
@@ -257,7 +263,7 @@ fn run_in<'m>(pstmt: &PlannedStmt<'_>, s: &Shape<'_>, mcx: Mcx<'m>, wire: &mut g
     let heap = table::table_open(mcx, s.relid, NoLock)?;
     let index = indexam::index_open(mcx, s.scan.indexid, index_lockmode(s))?;
     let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
-    let r = match relation_refusal(&heap, &index, s, &[], &mut ops) {
+    let r = match relation_refusal(&heap, &index, s, &[], &mut ops).map(|why| why.or_else(|| column_refusal(&heap, s))) {
         Ok(Some(why)) => Ok(Err(why)),
         Ok(None) => exec_in(pstmt, mcx, |_| probe_rows(s, mcx, wire, &heap, &index, &ops)).map(|n| Ok(gravity_wire::completion(Cmd::Select, n))),
         Err(e) => Err(e),

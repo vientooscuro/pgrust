@@ -1,0 +1,405 @@
+Parsed test spec with 2 sessions
+
+starting permutation: uuid1 uuid2 uuid3 uuid4 ival1 ival2 ser1 ser2 json1 json2 each1 each2 uuid1 uuid2 uuid3 uuid4 ival1 ival2 ser1 ser2 json1 json2 each1 each2 buuid1 buuid2 buuid3 buuid4 bival1 bival2 bser1 bser2 bjson1 bjson2 beach1 beach2
+step uuid1: SELECT x FROM (VALUES ('01000000-0000-0000-0000-000000000001'::uuid), ('01000000-0000-0000-0000-000000000000'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+01000000-0000-0000-0000-000000000000
+01000000-0000-0000-0000-000000000001
+(2 rows)
+
+step uuid2: SELECT x FROM (VALUES ('01000000-0000-0000-0000-000000000003'::uuid), ('01000000-0000-0000-0000-000000000002'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+01000000-0000-0000-0000-000000000002
+01000000-0000-0000-0000-000000000003
+(2 rows)
+
+step uuid3: SELECT x FROM (VALUES ('05000000-0000-0000-0000-000000000001'::uuid), ('05000000-0000-0000-0000-000000000000'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+05000000-0000-0000-0000-000000000000
+05000000-0000-0000-0000-000000000001
+(2 rows)
+
+step uuid4: SELECT x FROM (VALUES ('05000000-0000-0000-0000-000000000003'::uuid), ('05000000-0000-0000-0000-000000000002'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+05000000-0000-0000-0000-000000000002
+05000000-0000-0000-0000-000000000003
+(2 rows)
+
+step ival1: SELECT x FROM (VALUES (interval '1 second'), (interval '1.000001 second')) v(x) ORDER BY x DESC;
+x              
+---------------
+00:00:01.000001
+00:00:01       
+(2 rows)
+
+step ival2: SELECT x FROM (VALUES (interval '1 second'), (interval '1.000002 second')) v(x) ORDER BY x DESC;
+x              
+---------------
+00:00:01.000002
+00:00:01       
+(2 rows)
+
+step ser1: SELECT count(*), max(g) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-01 00:01', interval '1 second') g;
+count|max                     
+-----+------------------------
+   61|Thu Jan 01 00:01:00 2026
+(1 row)
+
+step ser2: SELECT count(*), max(g) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-01 00:01', interval '2 second') g;
+count|max                     
+-----+------------------------
+   31|Thu Jan 01 00:01:00 2026
+(1 row)
+
+step json1: SELECT value FROM json_array_elements(json_build_array(json_build_object('jobId', 1)));
+value        
+-------------
+{"jobId" : 1}
+(1 row)
+
+step json2: SELECT value FROM json_array_elements(json_build_array(json_build_object('jobIe', 1)));
+value        
+-------------
+{"jobIe" : 1}
+(1 row)
+
+step each1: SELECT * FROM json_each(json_build_object('name', 'a', 'title', 'b'));
+key  |value
+-----+-----
+name |"a"  
+title|"b"  
+(2 rows)
+
+step each2: SELECT * FROM json_each(json_build_object('name', 'a', 'title', 'c'));
+key  |value
+-----+-----
+name |"a"  
+title|"c"  
+(2 rows)
+
+step uuid1: SELECT x FROM (VALUES ('01000000-0000-0000-0000-000000000001'::uuid), ('01000000-0000-0000-0000-000000000000'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+01000000-0000-0000-0000-000000000000
+01000000-0000-0000-0000-000000000001
+(2 rows)
+
+step uuid2: SELECT x FROM (VALUES ('01000000-0000-0000-0000-000000000003'::uuid), ('01000000-0000-0000-0000-000000000002'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+01000000-0000-0000-0000-000000000002
+01000000-0000-0000-0000-000000000003
+(2 rows)
+
+step uuid3: SELECT x FROM (VALUES ('05000000-0000-0000-0000-000000000001'::uuid), ('05000000-0000-0000-0000-000000000000'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+05000000-0000-0000-0000-000000000000
+05000000-0000-0000-0000-000000000001
+(2 rows)
+
+step uuid4: SELECT x FROM (VALUES ('05000000-0000-0000-0000-000000000003'::uuid), ('05000000-0000-0000-0000-000000000002'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+05000000-0000-0000-0000-000000000002
+05000000-0000-0000-0000-000000000003
+(2 rows)
+
+step ival1: SELECT x FROM (VALUES (interval '1 second'), (interval '1.000001 second')) v(x) ORDER BY x DESC;
+x              
+---------------
+00:00:01.000001
+00:00:01       
+(2 rows)
+
+step ival2: SELECT x FROM (VALUES (interval '1 second'), (interval '1.000002 second')) v(x) ORDER BY x DESC;
+x              
+---------------
+00:00:01.000002
+00:00:01       
+(2 rows)
+
+step ser1: SELECT count(*), max(g) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-01 00:01', interval '1 second') g;
+count|max                     
+-----+------------------------
+   61|Thu Jan 01 00:01:00 2026
+(1 row)
+
+step ser2: SELECT count(*), max(g) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-01 00:01', interval '2 second') g;
+count|max                     
+-----+------------------------
+   31|Thu Jan 01 00:01:00 2026
+(1 row)
+
+step json1: SELECT value FROM json_array_elements(json_build_array(json_build_object('jobId', 1)));
+value        
+-------------
+{"jobId" : 1}
+(1 row)
+
+step json2: SELECT value FROM json_array_elements(json_build_array(json_build_object('jobIe', 1)));
+value        
+-------------
+{"jobIe" : 1}
+(1 row)
+
+step each1: SELECT * FROM json_each(json_build_object('name', 'a', 'title', 'b'));
+key  |value
+-----+-----
+name |"a"  
+title|"b"  
+(2 rows)
+
+step each2: SELECT * FROM json_each(json_build_object('name', 'a', 'title', 'c'));
+key  |value
+-----+-----
+name |"a"  
+title|"c"  
+(2 rows)
+
+step buuid1: SELECT x FROM (VALUES ('01000000-0000-0000-0000-000000000001'::uuid), ('01000000-0000-0000-0000-000000000000'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+01000000-0000-0000-0000-000000000000
+01000000-0000-0000-0000-000000000001
+(2 rows)
+
+step buuid2: SELECT x FROM (VALUES ('01000000-0000-0000-0000-000000000003'::uuid), ('01000000-0000-0000-0000-000000000002'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+01000000-0000-0000-0000-000000000002
+01000000-0000-0000-0000-000000000003
+(2 rows)
+
+step buuid3: SELECT x FROM (VALUES ('05000000-0000-0000-0000-000000000001'::uuid), ('05000000-0000-0000-0000-000000000000'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+05000000-0000-0000-0000-000000000000
+05000000-0000-0000-0000-000000000001
+(2 rows)
+
+step buuid4: SELECT x FROM (VALUES ('05000000-0000-0000-0000-000000000003'::uuid), ('05000000-0000-0000-0000-000000000002'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+05000000-0000-0000-0000-000000000002
+05000000-0000-0000-0000-000000000003
+(2 rows)
+
+step bival1: SELECT x FROM (VALUES (interval '1 second'), (interval '1.000001 second')) v(x) ORDER BY x DESC;
+x              
+---------------
+00:00:01.000001
+00:00:01       
+(2 rows)
+
+step bival2: SELECT x FROM (VALUES (interval '1 second'), (interval '1.000002 second')) v(x) ORDER BY x DESC;
+x              
+---------------
+00:00:01.000002
+00:00:01       
+(2 rows)
+
+step bser1: SELECT count(*), max(g) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-01 00:01', interval '1 second') g;
+count|max                     
+-----+------------------------
+   61|Thu Jan 01 00:01:00 2026
+(1 row)
+
+step bser2: SELECT count(*), max(g) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-01 00:01', interval '2 second') g;
+count|max                     
+-----+------------------------
+   31|Thu Jan 01 00:01:00 2026
+(1 row)
+
+step bjson1: SELECT value FROM json_array_elements(json_build_array(json_build_object('jobId', 1)));
+value        
+-------------
+{"jobId" : 1}
+(1 row)
+
+step bjson2: SELECT value FROM json_array_elements(json_build_array(json_build_object('jobIe', 1)));
+value        
+-------------
+{"jobIe" : 1}
+(1 row)
+
+step beach1: SELECT * FROM json_each(json_build_object('name', 'a', 'title', 'b'));
+key  |value
+-----+-----
+name |"a"  
+title|"b"  
+(2 rows)
+
+step beach2: SELECT * FROM json_each(json_build_object('name', 'a', 'title', 'c'));
+key  |value
+-----+-----
+name |"a"  
+title|"c"  
+(2 rows)
+
+
+starting permutation: beach2 beach1 bjson2 bjson1 bser2 bser1 bival2 bival1 buuid4 buuid3 buuid2 buuid1 uuid1 uuid2 uuid3 uuid4 ival1 ival2 ser1 ser2 json1 json2 each1 each2
+step beach2: SELECT * FROM json_each(json_build_object('name', 'a', 'title', 'c'));
+key  |value
+-----+-----
+name |"a"  
+title|"c"  
+(2 rows)
+
+step beach1: SELECT * FROM json_each(json_build_object('name', 'a', 'title', 'b'));
+key  |value
+-----+-----
+name |"a"  
+title|"b"  
+(2 rows)
+
+step bjson2: SELECT value FROM json_array_elements(json_build_array(json_build_object('jobIe', 1)));
+value        
+-------------
+{"jobIe" : 1}
+(1 row)
+
+step bjson1: SELECT value FROM json_array_elements(json_build_array(json_build_object('jobId', 1)));
+value        
+-------------
+{"jobId" : 1}
+(1 row)
+
+step bser2: SELECT count(*), max(g) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-01 00:01', interval '2 second') g;
+count|max                     
+-----+------------------------
+   31|Thu Jan 01 00:01:00 2026
+(1 row)
+
+step bser1: SELECT count(*), max(g) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-01 00:01', interval '1 second') g;
+count|max                     
+-----+------------------------
+   61|Thu Jan 01 00:01:00 2026
+(1 row)
+
+step bival2: SELECT x FROM (VALUES (interval '1 second'), (interval '1.000002 second')) v(x) ORDER BY x DESC;
+x              
+---------------
+00:00:01.000002
+00:00:01       
+(2 rows)
+
+step bival1: SELECT x FROM (VALUES (interval '1 second'), (interval '1.000001 second')) v(x) ORDER BY x DESC;
+x              
+---------------
+00:00:01.000001
+00:00:01       
+(2 rows)
+
+step buuid4: SELECT x FROM (VALUES ('05000000-0000-0000-0000-000000000003'::uuid), ('05000000-0000-0000-0000-000000000002'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+05000000-0000-0000-0000-000000000002
+05000000-0000-0000-0000-000000000003
+(2 rows)
+
+step buuid3: SELECT x FROM (VALUES ('05000000-0000-0000-0000-000000000001'::uuid), ('05000000-0000-0000-0000-000000000000'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+05000000-0000-0000-0000-000000000000
+05000000-0000-0000-0000-000000000001
+(2 rows)
+
+step buuid2: SELECT x FROM (VALUES ('01000000-0000-0000-0000-000000000003'::uuid), ('01000000-0000-0000-0000-000000000002'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+01000000-0000-0000-0000-000000000002
+01000000-0000-0000-0000-000000000003
+(2 rows)
+
+step buuid1: SELECT x FROM (VALUES ('01000000-0000-0000-0000-000000000001'::uuid), ('01000000-0000-0000-0000-000000000000'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+01000000-0000-0000-0000-000000000000
+01000000-0000-0000-0000-000000000001
+(2 rows)
+
+step uuid1: SELECT x FROM (VALUES ('01000000-0000-0000-0000-000000000001'::uuid), ('01000000-0000-0000-0000-000000000000'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+01000000-0000-0000-0000-000000000000
+01000000-0000-0000-0000-000000000001
+(2 rows)
+
+step uuid2: SELECT x FROM (VALUES ('01000000-0000-0000-0000-000000000003'::uuid), ('01000000-0000-0000-0000-000000000002'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+01000000-0000-0000-0000-000000000002
+01000000-0000-0000-0000-000000000003
+(2 rows)
+
+step uuid3: SELECT x FROM (VALUES ('05000000-0000-0000-0000-000000000001'::uuid), ('05000000-0000-0000-0000-000000000000'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+05000000-0000-0000-0000-000000000000
+05000000-0000-0000-0000-000000000001
+(2 rows)
+
+step uuid4: SELECT x FROM (VALUES ('05000000-0000-0000-0000-000000000003'::uuid), ('05000000-0000-0000-0000-000000000002'::uuid)) v(x) ORDER BY x;
+                                   x
+------------------------------------
+05000000-0000-0000-0000-000000000002
+05000000-0000-0000-0000-000000000003
+(2 rows)
+
+step ival1: SELECT x FROM (VALUES (interval '1 second'), (interval '1.000001 second')) v(x) ORDER BY x DESC;
+x              
+---------------
+00:00:01.000001
+00:00:01       
+(2 rows)
+
+step ival2: SELECT x FROM (VALUES (interval '1 second'), (interval '1.000002 second')) v(x) ORDER BY x DESC;
+x              
+---------------
+00:00:01.000002
+00:00:01       
+(2 rows)
+
+step ser1: SELECT count(*), max(g) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-01 00:01', interval '1 second') g;
+count|max                     
+-----+------------------------
+   61|Thu Jan 01 00:01:00 2026
+(1 row)
+
+step ser2: SELECT count(*), max(g) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-01 00:01', interval '2 second') g;
+count|max                     
+-----+------------------------
+   31|Thu Jan 01 00:01:00 2026
+(1 row)
+
+step json1: SELECT value FROM json_array_elements(json_build_array(json_build_object('jobId', 1)));
+value        
+-------------
+{"jobId" : 1}
+(1 row)
+
+step json2: SELECT value FROM json_array_elements(json_build_array(json_build_object('jobIe', 1)));
+value        
+-------------
+{"jobIe" : 1}
+(1 row)
+
+step each1: SELECT * FROM json_each(json_build_object('name', 'a', 'title', 'b'));
+key  |value
+-----+-----
+name |"a"  
+title|"b"  
+(2 rows)
+
+step each2: SELECT * FROM json_each(json_build_object('name', 'a', 'title', 'c'));
+key  |value
+-----+-----
+name |"a"  
+title|"c"  
+(2 rows)
+

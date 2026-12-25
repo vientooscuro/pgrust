@@ -776,6 +776,20 @@ pub fn check_default_with_oids(
     Ok(true)
 }
 
+// PostgreSQL 19: a string literal reads backslashes one way only.
+pub fn check_standard_conforming_strings(
+    newval: &mut bool,
+    _extra: &mut Option<GucHookExtra>,
+    _source: GucSource,
+) -> PgResult<bool> {
+    if !*newval {
+        GUC_check_errcode(ERRCODE_FEATURE_NOT_SUPPORTED);
+        GUC_check_errmsg("non-standard string literals are not supported");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 pub fn check_ssl(
     _newval: &mut bool,
     _extra: &mut Option<GucHookExtra>,
@@ -822,6 +836,7 @@ pub fn init_seams() {
     hooks::show_unix_socket_permissions.install(show_unix_socket_permissions);
     hooks::check_bonjour.install(check_bonjour);
     hooks::check_default_with_oids.install(check_default_with_oids);
+    hooks::check_standard_conforming_strings.install(check_standard_conforming_strings);
     hooks::check_ssl.install(check_ssl);
 
     vars::maintenance_io_concurrency.install(GucVarAccessors {

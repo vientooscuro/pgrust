@@ -340,3 +340,27 @@ fn a_never_pulled_sets_drain_lands_its_rows_exactly_once() {
     }
     entry.end(exec, true);
 }
+
+/// A recheck node reads the CTE's one store as the statement left it (`skip_shared`): a pull from there, whose progress is
+/// not that of the statement's node, refuses by name and runs nothing.
+#[test]
+fn a_recheck_pulls_nothing_into_the_statements_store() {
+    let _g = serial();
+    let program = Arc::new(program());
+    let mut derive = FakeDerive::ranges(RangeTable::new(BLOCKS, PER_BLOCK));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(8 << 20))).unwrap();
+    entry.skip_deferred(&mut exec);
+    entry.skip_shared(&mut exec, &[2, 3]).unwrap();
+    let ran = std::cell::Cell::new(false);
+    let r = entry.pull_nested(&mut exec, &mut b, &SET, &mut |_, _, _, _| {
+        ran.set(true);
+        Ok(())
+    });
+    assert!(matches!(&r, Err(gravity_driver::Error::Refused(why)) if why.contains("past the rows of a CTE")), "{r:?}");
+    assert!(!ran.get(), "no producer of the plan ran");
+    entry.end(exec, false);
+}

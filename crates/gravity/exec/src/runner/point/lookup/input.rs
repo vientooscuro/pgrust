@@ -46,6 +46,13 @@ fn ordinary_page() -> bool {
         && snapmgr::GetActiveSnapshot().snapshot_type == types_snapshot::SNAPSHOT_MVCC
 }
 
+// A bounded heap walk under the portal's snapshot, a serializable one too:
+// heapam's scan locks the table before it is sized.
+fn bounded_walk() -> bool {
+    ordinary_page() || xact::IsolationIsSerializable() && !xact::IsInParallelMode() && !xact::TransactionStartedDuringRecovery()
+        && snapmgr::GetActiveSnapshot().snapshot_type == types_snapshot::SNAPSHOT_MVCC
+}
+
 // A driver never discards further matches on its key. Keep unique probes
 // mandatory on the other side, and for one-row right joins and SSI.
 fn page_index(heap: &Relation<'_>, index: &Relation<'_>, i: &select::Shape<'_>, ps: &[ParamExternData], ops: &mut probe::KeyOps) -> bool {
@@ -168,7 +175,8 @@ impl<'m> Input<'m> {
                 let index = indexam::index_open(mcx, i.scan.indexid, select::index_lockmode(i))?;
                 let mut ops: probe::KeyOps = [(0, 0); types_core::fmgr::INDEX_MAX_KEYS as usize];
                 if !accepts_driver(&heap, &i.scan.scan, s) { return Ok(None); }
-                if select::relation_refusal(&heap, &index, i, ps, &mut ops)?.is_some() {
+                // The driving key need not be among the columns `accepts_driver` tests.
+                if select::relation_refusal(&heap, &index, i, ps, &mut ops)?.or_else(|| select::column_refusal(&heap, i)).is_some() {
                     if s.ssi || s.order.is_some() || super::right_build(s.root) || !page_index(&heap, &index, i, ps, &mut ops)
                         || filters_rows && !rel::small_walk(&heap)?
                     {
@@ -192,7 +200,7 @@ impl<'m> Input<'m> {
                     let Some(value) = h.key(&heap, ps) else { return Ok(None) };
                     Some((h.attno, value))
                 } else { None };
-                let budget = s.root.as_hash_join().is_some() || s.joins != 0 && ordinary_page();
+                let budget = s.root.as_hash_join().is_some() || s.joins != 0 && bounded_walk();
                 let not_attno = if let Some(v) = s.page_not {
                     if !valid_attribute(&heap, v) { return Ok(None); }
                     let a = &heap.rd_att.attrs[v.varattno as usize - 1];
@@ -209,13 +217,13 @@ impl<'m> Input<'m> {
                 // With no rejecting predicate, LIMIT caps live tuples read.
                 // Still stay below the synchronized scan threshold.
                 if !rel::small_walk(&heap)? {
-                    if filters_rows || filter.is_some() || !ordinary_page() || !rel::walk_fits(&heap, 4096)? { return Ok(None); }
+                    if filters_rows || filter.is_some() || !bounded_walk() || !rel::walk_fits(&heap, 4096)? { return Ok(None); }
                 }
                 let (attno, key) = if let Some(h) = filter {
                     let key = if let Some(key) = h.key(&heap, ps) {
                         key
                     } else {
-                        if !ordinary_page() || super::right_build(s.root) { return Ok(None); }
+                        if !bounded_walk() || super::right_build(s.root) { return Ok(None); }
                         let Some(key) = h.bound_key(&heap, ps) else { return Ok(None) };
                         key
                     };
@@ -350,7 +358,13 @@ impl<'m> Input<'m> {
             },
             None if ssi => match &mut self.reader {
                 Reader::Index { scan, .. } => scan.as_mut().expect("open scan").seek_null_join_i32(self.mcx)?,
-                Reader::Lookup(_) | Reader::Heap(_) | Reader::Ordered(_) => unreachable!("SSI lookup requires an index"),
+                // No row can match, so none is read and the table stays
+                // unlocked until a key that is not NULL. The executor scans
+                // and locks it here all the same: what the statement returned
+                // does not depend on it, so a writer of it is no conflict,
+                // and PostgreSQL may abort (40001) where this does not.
+                Reader::Lookup(_) | Reader::Heap(_) => false,
+                Reader::Ordered(_) => unreachable!("only the driver can be ordered"),
             },
             None => false,
         };

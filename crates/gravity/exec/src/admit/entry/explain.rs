@@ -81,6 +81,8 @@ fn admit(qd: &QueryDesc, eflags: i32) -> PgResult<Option<(Box<crate::Admitted>, 
     });
     let why = match admitted {
         Ok(None) | Err(_) => return Err(crate::glue::internal("gravity_entry: no backend level for the statement")),
+        // no program was made or filed, and no refusal is kept: the statement's execution raises it
+        Ok(Some(Err(e))) if crate::admit::row_types::raised(&e) => e.message().to_string(), // alloc: Cold
         Ok(Some(Err(e))) => return Err(e),
         Ok(Some(Ok(Err(why)))) => why,
         Ok(Some(Ok(Ok((a, key))))) => {

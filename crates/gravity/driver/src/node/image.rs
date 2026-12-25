@@ -25,14 +25,21 @@ pub(crate) fn max_consumes(program: &Program) -> usize {
     program.pipelines.iter().map(|p| p.consumes.len()).max().unwrap_or(0)
 }
 
+/// Whether a role's image leaves site `i` without a source (`slots::unread_sites`: a worker's).
+fn skipped(program: &Program, role: &Role) -> impl Fn(usize) -> bool {
+    let unread = if matches!(role, Role::Worker) { crate::slots::unread_sites(program) } else { 0 };
+    move |i| i < 64 && unread >> i & 1 != 0
+}
+
 pub(crate) fn image_bytes(program: &Program, derive: &dyn Derive, role: Role) -> usize {
     let l = program.layout;
     let nsites = program.sites.len();
+    let skip = skipped(program, &role);
     let out = l.out_rows as usize * l.out_natts as usize;
     let mut bytes = l.ctx_size() + round8(out * 8) + round8(out) + round8(program.out_region as usize) + round8(l.scratch_bytes as usize) + PARTIALS_SIZE + 8 * max_consumes(program) + IDENTITY_SIZE + 8 * program.instr.len();
-    for d in program.sites.iter() {
+    for (i, d) in program.sites.iter().enumerate() {
         bytes += round8(d.natts() * 8) + round8(d.natts()) + round8(d.nkeys() * 8) + round8(d.nkeys()) + d.nlanes() * LANE_SIZE + d.arena_bytes();
-        if d.is_source() {
+        if d.is_source() && !skip(i) {
             bytes += round8(derive.size_hint(d)) + 8;
         }
     }
@@ -202,8 +209,12 @@ pub(crate) fn build_image(a: ArenaRef, program: &Program, derive: &mut dyn Deriv
         v
     };
     let mut sources: ArenaVec<Option<SourceBox>> = ArenaVec::with_capacity_in(nsites, a);
-    for d in program.sites.iter() {
-        sources.push(if d.is_source() {
+    let skip = skipped(program, &role);
+    for (i, d) in program.sites.iter().enumerate() {
+        sources.push(if d.is_source() && skip(i) {
+            derive.skip_source(d);
+            None
+        } else if d.is_source() {
             // D3014O: a worker's copy of a site a worker probes is the host's worker form (a frozen-image btree probe); a
             // worker's copy of an index-only site the pool reads, its share of the leaf walk; of an ordered site the pool
             // reads in key ranges, its claims' ranges

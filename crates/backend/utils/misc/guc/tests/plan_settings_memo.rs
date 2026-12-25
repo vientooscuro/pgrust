@@ -210,6 +210,20 @@ fn plan_settings_memo_equals_a_fresh_walk() {
     set("pgrust.gravity_unnest_reach", Some("base"), GUC_ACTION_SET);
     assert_ne!(plan_settings_generation(), gen, "placeholder SET");
     assert_eq!(guc::knob::knob_read(Knob::GravityUnnestReach), KnobRead::Word(0));
+
+    // a module's load: its settings at their defaults and its prefix reserved move nothing; one that takes a value the
+    // session had set does
+    let define = |name: &'static str| guc::DefineCustomStringVariable(name, None, None, Some("d"), PGC_USERSET, 0).unwrap();
+    let (gen, fp) = (plan_settings_generation(), fingerprint());
+    define("modone.a");
+    guc::MarkGUCPrefixReserved("modone");
+    assert_eq!((plan_settings_generation(), fingerprint()), (gen, fp), "defined at its default");
+    set("modtwo.a", Some("x"), GUC_ACTION_SET);
+    let gen = plan_settings_generation();
+    define("modtwo.a");
+    assert_ne!(plan_settings_generation(), gen, "defined over a placeholder");
+    fingerprint();
+
     let gen = plan_settings_generation();
     guc::store::initialize_guc_options().unwrap();
     assert_ne!(plan_settings_generation(), gen, "new registry");

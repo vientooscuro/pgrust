@@ -123,7 +123,9 @@ impl<'g> Gx<'g, '_> {
                 && !self.spool_quiet(k)
                 && self.drain_exact(k, d, jd)
         };
-        let spools = reach && (cte_store(self, d) || init_cell(self, d) || lone || !self.pipelines()[d].ops[jd + 1..].iter().all(tail_op) || semi_cursor()) && self.spool_refusal(k, d, jd).is_none();
+        // a Sort a row lock reads (`sorted_lock`): its rows carry the probe side's ctid, which the arms hand on NULL
+        let locked = (d + 1..self.pipelines().len()).any(|q| self.sorted_lock(q, d).is_some());
+        let spools = reach && (cte_store(self, d) || init_cell(self, d) || lone || locked || !self.pipelines()[d].ops[jd + 1..].iter().all(tail_op) || semi_cursor()) && self.spool_refusal(k, d, jd).is_none();
         spools.then_some((d, jd))
     }
 

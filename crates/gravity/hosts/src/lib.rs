@@ -57,6 +57,11 @@ pub fn xact_snapshot() -> bool {
     xact_seams::isolation_uses_xact_snapshot::is_installed() && xact_seams::isolation_uses_xact_snapshot::call()
 }
 
+/// PostgreSQL's text for a concurrent delete under a transaction snapshot (TM_Deleted: ExecUpdate, ExecDelete, ExecLockRows).
+pub fn concurrent_delete() -> Box<PgError> {
+    Box::new(PgError::error("could not serialize access due to concurrent delete".to_string()).with_sqlstate(ERRCODE_T_R_SERIALIZATION_FAILURE)) // alloc: Cold
+}
+
 /// PostgreSQL's text for a concurrent update under a transaction snapshot.
 pub fn serialization_failure() -> Box<PgError> {
     Box::new(PgError::error("could not serialize access due to concurrent update".to_string()).with_sqlstate(ERRCODE_T_R_SERIALIZATION_FAILURE)) // alloc: Cold
