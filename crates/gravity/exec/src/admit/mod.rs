@@ -2732,8 +2732,8 @@ fn list_salted(key: ContentKey, graph: &PipelineGraph<'_>) -> Option<ContentKey>
     for w in [key.0 as u64, (key.0 >> 64) as u64, lists.len() as u64, 0x4434_3738_364c] {
         h.word(w);
     }
-    for &image in lists.iter() {
-        let bytes = raw::list_image(image);
+    for &l in lists.iter() {
+        let bytes = raw::list_image(l);
         h.word(bytes.len() as u64);
         for c in bytes.chunks(8) {
             let mut w = [0u8; 8];
@@ -3221,6 +3221,24 @@ mod tests {
     use super::*;
     use mcx::MemoryContext;
     use gravity_lower::WordPlan;
+
+    /// A listed constant's bytes end where its type says. The first word of an untyped literal or of an interval read as a
+    /// varlena's length names megabytes past it, and a uuid's first byte can name less than its sixteen.
+    #[test]
+    fn a_listed_image_is_as_long_as_its_type() {
+        use gravity_lower::inputs::key::Listed;
+        let image = |b: &[u8], len| raw::list_image(Listed { image: b.as_ptr() as usize, len }).to_vec();
+        assert_eq!(image(b"jobId\0 and what follows it", -2), b"jobId");
+        let mut second = [0u8; 16];
+        second[..8].copy_from_slice(&1_000_000i64.to_le_bytes());
+        assert_eq!(image(&second, 16), second);
+        let uuid: [u8; 16] = core::array::from_fn(|i| i as u8 + 5);
+        assert_eq!(image(&uuid, 16), uuid);
+        let short = [(4u8 << 1) | 1, 1, 2, 3, 9, 9];
+        assert_eq!(image(&short, -1), short[..4]);
+        let long = [(6u8 << 2), 0, 0, 0, 7, 8, 9];
+        assert_eq!(image(&long, -1), long[..6]);
+    }
 
     /// A constant of `text` (an oltp fixture's plan) with the low bit of its first byte flipped, for each.
     fn flipped(text: &str) -> impl Iterator<Item = String> + '_ {
