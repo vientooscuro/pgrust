@@ -147,3 +147,19 @@ equal-sort-key groups on both sides before diffing):
   after tie-group normalization on that key; a query that does not project
   it (groups unrecoverable from the output) is compared by row count within
   the boundary tie group.
+
+## Note: ties inside an incremental sort's group (gravity)
+
+Which rows of an equal-full-key tie group come first out of an Incremental Sort
+is not a surface (baseline section) and is not PostgreSQL's here:
+
+- PostgreSQL first sorts small batches that may span several prefix groups by the
+  full key, and only then switches to sorting one large prefix group at a time by
+  the remaining keys (nodeIncrementalSort.c). Gravity sorts every prefix group on
+  its own by the full key.
+- Keys ordered by a built-in compare keep std's sort, with a tie broken by arrival
+  order inside the group. Keys whose comparator may reach user code use
+  PostgreSQL's qsort over the group's rows in arrival order.
+
+Key order, the multiset of rows per tie group and LIMIT/OFFSET boundaries of the
+keys are PostgreSQL's.
