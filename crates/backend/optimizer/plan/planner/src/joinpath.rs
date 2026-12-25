@@ -1326,11 +1326,14 @@ fn get_memoize_path<'mcx>(
     // Unique joins skip to the next outer tuple on the first match; singlerow
     // caching only works when the whole join condition is parameterized.
     if inner_unique {
-        let Some(pi) = &run.root.path(inner_path).base().param_info else {
-            return Ok(None);
+        let serials = {
+            if run.root.path(inner_path).base().param_info.is_none() {
+                return Ok(None);
+            }
+            crate::pathnode::get_param_path_clause_serials(run, inner_path)
         };
         for &rid in restrictlist {
-            if !crate::relnode::relids_is_member(run.root.rinfo(rid).rinfo_serial, &pi.ppi_serials) {
+            if !crate::relnode::relids_is_member(run.root.rinfo(rid).rinfo_serial, &serials) {
                 return Ok(None);
             }
         }
