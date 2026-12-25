@@ -43,7 +43,7 @@ pub(crate) fn small() -> bool {
 }
 
 fn root(name: &'static str) -> Root {
-    if small() { Root::small_wholesale(name) } else { Root::bump(name) }
+    if small() { Root::small_wholesale(name) } else { Root::bump(name).rested() }
 }
 
 impl NodeScratch {
@@ -71,6 +71,19 @@ impl NodeScratch {
         }
     }
 
+    /// `Root::rest` of each: a parked Node's scratch holds blocks only where something is in them.
+    pub fn rest(&mut self) {
+        self.node.rest();
+        self.exec.rest();
+        if let Some(b) = self.bind.as_mut() {
+            b.rest();
+        }
+    }
+
+    pub fn held_bytes(&self) -> usize {
+        self.node.held_bytes() + self.exec.held_bytes() + self.bind.as_ref().map_or(0, Root::held_bytes)
+    }
+
     pub fn used(&self) -> usize {
         self.node.used() + self.exec.used() + self.bind.as_ref().map_or(0, Root::used)
     }
@@ -89,11 +102,7 @@ impl NodeScratch {
         if self.at == Some(to) {
             return;
         }
-        self.node.set_owner_tree(to);
-        self.exec.set_owner_tree(to);
-        if let Some(b) = self.bind.as_ref() {
-            b.set_owner_tree(to);
-        }
+        Root::set_owner_trees([Some(&self.node), Some(&self.exec), self.bind.as_ref()].into_iter().flatten(), to);
         self.at = Some(to);
     }
 
@@ -109,6 +118,29 @@ impl NodeScratch {
 #[cfg(test)]
 mod tests {
     use super::{small_roots, NodeScratch};
+
+    /// A scratch holds no block until something is placed in it, gives back at its rest those nothing is in, keeps the one in
+    /// use, and counts what it holds.
+    #[test]
+    fn a_scratch_at_rest_holds_only_what_is_in_use() {
+        let mut s = NodeScratch::new("GravityScratchTest").with_bind();
+        let blocks = |s: &NodeScratch| [&s.node, &s.exec, s.bind.as_ref().unwrap()].map(|r| r.mcx().context().stats().arena_footprint);
+        let agrees = |s: &NodeScratch| assert_eq!(s.held_bytes(), blocks(s).iter().sum::<usize>());
+        assert_eq!((s.held_bytes(), blocks(&s)), (0, [0; 3]));
+        for _ in 0..3 {
+            s.mcx().alloc_bytes(100).unwrap();
+            s.exec_mcx().alloc_bytes(64).unwrap();
+            s.exec_mcx().alloc_bytes(100_000).unwrap();
+            agrees(&s);
+            s.rest();
+            assert!(blocks(&s)[1] >= 100_000, "in use: not given back");
+            s.reset_exec();
+            s.rest();
+            agrees(&s);
+            let left = blocks(&s);
+            assert!(left[0] >= 100 && left[1..] == [0, 0], "{left:?}");
+        }
+    }
 
     /// Under `small_roots` a scratch that holds little holds a small first block, not a bump root's 8 KiB keeper; the
     /// guard puts the bump roots back.

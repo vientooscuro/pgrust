@@ -47,7 +47,10 @@ use crate::ops::scan::index_source::{KeyWord, INDEX_COLS};
 
 /// The largest window: the rows one index page can address.
 pub const IOS_MAX_ROWS: usize = MaxIndexTuplesPerPage;
-const WORDS: usize = IOS_MAX_ROWS.div_ceil(64);
+/// The rows a window has room for: `ROOMS[0]` from the source's build, the next size at the first row past it. A nest loop's
+/// inner side reads a row or a few a seek, and a room for `IOS_MAX_ROWS` in each source was most of a Node's making. The
+/// first two are whole vectors of any kernel that rounds a window's rows up; a valid word is always whole.
+const ROOMS: [usize; 3] = [8, 64, IOS_MAX_ROWS];
 
 /// D3887: the error a row walk's loop returns when it stopped for its statement's cancel (`crate::stash` reports it as
 /// the kernel's cancel).
@@ -58,6 +61,11 @@ pub use crate::ops::shared::index_bound::{limit_budget, run_bound, LimitWord, Ru
 mod raw;
 pub(crate) use raw::copy_cell;
 
+/// A room's valid words.
+const fn words(room: usize) -> usize {
+    room.div_ceil(64)
+}
+
 /// An index-only source's N-row window state.
 pub struct IosBatch {
     sizes: Sizes,
@@ -66,6 +74,8 @@ pub struct IosBatch {
     run: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// Per lane: the column's `attlen` when it is by reference (-1 varlena, -2 cstring, > 0 fixed), 0 by value.
     byref: Vec<i16>,
+    /// The room (`ROOMS`): lane `k`'s cells are `lanes[k * room..]`, its valid words `valid[k * words(room)..]`.
+    room: usize,
     lanes: Vec<u64>,
     valid: Vec<u64>,
     /// Per lane: whether a cell of this window is NULL (its `valid` words are then written at the window's end).
@@ -137,7 +147,32 @@ impl IosBatch {
     /// `new` with the lanes' by-reference lengths (`byref_of`) taken on another thread (a pool worker has no relcache).
     pub fn with_byref(byref: Vec<i16>, attnos: &[i16], budget: Option<u64>, run: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>) -> IosBatch {
         let n = attnos.len();
-        IosBatch { sizes: Sizes::new(budget), run, byref, lanes: vec![0; n * IOS_MAX_ROWS], valid: vec![0; n * WORDS], has_null: vec![false; n], tids: vec![0; IOS_MAX_ROWS], bytes: Vec::new(), vals: vec![0; n], nulls: vec![0; n], attnos: attnos.to_vec() } // alloc: Node
+        let room = ROOMS[0];
+        IosBatch { sizes: Sizes::new(budget), run, byref, room, lanes: vec![0; n * room], valid: vec![0; n * words(room)], has_null: vec![false; n], tids: vec![0; room], bytes: Vec::new(), vals: vec![0; n], nulls: vec![0; n], attnos: attnos.to_vec() } // alloc: Node
+    }
+
+    /// Row `rows` is past the room: the next one, the window's rows so far in it. A window that turns out empty never comes
+    /// here, so the cells of the one before stay where its descriptor says.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, rows: usize) {
+        let (n, was) = (self.byref.len(), self.room);
+        let room = ROOMS.into_iter().find(|&r| r > rows).expect("a window's cap is the last room");
+        let mut lanes = vec![0; n * room]; // alloc: Node
+        let mut valid = vec![0; n * words(room)]; // alloc: Node
+        // bounded("key-columns: one copy of at most a window's rows per output column, at most MaxTupleAttributeNumber (1664) columns; twice a source")
+        for k in 0..n {
+            lanes[k * room..][..rows].copy_from_slice(&self.lanes[k * was..][..rows]);
+            valid[k * words(room)..][..words(was)].copy_from_slice(&self.valid[k * words(was)..][..words(was)]);
+        }
+        self.tids.resize(room, 0); // alloc: Node
+        (self.lanes, self.valid, self.room) = (lanes, valid, room);
+    }
+
+    /// The window's buffers, kept between statements (`Source::kept_bytes`).
+    pub(crate) fn kept_bytes(&self) -> usize {
+        use gravity_driver::vec_bytes as v;
+        v(&self.byref) + v(&self.lanes) + v(&self.valid) + v(&self.has_null) + v(&self.tids) + v(&self.bytes) + v(&self.vals) + v(&self.nulls) + v(&self.attnos)
     }
 
     /// A seek: the next window starts at one row again.
@@ -161,7 +196,10 @@ impl IosBatch {
         let (mut rows, mut last, mut ended) = (0usize, ScanPos::NONE, false);
         // bounded("small-fixed: at most the window's row cap (IOS_MAX_ROWS: MaxIndexTuplesPerPage, 408 at 8 K pages), one row of the caller's walk each")
         while rows < cap {
-            let mut cells = Cells { byref: &self.byref, lanes: &mut self.lanes, valid: &mut self.valid, has_null: &mut self.has_null, bytes: &mut self.bytes, row: rows };
+            if rows == self.room {
+                self.grow(rows);
+            }
+            let mut cells = Cells { byref: &self.byref, room: self.room, lanes: &mut self.lanes, valid: &mut self.valid, has_null: &mut self.has_null, bytes: &mut self.bytes, row: rows };
             let Some(pos) = next(&mut cells)? else {
                 ended = true;
                 break;
@@ -185,9 +223,12 @@ impl IosBatch {
                 ended = true;
                 break;
             };
+            if rows == self.room {
+                self.grow(rows);
+            }
             self.tids[rows] = tid_word(pos.block, pos.off);
             last = ScanPos::row(heap_oid, pos.block, pos.off);
-            let mut cells = Cells { byref: &self.byref, lanes: &mut self.lanes, valid: &mut self.valid, has_null: &mut self.has_null, bytes: &mut self.bytes, row: rows };
+            let mut cells = Cells { byref: &self.byref, room: self.room, lanes: &mut self.lanes, valid: &mut self.valid, has_null: &mut self.has_null, bytes: &mut self.bytes, row: rows };
             // bounded("key-columns: one cell per output column of a row, at most MaxTupleAttributeNumber (1664) columns")
             for (k, (&v, &null)) in self.vals.iter().zip(&self.nulls).enumerate() {
                 cells.put(k, v, null != 0);
@@ -209,14 +250,14 @@ impl IosBatch {
 
     /// A window of `rows` rows filled: its copied images' offsets made pointers, its lanes, RowId lane and base set.
     fn finish(&mut self, rows: usize, last: ScanPos, ended: bool, heap_oid: u32, w: &mut Window<'_>) -> (u32, ScanPos, bool) {
-        let natts = self.attnos.len();
+        let (natts, room, nwords) = (self.attnos.len(), self.room, words(self.room));
         // the copied images: offsets into `bytes` until the window is complete (it may grow), then pointers
         let base = self.bytes.as_ptr() as u64;
         // bounded("key-columns: one by-reference lane per output column, over at most IOS_MAX_ROWS rows, at most MaxTupleAttributeNumber (1664) columns")
         for k in (0..natts).filter(|&k| self.byref[k] != 0) {
-            let lane = &mut self.lanes[k * IOS_MAX_ROWS..k * IOS_MAX_ROWS + rows];
+            let lane = &mut self.lanes[k * room..][..rows];
             if self.has_null[k] {
-                let words = &self.valid[k * WORDS..(k + 1) * WORDS];
+                let words = &self.valid[k * nwords..][..nwords];
                 // bounded("small-fixed: one window's rows, at most IOS_MAX_ROWS (MaxIndexTuplesPerPage, 408 at 8 K pages), an add each")
                 for (r, cell) in lane.iter_mut().enumerate().filter(|(r, _)| words[r / 64] >> (r % 64) & 1 != 0) {
                     *cell += base;
@@ -231,8 +272,8 @@ impl IosBatch {
         self.sizes.after(rows);
         // bounded("key-columns: one lane per output column, at most MaxTupleAttributeNumber (1664) columns")
         for (k, &a) in self.attnos.iter().enumerate() {
-            let valid = if self.has_null[k] { self.valid[k * WORDS..].as_ptr() } else { core::ptr::null() };
-            let mut l = Lane::byval(self.lanes[k * IOS_MAX_ROWS..].as_ptr() as *const u8, valid, 8, lane::REGION_ARENA, lane::id(lane::ID_ATTR, a as u32));
+            let valid = if self.has_null[k] { self.valid[k * nwords..].as_ptr() } else { core::ptr::null() };
+            let mut l = Lane::byval(self.lanes[k * room..].as_ptr() as *const u8, valid, 8, lane::REGION_ARENA, lane::id(lane::ID_ATTR, a as u32));
             if self.byref[k] != 0 {
                 l.kind = lane::KIND_BYREF;
             }
@@ -254,6 +295,7 @@ pub fn byref_of(heap: &Relation<'_>, attnos: &[i16]) -> Vec<i16> {
 /// One row of an `IosBatch` window as the source's walk writes it (`IosBatch::fill`'s `next`): lane `k`'s cell by `put`.
 pub struct Cells<'a> {
     byref: &'a [i16],
+    room: usize,
     lanes: &'a mut [u64],
     valid: &'a mut [u64],
     has_null: &'a mut [bool],
@@ -268,7 +310,7 @@ impl Cells<'_> {
         if self.byref[k] != -1 {
             return None;
         }
-        self.bytes.get(self.lanes[k * IOS_MAX_ROWS + self.row] as usize..)
+        self.bytes.get(self.lanes[k * self.room + self.row] as usize..)
     }
 
     /// Lane `k`'s cell of this row: its word, or NULL (the word is never read: its valid bit is clear). A lane's valid
@@ -281,7 +323,8 @@ impl Cells<'_> {
         if null {
             if !self.has_null[k] {
                 self.has_null[k] = true;
-                let words = &mut self.valid[k * WORDS..(k + 1) * WORDS];
+                let nwords = words(self.room);
+                let words = &mut self.valid[k * nwords..][..nwords];
                 words.fill(0);
                 words[..r / 64].fill(u64::MAX);
                 if r % 64 != 0 {
@@ -291,11 +334,11 @@ impl Cells<'_> {
             return;
         }
         if self.has_null[k] {
-            self.valid[k * WORDS + r / 64] |= 1 << (r % 64);
+            self.valid[k * words(self.room) + r / 64] |= 1 << (r % 64);
         }
         let len = self.byref[k];
         // a non-null by-reference cell points at its live image (the walk's contract above)
-        self.lanes[k * IOS_MAX_ROWS + r] = if len == 0 { v } else { raw::copy_cell(self.bytes, v as *const u8, len) };
+        self.lanes[k * self.room + r] = if len == 0 { v } else { raw::copy_cell(self.bytes, v as *const u8, len) };
     }
 }
 
@@ -700,6 +743,40 @@ mod tests {
         }
     }
 
+    /// A source keeps room for the rows its walks read, not a page's: a row or a few a seek stay in the first room, a window
+    /// at each room's edge fills it without the next, and an empty window moves no lane the one before it handed out.
+    #[test]
+    fn a_window_grows_its_room_only_when_a_row_needs_it() {
+        use gravity_abi::{Lane, ScanPos};
+        let mut b = super::IosBatch::with_byref(vec![0, 0], &[1, 2], None, None); // alloc: Cold
+        let small = b.kept_bytes();
+        let mut window = |b: &mut super::IosBatch, cap: usize, rows: usize| {
+            let mut lanes = [Lane::NONE; 8];
+            let mut site = gravity_driver::blank_site(lanes.as_mut_ptr());
+            let mut w = gravity_driver::Window::over(&mut site);
+            (b.sizes.cap, b.sizes.budget) = (cap, None);
+            let mut at = 0;
+            let got = b.fill(|c| {
+                if at == rows {
+                    return Ok::<_, ()>(None);
+                }
+                at += 1;
+                c.put(0, at as u64, false);
+                c.put(1, 7 * at as u64, false);
+                Ok(Some(ScanPos::row(1, 0, at as u16)))
+            }, 1, &mut w).unwrap();
+            assert_eq!(got.0 as usize, rows.min(cap));
+            assert!((0..rows.min(cap)).all(|i| b.lanes[i] == i as u64 + 1 && b.lanes[b.room + i] == 7 * (i as u64 + 1)));
+        };
+        for (cap, rows, room) in [(1, 1, 8), (8, 8, 8), (2, 0, 8), (16, 5, 8), (64, 64, 64), (64, 0, 64), (IOS_MAX_ROWS, 65, IOS_MAX_ROWS), (IOS_MAX_ROWS, IOS_MAX_ROWS, IOS_MAX_ROWS), (1, 1, IOS_MAX_ROWS)] {
+            let at = b.lanes.as_ptr();
+            window(&mut b, cap, rows);
+            assert_eq!(b.room, room, "cap {cap}, {rows} rows");
+            assert!(rows != 0 || b.lanes.as_ptr() == at);
+        }
+        assert!(small < 512 && b.kept_bytes() > 3 * 8 * IOS_MAX_ROWS, "{small} bytes at first");
+    }
+
     /// A window's lanes: a by-value cell as its word, a by-reference cell at its own copy of the image; a lane with no NULL
     /// cell in the window carries no valid words (every row valid), one with a NULL cell anywhere has its valid bit clear
     /// at exactly the NULL rows, wherever the first NULL falls.
@@ -707,7 +784,7 @@ mod tests {
     fn a_windows_valid_words_mark_exactly_its_null_cells() {
         use gravity_abi::{Lane, ScanPos};
         let n = 3;
-        let mut b = super::IosBatch { sizes: Sizes::new(None), run: None, byref: vec![0, -1, 0], lanes: vec![0; n * IOS_MAX_ROWS], valid: vec![0; n * super::WORDS], has_null: vec![false; n], tids: vec![0; IOS_MAX_ROWS], bytes: Vec::new(), vals: vec![0; n], nulls: vec![0; n], attnos: vec![1, 2, 3] }; // alloc: Cold
+        let mut b = super::IosBatch::with_byref(vec![0, -1, 0], &[1, 2, 3], None, None);
         let texts: Vec<Vec<u8>> = (0..70u8).map(|i| vec![(3 << 1) | 1, b'a' + i % 26, b'z']).collect(); // alloc: Cold
         let null_at = |k: usize, r: usize| match k {
             0 => false,
@@ -716,7 +793,7 @@ mod tests {
         };
         let word = |k: usize, r: usize| if k == 1 { texts[r].as_ptr() as u64 } else { 1000 * k as u64 + r as u64 };
         // a NULL first at row 66 (lane 2) and every fifth row from row 3 (lane 1); a short window after has none; the
-        // slot-cells fill and the arrays fill alike
+        // slot-cells fill and the arrays fill alike. The first window outgrows both of its first rooms with NULLs in them
         for (cap, arrays) in [(70usize, false), (3, false), (70, false), (70, true), (3, true), (70, true)] {
             let mut lanes = [Lane::NONE; 8];
             let mut site = gravity_driver::blank_site(lanes.as_mut_ptr());
@@ -753,15 +830,15 @@ mod tests {
             for k in 0..n {
                 let l = lanes[k];
                 let any = (0..rows).any(|r| null_at(k, r));
-                assert_eq!(l.ptr, b.lanes[k * IOS_MAX_ROWS..].as_ptr() as *const u8, "lane {k} is the batch's");
+                assert_eq!(l.ptr, b.lanes[k * b.room..].as_ptr() as *const u8, "lane {k} is the batch's");
                 assert_eq!(l.valid.is_null(), !any, "lane {k}: valid words only when a cell is NULL");
                 if any {
-                    assert_eq!(l.valid, b.valid[k * super::WORDS..].as_ptr(), "lane {k}'s valid words are the batch's");
+                    assert_eq!(l.valid, b.valid[k * super::words(b.room)..].as_ptr(), "lane {k}'s valid words are the batch's");
                 }
                 for r in 0..rows {
-                    let ok = !any || b.valid[k * super::WORDS + r / 64] >> (r % 64) & 1 != 0;
+                    let ok = !any || b.valid[k * super::words(b.room) + r / 64] >> (r % 64) & 1 != 0;
                     assert_eq!(ok, !null_at(k, r), "lane {k} row {r}");
-                    let word = b.lanes[k * IOS_MAX_ROWS + r];
+                    let word = b.lanes[k * b.room + r];
                     if !ok {
                         continue;
                     }
