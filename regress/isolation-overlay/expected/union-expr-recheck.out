@@ -1,0 +1,1433 @@
+Parsed test spec with 2 sessions
+
+starting permutation: bh x_expr x_const x_mixed x_part x_inh c2
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step x_expr: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'$q$);
+uer_shape                                                                                          
+---------------------------------------------------------------------------------------------------
+Update / Hash Join / Seq Scan / Hash / Append / Subquery Scan / Seq Scan / Subquery Scan / Seq Scan
+(1 row)
+
+step x_const: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'$q$);
+uer_shape                                                               
+------------------------------------------------------------------------
+Update / Hash Join / Seq Scan / Hash / Append / Result / Result / Result
+(1 row)
+
+step x_mixed: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'$q$);
+uer_shape                                                                        
+---------------------------------------------------------------------------------
+Update / Hash Join / Seq Scan / Hash / Append / Subquery Scan / Seq Scan / Result
+(1 row)
+
+step x_part: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'$q$);
+uer_shape                                                                                                              
+-----------------------------------------------------------------------------------------------------------------------
+Update / Hash Join / Seq Scan / Hash / Append / Subquery Scan / Append / Seq Scan / Seq Scan / Subquery Scan / Seq Scan
+(1 row)
+
+step x_inh: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'$q$);
+uer_shape                                                                                                                       
+--------------------------------------------------------------------------------------------------------------------------------
+Update / Hash Join / Seq Scan / Hash / Append / Subquery Scan / Result / Append / Seq Scan / Seq Scan / Subquery Scan / Seq Scan
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: bm x_expr x_const x_mixed x_part x_inh c2
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step x_expr: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'$q$);
+uer_shape                                                                                                  
+-----------------------------------------------------------------------------------------------------------
+Update / Merge Join / Sort / Seq Scan / Sort / Append / Subquery Scan / Seq Scan / Subquery Scan / Seq Scan
+(1 row)
+
+step x_const: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'$q$);
+uer_shape                                                                       
+--------------------------------------------------------------------------------
+Update / Merge Join / Sort / Seq Scan / Sort / Append / Result / Result / Result
+(1 row)
+
+step x_mixed: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'$q$);
+uer_shape                                                                                
+-----------------------------------------------------------------------------------------
+Update / Merge Join / Sort / Seq Scan / Sort / Append / Subquery Scan / Seq Scan / Result
+(1 row)
+
+step x_part: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'$q$);
+uer_shape                                                                                                                      
+-------------------------------------------------------------------------------------------------------------------------------
+Update / Merge Join / Sort / Seq Scan / Sort / Append / Subquery Scan / Append / Seq Scan / Seq Scan / Subquery Scan / Seq Scan
+(1 row)
+
+step x_inh: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'$q$);
+uer_shape                                                                                                                               
+----------------------------------------------------------------------------------------------------------------------------------------
+Update / Merge Join / Sort / Seq Scan / Sort / Append / Subquery Scan / Result / Append / Seq Scan / Seq Scan / Subquery Scan / Seq Scan
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh upd_expr c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh upd_expr c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 away bh upd_expr c1 look c2
+step b1: BEGIN;
+step away: UPDATE uer_t SET k = 80 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|80|new|   
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 fail bh upd_expr c1 look c2
+step b1: BEGIN;
+step fail: UPDATE uer_t SET st = 'old' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|old|   
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 gone bh upd_expr c1 look c2
+step b1: BEGIN;
+step gone: DELETE FROM uer_t WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(7 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh del_expr c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step del_expr: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id|k|st|w
+--+-+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh del_expr c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step del_expr: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id|k|st|w
+--+-+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh mrg_expr c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_expr: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh mrg_expr c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_expr: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh ret_expr c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ret_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new' RETURNING t.id, t.k, t.w; <waiting ...>
+step c1: COMMIT;
+step ret_expr: <... completed>
+id| k|  w
+--+--+---
+ 1| 1|101
+ 2| 2|102
+ 3| 3|103
+ 4| 4|104
+11|11|211
+12|12|212
+13|13|213
+14|14|214
+(8 rows)
+
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh ret_expr c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step ret_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new' RETURNING t.id, t.k, t.w; <waiting ...>
+step c1: COMMIT;
+step ret_expr: <... completed>
+id| k|  w
+--+--+---
+ 1| 1|101
+ 2|12|212
+ 3| 3|103
+ 4| 4|104
+11|11|211
+12|12|212
+13|13|213
+14|14|214
+(8 rows)
+
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh upd_const c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_const: UPDATE uer_t t SET w = y.v::text FROM (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh upd_const c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_const: UPDATE uer_t t SET w = y.v::text FROM (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh del_const c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step del_const: DELETE FROM uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |w
+--+--+---+-
+ 3| 3|new| 
+ 4| 4|new| 
+11|11|new| 
+13|13|new| 
+14|14|new| 
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh del_const c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step del_const: DELETE FROM uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |w
+--+--+---+-
+ 3| 3|new| 
+ 4| 4|new| 
+11|11|new| 
+13|13|new| 
+14|14|new| 
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh mrg_const c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_const: MERGE INTO uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh mrg_const c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_const: MERGE INTO uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|102
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 away bh mrg_const c1 look c2
+step b1: BEGIN;
+step away: UPDATE uer_t SET k = 80 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_const: MERGE INTO uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|80|new|   
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 fail bh mrg_const c1 look c2
+step b1: BEGIN;
+step fail: UPDATE uer_t SET st = 'old' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_const: MERGE INTO uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|old|   
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 gone bh mrg_const c1 look c2
+step b1: BEGIN;
+step gone: DELETE FROM uer_t WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_const: MERGE INTO uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(7 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh upd_mixed c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_mixed: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_mixed: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh upd_mixed c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_mixed: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_mixed: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh mrg_mixed c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_mixed: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_mixed: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh mrg_mixed c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_mixed: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_mixed: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh upd_part c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_part: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh upd_part c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_part: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh del_part c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step del_part: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id|k|st|w
+--+-+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh del_part c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step del_part: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id|k|st|w
+--+-+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 away bh del_part c1 look c2
+step b1: BEGIN;
+step away: UPDATE uer_t SET k = 80 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step del_part: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |w
+--+--+---+-
+ 2|80|new| 
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 fail bh del_part c1 look c2
+step b1: BEGIN;
+step fail: UPDATE uer_t SET st = 'old' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step del_part: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id|k|st |w
+--+-+---+-
+ 2|2|old| 
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 gone bh del_part c1 look c2
+step b1: BEGIN;
+step gone: DELETE FROM uer_t WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step del_part: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id|k|st|w
+--+-+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh upd_inh c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_inh: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_inh: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh upd_inh c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_inh: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_inh: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bh mrg_inh c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_inh: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_inh: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bh mrg_inh c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_inh: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_inh: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm upd_expr c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step upd_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm upd_expr c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step upd_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm del_expr c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step del_expr: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id|k|st|w
+--+-+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm del_expr c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step del_expr: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id|k|st|w
+--+-+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm mrg_expr c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step mrg_expr: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm mrg_expr c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step mrg_expr: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_expr: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm ret_expr c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ret_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new' RETURNING t.id, t.k, t.w; <waiting ...>
+step c1: COMMIT;
+step ret_expr: <... completed>
+id| k|  w
+--+--+---
+ 1| 1|101
+ 2| 2|102
+ 3| 3|103
+ 4| 4|104
+11|11|211
+12|12|212
+13|13|213
+14|14|214
+(8 rows)
+
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm ret_expr c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step ret_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new' RETURNING t.id, t.k, t.w; <waiting ...>
+step c1: COMMIT;
+step ret_expr: <... completed>
+id| k|  w
+--+--+---
+ 1| 1|101
+ 2|12|212
+ 3| 3|103
+ 4| 4|104
+11|11|211
+12|12|212
+13|13|213
+14|14|214
+(8 rows)
+
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm upd_const c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step upd_const: UPDATE uer_t t SET w = y.v::text FROM (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm upd_const c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step upd_const: UPDATE uer_t t SET w = y.v::text FROM (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm del_const c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step del_const: DELETE FROM uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |w
+--+--+---+-
+ 3| 3|new| 
+ 4| 4|new| 
+11|11|new| 
+13|13|new| 
+14|14|new| 
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm del_const c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step del_const: DELETE FROM uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |w
+--+--+---+-
+ 3| 3|new| 
+ 4| 4|new| 
+11|11|new| 
+13|13|new| 
+14|14|new| 
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm mrg_const c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step mrg_const: MERGE INTO uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm mrg_const c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step mrg_const: MERGE INTO uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_const: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|102
+ 3| 3|new|   
+ 4| 4|new|   
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm upd_mixed c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step upd_mixed: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_mixed: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm upd_mixed c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step upd_mixed: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT 12, 212) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_mixed: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm mrg_mixed c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step mrg_mixed: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_mixed: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm mrg_mixed c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step mrg_mixed: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_mixed: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|   
+12|12|new|212
+13|13|new|   
+14|14|new|   
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm upd_part c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step upd_part: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm upd_part c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step upd_part: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm del_part c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step del_part: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id|k|st|w
+--+-+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm del_part c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step del_part: DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step del_part: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id|k|st|w
+--+-+--+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm upd_inh c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step upd_inh: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_inh: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm upd_inh c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step upd_inh: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_inh: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|212
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch bm mrg_inh c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step mrg_inh: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_inh: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 rekey bm mrg_inh c1 look c2
+step b1: BEGIN;
+step rekey: UPDATE uer_t SET k = 12 WHERE id = 2;
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step mrg_inh: MERGE INTO uer_t t USING (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_inh: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2|12|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: nl x_pk c2
+step nl: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_seqscan = off;
+step x_pk: SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.id AND t.st = 'new'$q$);
+uer_shape                                                                                       
+------------------------------------------------------------------------------------------------
+Update / Nested Loop / Append / Subquery Scan / Seq Scan / Subquery Scan / Seq Scan / Index Scan
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b1 first nl pk c1 look c2
+step b1: BEGIN;
+step first: UPDATE uer_t SET st = 'new' WHERE id = 1;
+step nl: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_seqscan = off;
+step pk: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.id AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step pk: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|102
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch nl pk c1 look c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step nl: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_seqscan = off;
+step pk: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.id AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step pk: <... completed>
+step look: SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id;
+id| k|st |  w
+--+--+---+---
+ 1| 1|new|101
+ 2| 2|new|   
+ 3| 3|new|103
+ 4| 4|new|104
+11|11|new|211
+12|12|new|212
+13|13|new|213
+14|14|new|214
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch rr upd_expr c1 c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step upd_expr: UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; <waiting ...>
+step c1: COMMIT;
+step upd_expr: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;
+
+starting permutation: b1 touch rr mrg_const c1 c2
+step b1: BEGIN;
+step touch: UPDATE uer_t SET st = 'new' WHERE id = 2;
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step mrg_const: MERGE INTO uer_t t USING (SELECT 1 AS k, 101 AS v UNION ALL SELECT 2, 102 UNION ALL SELECT 12, 212) y ON y.k = t.k AND t.st = 'new' WHEN MATCHED THEN UPDATE SET w = y.v::text; <waiting ...>
+step c1: COMMIT;
+step mrg_const: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c2: COMMIT;

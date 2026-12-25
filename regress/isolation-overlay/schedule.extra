@@ -481,3 +481,4 @@ test: lockrows-sort-over-drain
 test: lockrows-partition-join
 test: setop-nest-resume
 test: spool-lock-rows
+test: union-expr-recheck

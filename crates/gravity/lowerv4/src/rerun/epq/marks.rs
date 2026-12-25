@@ -232,7 +232,12 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
         // ORIGINAL source row (ExecMergeMatched's ecxt_innertuple stays context->planSlot), and its target is the outer
         // side, so the members' re-joined rows decide nothing: the union's record row re-joins the stored row (`copy_pos`)
         let original = merge && wd.is_some_and(|w| w.merge.as_ref().is_some_and(|mm| mm.join_cond.is_some())) && gx.graph.record_rows.iter().any(|r| r.scanrelid == m.rti);
-        if m.mark == RowMarkType::ROW_MARK_COPY && arms.clone().next().is_some() && !original {
+        let mut arms: PgVec<'_, usize> = arms.collect_in(mcx);
+        // or a union none of whose members is a bare relation: its feeds by its Append (update_built.rs `copied_feeds`)
+        if write && arms.is_empty() && m.mark == RowMarkType::ROW_MARK_COPY && !gx.graph.record_rows.iter().any(|r| r.scanrelid == m.rti) {
+            arms.extend_in(crate::ops::modifytable::update_built::copied_feeds(gx, k, m.rti).into_iter().flatten());
+        }
+        if m.mark == RowMarkType::ROW_MARK_COPY && !arms.is_empty() && !original {
             // D3641: PostgreSQL's MERGE actions and a write's RETURNING read the ORIGINAL plan row after EvalPlanQual
             // (ExecMergeMatched's and ExecProcessReturning's context->planSlot), never the members' re-joined row: a MERGE
             // of WHEN MATCHED actions alone reads the mark's stored record as the settled leg's (merge/settled.rs), and so
@@ -250,8 +255,11 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
                 kin.push_in(false);
                 px.ext_mut::<CopySites>(Face::End).3.push_in(m.rti);
             }
-            let arms: PgVec<'_, usize> = arms.collect_in(mcx);
             for &q in arms.iter() {
+                if matches!(gx.pipelines()[q].source, Source::Const) {
+                    made.push_in(q);
+                    continue;
+                }
                 let Some(s) = px.pipeline_site(q) else { crate::refuse!(node, Reason::Bug { payload: "a union member's producer made after the rechecking pipeline" }) };
                 made.push_in(q);
                 rescan.push_in(Rc::new(Cell::new(s))); // alloc: Program
