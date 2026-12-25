@@ -731,6 +731,17 @@ impl RunShape {
         (end - copy - (*run).var_top() as usize) as u64
     }
 
+    /// Compares of this shape's rows start on this thread: no raise yet, whatever an earlier compare here left.
+    pub fn begin() {
+        CMP_ERR.with(|c| c.set(false));
+        super::rowsort::RAISED.with(|r| r.set(false));
+    }
+
+    /// Whether a compare raised since `begin` (its error stashed); clears the flag.
+    pub fn failed() -> bool {
+        RowCmp::failed()
+    }
+
     /// # Safety
     /// `a` and `b` are rows of this shape.
     pub unsafe fn cmp(&self, a: *const u8, b: *const u8) -> Ordering {
@@ -777,7 +788,7 @@ impl RunShape {
             core::ptr::copy_nonoverlapping(srcs[0].0 as *const u8, out, srcs[0].1 as usize * rb);
             return true;
         }
-        CMP_ERR.with(|c| c.set(false));
+        Self::begin();
         let beats = |s: &[(usize, u32)], a: usize, b: usize| match (s[a].1 == 0, s[b].1 == 0) {
             (true, _) => false,
             (false, true) => true,

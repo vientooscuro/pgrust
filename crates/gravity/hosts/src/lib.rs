@@ -163,10 +163,17 @@ pub(crate) fn pg_err(msg: &'static str) -> Box<PgError> {
 mod stop_tests {
     use super::*;
 
+    thread_local! {
+        static ABORT_PENDING: Cell<bool> = const { Cell::new(false) };
+    }
+
     /// A host loop saw the abort bit: an error its stop left is dropped for the owner's own; the cancel's error, raised by
     /// a nested statement that took the interrupt, is kept.
     #[test]
     fn a_seen_stop_drops_every_error_but_the_cancels_own() {
+        if !postgres_seams::abort_pending::is_installed() {
+            postgres_seams::abort_pending::set(|| ABORT_PENDING.get());
+        }
         let byte = core::sync::atomic::AtomicU8::new(gravity_abi::ctx::ABORT_BIT);
         let stash_of = |code| {
             cancelpoll::scoped(&byte, || {
@@ -178,6 +185,10 @@ mod stop_tests {
         for code in [types_error::ERRCODE_QUERY_CANCELED, types_error::ERRCODE_ADMIN_SHUTDOWN] {
             assert!(matches!(stash_of(code), Error::Host(_)));
             assert_eq!(take_error().map(|e| e.sqlstate()), Some(code));
+            // the interrupt still pending: the owner raises it, with its own message
+            ABORT_PENDING.set(true);
+            assert!(matches!(stash_of(code), Error::Cancelled) && take_error().is_none());
+            ABORT_PENDING.set(false);
         }
     }
 }

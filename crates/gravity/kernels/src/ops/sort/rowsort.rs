@@ -237,11 +237,7 @@ pub(crate) fn var_cmp_as(coll: u32, bpchar: bool, x: &[u8], y: &[u8]) -> Orderin
     }
     match gravity_fn::typesem::collation::sort_compare(x, y, coll) {
         Ok(c) => c.cmp(&0),
-        Err(e) => {
-            gravity_fn::stash_error(e);
-            CMP_ERR.with(|c| c.set(true));
-            Ordering::Equal
-        }
+        Err(e) => order_failed(e),
     }
 }
 
@@ -255,7 +251,7 @@ pub(crate) fn sort_exact<T: Copy>(idx: &mut [T], cmp: &dyn Fn(T, T) -> Ordering)
     });
 }
 
-/// A sort's key comparator that failed to bind or raised (`keysem::call::order`'s `Err`): its error stashed and `CMP_ERR`
+/// A sort's key comparator that failed to bind or raised (`keysem::call::order`'s `Err`, a collation's): its error stashed and `CMP_ERR`
 /// set (the caller reports it after the sort); the pair compares equal.
 pub(crate) fn order_failed(e: Box<gravity_fn::PgError>) -> Ordering {
     gravity_fn::stash_error(e);
@@ -717,6 +713,23 @@ mod total_order {
             assert_eq!(cmp(&c), Ordering::Equal);
             assert!(!RowCmp::failed() && gravity_fn::take_error().is_none(), "no second call");
         }
+    }
+
+    /// A merge calls its comparator whatever flags an earlier compare on the thread left (a pool thread's partition merge
+    /// takes a shape another thread read).
+    #[test]
+    fn a_merge_meets_no_raise_but_its_own() {
+        // no lowering resolved id 7: a call raises
+        let t: Vec<u32> = vec![40, 2, 1 | VAR_TBL, 0, (WORD_WIDTH as u32) << 8 | 2, 0, 0, 32, 0, KFLAG_HOSTED, 7]; // alloc: Exec
+        let rows = [[1u64, 0, 5, 0, 0], [1, 0, 6, 0, 0]];
+        let s = crate::ops::sort::entries::RunShape { cmp: unsafe { RowCmp::of(t.as_ptr()) }, rb: 40, var: None };
+        let mut out = [[0u64; 5]; 2];
+        CMP_ERR.with(|c| c.set(true));
+        RAISED.with(|c| c.set(true));
+        let merged = unsafe { s.merge(&mut [(rows[0].as_ptr() as usize, 1), (rows[1].as_ptr() as usize, 1)], out.as_mut_ptr() as *mut u8, core::ptr::null_mut()) };
+        assert!(!merged && gravity_fn::take_error().is_some(), "the comparator was called and raised");
+        crate::ops::sort::entries::RunShape::begin();
+        assert!(!RowCmp::failed() && !RAISED.with(|c| c.get()));
     }
 
     /// TOTAL-ORDER (b): only a hosted key without `KFLAG_TOTAL` (a comparator that may reach user code) orders leniently,

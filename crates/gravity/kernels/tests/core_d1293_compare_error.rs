@@ -114,3 +114,20 @@ fn a_var_runs_put_raises_the_compares_own_error() {
     assert_eq!(r, ERROR, "the compare failed: the put fails");
     assert_eq!(stashed().as_deref(), Some(RAISED), "the compare's error, PostgreSQL's, not the kernel's own over it (D1293)");
 }
+
+/// A collation's raise ends the compares as a comparator's does: a later key's function, one that may be the user's, is
+/// not called on the pair, and the collation's error stays the sort's.
+#[test]
+fn a_failed_collation_compare_calls_no_later_keys_comparator() {
+    use gravity_kernels::host_abi::{RowCmp, KFLAG_HOSTED, VAR_TBL, VAR_WIDTH, WORD_WIDTH};
+    arm_seam();
+    // keys: text at slot 32 under COLL, a word at 40 whose comparator (id 7, which no lowering resolved) raises if called
+    let spec = (32 / 8) as u32 | (VAR_WIDTH as u32) << 8 | ((40 / 8) as u32 | (WORD_WIDTH as u32) << 8) << 16;
+    let t: Vec<u32> = vec![64, 4, 1 | VAR_TBL, 0, spec, 0, 1, 48, 0, 32, COLL, 0, 0, KFLAG_HOSTED, 0, 7];
+    // [flags, word] a key, the slot [size, offset to the copy], the datum word, the record word, the copy
+    let row = |v: u32, w: u64| -> [u64; 8] { [1, 0, 1, 0, 8 | (56 - 32) << 32, w, 0, (8u32 << 2) as u64 | (v as u64) << 32] };
+    let (a, b) = (row(u32::from_le_bytes(*b"jams"), 5), row(u32::from_le_bytes(*b"plum"), 6));
+    // SAFETY: the rows and the table are of one shape, live for the call.
+    let o = unsafe { RowCmp::of(t.as_ptr()).cmp(a.as_ptr() as *const u8, b.as_ptr() as *const u8) };
+    assert_eq!((o, RowCmp::failed(), stashed().as_deref()), (core::cmp::Ordering::Equal, true, Some(RAISED)));
+}
