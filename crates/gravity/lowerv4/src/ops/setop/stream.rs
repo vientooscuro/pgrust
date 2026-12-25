@@ -32,7 +32,8 @@
 //!
 //! Stop and resume: an expanding step (H32). The offset word counts the copies handed on and `W_COPIES` keeps the decided
 //! count (plus one; 0 before the group is decided), so a stop inside a copy re-enters at the look-ahead row (or the
-//! input's end) and hands the rest on without walking the right input again. Serial: the walk reads its input's order.
+//! input's end) and hands the rest on without walking the right input again (the last copy again when a later expanding
+//! step stopped inside it: `resume_at`). Serial: the walk reads its input's order.
 //! Owner M11-MERGE (the family's maker dispatches here, ops/setop/lower.rs).
 use gravity_decompose::catalog::{TEXTOID, VARCHAROID};
 use gravity_decompose::ops::shared::setop::{SetCmd, SetDesc, SetForm};
@@ -508,6 +509,7 @@ impl<'g> Stream<'g> {
         wtypes.extend_from_slice_in(&ctypes[..]);
         let (l_walk, l_one, l_end) = (b.create_block(&wtypes[..]), b.create_block(&[]), b.create_block(&ctypes[..]));
         let start = env.load_word(b, self.offset);
+        let start = crate::ops::srf::function_scan::resume_at(b, env, start);
         let args: PgVec<'_, Value> = [start].into_iter().chain(c.params()).collect_in(self.mcx);
         b.br(l_walk, &args[..]);
         b.switch_to(l_walk);

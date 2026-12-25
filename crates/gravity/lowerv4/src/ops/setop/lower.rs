@@ -275,14 +275,17 @@ impl StepMech for Copies {
         b.switch_to(l_ok);
     }
 
-    /// Copies `[offset word, n)` of the row, the offset word at the next copy while each runs on; 0 after the row.
+    /// Copies `[offset word, n)` of the row (`resume_at`), the offset word at the next copy while each runs on; 0 after the
+    /// row.
     fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>) -> Carry<'e> {
         let n = self.copies(b, env);
         let ctypes: PgVec<'_, Type> = row.carry.params().iter().map(|&v| b.value_type(v)).collect_in(env.mcx);
         let mut wtypes = mcx::pg_vec![in env.mcx; Type::I64];
         wtypes.extend_from_slice_in(&ctypes[..]);
         let (l_walk, l_one, l_end) = (b.create_block(&wtypes[..]), b.create_block(&[]), b.create_block(&ctypes[..]));
+        // a later expanding step stopped inside the copy handed on last: that copy again
         let start = env.load_word(b, self.offset);
+        let start = crate::ops::srf::function_scan::resume_at(b, env, start);
         let args: PgVec<'_, Value> = [start].into_iter().chain(row.carry.params()).collect_in(env.mcx);
         b.br(l_walk, &args[..]);
         b.switch_to(l_walk);
