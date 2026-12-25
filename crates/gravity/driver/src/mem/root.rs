@@ -70,9 +70,28 @@ impl Root {
         self.0.set_owner_tree(o);
     }
 
+    /// `set_owner_tree` of a host's roots together.
+    pub fn set_owner_trees<'r>(roots: impl Iterator<Item = &'r Root>, o: memledger::Owner) {
+        MemoryContext::set_owner_trees(roots.map(|r| &*r.0), o);
+    }
+
     /// Frees everything placed in it; `&mut` so no handle borrowed through `mcx` is out.
     pub fn reset(&mut self) {
         self.0.reset();
+    }
+
+    /// `MemoryContext::rest`: no block while nothing is in it.
+    pub fn rest(&mut self) {
+        self.0.rest();
+    }
+
+    pub fn rested(mut self) -> Root {
+        self.rest();
+        self
+    }
+
+    pub fn held_bytes(&self) -> usize {
+        self.0.held_bytes()
     }
 
     /// Bytes the context holds now.

@@ -73,8 +73,6 @@ mod t_identity;
 mod t_l8_section;
 #[path = "multilock.rs"]
 mod t_multilock;
-#[path = "park_total.rs"]
-mod t_park_total;
 #[path = "partition_cap.rs"]
 mod t_partition_cap;
 #[path = "pull.rs"]

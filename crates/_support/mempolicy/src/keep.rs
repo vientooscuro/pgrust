@@ -192,6 +192,40 @@ pub fn nested_kept_keeps(held: u64, more: u64) -> bool {
     held.saturating_add(more) <= crate::consts::get(crate::consts::K::NestedKeptBytes)
 }
 
+// The two bounds below are a statement level's, not a session's: a statement a function runs is on the level below its
+// caller, with a park and a memo of its own. A session whose functions nest N deep may hold N times both.
+
+/// The most recent executions of a statement level whose Nodes and admissions stay whatever they hold: a session of a few
+/// heavy statements is not what the two bounds below are for.
+pub const SESSION_NEWEST: usize = 8;
+
+/// A level's parked Nodes, `n` holding `held` bytes, all stay while the process's parks hold `all` (these in).
+#[inline]
+pub fn session_nodes_keep(n: usize, held: u64, all: u64) -> bool {
+    use crate::consts::{get, K};
+    n <= SESSION_NEWEST || held <= get(K::SessionNodesBytes) || (held <= get(K::SessionNodesMost) && all <= get(K::NodesBudget))
+}
+
+/// A Node parked beside `held` bytes gives its contexts' empty blocks back, a few kB a source: not in a session of a few
+/// statements, whose next run of each would only take them again.
+#[inline]
+pub fn parked_nodes_rest(held: u64) -> bool {
+    held > crate::consts::get(crate::consts::K::SessionNodesBytes) / 2
+}
+
+/// An idle session goes down to its least share: the process's parks hold more than half their budget. It is asked once in
+/// an idle spell, so not only when the budget is gone.
+#[inline]
+pub fn idle_nodes_go(all: u64) -> bool {
+    all > crate::consts::get(crate::consts::K::NodesBudget) / 2
+}
+
+/// A level's filed admissions of `held` bytes all stay (past `SESSION_NEWEST` of them).
+#[inline]
+pub fn session_plans_keep(held: u64) -> bool {
+    held <= crate::consts::get(crate::consts::K::SessionPlansBytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +261,20 @@ mod tests {
         set(K::NestedKeptBytes, 0);
         assert!(!nested_kept_keeps(0, 1));
         crate::consts::reset();
+    }
+
+    #[test]
+    fn a_level_keeps_its_newest_and_no_more_than_its_bytes() {
+        use crate::consts::{get, K};
+        let _one = pgsync::lock(&crate::consts::TEST_LOCK);
+        let (nodes, plans) = (get(K::SessionNodesBytes), get(K::SessionPlansBytes));
+        let (most, budget, n) = (get(K::SessionNodesMost), get(K::NodesBudget), SESSION_NEWEST + 1);
+        assert!(session_nodes_keep(n, most, budget) && !session_nodes_keep(n, most + 1, budget), "room for all: up to the most");
+        assert!(session_nodes_keep(n, nodes, budget + 1) && !session_nodes_keep(n, nodes + 1, budget + 1), "none: the least");
+        assert!(!parked_nodes_rest(nodes / 2) && parked_nodes_rest(nodes / 2 + 1));
+        assert!(!idle_nodes_go(budget / 2) && idle_nodes_go(budget / 2 + 1));
+        assert!(session_nodes_keep(SESSION_NEWEST, u64::MAX, u64::MAX), "a few heavy ones stay");
+        assert!(session_plans_keep(plans) && !session_plans_keep(plans + 1));
     }
 
     #[test]

@@ -2268,9 +2268,11 @@ pub fn forget_arena_draws() {
 pub fn note_arena(key: gravity_program::ContentKey, leader: u64, worker: u64) {
     let (slot, tag) = seen_slot(key);
     let kib = |b: u64| b.div_ceil(1024).min(0xFF_FFFF);
+    // every execution of every session ends here: one that drew no more than the slot says leaves its line shared
     let _ = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
         let (l0, w0) = if w >> 48 == tag { (w >> 24 & 0xFF_FFFF, w & 0xFF_FFFF) } else { (0, 0) };
-        Some(tag << 48 | kib(leader).max(l0) << 24 | kib(worker).max(w0))
+        let now = tag << 48 | kib(leader).max(l0) << 24 | kib(worker).max(w0);
+        (now != w).then_some(now)
     });
 }
 

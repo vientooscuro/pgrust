@@ -388,11 +388,22 @@ impl Inner {
     /// reports `ERROR` on its own has none).
     /// The out block (values, nulls, region) and the claim's scratch overwritten with `POISON` at a claim's end (R1D).
     pub(crate) fn poison_out(&mut self, out_rows: u32) {
+        self.poison_rows(out_rows);
+        let n = self.scratch_end as usize - self.scratch as usize;
+        if !self.scratch.is_null() && n > 0 {
+            // SAFETY: the node's own scratch, between two calls of its program.
+            unsafe { core::ptr::write_bytes(self.scratch, crate::sink::POISON, n) };
+        }
+    }
+
+    /// The out block alone: what an execution leaves in it is not zeroed for the next.
+    pub(crate) fn poison_rows(&mut self, out_rows: u32) {
         let o = &self.out;
         let cells = out_rows as usize * self.out_natts;
-        let spans = [(o.values.ptr() as *mut u8, cells * 8), (o.isnull.ptr(), cells), (o.region.ptr(), o.region_cap as usize), (self.scratch, self.scratch_end as usize - self.scratch as usize)];
+        let spans = [(o.values.ptr() as *mut u8, cells * 8), (o.isnull.ptr(), cells), (o.region.ptr(), o.region_cap as usize)];
         for (p, n) in spans {
             if !p.is_null() && n > 0 {
+                // SAFETY: the node's own out block, between two calls of its program.
                 unsafe { core::ptr::write_bytes(p, crate::sink::POISON, n) };
             }
         }
