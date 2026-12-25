@@ -495,36 +495,42 @@ fn get_actual_variable_range<'mcx>(
         };
 
         let mcx = run.mcx;
-        let relid = run.root.rel(rel).relid;
-        let reloid = run.rte(relid as usize).relid;
-        let heap_rel = table::table_open(mcx, reloid, types_rel::NoLock)?;
-        let index_rel = indexam::index_open(mcx, index.indexoid, types_rel::NoLock)?;
-        let mut slot = tableam::table_slot_create(mcx, &heap_rel)?;
-        let (typlen, typbyval) = lsyscache::typ::get_typlenbyval(vardata.vartype)?;
-
         let mut scankey = types_scan::scankey::ScanKeyData::empty();
         scankey.sk_flags = types_scan::scankey::SK_ISNULL
             | types_scan::scankey::SK_SEARCHNOTNULL;
         scankey.sk_attno = 1;
 
+        // Opened by the first end this planning has not read yet.
+        let mut opened = None;
+        let mut endpoint = |direction: i32| {
+            lsyscache::run_memo::index_end(run, index.indexoid, direction, || {
+                if opened.is_none() {
+                    let reloid = run.rte(run.root.rel(rel).relid as usize).relid;
+                    let heap_rel = table::table_open(mcx, reloid, types_rel::NoLock)?;
+                    let index_rel = indexam::index_open(mcx, index.indexoid, types_rel::NoLock)?;
+                    let slot = tableam::table_slot_create(mcx, &heap_rel)?;
+                    opened = Some((heap_rel, index_rel, slot, lsyscache::typ::get_typlenbyval(vardata.vartype)?));
+                }
+                let (heap_rel, index_rel, slot, (typlen, typbyval)) = opened.as_mut().expect("opened above");
+                get_actual_variable_endpoint(run, heap_rel, index_rel, direction, &scankey, *typlen, *typbyval, slot)
+            })
+        };
         let mut min = None;
         let mut max = None;
         let mut have_data = true;
         if want_min {
-            min = get_actual_variable_endpoint(
-                run, &heap_rel, &index_rel, indexscandir, &scankey, typlen, typbyval, &mut slot,
-            )?;
+            min = endpoint(indexscandir)?;
             have_data = min.is_some();
         }
         if want_max && have_data {
-            max = get_actual_variable_endpoint(
-                run, &heap_rel, &index_rel, -indexscandir, &scankey, typlen, typbyval, &mut slot,
-            )?;
+            max = endpoint(-indexscandir)?;
             have_data = max.is_some();
         }
 
-        indexam::index_close(index_rel, types_rel::NoLock)?;
-        heap_rel.close(types_rel::NoLock)?;
+        if let Some((heap_rel, index_rel, _slot, _)) = opened {
+            indexam::index_close(index_rel, types_rel::NoLock)?;
+            heap_rel.close(types_rel::NoLock)?;
+        }
         return Ok((have_data, min, max));
     }
     Ok((false, None, None))

@@ -48,12 +48,13 @@ struct MemoBlock<'mcx> {
         PgMemoMap<'mcx, Oid, &'mcx PgVec<'mcx, PgAmopMemberShape>>,
     >,
     mergejoin_opfamilies: core::cell::RefCell<PgMemoMap<'mcx, Oid, &'mcx [Oid]>>,
+    index_ends: core::cell::RefCell<PgMemoMap<'mcx, (Oid, i32), Option<datum::Datum>>>,
 }
 
 // Arena-leaked via forget_box_in: drop glue never runs; every member is
 // arena-backed or Copy, so the run's arena reset reclaims everything.
 mcx::forget_safe_struct!(
-    MemoBlock<'_> { op_shape, aclmask, amop_by_op, amop_member, last_sort_eq, amop_members, mergejoin_opfamilies },
+    MemoBlock<'_> { op_shape, aclmask, amop_by_op, amop_member, last_sort_eq, amop_members, mergejoin_opfamilies, index_ends },
 );
 
 fn memos<'mcx>(run: &PlannerRun<'mcx>) -> PgResult<&'mcx MemoBlock<'mcx>> {
@@ -73,6 +74,7 @@ fn memos<'mcx>(run: &PlannerRun<'mcx>) -> PgResult<&'mcx MemoBlock<'mcx>> {
             last_sort_eq: core::cell::Cell::new(None),
             amop_members: core::cell::RefCell::new(PgMemoMap::new_in(run.mcx)),
             mergejoin_opfamilies: core::cell::RefCell::new(PgMemoMap::new_in(run.mcx)),
+            index_ends: core::cell::RefCell::new(PgMemoMap::new_in(run.mcx)),
         },
     )?;
     run.syscache_memos
@@ -93,6 +95,24 @@ fn operator_shape(run: &PlannerRun<'_>, opno: Oid) -> PgResult<Option<PgOperator
     let fetched = syscache_seams::lookup_pg_operator_shape::call(opno)?;
     block.op_shape.borrow_mut().insert(opno, fetched);
     Ok(fetched)
+}
+
+/// The value at one end of an index, read once a planning: a table joined many times is asked for its key's range by every
+/// clause. `read` allocates in the run's context.
+pub fn index_end(
+    run: &PlannerRun<'_>,
+    index: Oid,
+    direction: i32,
+    read: impl FnOnce() -> PgResult<Option<datum::Datum>>,
+) -> PgResult<Option<datum::Datum>> {
+    let block = memos(run)?;
+    let hit = block.index_ends.borrow().get(&(index, direction)).copied();
+    if let Some(end) = hit {
+        return Ok(end);
+    }
+    let end = read()?;
+    block.index_ends.borrow_mut().insert((index, direction), end);
+    Ok(end)
 }
 
 pub fn get_oprrest(run: &PlannerRun<'_>, opno: Oid) -> PgResult<RegProcedure> {

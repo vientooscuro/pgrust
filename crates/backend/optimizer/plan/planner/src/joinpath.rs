@@ -311,7 +311,7 @@ fn select_mergejoin_clauses<'mcx>(
         if !run.root.rinfo(rid).outer_is_left {
             let clause = *run.root.expr_node(run.root.rinfo(rid).clause);
             let opno = clause.as_op_expr().expect("mergeclause is an OpExpr").opno;
-            if lsyscache::get_commutator(opno)? == 0 {
+            if crate::syscache_memo::get_commutator(run, opno)? == 0 {
                 have_nonmergeable_joinclause = true;
                 continue;
             }
@@ -1743,7 +1743,7 @@ fn hash_inner_and_outer<'mcx>(
         if !run.root.rinfo(ri).outer_is_left {
             let clause = *run.root.expr_node(run.root.rinfo(ri).clause);
             let opno = clause.as_op_expr().expect("hashclause is an OpExpr").opno;
-            if lsyscache::get_commutator(opno)? == 0 {
+            if crate::syscache_memo::get_commutator(run, opno)? == 0 {
                 continue;
             }
         }
