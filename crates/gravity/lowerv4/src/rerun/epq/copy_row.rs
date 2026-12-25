@@ -50,6 +50,29 @@ pub fn copying(b: &mut FunctionBuilder<'_>, env: &Env, c: usize) -> Value {
     b.icmp(IntCond::Ne, on, env.zero)
 }
 
+/// A COPY-marked row's scan about to run as the statement runs it: refused on a recheck's node, where PostgreSQL never runs
+/// it again (`marks::guard_copy`), unless copy site `taken` holds the stored row, which the scan then reads.
+pub fn refuse_plain(b: &mut FunctionBuilder<'_>, env: &mut Env, taken: Option<usize>) {
+    let flags = b.load_zext(Type::I32, env.ctx, gravity_abi::ctx::hdr::FLAGS as i32);
+    let bit = b.iconst(Type::I64, i64::from(gravity_abi::ctx::FLAG_RECHECK));
+    let on = b.int_bin(IntBinOp::And, flags, bit);
+    let on = b.icmp(IntCond::Ne, on, env.zero);
+    let (l_recheck, l_go) = (b.create_block(&[]), b.create_block(&[]));
+    b.mark_cold(l_recheck);
+    b.cond_br(on, (l_recheck, &[]), (l_go, &[]));
+    b.switch_to(l_recheck);
+    if let Some(c) = taken {
+        let (held, l_refuse) = (copying(b, env, c), b.create_block(&[]));
+        b.cond_br(held, (l_go, &[]), (l_refuse, &[]));
+        b.switch_to(l_refuse);
+    }
+    let h = b.declare_host_once("epq::copy_refused", &[], Some(Type::I64), raw::copy_refused as *const () as usize, HostFlags { may_error: true, ..HostFlags::default() });
+    b.call_host(h, &[], Some(Type::I64));
+    let e = b.iconst(Type::I64, gravity_abi::status::raise::bit(gravity_abi::status::raise::HOST) as i64);
+    b.br(env.l_raise, &[e]);
+    b.switch_to(l_go);
+}
+
 /// D1685: whether copy site `c` holds the empty copy (datum 0: `marks::store`'s NULL wholerow, a null-extended row),
 /// which a recheck reads as no row (EvalPlanQualFetchRowMark's copy leg on a NULL datum).
 pub fn none(b: &mut FunctionBuilder<'_>, env: &Env, c: usize) -> Value {
@@ -109,6 +132,9 @@ pub struct CopyEntry<'g> {
     pub site: Rc<SiteCell<usize>>,
     /// The COPY mark's range table index.
     pub rti: u32,
+    /// Whether the scan refuses on a recheck without the stored row (marks.rs `guard_copy`; off for a pull-form Material's
+    /// fill, which its reader runs: `guard_inner`).
+    pub refuses: crate::rerun::epq::marks::Guard,
     pub boundary: usize,
     pub cols: PgVec<'g, (i16, ExprOut)>,
     /// D1685: a union's row (`RecordRow::whole`): the input column (resno) the stored record itself fills, 0 for none.
@@ -150,7 +176,7 @@ pub fn entry<'g>(px: &mut Px<'g, '_>, k: usize) -> Option<CopyEntry<'g>> {
         px.ext_mut::<crate::rerun::epq::marks::CopySites>(crate::face::kinds::Face::End).0.push_in((r.scanrelid, site.clone()));
         site
     });
-    Some(CopyEntry { site, rti: r.scanrelid, boundary: at, cols, whole })
+    Some(CopyEntry { site, rti: r.scanrelid, refuses: Default::default(), boundary: at, cols, whole })
 }
 
 /// The stored record `r`'s fields as the input columns of the scan it enters (`CopyEntry::cols`: each one's resno and

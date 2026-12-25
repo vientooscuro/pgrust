@@ -42,7 +42,7 @@ const PROTOCOLS: &[&[&dyn Protocol]] = &[
     crate::ops::agg::emit_runs::PROTOCOLS,
     crate::ops::shared::user_keys::PROTOCOLS,
     crate::ops::hashjoin::drain::proto::PROTOCOLS,
-    &[&crate::ops::subplan::initplan::init::Init, &crate::ops::material::proto::Spool, &crate::ops::material::proto::SpoolChunks, &crate::ops::subplan::hash::SubHash, &crate::ops::subplan::hash::SubHashEpq, &crate::ops::subplan::hash::SubResult, &crate::ops::subplan::Rescan, &crate::ops::subplan::CopyRefused, &crate::rerun::Rerun, &crate::ops::memoize::proto::Memo, &crate::ops::ctescan::proto::Cte],
+    &[&crate::ops::subplan::initplan::init::Init, &crate::ops::material::proto::Spool, &crate::ops::material::proto::SpoolChunks, &crate::ops::subplan::hash::SubHash, &crate::ops::subplan::hash::SubHashEpq, &crate::ops::subplan::hash::SubResult, &crate::ops::subplan::Rescan, &crate::ops::subplan::CopyRefused, &crate::ops::subplan::CopyRow, &crate::rerun::Rerun, &crate::ops::memoize::proto::Memo, &crate::ops::ctescan::proto::Cte],
     crate::ops::setop::proto::PROTOCOLS,
     crate::ops::window::proto::PROTOCOLS,
     crate::ops::mergejoin::proto::PROTOCOLS,

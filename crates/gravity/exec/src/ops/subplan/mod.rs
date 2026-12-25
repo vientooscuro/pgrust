@@ -30,6 +30,19 @@ impl Protocol for CopyRefused {
     }
 }
 
+/// epq.copy_row names the COPY rows a recheck reads (exec rerun/epq/raw.rs `own_copies`); nothing to lay.
+pub struct CopyRow;
+
+impl Protocol for CopyRow {
+    fn kind(&self) -> ProtoKind {
+        ProtoKind::CopyRow
+    }
+
+    fn prepare(&self, _p: &Proto, _cx: &mut Prepare<'_>) -> PgResult<Option<Box<dyn Live>>> {
+        Ok(None)
+    }
+}
+
 /// D1478: nest.subplan.rescan names the sites an EvalPlanQual recheck leaves unsubstituted (exec epq.rs); nothing to lay.
 pub struct Rescan;
 

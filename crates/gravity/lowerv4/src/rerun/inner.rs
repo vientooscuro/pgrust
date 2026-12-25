@@ -77,6 +77,8 @@ pub(crate) struct Inner<'g> {
     probe: bool,
     /// A COPY-marked subquery row's copy entry (marks.rs `nest_copy`) and the first step at or past it.
     copy: Option<(crate::rerun::epq::copy_row::CopyEntry<'g>, usize)>,
+    /// A COPY-marked row's scan with no copy entry runs here: a recheck that opens it refuses (marks.rs `guard_inner`).
+    guard: PgVec<'g, crate::rerun::epq::marks::Guard>,
     /// D1018 (regress aggregates#527): a streamed group's re-entry word (`group_run`): set while the inner's rows run, so a
     /// stop inside the hand-on of the group a row closes re-enters that row (`offsets`), clear while the input's end flushes.
     held: Option<i32>,
@@ -430,12 +432,15 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     // lock's runner recheck re-opens over the stored row (rerun/epq/marks.rs `producer_copy`), its rerun set's too
     // (`open`: the set never runs under the stored row)
     let sub = || k < gx.pipelines().len() && gx.graph.record_rows.iter().any(|r| crate::rerun::epq::marks::copied(gx, r.scanrelid) && crate::rerun::epq::ref_copy::inner_of(gx, k, j, r.scanrelid).is_some_and(|(x, _, _)| x == ik));
-    let plain = (crate::rerun::epq::marks::nest_joins(o) && site.is_some() || scan) && rerun.is_none() || sub();
-    let copy = if plain { crate::rerun::epq::copy_row::entry(px, ik) } else { None }.map(|e| {
-        crate::rerun::epq::marks::take_copy(px, ik, e.rti);
+    // or a row lock's over a Result (marks.rs `lock_nest`)
+    let result = || crate::rerun::epq::marks::nest_result(o) && k < gx.pipelines().len() && gx.pipelines()[k].ops.iter().any(|x| matches!(x, Op::Lock(_)));
+    let plain = (crate::rerun::epq::marks::nest_joins(o) && site.is_some() || scan || result()) && rerun.is_none() || sub();
+    let copy = if plain { crate::rerun::epq::copy_row::entry(px, ik) } else { None }.map(|mut e| {
+        e.refuses = crate::rerun::epq::marks::guard_copy(px, ik, e.rti);
         let s0 = at.iter().position(|&i| i >= e.boundary).unwrap_or(at.len());
         (e, s0)
     });
+    let guard = crate::rerun::epq::marks::guard_inner(px, ik, copy.is_some());
     // D1018 (aggregates#527): a streamed group's re-entry word, its step's resume offset (`Held`); over a source with more
     // than one window only (a once source's end is no input end the flush reads), never under a COPY row's entry
     let held = ip.ops.iter().position(|o| matches!(o, Op::GroupRun(_))).map(|i| crate::frame::stop::resume_word(px, crate::frame::stop::ResumeWord::StepOffset { k: ik, j: crate::frame::px::key_j(i) }));
@@ -446,7 +451,7 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     }
     // (`merge` holds for any breaker source the owner's set runs, a streamed union's last feed too)
     let below = instr_plan(gx, k, ik, rerun.is_none() && !refill && !win && (union.is_some() || !merge), union.as_ref(), m.or(gates.last().map(|g| g.2)));
-    Inner { node, k: ik, source, steps, site, pos, expands, gates, at, shut, ex, words, resets, rerun, rearm, memo, limit, probe, copy, held, below, ahead }
+    Inner { node, k: ik, source, steps, site, pos, expands, gates, at, shut, ex, words, resets, rerun, rearm, memo, limit, probe, copy, guard, held, below, ahead }
 }
 
 /// EXPLAIN ANALYZE (frame/instr.rs `plan_inner`): an inner whose rows its own steps hand on (`simple`: a scan or siteless
@@ -728,6 +733,11 @@ impl<'g> Inner<'g> {
             crate::refuse!(self.node, Reason::Bug { payload: "a frame word without the words site" });
         }
         self.words.write_all(b, self.node, env.ctx, env.state, env.words);
+        if self.guard.iter().any(|on| on.get()) {
+            crate::rerun::epq::copy_row::refuse_plain(b, env, None);
+        } else if let Some((e, _)) = self.copy.as_ref().filter(|(e, _)| e.refuses.get()) {
+            crate::rerun::epq::copy_row::refuse_plain(b, env, Some(e.site.get()));
+        }
         // Under a recheck's stored COPY row the source never opens (the walk is that row)
         if let Some((e, _)) = &self.copy {
             let (l_copy, l_src, l_open) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[Type::I64]));

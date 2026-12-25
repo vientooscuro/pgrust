@@ -172,7 +172,7 @@ fn recheck_on(entry: &mut Entry, program: &std::sync::Arc<Program>, registry: &m
         return Err(crate::runner::refused("a recheck of a concurrently updated row beside a subquery's row (EvalPlanQual takes the row it had)"));
     }
     let mut images = Vec::new(); // alloc: Cold
-    let copies = raw::own_copies(program, positions, &mut images);
+    let copies = raw::own_copies(program, entry.stopped_pipeline(), positions, &mut images);
     let positions = copies.as_deref().unwrap_or(positions);
     let mut values = vec![0u64; natts]; // alloc: Cold
     let mut isnull = vec![0u8; natts]; // alloc: Cold

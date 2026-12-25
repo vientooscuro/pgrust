@@ -373,7 +373,16 @@ step b2: BEGIN;
 step rows: SELECT a.id, a.k, y.v FROM lcr_a a, LATERAL (SELECT v FROM lcr_b b WHERE b.k = a.k OFFSET 0) y FOR UPDATE OF a; <waiting ...>
 step c1: COMMIT;
 step rows: <... completed>
-ERROR:  gravity: refused (a recheck of a concurrently updated row beside a subquery's row (EvalPlanQual takes the row it had))
+id|k|  v
+--+-+---
+ 1|1|101
+ 1|1|102
+ 2|2|201
+ 2|2|202
+ 3|3|301
+ 3|3|302
+(6 rows)
+
 step c2: COMMIT;
 
 starting permutation: b1 touch b2 left c1 c2
@@ -555,6 +564,301 @@ id|k|  v
 (4 rows)
 
 step c2: COMMIT;
+
+starting permutation: b1 touch b2 expr c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step expr: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step expr: <... completed>
+id|k|t      |x
+--+-+-------+-
+ 1|1|       |2
+ 2|2|touched|3
+ 3|3|       |4
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 move b2 expr c1 c2
+step b1: BEGIN;
+step move: UPDATE lcr_a SET k = 12 WHERE id = 2;
+step b2: BEGIN;
+step expr: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step expr: <... completed>
+id| k|t|x
+--+--+-+-
+ 1| 1| |2
+ 2|12| |3
+ 3| 3| |4
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 move b2 rows c1 c2
+step b1: BEGIN;
+step move: UPDATE lcr_a SET k = 12 WHERE id = 2;
+step b2: BEGIN;
+step rows: SELECT a.id, a.k, y.v FROM lcr_a a, LATERAL (SELECT v FROM lcr_b b WHERE b.k = a.k OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step rows: <... completed>
+id| k|  v
+--+--+---
+ 1| 1|101
+ 1| 1|102
+ 2|12|201
+ 2|12|202
+ 3| 3|301
+ 3| 3|302
+(6 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 list c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step list: SELECT a.id, a.k, y.x, y.n FROM lcr_a a JOIN (VALUES (1, 'one'), (2, 'two'), (2, 'zwei')) y(x, n) ON y.x = a.id ORDER BY a.id, y.n FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step list: <... completed>
+id|k|x|n   
+--+-+-+----
+ 1|1|1|one 
+ 2|2|2|two 
+ 2|2|2|zwei
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2n list c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2n: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step list: SELECT a.id, a.k, y.x, y.n FROM lcr_a a JOIN (VALUES (1, 'one'), (2, 'two'), (2, 'zwei')) y(x, n) ON y.x = a.id ORDER BY a.id, y.n FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step list: <... completed>
+id|k|x|n   
+--+-+-+----
+ 1|1|1|one 
+ 2|2|2|two 
+ 2|2|2|zwei
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 nulls c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step nulls: SELECT a.id, a.k, y.v FROM lcr_a a LEFT JOIN (SELECT k, sum(v) AS v FROM lcr_b b WHERE b.k <> 2 GROUP BY k) y ON y.k = a.id ORDER BY a.id FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step nulls: <... completed>
+id|k|  v
+--+-+---
+ 1|1|203
+ 2|2|   
+ 3|3|603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2m nulls c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2m: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;
+step nulls: SELECT a.id, a.k, y.v FROM lcr_a a LEFT JOIN (SELECT k, sum(v) AS v FROM lcr_b b WHERE b.k <> 2 GROUP BY k) y ON y.k = a.id ORDER BY a.id FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step nulls: <... completed>
+id|k|  v
+--+-+---
+ 1|1|203
+ 2|2|   
+ 3|3|603
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 two c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step two: SELECT a.id, a.k, y.v, w.s FROM lcr_a a JOIN (SELECT k, v FROM lcr_b b WHERE v % 2 = 0 OFFSET 0) y ON y.k = a.id JOIN (SELECT k, -min(v) AS s FROM lcr_b b GROUP BY k) w ON w.k = a.id ORDER BY a.id FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step two: <... completed>
+id|k|  v|   s
+--+-+---+----
+ 1|1|102|-101
+ 2|2|202|-201
+ 3|3|302|-301
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 merge c1 c2 look
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step merge: MERGE INTO lcr_a a USING (SELECT k, sum(v) AS s FROM lcr_b b WHERE k < 4 GROUP BY k) y ON y.k = a.id WHEN MATCHED THEN UPDATE SET t = y.s::text; <waiting ...>
+step c1: COMMIT;
+step merge: <... completed>
+step c2: COMMIT;
+step look: SELECT * FROM lcr_a ORDER BY id;
+id|k|  t
+--+-+---
+ 1|1|203
+ 2|2|403
+ 3|3|603
+(3 rows)
+
+
+starting permutation: b1 touch b2 mergev c1 c2 look
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step mergev: MERGE INTO lcr_a a USING (VALUES (2, 'two'), (3, 'three')) y(i, n) ON y.i = a.id WHEN MATCHED THEN UPDATE SET t = y.n; <waiting ...>
+step c1: COMMIT;
+step mergev: <... completed>
+step c2: COMMIT;
+step look: SELECT * FROM lcr_a ORDER BY id;
+id|k|t    
+--+-+-----
+ 1|1|     
+ 2|2|two  
+ 3|3|three
+(3 rows)
+
+
+starting permutation: b1 touch b2n mergev c1 c2 look
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2n: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step mergev: MERGE INTO lcr_a a USING (VALUES (2, 'two'), (3, 'three')) y(i, n) ON y.i = a.id WHEN MATCHED THEN UPDATE SET t = y.n; <waiting ...>
+step c1: COMMIT;
+step mergev: <... completed>
+step c2: COMMIT;
+step look: SELECT * FROM lcr_a ORDER BY id;
+id|k|t    
+--+-+-----
+ 1|1|     
+ 2|2|two  
+ 3|3|three
+(3 rows)
+
+
+starting permutation: b1 far b2 rows_w c1 c2
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2: BEGIN;
+step rows_w: SELECT a.id, a.k, y.v FROM lcr_a a, LATERAL (SELECT v FROM lcr_b b WHERE b.k = a.k OFFSET 0) y WHERE a.k < 20 FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step rows_w: <... completed>
+id|k|  v
+--+-+---
+ 1|1|101
+ 1|1|102
+ 3|3|301
+ 3|3|302
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 far b2 left_w c1 c2
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2: BEGIN;
+step left_w: SELECT a.id, a.k, y.v FROM lcr_a a LEFT JOIN LATERAL (SELECT v FROM lcr_b b WHERE b.k = a.k OFFSET 0) y ON true WHERE a.k < 20 FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step left_w: <... completed>
+id|k|  v
+--+-+---
+ 1|1|101
+ 1|1|102
+ 3|3|301
+ 3|3|302
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 far b2n spool_w c1 c2
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2n: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step spool_w: SELECT a.id, a.k, y.v FROM lcr_a a LEFT JOIN (SELECT k, v FROM lcr_b b OFFSET 0) y ON y.k = a.id WHERE a.k < 20 FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step spool_w: <... completed>
+id|k|  v
+--+-+---
+ 1|1|101
+ 1|1|102
+ 3|3|301
+ 3|3|302
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 far b2 agg_w c1 c2 look
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2: BEGIN;
+step agg_w: UPDATE lcr_a a SET t = y.s::text FROM lcr_a z, LATERAL (SELECT sum(v) s FROM lcr_b b WHERE b.k = z.k) y WHERE z.id = a.id AND a.k < 20 RETURNING a.id, a.k, a.t; <waiting ...>
+step c1: COMMIT;
+step agg_w: <... completed>
+id|k|  t
+--+-+---
+ 1|1|203
+ 3|3|603
+(2 rows)
+
+step c2: COMMIT;
+step look: SELECT * FROM lcr_a ORDER BY id;
+id| k|  t
+--+--+---
+ 1| 1|203
+ 2|50|   
+ 3| 3|603
+(3 rows)
+
+
+starting permutation: b1 far b2 del_w c1 c2 look
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2: BEGIN;
+step del_w: DELETE FROM lcr_a a USING lcr_a z, LATERAL (SELECT sum(v) s FROM lcr_b b WHERE b.k = z.k) y WHERE z.id = a.id AND a.k < 20 RETURNING a.id, a.k, y.s; <waiting ...>
+step c1: COMMIT;
+step del_w: <... completed>
+id|k|  s
+--+-+---
+ 1|1|203
+ 3|3|603
+(2 rows)
+
+step c2: COMMIT;
+step look: SELECT * FROM lcr_a ORDER BY id;
+id| k|t
+--+--+-
+ 2|50| 
+(1 row)
+
+
+starting permutation: b1 touch b2 agg_w c1 c2 look
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step agg_w: UPDATE lcr_a a SET t = y.s::text FROM lcr_a z, LATERAL (SELECT sum(v) s FROM lcr_b b WHERE b.k = z.k) y WHERE z.id = a.id AND a.k < 20 RETURNING a.id, a.k, a.t; <waiting ...>
+step c1: COMMIT;
+step agg_w: <... completed>
+ERROR:  gravity: refused (a recheck of a concurrently updated row beside a subquery's row (EvalPlanQual takes the row it had))
+step c2: COMMIT;
+step look: SELECT * FROM lcr_a ORDER BY id;
+id|k|t      
+--+-+-------
+ 1|1|       
+ 2|2|touched
+ 3|3|       
+(3 rows)
+
 
 starting permutation: b1 touch ser2 agg c1 c2 look
 step b1: BEGIN;
