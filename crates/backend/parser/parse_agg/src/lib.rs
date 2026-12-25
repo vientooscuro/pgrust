@@ -1561,6 +1561,17 @@ fn sgc_mutate<'mcx>(
             ctx.sublevels_up -= 1;
             Ok(out)
         }
+        // elemexpr runs outside the row and holds only constants of the parser's own (the target typmod): an equal GROUP BY
+        // item is no reference to them (PostgreSQL 036473a, behind 19.0, which crashes).
+        NodeTag::T_ArrayCoerceExpr => {
+            let ac = node.as_array_coerce_expr().unwrap();
+            match sgc_mutate(ctx, ac.arg)? {
+                Some(arg) => {
+                    Ok(Some(Node::mk(ctx.mcx, types_nodes::primnodes::ArrayCoerceExpr { arg, ..*ac })?))
+                }
+                None => Ok(None),
+            }
+        }
         _ => nodes_core::expression_tree_mutator(ctx.mcx, node, &mut |n| sgc_mutate(ctx, n)),
     }
 }
