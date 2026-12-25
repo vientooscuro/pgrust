@@ -478,3 +478,4 @@ test: lockrows-concurrent-delete
 test: lockrows-claim-hash
 test: lockrows-sort-over-drain
 test: lockrows-partition-join
+test: listed-constant-length
