@@ -114,8 +114,9 @@ pub(crate) fn over_breaker(p: &PipelineNode<'_>, d: &LockDesc<'_>) -> bool {
 /// lockrows FAMJOIN: or beside a join's REFERENCE marks (`LockDesc::family_top`: an ORDER BY over the family's Append
 /// probing another relation's build, the arms streamed into the Sort), those marks never gated.
 /// lockrows REFFAM: or beside whole REFERENCE families (`lock_family`).
+/// Or beside plain relations locked too (FOR UPDATE of a partitioned table's join): each its own mark's strength, ungated.
 pub(crate) fn family_breaker(p: &PipelineNode<'_>, d: &LockDesc<'_>) -> bool {
-    matches!(p.source, Source::Breaker { .. }) && lock_family(d).is_some()
+    matches!(p.source, Source::Breaker { .. }) && (lock_family(d).is_some() || families(d, true).is_some())
 }
 
 /// lockrows REFFAM: `LockDesc::family_top`, or the one locked family's top parent beside other parents' whole REFERENCE
@@ -127,6 +128,11 @@ pub(crate) fn lock_family(d: &LockDesc<'_>) -> Option<u32> {
     if let Some(t) = d.family_top() {
         return Some(t);
     }
+    families(d, false)
+}
+
+/// `lock_family`'s families but the plan's own (`family_top`), beside locked plain relations (`plain`) or none.
+fn families(d: &LockDesc<'_>, plain: bool) -> Option<u32> {
     // lockrows MULTIFAM (portals#244: FOR UPDATE of both aliases of a self-joined inheritance tree): one or more locked
     // families, each child locking as its own top parent's mark asks (ExecLockRows locks each family's active child)
     let tops = || d.marks.iter().filter(|m| m.parent && m.prti == m.rti && m.lock != LockKind::None);
@@ -135,7 +141,7 @@ pub(crate) fn lock_family(d: &LockDesc<'_>) -> Option<u32> {
     let refs = |m: &RowMark| m.lock == LockKind::None && m.mark == RowMarkType::ROW_MARK_REFERENCE && (m.prti == m.rti && !m.parent || m.toid_col > 0);
     let ok = d.marks.iter().all(|m| match top_of(m) {
         Some(t) => m.toid_col > 0 && (m.rti == t.rti || m.lock == t.lock && m.wait == t.wait),
-        None => refs(m),
+        None => refs(m) || plain && m.lock != LockKind::None && !m.parent && m.prti == m.rti,
     });
     let whole = tops().all(|t| d.marks.iter().any(|m| !m.parent && m.prti == t.rti));
     (ok && whole).then_some(first.rti)

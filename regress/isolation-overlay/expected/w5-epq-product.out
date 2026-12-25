@@ -294,5 +294,5 @@ step s1d: DELETE FROM ep WHERE id = 9;
 step s3agg: SELECT count(*), sum(v) FROM (SELECT v FROM ep WHERE grp = 0 FOR UPDATE) s; <waiting ...>
 step s1c: COMMIT;
 step s3agg: <... completed>
-ERROR:  could not serialize access due to concurrent update
+ERROR:  could not serialize access due to concurrent delete
 step s3c: COMMIT;

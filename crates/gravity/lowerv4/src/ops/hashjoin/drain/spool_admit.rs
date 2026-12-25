@@ -274,12 +274,28 @@ impl Gx<'_, '_> {
                 return Some(l);
             }
         }
+        if let Some(l) = self.sorted_lock(q, d) {
+            return Some(l);
+        }
         let ops = &self.pipelines().get(d)?.ops;
         let jd = ops.iter().position(|o| matches!(o, Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT, .. })))?;
         let j = ops.iter().position(|o| matches!(o, Op::Lock(_))).filter(|&j| q == d && jd < j)?;
         let quiet = ops[jd + 1..j].iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::SubPlan(_)));
         let above = ops[j + 1..].iter().all(|o| matches!(o, Op::Project(_)));
         (quiet && above && self.end_kind(d) == EndKind::Sink).then_some(j)
+    }
+
+    /// The one row lock of pipeline `q`, which writes nothing and reads the Sort that drain `d` fills: the join ran whole,
+    /// its spool drained, before the first row is locked.
+    pub(crate) fn sorted_lock(&self, q: usize, d: usize) -> Option<usize> {
+        let (pq, pd) = (self.pipelines().get(q)?, self.pipelines().get(d)?);
+        let slot = pd.desc.produces()?;
+        let reads = matches!(pq.source, Source::Breaker { slot: s } if s == slot) && self.life_of(q, slot).is_some_and(|l| l.0 as usize == d);
+        let mut locks = pq.ops.iter().enumerate().filter(|(_, o)| matches!(o, Op::Lock(_) | Op::Write(_)));
+        match (locks.next(), locks.next()) {
+            (Some((l, Op::Lock(_))), None) if q != d && reads && matches!(pd.ops.last(), Some(Op::Sort(_))) => Some(l),
+            _ => None,
+        }
     }
 
     /// `spool_refusal`, with a sink read whole (`sink_whole`) or as one a cursor may stop.

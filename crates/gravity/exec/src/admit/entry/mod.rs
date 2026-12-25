@@ -984,6 +984,8 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
     });
     match got {
         Ok(Some(Ok(admitted))) => Ok(BindOutcome::Bound(admitted)),
+        // an EXPLAIN prints the plan, an execution's own start raises it
+        Ok(Some(Err(error))) if crate::admit::row_types::raised(&error) => Ok(BindOutcome::Bound(false)),
         Ok(Some(Err(error))) => match crate::runner::alternative_for(&error) {
             Some(strategy) => Ok(BindOutcome::Alternative { strategy, error }),
             None => Err(error),
