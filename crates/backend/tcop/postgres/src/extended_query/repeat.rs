@@ -59,8 +59,9 @@ impl Recent {
         prev
     }
 
-    fn excess(&mut self) -> Option<CachedPlanSourceHandle> {
-        (self.slots.len() > INACTIVE || self.bytes > TOTAL_BYTES).then(|| self.remove(0).source)
+    /// The oldest, past the bounds and what is let through over them (`more` slots, `bytes`).
+    fn excess(&mut self, more: usize, bytes: usize) -> Option<CachedPlanSourceHandle> {
+        (self.slots.len() > INACTIVE + more || self.bytes > TOTAL_BYTES + bytes).then(|| self.remove(0).source)
     }
 }
 
@@ -109,12 +110,22 @@ pub(super) fn keep(source: CachedPlanSourceHandle) -> bool {
         r.bytes += size;
         true
     });
+    // What one statement displaces goes after the reply (`settle`); several under one Sync do not pile up.
+    drop_excess(1, PLAN_BYTES);
+    kept
+}
+
+/// The statements over the bounds, dropped off the client's latency.
+pub(crate) fn settle() {
+    drop_excess(0, 0);
+}
+
+fn drop_excess(more: usize, bytes: usize) {
     // An incoming plan can displace several small ones. Never hold a
     // cache borrow while releasing a plan and its parked portal.
-    while let Some(old) = RECENT.with(|recent| recent.borrow_mut().excess()) {
+    while let Some(old) = RECENT.with(|recent| recent.borrow_mut().excess(more, bytes)) {
         plancache::DropCachedPlan(old);
     }
-    kept
 }
 
 fn restore(sql: &str, declared: &[Oid]) -> Option<CachedPlanSourceHandle> {
@@ -238,4 +249,28 @@ pub(super) fn try_parse(sql: &str, declared: &[Oid]) -> PgResult<bool> {
         clear();
     }
     Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A statement over the bounds stays until the reply is out; a second one, or a second one's bytes, does not.
+    #[test]
+    fn what_a_statement_displaces_waits_for_the_reply() {
+        let entry = |n: usize, bytes| Previous {
+            source: CachedPlanSourceHandle(n as u64 + 1),
+            declared: Vec::new(),
+            env: Environment { user: (0, 0), gucs: 0, catalog: 0, plans: 0 },
+            sql_len: 0,
+            bytes,
+        };
+        let filled = |n: usize, bytes: usize| Recent { slots: (0..n).map(|i| entry(i, bytes)).collect(), bytes: n * bytes };
+        assert!(filled(INACTIVE + 1, 1).excess(1, PLAN_BYTES).is_none());
+        assert_eq!(filled(INACTIVE + 1, 1).excess(0, 0), Some(CachedPlanSourceHandle(1)), "the oldest goes after the reply");
+        assert_eq!(filled(INACTIVE + 2, 1).excess(1, PLAN_BYTES), Some(CachedPlanSourceHandle(1)));
+        assert!(filled(4, PLAN_BYTES).excess(1, PLAN_BYTES).is_none());
+        assert!(filled(4, PLAN_BYTES).excess(0, 0).is_some());
+        assert!(filled(5, PLAN_BYTES).excess(1, PLAN_BYTES).is_some());
+    }
 }
