@@ -586,9 +586,9 @@ pub fn text_left<'mcx>(mcx: Mcx<'mcx>, t: &[u8], n: i32) -> PgResult<Varlena<'mc
 }
 
 pub fn text_right<'mcx>(mcx: Mcx<'mcx>, t: &[u8], n: i32) -> PgResult<Varlena<'mcx>> {
-    // C's `n = -n` wraps for INT32_MIN (stays negative, clips to offset 0).
+    // INT32_MIN has no negation: any count past the length skips everything.
     let n = if n < 0 {
-        n.wrapping_neg()
+        n.saturating_neg()
     } else {
         mbutils::pg_mbstrlen_with_len(t)? - n
     };
