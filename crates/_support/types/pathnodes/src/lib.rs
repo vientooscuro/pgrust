@@ -653,6 +653,7 @@ pub struct ParamPathInfo<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Path<'mcx> {
     pub type_: NodeTagValue,
     pub pathtype: NodeTagValue,
@@ -670,6 +671,7 @@ pub struct Path<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct JoinPath<'mcx> {
     pub path: Path<'mcx>,
     pub jointype: JoinType,
@@ -680,11 +682,13 @@ pub struct JoinPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct NestPath<'mcx> {
     pub jpath: JoinPath<'mcx>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct MergePath<'mcx> {
     pub jpath: JoinPath<'mcx>,
     pub path_mergeclauses: PgVec<'mcx, RinfoId>,
@@ -696,6 +700,7 @@ pub struct MergePath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct HashPath<'mcx> {
     pub jpath: JoinPath<'mcx>,
     pub path_hashclauses: PgVec<'mcx, RinfoId>,
@@ -713,6 +718,7 @@ pub struct IndexClause<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct IndexPath<'mcx> {
     pub path: Path<'mcx>,
     pub indexinfo: Option<&'mcx IndexOptInfo<'mcx>>,
@@ -725,12 +731,14 @@ pub struct IndexPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct BitmapHeapPath<'mcx> {
     pub path: Path<'mcx>,
     pub bitmapqual: Option<PathId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct BitmapAndPath<'mcx> {
     pub path: Path<'mcx>,
     pub bitmapquals: PgVec<'mcx, PathId>,
@@ -738,6 +746,7 @@ pub struct BitmapAndPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct BitmapOrPath<'mcx> {
     pub path: Path<'mcx>,
     pub bitmapquals: PgVec<'mcx, PathId>,
@@ -745,18 +754,21 @@ pub struct BitmapOrPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct TidPath<'mcx> {
     pub path: Path<'mcx>,
     pub tidquals: PgVec<'mcx, RinfoId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct TidRangePath<'mcx> {
     pub path: Path<'mcx>,
     pub tidrangequals: PgVec<'mcx, RinfoId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct SubqueryScanPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -764,6 +776,7 @@ pub struct SubqueryScanPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct ForeignPath<'mcx> {
     pub path: Path<'mcx>,
     pub fdw_outerpath: Option<PathId>,
@@ -772,6 +785,7 @@ pub struct ForeignPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct CustomPath<'mcx> {
     pub path: Path<'mcx>,
     pub flags: u32,
@@ -781,6 +795,7 @@ pub struct CustomPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct AppendPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpaths: PgVec<'mcx, PathId>,
@@ -789,6 +804,7 @@ pub struct AppendPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct MergeAppendPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpaths: PgVec<'mcx, PathId>,
@@ -796,18 +812,21 @@ pub struct MergeAppendPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct GroupResultPath<'mcx> {
     pub path: Path<'mcx>,
     pub quals: PgVec<'mcx, NodeId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct MaterialPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct MemoizePath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -820,6 +839,7 @@ pub struct MemoizePath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct UniquePath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -829,6 +849,7 @@ pub struct UniquePath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct GatherPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -837,6 +858,7 @@ pub struct GatherPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct GatherMergePath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -844,6 +866,7 @@ pub struct GatherMergePath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct ProjectionPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -851,12 +874,14 @@ pub struct ProjectionPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct ProjectSetPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct SortPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -864,12 +889,14 @@ pub struct SortPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct IncrementalSortPath<'mcx> {
     pub spath: SortPath<'mcx>,
     pub nPresortedCols: i32,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct GroupPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -878,6 +905,7 @@ pub struct GroupPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct UpperUniquePath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -885,6 +913,7 @@ pub struct UpperUniquePath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct AggPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -941,6 +970,7 @@ impl<'mcx> RollupData<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct GroupingSetsPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -965,6 +995,7 @@ pub struct MinMaxAggInfo {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct MinMaxAggPath<'mcx> {
     pub path: Path<'mcx>,
     pub mmaggregates: PgVec<'mcx, MinMaxAggInfo>,
@@ -972,6 +1003,7 @@ pub struct MinMaxAggPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct WindowAggPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -982,6 +1014,7 @@ pub struct WindowAggPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct SetOpPath<'mcx> {
     pub path: Path<'mcx>,
     pub leftpath: Option<PathId>,
@@ -993,6 +1026,7 @@ pub struct SetOpPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct RecursiveUnionPath<'mcx> {
     pub path: Path<'mcx>,
     pub leftpath: Option<PathId>,
@@ -1003,6 +1037,7 @@ pub struct RecursiveUnionPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct LockRowsPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -1011,6 +1046,7 @@ pub struct LockRowsPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct ModifyTablePath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -1019,18 +1055,25 @@ pub struct ModifyTablePath<'mcx> {
     pub nominalRelation: Index,
     pub rootRelation: Index,
     pub partColsUpdated: bool,
+    pub onconflict: Option<NodeId>,
+    pub epqParam: i32,
+    /// Out of line: here they would make every path of a query twice as large.
+    pub lists: PgBox<'mcx, ModifyTableLists<'mcx>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModifyTableLists<'mcx> {
     pub resultRelations: PgVec<'mcx, i32>,
     pub updateColnosLists: PgVec<'mcx, PgVec<'mcx, AttrNumber>>,
     pub withCheckOptionLists: PgVec<'mcx, PgVec<'mcx, NodeId>>,
     pub returningLists: PgVec<'mcx, PgVec<'mcx, NodeId>>,
     pub rowMarks: PgVec<'mcx, PlanRowMarkId>,
-    pub onconflict: Option<NodeId>,
-    pub epqParam: i32,
     pub mergeActionLists: PgVec<'mcx, PgVec<'mcx, NodeId>>,
     pub mergeJoinConditions: PgVec<'mcx, Option<NodeId>>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct LimitPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -1039,8 +1082,11 @@ pub struct LimitPath<'mcx> {
     pub limitOption: LimitOption,
 }
 
+// The planner reads a path's base part far more often than its kind: with every kind laid out in C's order its place is
+// the same in all of them (`base`), and no kind is asked.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
+#[repr(u32)]
 pub enum PathNode<'mcx> {
     Path(Path<'mcx>),
     IndexPath(IndexPath<'mcx>),
@@ -1123,11 +1169,19 @@ macro_rules! path_base {
     };
 }
 
+const _: () = {
+    assert!(core::mem::offset_of!(NestPath<'static>, jpath.path) == 0 && core::mem::offset_of!(IncrementalSortPath<'static>, spath.path) == 0);
+    assert!(core::mem::offset_of!(ModifyTablePath<'static>, path) == 0 && core::mem::offset_of!(AggPath<'static>, path) == 0);
+    assert!(core::mem::size_of::<PathNode<'static>>() <= 272);
+};
+
 impl<'mcx> PathNode<'mcx> {
+    #[inline]
     pub fn base(&self) -> &Path<'mcx> {
         path_base!(self, &)
     }
 
+    #[inline]
     pub fn base_mut(&mut self) -> &mut Path<'mcx> {
         path_base!(self, &mut)
     }
@@ -3005,7 +3059,8 @@ mcx::forget_safe_struct!(
     SetOpPath<'_> { path, leftpath, rightpath, cmd, strategy, groupList, numGroups },
     RecursiveUnionPath<'_> { path, leftpath, rightpath, distinctList, wtParam, numGroups },
     LockRowsPath<'_> { path, subpath, rowMarks, epqParam },
-    ModifyTablePath<'_> { path, subpath, operation, canSetTag, nominalRelation, rootRelation, partColsUpdated, resultRelations, updateColnosLists, withCheckOptionLists, returningLists, rowMarks, onconflict, epqParam, mergeActionLists, mergeJoinConditions },
+    ModifyTablePath<'_> { path, subpath, operation, canSetTag, nominalRelation, rootRelation, partColsUpdated, onconflict, epqParam, lists },
+    ModifyTableLists<'_> { resultRelations, updateColnosLists, withCheckOptionLists, returningLists, rowMarks, mergeActionLists, mergeJoinConditions },
     LimitPath<'_> { path, subpath, limitOffset, limitCount, limitOption },
     RestrictInfo<'_> { clause, is_pushed_down, can_join, pseudoconstant, has_clone, is_clone, leakproof, has_volatile, security_level, num_base_rels, clause_relids, required_relids, incompatible_relids, outer_relids, left_relids, right_relids, orclause, rinfo_serial, parent_ec, eval_cost, norm_selec, outer_selec, mergeopfamilies, left_ec, right_ec, left_em, right_em, scansel_cache, outer_is_left, hashjoinoperator, left_bucketsize, right_bucketsize, left_mcvfreq, right_mcvfreq, left_hasheqoperator, right_hasheqoperator },
     EquivalenceClass<'_> { ec_opfamilies, ec_collation, ec_childmembers_size, ec_members, ec_childmembers, ec_sources, ec_derives_list, ec_derives_hash, ec_relids, ec_has_const, ec_has_volatile, ec_broken, ec_sortref, ec_min_security, ec_max_security, ec_merged },

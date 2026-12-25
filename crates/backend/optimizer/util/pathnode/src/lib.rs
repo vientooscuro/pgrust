@@ -336,6 +336,15 @@ pub fn create_modifytable_path<'mcx>(
             run.root.pathtarget_mut(t).width = sub_width;
         }
     }
+    let lists = types_pathnodes::ModifyTableLists {
+        resultRelations: result_relations,
+        updateColnosLists: update_colnos_lists,
+        withCheckOptionLists: with_check_option_lists,
+        returningLists: returning_lists,
+        rowMarks: row_marks,
+        mergeActionLists: merge_action_lists,
+        mergeJoinConditions: merge_join_conditions,
+    };
     PathNode::ModifyTablePath(types_pathnodes::ModifyTablePath {
         path,
         subpath: Some(subpath_id),
@@ -344,15 +353,9 @@ pub fn create_modifytable_path<'mcx>(
         nominalRelation: result_relation,
         rootRelation: root_relation,
         partColsUpdated: part_cols_updated,
-        resultRelations: result_relations,
-        updateColnosLists: update_colnos_lists,
-        withCheckOptionLists: with_check_option_lists,
-        returningLists: returning_lists,
-        rowMarks: row_marks,
         onconflict,
         epqParam: epq_param,
-        mergeActionLists: merge_action_lists,
-        mergeJoinConditions: merge_join_conditions,
+        lists: mcx::PgBox::new_in(lists, run.mcx),
     })
 }
 
