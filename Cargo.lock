@@ -11128,6 +11128,7 @@ dependencies = [
  "datum",
  "dfmgr",
  "elog",
+ "guc_seams",
  "guc_tables",
  "init_small",
  "injection_point",
