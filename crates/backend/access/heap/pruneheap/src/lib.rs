@@ -16,7 +16,7 @@ use ::types_core::{
 use ::types_error::PgResult;
 use ::types_rel::{RelationData, RELKIND_TOASTVALUE};
 use ::types_snapshot::HTSV_Result;
-use ::types_storage::bufpage::{ItemIdData, MaxHeapTuplesPerPage, PageMut, PageRef};
+use ::types_storage::bufpage::{ItemIdData, MaxHeapTuplesPerPage, PageMut, PageRef, PRUNE_ALL_LIVE};
 use ::types_storage::lock::RowShareLock;
 use ::types_tuple::{
     FirstOffsetNumber, HeapTupleData, HeapTupleHeaderData, ItemPointerData,
@@ -143,8 +143,8 @@ struct PruneState<'a> {
 /// `heap_page_prune_opt`: opportunistic prune; caller holds a pin and no lock. `query`: the read is
 /// a query's own, not a catalog lookup's or an index build's. When its transaction has no lock on the table that a
 /// writer or a row locker takes, a page found all visible is marked so: PG19 asks the plan, which no scan here carries,
-/// and one about to be changed again is not worth the record. A page of live rows left unmarked keeps a hint
-/// (`unmarked_hint`), where PG19 drops it and leaves the page to vacuum.
+/// and one about to be changed again is not worth the record. A page of live rows left unmarked keeps a hint,
+/// where PG19 drops it and leaves the page to vacuum.
 pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer, query: bool) -> PgResult<()> {
     if transam_xlog_seams::recovery_in_progress::call() {
         return Ok(());
@@ -156,9 +156,13 @@ pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer, query: bool) 
     if !TransactionIdIsValid(prune_xid) {
         return Ok(());
     }
+    let only_mark = prune_xid == PRUNE_ALL_LIVE;
+    if only_mark && !query {
+        return Ok(());
+    }
 
     let vistest = procarray_seams::global_vis_test_for::call(rel);
-    if !procarray_seams::global_vis_test_is_removable_xid::call(vistest, prune_xid)? {
+    if !only_mark && !procarray_seams::global_vis_test_is_removable_xid::call(vistest, prune_xid)? {
         return Ok(());
     }
 
@@ -170,6 +174,9 @@ pub fn heap_page_prune_opt(rel: &RelationData<'_>, buffer: Buffer, query: bool) 
         // the map's page is pinned before the heap page's lock is asked for: it may have to be read
         let mut vmbuf = VmBuffer::default();
         let mark = query && !lmgr::CheckRelationLockedByMe(rel, RowShareLock, true);
+        if only_mark && (!mark || mark_needs_image(rel, buffer)) {
+            return Ok(());
+        }
         if mark {
             visibilitymap::visibilitymap_pin(rel, bufmgr_seams::buffer_get_block_number::call(buffer), &mut vmbuf)?;
         }
@@ -431,22 +438,26 @@ pub fn heap_page_prune_and_freeze(
 
     let do_prune = prstate.nredirected > 0 || prstate.ndead > 0 || prstate.nunused > 0;
     // PG19 heap_page_will_set_vm. `visibility_cutoff_xid` is the newest live row's: a snapshot may still not see it.
-    let set_vm = match vmbuf {
-        Some(_) if prstate.all_visible && prstate.lpdead_items == 0 => {
-            let newest = prstate.visibility_cutoff_xid;
-            (!TransactionIdIsNormal(newest) || procarray_seams::global_vis_test_is_removable_xid::call(vistest, newest)?)
-                // a record of the map alone must not bring a full image of the heap page with it
-                && (do_prune
-                    || !relation_needs_wal(relation)
-                    || !xlog_hint_bit_is_needed()
-                    || !(bufmgr_seams::buffer_is_dirty::call(buffer) && xloginsert_seams::xlog_check_buffer_needs_backup::call(buffer)))
-        }
-        _ => false,
-    };
+    let newest = prstate.visibility_cutoff_xid;
+    let markable = vmbuf.is_some()
+        && prstate.all_visible
+        && prstate.lpdead_items == 0
+        && (!TransactionIdIsNormal(newest) || procarray_seams::global_vis_test_is_removable_xid::call(vistest, newest)?);
+    let set_vm = markable && (do_prune || !mark_needs_image(relation, buffer));
+    // Every row is live and the page is not marked: a later read may. One that tried and found the newest inserter still
+    // running to some snapshot, or its commit not flushed, waits for that xid (vacuum's too); else only a read that marks
+    // has work here, and the page is not written again for it. No read marks a catalog or a TOAST table.
     let left_unmarked = if freeze { !prstate.all_visible } else { !set_vm && reason == PruneReason::PruneOnAccess };
-    if left_unmarked && prstate.all_live && prstate.lpdead_items == 0 && !page.is_all_visible() {
+    if left_unmarked
+        && prstate.all_live
+        && prstate.lpdead_items == 0
+        && !page.is_all_visible()
+        && relation.rd_rel.relkind != RELKIND_TOASTVALUE
+        && !catalog_seams::is_catalog_relation::call(relation)
+    {
         debug_assert!(!TransactionIdIsValid(prstate.new_prune_xid));
-        prstate.new_prune_xid = unmarked_hint(relation, prstate.newest_live_xid, freeze || vmbuf.is_some())?;
+        let waits = freeze || (vmbuf.is_some() && !markable);
+        prstate.new_prune_xid = if waits { prstate.newest_live_xid } else { PRUNE_ALL_LIVE };
     }
     let do_hint = page.prune_xid() != prstate.new_prune_xid || page.is_full();
 
@@ -531,20 +542,13 @@ pub fn heap_page_prune_and_freeze(
     Ok(())
 }
 
-/// The hint of a page whose rows are all live but which was not marked, so that a later read comes back to it. `tried`:
-/// marking was asked for, and waits for the newest inserter to be behind every snapshot. A visit that may not mark
-/// leaves the newest xid assigned instead: the next look waits until the transactions of now are over, or a statement
-/// that visits the page again and again would prune it each time. Catalogs and TOAST tables, whose readers never mark,
-/// keep none.
-fn unmarked_hint(rel: &RelationData<'_>, newest_live: TransactionId, tried: bool) -> PgResult<TransactionId> {
-    if rel.rd_rel.relkind == RELKIND_TOASTVALUE || catalog_seams::is_catalog_relation::call(rel) {
-        return Ok(InvalidTransactionId);
-    }
-    if tried {
-        return Ok(newest_live);
-    }
-    let newest_assigned = varsup_seams::read_next_transaction_id::call()?.wrapping_sub(1);
-    Ok(if TransactionIdIsNormal(newest_assigned) { newest_assigned } else { newest_live })
+/// Whether marking the page, nothing else of it changing, would bring a full image of it into the WAL: PG19 does not mark
+/// then. Asked before the page is locked too, where a stale answer only puts the mark off.
+fn mark_needs_image(rel: &RelationData<'_>, buffer: Buffer) -> bool {
+    relation_needs_wal(rel)
+        && xlog_hint_bit_is_needed()
+        && bufmgr_seams::buffer_is_dirty::call(buffer)
+        && xloginsert_seams::xlog_check_buffer_needs_backup::call(buffer)
 }
 
 // XLogHintBitIsNeeded() (xlog.h); uninstalled slots read as boot defaults.

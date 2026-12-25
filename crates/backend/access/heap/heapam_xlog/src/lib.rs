@@ -307,14 +307,6 @@ fn heap_xlog_vm_clear(
     res
 }
 
-fn page_set_prunable(pm: &mut PageMut<'_>, xid: TransactionId) {
-    debug_assert!(xid != 0);
-    let old = pm.as_ref().prune_xid();
-    if old == 0 || types_core::xact::TransactionIdPrecedes(xid, old) {
-        pm.set_prune_xid(xid);
-    }
-}
-
 fn xmin_frozen(infomask: u16) -> bool {
     infomask & HEAP_XMIN_FROZEN == HEAP_XMIN_FROZEN
 }
@@ -322,7 +314,7 @@ fn xmin_frozen(infomask: u16) -> bool {
 // heap_insert's hint (heapam dml.rs, `set_insert_prunable`), replayed.
 fn page_set_inserted(pm: &mut PageMut<'_>, xid: TransactionId, frozen: bool) {
     if !frozen && types_core::xact::TransactionIdIsNormal(xid) {
-        page_set_prunable(pm, xid);
+        pm.set_prunable(xid);
     }
 }
 
@@ -381,7 +373,7 @@ fn heap_xlog_delete(record: &mut XLogReaderState) -> PgResult<()> {
         }
         htup.set_cmax(FirstCommandId, false);
 
-        page_set_prunable(&mut pm, record_xid(record));
+        pm.set_prunable(record_xid(record));
 
         if flags & XLH_DELETE_ALL_VISIBLE_CLEARED != 0 {
             pm.clear_all_visible();
@@ -866,7 +858,7 @@ fn heap_xlog_update(record: &mut XLogReaderState, hot_update: bool) -> PgResult<
         htup.set_cmax(FirstCommandId, false);
         htup.t_ctid = newtid;
 
-        page_set_prunable(&mut pm, record_xid(record));
+        pm.set_prunable(record_xid(record));
 
         if old_cleared {
             pm.clear_all_visible();

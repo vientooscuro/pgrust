@@ -672,6 +672,7 @@ fn heap_redo_rebuilds_pages_byte_exact() {
         assert_eq!(tup.t_self, ItemPointerData::new(0, v as u16));
     }
     assert_eq!(xact::GetTopTransactionIdIfAny(), XID);
+    assert_eq!(page_mut(0).as_ref().prune_xid(), XID, "an insert hints its xid");
 
     // HOT update (0,2) -> (0,5): 1540 <= 2008 free keeps it same-page.
     let mut tmfd = TM_FailureData::default();
@@ -716,6 +717,7 @@ fn heap_redo_rebuilds_pages_byte_exact() {
     .unwrap();
     assert_eq!(r, TM_Result::TM_Ok);
     assert_eq!(newtup.t_self, ItemPointerData::new(1, 1));
+    assert_eq!(page_mut(1).as_ref().prune_xid(), XID, "the new version's page is hinted");
     assert!(!tuple_hdr(0, 1).is_hot_updated());
 
     let r = heap_delete(&rel, &ItemPointerData::new(0, 3), 3, None, true, &mut tmfd, false)
@@ -915,6 +917,7 @@ fn heap_redo_rebuilds_pages_byte_exact() {
 
     let mut heap_seen = [0u32; 8];
     let mut heap2_seen = [0u32; 8];
+    let mut hinted = 0;
     while reader.v.EndRecPtr < last_lsn {
         reader.XLogReadRecord(&mut routine).unwrap().unwrap();
         let rmid = reader.XLogRecGetRmid();
@@ -932,8 +935,18 @@ fn heap_redo_rebuilds_pages_byte_exact() {
             assert_eq!(reader.XLogRecGetBlockData(0).unwrap().len(), 11);
         }
         (rmgr::GetRmgr(rmid).unwrap().rm_redo)(&mut reader.v).unwrap();
+        // the record that puts a page's first rows there hints it by itself: no delete's or update's hint is there yet
+        let first_rows = reader.XLogRecGetInfo() & XLOG_HEAP_INIT_PAGE != 0
+            && ((rmid == RM_HEAP_ID && (op == (XLOG_HEAP_INSERT >> 4) as usize || op == (XLOG_HEAP_UPDATE >> 4) as usize))
+                || (rmid == RM_HEAP2_ID && op == (XLOG_HEAP2_MULTI_INSERT >> 4) as usize));
+        if first_rows {
+            let (_, _, blk, _) = reader.XLogRecGetBlockTagExtended(0).unwrap();
+            assert_eq!(page_mut(blk as usize).as_ref().prune_xid(), XID, "block {blk}'s hint after its first rows' redo");
+            hinted += 1;
+        }
     }
     assert_eq!(reader.v.EndRecPtr, last_lsn);
+    assert_eq!(hinted, 3, "an insert, an update and a multi-insert each begin a page");
 
     assert_eq!(heap_seen[(XLOG_HEAP_INSERT >> 4) as usize], 6, "INSERT x6");
     assert_eq!(heap_seen[(XLOG_HEAP_HOT_UPDATE >> 4) as usize], 1, "HOT_UPDATE");

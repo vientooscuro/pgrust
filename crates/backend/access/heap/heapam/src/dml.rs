@@ -214,22 +214,13 @@ fn vm_page_set_lsn(vmb: &visibilitymap::VmBuffer, lsn: ::types_core::XLogRecPtr)
     vp.set_lsn(lsn);
 }
 
-// PageSetPrunable(page, xid).
-fn page_set_prunable(page: &mut PageMut<'_>, xid: TransactionId) {
-    debug_assert!(TransactionIdIsValid(xid));
-    let old = page.as_ref().prune_xid();
-    if !TransactionIdIsValid(old) || ::types_core::xact::TransactionIdPrecedes(xid, old) {
-        page.set_prune_xid(xid);
-    }
-}
-
 /// PG19's hint on an insert: a full page is looked at by its next reader, who marks it all visible or, the inserter
 /// having failed, takes its rows away. Not for frozen rows nor in bootstrap mode. The page is pinned and locked exclusively.
 fn set_insert_prunable(pin: &BufferPin, xid: TransactionId, options: i32) {
     if TransactionIdIsNormal(xid) && options & crate::hio::HEAP_INSERT_FROZEN == 0 {
         // SAFETY: the caller's pin and exclusive content lock.
         let mut pm = unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
-        page_set_prunable(&mut pm, xid);
+        pm.set_prunable(xid);
     }
 }
 
@@ -1847,7 +1838,7 @@ fn heap_delete_internal(
             // SAFETY: pin + exclusive lock held.
             let mut pm =
                 unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
-            page_set_prunable(&mut pm, xid);
+            pm.set_prunable(xid);
             if clear_all_visible {
                 // It's possible the VM bits were already clear.
                 if visibilitymap::visibilitymap_clear_locked(
@@ -2636,7 +2627,7 @@ fn heap_abort_speculative_internal(relation: &RelationData<'_>, tid: &ItemPointe
             // SAFETY: pin + exclusive lock held.
             let mut pm =
                 unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
-            page_set_prunable(&mut pm, prune_xid);
+            pm.set_prunable(prune_xid);
         }
 
         let self_tid = tp.t_self;
@@ -3498,13 +3489,13 @@ fn heap_update_internal(
             // SAFETY: pin + exclusive lock held.
             let mut pm =
                 unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(pin.buffer())) };
-            page_set_prunable(&mut pm, xid);
+            pm.set_prunable(xid);
         }
         if let Some(np) = newpin.as_ref() {
             // SAFETY: pin + exclusive lock held.
             let mut pm =
                 unsafe { PageMut::from_raw(bufmgr_seams::buffer_get_page::call(np.buffer())) };
-            page_set_prunable(&mut pm, xid);
+            pm.set_prunable(xid);
         }
 
         if use_hot_update {

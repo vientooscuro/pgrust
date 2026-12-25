@@ -16,7 +16,7 @@ use types_error::{PgError, PgResult, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE};
 use types_rel::{Relation, RelationData, RELKIND_MATVIEW, RELKIND_RELATION, RELKIND_SEQUENCE, RELKIND_TOASTVALUE};
 use types_snapshot::{SnapshotData, XidVisMemo};
 use types_storage::buf::{BufferAccessStrategy, BufferAccessStrategyType};
-use types_storage::bufpage::{MaxHeapTuplesPerPage, PageRef};
+use types_storage::bufpage::{MaxHeapTuplesPerPage, PageRef, PRUNE_ALL_LIVE};
 use types_storage::{ReadBufferMode, RelFileLocator};
 use types_tuple::tupdesc::CompactAttribute;
 use types_tuple::{HeapTupleData, ItemPointerData, HEAP_HASNULL};
@@ -284,7 +284,7 @@ fn prune_pages(step: &mut cancelpoll::Step, rel: &RelationData<'_>, locator: Rel
         if step.tick().is_err() {
             return Ok(false);
         }
-        if !procarray_seams::global_vis_test_is_removable_xid::call(vistest, p.xid)? || !read_recent_buffer::call(locator, ForkNumber::MAIN_FORKNUM, p.blk, p.buf)? {
+        if p.xid != PRUNE_ALL_LIVE && !procarray_seams::global_vis_test_is_removable_xid::call(vistest, p.xid)? || !read_recent_buffer::call(locator, ForkNumber::MAIN_FORKNUM, p.blk, p.buf)? {
             continue;
         }
         let pruned = pruneheap_seams::heap_page_prune_opt::call(rel, p.buf, true);

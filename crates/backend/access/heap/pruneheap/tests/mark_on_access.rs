@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, Once};
 
 use types_core::{Buffer, ForkNumber, BLCKSZ, INVALID_PROC_NUMBER};
 use types_rel::{RelationData, RELKIND_RELATION, RELKIND_TOASTVALUE};
-use types_storage::bufpage::{ItemIdData, PageMut, PageRef, LP_DEAD, PAI_IS_HEAP};
+use types_storage::bufpage::{ItemIdData, PageMut, PageRef, LP_DEAD, PAI_IS_HEAP, PRUNE_ALL_LIVE};
 use types_tuple::{HEAP_XMAX_INVALID, HEAP_XMAX_KEYSHR_LOCK, HEAP_XMAX_LOCK_ONLY, HEAP_XMIN_COMMITTED, HEAP_XMIN_FROZEN, HEAP_XMIN_INVALID};
 use visibilitymap::{visibilitymap_get_status, VmBuffer, VISIBILITYMAP_ALL_VISIBLE};
 
@@ -34,6 +34,7 @@ static CATALOG: AtomicBool = AtomicBool::new(false);
 static FSM_RECORDS: AtomicU32 = AtomicU32::new(0);
 static PINS: AtomicU32 = AtomicU32::new(0);
 static CLEANUPS: AtomicU32 = AtomicU32::new(0);
+static HINT_WRITES: AtomicU32 = AtomicU32::new(0);
 /// The snapshot conflict horizons of the map's records.
 static MARKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -63,7 +64,10 @@ fn install() {
         Ok(true)
     });
     bufmgr_seams::mark_buffer_dirty::set(|_| Ok(()));
-    bufmgr_seams::mark_buffer_dirty_hint::set(|_, _| Ok(()));
+    bufmgr_seams::mark_buffer_dirty_hint::set(|_, _| {
+        HINT_WRITES.fetch_add(1, SeqCst);
+        Ok(())
+    });
     bufmgr_seams::buffer_is_permanent::set(|_| true);
     bufmgr_seams::buffer_is_dirty::set(|_| DIRTY.load(SeqCst));
     bufmgr_seams::buffer_get_lsn_atomic::set(|_| 0);
@@ -88,7 +92,6 @@ fn install() {
     transam_seams::transaction_id_get_commit_lsn::set(|_| Ok(50));
     lock_seams::lock_held_by_me::set(|_, _, _| LOCKED.load(SeqCst));
     catalog_seams::is_catalog_relation::set(|_| CATALOG.load(SeqCst));
-    varsup_seams::read_next_transaction_id::set(|| Ok(NEXT));
     freespace_seams::record_page_with_free_space::set(|_, _, _| {
         FSM_RECORDS.fetch_add(1, SeqCst);
         Ok(())
@@ -352,33 +355,55 @@ fn a_dirty_page_that_needs_an_image_waits_under_checksums() {
         flag.store(true, SeqCst);
     }
     s.visit(true);
-    assert_eq!(s.state(), (false, false, NEW));
-    DIRTY.store(false, SeqCst);
+    assert_eq!(s.state(), (false, false, PRUNE_ALL_LIVE));
+    let looks = CLEANUPS.load(SeqCst);
     s.refill();
+    s.visit(true);
+    assert_eq!(CLEANUPS.load(SeqCst), looks, "the page is not walked while it waits");
+    DIRTY.store(false, SeqCst);
     s.visit(true);
     assert_eq!(s.state(), (true, true, 0));
 }
 
-/// The table's writer, or an internal read, marks nothing: the page keeps a hint later than every row's xid, so that the
-/// next look waits for the transactions of now, and a query marks it then.
+/// The table's writer, or an internal read, marks nothing: it looks at the page once, however often it comes back and
+/// however far the horizon goes, and leaves it to a query.
 #[test]
-fn a_visit_that_may_not_mark_keeps_the_hint() {
+fn a_visit_that_may_not_mark_leaves_the_page_to_one_that_may() {
     for (query, locked) in [(true, true), (false, false)] {
-        let s = stand(&[(OLD, 0, LIVE), (NEW, 0, LIVE)]);
+        let s = stand(&[(OLD, 0, LIVE | HEAP_XMIN_COMMITTED), (NEW, 0, LIVE | HEAP_XMIN_COMMITTED)]);
         LOCKED.store(locked, SeqCst);
-        HORIZON.store(NEXT - 1, SeqCst);
+        HORIZON.store(NEW + 1, SeqCst);
         s.visit(query);
-        assert_eq!(s.state(), (false, false, NEXT - 1));
-        let looks = CLEANUPS.load(SeqCst);
-        s.refill();
-        s.visit(query);
-        assert_eq!(CLEANUPS.load(SeqCst), looks, "not pruned again while the horizon stands");
+        assert_eq!(s.state(), (false, false, PRUNE_ALL_LIVE));
+        let (looks, writes) = (CLEANUPS.load(SeqCst), HINT_WRITES.load(SeqCst));
+        for horizon in [NEW + 1, NEXT, NEXT + 50] {
+            HORIZON.store(horizon, SeqCst);
+            s.refill();
+            s.visit(query);
+        }
+        assert_eq!((CLEANUPS.load(SeqCst), HINT_WRITES.load(SeqCst)), (looks, writes), "neither walked nor written again");
         LOCKED.store(false, SeqCst);
-        HORIZON.store(NEXT, SeqCst);
         s.visit(true);
         assert_eq!(s.state(), (true, true, 0));
         assert_eq!(s.marks(), [NEW]);
     }
+}
+
+/// A later writer's hint takes the place of the reserved one: its dead rows are pruned as on any page.
+#[test]
+fn a_writers_hint_replaces_the_reserved_one() {
+    let s = stand(&[(OLD, 0, LIVE), (OLD, NEW, 0)]);
+    // SAFETY: the stand's own page.
+    let mut page = unsafe { PageMut::from_raw(page_of(HEAP)) };
+    page.set_prune_xid(PRUNE_ALL_LIVE);
+    page.set_prunable(NEW);
+    assert_eq!(page.as_ref().prune_xid(), NEW);
+    page.set_prunable(RUNNING);
+    assert_eq!(page.as_ref().prune_xid(), NEW, "the oldest stays");
+    page.set_prunable(OLD);
+    assert_eq!(page.as_ref().prune_xid(), OLD);
+    s.visit(false);
+    assert_eq!(s.page().item_id(2).lp_flags(), LP_DEAD);
 }
 
 #[test]

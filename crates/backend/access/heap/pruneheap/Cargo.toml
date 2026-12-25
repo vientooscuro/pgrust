@@ -33,7 +33,6 @@ rmgr = { path = "../../transam/rmgr" }
 multixact_seams = { path = "../../transam/multixact_seams" }
 freespace_seams = { path = "../../../storage/freespace/freespace_seams" }
 catalog_seams = { path = "../../../catalog/catalog_seams" }
-varsup_seams = { path = "../../transam/varsup_seams" }
 
 [dev-dependencies]
 mcx = { path = "../../../../_support/mcx" }

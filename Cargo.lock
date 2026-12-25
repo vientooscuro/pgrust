@@ -17413,7 +17413,6 @@ dependencies = [
  "types_storage",
  "types_tuple",
  "varsup",
- "varsup_seams",
  "visibilitymap",
  "waitevent_seams",
  "xact",
