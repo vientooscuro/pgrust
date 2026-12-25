@@ -9,7 +9,7 @@ use gravity_abi::ctx::{cancel_pending, POLL_BATCH};
 use gravity_abi::status::CANCELLED;
 use crate::table::emit::{Road, Work};
 
-use super::super::polled::{Poll, Stopped};
+use super::super::polled::{sort_by, Poll, Stopped, SORT_RUN};
 use super::super::rowsort::{order_failed, polled_scratch, sort_by_order_polled, var_alloc, var_cmp_as, want_begin, Order, RAISED, SortSpec, VarShape, BIG, CMP_ERR, KFLAG_BPCHAR, KFLAG_EQTIE, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, KFLAG_TOTAL, KFLAG_USER, KFLAG_WORDEXACT, ROWCMP_KEYS, SEALED, SMALL_SORT_ROWS, SMALL_SORT_ROW_BYTES, SORTRUN_BIG, SORT_MODE_MEM, SORT_MODE_MERGE, SORT_TBL_HDR, SPOOL_EMPTY, SPOOL_SPILLED_WHAT, STASH, VAR_TBL, VAR_WIDTH, WANT, WANT_GEN, WORD_WIDTH};
 
 /// The run row comparator of a table: the key words, then a fixed image's bytes or a variable image's tail (the equal-short-key shortcut, the bytes under a bytes-ordered collation, `varstr_cmp` through the collation once per tie).
@@ -705,6 +705,29 @@ impl Head {
         if self.p.is_null() { &[] } else { core::slice::from_raw_parts(self.p, (self.nf & Self::LEN) as usize) }
     }
 }
+/// The words of scratch `sort_span` takes for `n` rows.
+pub fn span_scratch(n: usize) -> usize {
+    if n > SORT_RUN { n } else { 0 }
+}
+
+/// An incremental sort's closed group (lowerv4 ops/sort/raw.rs `span`): `idx` (rows in arrival order, `row` their address)
+/// in `cmp`'s order, rows tied under an image compare as they came. `rc`: `cmp`'s table compare; where its comparator may
+/// reach user code, PostgreSQL's qsort ended by the first raise (std's sort panics on the order a raise leaves). A group
+/// past `SORT_RUN` polls the statement; true: it stopped, `idx` in no order.
+/// # Safety
+/// `ctx` is null or bound; `row` gives live run rows; `scratch` holds `span_scratch(idx.len())` words.
+pub unsafe fn sort_span(ctx: *mut Ctx, rc: Option<&RowCmp>, idx: &mut [u32], scratch: &mut [u32], row: impl Fn(u32) -> *const u8, cmp: &dyn Fn(*const u8, *const u8) -> Ordering) -> bool {
+    let order = rc.map_or(Order::Images, RowCmp::order);
+    let tied = |a: &u32, b: &u32| cmp(row(*a), row(*b)).then(a.cmp(b));
+    let pending = || !ctx.is_null() && cancel_pending(ctx);
+    match order {
+        Order::Images if idx.len() <= SORT_RUN => idx.sort_unstable_by(tied),
+        Order::Images => return sort_by(&mut Poll::new(&pending), idx, scratch, tied).is_err(),
+        _ => return sort_by_order_polled(&mut Poll::new(&pending), idx, &mut [], order, &|a, b| cmp(row(a), row(b))).is_err(),
+    }
+    false
+}
+
 impl RowCmp {
     pub(crate) const fn fixed(nkey: usize, spec: SortSpec) -> RowCmp {
         RowCmp { nkey, spec, coll: [0; ROWCMP_KEYS], bpchar: 0, ext: [0; ROWCMP_KEYS - 4], hosted: 0, eqtie: 0, wexact: 0, user: 0, exact: false, lenient: false, procs: 0, far: 0 }
