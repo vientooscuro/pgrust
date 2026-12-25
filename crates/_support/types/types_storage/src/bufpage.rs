@@ -179,8 +179,9 @@ pub const MovedPartitionsBlockNumber: BlockNumber = InvalidBlockNumber;
 
 pub const PD_HAS_FREE_LINES: uint16 = 0x0001;
 /// `pd_prune_xid` of a heap page whose rows were all live and which the read that found so may not mark all visible: nothing
-/// to prune, only a read that marks has work here. FrozenTransactionId, which no page hints otherwise; PostgreSQL would
-/// take it for an old xid, look at the page once and write its own hint.
+/// to prune, only a read that marks has work here. FrozenTransactionId, which no page hints otherwise. PostgreSQL
+/// opening the page takes it for an old xid, or in the upper half of the xid space for a future one it never replaces: then it
+/// prunes the page only at VACUUM.
 pub const PRUNE_ALL_LIVE: uint32 = 2;
 
 pub const PD_PAGE_FULL: uint16 = 0x0002;
