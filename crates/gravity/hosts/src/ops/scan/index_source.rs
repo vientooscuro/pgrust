@@ -1170,9 +1170,7 @@ impl IndexSource {
                 }
             }
             self.pending_miss = None;
-            // D2947: a row of the reorder queue (AmWalk::next: a lossy KNN distance) carries the invalid TID PostgreSQL's
-            // ExecForceStoreHeapTuple leaves it, its ctid (4294967295,0) as there
-            self.pos = crate::ops::shared::rel::pos_of_any(self.recipe.heap, &slot.base().tts_tid);
+            self.pos = crate::ops::shared::rel::pos_of(self.recipe.heap, &slot.base().tts_tid);
             if stamp.is_some() {
                 // An immediate unique equality has at most one visible heap tuple.
                 self.repeat.stamp = stamp;
