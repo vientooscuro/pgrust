@@ -1371,7 +1371,7 @@ oid	name	class	tier	family	status	reason	ported
 2296	anyarray_in	view->img	B	byref_ref	shim	shims/byref_ref.rs::anyarray_in	ported
 2297	anyarray_out	img->view	C	-	fmgr	context: FmgrInfo state across calls (let over flinfo)	ported
 2298	void_in	view->byval	C	-	fmgr	context: a void result (the call is its side effect; the fmgr wrapper returns the zero datum)	ported
-2299	void_out	byval->view	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
+2299	void_out	byval->view	C	-	fmgr	context: a void argument (the by-value zero datum)	ported
 2300	trigger_in	view->x	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 2301	trigger_out	x->view	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 2302	language_handler_in	view->x	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
@@ -1432,7 +1432,7 @@ oid	name	class	tier	family	status	reason	ported
 2394	has_tablespace_privilege_name	view/view->byval	C	-	fmgr	context: session/transaction state (has_tablespace_privilege)	ported
 2395	has_tablespace_privilege_id	byval/view->byval	C	-	fmgr	context: session/transaction state (has_tablespace_privilege)	ported
 2398	shell_in	view->byval	C	-	fmgr	context: a void result (the call is its side effect; the fmgr wrapper returns the zero datum)	ported
-2399	shell_out	byval->view	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
+2399	shell_out	byval->view	C	-	fmgr	context: a void argument (the by-value zero datum)	ported
 2400	array_recv	x/byval/byval->img	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 2401	array_send	img->view	C	-	fmgr	context: FmgrInfo state across calls (let over flinfo)	ported
 2402	record_recv	x/byval/byval->img	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
@@ -1905,7 +1905,7 @@ oid	name	class	tier	family	status	reason	ported
 3116	fdw_handler_in	view->x	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 3117	fdw_handler_out	x->view	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 3120	void_recv	x->byval	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
-3121	void_send	byval->view	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
+3121	void_send	byval->view	C	-	fmgr	context: a void argument (the by-value zero datum)	ported
 3129	btint2sortsupport	x->byval	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 3130	btint4sortsupport	x->byval	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
 3131	btint8sortsupport	x->byval	C	-	fmgr	handler/internal: support function, AM handler or trigger	ported
