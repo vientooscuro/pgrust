@@ -9,7 +9,10 @@
 # made instead could leave the row as the other session had it. In that one, a
 # nested loop from the union to the target's index (nl), PostgreSQL itself finds
 # the row only when the union's first row is its match: 1 is written, 2 is not.
-# shape gives the plan's nodes.
+# shape gives the plan's nodes. The union is also a semi join's inner (semi), an
+# aggregate's input (agg), one of two joined sources (beside), and gives a key
+# from two members, their rows alike (twice). The semi join has hash plans only:
+# its merge plan is refused here and the hash one made instead.
 
 setup
 {
@@ -81,6 +84,16 @@ step x_mixed   { SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELE
 step x_part    { SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_p WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'$q$); }
 step x_inh     { SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 50, v FROM uer_a WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'$q$); }
 step x_pk      { SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y WHERE y.k = t.id AND t.st = 'new'$q$); }
+step semi      { UPDATE uer_t t SET w = 'semi' WHERE t.k IN (SELECT k + 0 FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0 FROM uer_b WHERE v > 0) AND t.st = 'new'; }
+step dsemi     { DELETE FROM uer_t t WHERE t.k IN (SELECT k + 0 FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0 FROM uer_b WHERE v > 0) AND t.st = 'new'; }
+step agg       { UPDATE uer_t t SET w = y.v::text FROM (SELECT k, sum(v) AS v FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) u GROUP BY k) y WHERE y.k = t.k AND t.st = 'new'; }
+step beside    { UPDATE uer_t t SET w = y.v || ' ' || c.v FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y JOIN uer_i c ON c.k = y.k WHERE y.k = t.k AND t.st = 'new'; }
+step twice     { UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_p WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; }
+step dtwice    { DELETE FROM uer_t t USING (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_p WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'; }
+step x_semi    { SELECT uer_shape($q$UPDATE uer_t t SET w = 'semi' WHERE t.k IN (SELECT k + 0 FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0 FROM uer_b WHERE v > 0) AND t.st = 'new'$q$); }
+step x_agg     { SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k, sum(v) AS v FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) u GROUP BY k) y WHERE y.k = t.k AND t.st = 'new'$q$); }
+step x_beside  { SELECT uer_shape($q$UPDATE uer_t t SET w = y.v || ' ' || c.v FROM (SELECT k + 0 AS k, v FROM uer_a WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_b WHERE v > 0) y JOIN uer_i c ON c.k = y.k WHERE y.k = t.k AND t.st = 'new'$q$); }
+step x_twice   { SELECT uer_shape($q$UPDATE uer_t t SET w = y.v::text FROM (SELECT k + 0 AS k, v FROM uer_i WHERE v > 0 UNION ALL SELECT k + 0, v FROM uer_p WHERE v > 0) y WHERE y.k = t.k AND t.st = 'new'$q$); }
 step look      { SELECT * FROM uer_t WHERE id < 5 OR id BETWEEN 11 AND 14 ORDER BY id; }
 step c2        { COMMIT; }
 
@@ -147,6 +160,44 @@ permutation b1 touch bm upd_inh c1 look c2
 permutation b1 rekey bm upd_inh c1 look c2
 permutation b1 touch bm mrg_inh c1 look c2
 permutation b1 rekey bm mrg_inh c1 look c2
+permutation bh x_semi x_agg x_beside x_twice c2
+permutation bh semi look c2
+permutation bh dsemi look c2
+permutation bh agg look c2
+permutation bh beside look c2
+permutation bh twice look c2
+permutation bh dtwice look c2
+permutation b1 touch bh semi c1 look c2
+permutation b1 rekey bh semi c1 look c2
+permutation b1 away bh semi c1 look c2
+permutation b1 touch bh dsemi c1 look c2
+permutation b1 rekey bh dsemi c1 look c2
+permutation b1 away bh dsemi c1 look c2
+permutation b1 touch bh agg c1 look c2
+permutation b1 rekey bh agg c1 look c2
+permutation b1 away bh agg c1 look c2
+permutation b1 touch bh beside c1 look c2
+permutation b1 rekey bh beside c1 look c2
+permutation b1 away bh beside c1 look c2
+permutation b1 touch bh twice c1 look c2
+permutation b1 rekey bh twice c1 look c2
+permutation b1 away bh twice c1 look c2
+permutation b1 touch bh dtwice c1 look c2
+permutation b1 rekey bh dtwice c1 look c2
+permutation b1 away bh dtwice c1 look c2
+permutation bm x_agg x_beside x_twice c2
+permutation b1 touch bm agg c1 look c2
+permutation b1 rekey bm agg c1 look c2
+permutation b1 away bm agg c1 look c2
+permutation b1 touch bm beside c1 look c2
+permutation b1 rekey bm beside c1 look c2
+permutation b1 away bm beside c1 look c2
+permutation b1 touch bm twice c1 look c2
+permutation b1 rekey bm twice c1 look c2
+permutation b1 away bm twice c1 look c2
+permutation b1 touch bm dtwice c1 look c2
+permutation b1 rekey bm dtwice c1 look c2
+permutation b1 away bm dtwice c1 look c2
 permutation nl x_pk c2
 permutation b1 first nl pk c1 look c2
 permutation b1 touch nl pk c1 look c2
