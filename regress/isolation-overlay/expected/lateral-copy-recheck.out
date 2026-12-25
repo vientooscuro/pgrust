@@ -922,6 +922,299 @@ id|k|t
 (3 rows)
 
 
+starting permutation: b1 touch b2 gated c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step gated: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE a.k > 0 OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step gated: <... completed>
+id|k|t      |x
+--+-+-------+-
+ 1|1|       |2
+ 2|2|touched|3
+ 3|3|       |4
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 move b2 gated c1 c2
+step b1: BEGIN;
+step move: UPDATE lcr_a SET k = 12 WHERE id = 2;
+step b2: BEGIN;
+step gated: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE a.k > 0 OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step gated: <... completed>
+id| k|t|x
+--+--+-+-
+ 1| 1| |2
+ 2|12| |3
+ 3| 3| |4
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 pair c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step pair: SELECT a.id, a.k, z.k AS zk, y.v FROM lcr_a a JOIN lcr_a z ON z.id = a.id % 3 + 1 JOIN (SELECT k, v FROM lcr_b b WHERE v % 2 = 0 OFFSET 0) y ON y.k = a.id ORDER BY a.id FOR UPDATE OF a, z; <waiting ...>
+step c1: COMMIT;
+step pair: <... completed>
+id|k|zk|  v
+--+-+--+---
+ 1|1| 2|102
+ 2|2| 3|202
+ 3|3| 1|302
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 move b2 pair c1 c2
+step b1: BEGIN;
+step move: UPDATE lcr_a SET k = 12 WHERE id = 2;
+step b2: BEGIN;
+step pair: SELECT a.id, a.k, z.k AS zk, y.v FROM lcr_a a JOIN lcr_a z ON z.id = a.id % 3 + 1 JOIN (SELECT k, v FROM lcr_b b WHERE v % 2 = 0 OFFSET 0) y ON y.k = a.id ORDER BY a.id FOR UPDATE OF a, z; <waiting ...>
+step c1: COMMIT;
+step pair: <... completed>
+id| k|zk|  v
+--+--+--+---
+ 1| 1|12|102
+ 2|12| 3|202
+ 3| 3| 1|302
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 g_some c2
+step b2: BEGIN;
+step g_some: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE a.k > 2 OFFSET 0) y FOR UPDATE OF a;
+id|k|t|x
+--+-+-+-
+ 3|3| |4
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b2 g_none c2
+step b2: BEGIN;
+step g_none: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE a.k > 100 OFFSET 0) y FOR UPDATE OF a;
+id|k|t|x
+--+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 g_null c2
+step b2: BEGIN;
+step g_null: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE NULLIF(a.k, 2) > 0 OFFSET 0) y FOR UPDATE OF a;
+id|k|t|x
+--+-+-+-
+ 1|1| |2
+ 3|3| |4
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 g_call c2
+step b2: BEGIN;
+s2: NOTICE:  call 1
+s2: NOTICE:  call 2
+s2: NOTICE:  call 3
+step g_call: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE lcr_call(a.k) > 1 OFFSET 0) y FOR UPDATE OF a;
+id|k|t|x
+--+-+-+-
+ 2|2| |3
+ 3|3| |4
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 g_raise c2
+step b2: BEGIN;
+step g_raise: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE 10 / (a.k - 3) < 0 OFFSET 0) y FOR UPDATE OF a;
+ERROR:  division by zero
+step c2: COMMIT;
+
+starting permutation: b2 g_low c2
+step b2: BEGIN;
+step g_low: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE a.k < 20 OFFSET 0) y FOR UPDATE OF a;
+id|k|t|x
+--+-+-+-
+ 1|1| |2
+ 2|2| |3
+ 3|3| |4
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b2 g_new c2
+step b2: BEGIN;
+step g_new: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE 10 / (a.k - 50) <= 0 OFFSET 0) y FOR UPDATE OF a;
+id|k|t|x
+--+-+-+-
+ 1|1| |2
+ 2|2| |3
+ 3|3| |4
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 g_some c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step g_some: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE a.k > 2 OFFSET 0) y FOR UPDATE OF a;
+id|k|t|x
+--+-+-+-
+ 3|3| |4
+(1 row)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: b1 far b2 g_some c1 c2
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2: BEGIN;
+step g_some: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE a.k > 2 OFFSET 0) y FOR UPDATE OF a;
+id|k|t|x
+--+-+-+-
+ 3|3| |4
+(1 row)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 g_low c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+step g_low: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE a.k < 20 OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step g_low: <... completed>
+id|k|t      |x
+--+-+-------+-
+ 1|1|       |2
+ 2|2|touched|3
+ 3|3|       |4
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 far b2 g_low c1 c2
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2: BEGIN;
+step g_low: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE a.k < 20 OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step g_low: <... completed>
+id| k|t|x
+--+--+-+-
+ 1| 1| |2
+ 2|50| |3
+ 3| 3| |4
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 far b2 g_null c1 c2
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2: BEGIN;
+step g_null: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE NULLIF(a.k, 2) > 0 OFFSET 0) y FOR UPDATE OF a;
+id|k|t|x
+--+-+-+-
+ 1|1| |2
+ 3|3| |4
+(2 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: b1 touch b2 g_call c1 c2
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step b2: BEGIN;
+s2: NOTICE:  call 1
+s2: NOTICE:  call 2
+step g_call: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE lcr_call(a.k) > 1 OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+s2: NOTICE:  call 3
+step g_call: <... completed>
+id|k|t      |x
+--+-+-------+-
+ 2|2|touched|3
+ 3|3|       |4
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 far b2 g_call c1 c2
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2: BEGIN;
+s2: NOTICE:  call 1
+s2: NOTICE:  call 2
+step g_call: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE lcr_call(a.k) > 1 OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+s2: NOTICE:  call 3
+step g_call: <... completed>
+id| k|t|x
+--+--+-+-
+ 2|50| |3
+ 3| 3| |4
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 far b2 g_new c1 c2
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2: BEGIN;
+step g_new: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE 10 / (a.k - 50) <= 0 OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step g_new: <... completed>
+id| k|t|x
+--+--+-+-
+ 1| 1| |2
+ 2|50| |3
+ 3| 3| |4
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: b1 far b2 g_raise c1 c2
+step b1: BEGIN;
+step far: UPDATE lcr_a SET k = 50 WHERE id = 2;
+step b2: BEGIN;
+step g_raise: SELECT a.id, a.k, a.t, y.x FROM lcr_a a, LATERAL (SELECT a.k + 1 AS x WHERE 10 / (a.k - 3) < 0 OFFSET 0) y FOR UPDATE OF a; <waiting ...>
+step c1: COMMIT;
+step g_raise: <... completed>
+ERROR:  division by zero
+step c2: COMMIT;
+
+starting permutation: b2n open one b1 touch c1 rest c2
+step b2n: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step open: DECLARE c CURSOR FOR SELECT a.id, a.k, y.v FROM lcr_a a JOIN (SELECT k, to_jsonb(v) AS v FROM lcr_b b WHERE v % 2 = 0 OFFSET 0) y ON y.k = a.id FOR UPDATE OF a;
+step one: FETCH 1 FROM c;
+id|k|  v
+--+-+---
+ 1|1|102
+(1 row)
+
+step b1: BEGIN;
+step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;
+step c1: COMMIT;
+step rest: FETCH ALL FROM c;
+id|k|  v
+--+-+---
+ 2|2|202
+ 3|3|302
+(2 rows)
+
+step c2: COMMIT;
+
 starting permutation: b1 touch ser2 agg c1 c2 look
 step b1: BEGIN;
 step touch: UPDATE lcr_a SET t = 'touched' WHERE id = 2;

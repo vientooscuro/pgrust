@@ -156,3 +156,61 @@ snr_got
 (1 row)
 
 step c2: COMMIT;
+
+starting permutation: b2 xjoin c2
+step b2: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step xjoin: SELECT snr_shape($q$SELECT y.k, a.id FROM (SELECT k FROM snr_b INTERSECT SELECT k FROM snr_b) y JOIN snr_a a ON a.id > y.k - 10$q$);
+snr_shape                                                                       
+--------------------------------------------------------------------------------
+Nested Loop / HashSetOp Intersect / Seq Scan / Seq Scan / Materialize / Seq Scan
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: b2s xjoin c2
+step b2s: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off; SET LOCAL enable_hashagg = off;
+step xjoin: SELECT snr_shape($q$SELECT y.k, a.id FROM (SELECT k FROM snr_b INTERSECT SELECT k FROM snr_b) y JOIN snr_a a ON a.id > y.k - 10$q$);
+snr_shape                                                                                 
+------------------------------------------------------------------------------------------
+Nested Loop / SetOp Intersect / Sort / Seq Scan / Sort / Seq Scan / Materialize / Seq Scan
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: bm xlazy lazy lazyx c2
+step bm: BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off; SET LOCAL enable_hashagg = off;
+step xlazy: SELECT snr_shape($q$SELECT count(*), sum(y.k) FROM (SELECT k FROM snr_b INTERSECT ALL SELECT k FROM snr_b) y JOIN (SELECT snr_v(k) AS k FROM snr_b OFFSET 0) c ON c.k = y.k$q$);
+snr_shape                                                                                         
+--------------------------------------------------------------------------------------------------
+Aggregate / Merge Join / SetOp Intersect All / Sort / Seq Scan / Sort / Seq Scan / Sort / Seq Scan
+(1 row)
+
+step lazy: SELECT count(*), sum(y.k) FROM (SELECT k FROM snr_b INTERSECT ALL SELECT k FROM snr_b) y JOIN (SELECT snr_v(k) AS k FROM snr_b OFFSET 0) c ON c.k = y.k;
+count|sum
+-----+---
+   45| 90
+(1 row)
+
+step lazyx: SELECT count(*), sum(y.k) FROM (SELECT k FROM snr_b EXCEPT ALL SELECT id FROM snr_a) y JOIN (SELECT snr_v(k) AS k FROM snr_b OFFSET 0) c ON c.k = y.k;
+count|sum
+-----+---
+   36| 72
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: bh xsemi semi c2
+step bh: BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off;
+step xsemi: SELECT snr_shape($q$SELECT count(*), sum(y.k) FROM (SELECT k FROM snr_b INTERSECT ALL SELECT k FROM snr_b) y WHERE EXISTS (SELECT FROM (SELECT snr_v(k) AS k FROM (SELECT DISTINCT k FROM snr_b) d OFFSET 0) c WHERE c.k = y.k)$q$);
+snr_shape                                                                                                                   
+----------------------------------------------------------------------------------------------------------------------------
+Aggregate / Hash Semi Join / HashSetOp Intersect All / Seq Scan / Seq Scan / Hash / Subquery Scan / HashAggregate / Seq Scan
+(1 row)
+
+step semi: SELECT count(*), sum(y.k) FROM (SELECT k FROM snr_b INTERSECT ALL SELECT k FROM snr_b) y WHERE EXISTS (SELECT FROM (SELECT snr_v(k) AS k FROM (SELECT DISTINCT k FROM snr_b) d OFFSET 0) c WHERE c.k = y.k);
+count|sum
+-----+---
+   15| 30
+(1 row)
+
+step c2: COMMIT;
