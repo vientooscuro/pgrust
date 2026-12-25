@@ -3,7 +3,9 @@
 # lock's recheck of a concurrently updated row. The resumed scan goes on inside
 # the same set operation row; it went on to the next one, and that row's first
 # inner rows were lost. PostgreSQL returns the hashed forms in another order, so
-# the rows are collected and sorted (got).
+# the rows are collected and sorted (got). No cursor is needed where the join
+# waits for its other side at the first row (lazy: its rows call a VOLATILE
+# function): count and sum lost the first row's. shape gives each plan's nodes.
 
 setup
 {
@@ -18,11 +20,21 @@ setup
       LOOP FETCH c INTO r; EXIT WHEN NOT FOUND; got := got || (r::text); END LOOP;
       RETURN (SELECT string_agg(x, ' ' ORDER BY x) FROM unnest(got) x);
     END $$;
+  CREATE FUNCTION snr_v(k int) RETURNS int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN k; END';
+  CREATE FUNCTION snr_shape(q text) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE l record; s text; p text := '';
+    BEGIN
+      FOR l IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+        s := substring(l."QUERY PLAN" from '^ *(?:->  )?([A-Z][A-Za-z ]*?)(?: on .*| using .*)?$');
+        IF s IS NOT NULL THEN p := p || ' / ' || s; END IF;
+      END LOOP;
+      RETURN substring(p from 4);
+    END $$;
 }
 setup { VACUUM ANALYZE snr_a; }
 setup { VACUUM ANALYZE snr_b; }
 
-teardown { DROP FUNCTION snr_got; DROP TABLE snr_a, snr_b; }
+teardown { DROP FUNCTION snr_got, snr_v, snr_shape; DROP TABLE snr_a, snr_b; }
 
 session s1
 step b1     { BEGIN; }
@@ -40,6 +52,14 @@ step srf    { SELECT snr_got('SELECT y.k, g FROM (SELECT k FROM snr_b INTERSECT 
 step nocol  { SELECT snr_got('SELECT a.id FROM (SELECT FROM snr_b INTERSECT ALL SELECT FROM snr_a) y CROSS JOIN snr_a a'); }
 step lock   { SELECT snr_got('SELECT y.k, a.id, a.t FROM (SELECT k FROM snr_b INTERSECT SELECT k FROM snr_b) y JOIN snr_a a ON a.id > y.k - 10 FOR UPDATE OF a'); }
 step lockeq { SELECT snr_got('SELECT y.k, a.id, a.t FROM (SELECT k FROM snr_b INTERSECT SELECT k FROM snr_b) y JOIN snr_a a ON a.id = y.k FOR UPDATE OF a'); }
+step bm     { BEGIN; SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off; SET LOCAL enable_hashagg = off; }
+step bh     { BEGIN; SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off; }
+step lazy   { SELECT count(*), sum(y.k) FROM (SELECT k FROM snr_b INTERSECT ALL SELECT k FROM snr_b) y JOIN (SELECT snr_v(k) AS k FROM snr_b OFFSET 0) c ON c.k = y.k; }
+step lazyx  { SELECT count(*), sum(y.k) FROM (SELECT k FROM snr_b EXCEPT ALL SELECT id FROM snr_a) y JOIN (SELECT snr_v(k) AS k FROM snr_b OFFSET 0) c ON c.k = y.k; }
+step semi   { SELECT count(*), sum(y.k) FROM (SELECT k FROM snr_b INTERSECT ALL SELECT k FROM snr_b) y WHERE EXISTS (SELECT FROM (SELECT snr_v(k) AS k FROM (SELECT DISTINCT k FROM snr_b) d OFFSET 0) c WHERE c.k = y.k); }
+step xjoin  { SELECT snr_shape($q$SELECT y.k, a.id FROM (SELECT k FROM snr_b INTERSECT SELECT k FROM snr_b) y JOIN snr_a a ON a.id > y.k - 10$q$); }
+step xlazy  { SELECT snr_shape($q$SELECT count(*), sum(y.k) FROM (SELECT k FROM snr_b INTERSECT ALL SELECT k FROM snr_b) y JOIN (SELECT snr_v(k) AS k FROM snr_b OFFSET 0) c ON c.k = y.k$q$); }
+step xsemi  { SELECT snr_shape($q$SELECT count(*), sum(y.k) FROM (SELECT k FROM snr_b INTERSECT ALL SELECT k FROM snr_b) y WHERE EXISTS (SELECT FROM (SELECT snr_v(k) AS k FROM (SELECT DISTINCT k FROM snr_b) d OFFSET 0) c WHERE c.k = y.k)$q$); }
 step open   { DECLARE c CURSOR FOR SELECT y.k, a.id FROM (SELECT k FROM snr_b INTERSECT SELECT k FROM snr_b) y JOIN snr_a a ON a.id > y.k - 10; }
 step two    { FETCH 2 FROM c; }
 step rest   { FETCH ALL FROM c; }
@@ -51,3 +71,7 @@ permutation b2s open two two rest c2
 permutation b1 touch b2 lock c1 c2
 permutation b1 touch b2s lock c1 c2
 permutation b1 touch b2 lockeq c1 c2
+permutation b2 xjoin c2
+permutation b2s xjoin c2
+permutation bm xlazy lazy lazyx c2
+permutation bh xsemi semi c2

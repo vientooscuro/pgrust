@@ -488,3 +488,4 @@ test: lockrows-partition-join
 test: setop-nest-resume
 test: spool-lock-rows
 test: listed-constant-length
+test: union-expr-recheck
