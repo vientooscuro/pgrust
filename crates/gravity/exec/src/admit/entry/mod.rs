@@ -721,6 +721,16 @@ fn trace_of(pstmt: &'static PlannedStmt<'static>) -> Result<Read, &'static str> 
     gravity_decompose::effects::found::trace_of(pstmt, &gravity_hosts::facts::RelcacheFacts::new(ctx.mcx()), arena.handle())
 }
 
+/// A cursor's plain read may run under another plan than `pstmt`: it leaves no trace, and a row's error either cannot be or
+/// comes at the first FETCH under any plan, which reads the whole input for it (`first_row_whole`).
+#[cold]
+fn replans(pstmt: &'static PlannedStmt<'static>) -> bool {
+    let (ctx, arena) = (mcx::MemoryContext::new_bump("cursor replan"), gravity_program::Arena::new(1 << 16)); // alloc: Cold
+    let facts = gravity_hosts::facts::RelcacheFacts::new(ctx.mcx());
+    gravity_decompose::effects::found::trace_of(pstmt, &facts, arena.handle())
+        .is_ok_and(|a| !a.may_raise || gravity_decompose::effects::found::first_row_whole(pstmt, &facts, arena.handle()))
+}
+
 /// The most a statement served ahead of its reader may take past its grant from the pool all sessions share (or work_mem,
 /// where that is more): a recursion that never ends stops there, and the cursor gets the refusal it would have had.
 const AHEAD_BYTES: u64 = 64 << 20;
@@ -734,6 +744,9 @@ fn reads_ahead_error(trace: &str) -> Box<types_error::PgError> {
 fn run_ahead(qd: &mut QueryDesc, count: u64) -> PgResult<()> {
     if qd.ahead || qd.state != State::Serving || !counted_whole_read(qd, count) || counted_partial(qd, count) {
         return Ok(());
+    }
+    if xact::IsolationIsSerializable() {
+        return Err(reads_ahead_error(SERIALIZABLE));
     }
     match trace_of(qd.plannedstmt()) {
         Err(trace) => return Err(reads_ahead_error(trace)),
@@ -770,10 +783,7 @@ impl AheadSet {
 
     /// What its STABLE expressions read has moved since, by name.
     fn moved(&mut self) -> Option<&'static str> {
-        if self.reads == Settings::None {
-            return None;
-        }
-        if self.user != miscinit_seams::get_user_id::call() {
+        if self.reads != Settings::Immutable && self.user != miscinit_seams::get_user_id::call() {
             return Some("the current user");
         }
         if self.catalog && self.view != l2cache::view_moves() {
@@ -790,7 +800,7 @@ impl AheadSet {
 
 fn print_of(reads: Settings) -> u64 {
     match reads {
-        Settings::None => 0,
+        Settings::Immutable => guc::store::settings_fingerprint_of(&types_core::quiet::IMMUTABLE_READS),
         Settings::Common => guc::store::settings_fingerprint_but(&QUIET_SETTINGS),
         Settings::Any => guc::store::settings_fingerprint_but(&[]),
     }
@@ -807,12 +817,16 @@ fn session_moved(qd: &mut QueryDesc) -> PgResult<()> {
         None => qd.ahead_set = Some(AheadSet::now(pstmt)),
         Some(s) => {
             if let Some(what) = s.moved() {
-                return Err(removed(Road::Cursor, &format!("{what} its STABLE expressions read changed between two fetches, and rows of this one were computed before it"))); // alloc: Cold
+                return Err(removed(Road::Cursor, &format!("{what} its expressions read changed between two fetches, and rows of this one were computed before it"))); // alloc: Cold
             }
         }
     }
     Ok(())
 }
+
+/// A row read ahead takes a predicate lock: a writer of one the reader never took would be a conflict (40001) PostgreSQL's is
+/// not.
+const SERIALIZABLE: &str = "under SERIALIZABLE a row the cursor never takes would count as read";
 
 /// The refusals a reader meets only because it may stop early.
 fn stops_early(why: &str) -> bool {
@@ -827,6 +841,9 @@ fn read_ahead(qd: &mut QueryDesc, eflags: i32, e: &types_error::PgError) -> Opti
     let why = crate::runner::refusal_of(e)?;
     if qd.ahead || qd.started || qd.state != State::Created || eflags & EXEC_FLAG_EXPLAIN_ONLY != 0 || pstmt.commandType != CmdType::CMD_SELECT || !start_counts(pstmt) {
         return None;
+    }
+    if xact::IsolationIsSerializable() {
+        return stops_early(why).then_some(Err(SERIALIZABLE));
     }
     match trace_of(pstmt) {
         Err(trace) => stops_early(why).then_some(Err(trace)),
@@ -1182,6 +1199,9 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
     // a statement that leaves a trace takes no whole reader's program for (`QueryDesc::ahead`)
     let cursor = pquery::ActivePortal().is_some_and(|p| p.borrow().status == types_portal::PORTAL_DEFINED && !p.borrow().name.is_empty());
     let (traced, raises) = if cursor { trace_of(pstmt).map_or((true, true), |a| (false, a.may_raise)) } else { (false, false) };
+    if cursor && plancache::plain_read(pstmt) && !replans(pstmt) {
+        return Ok(BindOutcome::Bound(false));
+    }
     let _nested = nested.then(|| Nesting::enter(true));
     let admit = || crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
         let stack0 = stack_depth_core::exceeded_count();
@@ -1368,8 +1388,13 @@ fn start_impl(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
         }
     }
     // a cursor's plan is its own (cursor_tuple_fraction): another may have a program where this one's reader is refused
-    if alternative.is_none() && r.as_ref().is_err_and(|e| crate::runner::refusal_of(e).is_some()) && with_desc(h, |qd| named_cursor(qd.plannedstmt()) && qd.state == State::Created) {
-        *alternative = Some(gravity_entry_seams::Replan::BindParameters);
+    if r.as_ref().is_err_and(|e| crate::runner::refusal_of(e).is_some()) && with_desc(h, |qd| named_cursor(qd.plannedstmt()) && qd.state == State::Created) {
+        let pstmt = with_desc(h, |qd| qd.plannedstmt());
+        if plancache::plain_read(pstmt) {
+            *alternative = replans(pstmt).then_some(gravity_entry_seams::Replan::BindParameters);
+        } else if alternative.is_none() {
+            *alternative = Some(gravity_entry_seams::Replan::BindParameters);
+        }
     }
     if r.is_ok() && with_desc(h, unserve_unrestartable) {
         r = crate::runner::plan_order(|| start_ours(h, eflags, &mut None));
@@ -1919,10 +1944,13 @@ fn run_entry(h: QueryDescHandle, direction: ScanDirection, count: u64, dest: &mu
             let pl = crate::runner::PlState::now();
             let _bound = qd.ahead.then(|| {
                 let run = qd.ahead_run.get_or_insert_with(|| gravity_driver::mem::ahead::Run::new(AHEAD_BYTES.max(crate::inputs::hash_mem::work_mem_bytes())));
+                run.reads_all(count == 0);
                 gravity_driver::mem::ahead::Scope::enter(run)
             });
             let r = run::executor_run(qd, direction, count, dest).or_else(|e| {
-                if let Some(refusal) = qd.ahead_of.take_if(|_| crate::ops::setop::generation::outgrew(&e)) {
+                // a store past its bound on disk, or past temp_file_limit, for rows PostgreSQL may stream
+                let disk = count > 0 && [types_error::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, types_error::ERRCODE_DISK_FULL].contains(&e.sqlstate());
+                if let Some(refusal) = qd.ahead_of.take_if(|_| disk || crate::ops::setop::generation::outgrew(&e)) {
                     return Err(refusal);
                 }
                 // an error of a row read ahead: a reader of every row comes to it, one that stops may not (`reached`)

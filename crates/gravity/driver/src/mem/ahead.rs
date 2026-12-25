@@ -3,7 +3,8 @@
 //! (`take`): the leader's draws, its workers' (their thread's account is the leader's), the overdrafts no road refuses and
 //! the temp files mapped in a refused draw's place. Past the limit:
 //! - a draw that may be refused is (`fits`): a breaker spills, a store goes on in a mapped temp file. What reads a finite
-//!   input runs to its end there, held by temp_file_limit alone (53400), as PostgreSQL's tuplestore is;
+//!   input goes on there to `DISK` times the limit (`past_disk`): PostgreSQL may stream those rows. A run that takes every
+//!   row (`Run::reads_all`) is held by temp_file_limit alone (53400), as PostgreSQL's tuplestore is;
 //! - a recursive union, whose input may have no end, ends (`met`): at its next generation, or its seen set's next growth.
 //!
 //! A probe (`Run::probe`) answers how many rows a reader gets before an error of a union's term: the union ends at that
@@ -18,15 +19,24 @@ pub struct Run {
     past: AtomicU64,
     probe: bool,
     cut: AtomicBool,
+    all: AtomicBool,
 }
+
+/// The limits' worth of temp files a run may map for rows its reader has not asked for.
+const DISK: u64 = 4;
 
 impl Run {
     pub fn new(limit: u64) -> Arc<Run> {
-        Arc::new(Run { limit, past: AtomicU64::new(0), probe: false, cut: AtomicBool::new(false) }) // alloc: Cold
+        Arc::new(Run { limit, past: AtomicU64::new(0), probe: false, cut: AtomicBool::new(false), all: AtomicBool::new(false) }) // alloc: Cold
     }
 
     pub fn probe(limit: u64) -> Arc<Run> {
-        Arc::new(Run { limit, past: AtomicU64::new(0), probe: true, cut: AtomicBool::new(false) }) // alloc: Cold
+        Arc::new(Run { limit, past: AtomicU64::new(0), probe: true, cut: AtomicBool::new(false), all: AtomicBool::new(false) }) // alloc: Cold
+    }
+
+    /// The run entered next takes every row left, or not.
+    pub fn reads_all(&self, all: bool) {
+        self.all.store(all, Ordering::Release);
     }
 
     /// An error ended a union of this probe.
@@ -119,6 +129,14 @@ pub(crate) fn fits(bytes: u64) -> bool {
     fits
 }
 
+/// Whether a temp file of `bytes` more takes the entered run past its bound on disk.
+pub fn past_disk(bytes: u64) -> bool {
+    current().is_some_and(|r| !r.all.load(Ordering::Acquire) && r.past.load(Ordering::Acquire).saturating_add(bytes) > r.limit.saturating_mul(DISK))
+}
+
+/// The refusal's message of what a run ahead outgrew (exec generation.rs `outgrew`).
+pub const OUTGROWN: &str = "what a cursor read ahead of its reader outgrew its bound";
+
 /// Bytes counted on a run until they are given back, on whichever thread.
 #[derive(Debug)]
 pub(crate) struct Taken(Arc<Run>, u64);
@@ -195,6 +213,20 @@ mod tests {
             assert!(fits(3 * MIB));
             drop(held);
             assert!(fits(4 * MIB));
+        });
+    }
+
+    #[test]
+    fn a_store_on_disk_is_bounded_for_a_reader_that_may_stop() {
+        as_backend(3985, || {
+            assert!(!past_disk(u64::MAX), "no run entered");
+            let run = Run::new(MIB);
+            let _scope = Scope::enter(&run);
+            let held = take(MIB).unwrap();
+            assert!(!past_disk(3 * MIB) && past_disk(3 * MIB + 1));
+            run.reads_all(true);
+            assert!(!past_disk(64 * MIB), "a reader of every row takes what PostgreSQL's store does");
+            drop(held);
         });
     }
 

@@ -305,7 +305,7 @@ fn outgrown() -> Box<PgError> {
     Box::new(PgError::error(OUTGROWN).with_sqlstate(types_error::ERRCODE_OUT_OF_MEMORY)) // alloc: Cold
 }
 
-const OUTGROWN: &str = "a recursive union read ahead of its reader outgrew its memory";
+use gravity_driver::mem::ahead::OUTGROWN;
 
 /// `e` is `outgrown`'s, not the server's own out of memory.
 pub(crate) fn outgrew(e: &PgError) -> bool {

@@ -876,6 +876,10 @@ impl gravity_driver::SpillFactory for SpillSets {
     /// D491: the serial owners' chunk past the grant pool, a session temp file (`spillset::with_map_file`: temp_file_limit
     /// charged, blocks allocated) mapped shared; the file is unlinked once mapped.
     fn map_temp(&self, bytes: usize) -> gravity_driver::Result<Option<gravity_driver::TempMap>> {
+        // a run ahead of its reader past its bound: the cursor's refusal takes this error's place (exec generation.rs `outgrew`)
+        if gravity_driver::mem::ahead::past_disk(bytes as u64) {
+            return Err(stash(Box::new(types_error::PgError::error(gravity_driver::mem::ahead::OUTGROWN).with_sqlstate(types_error::ERRCODE_OUT_OF_MEMORY)))); // alloc: Cold
+        }
         let (map, held) = spillset::with_map_file(bytes as u64, |fd| gravity_driver::TempMap::shared(fd, bytes)).map_err(stash)?;
         Ok(map.map(|m| match held {
             Some(h) => m.charged(Box::new(h)), // alloc: Exec
