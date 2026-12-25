@@ -6,7 +6,7 @@ use gravity_abi::PtrWord;
 use gravity_abi::{lane, Lane};
 use gravity_fn::{Datum, NullableDatum, Region};
 use types_core::Oid;
-use types_error::PgResult;
+use types_error::{PgError, PgResult};
 use types_portal::params::ParamBind;
 use types_slot::SlotData;
 use types_tuple::TupleDescData;
@@ -115,11 +115,25 @@ pub struct Cx<'c, 'a> {
     pub callback_arg: *mut (),
     pub casetest: NullableDatum,
     pub domainval: NullableDatum,
+    /// C's `ExprState.escontext`: set while a SQL/JSON behavior evaluates softly, with the last error saved.
+    pub soft: Option<Option<Box<PgError>>>,
 }
 
 impl<'c, 'a> Cx<'c, 'a> {
     pub fn new(row: &'c Row<'a>, region: &'c mut Region, params: &'c ParamBind<'a>, callback_arg: *mut ()) -> Self {
-        Cx { row, region, params, callback_arg, casetest: NullableDatum::null(), domainval: NullableDatum::null() }
+        Cx { row, region, params, callback_arg, casetest: NullableDatum::null(), domainval: NullableDatum::null(), soft: None }
+    }
+
+    /// C `errsave`: under a soft context the error is saved and the evaluation goes on.
+    #[cold]
+    pub fn errsave(&mut self, e: Box<PgError>) -> PgResult<()> {
+        match &mut self.soft {
+            Some(saved) => {
+                *saved = Some(e);
+                Ok(())
+            }
+            None => Err(e),
+        }
     }
 }
 

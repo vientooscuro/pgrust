@@ -14,11 +14,10 @@ use mcx::Mcx;
 use types_core::Oid;
 use types_error::{PgError, PgResult};
 use types_nodes::primnodes::{JsonBehaviorType as JBT, JsonConstructorType as JC, JsonExprOp, JsonFormatType, JsonValueType as JT, JsonWrapper as NodeWrapper};
-use types_nodes::{Node, NodeTag};
+use types_nodes::Node;
 
 use crate::eval::{eval, Cx};
 use crate::nodes::array::with_scratch;
-use crate::nodes::cast;
 use crate::nodes::{Builder, ExprNode, Kids, Kind, NodeId, Prog, St};
 use crate::views::{copy_into, datum_of, image_view, no_space};
 use crate::CompileResult;
@@ -34,7 +33,6 @@ pub struct Behavior {
     /// The behavior's expression when it is evaluated (not the NULL-constant shortcut).
     pub expr: Option<NodeId>,
     pub coerce: bool,
-    pub needs_finish: bool,
 }
 
 /// The RETURNING coercion through `json_populate_type` (`cache` indexes `State::json`).
@@ -206,8 +204,7 @@ fn compile_expr<'mcx>(b: &mut Builder<'_, 'mcx>, j: &types_nodes::primnodes::Jso
             Some(e) if bh.btype != JBT::JSON_BEHAVIOR_ERROR && !shortcut => Some(b.compile(e)?),
             _ => None,
         };
-        let needs_finish = bh.coerce || bh.expr.is_some_and(|e| matches!(e.node_tag(), NodeTag::T_CoerceViaIO | NodeTag::T_CoerceToDomain));
-        Ok(Behavior { btype: bh.btype, expr, coerce: bh.coerce, needs_finish })
+        Ok(Behavior { btype: bh.btype, expr, coerce: bh.coerce })
     };
     let on_error = behavior(b, on_error)?;
     let on_empty = match on_empty {
@@ -266,12 +263,10 @@ struct Path {
 
 fn eval_expr(p: &Prog<'_, '_>, st: &mut St<'_>, n: &JsonExprNode, cx: &mut Cx<'_, '_>) -> PgResult<NullableDatum> {
     let doc = eval(p, st, n.formatted, cx)?;
-    if doc.isnull {
-        return Ok(doc);
-    }
-    let path = eval(p, st, n.path, cx)?;
+    let path = if doc.isnull { doc } else { eval(p, st, n.path, cx)? };
+    // NULL input still passes the RETURNING coercion, which checks a domain's constraints.
     if path.isnull {
-        return Ok(path);
+        return returned(p, st, n, NullableDatum::null(), cx);
     }
     let nvars = n.passing.len as usize;
     let vars = cx.region.reserve(nvars * core::mem::size_of::<JsonPathVariable<'_>>()).ok_or_else(no_space)?;
@@ -303,14 +298,19 @@ fn eval_expr(p: &Prog<'_, '_>, st: &mut St<'_>, n: &JsonExprNode, cx: &mut Cx<'_
     if out.error {
         return behavior(p, st, n, &n.on_error, true, cx);
     }
-    if let Some(c) = n.json {
-        let v = coerce(st, &c, out.value, if soft { Some(&mut esc) } else { None }, cx.region)?;
-        if soft && esc.ctx.error_occurred() {
-            return behavior(p, st, n, &n.on_error, true, cx);
-        }
-        return Ok(v);
+    returned(p, st, n, out.value, cx)
+}
+
+/// The path's value through the RETURNING coercion, its soft failure to ON ERROR.
+fn returned(p: &Prog<'_, '_>, st: &mut St<'_>, n: &JsonExprNode, value: NullableDatum, cx: &mut Cx<'_, '_>) -> PgResult<NullableDatum> {
+    let Some(c) = n.json else { return Ok(value) };
+    let soft = !n.throw_error;
+    let mut esc = ErrorSaveNode::new(false);
+    let v = coerce(st, &c, value, soft.then_some(&mut esc), cx.region)?;
+    if esc.ctx.error_occurred() {
+        return behavior(p, st, n, &n.on_error, true, cx);
     }
-    Ok(out.value)
+    Ok(v)
 }
 
 /// The ON EMPTY / ON ERROR arm: the behavior's expression (coerced, checked) or NULL.
@@ -318,7 +318,14 @@ fn behavior(p: &Prog<'_, '_>, st: &mut St<'_>, n: &JsonExprNode, b: &Behavior, i
     let Some(expr) = b.expr else { return Ok(NullableDatum::null()) };
     let clause = if is_error { "ON ERROR" } else { "ON EMPTY" };
     let soft = !n.throw_error;
-    let mut v = if b.needs_finish && soft { behavior_root(p, st, expr, cx, clause, b.btype)? } else { eval(p, st, expr, cx)? };
+    // any coercion in the expression saves its error, thrown by COERCION_FINISH after the whole of it (execExpr.c)
+    let outer = core::mem::replace(&mut cx.soft, soft.then_some(None));
+    let r = eval(p, st, expr, cx);
+    let saved = core::mem::replace(&mut cx.soft, outer).flatten();
+    let mut v = r?;
+    if let Some(e) = saved {
+        return Err(behavior_coercion_error(clause, b.btype, Some(*e)));
+    }
     if b.coerce {
         let c = n.json.expect("a coerced behavior has the RETURNING coercion");
         let mut esc = ErrorSaveNode::new(true);
@@ -328,24 +335,6 @@ fn behavior(p: &Prog<'_, '_>, st: &mut St<'_>, n: &JsonExprNode, b: &Behavior, i
         }
     }
     Ok(v)
-}
-
-/// C evaluates the behavior's expression under the JSON soft-error context: a `CoerceToDomain` / `CoerceViaIO`
-/// root's own failure (the domain's checks, the input function) is saved and rethrown wrapped by COERCION_FINISH
-/// (execExpr.c); the argument beneath, and the output function, raise as themselves.
-fn behavior_root(p: &Prog<'_, '_>, st: &mut St<'_>, expr: NodeId, cx: &mut Cx<'_, '_>, clause: &str, btype: JBT) -> PgResult<NullableDatum> {
-    match &p.nodes[expr.0 as usize] {
-        ExprNode::CoerceToDomain(d) => {
-            let v = eval(p, st, d.arg, cx)?;
-            cast::domain_checks(p, st, d, v, cx).map(|()| v).map_err(|e| behavior_coercion_error(clause, btype, Some(*e)))
-        }
-        ExprNode::CoerceViaIO(c) => {
-            let v = eval(p, st, c.arg, cx)?;
-            let text = cast::via_io_out(p, st, c, v, cx)?;
-            cast::via_io_in(p, st, c, text, cx).map_err(|e| behavior_coercion_error(clause, btype, Some(*e)))
-        }
-        _ => eval(p, st, expr, cx),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

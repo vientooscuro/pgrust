@@ -213,11 +213,14 @@ fn domain_check_at(typ: Oid, ix: usize) -> Box<PgError> {
 pub fn eval_coerce_via_io(p: &Prog<'_, '_>, st: &mut St<'_>, n: &CoerceViaIO, cx: &mut Cx<'_, '_>) -> PgResult<NullableDatum> {
     let v = eval(p, st, n.arg, cx)?;
     let text = via_io_out(p, st, n, v, cx)?;
-    via_io_in(p, st, n, text, cx)
+    match via_io_in(p, st, n, text, cx) {
+        Err(e) => cx.errsave(e).map(|()| NullableDatum::null()),
+        v => v,
+    }
 }
 
 /// The input half of `CoerceViaIO` over the output function's text (C's `InputFunctionCallSafe` step).
-pub fn via_io_in(p: &Prog<'_, '_>, st: &mut St<'_>, n: &CoerceViaIO, text: NullableDatum, cx: &mut Cx<'_, '_>) -> PgResult<NullableDatum> {
+fn via_io_in(p: &Prog<'_, '_>, st: &mut St<'_>, n: &CoerceViaIO, text: NullableDatum, cx: &mut Cx<'_, '_>) -> PgResult<NullableDatum> {
     let mut args = [Datum::null(); MAX_ARGS];
     let mut nulls = [false; MAX_ARGS];
     args[0] = text.value;
@@ -228,7 +231,7 @@ pub fn via_io_in(p: &Prog<'_, '_>, st: &mut St<'_>, n: &CoerceViaIO, text: Nulla
 }
 
 /// The output half of `CoerceViaIO`: the argument's text, NULL through.
-pub fn via_io_out(p: &Prog<'_, '_>, st: &mut St<'_>, n: &CoerceViaIO, v: NullableDatum, cx: &mut Cx<'_, '_>) -> PgResult<NullableDatum> {
+fn via_io_out(p: &Prog<'_, '_>, st: &mut St<'_>, n: &CoerceViaIO, v: NullableDatum, cx: &mut Cx<'_, '_>) -> PgResult<NullableDatum> {
     if v.isnull || n.direct {
         return Ok(v);
     }
@@ -243,9 +246,13 @@ pub fn eval_coerce_to_domain(p: &Prog<'_, '_>, st: &mut St<'_>, n: &CoerceToDoma
 }
 
 /// The domain's NOT NULL and CHECKs over an evaluated value (`23502` / `23514`).
-pub fn domain_checks(p: &Prog<'_, '_>, st: &mut St<'_>, n: &CoerceToDomain, v: NullableDatum, cx: &mut Cx<'_, '_>) -> PgResult<()> {
+fn domain_checks(p: &Prog<'_, '_>, st: &mut St<'_>, n: &CoerceToDomain, v: NullableDatum, cx: &mut Cx<'_, '_>) -> PgResult<()> {
+    // a value whose coercion already failed softly is not checked (ExecInitCoerceToDomain's jump)
+    if matches!(cx.soft, Some(Some(_))) {
+        return Ok(());
+    }
     if n.notnull && v.isnull {
-        return Err(domain_null_named(n.typ, baked(p, n)));
+        return cx.errsave(domain_null_named(n.typ, baked(p, n)));
     }
     if n.checks.len == 0 {
         return Ok(());
@@ -262,7 +269,7 @@ fn eval_checks(p: &Prog<'_, '_>, st: &mut St<'_>, n: &CoerceToDomain, cx: &mut C
     for (i, &k) in kids.iter().enumerate() {
         let c = eval(p, st, k, cx)?;
         if !c.isnull && !c.value.as_bool() {
-            return Err(domain_check_named(n.typ, baked(p, n), p.names[n.names as usize + i]));
+            return cx.errsave(domain_check_named(n.typ, baked(p, n), p.names[n.names as usize + i]));
         }
     }
     Ok(())

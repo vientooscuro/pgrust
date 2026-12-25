@@ -586,7 +586,8 @@ pub fn eval_array_coerce(p: &Prog<'_, '_>, st: &mut St<'_>, n: &ArrayCoerce, cx:
         return empty_array(cx.region, n.out.typ);
     }
     let outs = cells(cx.region, count)?;
-    let saved = cx.casetest;
+    // the element's own ExprState has no soft context
+    let (saved, soft) = (cx.casetest, cx.soft.take());
     let mut i = 0;
     let r = loop {
         let Some(e) = walk.next() else { break Ok(()) };
@@ -600,7 +601,7 @@ pub fn eval_array_coerce(p: &Prog<'_, '_>, st: &mut St<'_>, n: &ArrayCoerce, cx:
         }
         i += 1;
     };
-    cx.casetest = saved;
+    (cx.casetest, cx.soft) = (saved, soft);
     r?;
     with_scratch(|mcx| {
         let mut values = mcx::vec_with_capacity_in(mcx, count)?;

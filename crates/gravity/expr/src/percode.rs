@@ -1413,7 +1413,7 @@ fn put_node<'s>(p: &Program<'_>, id: NodeId, out: &mut Out<'s>, kid: &mut dyn Fn
         }
     }
     fn put_behavior<'s>(out: &mut Out<'s>, b: Option<&json::Behavior>, kid: &mut dyn FnMut(&mut Out<'s>, NodeId)) {
-        let Some(json::Behavior { btype, expr, coerce, needs_finish }) = b else {
+        let Some(json::Behavior { btype, expr, coerce }) = b else {
             out.push(0);
             return;
         };
@@ -1421,7 +1421,6 @@ fn put_node<'s>(p: &Program<'_>, id: NodeId, out: &mut Out<'s>, kid: &mut dyn Fn
         dbg(out, btype);
         put_opt(out, *expr, kid);
         le(out, *coerce);
-        le(out, *needs_finish);
     }
 }
 
@@ -1855,7 +1854,7 @@ mod d341 {
                 }
                 NodeTag::T_JsonExpr => {
                     let path = self.int(Some(k));
-                    let on_error = Behavior { btype: JBT::JSON_BEHAVIOR_NULL, expr: None, coerce: false, needs_finish: false };
+                    let on_error = Behavior { btype: JBT::JSON_BEHAVIOR_NULL, expr: None, coerce: false };
                     let op = if field { JsonExprOp::JSON_QUERY_OP } else { JsonExprOp::JSON_VALUE_OP };
                     let e = JsonExprNode {
                         op,
