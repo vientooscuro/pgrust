@@ -199,6 +199,7 @@ struct PlanCache {
     plan_free: Vec<u32>,
     saved_plan_list: Vec<CachedPlanSourceHandle>,
     handle_gen: u32,
+    cursor_rungs: Vec<ladder::Tried>,
     // Those releases are C's abandoned refcounts: no-ops, never staleness.
     torn_down: bool,
 }
@@ -213,6 +214,7 @@ thread_local! {
             plan_free: Vec::new(),
             saved_plan_list: Vec::new(),
             handle_gen: 0,
+            cursor_rungs: Vec::new(),
             torn_down: false,
         }))
     };

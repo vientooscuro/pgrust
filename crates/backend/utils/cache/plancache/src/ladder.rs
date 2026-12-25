@@ -2,7 +2,8 @@
 //! switches steer it away from the join and scan methods whose write forms the lowering may not take (`RUNGS`); each
 //! rung's plan is built, and the cheapest one admitted is run. The refusal comes before the executor takes anything
 //! (exec admit/entry), so nothing is undone. The rung is kept on the source: its later plans, generic or custom, are
-//! built under it, until the statement is analyzed again.
+//! built under it, until the statement is analyzed again. A cursor's plain read keeps none: its source's other executions
+//! take every row, under the plan they had.
 use super::*;
 use types_nodes::Node;
 
@@ -103,6 +104,20 @@ pub(crate) fn build_instead(
     Ok(None)
 }
 
+/// What the last search for a cursor's statement gave: each DECLARE is a source of its own, and a search builds five plans.
+pub(crate) struct Tried {
+    query: u64,
+    /// The rung taken, tried first the next time (its plan is asked again); none: no plan was, which holds while `at` does.
+    rung: Option<u8>,
+    at: (Oid, u64, u64),
+}
+
+const TRIED: usize = 32;
+
+fn tried_now() -> (Oid, u64, u64) {
+    (miscinit::GetUserId(), l2cache::view_moves(), guc::store::plan_settings_fingerprint())
+}
+
 /// The cheapest plan of `h`'s one statement, built for `params` as the refused plan was, that `admit` takes; `None` when it
 /// takes none. The caller's pin on it is its own; a refused generic plan gives up its slot to it.
 pub fn GetAdmittedPlan(
@@ -110,6 +125,7 @@ pub fn GetAdmittedPlan(
     params: ParamListHandle,
     queryEnv: QueryEnvHandle,
     refused: CachedPlanHandle,
+    cursor: bool,
     admit: &mut dyn FnMut(CachedPlanHandle, &'static PlannedStmt<'static>) -> PgResult<bool>,
 ) -> PgResult<Option<CachedPlanHandle>> {
     if !CachedPlanSourceLives(h) {
@@ -119,8 +135,19 @@ pub fn GetAdmittedPlan(
     let bound = if generic { ParamListHandle::NULL } else { params };
     let kept = with_source(h, |src| src.rung);
     let mut plans: Vec<(f64, usize, CachedPlanHandle)> = Vec::with_capacity(RUNGS.len());
-    let mut search = || -> PgResult<Option<usize>> {
-        for rung in 0..RUNGS.len() {
+    let query = with_source(h, |src| {
+        use core::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        src.query_string.hash(&mut hash);
+        hash.finish()
+    });
+    let at = tried_now();
+    let hint = if cursor { with_cache(|pc| pc.cursor_rungs.iter().find(|t| t.query == query).map(|t| (t.rung, t.at))) } else { None };
+    if matches!(hint, Some((None, then)) if then == at && params.is_null()) {
+        return Ok(None);
+    }
+    let mut search_in = |rungs: core::ops::Range<usize>| -> PgResult<Option<usize>> {
+        for rung in rungs {
             with_source(h, |src| src.rung = Some(rung as u8));
             // The rungs built so far are still plans of the refused one's query.
             let Some(plan) = build_instead(h, refused, bound, queryEnv)? else { break };
@@ -142,15 +169,33 @@ pub fn GetAdmittedPlan(
         }
         Ok(None)
     };
-    let found = search();
+    let mut search = || {
+        if let Some((Some(rung), _)) = hint {
+            if let Some(i) = search_in(rung as usize..rung as usize + 1)? {
+                return Ok(Some(i));
+            }
+        }
+        search_in(0..RUNGS.len())
+    };
+    let found = if cursor { read_whole(search) } else { search() };
     let chosen = found.as_ref().ok().copied().flatten().map(|i| plans.swap_remove(i));
-    with_source(h, |src| src.rung = chosen.map_or(kept, |c| Some(c.1 as u8)));
+    with_source(h, |src| src.rung = chosen.filter(|_| !cursor).map_or(kept, |c| Some(c.1 as u8)));
     for (_, _, plan) in plans {
         ReleaseCachedPlan(plan);
     }
     found?;
+    if cursor && (chosen.is_some() || params.is_null()) {
+        let rung = chosen.as_ref().map(|c| c.1 as u8);
+        with_cache(|pc| {
+            pc.cursor_rungs.retain(|t| t.query != query);
+            if pc.cursor_rungs.len() == TRIED {
+                pc.cursor_rungs.remove(0);
+            }
+            pc.cursor_rungs.push(Tried { query, rung, at }); // alloc: Cold
+        });
+    }
     let Some((cost, _, plan)) = chosen else { return Ok(None) };
-    if generic {
+    if generic && !cursor {
         let replaced = with_cache(|pc| {
             if !plan_mut(pc, plan).is_valid {
                 return false;
@@ -176,8 +221,6 @@ pub(crate) fn under<R>(rung: Option<u8>, plan: impl FnOnce() -> PgResult<R>) -> 
     let Some(names) = rung.and_then(|r| RUNGS.get(r as usize)) else { return plan() };
     let nest = guc::NewGUCNestLevel();
     let planned = (|| {
-        // a cursor's query is planned as one read to its end is: that plan is likelier to have a program
-        guc::set_config_option("cursor_tuple_fraction", Some("1"), types_guc::PGC_USERSET, types_guc::PGC_S_SESSION, guc::GUC_ACTION_SAVE, true, ERROR, false)?;
         let on = METHODS.iter().filter(|n| !names.contains(n)).map(|n| (n, "on"));
         for (name, value) in on.chain(names.iter().map(|n| (n, "off"))) {
             guc::set_config_option(name, Some(value), types_guc::PGC_USERSET, types_guc::PGC_S_SESSION, guc::GUC_ACTION_SAVE, true, ERROR, false)?;
@@ -186,6 +229,20 @@ pub(crate) fn under<R>(rung: Option<u8>, plan: impl FnOnce() -> PgResult<R>) -> 
     })();
     guc::AtEOXact_GUC(false, nest);
     planned
+}
+
+/// `plan` with a cursor's query planned as one read to its end is: that plan is likelier to have a program.
+#[cfg(not(test))]
+fn read_whole<R>(plan: impl FnOnce() -> PgResult<R>) -> PgResult<R> {
+    let nest = guc::NewGUCNestLevel();
+    let planned = guc::set_config_option("cursor_tuple_fraction", Some("1"), types_guc::PGC_USERSET, types_guc::PGC_S_SESSION, guc::GUC_ACTION_SAVE, true, ERROR, false).and_then(|_| plan());
+    guc::AtEOXact_GUC(false, nest);
+    planned
+}
+
+#[cfg(test)]
+fn read_whole<R>(plan: impl FnOnce() -> PgResult<R>) -> PgResult<R> {
+    plan()
 }
 
 /// The unit tests' planner reads the rung itself: they hold no GUC tables.

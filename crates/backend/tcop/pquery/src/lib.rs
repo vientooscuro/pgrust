@@ -267,18 +267,19 @@ pub fn start_write(plan: &PlannedStmt<'_>, query_desc: QueryDescHandle, eflags: 
 }
 
 /// The cheapest plan of `source`'s statement Gravity admits, pinned for the caller; `refused` the plan it did not,
-/// `nested`: a function's statement.
+/// `nested`: a function's statement; `cursor`: a cursor's plain read.
 pub fn admitted_plan(
     source: plancache::CachedPlanSourceHandle,
     params: ParamListHandle,
     query_env: QueryEnvHandle,
     refused: CachedPlanHandle,
     nested: bool,
+    cursor: bool,
 ) -> PgResult<Option<CachedPlanHandle>> {
     if !gravity_entry_seams::admit_whole::is_installed() {
         return Ok(None);
     }
-    plancache::GetAdmittedPlan(source, params, query_env, refused, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, nested))
+    plancache::GetAdmittedPlan(source, params, query_env, refused, cursor, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, nested))
 }
 
 /// A plan found for a refused write: its pin, and the plan source made for the search, released on every road.
@@ -348,7 +349,7 @@ pub fn plan_run_instead<'s>(
         }
     };
     // (a locking SELECT's as `start_other_plan` asks)
-    held.0 = admitted_plan(source, params, query_env, cplan, !write)?;
+    held.0 = admitted_plan(source, params, query_env, cplan, !write, false)?;
     if held.0.is_none() {
         warn()?;
         return Ok(None);
@@ -401,7 +402,7 @@ fn run_replanned(
     let mut held = Replanned(None, None);
     let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
     held.1 = own.then_some(source);
-    let Some(new) = admitted_plan(source, params, query_env, cplan, false)? else { return Err(error) };
+    let Some(new) = admitted_plan(source, params, query_env, cplan, false, false)? else { return Err(error) };
     held.0 = Some(new);
     let Some(stmt) = held.stmt() else { return Err(error) };
     if execmain_seams::note_cplan_for_query_desc::is_installed() {
@@ -609,7 +610,7 @@ fn start_other_plan(
                 (p.cplan, p.queryEnv)
             };
             let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
-            let found = admitted_plan(source, params, query_env, cplan, true);
+            let found = admitted_plan(source, params, query_env, cplan, true, read.is_some());
             // a pinned plan outlives its dropped source (plancache `DropCachedPlan`)
             if own {
                 plancache::DropCachedPlan(source);
