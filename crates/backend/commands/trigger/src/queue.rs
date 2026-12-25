@@ -2590,6 +2590,38 @@ mod tests {
         AfterTriggerEndXact(false).unwrap();
         assert!(IDENTS.with(|v| v.borrow().is_empty()), "the side store ends with the transaction");
     }
+
+    // BEGIN; SAVEPOINT s; <a deferred event>; ROLLBACK TO s; COMMIT: the savepoint's level alone tells the end there is
+    // something to free.
+    #[test]
+    fn a_rolled_back_savepoints_event_leaves_nothing_past_the_transaction() {
+        AfterTriggerBeginXact().unwrap();
+        AfterTriggerBeginSubXact().unwrap();
+        with_list(EvList::Xact, |evs| {
+            evs.push(
+                0,
+                ItemPointerData::default(),
+                ItemPointerData::default(),
+                EvShared {
+                    event: TRIGGER_EVENT_DELETE | TRIGGER_EVENT_ROW | AFTER_TRIGGER_DEFERRABLE | AFTER_TRIGGER_INITDEFERRED,
+                    tgoid: 424_260,
+                    relid: 424_261,
+                    firing_id: 0,
+                    table_idx: u32::MAX,
+                    src_part: 0,
+                    dst_part: 0,
+                    rolid: 10,
+                    modifiedcols: None,
+                },
+            );
+        });
+        AfterTriggerEndSubXact(false).unwrap();
+        assert!(XACT_EVENTS.with(|s| s.borrow().chunks.is_empty() && !s.borrow().shared.is_empty()));
+        assert!(CON_STATE.with(|c| c.borrow().is_none()) && QUERY_STACK.with(|s| s.borrow().capacity()) == 0);
+        AfterTriggerEndXact(true).unwrap();
+        assert!(TRANS_STACK.with(|s| s.borrow().capacity()) == 0);
+        assert!(XACT_EVENTS.with(|s| s.borrow().shared.capacity()) == 0, "the event's record ends with the transaction");
+    }
 }
 
 #[cfg(test)]
