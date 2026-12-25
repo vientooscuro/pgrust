@@ -74,7 +74,10 @@ thread_local! {
 pub fn stash(e: Box<PgError>) -> Error {
     // D3887: a host loop of the running kernel call stopped for the statement's abort bit (`cancelpoll::canceled`): the
     // error its stop raised on the way out is the cancel's, which the statement's owner raises (never this one)
-    if cancelpoll::seen() {
+    // unless it is that very error: a nested statement (a key's support function's) took the interrupt and raised it, so
+    // none is left for the owner to raise
+    let taken = types_error::errcode_to_category(e.sqlstate()) == types_error::errcode_to_category(types_error::ERRCODE_QUERY_CANCELED) && !cancelpoll::interrupts::pending_abort();
+    if !taken && cancelpoll::seen() {
         note_dropped(&e);
         return Error::Cancelled;
     }
@@ -154,4 +157,27 @@ pub fn unsupported() -> Error {
 
 pub(crate) fn pg_err(msg: &'static str) -> Box<PgError> {
     Box::new(PgError::error(msg.to_string())) // alloc: Cold
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    /// A host loop saw the abort bit: an error its stop left is dropped for the owner's own; the cancel's error, raised by
+    /// a nested statement that took the interrupt, is kept.
+    #[test]
+    fn a_seen_stop_drops_every_error_but_the_cancels_own() {
+        let byte = core::sync::atomic::AtomicU8::new(gravity_abi::ctx::ABORT_BIT);
+        let stash_of = |code| {
+            cancelpoll::scoped(&byte, || {
+                assert!(cancelpoll::canceled() && cancelpoll::seen());
+                stash(Box::new(PgError::error("e".to_string()).with_sqlstate(code)))
+            })
+        };
+        assert!(matches!(stash_of(types_error::ERRCODE_INTERNAL_ERROR), Error::Cancelled) && take_error().is_none());
+        for code in [types_error::ERRCODE_QUERY_CANCELED, types_error::ERRCODE_ADMIN_SHUTDOWN] {
+            assert!(matches!(stash_of(code), Error::Host(_)));
+            assert_eq!(take_error().map(|e| e.sqlstate()), Some(code));
+        }
+    }
 }
