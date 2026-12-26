@@ -19,7 +19,7 @@ use types_nodes::Node;
 
 use crate::face::end::EndMech;
 use crate::frame::env::Env;
-use crate::frame::frame::{Mask, Next, WordWin};
+use crate::frame::frame::{Full, Mask, Next, WordWin};
 use crate::frame::open::OpenWords;
 use crate::frame::px::{ExId, Px};
 use crate::frame::row::{Carry, RowVals};
@@ -305,6 +305,11 @@ pub trait StepMech {
         None
     }
     fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>) -> Carry<'e>;
+    /// `lower` over a row some of whose cells are placeholders still (decode.late): `next` makes them for the row it is
+    /// given, `full` for a step that keeps the row itself.
+    fn lower_early<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>, _full: Full<'_>) -> Carry<'e> {
+        self.lower(b, env, row, next)
+    }
     fn epilogue(&self, _b: &mut FunctionBuilder<'_>, _env: &mut Env, _x: &Exits) {}
     /// H32 and its offset word (H17 c).
     fn expand(&self) -> Option<Expand> {

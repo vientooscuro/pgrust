@@ -91,6 +91,9 @@ pub enum At {
     Value(u16),
     Step { k: u8, col: u16 },
     Const(u16),
+    /// decode.late: column `n` of its source, whose value is a placeholder until `SourceMech::row_late`. A source's early row
+    /// alone makes one, and the late row gives each its column's own origin back, so no other cell can be taken for it.
+    Late(u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
