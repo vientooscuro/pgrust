@@ -429,4 +429,24 @@ mod tests {
             assert_eq!(CALLS.load(Ordering::Relaxed), N as usize, "round {round}");
         }
     }
+
+    #[test]
+    fn an_index_end_is_read_once_for_each_direction() {
+        let cx = mcx::MemoryContext::new("run_memo test");
+        let run = PlannerRun::new(cx.mcx());
+        let reads = core::cell::Cell::new(0);
+        let end = |index, direction, value: Option<i32>| {
+            let read = || {
+                reads.set(reads.get() + 1);
+                Ok(value.map(datum::Datum::from_i32))
+            };
+            index_end(&run, index, direction, read).unwrap().map(|d| d.as_i32())
+        };
+        assert_eq!((end(1, 1, Some(10)), end(1, -1, Some(90)), end(2, 1, None)), (Some(10), Some(90), None));
+        assert_eq!((end(1, 1, Some(0)), end(1, -1, Some(0)), end(2, 1, Some(0))), (Some(10), Some(90), None));
+        assert_eq!(reads.get(), 3, "an end without a value is remembered too");
+        let failed = index_end(&run, 3, 1, || Err(Box::new(types_error::PgError::error("no".to_string()))));
+        assert!(failed.is_err());
+        assert_eq!(end(3, 1, Some(5)), Some(5), "a failed read is not");
+    }
 }

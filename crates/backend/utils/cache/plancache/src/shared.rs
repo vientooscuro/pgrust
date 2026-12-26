@@ -1473,7 +1473,7 @@ struct Picked {
     // The types its plan was built from by inlining, and for a plan copied from an entry that entry's relations.
     inlined_types: Vec<Oid>,
     copied_relations: Vec<Oid>,
-    // What the analysis read, and the planner when there is a plan: both or none.
+    // What the analysis read, and the planner when there is a plan and its reads were recorded.
     reads: Option<(Deps, Option<Deps>)>,
     // The entry `raw` and `queries` are of, for a source that has none of its own.
     held: Option<SharedStatement>,
@@ -1574,7 +1574,8 @@ fn pick(
         {
             return Err(Ineligible);
         }
-        picked.reads = analysis.zip(plan.reads.as_deref().and_then(kept_reads)).map(|(a, p)| (a, Some(p)));
+        // The analysis' reads are the statement's whatever its plan has: a later entry stands by row on them.
+        picked.reads = analysis.map(|a| (a, plan.reads.as_deref().and_then(kept_reads)));
         picked.stmts = plan.stmt_list;
         picked.unnest_mode = plan.unnest_mode;
         picked.inlined_types.clone_from(&plan.inlined_types);
