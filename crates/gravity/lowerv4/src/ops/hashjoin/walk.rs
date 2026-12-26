@@ -244,6 +244,8 @@ impl Probe<'_> {
         let held = pay.map(|p| env.redo_nests.push_in((self.node, p))).is_some();
         // D3870 BUILT-HELD: and the probe row, for a write whose target is this probe's build (epq_ir.rs `Redo::InnerOf`
         // over `epq_of_built_held`'s build redo), as nest.loop keeps its outer row
+        // A scan's late columns (`At::Late`) may stand unmade in it: this step's own `next` makes them, for the row it hands
+        // on. Only a write or a row lock reads the saved row, and there the scan carries `ctid`, which keeps it whole.
         let outer = (!self.sh.swapped).then(|| env.redo_outers.push_in((self.node, (mcx::to_vec_in(&row.row.cells[..], env.mcx), mcx::to_vec_in(&row.vals[..], env.mcx), mcx::to_vec_in(&row.cols[..], env.mcx), crate::frame::env::Filled::No)))).is_some();
         let c2 = match self.jt {
             JoinType::JOIN_ANTI => carry.copy_in(env.mcx),
