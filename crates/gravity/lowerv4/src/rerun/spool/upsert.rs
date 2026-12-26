@@ -28,11 +28,12 @@ pub(crate) const PICKS_UPDATE: &str = "an INSERT .. ON CONFLICT DO UPDATE whose 
 /// row of the old key then inserts.
 ///
 /// DO NOTHING: the first of two rows that one arbiter takes for one key is stored, the next skipped. The order picks
-/// nothing when, for each arbiter (every unique index with no conflict target), no two rows take one key (a key column a
-/// sequence that never cycles fills: its `nextval` calls are distinct), or two that do store one row: every column the
-/// projection reads is a plain key column of it whose equal values are one image (`keysem::one_image` under its
-/// collation and the type's own built-in operator class), so equal keys mean equal reads and the rows differ only by
-/// their VOLATILE calls (which row gets which `nextval` is DECISIONS 6b's).
+/// nothing when, for each arbiter (every unique index with no conflict target), two rows of one key store one row: every
+/// column the projection reads is a plain key column of it whose equal values are one image (`keysem::one_image` under
+/// its collation and the type's own built-in operator class), so equal keys mean equal reads and the rows differ only by
+/// their VOLATILE calls (which row gets which `nextval` is DECISIONS 6b's). A key a sequence fills proves nothing, though
+/// its calls are distinct: a row the table holds, or another session's, may have the value, and the row that draws it is
+/// the one skipped.
 ///
 /// A partitioned root's arbiters are its own indexes, each leaf holding its partition of every one; a leaf's BEFORE ROW
 /// trigger refuses as the root's does, and with no conflict target so does a leaf that may hold an index of its own.
@@ -80,9 +81,8 @@ pub(crate) fn order_free(gx: &Gx<'_, '_>, ops: &[Op<'_>], j: usize, w: &WriteDes
             let a = i.keys[k];
             opc.known && opc.builtin & (1 << k) != 0 && gx.facts.index_family(id, k as u8) == 0 && a > 0 && gx.facts.att(t.relid, a).zip(gx.facts.index_coll(id, k as u8)).is_some_and(|(att, c)| gravity_decompose::catalog::keysem::one_image(gx.facts, att.base, c))
         };
-        let fresh = (0..n).any(|k| image(k) && gravity_decompose::ops::modifytable::is_fresh(oc, i.keys[k]));
         let covered = |v: (i32, i16)| (0..n).any(|k| image(k) && col(i.keys[k]).and_then(bare_var) == Some(v));
-        if !fresh && !reads.as_ref().is_some_and(|r| r.iter().all(|&v| covered(v))) {
+        if !reads.as_ref().is_some_and(|r| r.iter().all(|&v| covered(v))) {
             return Err(why);
         }
     }

@@ -46,8 +46,6 @@ pub struct FixtureFacts {
     pub trigs: Vec<(u32, InsteadOf)>,
     /// Per writable relation (`-- trigext` line, printed also when it has none): its trigger kinds (`Facts::trig_ext`).
     pub trig_exts: Vec<(u32, TrigExt)>,
-    /// `(seqid, cycles)` per `-- seq` line (`Facts::seq_cycles`).
-    pub seqs: Vec<(u32, bool)>,
     /// `(parent, child, has_triggers, has_rules)` per `-- part` line: the partition tree under a routing root.
     pub parts: Vec<(u32, u32, bool, bool)>,
     /// `(relid, attno, lo, hi)` per `range=lo:hi` on an att line: the column's zone extrema (`Facts::att_range`).
@@ -156,10 +154,6 @@ impl Facts for FixtureFacts {
 
     fn trig_ext(&self, relid: u32) -> TrigExt {
         self.trig_exts.iter().find(|(r, _)| *r == relid).map_or(TrigExt::UNKNOWN, |(_, t)| *t)
-    }
-
-    fn seq_cycles(&self, seqid: u32) -> Option<bool> {
-        self.seqs.iter().find(|(s, _)| *s == seqid).map(|s| s.1)
     }
 
     /// The tree walk of `hosts/src/facts.rs::leaves_under` over the `-- part` lines (none under the root = unknown).
@@ -344,8 +338,6 @@ impl FixtureFacts {
                 let flag = |key: &str| kv(&w, key).map(|v| v == "t");
                 self.parts.push((num(w[1], "parent")?, num(w[2], "child")?, flag("trig")?, flag("rules")?)); // alloc: Cold
             }
-            // `seq <oid> cycles=<t|f>`
-            Some("seq") => self.seqs.push((num(w[1], "seqid")?, kv(&w, "cycles")? == "t")), // alloc: Cold
             Some("func") => {
                 let flag = |key: &str| -> R<bool> {
                     match kv(&w, key)? {

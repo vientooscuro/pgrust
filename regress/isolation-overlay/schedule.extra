@@ -495,4 +495,4 @@ test: comparator-raise
 test: comparator-terminate
 test: void-cast
 test: chain-after-error
-test: upsert-sequence-cycle
+test: upsert-sequence-order

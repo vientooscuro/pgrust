@@ -855,11 +855,6 @@ pub trait Facts {
     fn index_coll(&self, _indexid: u32, _col: u8) -> Option<u32> {
         None
     }
-    /// D3752: whether sequence `seqid` cycles (`pg_sequence.seqcycle`); none for no sequence or a source without the
-    /// catalog (the default: a fixture). One that does not returns distinct values or raises at every `nextval` call.
-    fn seq_cycles(&self, _seqid: u32) -> Option<bool> {
-        None
-    }
     fn type_row(&self, _typid: u32) -> Option<TypeRow> {
         None
     }
