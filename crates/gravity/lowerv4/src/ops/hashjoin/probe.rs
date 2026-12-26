@@ -32,7 +32,7 @@ use crate::face::kinds::{Face, KindId};
 use crate::ops::hashjoin::face::Swap;
 use crate::face::step::{Expand, ExpandKind, StepMech, VolatileImpl};
 use crate::frame::env::Env;
-use crate::frame::frame::{Next, StepMaker};
+use crate::frame::frame::{Full, Next, StepMaker};
 use crate::frame::open::{Base, OpenWord, OpenWords};
 use crate::frame::px::{ExId, Px, WordKey};
 use crate::frame::row::{Carry, Mask, RowVals};
@@ -876,6 +876,10 @@ impl StepMech for Probe<'_> {
     }
 
     fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>) -> Carry<'e> {
+        self.lower_early(b, env, row, next, &|_, env, r| crate::frame::frame::copied(r, env.mcx))
+    }
+
+    fn lower_early<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>, full: Full<'_>) -> Carry<'e> {
         // D2361: a row lowered before the frame's window loop (frame.rs `copy_entry`: an EPQ recheck's stored COPY row, under
         // UPDATE / DELETE .. FROM a subquery) loads the header itself; its empty build takes the per-row exit below
         if self.lazy {
@@ -956,7 +960,7 @@ impl StepMech for Probe<'_> {
         // M7-PROBE (B4a): after the NULL-key miss, before the fill decision. Past `l_join` no read takes the image's memo
         // entries (the kept edge's): the memo is cleared there (`at_join`)
         if let (Some(k), Some(kv)) = (&self.kept, kv) {
-            k.exit(b, env, row, &img, kv, l_join);
+            k.exit(b, env, (row, full), &img, kv, l_join);
         }
         if self.mult {
             let c = self.lower_mult(b, env, &hv, &img, row, next, (l_join, l_miss), kept);

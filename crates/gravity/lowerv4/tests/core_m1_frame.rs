@@ -5,7 +5,7 @@ use gravity_abi::site::site;
 use gravity_interp::Interp;
 use gravity_ir::builder::{FunctionBuilder, ProgramBuilder};
 use gravity_ir::{Block, IntBinOp, IntCond, Type, Value};
-use gravity_lowerv4::face::{end::EndMech, source::SourceMech, step::StepMech};
+use gravity_lowerv4::face::{end::EndMech, source::SourceMech, step::{Expand, ExpandKind, StepMech}};
 use gravity_lowerv4::frame::frame::{self, Mask, Mechs, Next, Win, WordWin};
 use gravity_lowerv4::frame::open::{Base, OpenWord, OpenWords};
 use gravity_lowerv4::frame::row::{Carry, RowVals};
@@ -152,7 +152,11 @@ impl EndMech for SumLate {
 }
 
 /// The pipeline `source → steps → end` over a fresh context with the late lane after it: its status and the context.
-fn run<'g>(c: mcx::Mcx<'g>, source: Late, steps: mcx::PgVec<'g, mcx::PgBox<'g, dyn StepMech>>, end: SumLate) -> (i64, Vec<u64>) {
+fn run<'g>(c: mcx::Mcx<'g>, source: impl SourceMech + 'g, steps: mcx::PgVec<'g, mcx::PgBox<'g, dyn StepMech>>, end: SumLate) -> (i64, Vec<u64>) {
+    run_to(c, source, steps, end)
+}
+
+fn run_to<'g>(c: mcx::Mcx<'g>, source: impl SourceMech + 'g, steps: mcx::PgVec<'g, mcx::PgBox<'g, dyn StepMech>>, end: impl EndMech + 'g) -> (i64, Vec<u64>) {
     let rig = mcx::MemoryContext::new("GravityPlanRig");
     let desc = gravity_program::Pipeline::eligible(0, gravity_program::End::Sink, 0);
     let mut m = Mechs { k: 0, source: mcx::pg_box_dyn!(c, source => dyn SourceMech), steps, end: mcx::pg_box_dyn!(c, end => dyn EndMech), site: Some(0), desc, words: None, state_word: None };
@@ -187,4 +191,100 @@ fn late_lanes_are_filled_for_survivors_before_any_step_or_fold_reads_them() {
     // without the fill the raising qual does raise, so the checks above are not vacuous
     let (st, _) = run(c, Late(true, false), mcx::pg_vec![in c; mcx::pg_box_dyn!(c, Even(true) => dyn StepMech), mcx::pg_box_dyn!(c, Checked => dyn StepMech)], SumLate(false));
     assert_ne!(st, -5);
+}
+
+/// `Late`'s windows with the late value made per row (decode.late past the first step): `row_early`'s is a placeholder,
+/// `row_late` makes row r's r + 1 and counts itself in the row's late word.
+struct ByRow;
+
+impl SourceMech for ByRow {
+    fn open_words(&self, w: &mut OpenWords) {
+        Late(false, false).open_words(w);
+    }
+    fn open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) -> Value {
+        Late(false, false).open(b, env)
+    }
+    fn next_window(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, l_eof: Block) -> Win {
+        Late(false, false).next_window(b, env, l_eof)
+    }
+    fn row<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, win: &Win, j: Value, carry: Carry<'e>, next: Value) -> RowVals<'e> {
+        Late(false, false).row(b, env, win, j, carry, next)
+    }
+    fn late_at(&self) -> usize {
+        1
+    }
+    fn row_early<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, win: &Win, j: Value, carry: Carry<'e>, next: Value) -> RowVals<'e> {
+        let mut row = self.row(b, env, win, j, carry, next);
+        row.vals[0] = (b.iconst(I64, -1), None);
+        row
+    }
+    fn row_late<'x, 'e: 'x>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, _win: &Win, mut row: RowVals<'x>) -> RowVals<'x> {
+        let p = late_at(b, env, row.at);
+        let made = b.load(I64, p, 0);
+        let made = b.int_bin(IntBinOp::Add, made, env.one);
+        b.store(p, 0, made);
+        let odd = b.int_bin(IntBinOp::And, row.at, env.one);
+        let null = b.icmp(IntCond::Ne, odd, env.zero);
+        row.vals[0] = (b.int_bin(IntBinOp::Add, row.at, env.one), Some(null));
+        row
+    }
+}
+
+/// A join whose every fourth row has no match and whose others have as many as the row's index says (1, 2 or 3).
+struct Matches;
+
+impl StepMech for Matches {
+    fn expand(&self) -> Option<Expand> {
+        Some(Expand { kind: ExpandKind::Chain, offset: 0, held: 0 })
+    }
+    fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>) -> Carry<'e> {
+        let three = b.iconst(I64, 3);
+        let n = b.int_bin(IntBinOp::And, row.at, three);
+        let (l_head, l_body, l_done) = (b.create_block(&[I64, I64]), b.create_block(&[]), b.create_block(&[]));
+        b.br(l_head, &[env.zero, row.carry.out]);
+        b.switch_to(l_head);
+        env.bounded.push(l_head);
+        let (i, out) = (b.block_params(l_head)[0], b.block_params(l_head)[1]);
+        let more = b.icmp(IntCond::Slt, i, n);
+        b.cond_br(more, (l_body, &[]), (l_done, &[]));
+        b.switch_to(l_body);
+        let r = RowVals {
+            row: gravity_lowerv4::cell::Row::new_in(env.mcx),
+            vals: mcx::to_vec_in(&row.vals[..], env.mcx),
+            cols: mcx::PgVec::new_in(env.mcx),
+            carry: Carry::new(out, env.mcx),
+            next: row.next,
+            at: row.at,
+        };
+        let c = next(b, env, &r);
+        let i1 = b.int_bin(IntBinOp::Add, i, env.one);
+        b.br(l_head, &[i1, c.out]);
+        b.switch_to(l_done);
+        Carry::new(out, env.mcx)
+    }
+}
+
+/// `SumLate` that counts a NULL's value a thousandfold: the flag is the value's own.
+struct SumNull;
+
+impl EndMech for SumNull {
+    fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, _x: &Exits) -> Carry<'e> {
+        let (v, null) = row.vals[0];
+        let k = b.iconst(I64, 1000);
+        let big = b.int_bin(IntBinOp::Mul, v, k);
+        let v = b.select(null.expect("the late cell has a flag"), big, v);
+        Carry::new(b.int_bin(IntBinOp::Add, row.carry.out, v), env.mcx)
+    }
+}
+
+#[test]
+fn a_matched_rows_late_cells_are_made_once_however_many_matches_it_has() {
+    let rig = mcx::MemoryContext::new("test");
+    let c = rig.mcx();
+    let (st, ctx) = run_to(c, ByRow, mcx::pg_vec![in c; mcx::pg_box_dyn!(c, Matches => dyn StepMech)], SumNull);
+    let want: u64 = (0..210u64).map(|r| (r & 3) * (r + 1) * if r & 1 == 1 { 1000 } else { 1 }).sum();
+    assert_eq!((st, ctx[(site_off(0) + site::ROWS_OUT) / 8]), (-5, want));
+    for r in 0..210 {
+        assert_eq!(ctx[LATE + r], (r & 3 != 0) as u64, "row {r}: an unmatched one is never made, a matched one once");
+    }
 }
