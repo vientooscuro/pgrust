@@ -480,7 +480,7 @@ pub fn make_join_rel(
     if is_dummy_rel(&run.root, joinrel) {
         return Ok(Some(joinrel));
     }
-    let restrictlist: &[types_pathnodes::RinfoId] = restrictlist.leak();
+    let restrictlist = run.root.shared_clauses(restrictlist);
     populate_joinrel_with_paths(run, rel1, rel2, joinrel, &sjinfo, restrictlist)?;
     Ok(Some(joinrel))
 }
@@ -1336,7 +1336,7 @@ fn try_partitionwise_join<'mcx>(
         for &rid in parent_restrictlist.iter() {
             child_restrictlist.push(crate::inherit::adjust_child_rinfo(run, rid, &appinfos)?);
         }
-        let child_restrictlist = mcx::vec_borrow_in(mcx, child_restrictlist)?;
+        let child_restrictlist = run.root.shared_clauses(child_restrictlist);
 
         let child_joinrel = match run.root.rel(joinrel).part_rels[cnt_parts] {
             Some(cj) => cj,

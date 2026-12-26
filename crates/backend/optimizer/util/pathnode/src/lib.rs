@@ -3941,7 +3941,7 @@ fn joinrel_param_info<'mcx>(
     own.extend_from_slice(restrict_clauses);
     let param_info =
         get_joinrel_parampathinfo(run, joinrel, outer_path, inner_path, sjinfo, required_outer, &mut own)?;
-    Ok((param_info, mcx::vec_borrow_in(run.mcx, own)?))
+    Ok((param_info, run.root.shared_clauses(own)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3982,7 +3982,7 @@ pub fn create_nestloop_path<'mcx>(
         }
         let param_info =
             get_joinrel_parampathinfo(run, joinrel, outer_path, inner_path, sjinfo, required_outer, &mut own)?;
-        (param_info, mcx::vec_borrow_in(mcx, own)?)
+        (param_info, run.root.shared_clauses(own))
     } else {
         joinrel_param_info(run, joinrel, outer_path, inner_path, sjinfo, required_outer, restrict_clauses)?
     };

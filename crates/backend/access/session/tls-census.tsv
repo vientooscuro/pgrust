@@ -125,6 +125,7 @@ backend/access/nbtree/nbtree/src/tests.rs	PRED_LOCK_RELATION_CALLS	non-session
 backend/access/nbtree/nbtree/src/tests.rs	READS	non-session
 backend/access/nbtree/nbtree/src/tests.rs	WAL	non-session
 backend/access/nbtree/nbtree/src/tests.rs	WAL_CRIT	non-session
+backend/access/nbtree/nbtree/src/tests.rs	LOCKED	non-session
 backend/access/nbtree/nbtsort/src/pool.rs	BT_CX	non-session
 backend/access/pgrcolumnar/pgrc_am/src/session.rs	CANDIDATES	non-session
 backend/access/pgrcolumnar/pgrc_am/src/session.rs	CIDS_CHARGE	non-session	D4537: the Session charge on PUBLISH_CIDS' bytes

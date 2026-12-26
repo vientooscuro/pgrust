@@ -2238,6 +2238,8 @@ pub struct PlannerInfo<'mcx> {
     // boundary. Not in the C struct (C shares these by raw pointer).
     pub rel_arena: PgVec<'mcx, RelOptInfo<'mcx>>,
     pub path_arena: PathStore<'mcx>,
+    /// The clause lists join paths share (`shared_clauses`), each once: a GEQO run makes the same few for every tour.
+    pub clause_lists: mcx::PgFxHashMap<'mcx, &'mcx [RinfoId], ()>,
     pub rinfo_arena: PgVec<'mcx, RestrictInfo<'mcx>>,
     pub em_arena: PgVec<'mcx, EquivalenceMember<'mcx>>,
     pub ph_info_arena: PgVec<'mcx, PlaceHolderInfo<'mcx>>,
@@ -2338,6 +2340,7 @@ impl<'mcx> PlannerInfo<'mcx> {
             gravity_width_cost: GravityWidthCost::new(mcx),
             rel_arena: PgVec::new_in(mcx),
             path_arena: PathStore::new(mcx),
+            clause_lists: mcx::PgFxHashMap::with_hasher_in(Default::default(), mcx),
             rinfo_arena: PgVec::new_in(mcx),
             em_arena: PgVec::new_in(mcx),
             ph_info_arena: PgVec::new_in(mcx),
@@ -2509,6 +2512,16 @@ impl<'mcx> PlannerInfo<'mcx> {
     #[inline]
     pub fn alloc_path(&mut self, path: PathNode<'mcx>) -> PathId {
         self.path_arena.alloc(path)
+    }
+
+    /// `list` for a join path to hold: the one kept already, if there is an equal one.
+    pub fn shared_clauses(&mut self, list: PgVec<'mcx, RinfoId>) -> &'mcx [RinfoId] {
+        if let Some((&kept, ())) = self.clause_lists.get_key_value(&list[..]) {
+            return kept;
+        }
+        let kept: &'mcx [RinfoId] = list.leak();
+        self.clause_lists.insert(kept, ());
+        kept
     }
 
     /// C pfree(path) in add_path / add_partial_path: the caller guarantees no
@@ -3080,7 +3093,7 @@ mcx::forget_safe_struct!(
     AggInfo<'_> { aggrefs, transno, shareable, finalfn_oid },
     AggTransInfo<'_> { args, aggfilter, transfn_oid, serialfn_oid, deserialfn_oid, combinefn_oid, aggtranstype, aggtranstypmod, transtypeLen, transtypeByVal, aggtransspace, initValue, initValueIsNull, initValueImage },
     TargetEntryNode<'_> { expr, resno, resname, ressortgroupref, resorigtbl, resorigcol, resjunk },
-    PlannerInfo<'_> { mcx, parse, command_type, glob, query_level, parent_root, plan_params, outer_params, simple_rel_array, simple_rel_array_size, simple_rte_array, append_rel_array, all_baserels, outer_join_rels, all_query_rels, join_rel_list, join_rel_hash, join_rel_level, join_cur_level, init_plans, cte_plan_ids, cte_list, cte_scan_params, multiexpr_params, join_domains, eq_classes, ec_merging_done, canon_pathkeys, left_join_clauses, right_join_clauses, full_join_clauses, join_info_list, last_rinfo_serial, all_result_relids, leaf_result_relids, append_rel_list, row_identity_vars, rowMarks, placeholder_list, placeholder_array, placeholder_array_size, fkey_list, query_pathkeys, group_pathkeys, num_groupby_pathkeys, window_pathkeys, distinct_pathkeys, sort_pathkeys, setop_pathkeys, part_schemes, initial_rels, upper_rels, upper_targets, processed_groupClause, processed_distinctClause, update_colnos, grouping_map, minmax_aggs, total_table_pages, tuple_fraction, limit_tuples, qual_security_level, hasJoinRTEs, hasLateralRTEs, hasHavingQual, hasPseudoConstantQuals, hasAlternativeSubPlans, placeholdersFrozen, hasRecursion, group_rtindex, agginfos, aggtransinfos, numOrderedAggs, numOrderByAggs, hasNonPartialAggs, hasNonSerialAggs, wt_param_id, non_recursive_path, non_recursive_rows, self_ref_wt_params, curOuterRels, curOuterParams, partColsUpdated, join_search_private, isAltSubplan, isUsedSubplan, gravity_nested, gravity_width_cost, rel_arena, path_arena, rinfo_arena, em_arena, ph_info_arena, node_arena, pathtarget_arena },
+    PlannerInfo<'_> { mcx, clause_lists, parse, command_type, glob, query_level, parent_root, plan_params, outer_params, simple_rel_array, simple_rel_array_size, simple_rte_array, append_rel_array, all_baserels, outer_join_rels, all_query_rels, join_rel_list, join_rel_hash, join_rel_level, join_cur_level, init_plans, cte_plan_ids, cte_list, cte_scan_params, multiexpr_params, join_domains, eq_classes, ec_merging_done, canon_pathkeys, left_join_clauses, right_join_clauses, full_join_clauses, join_info_list, last_rinfo_serial, all_result_relids, leaf_result_relids, append_rel_list, row_identity_vars, rowMarks, placeholder_list, placeholder_array, placeholder_array_size, fkey_list, query_pathkeys, group_pathkeys, num_groupby_pathkeys, window_pathkeys, distinct_pathkeys, sort_pathkeys, setop_pathkeys, part_schemes, initial_rels, upper_rels, upper_targets, processed_groupClause, processed_distinctClause, update_colnos, grouping_map, minmax_aggs, total_table_pages, tuple_fraction, limit_tuples, qual_security_level, hasJoinRTEs, hasLateralRTEs, hasHavingQual, hasPseudoConstantQuals, hasAlternativeSubPlans, placeholdersFrozen, hasRecursion, group_rtindex, agginfos, aggtransinfos, numOrderedAggs, numOrderByAggs, hasNonPartialAggs, hasNonSerialAggs, wt_param_id, non_recursive_path, non_recursive_rows, self_ref_wt_params, curOuterRels, curOuterParams, partColsUpdated, join_search_private, isAltSubplan, isUsedSubplan, gravity_nested, gravity_width_cost, rel_arena, path_arena, rinfo_arena, em_arena, ph_info_arena, node_arena, pathtarget_arena },
 );
 
 // partsupfunc exempt: plain fmgr_info resolutions, fn_expr never set on the
