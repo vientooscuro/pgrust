@@ -752,10 +752,8 @@ fn endpoint_datum_copy_bounded<'mcx>(
                     2 + match *p.add(1) {
                         18 => 16,
                         1 => 8,
-                        2 | 3 => panic!(
-                            "endpoint_datum_copy: expanded-object flatten (EOH_flatten_into) unported"
-                        ),
-                        tag => panic!("endpoint_datum_copy: unknown vartag {tag}"),
+                        // no index holds an expanded object, and the leaf page may be locked
+                        _ => return Err(endpoint_page_overrun()),
                     }
                 } else if b0 & 0x01 != 0 {
                     (b0 as usize >> 1) & 0x7F
