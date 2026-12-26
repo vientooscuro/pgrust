@@ -174,8 +174,17 @@ macro_rules! rep_dispatch {
     };
 }
 
+/// A late column's cell (`At::Late`) is a placeholder until its row is made whole: a step that reads it before is a wrong
+/// plan of the late point, never a value.
+fn filled(node: i32, c: &crate::cell::Cell) {
+    if matches!(c.at, crate::cell::At::Late(_)) {
+        crate::refuse!(node, crate::admit::refusal::Reason::Bug { payload: "a late column read before its row is made" });
+    }
+}
+
 /// `datum`, memoised per (row, cell): the second read of a cell in a row reuses the first's values.
 pub fn datum(cx: &mut Lx, c: CellRef<'_>, tf: &TypeFacts) -> (Value, Value) {
+    filled(cx.node, c.cell);
     if let Some(v) = cx.memo.get(c) {
         return v;
     }
@@ -188,6 +197,7 @@ pub fn datum(cx: &mut Lx, c: CellRef<'_>, tf: &TypeFacts) -> (Value, Value) {
 /// The only way a value outlives its row: nothing is emitted when the cell's life already reaches `until`. A copying arm
 /// takes its bytes from `cx.space`.
 pub fn retain(cx: &mut Lx, c: CellRef<'_>, tf: &TypeFacts, until: Until, home: RetainHome) -> Kept {
+    filled(cx.node, c.cell);
     let reaches = match home {
         RetainHome::Record(l) | RetainHome::Run(l) | RetainHome::Spool(l) => c.cell.life.reaches_into(until, l),
         RetainHome::Frame => c.cell.life.reaches(until),
@@ -254,6 +264,7 @@ pub use types_core::catalog::INTERNALOID;
 /// The datum of a cell of `bytes`-byte words and its null flag: a lane cell's `val` is its element's address (the source's
 /// row), loaded by `gravity_expr`'s lane rule (8 as is, 4 / 2 sign-extended, 1 zero-extended); any other cell's `val` is the word.
 pub fn datum_word(cx: &mut Lx, c: CellRef<'_>, bytes: u8) -> (Value, Value) {
+    filled(cx.node, c.cell);
     let null = match c.null {
         Some(n) => n,
         None => cx.b.bconst(false),
@@ -298,3 +309,18 @@ pub(crate) fn storage_align<'m>(catalog: &dyn gravity_expr::Catalog<'m>, t: u32)
 }
 
 pub(crate) use crate::effects::visible::rep::user_reach;
+
+#[cfg(test)]
+mod late_cell_tests {
+    use crate::cell::{At, Cell, CellHome, CellLife, Nullable};
+    use gravity_program::{NumTypmod, Rep, Until};
+
+    #[test]
+    fn a_late_cell_is_no_value_until_its_row_is_made() {
+        let life = CellLife { until: Until::Statement, home: CellHome::FrameSlot };
+        let cell = |at| Cell { rep: Rep::VarlenaPtr, typid: 25, num: NumTypmod::NONE, life, at, null: Nullable::Maybe };
+        let refused = |at| std::panic::catch_unwind(|| super::filled(3, &cell(at))).is_err();
+        assert!(refused(At::Late(0)));
+        assert!(!refused(At::Slot(0)) && !refused(At::Value(0)));
+    }
+}
