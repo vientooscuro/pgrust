@@ -48,6 +48,7 @@ ipc_seams = { path = "../../../storage/ipc/ipc_seams" }
 # Process-wide shared statements (src/shared.rs): the invalidation generations
 # their validity is keyed by, the database OID of their key, their ledger account.
 l2cache = { path = "../l2cache" }
+gravity_deps = { path = "../../../../gravity/deps" } # what an analysis and a planning read of the catalog (`shared`)
 init_small = { path = "../../init/init_small" }
 memledger = { path = "../../../../_support/memledger" }
 # The journal's and the replay's counts, printed with the store's.

@@ -568,6 +568,11 @@ impl SiteRecipe {
         self.heap_fetches.clone()
     }
 
+    /// The walk's run bound cell (`set_run`), shared by every clone of the recipe; `None` when nothing bounds its runs.
+    pub fn run_cell(&self) -> Option<Arc<AtomicU64>> {
+        self.run.clone()
+    }
+
     /// The heap's attribute count the recipe was built over (a rebind checks the relation did not change shape).
     pub fn heap_natts(&self) -> i32 {
         self.heap_natts

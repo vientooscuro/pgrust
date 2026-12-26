@@ -2461,6 +2461,7 @@ pub fn shared_cache() -> &'static gravity_program::cache::SharedCache<SharedProg
 pub fn forget_database(db: Oid) {
     // D4632: and the memory history's keys of the dropped database
     gravity_driver::mem::feedback::forget_db(db);
+    plancache::ForgetSharedDatabase(db);
     if SHARED.get().is_some() {
         drop_shared_where(|v| v.1 .0.db == db);
         front_tier::forget_database(db);

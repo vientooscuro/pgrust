@@ -486,6 +486,7 @@ fn ready_state(mcx: Mcx<'_>, state: &mut LoopState) -> PgResult<()> {
     state.send_ready_for_query = false;
     // Before the trims, which may drop the plan it copies.
     extended_query::publish_offer();
+    extended_query::repeat::settle();
     // D3652 P8: the cache cap trims, off the statement's latency (after its ReadyForQuery) and before the memory release.
     crate::passivate::trim_caches_at_idle()?;
     crate::passivate::release_after_statement()?;

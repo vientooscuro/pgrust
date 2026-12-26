@@ -35,8 +35,8 @@ pub(super) struct Tpl {
     /// Each computed key's word: its expression is read again at BIND from this execution's graph (the admission's graph
     /// arena is reset after admission, so a node it built, an InitPlan's parameter rewrite, never outlives it), or on a
     /// front-key hit from this execution's plan node (`plan`).
-    words: TplVec<u16>,
-    ids: TplVec<i32>,
+    words: List<u16>,
+    ids: List<i32>,
     node_id: i32,
     /// D2754: what a front-key hit, bound without the graph, reads instead (`plan_keys`); `None` when the walk is outside
     /// the main graph or a key is not one of its plan node's own expressions (decompose built it: an InitPlan parameter
@@ -54,7 +54,74 @@ pub(super) struct Tpl {
 /// expressions; a tag that differs refuses (fail closed).
 struct PlanKeys {
     parallel: bool,
-    at: TplVec<(usize, usize, types_nodes::NodeTag)>,
+    at: List<(usize, usize, types_nodes::NodeTag)>,
+}
+
+/// A template's list: in its recipe set's root, or its own block in a copy that crosses threads (`portable`).
+enum List<T> {
+    Root(TplVec<T>),
+    Own(Box<[T]>),
+}
+
+impl<T> std::ops::Deref for List<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self {
+            List::Root(v) => v,
+            List::Own(b) => b,
+        }
+    }
+}
+
+impl<T: Copy> List<T> {
+    fn own(&self) -> List<T> {
+        List::Own(Box::from(&**self)) // alloc: Cold
+    }
+}
+
+/// A computed-key template another backend may copy (admit front_tier.rs `rung_portable`): its walk detached, its lists
+/// its own. The keys' expressions are no part of it: a front-key hit reads them from its own plan (`PlanKeys`), so a
+/// template that binds from the graph alone is this backend's.
+pub(crate) fn portable(any: &(dyn core::any::Any + Send + Sync)) -> Option<Arc<dyn core::any::Any + Send + Sync>> {
+    let t = any.downcast_ref::<Tpl>()?;
+    let k = t.plan.as_ref()?;
+    let plan = Some(PlanKeys { parallel: k.parallel, at: k.at.own() });
+    Some(Arc::new(Tpl { leaf: t.leaf.detached()?, words: t.words.own(), ids: t.ids.own(), node_id: t.node_id, plan, leader: t.leader })) // alloc: Cold
+}
+
+/// admit front_tier.rs `tests`: a template over `leaf` with lists of a recipe set's root, `at` its keys' positions.
+#[cfg(test)]
+pub(crate) fn fixture_tpl(leaf: SiteRecipe, words: TplVec<u16>, ids: TplVec<i32>, at: Option<TplVec<(usize, usize, types_nodes::NodeTag)>>) -> RecipeTpl {
+    let plan = at.map(|at| PlanKeys { parallel: false, at: List::Root(at) });
+    RecipeTpl::Rung(Arc::new(Tpl { leaf, words: List::Root(words), ids: List::Root(ids), node_id: 3, plan, leader: true })) // alloc: Cold
+}
+
+/// What a computed-key template holds beside its walk.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn fixture_read(any: &(dyn core::any::Any + Send + Sync)) -> (Vec<u16>, Vec<i32>, Vec<(usize, usize, types_nodes::NodeTag)>, i32, bool) {
+    let t = any.downcast_ref::<Tpl>().expect("a computed-key template");
+    (t.words.to_vec(), t.ids.to_vec(), t.plan.as_ref().expect("bound from a plan").at.to_vec(), t.node_id, t.leader)
+}
+
+/// The cells an execution writes through a computed-key template's walk: its heap fetches and its run bound.
+#[cfg(test)]
+pub(crate) fn fixture_cells(any: &(dyn core::any::Any + Send + Sync)) -> [Arc<core::sync::atomic::AtomicU64>; 2] {
+    let leaf = &any.downcast_ref::<Tpl>().expect("a computed-key template").leaf;
+    [leaf.heap_fetch_cell(), leaf.run_cell().expect("a bounded walk")]
+}
+
+/// A front-key hit's bind of a computed-key template over `pstmt`: the key expressions it compiled, or `None` when refused.
+#[cfg(test)]
+pub(crate) fn fixture_bind(any: Arc<dyn core::any::Any + Send + Sync>, mcx: mcx::Mcx<'static>, pstmt: &'static types_nodes::plannodes::PlannedStmt<'static>) -> Option<Vec<(u16, Node<'static>)>> {
+    let mut reg = HostRegistry::new();
+    let cx = BindCx { graph: None, mcx, front: Some(pstmt), plan: Some(pstmt), owner: None };
+    match bind(&RecipeTpl::Rung(any.clone()), &mut reg, &cx, &mut shapes::key_exprs_for(0)).expect("a bind") {
+        Ok(bound) => assert!(bound && reg.len() == 1, "one recipe bound"),
+        Err(_) => return None,
+    }
+    let (t, mut keys) = (any.downcast_ref::<Tpl>()?, Vec::new()); // alloc: Cold
+    plan_found(pstmt, t, t.plan.as_ref()?, &mut |w, v| keys.push((w, v)), &mut |_| {}).then_some(keys) // alloc: Cold
 }
 
 /// Whether `t` is a computed-key template a front-key hit binds from the statement's plan (`Tpl::plan`): admit/mod.rs
@@ -103,7 +170,7 @@ fn plan_keys(cx: &AdmitCx<'_>, keys: &[gravity_decompose::IndexKey<'_>], host: &
         Some(x) if all => cx.lists.push(&mut at, x),
         _ => all = false,
     }, &mut |_| {})?;
-    (all && at.len() == n).then_some(PlanKeys { parallel, at })
+    (all && at.len() == n).then_some(PlanKeys { parallel, at: List::Root(at) })
 }
 
 /// D2754: the computed keys a front-key hit binds, read from this execution's plan node at `k`'s positions, each to
@@ -188,7 +255,7 @@ fn template(cx: &AdmitCx<'_>, keys: &[gravity_decompose::IndexKey<'_>], host: &d
     // the keys `admit` counted, walked again: the same answer
     let _ = computed_keys(keys, host, &mut |w, _| cx.lists.push(&mut words, w), &mut |id| if !ids.contains(&id) { cx.lists.push(&mut ids, id) });
     let plan = plan_keys(cx, keys, host, n);
-    RecipeTpl::Rung(Arc::new(Tpl { leaf, words, ids, node_id: cx.node_id, plan, leader: cx.leader })) // alloc: Program
+    RecipeTpl::Rung(Arc::new(Tpl { leaf, words: List::Root(words), ids: List::Root(ids), node_id: cx.node_id, plan, leader: cx.leader })) // alloc: Program
 }
 
 /// A computed-key template into this execution's registry: each key compiled once over this execution's parameters.

@@ -1026,6 +1026,18 @@ fn lookup_proof_cache<'mcx>(
 
     if let Some(e) = existing {
         if if refute_it { e.have_refute } else { e.have_implic } {
+            // The rows the proof rests on, read again for whoever records the planning.
+            let (test_op, same_subexprs) = if refute_it {
+                (e.refute_test_op, e.same_subexprs_refutes)
+            } else {
+                (e.implic_test_op, e.same_subexprs_implies)
+            };
+            if test_op != InvalidOid {
+                lsyscache::op_volatile(test_op)?;
+            }
+            if same_subexprs {
+                lsyscache::op_volatile(clause_op)?;
+            }
             return Ok(e);
         }
     }
@@ -1518,13 +1530,17 @@ mod tests {
         assert!(!clause_is_strict_for(mcx, converted, other, false).unwrap());
     }
 
-    #[test]
-    fn proof_cache_store_keeps_mid_lookup_invalidation() {
+    fn empty_proof_cache() {
         OPR_PROOF_CACHE.with(|cell| {
             let cache_mcx = ::mcx::session_root("Btree proof lookup cache").mcx();
             *cell.borrow_mut() =
                 Some(ManuallyDrop::new(PgHashMap::with_capacity_in(8, cache_mcx)));
         });
+    }
+
+    #[test]
+    fn proof_cache_store_keeps_mid_lookup_invalidation() {
+        empty_proof_cache();
         let key = (901, 902);
         store_proof_half(key, false, 903, true);
         // The pg_amop callback fires during the refute half's lookups.
@@ -1535,5 +1551,27 @@ mod tests {
         let cached = OPR_PROOF_CACHE
             .with(|cell| cell.borrow().as_ref().unwrap().get(&key).copied().unwrap());
         assert!(!cached.have_implic && cached.have_refute);
+    }
+
+    // A recording of the planning takes the rows a cached proof rests on: an
+    // operator with no pg_operator row shows which ones the hit reads.
+    #[test]
+    fn a_proof_cache_hit_reads_the_rows_of_its_proof() {
+        setup();
+        empty_proof_cache();
+        const INT4EQ: Oid = 96;
+        const GONE: Oid = 999_999;
+        let ctx = MemoryContext::new("t");
+        for refute_it in [false, true] {
+            let hit = |pred_op, clause_op, test_op, same_subexprs| {
+                store_proof_half((pred_op, clause_op), refute_it, test_op, same_subexprs);
+                lookup_proof_cache(ctx.mcx(), pred_op, clause_op, refute_it)
+            };
+            assert!(hit(901, GONE, InvalidOid, false).is_ok());
+            assert!(hit(902, GONE, INT4EQ, false).is_ok());
+            assert!(hit(903, INT4EQ, INT4EQ, true).is_ok());
+            assert!(hit(904, INT4EQ, GONE, false).is_err(), "the test operator's row");
+            assert!(hit(905, GONE, INT4EQ, true).is_err(), "the clause operator's row");
+        }
     }
 }

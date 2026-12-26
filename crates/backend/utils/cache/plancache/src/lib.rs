@@ -36,11 +36,11 @@ mod unnamed;
 pub use ladder::{replannable, replannable_lock, replannable_write, GetAdmittedPlan};
 pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanLives, CachedPlanNotes, CachedPlanSharedSelect,
-    CachedPlanSlotBound, CachedPlanSlotGeneric, CachedPlanStands, InlinedBodyReadsSession, LinkSharedExpression,
+    CachedPlanSlotBound, CachedPlanSlotGeneric, CachedPlanStands, ForgetSharedDatabase, InlinedBodyReadsSession, LinkSharedExpression,
     LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedRowTypes, NoteInlinedSessionLiteral, NoteSharedStatement,
     KeptNote, PlanNote, PlanNotes, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan,
     ShareFunctionSource, SharedEvent,
-    SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
+    SharedByRow, SharedFunctionProbe, SharedProbe, SharedStatement, SharedStatementCandidates, SharedStatementProbe,
     SharedStatementStats, UnlinkSharedFunction, WithCachedPlanQueryList,
 };
 pub use unnamed::{GetBoundPlan, GetFunctionPlan};
@@ -122,6 +122,10 @@ struct CachedPlanSource {
     // query list are still the published entry's. Every reader of either goes
     // through shared::materialize or shared::peek.
     lazy: Option<shared::SharedStatement>,
+    // Its analysis and its plannings are recorded: a statement this session may publish.
+    records: bool,
+    // What its analysis read of the catalog, until its publication is settled; an adopted source's are its entry's.
+    reads: Option<Box<gravity_deps::Deps>>,
     // Holds `query_string` and `param_types` of a source made from an entry, past `lazy`.
     #[allow(dead_code)]
     head: Option<shared::HeadPin>,
@@ -190,6 +194,8 @@ struct CachedPlan {
     generation: i32,
     is_saved: bool,
     is_valid: bool,
+    // What its planning read of the catalog, as `CachedPlanSource::reads`.
+    reads: Option<Box<gravity_deps::Deps>>,
     // Who passed the plan's EXECUTE checks last: the user, and the view of the catalogs they were made under.
     start_checked: Option<(Oid, u64)>,
     // Null for a plan read from a published entry until something of its own
@@ -671,6 +677,8 @@ fn create_cached_plan_flags(
         lazy: None,
         head: None,
         left_entry: false,
+        records: false,
+        reads: None,
         share: None,
         share_word: 0,
         share_readopts: false,
@@ -822,13 +830,18 @@ pub fn CachedPlanIdleBytes(h: CachedPlanSourceHandle) -> Option<usize> {
             .checked_add(src.binding.as_ref().map_or(0, Vec::capacity))?
             // The trees it would otherwise have copied: held alive by this source.
             .checked_add(src.lazy.as_ref().map_or(0, shared::SharedStatement::source_bytes))?;
+        let read = src.lazy.as_ref().map(|e| (e.address(), e.idle_plan_bytes()));
         let plan = plan_mut(pc, gplan);
         let own = (!plan.plan_ctx.is_null()).then(|| ctx_ref(plan.plan_ctx).subtree_used());
         if !plan.is_valid || (own.is_none() && plan.shared.is_none()) {
             return None;
         }
         // A plan read in place keeps its entry alive as the source's lazy trees do.
-        bytes.checked_add(own.unwrap_or(0))?.checked_add(plan.shared.as_ref().map_or(0, shared::SharedStatement::plan_bytes))
+        let idle = match read {
+            Some((entry, idle)) if plan.shared.as_ref().map(shared::SharedStatement::address) != Some(entry) => idle,
+            _ => 0,
+        };
+        bytes.checked_add(own.unwrap_or(0) + idle)?.checked_add(plan.shared.as_ref().map_or(0, shared::SharedStatement::plan_bytes))
     })
 }
 
@@ -1117,6 +1130,11 @@ pub fn RestartCachedPlan(h: CachedPlanSourceHandle) {
 /// The statement's analysis may still be shared. The handle may be stale.
 pub fn CachedPlanIsOwn(cplan: CachedPlanHandle) -> bool {
     with_cache(|pc| shared::plan_opt(pc, cplan).is_some_and(|p| p.own_constant || p.withheld))
+}
+
+/// This plan was taken from a published entry, not made here. The handle may be stale.
+pub fn CachedPlanIsCopied(cplan: CachedPlanHandle) -> bool {
+    with_cache(|pc| shared::plan_opt(pc, cplan).is_some_and(|p| p.shared.is_some()))
 }
 
 fn bump_inval_counter() {
@@ -1442,6 +1460,7 @@ fn RevalidateCachedQuery(
         src.rung = None;
         src.rewrites += 1;
         src.query_list = &[];
+        (src.records, src.reads) = (false, None);
         src.planner_locks = None;
         src.relation_oids = &[];
         src.inval_items = &[];
@@ -1721,15 +1740,23 @@ fn BuildCachedPlan(
     boundParams: ParamListHandle,
     queryEnv: QueryEnvHandle,
 ) -> PgResult<CachedPlanHandle> {
-    // The planner's input is a copy of the source's own query list.
-    shared::materialize(h)?;
+    // The planner is given a copy of the query list, the source's own or the published one it reads: `held` keeps that
+    // to the end, whatever becomes of the source or the entry while it plans, by an error or an unwind too.
+    let held = shared::hold_valid(h);
+    if held.is_none() {
+        shared::materialize(h)?;
+    }
     // Invalidated since GetCachedPlan's revalidation: re-analyze without releasing the generic plan the caller may hold.
     if !with_source(h, |src| src.is_valid) {
         RevalidateCachedQuery(h, queryEnv, false)?;
     }
     let (query_list, rewrites, query_string, cursor_options, requires_snapshot, hint, rung) = with_source(h, |src| {
-        let hint = if src.query_ctx.is_null() { usize::MAX } else { ctx_ref(src.query_ctx).subtree_used() };
-        (src.query_list, src.rewrites, src.query_string, src.cursor_options, src.requires_snapshot, hint, src.rung)
+        let hint = match &held {
+            Some(entry) => entry.query_bytes(),
+            None if src.query_ctx.is_null() => usize::MAX,
+            None => ctx_ref(src.query_ctx).subtree_used(),
+        };
+        (held.as_ref().map_or(src.query_list, |entry| entry.queries()), src.rewrites, src.query_string, src.cursor_options, src.requires_snapshot, hint, src.rung)
     });
 
     let plan_ctx = copy_context("CachedPlan", hint);
@@ -1737,9 +1764,11 @@ fn BuildCachedPlan(
     let settings = guc::store::plan_settings_fingerprint();
     let outer = shared::begin_plan();
     let folds = fmgr_core::withheld_folds();
+    let reading = with_source(h, |src| src.records).then(gravity_deps::Recording::start);
     let result = ladder::under(rung, || {
         build_stmt_list(ctx_mcx(plan_ctx), query_list, query_string, cursor_options, requires_snapshot, boundParams)
     });
+    let reads = reading.map(|r| Box::new(r.finish()));
     let inlined = shared::end_plan(outer);
     let own_constant = inlined.literal || inlined.folded;
     let withheld = fmgr_core::withheld_folds() != folds;
@@ -1815,6 +1844,7 @@ fn BuildCachedPlan(
             generation,
             is_saved: false,
             is_valid: true,
+            reads,
             start_checked: None,
             plan_ctx,
             shared: None,
@@ -2461,6 +2491,33 @@ pub fn CachedPlanGetTargetList<'mcx>(
         });
     }
     Ok(out)
+}
+
+/// What the analysis that filled the source read of the catalog, recorded from before its parse. The source's plannings
+/// are recorded from now on, until it is analyzed anew.
+pub fn KeepCachedPlanReads(h: CachedPlanSourceHandle, reads: gravity_deps::Deps) {
+    with_source(h, |src| (src.records, src.reads) = (true, Some(Box::new(reads))));
+}
+
+/// The statement was published or will not be: what was recorded for that goes. The handle may be stale.
+pub fn DropCachedPlanReads(h: CachedPlanSourceHandle) {
+    with_cache(|pc| {
+        let Some(src) = shared::source_opt(pc, h) else { return };
+        src.reads = None;
+        if let Some(plan) = src.gplan {
+            plan_mut(pc, plan).reads = None;
+        }
+    });
+}
+
+/// The source is offered to nobody from here on: nothing is recorded for it either. The handle may be stale.
+pub fn StopCachedPlanReads(h: CachedPlanSourceHandle) {
+    DropCachedPlanReads(h);
+    with_cache(|pc| {
+        if let Some(src) = shared::source_opt(pc, h) {
+            src.records = false;
+        }
+    });
 }
 
 pub fn CachedPlanParamTypes(h: CachedPlanSourceHandle) -> &'static [Oid] {
