@@ -2912,6 +2912,27 @@ mod tests {
     }
 
     #[test]
+    fn equal_clause_lists_are_kept_once() {
+        let cx = MemoryContext::new("pathnodes_test");
+        let mut root = PlannerInfo::new(cx.mcx());
+        let list = |ids: &[u32]| {
+            let mut v = PgVec::new_in(cx.mcx());
+            v.extend(ids.iter().map(|&i| RinfoId(i)));
+            v
+        };
+        let first = root.shared_clauses(list(&[1, 2]));
+        assert!(core::ptr::eq(first, root.shared_clauses(list(&[1, 2]))));
+        for other in [&[2, 1][..], &[1], &[1, 2, 3], &[]] {
+            let kept = root.shared_clauses(list(other));
+            assert_eq!(kept, &list(other)[..]);
+            assert!(!core::ptr::eq(first, kept));
+        }
+        let used = cx.used();
+        (0..1000).for_each(|_| assert!(core::ptr::eq(first, root.shared_clauses(list(&[1, 2])))));
+        assert_eq!(cx.used(), used, "a repeated list goes back");
+    }
+
+    #[test]
     fn pathtarget_arena_shares_one_identity() {
         let cx = MemoryContext::new("pathnodes_test");
         let mut root = PlannerInfo::new(cx.mcx());

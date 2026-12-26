@@ -936,6 +936,113 @@ fn an_end_entry_is_the_first_a_scan_returns_and_an_error_leaves_no_lock() {
     }
 }
 
+// What the planner takes of an index's end: the TID and the value, none for a NULL.
+fn end_of(rel: &Relation<'_>, rightmost: bool) -> Option<(ItemPointerData, i32)> {
+    let before = (PINS.with(Cell::get), LOCKED.with(Cell::get));
+    let end = crate::bt_end_entry(rel, rightmost, |itup, _| {
+        let mut isnull = false;
+        let value = unsafe { crate::itup::index_getattr(itup, 1, &rel.rd_att, &mut isnull) };
+        Ok((!isnull).then(|| value.as_i32()))
+    });
+    assert_eq!((PINS.with(Cell::get), LOCKED.with(Cell::get)), before);
+    end.unwrap()
+}
+
+fn edit_page(blk: usize, edit: impl FnOnce(&mut FakePage)) {
+    // SAFETY: leaked page, stable tag; harness is single-threaded.
+    PAGES.with(|p| edit(unsafe { &mut *p.borrow()[blk].as_ptr() }));
+}
+
+fn item_slot(p: &FakePage, off: usize) -> usize {
+    let raw = u32::from_ne_bytes(p.0[SizeOfPageHeaderData + (off - 1) * 4..][..4].try_into().unwrap());
+    (raw & 0x7fff) as usize
+}
+
+fn mark_dead(p: &mut FakePage, off: usize) {
+    let at = SizeOfPageHeaderData + (off - 1) * 4;
+    let raw = u32::from_ne_bytes(p.0[at..at + 4].try_into().unwrap());
+    // SAFETY: repr(transparent) over u32.
+    let mut id: ::types_storage::bufpage::ItemIdData = unsafe { core::mem::transmute(raw) };
+    id.mark_dead();
+    let raw: u32 = unsafe { core::mem::transmute(id) };
+    p.0[at..at + 4].copy_from_slice(&raw.to_ne_bytes());
+}
+
+#[test]
+fn an_end_entry_passes_dead_items_and_leaves_a_null_to_the_scan() {
+    let _serial = install();
+    let cx = MemoryContext::new("end-entry");
+    let rel = index_rel(cx.mcx());
+    build_single_leaf_index(&[10, 20, 30, 40]);
+    edit_page(1, |p| [1, 4].into_iter().for_each(|off| mark_dead(p, off)));
+    assert_eq!((end_of(&rel, false), end_of(&rel, true)), (Some((tid(11, 1), 20)), Some((tid(12, 1), 30))));
+    edit_page(1, |p| [2, 3].into_iter().for_each(|off| mark_dead(p, off)));
+    assert_eq!((end_of(&rel, false), end_of(&rel, true)), (None, None), "all dead");
+
+    build_single_leaf_index(&[10, 20, 30]);
+    // NULLS LAST: the last tuple gets a null bitmap with nothing set
+    edit_page(1, |p| {
+        let at = item_slot(p, 3);
+        p.0[at + 7] |= 0x80;
+        p.0[at + 8] = 0;
+    });
+    assert_eq!((end_of(&rel, false), end_of(&rel, true)), (Some((tid(10, 1), 10)), None));
+
+    build_single_leaf_index(&[]);
+    assert_eq!((end_of(&rel, false), end_of(&rel, true)), (None, None), "an empty root leaf");
+    build_empty_index(false);
+    // a new relcache entry: the other one remembers its root
+    let rel = index_rel(cx.mcx());
+    assert_eq!((end_of(&rel, false), end_of(&rel, true)), (None, None), "no root at all");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // bulk-insert loop: not Miri-feasible
+fn an_end_entry_of_a_posting_list_is_its_outer_tid() {
+    let _serial = install();
+    build_empty_index(true);
+    let cx = MemoryContext::new("end-entry");
+    let rel = index_rel(cx.mcx());
+    prime_supportinfo(&rel);
+    (1..=440).for_each(|block| insert_key(&rel, &rel, 7, tid(block, 1)));
+    let posting = |rightmost| crate::bt_end_entry(&rel, rightmost, |itup, _| Ok(Some(unsafe { crate::itup::bt_tuple_is_posting(itup) })));
+    assert_eq!(posting(false).unwrap(), Some((tid(1, 1), true)));
+    assert_eq!(end_of(&rel, false), Some((tid(1, 1), 7)));
+    // The newest tuples are not in a list yet: with them dead the last list is the end.
+    let pin = crate::search::bt_get_endpoint(&rel, 0, true).unwrap().unwrap();
+    let (blk, mut off) = (pin.block_number() as usize, pin.page().max_offset_number() as usize);
+    crate::page::bt_relbuf(&rel, pin).unwrap();
+    while posting(true).unwrap().is_some_and(|(_, list)| !list) {
+        edit_page(blk, |p| mark_dead(p, off));
+        off -= 1;
+    }
+    let ends = crate::bt_end_entry(&rel, true, |itup, _| {
+        let n = unsafe { crate::itup::bt_tuple_get_nposting(itup) };
+        Ok(Some([0, n - 1].map(|i| unsafe { crate::itup::bt_tuple_get_posting_n(itup, i) })))
+    });
+    let (last, [first_of_list, last_of_list]) = ends.unwrap().unwrap();
+    assert_ne!(first_of_list, last_of_list);
+    assert_eq!((last, end_of(&rel, true)), (last_of_list, Some((last_of_list, 7))));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // bulk-insert loop: not Miri-feasible
+fn an_end_entry_descends_and_an_empty_rightmost_leaf_has_none() {
+    let _serial = install();
+    build_empty_index(false);
+    let cx = MemoryContext::new("end-entry");
+    let rel = index_rel(cx.mcx());
+    prime_supportinfo(&rel);
+    let n = 1500;
+    (1..=n).for_each(|k| insert_key(&rel, &rel, k, tid(k as u32, 1)));
+    assert_eq!((end_of(&rel, false), end_of(&rel, true)), (Some((tid(1, 1), 1)), Some((tid(n as u32, 1), n))));
+    let pin = crate::search::bt_get_endpoint(&rel, 0, true).unwrap().unwrap();
+    let rightmost = pin.block_number();
+    crate::page::bt_relbuf(&rel, pin).unwrap();
+    edit_page(rightmost as usize, |p| put_u16(p, 12, SizeOfPageHeaderData as u16));
+    assert_eq!((end_of(&rel, false), end_of(&rel, true)), (Some((tid(1, 1), 1)), None));
+}
+
 #[test]
 fn backward_scan_from_rightmost() {
     let _serial = install();
