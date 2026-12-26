@@ -533,6 +533,9 @@ impl<'mcx> Level<'mcx> {
                 continue;
             }
             let Some(key) = correlation_key(c)? else { return Ok(None) };
+            if folds_above(mcx, key.1, &self.rtable)? {
+                return Ok(None);
+            }
             if self.group_rti != 0 && names_rte(key.1, self.group_rti, 1)? {
                 return Ok(None);
             }
@@ -896,6 +899,63 @@ fn eager_safe_in(node: Node<'_>, aggs: bool) -> PgResult<bool> {
         }
     }
     Ok(!nodes_core::NodeWalker::visit(&mut W(aggs), node)?)
+}
+
+/// Whether `e`, an expression of a SubLink over the level above (`rtable`), is another expression once it stands at that
+/// level: there the planner folds COALESCE(k, 0) to k for a k declared NOT NULL, as PostgreSQL does, but not in the
+/// SubPlan PostgreSQL keeps, and a snapshot older than the constraint still reads a NULL k.
+pub(crate) fn folds_above<'mcx>(mcx: Mcx<'mcx>, e: Node<'mcx>, rtable: &NodeList<'mcx>) -> PgResult<bool> {
+    struct NullForms;
+    impl<'m> nodes_core::NodeWalker<'m> for NullForms {
+        fn visit(&mut self, n: Node<'m>) -> PgResult<bool> {
+            if matches!(n.node_tag(), NodeTag::T_CoalesceExpr | NodeTag::T_NullTest | NodeTag::T_BooleanTest | NodeTag::T_DistinctExpr) {
+                return Ok(true);
+            }
+            nodes_core::expression_tree_walker(n, self)
+        }
+    }
+    if !nodes_core::NodeWalker::visit(&mut NullForms, e)? {
+        return Ok(false);
+    }
+    let fold = |known: &clauses::fold::NotNullColumn<'_>| {
+        let copy = rewrite_manip::copy_node(mcx, e)?;
+        let params = types_portal::ParamListHandle::NULL;
+        clauses::fold::eval_const_expressions_planner(mcx, copy, params, Some(known), &mut Vec::new(), &mut Vec::new())
+    };
+    let kept = fold(&|_| Ok(false))?;
+    let folded = fold(&|v| Ok(v.varlevelsup == 1 && v.varnullingrels.is_empty() && declared(mcx, rtable, v.varno, v.varattno)?))?;
+    Ok(!types_nodes::equal(kept, folded))
+}
+
+/// Whether column `att` of entry `rti`, or the column it comes to once joins and subqueries are flattened, is declared NOT
+/// NULL (true where it is not followed).
+fn declared<'mcx>(mcx: Mcx<'mcx>, rtable: &NodeList<'mcx>, rti: i32, att: i16) -> PgResult<bool> {
+    let Some(rte) = usize::try_from(rti).ok().filter(|i| (1..=rtable.len()).contains(i)).and_then(|i| rtable.nth(i - 1).as_range_tbl_entry())
+    else {
+        return Ok(true);
+    };
+    let below = |rtable: &NodeList<'mcx>, e: Option<Node<'mcx>>| match e.and_then(|e| e.as_var()) {
+        Some(v) if v.varlevelsup == 0 => Ok(v.varnullingrels.is_empty() && declared(mcx, rtable, v.varno, v.varattno)?),
+        _ => Ok(true),
+    };
+    let i = usize::from(att.max(1) as u16) - 1;
+    match rte.rtekind {
+        RTEKind::RTE_RELATION => {
+            let v = Var { varno: rti, varattno: att, ..Default::default() };
+            crate::subquery::declared_not_null(mcx, rte, &v)
+        }
+        RTEKind::RTE_JOIN => below(rtable, (i < rte.joinaliasvars.len()).then(|| rte.joinaliasvars.nth(i))),
+        RTEKind::RTE_SUBQUERY => {
+            let Some(q) = rte.subquery else { return Ok(true) };
+            // never pulled up: its column stays the subquery's
+            if q.hasAggs || q.hasWindowFuncs || q.setOperations.is_some() || !q.groupClause.is_nil() || !q.distinctClause.is_nil() || q.limitCount.is_some() {
+                return Ok(false);
+            }
+            below(&q.rtable, (i < q.targetList.len()).then(|| q.targetList.nth(i)).and_then(|t| t.as_target_entry()).map(|t| t.expr))
+        }
+        RTEKind::RTE_CTE => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 /// `(inner, outer, op, inner_is_left)` when `c` is `inner = outer` on the inner type's btree

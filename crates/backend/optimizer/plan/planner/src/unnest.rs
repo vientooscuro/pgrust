@@ -328,7 +328,7 @@ impl<'a, 'mcx> Lv<'a, 'mcx> {
                 level_below_safe(sub)? && !has_sublink(te.expr)? && agg_inputs_safe(te.expr, ordered_count)?
             }
         };
-        if !filters_safe || !outer_ctes_safe(sub, self.chain)? {
+        if !filters_safe || !outer_ctes_safe(sub, self.chain)? || decorrelate::folds_above(mcx, te.expr, &self.rtable)? {
             return Ok(None);
         }
         let mut bare = crate::subselect::query_cells_copy(mcx, sub)?;
@@ -359,6 +359,9 @@ impl<'a, 'mcx> Lv<'a, 'mcx> {
                 continue;
             }
             if let Some((inner, outer, op, inner_left)) = decorrelate::correlation_key(c)? {
+                if decorrelate::folds_above(mcx, outer, &self.rtable)? {
+                    return Ok(None);
+                }
                 if (self.group_rti == 0 || !decorrelate::names_rte(outer, self.group_rti, 1)?) && bindings.len() < MAX_KEYS {
                     let outer = rewrite_manip::copy_node(mcx, outer)?;
                     rewrite_manip::IncrementVarSublevelsUp(outer, -1, 1)?;

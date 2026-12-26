@@ -676,7 +676,8 @@ pub(crate) fn declared_not_null<'mcx>(
         return Ok(true);
     }
     let rel = table::table_open(mcx, rte.relid, types_rel::NoLock)?;
-    let parent = rte.inh && rel.rd_rel.relkind != types_rel::RELKIND_PARTITIONED_TABLE;
+    // before subquery_planner has looked, `inh` only says the query did not write ONLY
+    let parent = rte.inh && rel.rd_rel.relhassubclass && rel.rd_rel.relkind != types_rel::RELKIND_PARTITIONED_TABLE;
     let i = v.varattno as usize - 1;
     let sure = !parent
         && i < rel.rd_att.natts as usize
