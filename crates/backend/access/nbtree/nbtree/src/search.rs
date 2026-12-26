@@ -2006,6 +2006,41 @@ pub(crate) fn bt_get_endpoint<R: BtReadRel + ?Sized>(
     }
 }
 
+/// The entry a scan of the index from this end returns first, when its first column is no NULL: the heap TID, and what `read`
+/// takes of the tuple under the page's lock, given the tuple and the page's bounds. None: only a scan can tell.
+pub fn bt_end_entry<R: BtReadRel + ?Sized, T>(
+    rel: &R,
+    rightmost: bool,
+    read: impl FnOnce(ITup, (*const u8, *const u8)) -> PgResult<Option<T>>,
+) -> PgResult<Option<(ItemPointerData, T)>> {
+    let Some(pin) = bt_get_endpoint(rel, 0, rightmost)? else { return Ok(None) };
+    let found = {
+        let page = pin.page();
+        let opaque = page_opaque(&page);
+        let (first, last) = (P_FIRSTDATAKEY(&opaque), page.max_offset_number());
+        let mut live = (first..=last).map(|off| page.item_id(off)).filter(|id| !id.is_dead());
+        let id = if P_IGNORE(&opaque) { None } else if rightmost { live.next_back() } else { live.next() };
+        match id.map(|id| page_item(&page, id)) {
+            // SAFETY: an item of the pinned and locked leaf page.
+            Some(itup) if !unsafe { bt_tuple_is_pivot(itup) } => {
+                let tid = unsafe {
+                    if !bt_tuple_is_posting(itup) {
+                        crate::itup::t_tid(itup)
+                    } else {
+                        bt_tuple_get_posting_n(itup, if rightmost { bt_tuple_get_nposting(itup) - 1 } else { 0 })
+                    }
+                };
+                let start = page.as_ptr();
+                read(itup, (start, start.wrapping_add(types_core::BLCKSZ as usize))).map(|t| t.map(|t| (tid, t)))
+            }
+            _ => Ok(None),
+        }
+    };
+    // Before an error of `read` goes on: whoever catches it need not end the transaction.
+    bt_relbuf(rel, pin)?;
+    found
+}
+
 /// _bt_endpoint: position at the first/last page for a full-index scan.
 fn bt_endpoint<R: BtReadRel + ?Sized>(
     ctx: &mut ScanCtx<'_, '_, R>,

@@ -511,8 +511,8 @@ fn get_actual_variable_range<'mcx>(
                     let slot = tableam::table_slot_create(mcx, &heap_rel)?;
                     opened = Some((heap_rel, index_rel, slot, lsyscache::typ::get_typlenbyval(vardata.vartype)?));
                 }
-                let (heap_rel, index_rel, slot, (typlen, typbyval)) = opened.as_mut().expect("opened above");
-                get_actual_variable_endpoint(run, heap_rel, index_rel, direction, &scankey, *typlen, *typbyval, slot)
+                let (heap_rel, index_rel, slot, (typlen, _)) = opened.as_mut().expect("opened above");
+                get_actual_variable_endpoint(run, heap_rel, index_rel, direction, &scankey, *typlen, slot)
             })
         };
         let mut min = None;
@@ -546,11 +546,24 @@ fn get_actual_variable_endpoint<'mcx>(
     indexscandir: i32,
     scankey: &types_scan::scankey::ScanKeyData,
     typlen: i16,
-    typbyval: bool,
     tableslot: &mut types_slot::SlotData<'mcx>,
 ) -> PgResult<Option<Datum>> {
     const VISITED_PAGES_LIMIT: i32 = 100;
     let mcx = run.mcx;
+    // The first entry is the answer when its heap page is all-visible, as it mostly is: no scan is set up for it, nor the
+    // rest of its leaf page read.
+    let entry = nbtree::bt_end_entry(index_rel, indexscandir < 0, |itup, page| {
+        let mut isnull = false;
+        // SAFETY: a leaf tuple of this index, on its page.
+        let value = unsafe { nbtree::itup::index_getattr(itup, 1, &index_rel.rd_att, &mut isnull) };
+        Ok(if isnull { None } else { Some(endpoint_copy(mcx, value, &index_rel.rd_att, typlen, Some(page))?) })
+    })?;
+    if let Some((tid, value)) = entry {
+        let block = types_tuple::itemptr::ItemPointerGetBlockNumber(&tid);
+        if visibilitymap::vm_all_visible(heap_rel, block, &mut visibilitymap::VmBuffer::new())? {
+            return Ok(Some(value));
+        }
+    }
     let mut snapshot = types_snapshot::SnapshotData::sentinel(
         mcx,
         types_snapshot::SnapshotType::SNAPSHOT_NON_VACUUMABLE,
@@ -618,7 +631,7 @@ fn get_actual_variable_endpoint<'mcx>(
             } else {
                 None
             };
-        result = Some(endpoint_datum_copy_bounded(mcx, value, typbyval, typlen, page_bounds)?);
+        result = Some(endpoint_copy(mcx, value, itupdesc, typlen, page_bounds)?);
         break;
     }
     indexam::index_endscan(scan)?;
@@ -652,6 +665,41 @@ pub(crate) fn endpoint_datum_copy<'mcx>(
     typlen: i16,
 ) -> PgResult<Datum> {
     endpoint_datum_copy_bounded(mcx, value, typbyval, typlen, None)
+}
+
+// The value of the index's first column for a variable of a type `typlen` long. The index says what it holds: a name is
+// kept as a cstring (name_ops, the one btree opclass with a storage type of its own), and comes back as a name.
+fn endpoint_copy<'mcx>(
+    mcx: mcx::Mcx<'mcx>,
+    value: Datum,
+    index: &types_tuple::tupdesc::TupleDescData<'_>,
+    typlen: i16,
+    page: Option<(*const u8, *const u8)>,
+) -> PgResult<Datum> {
+    let held = index.compact_attr(0);
+    endpoint_datum_as(mcx, value, (held.attlen, held.attbyval), typlen, page)
+}
+
+pub(crate) fn endpoint_datum_as<'mcx>(
+    mcx: mcx::Mcx<'mcx>,
+    value: Datum,
+    (heldlen, byval): (i16, bool),
+    typlen: i16,
+    page: Option<(*const u8, *const u8)>,
+) -> PgResult<Datum> {
+    const NAME: usize = types_core::fmgr::NAMEDATALEN as usize;
+    let copy = endpoint_datum_copy_bounded(mcx, value, byval, heldlen, page)?;
+    if heldlen != -2 || typlen as usize != NAME {
+        return Ok(copy);
+    }
+    // SAFETY: the copy above ends with the NUL it found.
+    let text = unsafe { core::ffi::CStr::from_ptr(copy.as_usize() as *const core::ffi::c_char) }.to_bytes();
+    if text.len() >= NAME {
+        return Err(endpoint_page_overrun());
+    }
+    let mut name = [0u8; NAME];
+    name[..text.len()].copy_from_slice(text);
+    Ok(Datum::from_usize(mcx::slice_in(mcx, &name)?.leak().as_ptr() as usize))
 }
 
 // Same copy as endpoint_datum_copy, but every read of the value is confined to

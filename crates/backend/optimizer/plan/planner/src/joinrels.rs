@@ -480,7 +480,7 @@ pub fn make_join_rel(
     if is_dummy_rel(&run.root, joinrel) {
         return Ok(Some(joinrel));
     }
-    let restrictlist = mcx::vec_borrow_in(run.mcx, restrictlist)?;
+    let restrictlist: &[types_pathnodes::RinfoId] = restrictlist.leak();
     populate_joinrel_with_paths(run, rel1, rel2, joinrel, &sjinfo, restrictlist)?;
     Ok(Some(joinrel))
 }

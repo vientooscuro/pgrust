@@ -6596,6 +6596,33 @@ mod short_varlena {
         let copied = unsafe { core::slice::from_raw_parts(p, s.len()) };
         assert_eq!(copied, &s[..]);
     }
+
+    // A sorted build puts an index's least key last on its page, against the special area.
+    #[test]
+    fn endpoint_copy_takes_a_short_name_from_the_end_of_a_page() {
+        let ctx = MemoryContext::new("endpoint-copy-test");
+        let mcx = ctx.mcx();
+        let mut page = vec![0x7fu8; 8192];
+        for (text, at) in [(&b"a"[..], 8192 - 24), (b"", 8191), (&[b'n'; 63][..], 8192 - 64)] {
+            page[at..at + text.len()].copy_from_slice(text);
+            page[at + text.len()] = 0;
+            let range = page.as_ptr_range();
+            let value = Datum::from_usize(page[at..].as_ptr() as usize);
+            let name = |held| crate::selfuncs::endpoint_datum_as(mcx, value, held, 64, Some((range.start, range.end)));
+            let out = name((-2, false)).unwrap().as_usize() as *const u8;
+            let mut want = [0u8; 64];
+            want[..text.len()].copy_from_slice(text);
+            assert_eq!(unsafe { core::slice::from_raw_parts(out, 64) }, want);
+            // read by the column's type it runs past the page
+            assert_eq!(name((64, false)).is_err(), at + 64 > 8192);
+        }
+        let range = page.as_ptr_range();
+        page[8192 - 70..].fill(b'n');
+        page[8191] = 0;
+        let long = Datum::from_usize(page[8192 - 70..].as_ptr() as usize);
+        assert!(crate::selfuncs::endpoint_datum_as(mcx, long, (-2, false), 64, Some((range.start, range.end))).is_err());
+        assert_eq!(crate::selfuncs::endpoint_datum_as(mcx, Datum::from_i32(7), (4, true), 4, None).unwrap().as_i32(), 7);
+    }
 }
 
 mod srf_split {

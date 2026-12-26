@@ -71,6 +71,7 @@ thread_local! {
     static PAGES: RefCell<Vec<core::ptr::NonNull<FakePage>>> = const { RefCell::new(Vec::new()) };
     static HEAP_PAGES: RefCell<Vec<core::ptr::NonNull<FakePage>>> = const { RefCell::new(Vec::new()) };
     static PINS: Cell<i32> = const { Cell::new(0) };
+    static LOCKED: Cell<i32> = const { Cell::new(0) };
     static READS: Cell<u32> = const { Cell::new(0) };
     static NBLOCKS_CALLS: Cell<u32> = const { Cell::new(0) };
     static DIRTY_HINTS: Cell<u32> = const { Cell::new(0) };
@@ -185,7 +186,10 @@ fn install() -> std::sync::MutexGuard<'static, ()> {
             }
             bufmgr_seams::read_buffer::call(rel, blkno)
         });
-        bufmgr_seams::lock_buffer::set(|_buf, _mode| Ok(()));
+        bufmgr_seams::lock_buffer::set(|_buf, mode| {
+            LOCKED.with(|c| c.set(c.get() + if mode == bufmgr_seams::BUFFER_LOCK_UNLOCK { -1 } else { 1 }));
+            Ok(())
+        });
         bufmgr_seams::lock_buffer_for_cleanup::set(|_buf| Ok(()));
         bufmgr_seams::conditional_lock_buffer::set(|_buf| Ok(true));
         bufmgr_seams::read_buffer_extended::set(|rel, _fork, blkno, _mode, _strategy| {
@@ -904,6 +908,32 @@ fn qualless_scan_walks_from_the_endpoint() {
     assert_eq!(seen, vec![10, 11]);
     crate::btendscan(&mut scan).unwrap();
     assert_eq!(PINS.with(Cell::get), 0);
+}
+
+#[test]
+fn an_end_entry_is_the_first_a_scan_returns_and_an_error_leaves_no_lock() {
+    let _g = install();
+    build_single_leaf_index(&[10, 20, 30]);
+    let ctx = MemoryContext::new("end-entry");
+    let rel = index_rel(ctx.mcx());
+    let held = || (PINS.with(Cell::get), LOCKED.with(Cell::get));
+    let before = held();
+    for (rightmost, want) in [(false, 10), (true, 30)] {
+        let got = crate::bt_end_entry(&rel, rightmost, |itup, (start, end)| {
+            assert_eq!(held(), (before.0 + 1, before.1 + 1));
+            assert!((start..end).contains(&itup.cast()));
+            let mut isnull = false;
+            let value = unsafe { crate::itup::index_getattr(itup, 1, &rel.rd_att, &mut isnull) };
+            Ok((!isnull).then(|| value.as_i32()))
+        });
+        assert_eq!(got.unwrap().map(|(_, v)| v), Some(want));
+        assert_eq!(held(), before);
+        let failed = crate::bt_end_entry(&rel, rightmost, |_, _| Err::<Option<()>, _>(Box::new(::types_error::PgError::error("no".to_string()))));
+        assert!(failed.is_err());
+        assert_eq!(held(), before, "released before the error goes on");
+        assert!(crate::bt_end_entry(&rel, rightmost, |_, _| Ok(None::<()>)).unwrap().is_none());
+        assert_eq!(held(), before);
+    }
 }
 
 #[test]
