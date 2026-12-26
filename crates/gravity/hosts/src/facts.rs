@@ -507,14 +507,6 @@ impl Facts for RelcacheFacts<'_> {
         c
     }
 
-    /// D3752: `pg_sequence.seqcycle` through the syscache (`SEQRELID`); a failed read is none.
-    fn seq_cycles(&self, seqid: u32) -> Option<bool> {
-        if !syscache_seams::lookup_pg_sequence_form::is_installed() {
-            return None;
-        }
-        syscache_seams::lookup_pg_sequence_form::call(seqid).ok().flatten().map(|f| f.seqcycle)
-    }
-
     /// KeySem slice 3: a sort operator's order, one read for every order fact (`op_dir`, `op_family_dir`, `op_order`,
     /// `op_family`, `no_order_proc` read it): the key-semantics home's `keysem::sort_order` (`get_ordering_op_properties`,
     /// decision 49; the type cache's default btree family, D1346; the family's comparator and `FinishSortSupportFunction`'s

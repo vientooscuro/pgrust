@@ -22,6 +22,7 @@ unsafe impl<T> Sync for Local<T> {}
 // SAFETY: as ops/scan/sites_heap.rs `Local`: a template lives in its session thread's backend cache and is bound on that thread.
 // memsig E-prog (C): its lists (`TplVec`, whose `RootA` is neither) are blocks of its recipe set's root (admit `TplLists`),
 // grown only at its admission on that thread and read in place after; they drop with the set's list, before the root.
+// It crosses threads only as `param_key::portable`'s copy: its walk detached, its lists blocks of its own (`List::Own`).
 unsafe impl Send for super::param_key::Tpl {}
 unsafe impl Sync for super::param_key::Tpl {}
 

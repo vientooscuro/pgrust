@@ -119,6 +119,7 @@ crc32c = { path = "../../port/crc32c" }
 libc = "0.2"
 
 [dev-dependencies]
+aclchk_seams = { path = "../../backend/catalog/aclchk_seams" } # admit/front_tier.rs: a computed key compiled at a bind
 pgrc_read = { path = "../../backend/access/pgrcolumnar/pgrc_read" } # m3_fetch.rs test: FetchRecipe::for_test's registry
 gravity_hosts_rig = { path = "../hosts_rig" } # admit/entry/run.rs failed_open: a bitmap recipe
 gravity_parallel = { path = "../parallel", features = ["fixture-pool"] }

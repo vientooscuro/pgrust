@@ -172,8 +172,8 @@ impl Tier {
 }
 
 /// `set`'s recipes as another backend may copy them, or `None` when one is this backend's alone: a kind whose template
-/// holds what only its admission's backend may read (a pgrc granule walk or fetch, a rung's own recipe but a bitmap
-/// tree's or a bitmap morsel's: their shared lists and cells are not audited for a second backend), a graph-bound bitmap
+/// holds what only its admission's backend may read (a pgrc granule walk or fetch, a rung's own recipe but those
+/// `rung_portable` copies: their shared lists and cells are not audited for a second backend), a graph-bound bitmap
 /// (never filed under the front key anyway), or an index walk `SiteRecipe::detached` refuses.
 fn portable(set: &[RecipeTpl]) -> Option<Portable> {
     let mut out: Vec<AdmitTpl> = Vec::with_capacity(set.len()); // alloc: Cold
@@ -205,7 +205,9 @@ fn portable(set: &[RecipeTpl]) -> Option<Portable> {
 
 /// A bitmap tree's template whose recheck a front hit reads from its own plan (D2754 `TreeTpl::heap`), or a bitmap
 /// morsel's, with each index walk detached (`SiteRecipe::detached`, cells of its own); the rest of either is plain data
-/// (the tree's shape, the plan node ids, the morsel's range recipe as a `Range` recipe is). `None` for any other rung.
+/// (the tree's shape, the plan node ids, the morsel's range recipe as a `Range` recipe is). A computed-key walk that reads
+/// its keys from the hit's own plan (`param_key::portable`) and a TID site's recipe (plain data) cross too. `None` for any
+/// other rung: a sample's and a rows road site's name their plan node by address.
 fn rung_portable(r: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn core::any::Any + Send + Sync>> {
     use crate::ops::scan::sites_heap::{Local, MorselTpl, TreeTpl};
     use gravity_hosts::ops::scan::bitmap_morsel::MorselBitmap;
@@ -226,7 +228,10 @@ fn rung_portable(r: &Arc<dyn core::any::Any + Send + Sync>) -> Option<Arc<dyn co
         };
         return Some(Arc::new(Local(MorselTpl { range: t.range.clone(), bitmap }))); // alloc: Cold
     }
-    None
+    if let Some(t) = r.downcast_ref::<gravity_hosts::ops::scan::tid_sample::TidRecipe>() {
+        return Some(Arc::new(t.clone())); // alloc: Cold
+    }
+    crate::ops::scan::param_key::portable(&**r)
 }
 
 /// This backend's recipe set from a published one, as `registry` makes one: in a root of the adopting statement, each
@@ -549,6 +554,81 @@ pub(super) mod tests {
         assert!(portable(&[tree(None)]).is_none(), "a graph-bound recheck stays private");
         let (_, other) = crate::ops::scan::front_kind::fixture_tpls();
         assert!(portable(&[other]).is_none(), "an unknown rung stays private");
+    }
+
+    /// What compiling `int4 + int4` asks the catalog.
+    fn key_seams() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            syscache_seams::lookup_pg_type_shape::set(|_| Ok(Some(types_tuple::PgTypeShape { typlen: 4, typbyval: true, typalign: b'i' as i8, typstorage: b'p' as i8, typcollation: 0 })));
+            miscinit_seams::get_user_id::set(|| 10);
+            aclchk_seams::object_aclcheck::set(|_, _, _, _| Ok(0));
+        });
+    }
+
+    /// An index scan (plan node 3) by `i.k = $5 + n`, and its key's expression.
+    fn keyed_plan(mcx: mcx::Mcx<'static>, n: i32) -> (&'static types_nodes::plannodes::PlannedStmt<'static>, types_nodes::Node<'static>) {
+        use types_nodes::plannodes::{IndexScan, Plan, PlannedStmt, Scan};
+        use types_nodes::primnodes::{OpExpr, Param, ParamKind};
+        use types_nodes::{Node, NodeList};
+        let op = |opno, opfuncid, opresulttype, a, b| Node::mk(mcx, OpExpr { opno, opfuncid, opresulttype, opretset: false, opcollid: 0, inputcollid: 0, args: NodeList::make2(mcx, a, b).unwrap(), location: -1 }).unwrap();
+        let int4 = |v| Node::mk_const(mcx, 23, -1, 0, 4, datum::Datum::from_i32(v), false, true).unwrap();
+        let outer = Node::mk(mcx, Param { paramkind: ParamKind::PARAM_EXEC, paramid: 5, paramtype: 23, paramtypmod: -1, paramcollid: 0, location: -1 }).unwrap();
+        let key = op(551, 177, 23, outer, int4(n));
+        // the walk reads no operand but the key's: a constant stands for `i.k`
+        let indexqual = NodeList::from_slice(mcx, &[op(96, 65, 16, int4(0), key)]).unwrap();
+        let scan = Scan { plan: Plan { plan_node_id: 3, ..Default::default() }, scanrelid: 1 };
+        let tree = Node::mk(mcx, IndexScan { scan, indexqual, ..Default::default() }).unwrap();
+        (Box::leak(Box::new(PlannedStmt { planTree: Some(tree), ..Default::default() })), key) // alloc: Cold
+    }
+
+    /// A computed-key walk crosses backends when its keys are read from the hit's own plan: the tier's copy holds nothing
+    /// of the recipe set's root, and each adopter copies it again. One that binds from the graph stays private.
+    #[test]
+    fn a_plan_keyed_walk_is_portable_and_copied_per_reader() {
+        use crate::ops::scan::param_key::{fixture_bind, fixture_cells, fixture_read, fixture_tpl};
+        use gravity_hosts_rig as rig;
+        let leaf = || {
+            let ctx = mcx::MemoryContext::new("front tier key walk");
+            let mcx = ctx.mcx();
+            let heap = types_rel::Relation::open(rig::heap_relation_data(mcx), None);
+            let index = types_rel::Relation::open(rig::index_relation_data(mcx, true), None);
+            let none = types_nodes::NodeList::nil();
+            gravity_hosts::SiteRecipe::from_plan(&heap, &index, &none, &none, types_storage::lock::NoLock, &[1]).unwrap().with_run_bound(gravity_hosts::ops::scan::index_window::RunBound { limit: None, root: true })
+        };
+        let tag = types_nodes::NodeTag::T_OpExpr;
+        let mut root = mcx::SendRoot::new("front tier key lists");
+        let (mut words, mut ids, mut at) = (raw::tpl_list(&mut root), raw::tpl_list(&mut root), raw::tpl_list(&mut root));
+        words.push(0u16);
+        ids.push(5i32);
+        at.push((0usize, 2usize, tag));
+        let mine = fixture_tpl(leaf(), words, ids, Some(at));
+        let RecipeTpl::Rung(publisher) = &mine else { panic!("a rung") };
+        let published = fixture_cells(&**publisher);
+        let p = portable(core::slice::from_ref(&mine)).expect("its keys are the plan's");
+        drop(mine);
+        drop(root);
+        let RecipeTpl::Rung(tier) = &p.0[0] else { panic!("a rung") };
+        assert_eq!(fixture_read(&**tier), (vec![0], vec![5], vec![(0, 2, tag)], 3, true)); // alloc: Cold
+        let adopted = std::thread::scope(|s| s.spawn(|| rung_portable(tier).expect("an adopter copies it")).join().unwrap());
+        assert!(!Arc::ptr_eq(&adopted, tier), "each adopter has its own");
+        assert_eq!(fixture_read(&*adopted), fixture_read(&**tier));
+        let apart = |a: &[Arc<_>; 2], b: &[Arc<_>; 2]| a.iter().zip(b).all(|(a, b)| !Arc::ptr_eq(a, b));
+        let (held, own) = (fixture_cells(&**tier), fixture_cells(&*adopted));
+        assert!(apart(&held, &published) && apart(&own, &published) && apart(&own, &held), "the heap fetches and the run bound are each holder's own");
+        // one recipe over two plans of its shape, `i.k = o.a + 1` then `i.k = o.a + 2`: each bind takes its plan's own key
+        key_seams();
+        let mcx = Box::leak(Box::new(mcx::MemoryContext::new("front tier key plans"))).mcx(); // alloc: Cold
+        for n in [1, 2] {
+            let (pstmt, key) = keyed_plan(mcx, n);
+            let keys = fixture_bind(adopted.clone(), mcx, pstmt).expect("the plan has the key");
+            assert!(matches!(keys[..], [(0, v)] if v.ptr_eq(key)), "o.a + {n}");
+        }
+        let mut root = mcx::SendRoot::new("front tier key lists");
+        let bound = fixture_tpl(leaf(), raw::tpl_list(&mut root), raw::tpl_list(&mut root), None);
+        assert!(portable(&[bound]).is_none(), "keys of the graph alone stay private");
+        let tid = gravity_hosts::ops::scan::tid_sample::TidRecipe { heap: 1, heap_natts: 1, attnos: vec![1], clauses: Vec::new(), range: false }; // alloc: Cold
+        assert!(portable(&[RecipeTpl::Rung(Arc::new(tid))]).is_some(), "a TID site is plain data");
     }
 
     /// The tier is bounded by keys and by bytes: past either the least recently used key goes.
