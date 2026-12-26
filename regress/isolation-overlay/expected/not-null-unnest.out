@@ -1,0 +1,915 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s2upd s2set s1rows s1one s1c s1rows s1one
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nu_x;
+count
+-----
+    0
+(1 row)
+
+step s2upd: UPDATE nu_o SET k = 6 WHERE k IS NULL;
+step s2set: ALTER TABLE nu_o ALTER k SET NOT NULL;
+step s1rows: SELECT * FROM nu_rows('nu_o');
+clause                                                                                        |   a|k| answer
+----------------------------------------------------------------------------------------------+----+-+-------
+i.a IS NOT DISTINCT FROM o.k                                                                  |   6| |  91500
+i.a IS NOT DISTINCT FROM o.k                                                                  |   7|7|  88920
+i.a IS NOT DISTINCT FROM o.k                                                                  |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a = o.k OR o.k IS NULL                                                                      |   6| |4501500
+i.a = o.k OR o.k IS NULL                                                                      |   7|7|  88920
+i.a = o.k OR o.k IS NULL                                                                      |1006|6|  88860
+count                                                                                         |   6| |   3000
+i.a = coalesce(o.k, 7)                                                                        |   6| |  88920
+i.a = coalesce(o.k, 7)                                                                        |   7|7|  88920
+i.a = coalesce(o.k, 7)                                                                        |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |   6| |  88680
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |   7|7|  88920
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |1006|6|  88860
+count                                                                                         |   6| |     60
+(i.a < o.k) IS NOT TRUE                                                                       |   6| |4501500
+(i.a < o.k) IS NOT TRUE                                                                       |   7|7|3969240
+(i.a < o.k) IS NOT TRUE                                                                       |1006|6|4058100
+count                                                                                         |   6| |   3000
+i.a IN (o.k, 5)                                                                               |   6| |  88800
+i.a IN (o.k, 5)                                                                               |   7|7| 177720
+i.a IN (o.k, 5)                                                                               |1006|6| 177660
+count                                                                                         |   6| |     60
+i.a < o.k OR i.b < 40                                                                         |   6| |2982000
+i.a < o.k OR i.b < 40                                                                         |   7|7|3153420
+i.a < o.k OR i.b < 40                                                                         |1006|6|3124800
+count                                                                                         |   6| |   2000
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |   6| |  89400
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |   7|7| 178740
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |1006|6| 178620
+count                                                                                         |   6| |     60
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|   6| |1427520
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|   7|7|1427520
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|1006|6|1427520
+count                                                                                         |   6| |    960
+i.a = o.k                                                                                     |   6| |       
+i.a = o.k                                                                                     |   7|7|  88920
+i.a = o.k                                                                                     |1006|6|  88860
+count                                                                                         |   6| |      0
+i.a < o.k                                                                                     |   6| |       
+i.a < o.k                                                                                     |   7|7| 532260
+i.a < o.k                                                                                     |1006|6| 443400
+count                                                                                         |   6| |      0
+(i.a < o.k) IS TRUE                                                                           |   6| |       
+(i.a < o.k) IS TRUE                                                                           |   7|7| 532260
+(i.a < o.k) IS TRUE                                                                           |1006|6| 443400
+count                                                                                         |   6| |      0
+NOT (i.a <> o.k)                                                                              |   6| |       
+NOT (i.a <> o.k)                                                                              |   7|7|  88920
+NOT (i.a <> o.k)                                                                              |1006|6|  88860
+count                                                                                         |   6| |      0
+i.a < o.k OR i.b < o.k                                                                        |   6| |       
+i.a < o.k OR i.b < o.k                                                                        |   7|7| 969600
+i.a < o.k OR i.b < o.k                                                                        |1006|6| 820500
+count                                                                                         |   6| |      0
+i.a = o.g AND i.b < o.k                                                                       |   6| |       
+i.a = o.g AND i.b < o.k                                                                       |   7|7|       
+i.a = o.g AND i.b < o.k                                                                       |1006|6|       
+count                                                                                         |   6| |      0
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |   6| |       
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |   7|7|1069920
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |1006|6| 891300
+count                                                                                         |   6| |      0
+(64 rows)
+
+step s1one: SELECT o.a FROM nu_o o WHERE (SELECT count(*) FROM nu_i i WHERE i.a IS NOT DISTINCT FROM o.k) = 0 ORDER BY o.a; SELECT o.a FROM nu_o o WHERE (SELECT count(*) FROM nu_i i WHERE i.a = coalesce(o.k, 7)) = 0 ORDER BY o.a;
+   a
+----
+  40
+  80
+ 120
+ 160
+ 200
+ 240
+ 280
+ 320
+ 360
+ 400
+ 440
+ 480
+ 520
+ 560
+ 600
+ 640
+ 680
+ 720
+ 760
+ 800
+ 840
+ 880
+ 920
+ 960
+1000
+1040
+1080
+1120
+1160
+1200
+1240
+1280
+1320
+1360
+1400
+1440
+1480
+1520
+1560
+1600
+1640
+1680
+1720
+1760
+1800
+1840
+1880
+1920
+1960
+2000
+(50 rows)
+
+   a
+----
+  40
+  80
+ 120
+ 160
+ 200
+ 240
+ 280
+ 320
+ 360
+ 400
+ 440
+ 480
+ 520
+ 560
+ 600
+ 640
+ 680
+ 720
+ 760
+ 800
+ 840
+ 880
+ 920
+ 960
+1000
+1040
+1080
+1120
+1160
+1200
+1240
+1280
+1320
+1360
+1400
+1440
+1480
+1520
+1560
+1600
+1640
+1680
+1720
+1760
+1800
+1840
+1880
+1920
+1960
+2000
+(50 rows)
+
+step s1c: COMMIT;
+step s1rows: SELECT * FROM nu_rows('nu_o');
+clause                                                                                        |   a|k| answer
+----------------------------------------------------------------------------------------------+----+-+-------
+i.a IS NOT DISTINCT FROM o.k                                                                  |   6|6|  88860
+i.a IS NOT DISTINCT FROM o.k                                                                  |   7|7|  88920
+i.a IS NOT DISTINCT FROM o.k                                                                  |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a = o.k OR o.k IS NULL                                                                      |   6|6|  88860
+i.a = o.k OR o.k IS NULL                                                                      |   7|7|  88920
+i.a = o.k OR o.k IS NULL                                                                      |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a = coalesce(o.k, 7)                                                                        |   6|6|  88860
+i.a = coalesce(o.k, 7)                                                                        |   7|7|  88920
+i.a = coalesce(o.k, 7)                                                                        |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |   6|6|  88860
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |   7|7|  88920
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |1006|6|  88860
+count                                                                                         |   6| |     60
+(i.a < o.k) IS NOT TRUE                                                                       |   6|6|4058100
+(i.a < o.k) IS NOT TRUE                                                                       |   7|7|3969240
+(i.a < o.k) IS NOT TRUE                                                                       |1006|6|4058100
+count                                                                                         |   6| |   2700
+i.a IN (o.k, 5)                                                                               |   6|6| 177660
+i.a IN (o.k, 5)                                                                               |   7|7| 177720
+i.a IN (o.k, 5)                                                                               |1006|6| 177660
+count                                                                                         |   6| |    120
+i.a < o.k OR i.b < 40                                                                         |   6|6|3124800
+i.a < o.k OR i.b < 40                                                                         |   7|7|3153420
+i.a < o.k OR i.b < 40                                                                         |1006|6|3124800
+count                                                                                         |   6| |   2100
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |   6|6| 178620
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |   7|7| 178740
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |1006|6| 178620
+count                                                                                         |   6| |    120
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|   6|6|1427520
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|   7|7|1427520
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|1006|6|1427520
+count                                                                                         |   6| |    960
+i.a = o.k                                                                                     |   6|6|  88860
+i.a = o.k                                                                                     |   7|7|  88920
+i.a = o.k                                                                                     |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a < o.k                                                                                     |   6|6| 443400
+i.a < o.k                                                                                     |   7|7| 532260
+i.a < o.k                                                                                     |1006|6| 443400
+count                                                                                         |   6| |    300
+(i.a < o.k) IS TRUE                                                                           |   6|6| 443400
+(i.a < o.k) IS TRUE                                                                           |   7|7| 532260
+(i.a < o.k) IS TRUE                                                                           |1006|6| 443400
+count                                                                                         |   6| |    300
+NOT (i.a <> o.k)                                                                              |   6|6|  88860
+NOT (i.a <> o.k)                                                                              |   7|7|  88920
+NOT (i.a <> o.k)                                                                              |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a < o.k OR i.b < o.k                                                                        |   6|6| 820500
+i.a < o.k OR i.b < o.k                                                                        |   7|7| 969600
+i.a < o.k OR i.b < o.k                                                                        |1006|6| 820500
+count                                                                                         |   6| |    550
+i.a = o.g AND i.b < o.k                                                                       |   6|6|       
+i.a = o.g AND i.b < o.k                                                                       |   7|7|       
+i.a = o.g AND i.b < o.k                                                                       |1006|6|       
+count                                                                                         |   6| |      0
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |   6|6| 891300
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |   7|7|1069920
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |1006|6| 891300
+count                                                                                         |   6| |    600
+(64 rows)
+
+step s1one: SELECT o.a FROM nu_o o WHERE (SELECT count(*) FROM nu_i i WHERE i.a IS NOT DISTINCT FROM o.k) = 0 ORDER BY o.a; SELECT o.a FROM nu_o o WHERE (SELECT count(*) FROM nu_i i WHERE i.a = coalesce(o.k, 7)) = 0 ORDER BY o.a;
+   a
+----
+  40
+  80
+ 120
+ 160
+ 200
+ 240
+ 280
+ 320
+ 360
+ 400
+ 440
+ 480
+ 520
+ 560
+ 600
+ 640
+ 680
+ 720
+ 760
+ 800
+ 840
+ 880
+ 920
+ 960
+1000
+1040
+1080
+1120
+1160
+1200
+1240
+1280
+1320
+1360
+1400
+1440
+1480
+1520
+1560
+1600
+1640
+1680
+1720
+1760
+1800
+1840
+1880
+1920
+1960
+2000
+(50 rows)
+
+   a
+----
+  40
+  80
+ 120
+ 160
+ 200
+ 240
+ 280
+ 320
+ 360
+ 400
+ 440
+ 480
+ 520
+ 560
+ 600
+ 640
+ 680
+ 720
+ 760
+ 800
+ 840
+ 880
+ 920
+ 960
+1000
+1040
+1080
+1120
+1160
+1200
+1240
+1280
+1320
+1360
+1400
+1440
+1480
+1520
+1560
+1600
+1640
+1680
+1720
+1760
+1800
+1840
+1880
+1920
+1960
+2000
+(50 rows)
+
+
+starting permutation: s1b s2upd s2set s2rows s2one s2one s1one s1rows s1c
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nu_x;
+count
+-----
+    0
+(1 row)
+
+step s2upd: UPDATE nu_o SET k = 6 WHERE k IS NULL;
+step s2set: ALTER TABLE nu_o ALTER k SET NOT NULL;
+step s2rows: SELECT * FROM nu_rows('nu_o');
+clause                                                                                        |   a|k| answer
+----------------------------------------------------------------------------------------------+----+-+-------
+i.a IS NOT DISTINCT FROM o.k                                                                  |   6|6|  88860
+i.a IS NOT DISTINCT FROM o.k                                                                  |   7|7|  88920
+i.a IS NOT DISTINCT FROM o.k                                                                  |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a = o.k OR o.k IS NULL                                                                      |   6|6|  88860
+i.a = o.k OR o.k IS NULL                                                                      |   7|7|  88920
+i.a = o.k OR o.k IS NULL                                                                      |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a = coalesce(o.k, 7)                                                                        |   6|6|  88860
+i.a = coalesce(o.k, 7)                                                                        |   7|7|  88920
+i.a = coalesce(o.k, 7)                                                                        |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |   6|6|  88860
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |   7|7|  88920
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |1006|6|  88860
+count                                                                                         |   6| |     60
+(i.a < o.k) IS NOT TRUE                                                                       |   6|6|4058100
+(i.a < o.k) IS NOT TRUE                                                                       |   7|7|3969240
+(i.a < o.k) IS NOT TRUE                                                                       |1006|6|4058100
+count                                                                                         |   6| |   2700
+i.a IN (o.k, 5)                                                                               |   6|6| 177660
+i.a IN (o.k, 5)                                                                               |   7|7| 177720
+i.a IN (o.k, 5)                                                                               |1006|6| 177660
+count                                                                                         |   6| |    120
+i.a < o.k OR i.b < 40                                                                         |   6|6|3124800
+i.a < o.k OR i.b < 40                                                                         |   7|7|3153420
+i.a < o.k OR i.b < 40                                                                         |1006|6|3124800
+count                                                                                         |   6| |   2100
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |   6|6| 178620
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |   7|7| 178740
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |1006|6| 178620
+count                                                                                         |   6| |    120
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|   6|6|1427520
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|   7|7|1427520
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|1006|6|1427520
+count                                                                                         |   6| |    960
+i.a = o.k                                                                                     |   6|6|  88860
+i.a = o.k                                                                                     |   7|7|  88920
+i.a = o.k                                                                                     |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a < o.k                                                                                     |   6|6| 443400
+i.a < o.k                                                                                     |   7|7| 532260
+i.a < o.k                                                                                     |1006|6| 443400
+count                                                                                         |   6| |    300
+(i.a < o.k) IS TRUE                                                                           |   6|6| 443400
+(i.a < o.k) IS TRUE                                                                           |   7|7| 532260
+(i.a < o.k) IS TRUE                                                                           |1006|6| 443400
+count                                                                                         |   6| |    300
+NOT (i.a <> o.k)                                                                              |   6|6|  88860
+NOT (i.a <> o.k)                                                                              |   7|7|  88920
+NOT (i.a <> o.k)                                                                              |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a < o.k OR i.b < o.k                                                                        |   6|6| 820500
+i.a < o.k OR i.b < o.k                                                                        |   7|7| 969600
+i.a < o.k OR i.b < o.k                                                                        |1006|6| 820500
+count                                                                                         |   6| |    550
+i.a = o.g AND i.b < o.k                                                                       |   6|6|       
+i.a = o.g AND i.b < o.k                                                                       |   7|7|       
+i.a = o.g AND i.b < o.k                                                                       |1006|6|       
+count                                                                                         |   6| |      0
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |   6|6| 891300
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |   7|7|1069920
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |1006|6| 891300
+count                                                                                         |   6| |    600
+(64 rows)
+
+step s2one: SELECT o.a FROM nu_o o WHERE (SELECT count(*) FROM nu_i i WHERE i.a IS NOT DISTINCT FROM o.k) = 0 ORDER BY o.a; SELECT o.a FROM nu_o o WHERE (SELECT count(*) FROM nu_i i WHERE i.a = coalesce(o.k, 7)) = 0 ORDER BY o.a;
+   a
+----
+  40
+  80
+ 120
+ 160
+ 200
+ 240
+ 280
+ 320
+ 360
+ 400
+ 440
+ 480
+ 520
+ 560
+ 600
+ 640
+ 680
+ 720
+ 760
+ 800
+ 840
+ 880
+ 920
+ 960
+1000
+1040
+1080
+1120
+1160
+1200
+1240
+1280
+1320
+1360
+1400
+1440
+1480
+1520
+1560
+1600
+1640
+1680
+1720
+1760
+1800
+1840
+1880
+1920
+1960
+2000
+(50 rows)
+
+   a
+----
+  40
+  80
+ 120
+ 160
+ 200
+ 240
+ 280
+ 320
+ 360
+ 400
+ 440
+ 480
+ 520
+ 560
+ 600
+ 640
+ 680
+ 720
+ 760
+ 800
+ 840
+ 880
+ 920
+ 960
+1000
+1040
+1080
+1120
+1160
+1200
+1240
+1280
+1320
+1360
+1400
+1440
+1480
+1520
+1560
+1600
+1640
+1680
+1720
+1760
+1800
+1840
+1880
+1920
+1960
+2000
+(50 rows)
+
+step s2one: SELECT o.a FROM nu_o o WHERE (SELECT count(*) FROM nu_i i WHERE i.a IS NOT DISTINCT FROM o.k) = 0 ORDER BY o.a; SELECT o.a FROM nu_o o WHERE (SELECT count(*) FROM nu_i i WHERE i.a = coalesce(o.k, 7)) = 0 ORDER BY o.a;
+   a
+----
+  40
+  80
+ 120
+ 160
+ 200
+ 240
+ 280
+ 320
+ 360
+ 400
+ 440
+ 480
+ 520
+ 560
+ 600
+ 640
+ 680
+ 720
+ 760
+ 800
+ 840
+ 880
+ 920
+ 960
+1000
+1040
+1080
+1120
+1160
+1200
+1240
+1280
+1320
+1360
+1400
+1440
+1480
+1520
+1560
+1600
+1640
+1680
+1720
+1760
+1800
+1840
+1880
+1920
+1960
+2000
+(50 rows)
+
+   a
+----
+  40
+  80
+ 120
+ 160
+ 200
+ 240
+ 280
+ 320
+ 360
+ 400
+ 440
+ 480
+ 520
+ 560
+ 600
+ 640
+ 680
+ 720
+ 760
+ 800
+ 840
+ 880
+ 920
+ 960
+1000
+1040
+1080
+1120
+1160
+1200
+1240
+1280
+1320
+1360
+1400
+1440
+1480
+1520
+1560
+1600
+1640
+1680
+1720
+1760
+1800
+1840
+1880
+1920
+1960
+2000
+(50 rows)
+
+step s1one: SELECT o.a FROM nu_o o WHERE (SELECT count(*) FROM nu_i i WHERE i.a IS NOT DISTINCT FROM o.k) = 0 ORDER BY o.a; SELECT o.a FROM nu_o o WHERE (SELECT count(*) FROM nu_i i WHERE i.a = coalesce(o.k, 7)) = 0 ORDER BY o.a;
+   a
+----
+  40
+  80
+ 120
+ 160
+ 200
+ 240
+ 280
+ 320
+ 360
+ 400
+ 440
+ 480
+ 520
+ 560
+ 600
+ 640
+ 680
+ 720
+ 760
+ 800
+ 840
+ 880
+ 920
+ 960
+1000
+1040
+1080
+1120
+1160
+1200
+1240
+1280
+1320
+1360
+1400
+1440
+1480
+1520
+1560
+1600
+1640
+1680
+1720
+1760
+1800
+1840
+1880
+1920
+1960
+2000
+(50 rows)
+
+   a
+----
+  40
+  80
+ 120
+ 160
+ 200
+ 240
+ 280
+ 320
+ 360
+ 400
+ 440
+ 480
+ 520
+ 560
+ 600
+ 640
+ 680
+ 720
+ 760
+ 800
+ 840
+ 880
+ 920
+ 960
+1000
+1040
+1080
+1120
+1160
+1200
+1240
+1280
+1320
+1360
+1400
+1440
+1480
+1520
+1560
+1600
+1640
+1680
+1720
+1760
+1800
+1840
+1880
+1920
+1960
+2000
+(50 rows)
+
+step s1rows: SELECT * FROM nu_rows('nu_o');
+clause                                                                                        |   a|k| answer
+----------------------------------------------------------------------------------------------+----+-+-------
+i.a IS NOT DISTINCT FROM o.k                                                                  |   6| |  91500
+i.a IS NOT DISTINCT FROM o.k                                                                  |   7|7|  88920
+i.a IS NOT DISTINCT FROM o.k                                                                  |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a = o.k OR o.k IS NULL                                                                      |   6| |4501500
+i.a = o.k OR o.k IS NULL                                                                      |   7|7|  88920
+i.a = o.k OR o.k IS NULL                                                                      |1006|6|  88860
+count                                                                                         |   6| |   3000
+i.a = coalesce(o.k, 7)                                                                        |   6| |  88920
+i.a = coalesce(o.k, 7)                                                                        |   7|7|  88920
+i.a = coalesce(o.k, 7)                                                                        |1006|6|  88860
+count                                                                                         |   6| |     60
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |   6| |  88680
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |   7|7|  88920
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |1006|6|  88860
+count                                                                                         |   6| |     60
+(i.a < o.k) IS NOT TRUE                                                                       |   6| |4501500
+(i.a < o.k) IS NOT TRUE                                                                       |   7|7|3969240
+(i.a < o.k) IS NOT TRUE                                                                       |1006|6|4058100
+count                                                                                         |   6| |   3000
+i.a IN (o.k, 5)                                                                               |   6| |  88800
+i.a IN (o.k, 5)                                                                               |   7|7| 177720
+i.a IN (o.k, 5)                                                                               |1006|6| 177660
+count                                                                                         |   6| |     60
+i.a < o.k OR i.b < 40                                                                         |   6| |2982000
+i.a < o.k OR i.b < 40                                                                         |   7|7|3153420
+i.a < o.k OR i.b < 40                                                                         |1006|6|3124800
+count                                                                                         |   6| |   2000
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |   6| |  89400
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |   7|7| 178740
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |1006|6| 178620
+count                                                                                         |   6| |     60
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|   6| |1427520
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|   7|7|1427520
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|1006|6|1427520
+count                                                                                         |   6| |    960
+i.a = o.k                                                                                     |   6| |       
+i.a = o.k                                                                                     |   7|7|  88920
+i.a = o.k                                                                                     |1006|6|  88860
+count                                                                                         |   6| |      0
+i.a < o.k                                                                                     |   6| |       
+i.a < o.k                                                                                     |   7|7| 532260
+i.a < o.k                                                                                     |1006|6| 443400
+count                                                                                         |   6| |      0
+(i.a < o.k) IS TRUE                                                                           |   6| |       
+(i.a < o.k) IS TRUE                                                                           |   7|7| 532260
+(i.a < o.k) IS TRUE                                                                           |1006|6| 443400
+count                                                                                         |   6| |      0
+NOT (i.a <> o.k)                                                                              |   6| |       
+NOT (i.a <> o.k)                                                                              |   7|7|  88920
+NOT (i.a <> o.k)                                                                              |1006|6|  88860
+count                                                                                         |   6| |      0
+i.a < o.k OR i.b < o.k                                                                        |   6| |       
+i.a < o.k OR i.b < o.k                                                                        |   7|7| 969600
+i.a < o.k OR i.b < o.k                                                                        |1006|6| 820500
+count                                                                                         |   6| |      0
+i.a = o.g AND i.b < o.k                                                                       |   6| |       
+i.a = o.g AND i.b < o.k                                                                       |   7|7|       
+i.a = o.g AND i.b < o.k                                                                       |1006|6|       
+count                                                                                         |   6| |      0
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |   6| |       
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |   7|7|1069920
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |1006|6| 891300
+count                                                                                         |   6| |      0
+(64 rows)
+
+step s1c: COMMIT;
+
+starting permutation: s1parent
+step s1parent: SELECT * FROM nu_rows('nu_p');
+clause                                                                                        |   a|k| answer
+----------------------------------------------------------------------------------------------+----+-+-------
+i.a IS NOT DISTINCT FROM o.k                                                                  |   6|6|  88860
+i.a IS NOT DISTINCT FROM o.k                                                                  |   7|7|  88920
+i.a IS NOT DISTINCT FROM o.k                                                                  |1006| |  91500
+count                                                                                         |   6| |     60
+i.a = o.k OR o.k IS NULL                                                                      |   6|6|  88860
+i.a = o.k OR o.k IS NULL                                                                      |   7|7|  88920
+i.a = o.k OR o.k IS NULL                                                                      |1006| |4501500
+count                                                                                         |   6| |     60
+i.a = coalesce(o.k, 7)                                                                        |   6|6|  88860
+i.a = coalesce(o.k, 7)                                                                        |   7|7|  88920
+i.a = coalesce(o.k, 7)                                                                        |1006| |  88920
+count                                                                                         |   6| |     60
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |   6|6|  88860
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |   7|7|  88920
+i.a = CASE WHEN o.k IS NULL THEN 3 ELSE o.k END                                               |1006| |  88680
+count                                                                                         |   6| |     60
+(i.a < o.k) IS NOT TRUE                                                                       |   6|6|4058100
+(i.a < o.k) IS NOT TRUE                                                                       |   7|7|3969240
+(i.a < o.k) IS NOT TRUE                                                                       |1006| |4501500
+count                                                                                         |   6| |   2700
+i.a IN (o.k, 5)                                                                               |   6|6| 177660
+i.a IN (o.k, 5)                                                                               |   7|7| 177720
+i.a IN (o.k, 5)                                                                               |1006| |  88800
+count                                                                                         |   6| |    120
+i.a < o.k OR i.b < 40                                                                         |   6|6|3124800
+i.a < o.k OR i.b < 40                                                                         |   7|7|3153420
+i.a < o.k OR i.b < 40                                                                         |1006| |2982000
+count                                                                                         |   6| |   2100
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |   6|6| 178620
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |   7|7| 178740
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b IS NOT DISTINCT FROM o.k)                            |1006| |  89400
+count                                                                                         |   6| |    120
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|   6|6|1427520
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|   7|7|1427520
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k UNION ALL SELECT j.a FROM nu_j j WHERE j.b < 9)|1006| |1427520
+count                                                                                         |   6| |    960
+i.a = o.k                                                                                     |   6|6|  88860
+i.a = o.k                                                                                     |   7|7|  88920
+i.a = o.k                                                                                     |1006| |       
+count                                                                                         |   6| |     60
+i.a < o.k                                                                                     |   6|6| 443400
+i.a < o.k                                                                                     |   7|7| 532260
+i.a < o.k                                                                                     |1006| |       
+count                                                                                         |   6| |    300
+(i.a < o.k) IS TRUE                                                                           |   6|6| 443400
+(i.a < o.k) IS TRUE                                                                           |   7|7| 532260
+(i.a < o.k) IS TRUE                                                                           |1006| |       
+count                                                                                         |   6| |    300
+NOT (i.a <> o.k)                                                                              |   6|6|  88860
+NOT (i.a <> o.k)                                                                              |   7|7|  88920
+NOT (i.a <> o.k)                                                                              |1006| |       
+count                                                                                         |   6| |     60
+i.a < o.k OR i.b < o.k                                                                        |   6|6| 820500
+i.a < o.k OR i.b < o.k                                                                        |   7|7| 969600
+i.a < o.k OR i.b < o.k                                                                        |1006| |       
+count                                                                                         |   6| |    550
+i.a = o.g AND i.b < o.k                                                                       |   6|6|       
+i.a = o.g AND i.b < o.k                                                                       |   7|7|       
+i.a = o.g AND i.b < o.k                                                                       |1006| |       
+count                                                                                         |   6| |      0
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |   6|6| 891300
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |   7|7|1069920
+i.a IN (SELECT j.a FROM nu_j j WHERE j.b < o.k)                                               |1006| |       
+count                                                                                         |   6| |    600
+(64 rows)
+
