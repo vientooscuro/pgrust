@@ -1,0 +1,190 @@
+Parsed test spec with 1 sessions
+
+starting permutation: few right semi whole
+step few: SELECT w.id, a, b, left(c, 6) AS c, length(c), d, e, f, h, i, j, lab FROM lu_wide w JOIN lu_few k ON k.id = w.id ORDER BY w.id, lab, a;
+  id|a   |   b|c     |length|    d|e    |   f|h    |   i|j    |lab     
+----+----+----+------+------+-----+-----+----+-----+----+-----+--------
+   7|a7  |  14|c7    |     2|     |     |   8|added|    |     |seven   
+   7|twin|   1|xxxxxx|  5000|    1|     |   2|     |    |last |seven   
+  15|    |  30|      |      |18.75|     |  16|added|    |     |long    
+  15|    |  30|      |      |18.75|     |  16|added|    |     |long too
+  16|a16 |    |qqqqqq|   216|20.00|e16  |  17|added|    |     |sixteen 
+3003|    |3003|www   |     3|     |e3003|3003|     |9009|j3003|new     
+3003|    |3003|www   |     3|     |e3003|3003|     |9009|j3003|new too 
+3004|    |3004|wwww  |     4|     |e3004|3004|h3004|9012|j3004|new     
+(8 rows)
+
+step right: SELECT lab, a, left(c, 6) AS c, length(c), h, j FROM lu_wide w RIGHT JOIN lu_few k ON k.id = w.id ORDER BY lab, a;
+lab     |a   |c     |length|h    |j    
+--------+----+------+------+-----+-----
+long    |    |      |      |added|     
+long too|    |      |      |added|     
+new     |    |wwww  |     4|h3004|j3004
+new     |    |www   |     3|     |j3003
+new too |    |www   |     3|     |j3003
+none    |    |      |      |     |     
+null    |    |      |      |     |     
+seven   |a7  |c7    |     2|added|     
+seven   |twin|xxxxxx|  5000|     |last 
+sixteen |a16 |qqqqqq|   216|added|     
+(10 rows)
+
+step semi: SELECT id, a, left(c, 6) AS c, h, j FROM lu_wide w WHERE id IN (SELECT id FROM lu_few) ORDER BY id, a;
+  id|a   |c     |h    |j    
+----+----+------+-----+-----
+   7|a7  |c7    |added|     
+   7|twin|xxxxxx|     |last 
+  15|    |      |added|     
+  16|a16 |qqqqqq|added|     
+3003|    |www   |     |j3003
+3004|    |wwww  |h3004|j3004
+(6 rows)
+
+step whole: SELECT lab, md5(w::text) FROM lu_wide w JOIN lu_few k ON k.id = w.id ORDER BY 1, 2;
+lab     |md5                             
+--------+--------------------------------
+long    |386da66810cd8f976ba503ea626e6023
+long too|386da66810cd8f976ba503ea626e6023
+new     |675ae542c0cf8ef95001139394b1597f
+new     |c091de848b78f53bb09ea28293212557
+new too |675ae542c0cf8ef95001139394b1597f
+seven   |cf9d4c31b488a9e6717e438580491e6b
+seven   |f2ce03574adb56fd13fadfa485c51667
+sixteen |2866047ffdcdce65bfc6732b0b216414
+(8 rows)
+
+
+starting permutation: small sums digest sample quals few
+step small: SET work_mem = '64kB'; SET hash_mem_multiplier = 1;
+step sums: SELECT count(*), count(a), count(b), count(c), sum(length(c)), sum(d), count(e), count(h), sum(i), count(j) FROM lu_wide w JOIN lu_big g ON g.id = w.id;
+count|count|count|count|   sum|       sum|count|count|     sum|count
+-----+-----+-----+-----+------+----------+-----+-----+--------+-----
+ 3600| 1200| 2700| 3000|344877|2897150.00| 3600| 3600|24309000| 1800
+(1 row)
+
+step digest: SELECT md5(string_agg(concat_ws('|', w.id, coalesce(a, '-'), b, coalesce(c, '-'), d, coalesce(e, '-'), coalesce(h, '-'), i, coalesce(j, '-'), left(pad, 5)), ',' ORDER BY w.id, a, pad)) FROM lu_wide w JOIN lu_big g ON g.id = w.id;
+md5                             
+--------------------------------
+1edda35fb9a38b1f3b4711ef46302be9
+(1 row)
+
+step sample: SELECT w.id, a, b, left(c, 6) AS c, d, e, h, i, j, left(pad, 5) AS pad FROM lu_wide w JOIN lu_big g ON g.id = w.id WHERE w.id % 500 = 0 OR w.id = 20 ORDER BY w.id, pad, a;
+  id|a    |   b|c     |      d|e    |h    |    i|j    |pad  
+----+-----+----+------+-------+-----+-----+-----+-----+-----
+  20|a20  |    |      |  25.00|e20  |added|     |     |again
+  20|a20  |    |      |  25.00|e20  |added|     |     |ppppp
+ 500|a500 |    |      | 625.00|e500 |added|     |     |again
+ 500|a500 |    |      | 625.00|e500 |added|     |     |ppppp
+1000|a1000|    |      |1250.00|e1000|added|     |     |again
+1000|a1000|    |      |1250.00|e1000|added|     |     |ppppp
+1500|     |    |      |1875.00|e1500|added|     |     |again
+1500|     |    |      |1875.00|e1500|added|     |     |ppppp
+2000|a2000|    |      |2500.00|e2000|added|     |     |again
+2000|a2000|    |      |2500.00|e2000|added|     |     |ppppp
+2500|a2500|    |      |3125.00|e2500|added|     |     |again
+2500|a2500|    |      |3125.00|e2500|added|     |     |ppppp
+3000|     |    |      |3750.00|e3000|added|     |     |again
+3000|     |    |      |3750.00|e3000|added|     |     |ppppp
+3500|     |3500|wwwwww|       |e3500|h3500|10500|j3500|again
+3500|     |3500|wwwwww|       |e3500|h3500|10500|j3500|ppppp
+4000|     |4000|wwwwww|       |e4000|h4000|12000|j4000|again
+4000|     |4000|wwwwww|       |e4000|h4000|12000|j4000|ppppp
+4500|     |4500|      |       |e4500|h4500|13500|j4500|again
+4500|     |4500|      |       |e4500|h4500|13500|j4500|ppppp
+5000|     |5000|wwwwww|       |e5000|h5000|15000|j5000|again
+5000|     |5000|wwwwww|       |e5000|h5000|15000|j5000|ppppp
+5500|     |5500|wwwwww|       |e5500|h5500|16500|j5500|again
+5500|     |5500|wwwwww|       |e5500|h5500|16500|j5500|ppppp
+6000|     |6000|      |       |e6000|h6000|18000|j6000|again
+6000|     |6000|      |       |e6000|h6000|18000|j6000|ppppp
+(26 rows)
+
+step quals: SELECT w.id, a, h, j, left(pad, 5) AS pad FROM lu_wide w JOIN lu_big g ON g.id = w.id AND length(g.pad) < coalesce(w.b, 0) WHERE w.id BETWEEN 2990 AND 3010 ORDER BY 1, 5;
+  id|a    |h    |j    |pad  
+----+-----+-----+-----+-----
+2990|a2990|added|     |again
+2990|a2990|added|     |ppppp
+2994|     |added|     |ppppp
+2998|a2998|added|     |ppppp
+3002|     |h3002|j3002|ppppp
+3004|     |h3004|j3004|ppppp
+3006|     |h3006|j3006|ppppp
+3008|     |h3008|j3008|ppppp
+3010|     |h3010|j3010|again
+3010|     |h3010|j3010|ppppp
+(10 rows)
+
+step few: SELECT w.id, a, b, left(c, 6) AS c, length(c), d, e, f, h, i, j, lab FROM lu_wide w JOIN lu_few k ON k.id = w.id ORDER BY w.id, lab, a;
+  id|a   |   b|c     |length|    d|e    |   f|h    |   i|j    |lab     
+----+----+----+------+------+-----+-----+----+-----+----+-----+--------
+   7|a7  |  14|c7    |     2|     |     |   8|added|    |     |seven   
+   7|twin|   1|xxxxxx|  5000|    1|     |   2|     |    |last |seven   
+  15|    |  30|      |      |18.75|     |  16|added|    |     |long    
+  15|    |  30|      |      |18.75|     |  16|added|    |     |long too
+  16|a16 |    |qqqqqq|   216|20.00|e16  |  17|added|    |     |sixteen 
+3003|    |3003|www   |     3|     |e3003|3003|     |9009|j3003|new     
+3003|    |3003|www   |     3|     |e3003|3003|     |9009|j3003|new too 
+3004|    |3004|wwww  |     4|     |e3004|3004|h3004|9012|j3004|new     
+(8 rows)
+
+
+starting permutation: large sums digest sample quals
+step large: SET work_mem = '64MB';
+step sums: SELECT count(*), count(a), count(b), count(c), sum(length(c)), sum(d), count(e), count(h), sum(i), count(j) FROM lu_wide w JOIN lu_big g ON g.id = w.id;
+count|count|count|count|   sum|       sum|count|count|     sum|count
+-----+-----+-----+-----+------+----------+-----+-----+--------+-----
+ 3600| 1200| 2700| 3000|344877|2897150.00| 3600| 3600|24309000| 1800
+(1 row)
+
+step digest: SELECT md5(string_agg(concat_ws('|', w.id, coalesce(a, '-'), b, coalesce(c, '-'), d, coalesce(e, '-'), coalesce(h, '-'), i, coalesce(j, '-'), left(pad, 5)), ',' ORDER BY w.id, a, pad)) FROM lu_wide w JOIN lu_big g ON g.id = w.id;
+md5                             
+--------------------------------
+1edda35fb9a38b1f3b4711ef46302be9
+(1 row)
+
+step sample: SELECT w.id, a, b, left(c, 6) AS c, d, e, h, i, j, left(pad, 5) AS pad FROM lu_wide w JOIN lu_big g ON g.id = w.id WHERE w.id % 500 = 0 OR w.id = 20 ORDER BY w.id, pad, a;
+  id|a    |   b|c     |      d|e    |h    |    i|j    |pad  
+----+-----+----+------+-------+-----+-----+-----+-----+-----
+  20|a20  |    |      |  25.00|e20  |added|     |     |again
+  20|a20  |    |      |  25.00|e20  |added|     |     |ppppp
+ 500|a500 |    |      | 625.00|e500 |added|     |     |again
+ 500|a500 |    |      | 625.00|e500 |added|     |     |ppppp
+1000|a1000|    |      |1250.00|e1000|added|     |     |again
+1000|a1000|    |      |1250.00|e1000|added|     |     |ppppp
+1500|     |    |      |1875.00|e1500|added|     |     |again
+1500|     |    |      |1875.00|e1500|added|     |     |ppppp
+2000|a2000|    |      |2500.00|e2000|added|     |     |again
+2000|a2000|    |      |2500.00|e2000|added|     |     |ppppp
+2500|a2500|    |      |3125.00|e2500|added|     |     |again
+2500|a2500|    |      |3125.00|e2500|added|     |     |ppppp
+3000|     |    |      |3750.00|e3000|added|     |     |again
+3000|     |    |      |3750.00|e3000|added|     |     |ppppp
+3500|     |3500|wwwwww|       |e3500|h3500|10500|j3500|again
+3500|     |3500|wwwwww|       |e3500|h3500|10500|j3500|ppppp
+4000|     |4000|wwwwww|       |e4000|h4000|12000|j4000|again
+4000|     |4000|wwwwww|       |e4000|h4000|12000|j4000|ppppp
+4500|     |4500|      |       |e4500|h4500|13500|j4500|again
+4500|     |4500|      |       |e4500|h4500|13500|j4500|ppppp
+5000|     |5000|wwwwww|       |e5000|h5000|15000|j5000|again
+5000|     |5000|wwwwww|       |e5000|h5000|15000|j5000|ppppp
+5500|     |5500|wwwwww|       |e5500|h5500|16500|j5500|again
+5500|     |5500|wwwwww|       |e5500|h5500|16500|j5500|ppppp
+6000|     |6000|      |       |e6000|h6000|18000|j6000|again
+6000|     |6000|      |       |e6000|h6000|18000|j6000|ppppp
+(26 rows)
+
+step quals: SELECT w.id, a, h, j, left(pad, 5) AS pad FROM lu_wide w JOIN lu_big g ON g.id = w.id AND length(g.pad) < coalesce(w.b, 0) WHERE w.id BETWEEN 2990 AND 3010 ORDER BY 1, 5;
+  id|a    |h    |j    |pad  
+----+-----+-----+-----+-----
+2990|a2990|added|     |again
+2990|a2990|added|     |ppppp
+2994|     |added|     |ppppp
+2998|a2998|added|     |ppppp
+3002|     |h3002|j3002|ppppp
+3004|     |h3004|j3004|ppppp
+3006|     |h3006|j3006|ppppp
+3008|     |h3008|j3008|ppppp
+3010|     |h3010|j3010|again
+3010|     |h3010|j3010|ppppp
+(10 rows)
+
