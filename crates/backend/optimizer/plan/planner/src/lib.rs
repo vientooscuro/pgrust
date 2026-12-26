@@ -71,6 +71,7 @@ pub mod subquery;
 pub mod window;
 pub mod subselect;
 pub mod paramassign;
+mod short;
 
 #[cfg(test)]
 mod tests;

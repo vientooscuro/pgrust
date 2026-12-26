@@ -2425,10 +2425,10 @@ fn create_modifytable_plan<'mcx>(
             p.nominalRelation,
             p.rootRelation,
             p.partColsUpdated,
-            crate::relnode::pgvec_clone_shallow(mcx, &p.resultRelations),
+            crate::relnode::pgvec_clone_shallow(mcx, &p.lists.resultRelations),
             p.epqParam,
             p.onconflict,
-            crate::relnode::pgvec_clone_shallow(mcx, &p.rowMarks),
+            crate::relnode::pgvec_clone_shallow(mcx, &p.lists.rowMarks),
         )
     };
     use types_nodes::nodes_enums::CmdType;
@@ -2446,7 +2446,7 @@ fn create_modifytable_plan<'mcx>(
     let update_colnos_lists = {
         let PathNode::ModifyTablePath(p) = run.root.path(path_id) else { unreachable!() };
         let mut lists = types_nodes::list::NodeList::nil();
-        for colnos in p.updateColnosLists.iter() {
+        for colnos in p.lists.updateColnosLists.iter() {
             let mut il = types_nodes::list::IntList::nil();
             for &c in colnos.iter() {
                 il.lappend(mcx, c as i32)?;
@@ -2460,7 +2460,7 @@ fn create_modifytable_plan<'mcx>(
         let PathNode::ModifyTablePath(p) = run.root.path(path_id) else { unreachable!() };
         let mut ids: mcx::PgVec<'mcx, mcx::PgVec<'mcx, types_pathnodes::NodeId>> =
             mcx::PgVec::new_in(mcx);
-        for wlist in p.withCheckOptionLists.iter() {
+        for wlist in p.lists.withCheckOptionLists.iter() {
             ids.push(crate::relnode::pgvec_clone_shallow(mcx, wlist));
         }
         let mut lists = types_nodes::list::NodeList::nil();
@@ -2478,7 +2478,7 @@ fn create_modifytable_plan<'mcx>(
         let PathNode::ModifyTablePath(p) = run.root.path(path_id) else { unreachable!() };
         let mut ids: mcx::PgVec<'mcx, mcx::PgVec<'mcx, types_pathnodes::NodeId>> =
             mcx::PgVec::new_in(mcx);
-        for rlist in p.returningLists.iter() {
+        for rlist in p.lists.returningLists.iter() {
             ids.push(crate::relnode::pgvec_clone_shallow(mcx, rlist));
         }
         let mut lists = types_nodes::list::NodeList::nil();
@@ -2541,12 +2541,12 @@ fn create_modifytable_plan<'mcx>(
             let PathNode::ModifyTablePath(p) = run.root.path(path_id) else { unreachable!() };
             let mut lists: mcx::PgVec<'mcx, mcx::PgVec<'mcx, types_pathnodes::NodeId>> =
                 mcx::PgVec::new_in(mcx);
-            for al in p.mergeActionLists.iter() {
+            for al in p.lists.mergeActionLists.iter() {
                 lists.push(crate::relnode::pgvec_clone_shallow(mcx, al));
             }
             let mut conds: mcx::PgVec<'mcx, Option<types_pathnodes::NodeId>> =
                 mcx::PgVec::new_in(mcx);
-            for &c in p.mergeJoinConditions.iter() {
+            for &c in p.lists.mergeJoinConditions.iter() {
                 conds.push(c);
             }
             (lists, conds)
@@ -5975,6 +5975,7 @@ fn reparameterize_path_by_child<'mcx>(
                 return Ok(None);
             }
             let new_rl = adjust_rinfos(run, &restrictinfo, child_rel, top_parent)?;
+            let new_rl = run.root.shared_clauses(new_rl);
             let new_cl = match clauses {
                 Some(cl) => Some(adjust_rinfos(run, &cl, child_rel, top_parent)?),
                 None => None,

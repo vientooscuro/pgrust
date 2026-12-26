@@ -188,6 +188,16 @@ mod repr {
         }
     }
 
+    /// The set as one word, an unset one as 0; `None` for a wider one.
+    #[inline(always)]
+    pub(super) fn one_word(a: &Relids<'_>) -> Option<u64> {
+        match a {
+            Relids::Empty => Some(0),
+            Relids::Small(w) => Some(*w),
+            Relids::Big(_) => None,
+        }
+    }
+
     /// Build a Relids from raw set words (e.g. a nodes-side bitmapset's
     /// words). Value-identical to the historical per-member
     /// `out = relids_union(out, relids_singleton(x))` loop for every input:
@@ -367,6 +377,15 @@ mod repr {
         })
     }
 
+    #[inline(always)]
+    pub(super) fn one_word(a: &Relids<'_>) -> Option<u64> {
+        match relids_word_slice(a) {
+            [] => Some(0),
+            [w] => Some(*w),
+            _ => None,
+        }
+    }
+
     /// Build a Relids from raw set words; value-identical to the historical
     /// per-member `union(out, singleton(x))` loop (see the inline arm).
     pub fn relids_from_words<'mcx>(mcx: Mcx<'mcx>, words: &[u64]) -> Relids<'mcx> {
@@ -400,6 +419,14 @@ pub fn relids_take<'mcx>(a: &mut Relids<'mcx>) -> Relids<'mcx> {
 #[inline]
 
 pub fn relids_overlap(a: &Relids<'_>, b: &Relids<'_>) -> bool {
+    if let (Some(x), Some(y)) = (repr::one_word(a), repr::one_word(b)) {
+        return x & y != 0;
+    }
+    relids_overlap_wide(a, b)
+}
+
+#[inline(never)]
+fn relids_overlap_wide(a: &Relids<'_>, b: &Relids<'_>) -> bool {
     relids_word_slice(a)
         .iter()
         .zip(relids_word_slice(b).iter())
@@ -415,16 +442,43 @@ pub fn relids_canonical_words<'a>(a: &'a Relids<'_>) -> &'a [u64] {
     &w[..n]
 }
 
+/// A set as the key of `join_rel_hash`: its canonical words, asked by the words alone.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct RelidsKey<'mcx> {
+    pub(crate) words: PgVec<'mcx, u64>,
+}
+
+impl<'mcx> RelidsKey<'mcx> {
+    pub fn of(mcx: Mcx<'mcx>, a: &Relids<'_>) -> Self {
+        let words = relids_canonical_words(a);
+        let mut key = PgVec::with_capacity_in(words.len(), mcx);
+        key.extend_from_slice(words);
+        RelidsKey { words: key }
+    }
+}
+
+impl core::borrow::Borrow<[u64]> for RelidsKey<'_> {
+    fn borrow(&self) -> &[u64] {
+        &self.words
+    }
+}
+
 // bms_equal: membership equality, whatever word count or unset/all-zero
 // form either side carries.
 #[inline]
 pub fn relids_equal(a: &Relids<'_>, b: &Relids<'_>) -> bool {
+    if let (Some(x), Some(y)) = (repr::one_word(a), repr::one_word(b)) {
+        return x == y;
+    }
     relids_canonical_words(a) == relids_canonical_words(b)
 }
 
 #[inline]
 
 pub fn relids_is_empty(a: &Relids<'_>) -> bool {
+    if let Some(w) = repr::one_word(a) {
+        return w == 0;
+    }
     relids_word_slice(a).iter().all(|w| *w == 0)
 }
 
@@ -433,6 +487,9 @@ pub fn relids_is_empty(a: &Relids<'_>) -> bool {
 pub fn relids_is_member(x: i32, a: &Relids<'_>) -> bool {
     if x < 0 {
         return false;
+    }
+    if let Some(w) = repr::one_word(a) {
+        return x < 64 && w >> x & 1 != 0;
     }
     relids_word_slice(a)
         .get(x as usize / 64)
@@ -448,6 +505,14 @@ pub fn relids_num_members(a: &Relids<'_>) -> i32 {
 #[inline]
 
 pub fn relids_is_subset(a: &Relids<'_>, b: &Relids<'_>) -> bool {
+    if let (Some(x), Some(y)) = (repr::one_word(a), repr::one_word(b)) {
+        return x & !y == 0;
+    }
+    relids_is_subset_wide(a, b)
+}
+
+#[inline(never)]
+fn relids_is_subset_wide(a: &Relids<'_>, b: &Relids<'_>) -> bool {
     let bw = relids_word_slice(b);
     for (i, w) in relids_word_slice(a).iter().enumerate() {
         if *w == 0 {

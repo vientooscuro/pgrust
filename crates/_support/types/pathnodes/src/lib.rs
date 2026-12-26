@@ -29,6 +29,7 @@ extern crate alloc;
 
 pub mod optimizer_plan;
 pub mod relids;
+use relids::RelidsKey;
 pub mod run;
 #[cfg(test)]
 mod relids_differential_tests;
@@ -652,6 +653,7 @@ pub struct ParamPathInfo<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct Path<'mcx> {
     pub type_: NodeTagValue,
     pub pathtype: NodeTagValue,
@@ -669,21 +671,25 @@ pub struct Path<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct JoinPath<'mcx> {
     pub path: Path<'mcx>,
     pub jointype: JoinType,
     pub inner_unique: bool,
     pub outerjoinpath: Option<PathId>,
     pub innerjoinpath: Option<PathId>,
-    pub joinrestrictinfo: PgVec<'mcx, RinfoId>,
+    /// The joined pair's list, shared by its paths as C shares it; a path that adds or drops clauses has its own.
+    pub joinrestrictinfo: &'mcx [RinfoId],
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct NestPath<'mcx> {
     pub jpath: JoinPath<'mcx>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct MergePath<'mcx> {
     pub jpath: JoinPath<'mcx>,
     pub path_mergeclauses: PgVec<'mcx, RinfoId>,
@@ -695,6 +701,7 @@ pub struct MergePath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct HashPath<'mcx> {
     pub jpath: JoinPath<'mcx>,
     pub path_hashclauses: PgVec<'mcx, RinfoId>,
@@ -712,6 +719,7 @@ pub struct IndexClause<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct IndexPath<'mcx> {
     pub path: Path<'mcx>,
     pub indexinfo: Option<&'mcx IndexOptInfo<'mcx>>,
@@ -724,12 +732,14 @@ pub struct IndexPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct BitmapHeapPath<'mcx> {
     pub path: Path<'mcx>,
     pub bitmapqual: Option<PathId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct BitmapAndPath<'mcx> {
     pub path: Path<'mcx>,
     pub bitmapquals: PgVec<'mcx, PathId>,
@@ -737,6 +747,7 @@ pub struct BitmapAndPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct BitmapOrPath<'mcx> {
     pub path: Path<'mcx>,
     pub bitmapquals: PgVec<'mcx, PathId>,
@@ -744,18 +755,21 @@ pub struct BitmapOrPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct TidPath<'mcx> {
     pub path: Path<'mcx>,
     pub tidquals: PgVec<'mcx, RinfoId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct TidRangePath<'mcx> {
     pub path: Path<'mcx>,
     pub tidrangequals: PgVec<'mcx, RinfoId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct SubqueryScanPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -763,6 +777,7 @@ pub struct SubqueryScanPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct ForeignPath<'mcx> {
     pub path: Path<'mcx>,
     pub fdw_outerpath: Option<PathId>,
@@ -771,6 +786,7 @@ pub struct ForeignPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct CustomPath<'mcx> {
     pub path: Path<'mcx>,
     pub flags: u32,
@@ -780,6 +796,7 @@ pub struct CustomPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct AppendPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpaths: PgVec<'mcx, PathId>,
@@ -788,6 +805,7 @@ pub struct AppendPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct MergeAppendPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpaths: PgVec<'mcx, PathId>,
@@ -795,18 +813,21 @@ pub struct MergeAppendPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct GroupResultPath<'mcx> {
     pub path: Path<'mcx>,
     pub quals: PgVec<'mcx, NodeId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct MaterialPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct MemoizePath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -819,6 +840,7 @@ pub struct MemoizePath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct UniquePath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -828,6 +850,7 @@ pub struct UniquePath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct GatherPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -836,6 +859,7 @@ pub struct GatherPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct GatherMergePath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -843,6 +867,7 @@ pub struct GatherMergePath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct ProjectionPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -850,12 +875,14 @@ pub struct ProjectionPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct ProjectSetPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct SortPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -863,12 +890,14 @@ pub struct SortPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct IncrementalSortPath<'mcx> {
     pub spath: SortPath<'mcx>,
     pub nPresortedCols: i32,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct GroupPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -877,6 +906,7 @@ pub struct GroupPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct UpperUniquePath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -884,6 +914,7 @@ pub struct UpperUniquePath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct AggPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -940,6 +971,7 @@ impl<'mcx> RollupData<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct GroupingSetsPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -964,6 +996,7 @@ pub struct MinMaxAggInfo {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct MinMaxAggPath<'mcx> {
     pub path: Path<'mcx>,
     pub mmaggregates: PgVec<'mcx, MinMaxAggInfo>,
@@ -971,6 +1004,7 @@ pub struct MinMaxAggPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct WindowAggPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -981,6 +1015,7 @@ pub struct WindowAggPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct SetOpPath<'mcx> {
     pub path: Path<'mcx>,
     pub leftpath: Option<PathId>,
@@ -992,6 +1027,7 @@ pub struct SetOpPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct RecursiveUnionPath<'mcx> {
     pub path: Path<'mcx>,
     pub leftpath: Option<PathId>,
@@ -1002,6 +1038,7 @@ pub struct RecursiveUnionPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct LockRowsPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -1010,6 +1047,7 @@ pub struct LockRowsPath<'mcx> {
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct ModifyTablePath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -1018,18 +1056,25 @@ pub struct ModifyTablePath<'mcx> {
     pub nominalRelation: Index,
     pub rootRelation: Index,
     pub partColsUpdated: bool,
+    pub onconflict: Option<NodeId>,
+    pub epqParam: i32,
+    /// Out of line: here they would make every path of a query twice as large.
+    pub lists: PgBox<'mcx, ModifyTableLists<'mcx>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModifyTableLists<'mcx> {
     pub resultRelations: PgVec<'mcx, i32>,
     pub updateColnosLists: PgVec<'mcx, PgVec<'mcx, AttrNumber>>,
     pub withCheckOptionLists: PgVec<'mcx, PgVec<'mcx, NodeId>>,
     pub returningLists: PgVec<'mcx, PgVec<'mcx, NodeId>>,
     pub rowMarks: PgVec<'mcx, PlanRowMarkId>,
-    pub onconflict: Option<NodeId>,
-    pub epqParam: i32,
     pub mergeActionLists: PgVec<'mcx, PgVec<'mcx, NodeId>>,
     pub mergeJoinConditions: PgVec<'mcx, Option<NodeId>>,
 }
 
 #[derive(Clone, Debug)]
+#[repr(C)]
 pub struct LimitPath<'mcx> {
     pub path: Path<'mcx>,
     pub subpath: Option<PathId>,
@@ -1038,8 +1083,11 @@ pub struct LimitPath<'mcx> {
     pub limitOption: LimitOption,
 }
 
+// The planner reads a path's base part far more often than its kind: with every kind laid out in C's order its place is
+// the same in all of them (`base`), and no kind is asked.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
+#[repr(u32)]
 pub enum PathNode<'mcx> {
     Path(Path<'mcx>),
     IndexPath(IndexPath<'mcx>),
@@ -1122,11 +1170,19 @@ macro_rules! path_base {
     };
 }
 
+const _: () = {
+    assert!(core::mem::offset_of!(NestPath<'static>, jpath.path) == 0 && core::mem::offset_of!(IncrementalSortPath<'static>, spath.path) == 0);
+    assert!(core::mem::offset_of!(ModifyTablePath<'static>, path) == 0 && core::mem::offset_of!(AggPath<'static>, path) == 0);
+    assert!(core::mem::size_of::<PathNode<'static>>() <= 272);
+};
+
 impl<'mcx> PathNode<'mcx> {
+    #[inline]
     pub fn base(&self) -> &Path<'mcx> {
         path_base!(self, &)
     }
 
+    #[inline]
     pub fn base_mut(&mut self) -> &mut Path<'mcx> {
         path_base!(self, &mut)
     }
@@ -2092,7 +2148,7 @@ pub struct PlannerInfo<'mcx> {
     pub join_rel_list: PgVec<'mcx, RelId>,
     // C's join_rel_hash HTAB; keyed by the relids word slice, built lazily
     // by find_join_rel once join_rel_list outgrows the linear probe.
-    pub join_rel_hash: Option<mcx::PgFxHashMap<'mcx, mcx::PgVec<'mcx, u64>, RelId>>,
+    pub join_rel_hash: Option<mcx::PgFxHashMap<'mcx, crate::relids::RelidsKey<'mcx>, RelId>>,
     pub join_rel_level: PgVec<'mcx, PgVec<'mcx, RelId>>,
     pub join_cur_level: i32,
     pub init_plans: PgVec<'mcx, NodeId>,
@@ -2182,6 +2238,8 @@ pub struct PlannerInfo<'mcx> {
     // boundary. Not in the C struct (C shares these by raw pointer).
     pub rel_arena: PgVec<'mcx, RelOptInfo<'mcx>>,
     pub path_arena: PathStore<'mcx>,
+    /// The clause lists join paths share (`shared_clauses`), each once: a GEQO run makes the same few for every tour.
+    pub clause_lists: mcx::PgFxHashMap<'mcx, &'mcx [RinfoId], ()>,
     pub rinfo_arena: PgVec<'mcx, RestrictInfo<'mcx>>,
     pub em_arena: PgVec<'mcx, EquivalenceMember<'mcx>>,
     pub ph_info_arena: PgVec<'mcx, PlaceHolderInfo<'mcx>>,
@@ -2282,6 +2340,7 @@ impl<'mcx> PlannerInfo<'mcx> {
             gravity_width_cost: GravityWidthCost::new(mcx),
             rel_arena: PgVec::new_in(mcx),
             path_arena: PathStore::new(mcx),
+            clause_lists: mcx::PgFxHashMap::with_hasher_in(Default::default(), mcx),
             rinfo_arena: PgVec::new_in(mcx),
             em_arena: PgVec::new_in(mcx),
             ph_info_arena: PgVec::new_in(mcx),
@@ -2453,6 +2512,16 @@ impl<'mcx> PlannerInfo<'mcx> {
     #[inline]
     pub fn alloc_path(&mut self, path: PathNode<'mcx>) -> PathId {
         self.path_arena.alloc(path)
+    }
+
+    /// `list` for a join path to hold: the one kept already, if there is an equal one.
+    pub fn shared_clauses(&mut self, list: PgVec<'mcx, RinfoId>) -> &'mcx [RinfoId] {
+        if let Some((&kept, ())) = self.clause_lists.get_key_value(&list[..]) {
+            return kept;
+        }
+        let kept: &'mcx [RinfoId] = list.leak();
+        self.clause_lists.insert(kept, ());
+        kept
     }
 
     /// C pfree(path) in add_path / add_partial_path: the caller guarantees no
@@ -2923,7 +2992,7 @@ mod tests {
                 inner_unique: false,
                 outerjoinpath: None,
                 innerjoinpath: None,
-                joinrestrictinfo: PgVec::new_in(cx.mcx()),
+                joinrestrictinfo: &[],
             },
             path_hashclauses: PgVec::new_in(cx.mcx()),
             num_batches: 0,
@@ -2956,6 +3025,7 @@ mcx::forget_safe_nodrop!(
 mcx::forget_safe_struct!(
     DerivesHash<'_> { size, sizemask, members, grow_threshold, data },
     PathStore<'_> { mcx, segments, len, freed, whole_frees },
+    RelidsKey<'_> { words },
     PartitionBoundInfoData<'_> { strategy, ndatums, nindexes, null_index, default_index, indexes, datums, kind, interleaved_parts },
     JoinDomain<'_> { jd_relids },
     AppendRelInfo<'_> { parent_relid, child_relid, parent_reltype, child_reltype, translated_vars, num_child_cols, parent_colnos, parent_reloid },
@@ -3003,7 +3073,8 @@ mcx::forget_safe_struct!(
     SetOpPath<'_> { path, leftpath, rightpath, cmd, strategy, groupList, numGroups },
     RecursiveUnionPath<'_> { path, leftpath, rightpath, distinctList, wtParam, numGroups },
     LockRowsPath<'_> { path, subpath, rowMarks, epqParam },
-    ModifyTablePath<'_> { path, subpath, operation, canSetTag, nominalRelation, rootRelation, partColsUpdated, resultRelations, updateColnosLists, withCheckOptionLists, returningLists, rowMarks, onconflict, epqParam, mergeActionLists, mergeJoinConditions },
+    ModifyTablePath<'_> { path, subpath, operation, canSetTag, nominalRelation, rootRelation, partColsUpdated, onconflict, epqParam, lists },
+    ModifyTableLists<'_> { resultRelations, updateColnosLists, withCheckOptionLists, returningLists, rowMarks, mergeActionLists, mergeJoinConditions },
     LimitPath<'_> { path, subpath, limitOffset, limitCount, limitOption },
     RestrictInfo<'_> { clause, is_pushed_down, can_join, pseudoconstant, has_clone, is_clone, leakproof, has_volatile, security_level, num_base_rels, clause_relids, required_relids, incompatible_relids, outer_relids, left_relids, right_relids, orclause, rinfo_serial, parent_ec, eval_cost, norm_selec, outer_selec, mergeopfamilies, left_ec, right_ec, left_em, right_em, scansel_cache, outer_is_left, hashjoinoperator, left_bucketsize, right_bucketsize, left_mcvfreq, right_mcvfreq, left_hasheqoperator, right_hasheqoperator },
     EquivalenceClass<'_> { ec_opfamilies, ec_collation, ec_childmembers_size, ec_members, ec_childmembers, ec_sources, ec_derives_list, ec_derives_hash, ec_relids, ec_has_const, ec_has_volatile, ec_broken, ec_sortref, ec_min_security, ec_max_security, ec_merged },
@@ -3022,7 +3093,7 @@ mcx::forget_safe_struct!(
     AggInfo<'_> { aggrefs, transno, shareable, finalfn_oid },
     AggTransInfo<'_> { args, aggfilter, transfn_oid, serialfn_oid, deserialfn_oid, combinefn_oid, aggtranstype, aggtranstypmod, transtypeLen, transtypeByVal, aggtransspace, initValue, initValueIsNull, initValueImage },
     TargetEntryNode<'_> { expr, resno, resname, ressortgroupref, resorigtbl, resorigcol, resjunk },
-    PlannerInfo<'_> { mcx, parse, command_type, glob, query_level, parent_root, plan_params, outer_params, simple_rel_array, simple_rel_array_size, simple_rte_array, append_rel_array, all_baserels, outer_join_rels, all_query_rels, join_rel_list, join_rel_hash, join_rel_level, join_cur_level, init_plans, cte_plan_ids, cte_list, cte_scan_params, multiexpr_params, join_domains, eq_classes, ec_merging_done, canon_pathkeys, left_join_clauses, right_join_clauses, full_join_clauses, join_info_list, last_rinfo_serial, all_result_relids, leaf_result_relids, append_rel_list, row_identity_vars, rowMarks, placeholder_list, placeholder_array, placeholder_array_size, fkey_list, query_pathkeys, group_pathkeys, num_groupby_pathkeys, window_pathkeys, distinct_pathkeys, sort_pathkeys, setop_pathkeys, part_schemes, initial_rels, upper_rels, upper_targets, processed_groupClause, processed_distinctClause, update_colnos, grouping_map, minmax_aggs, total_table_pages, tuple_fraction, limit_tuples, qual_security_level, hasJoinRTEs, hasLateralRTEs, hasHavingQual, hasPseudoConstantQuals, hasAlternativeSubPlans, placeholdersFrozen, hasRecursion, group_rtindex, agginfos, aggtransinfos, numOrderedAggs, numOrderByAggs, hasNonPartialAggs, hasNonSerialAggs, wt_param_id, non_recursive_path, non_recursive_rows, self_ref_wt_params, curOuterRels, curOuterParams, partColsUpdated, join_search_private, isAltSubplan, isUsedSubplan, gravity_nested, gravity_width_cost, rel_arena, path_arena, rinfo_arena, em_arena, ph_info_arena, node_arena, pathtarget_arena },
+    PlannerInfo<'_> { mcx, clause_lists, parse, command_type, glob, query_level, parent_root, plan_params, outer_params, simple_rel_array, simple_rel_array_size, simple_rte_array, append_rel_array, all_baserels, outer_join_rels, all_query_rels, join_rel_list, join_rel_hash, join_rel_level, join_cur_level, init_plans, cte_plan_ids, cte_list, cte_scan_params, multiexpr_params, join_domains, eq_classes, ec_merging_done, canon_pathkeys, left_join_clauses, right_join_clauses, full_join_clauses, join_info_list, last_rinfo_serial, all_result_relids, leaf_result_relids, append_rel_list, row_identity_vars, rowMarks, placeholder_list, placeholder_array, placeholder_array_size, fkey_list, query_pathkeys, group_pathkeys, num_groupby_pathkeys, window_pathkeys, distinct_pathkeys, sort_pathkeys, setop_pathkeys, part_schemes, initial_rels, upper_rels, upper_targets, processed_groupClause, processed_distinctClause, update_colnos, grouping_map, minmax_aggs, total_table_pages, tuple_fraction, limit_tuples, qual_security_level, hasJoinRTEs, hasLateralRTEs, hasHavingQual, hasPseudoConstantQuals, hasAlternativeSubPlans, placeholdersFrozen, hasRecursion, group_rtindex, agginfos, aggtransinfos, numOrderedAggs, numOrderByAggs, hasNonPartialAggs, hasNonSerialAggs, wt_param_id, non_recursive_path, non_recursive_rows, self_ref_wt_params, curOuterRels, curOuterParams, partColsUpdated, join_search_private, isAltSubplan, isUsedSubplan, gravity_nested, gravity_width_cost, rel_arena, path_arena, rinfo_arena, em_arena, ph_info_arena, node_arena, pathtarget_arena },
 );
 
 // partsupfunc exempt: plain fmgr_info resolutions, fn_expr never set on the

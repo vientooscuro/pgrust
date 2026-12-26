@@ -336,6 +336,15 @@ pub fn create_modifytable_path<'mcx>(
             run.root.pathtarget_mut(t).width = sub_width;
         }
     }
+    let lists = types_pathnodes::ModifyTableLists {
+        resultRelations: result_relations,
+        updateColnosLists: update_colnos_lists,
+        withCheckOptionLists: with_check_option_lists,
+        returningLists: returning_lists,
+        rowMarks: row_marks,
+        mergeActionLists: merge_action_lists,
+        mergeJoinConditions: merge_join_conditions,
+    };
     PathNode::ModifyTablePath(types_pathnodes::ModifyTablePath {
         path,
         subpath: Some(subpath_id),
@@ -344,15 +353,9 @@ pub fn create_modifytable_path<'mcx>(
         nominalRelation: result_relation,
         rootRelation: root_relation,
         partColsUpdated: part_cols_updated,
-        resultRelations: result_relations,
-        updateColnosLists: update_colnos_lists,
-        withCheckOptionLists: with_check_option_lists,
-        returningLists: returning_lists,
-        rowMarks: row_marks,
         onconflict,
         epqParam: epq_param,
-        mergeActionLists: merge_action_lists,
-        mergeJoinConditions: merge_join_conditions,
+        lists: mcx::PgBox::new_in(lists, run.mcx),
     })
 }
 
@@ -3921,6 +3924,27 @@ pub fn create_memoize_path<'mcx>(
 
 // create_nestloop_path (pathnode.c).
 #[allow(clippy::too_many_arguments)]
+// The path's parameterization and the clauses it checks: the pair's own list, unless the parameterization adds to it.
+fn joinrel_param_info<'mcx>(
+    run: &mut PlannerRun<'mcx>,
+    joinrel: RelId,
+    outer_path: PathId,
+    inner_path: PathId,
+    sjinfo: &types_pathnodes::SpecialJoinInfo<'mcx>,
+    required_outer: &Relids<'mcx>,
+    restrict_clauses: &'mcx [RinfoId],
+) -> PgResult<(Option<mcx::PgBox<'mcx, types_pathnodes::ParamPathInfo<'mcx>>>, &'mcx [RinfoId])> {
+    if types_pathnodes::relids::relids_is_empty(required_outer) {
+        return Ok((None, restrict_clauses));
+    }
+    let mut own: PgVec<'mcx, RinfoId> = PgVec::new_in(run.mcx);
+    own.extend_from_slice(restrict_clauses);
+    let param_info =
+        get_joinrel_parampathinfo(run, joinrel, outer_path, inner_path, sjinfo, required_outer, &mut own)?;
+    Ok((param_info, run.root.shared_clauses(own)))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn create_nestloop_path<'mcx>(
     run: &mut PlannerRun<'mcx>,
     joinrel: RelId,
@@ -3931,7 +3955,7 @@ pub fn create_nestloop_path<'mcx>(
     outer_path: PathId,
     inner_path: PathId,
     pathkeys: &[PathKey],
-    restrict_clauses: &[RinfoId],
+    restrict_clauses: &'mcx [RinfoId],
     required_outer: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<PathId> {
@@ -3941,7 +3965,6 @@ pub fn create_nestloop_path<'mcx>(
     // Clauses already enforced inside the parameterized inner path (matched by
     // rinfo_serial) are removed from the join's own restrict list now: the
     // list feeds this path's size and cost estimates.
-    let mut restrict_vec: PgVec<'mcx, RinfoId> = PgVec::new_in(mcx);
     let inner_req_outer = path_req_outer(run.root.path(inner_path).base());
     let outer = run.root.rel(run.root.path(outer_path).base().parent);
     let outerrelids = if relids_is_empty(&outer.top_parent_relids) {
@@ -3949,26 +3972,20 @@ pub fn create_nestloop_path<'mcx>(
     } else {
         &outer.top_parent_relids
     };
-    if relids_overlap(inner_req_outer, outerrelids) {
+    let (param_info, joinrestrictinfo) = if relids_overlap(inner_req_outer, outerrelids) {
         let enforced_serials = get_param_path_clause_serials(run, inner_path);
+        let mut own: PgVec<'mcx, RinfoId> = PgVec::new_in(mcx);
         for &rid in restrict_clauses {
             if !relids_is_member(run.root.rinfo(rid).rinfo_serial, &enforced_serials) {
-                restrict_vec.push(rid);
+                own.push(rid);
             }
         }
+        let param_info =
+            get_joinrel_parampathinfo(run, joinrel, outer_path, inner_path, sjinfo, required_outer, &mut own)?;
+        (param_info, run.root.shared_clauses(own))
     } else {
-        restrict_vec.extend(restrict_clauses.iter().copied());
-    }
-
-    let param_info = get_joinrel_parampathinfo(
-        run,
-        joinrel,
-        outer_path,
-        inner_path,
-        sjinfo,
-        required_outer,
-        &mut restrict_vec,
-    )?;
+        joinrel_param_info(run, joinrel, outer_path, inner_path, sjinfo, required_outer, restrict_clauses)?
+    };
 
     let outer = run.root.path(outer_path).base();
     let inner = run.root.path(inner_path).base();
@@ -3976,7 +3993,6 @@ pub fn create_nestloop_path<'mcx>(
         run.root.rel(joinrel).consider_parallel && outer.parallel_safe && inner.parallel_safe;
     let parallel_workers = outer.parallel_workers;
 
-    let joinrestrictinfo = restrict_vec;
     let mut pks: PgVec<'mcx, PathKey> = PgVec::new_in(mcx);
     pks.extend(pathkeys.iter().copied());
 
@@ -4021,24 +4037,15 @@ pub fn create_hashjoin_path<'mcx>(
     outer_path: PathId,
     inner_path: PathId,
     parallel_hash: bool,
-    restrict_clauses: &[RinfoId],
+    restrict_clauses: &'mcx [RinfoId],
     required_outer: &Relids<'mcx>,
     hashclauses: &[RinfoId],
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<PathId> {
     let mcx = run.mcx;
 
-    let mut joinrestrictinfo: PgVec<'mcx, RinfoId> = PgVec::new_in(mcx);
-    joinrestrictinfo.extend(restrict_clauses.iter().copied());
-    let param_info = get_joinrel_parampathinfo(
-        run,
-        joinrel,
-        outer_path,
-        inner_path,
-        sjinfo,
-        required_outer,
-        &mut joinrestrictinfo,
-    )?;
+    let (param_info, joinrestrictinfo) =
+        joinrel_param_info(run, joinrel, outer_path, inner_path, sjinfo, required_outer, restrict_clauses)?;
 
     let outer = run.root.path(outer_path).base();
     let inner = run.root.path(inner_path).base();
@@ -4094,7 +4101,7 @@ pub fn create_mergejoin_path<'mcx>(
     sjinfo: &types_pathnodes::SpecialJoinInfo<'mcx>,
     outer_path: PathId,
     inner_path: PathId,
-    restrict_clauses: &[RinfoId],
+    restrict_clauses: &'mcx [RinfoId],
     pathkeys: PgVec<'mcx, PathKey>,
     required_outer: &Relids<'mcx>,
     mergeclauses: PgVec<'mcx, RinfoId>,
@@ -4104,17 +4111,8 @@ pub fn create_mergejoin_path<'mcx>(
 ) -> PgResult<PathId> {
     let mcx = run.mcx;
 
-    let mut joinrestrictinfo: PgVec<'mcx, RinfoId> = PgVec::new_in(mcx);
-    joinrestrictinfo.extend(restrict_clauses.iter().copied());
-    let param_info = get_joinrel_parampathinfo(
-        run,
-        joinrel,
-        outer_path,
-        inner_path,
-        sjinfo,
-        required_outer,
-        &mut joinrestrictinfo,
-    )?;
+    let (param_info, joinrestrictinfo) =
+        joinrel_param_info(run, joinrel, outer_path, inner_path, sjinfo, required_outer, restrict_clauses)?;
 
     let outer = run.root.path(outer_path).base();
     let inner = run.root.path(inner_path).base();

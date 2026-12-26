@@ -29,24 +29,26 @@ use crate::pathnode::{
 pub use types_pathnodes::{is_outer_join, SemiAntiJoinFactors};
 use crate::pathkeys::get_cheapest_parallel_safe_total_inner;
 use crate::run::PlannerRun;
+use crate::short::{Keys, NO_KEY};
 
 mod ordered_probe;
 
 // PATH_PARAM_BY_PARENT (joinpath.c): paths parameterized by a parent rel
 // count as parameterized by any of its children during partitionwise joins.
+#[inline]
 pub(crate) fn path_param_by_parent(run: &PlannerRun<'_>, path: PathId, rel: RelId) -> bool {
-    crate::relnode::relids_overlap(
-        crate::pathnode::path_req_outer(run.root.path(path).base()),
-        &run.root.rel(rel).top_parent_relids,
-    )
+    run.root.path(path).base().param_info.as_ref()
+        .is_some_and(|ppi| crate::relnode::relids_overlap(&ppi.ppi_req_outer, &run.root.rel(rel).top_parent_relids))
 }
 
 // PATH_PARAM_BY_REL (joinpath.c).
+#[inline]
 fn path_param_by_rel(run: &PlannerRun<'_>, path: PathId, rel: RelId) -> bool {
-    crate::relnode::relids_overlap(
-        crate::pathnode::path_req_outer(run.root.path(path).base()),
-        &run.root.rel(rel).relids,
-    ) || path_param_by_parent(run, path, rel)
+    run.root.path(path).base().param_info.as_ref().is_some_and(|ppi| {
+        let rel = run.root.rel(rel);
+        crate::relnode::relids_overlap(&ppi.ppi_req_outer, &rel.relids)
+            || crate::relnode::relids_overlap(&ppi.ppi_req_outer, &rel.top_parent_relids)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -57,7 +59,7 @@ pub fn add_paths_to_joinrel<'mcx>(
     innerrel: RelId,
     jointype: u32,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
 ) -> PgResult<()> {
     use types_pathnodes::{
         JOIN_ANTI, JOIN_RIGHT_ANTI, JOIN_RIGHT_SEMI, JOIN_SEMI, JOIN_UNIQUE_INNER,
@@ -213,7 +215,7 @@ fn compute_semi_anti_join_factors<'mcx>(
     innerrel: RelId,
     jointype: u32,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
 ) -> PgResult<SemiAntiJoinFactors> {
     use types_pathnodes::{JOIN_ANTI, JOIN_SEMI};
     let mcx = run.mcx;
@@ -268,7 +270,7 @@ fn select_mergejoin_clauses<'mcx>(
     outerrel: RelId,
     innerrel: RelId,
     jointype: u32,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
 ) -> PgResult<(PgVec<'mcx, RinfoId>, bool)> {
     let isouterjoin = is_outer_join(jointype);
     let joinrelids = crate::relnode::relids_copy(run.mcx, &run.root.rel(joinrel).relids);
@@ -309,7 +311,7 @@ fn select_mergejoin_clauses<'mcx>(
         if !run.root.rinfo(rid).outer_is_left {
             let clause = *run.root.expr_node(run.root.rinfo(rid).clause);
             let opno = clause.as_op_expr().expect("mergeclause is an OpExpr").opno;
-            if lsyscache::get_commutator(opno)? == 0 {
+            if crate::syscache_memo::get_commutator(run, opno)? == 0 {
                 have_nonmergeable_joinclause = true;
                 continue;
             }
@@ -344,7 +346,7 @@ fn sort_inner_and_outer<'mcx>(
     mut jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     mergeclause_list: &[RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
@@ -408,19 +410,10 @@ fn sort_inner_and_outer<'mcx>(
     let all_pathkeys = select_outer_pathkeys_for_merge(run, mergeclause_list, joinrel)?;
 
     for i in 0..all_pathkeys.len() {
-        let mut outerkeys: PgVec<'mcx, PathKey> = PgVec::new_in(run.mcx);
-        if i == 0 {
-            outerkeys.extend(all_pathkeys.iter().copied());
-        } else {
-            outerkeys.push(all_pathkeys[i]);
-            outerkeys.extend(
-                all_pathkeys
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != i)
-                    .map(|(_, &pk)| pk),
-            );
-        }
+        let mut outerkeys = Keys::new(run.mcx, NO_KEY);
+        outerkeys.push(all_pathkeys[i]);
+        outerkeys.extend_from(&all_pathkeys[..i]);
+        outerkeys.extend_from(&all_pathkeys[i + 1..]);
         let cur_mergeclauses =
             find_mergeclauses_for_outer_pathkeys(run, &outerkeys, mergeclause_list)?;
         debug_assert_eq!(cur_mergeclauses.len(), mergeclause_list.len());
@@ -473,7 +466,7 @@ fn generate_mergejoin_paths<'mcx>(
     mut jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     mergeclause_list: &[RinfoId],
     useallclauses: bool,
     inner_cheapest_total: PathId,
@@ -490,8 +483,8 @@ fn generate_mergejoin_paths<'mcx>(
     ) {
         jointype = JOIN_INNER;
     }
-    let outer_pathkeys =
-        crate::relnode::pgvec_clone_shallow(mcx, &run.root.path(outerpath).base().pathkeys);
+    let mut outer_pathkeys = Keys::new(run.mcx, NO_KEY);
+    outer_pathkeys.extend_from(&run.root.path(outerpath).base().pathkeys);
     let mergeclauses =
         find_mergeclauses_for_outer_pathkeys(run, &outer_pathkeys, mergeclause_list)?;
     // FULL may try a clauseless merge join (its only legal plan for e.g.
@@ -657,7 +650,7 @@ fn match_unsorted_outer<'mcx>(
     mut jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     mergeclause_list: &[RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
@@ -720,10 +713,8 @@ fn match_unsorted_outer<'mcx>(
             outerpath = crate::pathnode::create_unique_path(run, outerrel, outerpath, sjinfo)?
                 .expect("unique-ify was proven possible");
         }
-        let outer_pathkeys = crate::relnode::pgvec_clone_shallow(
-            run.mcx,
-            &run.root.path(outerpath).base().pathkeys,
-        );
+        let mut outer_pathkeys = Keys::new(run.mcx, NO_KEY);
+        outer_pathkeys.extend_from(&run.root.path(outerpath).base().pathkeys);
         let merge_pathkeys = build_join_pathkeys(run, joinrel, jointype, &outer_pathkeys)?;
         if save_jointype == JOIN_UNIQUE_INNER {
             let ict = inner_cheapest_total.expect("checked above");
@@ -839,7 +830,7 @@ fn consider_parallel_nestloop<'mcx>(
     mut jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<()> {
@@ -865,8 +856,8 @@ fn consider_parallel_nestloop<'mcx>(
 
     for k in 0..run.root.rel(outerrel).partial_pathlist.len() {
         let outerpath = run.root.rel(outerrel).partial_pathlist[k];
-        let outer_pathkeys =
-            crate::relnode::pgvec_clone_shallow(run.mcx, &run.root.path(outerpath).base().pathkeys);
+        let mut outer_pathkeys = Keys::new(run.mcx, NO_KEY);
+        outer_pathkeys.extend_from(&run.root.path(outerpath).base().pathkeys);
         let pathkeys = build_join_pathkeys(run, joinrel, jointype, &outer_pathkeys)?;
         for c in 0..run.root.rel(innerrel).cheapest_parameterized_paths.len() {
             let raw_inner = run.root.rel(innerrel).cheapest_parameterized_paths[c];
@@ -917,15 +908,15 @@ fn consider_parallel_mergejoin<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     mergeclause_list: &[RinfoId],
     inner_cheapest_total: PathId,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<()> {
     for k in 0..run.root.rel(outerrel).partial_pathlist.len() {
         let outerpath = run.root.rel(outerrel).partial_pathlist[k];
-        let outer_pathkeys =
-            crate::relnode::pgvec_clone_shallow(run.mcx, &run.root.path(outerpath).base().pathkeys);
+        let mut outer_pathkeys = Keys::new(run.mcx, NO_KEY);
+        outer_pathkeys.extend_from(&run.root.path(outerpath).base().pathkeys);
         let merge_pathkeys = build_join_pathkeys(run, joinrel, jointype, &outer_pathkeys)?;
         generate_mergejoin_paths(
             run,
@@ -1234,7 +1225,7 @@ fn get_memoize_path<'mcx>(
     outer_path: PathId,
     jointype: u32,
     inner_unique: bool,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
 ) -> PgResult<Option<PathId>> {
     use types_pathnodes::{JOIN_ANTI, JOIN_SEMI};
     if !gucs::enable_memoize() {
@@ -1355,7 +1346,7 @@ fn try_nestloop_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
     estimate: Option<&mut crate::costsize::MemoRescan>,
@@ -1475,7 +1466,7 @@ fn try_partial_nestloop_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     _param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<()> {
@@ -1549,7 +1540,7 @@ fn try_mergejoin_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     param_source_rels: &Relids<'mcx>,
     _semifactors: Option<SemiAntiJoinFactors>,
     is_partial: bool,
@@ -1645,7 +1636,7 @@ fn try_partial_mergejoin_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
 ) -> PgResult<()> {
     use crate::relnode::relids_is_empty;
     debug_assert!(relids_is_empty(&run.root.rel(joinrel).lateral_relids));
@@ -1729,7 +1720,7 @@ fn hash_inner_and_outer<'mcx>(
     mut jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<()> {
@@ -1752,7 +1743,7 @@ fn hash_inner_and_outer<'mcx>(
         if !run.root.rinfo(ri).outer_is_left {
             let clause = *run.root.expr_node(run.root.rinfo(ri).clause);
             let opno = clause.as_op_expr().expect("hashclause is an OpExpr").opno;
-            if lsyscache::get_commutator(opno)? == 0 {
+            if crate::syscache_memo::get_commutator(run, opno)? == 0 {
                 continue;
             }
         }
@@ -2061,7 +2052,7 @@ fn gated_anti_has_mirror(
         };
         join.jointype == JOIN_ANTI && join.path.disabled_nodes == 0 && join.path.param_info.is_none()
             && join.outerjoinpath == Some(inner) && join.innerjoinpath == Some(outer)
-            && join.joinrestrictinfo.as_slice() == restrict
+            && join.joinrestrictinfo == restrict
     })
 }
 
@@ -2075,7 +2066,7 @@ fn try_hashjoin_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     param_source_rels: &Relids<'mcx>,
     semifactors: Option<SemiAntiJoinFactors>,
 ) -> PgResult<()> {
@@ -2157,7 +2148,7 @@ fn try_partial_hashjoin_path<'mcx>(
     jointype: u32,
     inner_unique: bool,
     sjinfo: &SpecialJoinInfo<'mcx>,
-    restrictlist: &[RinfoId],
+    restrictlist: &'mcx [RinfoId],
     semifactors: Option<SemiAntiJoinFactors>,
     parallel_hash: bool,
 ) -> PgResult<()> {
