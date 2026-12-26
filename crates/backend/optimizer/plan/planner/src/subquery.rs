@@ -593,10 +593,15 @@ fn preprocess_expression_inner<'mcx>(
         // plan type dependencies (clauses.c:3630).
         let mut type_deps: Vec<types_core::Oid> = Vec::new();
         let mut func_deps: Vec<types_core::Oid> = Vec::new();
+        let mcx = run.mcx;
         expr = clauses::fold::eval_const_expressions_planner(
-            run.mcx,
+            mcx,
             expr,
             run.glob.bound_params,
+            Some(&|v| {
+                let rte = usize::try_from(v.varno).ok().filter(|i| (1..=rtable.len()).contains(i));
+                rte.and_then(|i| rtable.nth(i - 1).as_range_tbl_entry()).map_or(Ok(false), |r| declared_not_null(mcx, r, v))
+            }),
             &mut type_deps,
             &mut func_deps,
         )?;
@@ -648,6 +653,36 @@ fn preprocess_expression_inner<'mcx>(
         expr = Node::mk_list(run.mcx, list)?;
     }
     Ok(Some(expr))
+}
+
+/// var_is_nonnullable (PG 19 clauses.c), `rte` the entry `v` names at its own level: a system column, or a column of a
+/// table under a valid not-null constraint, that no outer join nulls. Not one of a traditional inheritance parent (its
+/// children need not have the constraint), nor of the OLD or NEW row.
+pub(crate) fn declared_not_null<'mcx>(
+    mcx: mcx::Mcx<'mcx>,
+    rte: &types_nodes::parsenodes::RangeTblEntry<'mcx>,
+    v: &types_nodes::Var<'_>,
+) -> PgResult<bool> {
+    use types_nodes::primnodes::VarReturningType;
+    if rte.rtekind != RTEKind::RTE_RELATION
+        || v.varlevelsup != 0
+        || v.varattno == 0
+        || !v.varnullingrels.is_empty()
+        || v.varreturningtype != VarReturningType::VAR_RETURNING_DEFAULT
+    {
+        return Ok(false);
+    }
+    if v.varattno < 0 {
+        return Ok(true);
+    }
+    let rel = table::table_open(mcx, rte.relid, types_rel::NoLock)?;
+    let parent = rte.inh && rel.rd_rel.relkind != types_rel::RELKIND_PARTITIONED_TABLE;
+    let i = v.varattno as usize - 1;
+    let sure = !parent
+        && i < rel.rd_att.natts as usize
+        && rel.rd_att.compact_attr(i).attnullability == types_tuple::ATTNULLABLE_VALID;
+    table::table_close(rel, types_rel::NoLock)?;
+    Ok(sure)
 }
 
 // preprocess_phv_expression (planner.c).

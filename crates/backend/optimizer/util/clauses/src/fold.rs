@@ -32,8 +32,13 @@ const BOOLEAN_NOT_EQUAL_OPERATOR: Oid = 85;
 
 use crate::classify::{PROVOLATILE_IMMUTABLE, PROVOLATILE_STABLE};
 
-struct EceContext<'mcx> {
+/// Whether a Var is a table's column that no row leaves NULL, by the catalog.
+pub type NotNullColumn<'a> = dyn Fn(&types_nodes::Var<'_>) -> PgResult<bool> + 'a;
+
+struct EceContext<'a, 'mcx> {
     mcx: Mcx<'mcx>,
+    // The planner's: whether a level-0 Var is a column its table declares NOT NULL (`nonnullable`).
+    not_null: Option<&'a NotNullColumn<'a>>,
     estimate: bool,
     bound_params: ParamListHandle,
     // C context->case_val: the constant test value of the innermost
@@ -54,13 +59,14 @@ struct EceContext<'mcx> {
     func_deps: core::cell::RefCell<Vec<Oid>>,
 }
 
-fn ece_context<'mcx>(
+fn ece_context<'a, 'mcx>(
     mcx: Mcx<'mcx>,
     estimate: bool,
     bound_params: ParamListHandle,
-) -> EceContext<'mcx> {
+) -> EceContext<'a, 'mcx> {
     EceContext {
         mcx,
+        not_null: None,
         estimate,
         bound_params,
         case_val: core::cell::Cell::new(None),
@@ -92,10 +98,12 @@ pub fn eval_const_expressions_planner<'mcx>(
     mcx: Mcx<'mcx>,
     node: Node<'mcx>,
     bound_params: ParamListHandle,
+    not_null: Option<&NotNullColumn<'_>>,
     type_deps: &mut Vec<Oid>,
     func_deps: &mut Vec<Oid>,
 ) -> PgResult<Node<'mcx>> {
-    let cx = ece_context(mcx, false, bound_params);
+    let mut cx = ece_context(mcx, false, bound_params);
+    cx.not_null = not_null;
     let r = ece_mutator(node, &cx)?.unwrap_or(node);
     type_deps.append(&mut cx.type_deps.borrow_mut());
     func_deps.append(&mut cx.func_deps.borrow_mut());
@@ -123,7 +131,7 @@ pub fn estimate_expression_value_with_params<'mcx>(
 // bound value, exactly C).
 fn substitute_bound_param<'mcx>(
     node: Node<'mcx>,
-    cx: &EceContext<'mcx>,
+    cx: &EceContext<'_, 'mcx>,
 ) -> PgResult<Option<Node<'mcx>>> {
     let param = node.as_param().unwrap();
     if param.paramkind != ParamKind::PARAM_EXTERN
@@ -233,7 +241,42 @@ fn detoast_into<'mcx>(mcx: Mcx<'mcx>, image: &[u8]) -> PgResult<Datum> {
     Ok(Datum::from_usize(plain.leak().as_ptr() as usize))
 }
 
-fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option<Node<'mcx>>> {
+/// expr_is_nonnullable (PG 19 clauses.c): no row makes `node` NULL, by its form and the columns declared NOT NULL. Not by
+/// what a snapshot reads: under one older than the constraint PostgreSQL folds the same way.
+fn nonnullable<'mcx>(node: Node<'mcx>, cx: &EceContext<'_, 'mcx>) -> PgResult<bool> {
+    // without a planner's columns nothing folds (a stored expression must keep the form its reader matches)
+    let Some(not_null) = cx.not_null else { return Ok(false) };
+    let any = |args: &NodeList<'mcx>| -> PgResult<bool> {
+        for a in args {
+            if nonnullable(a, cx)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    Ok(match node.node_tag() {
+        NodeTag::T_Var => not_null(node.as_var().unwrap())?,
+        NodeTag::T_Const => !node.as_const().unwrap().constisnull,
+        NodeTag::T_RelabelType => nonnullable(node.as_relabel_type().unwrap().arg, cx)?,
+        NodeTag::T_CoalesceExpr => any(&node.as_coalesce_expr().unwrap().args)?,
+        NodeTag::T_MinMaxExpr => any(&node.as_min_max_expr().unwrap().args)?,
+        NodeTag::T_CaseExpr => {
+            let c = node.as_case_expr().unwrap();
+            let Some(d) = c.defresult else { return Ok(false) };
+            for w in &c.args {
+                let result = w.as_case_when().expect("CASE args are CaseWhen").result.expect("CaseWhen.result");
+                if !nonnullable(result, cx)? {
+                    return Ok(false);
+                }
+            }
+            nonnullable(d, cx)?
+        }
+        NodeTag::T_ArrayExpr | NodeTag::T_NullTest | NodeTag::T_BooleanTest => true,
+        _ => false,
+    })
+}
+
+fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'_, 'mcx>) -> PgResult<Option<Node<'mcx>>> {
     stack_depth::check_stack_depth()?;
     match node.node_tag() {
         NodeTag::T_Param => substitute_bound_param(node, cx),
@@ -765,6 +808,10 @@ fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option
                     break;
                 }
                 newargs.lappend(cx.mcx, e)?;
+                // PG 19: nothing past an argument that is never NULL is reached
+                if nonnullable(e, cx)? {
+                    break;
+                }
             }
             if newargs.is_nil() {
                 return Ok(Some(make_null_const(
@@ -773,6 +820,9 @@ fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option
                     -1,
                     co.coalescecollid,
                 )?));
+            }
+            if newargs.len() == 1 {
+                return Ok(newargs.first());
             }
             Ok(Some(Node::mk(
                 cx.mcx,
@@ -851,6 +901,12 @@ fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option
                         }
                         continue;
                     }
+                    if nonnullable(relem, cx)? {
+                        if nt.nulltesttype == NullTestType::IS_NULL {
+                            return Ok(Some(make_bool_const(cx.mcx, false, false)?));
+                        }
+                        continue;
+                    }
                     let newntest = Node::mk(
                         cx.mcx,
                         NullTest {
@@ -879,6 +935,10 @@ fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option
                         NullTestType::IS_NULL => carg.constisnull,
                         NullTestType::IS_NOT_NULL => !carg.constisnull,
                     };
+                    return Ok(Some(make_bool_const(cx.mcx, result, false)?));
+                }
+                if nonnullable(eff, cx)? {
+                    let result = nt.nulltesttype == NullTestType::IS_NOT_NULL;
                     return Ok(Some(make_bool_const(cx.mcx, result, false)?));
                 }
             }
@@ -912,6 +972,16 @@ fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option
                     BoolTestType::IS_NOT_UNKNOWN => !carg.constisnull,
                 };
                 return Ok(Some(make_bool_const(cx.mcx, result, false)?));
+            }
+            if nonnullable(eff, cx)? {
+                return Ok(Some(match bt.booltesttype {
+                    BoolTestType::IS_TRUE | BoolTestType::IS_NOT_FALSE => eff,
+                    BoolTestType::IS_FALSE | BoolTestType::IS_NOT_TRUE => {
+                        crate::make_notclause(cx.mcx, eff)?
+                    }
+                    BoolTestType::IS_UNKNOWN => make_bool_const(cx.mcx, false, false)?,
+                    BoolTestType::IS_NOT_UNKNOWN => make_bool_const(cx.mcx, true, false)?,
+                }));
             }
             match arg {
                 None => Ok(None),
@@ -1012,6 +1082,41 @@ fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option
                         c.constisnull,
                     )?));
                 }
+            }
+            // PG 19: against a NULL it is a null test, folded as one; between two values never NULL, a plain comparison
+            if has_nonconst_input && has_null_input {
+                let is_null = |a: &Node<'mcx>| a.as_const().is_some_and(|c| c.constisnull);
+                let arg = eff_args.iter().find(|a| !is_null(a)).expect("a non-Const argument");
+                if nonnullable(arg, cx)? {
+                    return Ok(Some(make_bool_const(cx.mcx, true, false)?));
+                }
+                return Ok(Some(Node::mk(
+                    cx.mcx,
+                    types_nodes::primnodes::NullTest {
+                        arg: Some(arg),
+                        nulltesttype: types_nodes::primnodes::NullTestType::IS_NOT_NULL,
+                        argisrow: false,
+                        location: d.location,
+                    },
+                )?));
+            }
+            if eff_args.len() == 2 && nonnullable(eff_args.nth(0), cx)? && nonnullable(eff_args.nth(1), cx)? {
+                let eq = Node::mk(
+                    cx.mcx,
+                    types_nodes::OpExpr {
+                        opno: d.opno,
+                        opfuncid,
+                        opresulttype: d.opresulttype,
+                        opretset: d.opretset,
+                        opcollid: d.opcollid,
+                        inputcollid: d.inputcollid,
+                        args: eff_args.clone_in(cx.mcx)?,
+                        location: d.location,
+                    },
+                )?;
+                // `b = true` is `b` first
+                let eq = ece_mutator(eq, cx)?.unwrap_or(eq);
+                return Ok(Some(negate_clause(cx.mcx, eq)?));
             }
             match new_args {
                 None if opfuncid == d.opfuncid => Ok(None),
@@ -1163,8 +1268,34 @@ fn ece_mutator<'mcx>(node: Node<'mcx>, cx: &EceContext<'mcx>) -> PgResult<Option
         // Aggref takes C's default ece_generic_processing arm: fold inside
         // the aggregate's arguments, never the Aggref itself. SubLink likewise
         // (C folds testexpr only; the sub-Query waits for SS_process_sublinks).
-        NodeTag::T_Aggref
-        | NodeTag::T_TargetEntry
+        // int8inc_support (PG 19): count(x) over an x never NULL counts rows
+        NodeTag::T_Aggref => {
+            const COUNT_ANY: Oid = 2147;
+            const COUNT_STAR: Oid = 2803;
+            let new = expression_tree_mutator(cx.mcx, node, &mut |n| ece_mutator(n, cx))?;
+            let a = new.unwrap_or(node).as_aggref().expect("Aggref");
+            if a.aggfnoid != COUNT_ANY || !a.aggorder.is_nil() || !a.aggdistinct.is_nil() {
+                return Ok(new);
+            }
+            let arg = a.args.first().and_then(|t| t.as_target_entry()).expect("count(x)'s argument").expr;
+            if !nonnullable(arg, cx)? {
+                return Ok(new);
+            }
+            Ok(Some(Node::mk(
+                cx.mcx,
+                types_nodes::primnodes::Aggref {
+                    aggfnoid: COUNT_STAR,
+                    aggstar: true,
+                    aggargtypes: Default::default(),
+                    aggdirectargs: NodeList::nil(),
+                    args: NodeList::nil(),
+                    aggorder: NodeList::nil(),
+                    aggdistinct: NodeList::nil(),
+                    ..*a
+                },
+            )?))
+        }
+        NodeTag::T_TargetEntry
         | NodeTag::T_FromExpr
         | NodeTag::T_SubLink
         | NodeTag::T_XmlExpr
@@ -1402,7 +1533,7 @@ pub(crate) fn func_lookup_failed(funcid: Oid) -> Box<PgError> {
 /// SupportRequestSimplify rewrite defers loud.
 #[allow(clippy::too_many_arguments)]
 fn simplify_function<'mcx>(
-    cx: &EceContext<'mcx>,
+    cx: &EceContext<'_, 'mcx>,
     funcid: Oid,
     result_type: Oid,
     result_typmod: i32,
@@ -1498,7 +1629,7 @@ const FUNC_MAX_ARGS: usize = 100;
 // inline_sql_function seam; record_plan_function_dependency is not modeled
 // (module doc, same gap as invalItems).
 fn inline_function<'mcx>(
-    cx: &EceContext<'mcx>,
+    cx: &EceContext<'_, 'mcx>,
     funcid: Oid,
     result_type: Oid,
     result_collid: Oid,
@@ -1798,7 +1929,7 @@ fn recheck_cast_function_args<'mcx>(
 
 // ece_function_is_safe (clauses.c). Asked of a node whose arguments are all
 // constants: a safe one is evaluated.
-fn ece_function_is_safe(cx: &EceContext<'_>, funcid: Oid) -> PgResult<bool> {
+fn ece_function_is_safe(cx: &EceContext<'_, '_>, funcid: Oid) -> PgResult<bool> {
     let shape = syscache_seams::lookup_pg_proc_shape::call(funcid)?
         .ok_or_else(|| func_lookup_failed(funcid))?;
     let safe = shape.provolatile == PROVOLATILE_IMMUTABLE
@@ -1814,7 +1945,7 @@ fn ece_function_is_safe(cx: &EceContext<'_>, funcid: Oid) -> PgResult<bool> {
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_function<'mcx>(
-    cx: &EceContext<'mcx>,
+    cx: &EceContext<'_, 'mcx>,
     funcid: Oid,
     result_type: Oid,
     result_typmod: i32,
@@ -1899,7 +2030,7 @@ fn make_null_const<'mcx>(
 // BoolExprs (pre- and post-simplification), fold Const inputs. Returns true
 // on C's forceTrue/forceFalse.
 fn simplify_bool_arguments<'mcx>(
-    cx: &EceContext<'mcx>,
+    cx: &EceContext<'_, 'mcx>,
     args: &NodeList<'mcx>,
     is_or: bool,
     newargs: &mut NodeList<'mcx>,

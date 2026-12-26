@@ -314,6 +314,7 @@ pub fn get_relation_info<'mcx>(
                     if varno != 1 {
                         change_var_nodes(e, varno as i32)?;
                     }
+                    let e = crate::setrefs::fold_over_rels(run, e)?;
                     indexprs.push(run.intern_expr(e));
                 }
                 info.indexprs = mcx::freeze(indexprs);
@@ -325,7 +326,10 @@ pub fn get_relation_info<'mcx>(
                     if varno != 1 {
                         change_var_nodes(e, varno as i32)?;
                     }
-                    indpred.push(run.intern_expr(e));
+                    let e = crate::setrefs::fold_over_rels(run, e)?;
+                    if !crate::setrefs::is_true(e) {
+                        indpred.push(run.intern_expr(e));
+                    }
                 }
                 info.indpred = mcx::freeze(indpred);
             }
@@ -992,10 +996,10 @@ fn set_baserel_partition_constraint<'mcx>(
     }
     let mut folded_ids: PgVec<'mcx, NodeId> = PgVec::new_in(mcx);
     for q in partconstr.iter() {
-        let folded = crate::setrefs::fold_with_deps(run, q)?;
         if varno != 1 {
-            change_var_nodes(folded, varno as i32)?;
+            change_var_nodes(q, varno as i32)?;
         }
+        let folded = crate::setrefs::fold_over_rels(run, q)?;
         folded_ids.push(run.intern_expr(folded));
     }
     run.root.rel_mut(rel).partition_qual = folded_ids;
@@ -1584,7 +1588,7 @@ pub fn get_function_rows(
 
 // infer_arbiter_indexes (plancat.c).
 pub fn infer_arbiter_indexes<'mcx>(
-    run: &crate::run::PlannerRun<'mcx>,
+    run: &mut crate::run::PlannerRun<'mcx>,
     oc: &types_nodes::primnodes::OnConflictExpr<'mcx>,
 ) -> PgResult<types_nodes::list::OidList<'mcx>> {
     use types_nodes::equal::equal;
@@ -1674,15 +1678,21 @@ pub fn infer_arbiter_indexes<'mcx>(
                         .add_member(mcx, attno as i32 - FirstLowInvalidHeapAttributeNumber)?;
                 }
             }
-            if !indexed_attrs.equal(&infer_attrs) {
-                break 'matched false;
-            }
             let mut idx_exprs: Vec<types_nodes::Node<'mcx>> = Vec::new();
             for e in execindexing::RelationGetIndexExpressions(mcx, &idx_rel)?.iter() {
                 if varno != 1 {
                     change_var_nodes(e, varno)?;
                 }
+                let e = crate::setrefs::fold_over_rels(run, e)?;
+                // the elements were folded too: an expression that comes to a column stands for the column
+                if let Some(v) = e.as_var() {
+                    indexed_attrs
+                        .add_member(mcx, v.varattno as i32 - FirstLowInvalidHeapAttributeNumber)?;
+                }
                 idx_exprs.push(e);
+            }
+            if !indexed_attrs.equal(&infer_attrs) {
+                break 'matched false;
             }
             for elem_node in &oc.arbiterElems {
                 let elem = elem_node.as_inference_elem().expect("arbiterElems cell");
@@ -1703,7 +1713,7 @@ pub fn infer_arbiter_indexes<'mcx>(
             }
             if idx_exprs
                 .iter()
-                .any(|&e| !infer_elems.iter().any(|&ie| equal(e, ie)))
+                .any(|&e| e.as_var().is_none() && !infer_elems.iter().any(|&ie| equal(e, ie)))
             {
                 break 'matched false;
             }
@@ -1712,7 +1722,10 @@ pub fn infer_arbiter_indexes<'mcx>(
                 if varno != 1 {
                     change_var_nodes(e, varno)?;
                 }
-                pred_exprs.push(e);
+                let e = crate::setrefs::fold_over_rels(run, e)?;
+                if !crate::setrefs::is_true(e) {
+                    pred_exprs.push(e);
+                }
             }
             let mut arbiter_where: Vec<types_nodes::Node<'mcx>> = Vec::new();
             if let Some(w) = oc.arbiterWhere {
@@ -1779,17 +1792,12 @@ fn infer_collation_opclass_match<'mcx>(
         if elem.infercollid != 0 && elem.infercollid != collation {
             continue;
         }
-        match elem_expr.as_var() {
-            Some(var) => {
-                if var.varattno == attno {
-                    return Ok(true);
-                }
-            }
-            None => {
-                if attno == 0 && equal(elem_expr, idx_exprs[(natt - 1) - nplain]) {
-                    return Ok(true);
-                }
-            }
+        let same = match elem_expr.as_var() {
+            Some(var) if attno != 0 => var.varattno == attno,
+            _ => attno == 0 && equal(elem_expr, idx_exprs[(natt - 1) - nplain]),
+        };
+        if same {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -1821,11 +1829,11 @@ pub fn get_relation_constraints<'mcx>(
             }
             let ccbin = check.ccbin.as_ref().expect("CHECK constraint has ccbin");
             let cexpr = readfuncs::stringToNode(mcx, ccbin.as_str())?;
-            let cexpr = crate::setrefs::fold_with_deps(run, cexpr)?;
-            let cexpr = crate::prepqual::canonicalize_qual(mcx, cexpr, true)?;
             if varno != 1 {
                 change_var_nodes(cexpr, varno as i32)?;
             }
+            let cexpr = crate::setrefs::fold_over_rels(run, cexpr)?;
+            let cexpr = crate::prepqual::canonicalize_qual(mcx, cexpr, true)?;
             let implicit = clauses::make_ands_implicit(mcx, Some(cexpr))?;
             for item in implicit.iter() {
                 result.push(item);

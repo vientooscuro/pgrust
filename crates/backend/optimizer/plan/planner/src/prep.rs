@@ -1038,6 +1038,7 @@ fn expand_insert_targetlist<'mcx>(
                             mcx,
                             e,
                             run.glob.bound_params,
+                            None,
                             &mut type_deps,
                             &mut func_deps,
                         )?;

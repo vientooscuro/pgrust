@@ -5732,12 +5732,43 @@ mod scan_mutator_tests {
 /// domains and inlined SQL functions become plan dependencies so the cached
 /// plan is dropped when pg_type/pg_proc change (record_plan_*_dependency).
 pub(crate) fn fold_with_deps<'mcx>(run: &mut PlannerRun<'mcx>, expr: Node<'mcx>) -> PgResult<Node<'mcx>> {
+    fold(run, expr, false)
+}
+
+/// `fold_with_deps` of an expression over this level's relations, their NOT NULL columns known as the query's own
+/// expressions had them: what is compared with a query's clause must have been folded as it was.
+pub(crate) fn fold_over_rels<'mcx>(run: &mut PlannerRun<'mcx>, expr: Node<'mcx>) -> PgResult<Node<'mcx>> {
+    fold(run, expr, true)
+}
+
+/// Whether a folded predicate's conjunct says nothing: PG's make_ands_implicit leaves it out.
+pub(crate) fn is_true(e: Node<'_>) -> bool {
+    e.as_const().is_some_and(|c| !c.constisnull && c.constvalue.as_bool())
+}
+
+fn fold<'mcx>(run: &mut PlannerRun<'mcx>, expr: Node<'mcx>, over_rels: bool) -> PgResult<Node<'mcx>> {
     let mut type_deps: Vec<types_core::Oid> = Vec::new();
     let mut func_deps: Vec<types_core::Oid> = Vec::new();
+    // an INSERT without a scan has no `simple_rte_array`: its level's own range table names the same entries
+    let rels = &*run;
+    let not_null = |v: &types_nodes::Var<'_>| {
+        let Some(i) = usize::try_from(v.varno).ok().filter(|&i| i > 0) else { return Ok(false) };
+        let known = rels.root.simple_rte_array.get(i).is_some_and(|&r| r != types_pathnodes::RangeTblEntryId::Invalid);
+        let rtable = &rels.parse().rtable;
+        let rte = if known {
+            Some(rels.rte(i))
+        } else if i <= rtable.len() {
+            rtable.nth(i - 1).as_range_tbl_entry()
+        } else {
+            None
+        };
+        rte.map_or(Ok(false), |r| crate::subquery::declared_not_null(rels.mcx, r, v))
+    };
     let folded = clauses::fold::eval_const_expressions_planner(
         run.mcx,
         expr,
         run.glob.bound_params,
+        over_rels.then_some(&not_null),
         &mut type_deps,
         &mut func_deps,
     )?;

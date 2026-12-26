@@ -779,6 +779,7 @@ pub fn preprocess_function_rtes<'mcx>(
                 mcx,
                 n,
                 bound_params,
+                None,
                 &mut type_deps,
                 &mut func_deps,
             )

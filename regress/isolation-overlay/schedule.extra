@@ -496,3 +496,4 @@ test: comparator-terminate
 test: void-cast
 test: chain-after-error
 test: upsert-sequence-order
+test: not-null-old-snapshot

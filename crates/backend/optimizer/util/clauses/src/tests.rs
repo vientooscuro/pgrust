@@ -1485,3 +1485,93 @@ fn a_barred_user_function_is_left_uncomputed_and_counted() {
     assert!(crate::eval_const_expressions(mcx, call).unwrap().as_const().is_some());
     fmgr_core::replace_user_fold(false);
 }
+
+/// PG 19's folds by a column declared NOT NULL (here column 1 of relation 1), and only for a caller that knows the columns.
+#[test]
+fn a_not_null_column_folds_as_postgresql_19_folds_it() {
+    use types_nodes::primnodes::{Aggref, CoalesceExpr, NullTest, NullTestType, RowExpr, TargetEntry};
+    use types_nodes::{BoolTestType, BooleanTest, DistinctExpr};
+    let ctx: &'static MemoryContext = std::boxed::Box::leak(std::boxed::Box::new(cx()));
+    let mcx = ctx.mcx();
+    let fold = |n: Node<'static>, known: bool| {
+        let col = |v: &types_nodes::Var<'_>| -> PgResult<bool> { Ok(v.varno == 1 && v.varattno == 1) };
+        crate::fold::eval_const_expressions_planner(
+            mcx,
+            n,
+            types_portal::ParamListHandle::NULL,
+            known.then_some(&col),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap()
+    };
+    let list = |l: &[Node<'static>]| NodeList::from_slice(mcx, l).unwrap();
+    let (sure, maybe) = (|t| Node::mk_var(mcx, 1, 1, t, -1, 0, 0).unwrap(), |t| Node::mk_var(mcx, 1, 2, t, -1, 0, 0).unwrap());
+    let (k, a) = (sure(23), maybe(23));
+    let is_null = |arg, nulltesttype, argisrow| {
+        Node::mk(mcx, NullTest { arg: Some(arg), nulltesttype, argisrow, location: -1 }).unwrap()
+    };
+    let coalesce = |l: &[Node<'static>]| {
+        Node::mk(mcx, CoalesceExpr { coalescetype: 23, coalescecollid: 0, args: list(l), location: -1 }).unwrap()
+    };
+    let truth = |n: Node<'static>| n.as_const().map(|c| c.constvalue.as_bool());
+
+    let test = is_null(k, NullTestType::IS_NULL, false);
+    assert_eq!((truth(fold(test, true)), truth(fold(test, false))), (Some(false), None));
+    assert_eq!(truth(fold(is_null(k, NullTestType::IS_NOT_NULL, false), true)), Some(true));
+    // of a composite value it asks about the fields
+    assert!(fold(is_null(k, NullTestType::IS_NULL, true), true).as_null_test().is_some());
+    assert!(fold(is_null(a, NullTestType::IS_NULL, false), true).as_null_test().is_some());
+    let row = |l: &[Node<'static>]| {
+        Node::mk(mcx, RowExpr { args: list(l), row_typeid: 2249, ..Default::default() }).unwrap()
+    };
+    assert_eq!(truth(fold(is_null(row(&[a, k]), NullTestType::IS_NULL, true), true)), Some(false));
+    let left = fold(is_null(row(&[a, k]), NullTestType::IS_NOT_NULL, true), true);
+    assert!(left.as_null_test().is_some_and(|t| t.arg.unwrap().ptr_eq(a)));
+
+    assert!(fold(coalesce(&[k, a]), true).ptr_eq(k));
+    assert_eq!(fold(coalesce(&[k, a]), false).as_coalesce_expr().unwrap().args.len(), 2);
+    assert_eq!(fold(coalesce(&[a, k, a]), true).as_coalesce_expr().unwrap().args.len(), 2);
+    assert_eq!(truth(fold(is_null(coalesce(&[a, k]), NullTestType::IS_NULL, false), true)), Some(false));
+
+    let bool_test = |arg, booltesttype| Node::mk(mcx, BooleanTest { arg: Some(arg), booltesttype, location: -1 }).unwrap();
+    let b = sure(16);
+    assert!(fold(bool_test(b, BoolTestType::IS_TRUE), true).ptr_eq(b));
+    assert!(fold(bool_test(b, BoolTestType::IS_NOT_TRUE), true).as_bool_expr().is_some());
+    assert_eq!(truth(fold(bool_test(b, BoolTestType::IS_UNKNOWN), true)), Some(false));
+    assert!(fold(bool_test(maybe(16), BoolTestType::IS_TRUE), true).as_boolean_test().is_some());
+
+    let distinct = |x, y| {
+        Node::mk(
+            mcx,
+            DistinctExpr {
+                opno: OP_FAKE_EQ,
+                opfuncid: F_BOOLEQ,
+                opresulttype: 16,
+                opretset: false,
+                opcollid: 0,
+                inputcollid: 0,
+                args: list(&[x, y]),
+                location: -1,
+            },
+        )
+        .unwrap()
+    };
+    let none = Node::mk_const(mcx, 23, -1, 0, 4, Datum::from_i32(0), true, true).unwrap();
+    assert_eq!(fold(distinct(k, k), true).as_op_expr().map(|o| o.opno), Some(OP_FAKE_NE));
+    assert!(fold(distinct(k, a), true).as_distinct_expr().is_some());
+    assert_eq!(truth(fold(distinct(none, k), true)), Some(true));
+    assert!(fold(distinct(a, none), true).as_null_test().is_some_and(|t| t.nulltesttype == NullTestType::IS_NOT_NULL));
+
+    let count = |arg, distinct: bool| {
+        let te = TargetEntry { expr: arg, resno: 1, resname: None, ressortgroupref: 0, resorigtbl: 0, resorigcol: 0, resjunk: false };
+        let args = list(&[Node::mk(mcx, te).unwrap()]);
+        let aggdistinct = if distinct { list(&[k]) } else { NodeList::nil() };
+        Node::mk(mcx, Aggref { aggfnoid: 2147, aggtype: 20, args, aggdistinct, aggfilter: Some(test), ..Default::default() }).unwrap()
+    };
+    let star = |n: Node<'static>| n.as_aggref().map(|g| (g.aggfnoid == 2803 && g.aggstar && g.args.is_nil(), g.aggfilter.is_some()));
+    assert_eq!(star(fold(count(k, false), true)), Some((true, true)));
+    for kept in [fold(count(a, false), true), fold(count(k, true), true), fold(count(k, false), false)] {
+        assert_eq!(star(kept), Some((false, true)));
+    }
+}

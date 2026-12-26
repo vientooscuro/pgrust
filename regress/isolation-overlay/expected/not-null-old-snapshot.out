@@ -1,0 +1,1489 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1b s2upd s2set s2val s1seq s1cols s1expr s1agg s1sort s1join s1sub s1win s1exec s1c s1cols s1exec
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nn_x;
+count
+-----
+    4
+(1 row)
+
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s2set: ALTER TABLE nn_set ALTER k SET NOT NULL, ALTER t SET NOT NULL, ALTER n SET NOT NULL, ALTER u SET NOT NULL, ALTER m SET NOT NULL;
+step s2val: ALTER TABLE nn_val VALIDATE CONSTRAINT nn_k; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_t; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_n;
+step s1seq: SET LOCAL enable_seqscan = on; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexonlyscan = off;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+nn_set   
+---------
+(2,,,,,,)
+(1 row)
+
+step s1expr: SELECT k + 1, t || 'x', length(t), n * 2, (m).y FROM nn_set WHERE a < 4 ORDER BY a; SELECT a, coalesce(k, -1), CASE WHEN k > 2 THEN 'big' ELSE 'other' END FROM nn_set WHERE a < 4 ORDER BY a;
+?column?|?column?|length|?column?|y 
+--------+--------+------+--------+--
+       2|t1x     |     2|     3.0|m1
+        |        |      |        |  
+       4|t3x     |     2|     9.0|m3
+(3 rows)
+
+a|coalesce|case 
+-+--------+-----
+1|       1|other
+2|        |other
+3|       3|big  
+(3 rows)
+
+step s1agg: SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t; SELECT t, sum(n) FROM nn_set WHERE a < 4 GROUP BY t ORDER BY t; SELECT sum(k), min(k), max(t), avg(n), count(DISTINCT k), count(k) FROM nn_set WHERE a < 4;
+k|t |count
+-+--+-----
+1|t1|    1
+3|t3|    1
+ |  |    1
+(3 rows)
+
+t |sum
+--+---
+t1|1.5
+t3|4.5
+  |   
+(3 rows)
+
+sum|min|max|               avg|count|count
+---+---+---+------------------+-----+-----
+  4|  1|t3 |3.0000000000000000|    2|    3
+(1 row)
+
+step s1sort: SELECT a, k FROM nn_set WHERE a < 4 ORDER BY k DESC NULLS LAST; SELECT a, t FROM nn_set WHERE a < 4 ORDER BY t, a LIMIT 3; SELECT k FROM nn_set ORDER BY k DESC LIMIT 2; SELECT DISTINCT k FROM nn_set WHERE a < 4 ORDER BY k;
+a|k
+-+-
+3|3
+1|1
+2| 
+(3 rows)
+
+a|t 
+-+--
+1|t1
+3|t3
+2|  
+(3 rows)
+
+   k
+----
+    
+1000
+(2 rows)
+
+k
+-
+1
+3
+ 
+(3 rows)
+
+step s1join: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off; SET LOCAL enable_hashjoin = on; SELECT s.a, x FROM nn_set s JOIN nn_x ON x = s.k WHERE s.a < 4 ORDER BY 1; SELECT x, s.t FROM nn_x LEFT JOIN nn_set s ON x = s.k ORDER BY 1; SET LOCAL enable_mergejoin = on; SET LOCAL enable_hashjoin = off; SELECT s.a, x FROM nn_set s JOIN nn_x ON x = s.k WHERE s.a < 4 ORDER BY 1;
+a|x
+-+-
+1|1
+3|3
+(2 rows)
+
+  x|t 
+---+--
+-20|  
+  1|t1
+  2|  
+  3|t3
+(4 rows)
+
+a|x
+-+-
+1|1
+3|3
+(2 rows)
+
+step s1sub: SELECT x FROM nn_x WHERE x NOT IN (SELECT k FROM nn_set WHERE a < 4) ORDER BY 1; SELECT x FROM nn_x WHERE x IN (SELECT k FROM nn_set WHERE a < 4) ORDER BY 1; SELECT x, (SELECT t FROM nn_set s WHERE s.a = x) FROM nn_x ORDER BY 1; SELECT a FROM nn_set WHERE k IS NULL;
+x
+-
+(0 rows)
+
+x
+-
+1
+3
+(2 rows)
+
+  x|t 
+---+--
+-20|  
+  1|t1
+  2|  
+  3|t3
+(4 rows)
+
+a
+-
+(0 rows)
+
+step s1win: SELECT a, rank() OVER (ORDER BY k), lag(t) OVER (ORDER BY a) FROM nn_set WHERE a < 4 ORDER BY a;
+a|rank|lag
+-+----+---
+1|   1|   
+2|   3|t1 
+3|   2|   
+(3 rows)
+
+step s1exec: EXECUTE p_set; EXECUTE p_val;
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+step s1c: COMMIT;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|  k|t  |  n|u                                   |m     
+-+---+---+---+------------------------------------+------
+1|  1|t1 |1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2|-20|new|  9|9dd4e461-268c-8034-f5c8-564e155c67a6|(1,n) 
+3|  3|t3 |4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+nn_set                                                     
+-----------------------------------------------------------
+(2,,-20,new,9,9dd4e461-268c-8034-f5c8-564e155c67a6,"(1,n)")
+(1 row)
+
+step s1exec: EXECUTE p_set; EXECUTE p_val;
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+
+starting permutation: s1b s2upd s2set s2val s1idx s1cols s1expr s1agg s1sort s1join s1sub s1win s1c s1cols
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nn_x;
+count
+-----
+    4
+(1 row)
+
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s2set: ALTER TABLE nn_set ALTER k SET NOT NULL, ALTER t SET NOT NULL, ALTER n SET NOT NULL, ALTER u SET NOT NULL, ALTER m SET NOT NULL;
+step s2val: ALTER TABLE nn_val VALIDATE CONSTRAINT nn_k; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_t; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_n;
+step s1idx: SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = on; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexonlyscan = off;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+nn_set   
+---------
+(2,,,,,,)
+(1 row)
+
+step s1expr: SELECT k + 1, t || 'x', length(t), n * 2, (m).y FROM nn_set WHERE a < 4 ORDER BY a; SELECT a, coalesce(k, -1), CASE WHEN k > 2 THEN 'big' ELSE 'other' END FROM nn_set WHERE a < 4 ORDER BY a;
+?column?|?column?|length|?column?|y 
+--------+--------+------+--------+--
+       2|t1x     |     2|     3.0|m1
+        |        |      |        |  
+       4|t3x     |     2|     9.0|m3
+(3 rows)
+
+a|coalesce|case 
+-+--------+-----
+1|       1|other
+2|        |other
+3|       3|big  
+(3 rows)
+
+step s1agg: SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t; SELECT t, sum(n) FROM nn_set WHERE a < 4 GROUP BY t ORDER BY t; SELECT sum(k), min(k), max(t), avg(n), count(DISTINCT k), count(k) FROM nn_set WHERE a < 4;
+k|t |count
+-+--+-----
+1|t1|    1
+3|t3|    1
+ |  |    1
+(3 rows)
+
+t |sum
+--+---
+t1|1.5
+t3|4.5
+  |   
+(3 rows)
+
+sum|min|max|               avg|count|count
+---+---+---+------------------+-----+-----
+  4|  1|t3 |3.0000000000000000|    2|    3
+(1 row)
+
+step s1sort: SELECT a, k FROM nn_set WHERE a < 4 ORDER BY k DESC NULLS LAST; SELECT a, t FROM nn_set WHERE a < 4 ORDER BY t, a LIMIT 3; SELECT k FROM nn_set ORDER BY k DESC LIMIT 2; SELECT DISTINCT k FROM nn_set WHERE a < 4 ORDER BY k;
+a|k
+-+-
+3|3
+1|1
+2| 
+(3 rows)
+
+a|t 
+-+--
+1|t1
+3|t3
+2|  
+(3 rows)
+
+   k
+----
+    
+1000
+(2 rows)
+
+k
+-
+1
+3
+ 
+(3 rows)
+
+step s1join: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off; SET LOCAL enable_hashjoin = on; SELECT s.a, x FROM nn_set s JOIN nn_x ON x = s.k WHERE s.a < 4 ORDER BY 1; SELECT x, s.t FROM nn_x LEFT JOIN nn_set s ON x = s.k ORDER BY 1; SET LOCAL enable_mergejoin = on; SET LOCAL enable_hashjoin = off; SELECT s.a, x FROM nn_set s JOIN nn_x ON x = s.k WHERE s.a < 4 ORDER BY 1;
+a|x
+-+-
+1|1
+3|3
+(2 rows)
+
+  x|t 
+---+--
+-20|  
+  1|t1
+  2|  
+  3|t3
+(4 rows)
+
+a|x
+-+-
+1|1
+3|3
+(2 rows)
+
+step s1sub: SELECT x FROM nn_x WHERE x NOT IN (SELECT k FROM nn_set WHERE a < 4) ORDER BY 1; SELECT x FROM nn_x WHERE x IN (SELECT k FROM nn_set WHERE a < 4) ORDER BY 1; SELECT x, (SELECT t FROM nn_set s WHERE s.a = x) FROM nn_x ORDER BY 1; SELECT a FROM nn_set WHERE k IS NULL;
+x
+-
+(0 rows)
+
+x
+-
+1
+3
+(2 rows)
+
+  x|t 
+---+--
+-20|  
+  1|t1
+  2|  
+  3|t3
+(4 rows)
+
+a
+-
+(0 rows)
+
+step s1win: SELECT a, rank() OVER (ORDER BY k), lag(t) OVER (ORDER BY a) FROM nn_set WHERE a < 4 ORDER BY a;
+a|rank|lag
+-+----+---
+1|   1|   
+2|   3|t1 
+3|   2|   
+(3 rows)
+
+step s1c: COMMIT;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|  k|t  |  n|u                                   |m     
+-+---+---+---+------------------------------------+------
+1|  1|t1 |1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2|-20|new|  9|9dd4e461-268c-8034-f5c8-564e155c67a6|(1,n) 
+3|  3|t3 |4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+nn_set                                                     
+-----------------------------------------------------------
+(2,,-20,new,9,9dd4e461-268c-8034-f5c8-564e155c67a6,"(1,n)")
+(1 row)
+
+
+starting permutation: s1b s2upd s2set s2val s1bmp s1cols s1expr s1agg s1sort s1join s1sub s1win s1c s1cols
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nn_x;
+count
+-----
+    4
+(1 row)
+
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s2set: ALTER TABLE nn_set ALTER k SET NOT NULL, ALTER t SET NOT NULL, ALTER n SET NOT NULL, ALTER u SET NOT NULL, ALTER m SET NOT NULL;
+step s2val: ALTER TABLE nn_val VALIDATE CONSTRAINT nn_k; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_t; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_n;
+step s1bmp: SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = on; SET LOCAL enable_indexonlyscan = off;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+nn_set   
+---------
+(2,,,,,,)
+(1 row)
+
+step s1expr: SELECT k + 1, t || 'x', length(t), n * 2, (m).y FROM nn_set WHERE a < 4 ORDER BY a; SELECT a, coalesce(k, -1), CASE WHEN k > 2 THEN 'big' ELSE 'other' END FROM nn_set WHERE a < 4 ORDER BY a;
+?column?|?column?|length|?column?|y 
+--------+--------+------+--------+--
+       2|t1x     |     2|     3.0|m1
+        |        |      |        |  
+       4|t3x     |     2|     9.0|m3
+(3 rows)
+
+a|coalesce|case 
+-+--------+-----
+1|       1|other
+2|        |other
+3|       3|big  
+(3 rows)
+
+step s1agg: SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t; SELECT t, sum(n) FROM nn_set WHERE a < 4 GROUP BY t ORDER BY t; SELECT sum(k), min(k), max(t), avg(n), count(DISTINCT k), count(k) FROM nn_set WHERE a < 4;
+k|t |count
+-+--+-----
+1|t1|    1
+3|t3|    1
+ |  |    1
+(3 rows)
+
+t |sum
+--+---
+t1|1.5
+t3|4.5
+  |   
+(3 rows)
+
+sum|min|max|               avg|count|count
+---+---+---+------------------+-----+-----
+  4|  1|t3 |3.0000000000000000|    2|    3
+(1 row)
+
+step s1sort: SELECT a, k FROM nn_set WHERE a < 4 ORDER BY k DESC NULLS LAST; SELECT a, t FROM nn_set WHERE a < 4 ORDER BY t, a LIMIT 3; SELECT k FROM nn_set ORDER BY k DESC LIMIT 2; SELECT DISTINCT k FROM nn_set WHERE a < 4 ORDER BY k;
+a|k
+-+-
+3|3
+1|1
+2| 
+(3 rows)
+
+a|t 
+-+--
+1|t1
+3|t3
+2|  
+(3 rows)
+
+   k
+----
+    
+1000
+(2 rows)
+
+k
+-
+1
+3
+ 
+(3 rows)
+
+step s1join: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off; SET LOCAL enable_hashjoin = on; SELECT s.a, x FROM nn_set s JOIN nn_x ON x = s.k WHERE s.a < 4 ORDER BY 1; SELECT x, s.t FROM nn_x LEFT JOIN nn_set s ON x = s.k ORDER BY 1; SET LOCAL enable_mergejoin = on; SET LOCAL enable_hashjoin = off; SELECT s.a, x FROM nn_set s JOIN nn_x ON x = s.k WHERE s.a < 4 ORDER BY 1;
+a|x
+-+-
+1|1
+3|3
+(2 rows)
+
+  x|t 
+---+--
+-20|  
+  1|t1
+  2|  
+  3|t3
+(4 rows)
+
+a|x
+-+-
+1|1
+3|3
+(2 rows)
+
+step s1sub: SELECT x FROM nn_x WHERE x NOT IN (SELECT k FROM nn_set WHERE a < 4) ORDER BY 1; SELECT x FROM nn_x WHERE x IN (SELECT k FROM nn_set WHERE a < 4) ORDER BY 1; SELECT x, (SELECT t FROM nn_set s WHERE s.a = x) FROM nn_x ORDER BY 1; SELECT a FROM nn_set WHERE k IS NULL;
+x
+-
+(0 rows)
+
+x
+-
+1
+3
+(2 rows)
+
+  x|t 
+---+--
+-20|  
+  1|t1
+  2|  
+  3|t3
+(4 rows)
+
+a
+-
+(0 rows)
+
+step s1win: SELECT a, rank() OVER (ORDER BY k), lag(t) OVER (ORDER BY a) FROM nn_set WHERE a < 4 ORDER BY a;
+a|rank|lag
+-+----+---
+1|   1|   
+2|   3|t1 
+3|   2|   
+(3 rows)
+
+step s1c: COMMIT;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|  k|t  |  n|u                                   |m     
+-+---+---+---+------------------------------------+------
+1|  1|t1 |1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2|-20|new|  9|9dd4e461-268c-8034-f5c8-564e155c67a6|(1,n) 
+3|  3|t3 |4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+nn_set                                                     
+-----------------------------------------------------------
+(2,,-20,new,9,9dd4e461-268c-8034-f5c8-564e155c67a6,"(1,n)")
+(1 row)
+
+
+starting permutation: s1b s2upd s2set s2val s1ios s1cols s1expr s1agg s1sort s1join s1sub s1win s1c s1cols
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nn_x;
+count
+-----
+    4
+(1 row)
+
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s2set: ALTER TABLE nn_set ALTER k SET NOT NULL, ALTER t SET NOT NULL, ALTER n SET NOT NULL, ALTER u SET NOT NULL, ALTER m SET NOT NULL;
+step s2val: ALTER TABLE nn_val VALIDATE CONSTRAINT nn_k; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_t; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_n;
+step s1ios: SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = on; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexonlyscan = on;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+nn_set   
+---------
+(2,,,,,,)
+(1 row)
+
+step s1expr: SELECT k + 1, t || 'x', length(t), n * 2, (m).y FROM nn_set WHERE a < 4 ORDER BY a; SELECT a, coalesce(k, -1), CASE WHEN k > 2 THEN 'big' ELSE 'other' END FROM nn_set WHERE a < 4 ORDER BY a;
+?column?|?column?|length|?column?|y 
+--------+--------+------+--------+--
+       2|t1x     |     2|     3.0|m1
+        |        |      |        |  
+       4|t3x     |     2|     9.0|m3
+(3 rows)
+
+a|coalesce|case 
+-+--------+-----
+1|       1|other
+2|        |other
+3|       3|big  
+(3 rows)
+
+step s1agg: SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t; SELECT t, sum(n) FROM nn_set WHERE a < 4 GROUP BY t ORDER BY t; SELECT sum(k), min(k), max(t), avg(n), count(DISTINCT k), count(k) FROM nn_set WHERE a < 4;
+k|t |count
+-+--+-----
+1|t1|    1
+3|t3|    1
+ |  |    1
+(3 rows)
+
+t |sum
+--+---
+t1|1.5
+t3|4.5
+  |   
+(3 rows)
+
+sum|min|max|               avg|count|count
+---+---+---+------------------+-----+-----
+  4|  1|t3 |3.0000000000000000|    2|    3
+(1 row)
+
+step s1sort: SELECT a, k FROM nn_set WHERE a < 4 ORDER BY k DESC NULLS LAST; SELECT a, t FROM nn_set WHERE a < 4 ORDER BY t, a LIMIT 3; SELECT k FROM nn_set ORDER BY k DESC LIMIT 2; SELECT DISTINCT k FROM nn_set WHERE a < 4 ORDER BY k;
+a|k
+-+-
+3|3
+1|1
+2| 
+(3 rows)
+
+a|t 
+-+--
+1|t1
+3|t3
+2|  
+(3 rows)
+
+   k
+----
+    
+1000
+(2 rows)
+
+k
+-
+1
+3
+ 
+(3 rows)
+
+step s1join: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off; SET LOCAL enable_hashjoin = on; SELECT s.a, x FROM nn_set s JOIN nn_x ON x = s.k WHERE s.a < 4 ORDER BY 1; SELECT x, s.t FROM nn_x LEFT JOIN nn_set s ON x = s.k ORDER BY 1; SET LOCAL enable_mergejoin = on; SET LOCAL enable_hashjoin = off; SELECT s.a, x FROM nn_set s JOIN nn_x ON x = s.k WHERE s.a < 4 ORDER BY 1;
+a|x
+-+-
+1|1
+3|3
+(2 rows)
+
+  x|t 
+---+--
+-20|  
+  1|t1
+  2|  
+  3|t3
+(4 rows)
+
+a|x
+-+-
+1|1
+3|3
+(2 rows)
+
+step s1sub: SELECT x FROM nn_x WHERE x NOT IN (SELECT k FROM nn_set WHERE a < 4) ORDER BY 1; SELECT x FROM nn_x WHERE x IN (SELECT k FROM nn_set WHERE a < 4) ORDER BY 1; SELECT x, (SELECT t FROM nn_set s WHERE s.a = x) FROM nn_x ORDER BY 1; SELECT a FROM nn_set WHERE k IS NULL;
+x
+-
+(0 rows)
+
+x
+-
+1
+3
+(2 rows)
+
+  x|t 
+---+--
+-20|  
+  1|t1
+  2|  
+  3|t3
+(4 rows)
+
+a
+-
+(0 rows)
+
+step s1win: SELECT a, rank() OVER (ORDER BY k), lag(t) OVER (ORDER BY a) FROM nn_set WHERE a < 4 ORDER BY a;
+a|rank|lag
+-+----+---
+1|   1|   
+2|   3|t1 
+3|   2|   
+(3 rows)
+
+step s1c: COMMIT;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|  k|t  |  n|u                                   |m     
+-+---+---+---+------------------------------------+------
+1|  1|t1 |1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2|-20|new|  9|9dd4e461-268c-8034-f5c8-564e155c67a6|(1,n) 
+3|  3|t3 |4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+nn_set                                                     
+-----------------------------------------------------------
+(2,,-20,new,9,9dd4e461-268c-8034-f5c8-564e155c67a6,"(1,n)")
+(1 row)
+
+
+starting permutation: s1b s2upd s2set s2val s1par s1cols s1agg s1join s1c
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nn_x;
+count
+-----
+    4
+(1 row)
+
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s2set: ALTER TABLE nn_set ALTER k SET NOT NULL, ALTER t SET NOT NULL, ALTER n SET NOT NULL, ALTER u SET NOT NULL, ALTER m SET NOT NULL;
+step s2val: ALTER TABLE nn_val VALIDATE CONSTRAINT nn_k; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_t; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_n;
+step s1par: SET LOCAL enable_seqscan = on; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexonlyscan = off; SET LOCAL max_parallel_workers_per_gather = 2; SET LOCAL parallel_setup_cost = 0; SET LOCAL parallel_tuple_cost = 0; SET LOCAL min_parallel_table_scan_size = 0;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+nn_set   
+---------
+(2,,,,,,)
+(1 row)
+
+step s1agg: SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t; SELECT t, sum(n) FROM nn_set WHERE a < 4 GROUP BY t ORDER BY t; SELECT sum(k), min(k), max(t), avg(n), count(DISTINCT k), count(k) FROM nn_set WHERE a < 4;
+k|t |count
+-+--+-----
+1|t1|    1
+3|t3|    1
+ |  |    1
+(3 rows)
+
+t |sum
+--+---
+t1|1.5
+t3|4.5
+  |   
+(3 rows)
+
+sum|min|max|               avg|count|count
+---+---+---+------------------+-----+-----
+  4|  1|t3 |3.0000000000000000|    2|    3
+(1 row)
+
+step s1join: SET LOCAL enable_mergejoin = off; SET LOCAL enable_nestloop = off; SET LOCAL enable_hashjoin = on; SELECT s.a, x FROM nn_set s JOIN nn_x ON x = s.k WHERE s.a < 4 ORDER BY 1; SELECT x, s.t FROM nn_x LEFT JOIN nn_set s ON x = s.k ORDER BY 1; SET LOCAL enable_mergejoin = on; SET LOCAL enable_hashjoin = off; SELECT s.a, x FROM nn_set s JOIN nn_x ON x = s.k WHERE s.a < 4 ORDER BY 1;
+a|x
+-+-
+1|1
+3|3
+(2 rows)
+
+  x|t 
+---+--
+-20|  
+  1|t1
+  2|  
+  3|t3
+(4 rows)
+
+a|x
+-+-
+1|1
+3|3
+(2 rows)
+
+step s1c: COMMIT;
+
+starting permutation: s1warm s1warm s3warm s3warm s1ser s2upd s2set s2val s3warm s3warm s1cols s1exec s1agg s1c s1cols s1exec
+step s1warm: EXECUTE p_set; EXECUTE p_val; SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a;
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+step s1warm: EXECUTE p_set; EXECUTE p_val; SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a;
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+step s3warm: EXECUTE p_set; SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t;
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+k|t |count
+-+--+-----
+1|t1|    1
+3|t3|    1
+ |  |    1
+(3 rows)
+
+step s3warm: EXECUTE p_set; SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t;
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+k|t |count
+-+--+-----
+1|t1|    1
+3|t3|    1
+ |  |    1
+(3 rows)
+
+step s1ser: BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM nn_x;
+count
+-----
+    4
+(1 row)
+
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s2set: ALTER TABLE nn_set ALTER k SET NOT NULL, ALTER t SET NOT NULL, ALTER n SET NOT NULL, ALTER u SET NOT NULL, ALTER m SET NOT NULL;
+step s2val: ALTER TABLE nn_val VALIDATE CONSTRAINT nn_k; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_t; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_n;
+step s3warm: EXECUTE p_set; SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t;
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+a|  k|t  |  n|u                                   |m     
+-+---+---+---+------------------------------------+------
+1|  1|t1 |1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2|-20|new|  9|9dd4e461-268c-8034-f5c8-564e155c67a6|(1,n) 
+3|  3|t3 |4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+  k|t  |count
+---+---+-----
+-20|new|    1
+  1|t1 |    1
+  3|t3 |    1
+(3 rows)
+
+step s3warm: EXECUTE p_set; SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t;
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+a|  k|t  |  n|u                                   |m     
+-+---+---+---+------------------------------------+------
+1|  1|t1 |1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2|-20|new|  9|9dd4e461-268c-8034-f5c8-564e155c67a6|(1,n) 
+3|  3|t3 |4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+  k|t  |count
+---+---+-----
+-20|new|    1
+  1|t1 |    1
+  3|t3 |    1
+(3 rows)
+
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+nn_set   
+---------
+(2,,,,,,)
+(1 row)
+
+step s1exec: EXECUTE p_set; EXECUTE p_val;
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+step s1agg: SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t; SELECT t, sum(n) FROM nn_set WHERE a < 4 GROUP BY t ORDER BY t; SELECT sum(k), min(k), max(t), avg(n), count(DISTINCT k), count(k) FROM nn_set WHERE a < 4;
+k|t |count
+-+--+-----
+1|t1|    1
+3|t3|    1
+ |  |    1
+(3 rows)
+
+t |sum
+--+---
+t1|1.5
+t3|4.5
+  |   
+(3 rows)
+
+sum|min|max|               avg|count|count
+---+---+---+------------------+-----+-----
+  4|  1|t3 |3.0000000000000000|    2|    3
+(1 row)
+
+step s1c: COMMIT;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|  k|t  |  n|u                                   |m     
+-+---+---+---+------------------------------------+------
+1|  1|t1 |1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2|-20|new|  9|9dd4e461-268c-8034-f5c8-564e155c67a6|(1,n) 
+3|  3|t3 |4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+nn_set                                                     
+-----------------------------------------------------------
+(2,,-20,new,9,9dd4e461-268c-8034-f5c8-564e155c67a6,"(1,n)")
+(1 row)
+
+step s1exec: EXECUTE p_set; EXECUTE p_val;
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+
+starting permutation: s1b s2upd s2set s2val s1cols s1agg s1exec s3warm s1cols s1c s3warm
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nn_x;
+count
+-----
+    4
+(1 row)
+
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s2set: ALTER TABLE nn_set ALTER k SET NOT NULL, ALTER t SET NOT NULL, ALTER n SET NOT NULL, ALTER u SET NOT NULL, ALTER m SET NOT NULL;
+step s2val: ALTER TABLE nn_val VALIDATE CONSTRAINT nn_k; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_t; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_n;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+nn_set   
+---------
+(2,,,,,,)
+(1 row)
+
+step s1agg: SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t; SELECT t, sum(n) FROM nn_set WHERE a < 4 GROUP BY t ORDER BY t; SELECT sum(k), min(k), max(t), avg(n), count(DISTINCT k), count(k) FROM nn_set WHERE a < 4;
+k|t |count
+-+--+-----
+1|t1|    1
+3|t3|    1
+ |  |    1
+(3 rows)
+
+t |sum
+--+---
+t1|1.5
+t3|4.5
+  |   
+(3 rows)
+
+sum|min|max|               avg|count|count
+---+---+---+------------------+-----+-----
+  4|  1|t3 |3.0000000000000000|    2|    3
+(1 row)
+
+step s1exec: EXECUTE p_set; EXECUTE p_val;
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+step s3warm: EXECUTE p_set; SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t;
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+a|  k|t  |  n|u                                   |m     
+-+---+---+---+------------------------------------+------
+1|  1|t1 |1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2|-20|new|  9|9dd4e461-268c-8034-f5c8-564e155c67a6|(1,n) 
+3|  3|t3 |4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+  k|t  |count
+---+---+-----
+-20|new|    1
+  1|t1 |    1
+  3|t3 |    1
+(3 rows)
+
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+nn_set   
+---------
+(2,,,,,,)
+(1 row)
+
+step s1c: COMMIT;
+step s3warm: EXECUTE p_set; SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t;
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+a|  k|t  |  n|u                                   |m     
+-+---+---+---+------------------------------------+------
+1|  1|t1 |1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2|-20|new|  9|9dd4e461-268c-8034-f5c8-564e155c67a6|(1,n) 
+3|  3|t3 |4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+  k|t  |count
+---+---+-----
+-20|new|    1
+  1|t1 |    1
+  3|t3 |    1
+(3 rows)
+
+
+starting permutation: s1b s1cur s2upd s2val s1fetch s1c s1held
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nn_x;
+count
+-----
+    4
+(1 row)
+
+step s1cur: DECLARE c SCROLL CURSOR FOR SELECT a, k, t FROM nn_val WHERE a < 4 ORDER BY a; FETCH 1 FROM c; DECLARE h CURSOR WITH HOLD FOR SELECT a, k, t FROM nn_val WHERE a < 4 ORDER BY a;
+a|k|t 
+-+-+--
+1|1|t1
+(1 row)
+
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s2val: ALTER TABLE nn_val VALIDATE CONSTRAINT nn_k; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_t; ALTER TABLE nn_val VALIDATE CONSTRAINT nn_n;
+step s1fetch: FETCH ALL FROM c; FETCH BACKWARD ALL FROM c;
+a|k|t 
+-+-+--
+2| |  
+3|3|t3
+(2 rows)
+
+a|k|t 
+-+-+--
+3|3|t3
+2| |  
+1|1|t1
+(3 rows)
+
+step s1c: COMMIT;
+step s1held: FETCH ALL FROM h; CLOSE h;
+a|k|t 
+-+-+--
+1|1|t1
+2| |  
+3|3|t3
+(3 rows)
+
+
+starting permutation: s2lock s1late s2upd s2set s2unlock s1late
+step s2lock: SELECT pg_advisory_lock(4711);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step s1late: SELECT nn_late(); <waiting ...>
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s2set: ALTER TABLE nn_set ALTER k SET NOT NULL, ALTER t SET NOT NULL, ALTER n SET NOT NULL, ALTER u SET NOT NULL, ALTER m SET NOT NULL;
+step s2unlock: SELECT pg_advisory_unlock(4711);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step s1late: <... completed>
+nn_late    
+-----------
+1-t1,-,3-t3
+(1 row)
+
+step s1late: SELECT nn_late();
+nn_late          
+-----------------
+1-t1,-20-new,3-t3
+(1 row)
+
+
+starting permutation: s1b s2upd s1own s1cols s1agg s1sort s1c s1cols
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nn_x;
+count
+-----
+    4
+(1 row)
+
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s1own: ALTER TABLE nn_set ALTER k SET NOT NULL, ALTER t SET NOT NULL;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|k|t |  n|u                                   |m     
+-+-+--+---+------------------------------------+------
+1|1|t1|1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2| |  |   |                                    |      
+3|3|t3|4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|k|t |  n
+-+-+--+---
+1|1|t1|1.5
+2| |  |   
+3|3|t3|4.5
+(3 rows)
+
+nn_set   
+---------
+(2,,,,,,)
+(1 row)
+
+step s1agg: SELECT k, t, count(*) FROM nn_set WHERE a < 4 GROUP BY k, t ORDER BY k, t; SELECT t, sum(n) FROM nn_set WHERE a < 4 GROUP BY t ORDER BY t; SELECT sum(k), min(k), max(t), avg(n), count(DISTINCT k), count(k) FROM nn_set WHERE a < 4;
+k|t |count
+-+--+-----
+1|t1|    1
+3|t3|    1
+ |  |    1
+(3 rows)
+
+t |sum
+--+---
+t1|1.5
+t3|4.5
+  |   
+(3 rows)
+
+sum|min|max|               avg|count|count
+---+---+---+------------------+-----+-----
+  4|  1|t3 |3.0000000000000000|    2|    3
+(1 row)
+
+step s1sort: SELECT a, k FROM nn_set WHERE a < 4 ORDER BY k DESC NULLS LAST; SELECT a, t FROM nn_set WHERE a < 4 ORDER BY t, a LIMIT 3; SELECT k FROM nn_set ORDER BY k DESC LIMIT 2; SELECT DISTINCT k FROM nn_set WHERE a < 4 ORDER BY k;
+a|k
+-+-
+3|3
+1|1
+2| 
+(3 rows)
+
+a|t 
+-+--
+1|t1
+3|t3
+2|  
+(3 rows)
+
+   k
+----
+    
+1000
+(2 rows)
+
+k
+-
+1
+3
+ 
+(3 rows)
+
+step s1c: COMMIT;
+step s1cols: SELECT a, k, t, n, u, m FROM nn_set WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT a, k, t, n FROM nn_val WHERE a BETWEEN 1 AND 3 ORDER BY a; SELECT nn_set FROM nn_set WHERE a = 2;
+a|  k|t  |  n|u                                   |m     
+-+---+---+---+------------------------------------+------
+1|  1|t1 |1.5|c4ca4238-a0b9-2382-0dcc-509a6f75849b|(1,m1)
+2|-20|new|  9|9dd4e461-268c-8034-f5c8-564e155c67a6|(1,n) 
+3|  3|t3 |4.5|eccbc87e-4b5c-e2fe-2830-8fd9f2a7baf3|(3,m3)
+(3 rows)
+
+a|  k|t  |  n
+-+---+---+---
+1|  1|t1 |1.5
+2|-20|new|  9
+3|  3|t3 |4.5
+(3 rows)
+
+nn_set                                                     
+-----------------------------------------------------------
+(2,,-20,new,9,9dd4e461-268c-8034-f5c8-564e155c67a6,"(1,n)")
+(1 row)
+
+
+starting permutation: s1fold s1b s2upd s2set s1fold s1c s1fold
+step s1fold: SELECT a, k IS NULL AS isnull, k IS DISTINCT FROM 3 AS d3, (k > 1) IS TRUE AS big, ROW(k, a) IS NULL AS row, coalesce(NULL, k, a) AS co, greatest(k, 0) IS NULL AS g FROM nn_set WHERE a < 4 ORDER BY a; SELECT count(k), count(coalesce(k, 1)), count(DISTINCT k), count(*) FROM nn_set WHERE a < 4; SELECT a FROM nn_set WHERE coalesce(k, 1) = 1 ORDER BY a; SELECT x, s.k IS NULL AS isnull, coalesce(s.k, 0) AS co FROM nn_x LEFT JOIN nn_set s ON x = s.a ORDER BY 1;
+a|isnull|d3|big|row|co|g
+-+------+--+---+---+--+-
+1|f     |t |f  |f  | 1|f
+2|t     |t |f  |f  | 2|f
+3|f     |f |t  |f  | 3|f
+(3 rows)
+
+count|count|count|count
+-----+-----+-----+-----
+    2|    3|    2|    3
+(1 row)
+
+a
+-
+1
+2
+(2 rows)
+
+  x|isnull|co
+---+------+--
+-20|t     | 0
+  1|f     | 1
+  2|t     | 0
+  3|f     | 3
+(4 rows)
+
+step s1b: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM nn_x;
+count
+-----
+    4
+(1 row)
+
+step s2upd: UPDATE nn_set SET k = -20, t = 'new', n = 9, u = md5('x')::uuid, m = ROW(1, 'n')::nn_pair WHERE a = 2; UPDATE nn_val SET k = -20, t = 'new', n = 9 WHERE a = 2;
+step s2set: ALTER TABLE nn_set ALTER k SET NOT NULL, ALTER t SET NOT NULL, ALTER n SET NOT NULL, ALTER u SET NOT NULL, ALTER m SET NOT NULL;
+step s1fold: SELECT a, k IS NULL AS isnull, k IS DISTINCT FROM 3 AS d3, (k > 1) IS TRUE AS big, ROW(k, a) IS NULL AS row, coalesce(NULL, k, a) AS co, greatest(k, 0) IS NULL AS g FROM nn_set WHERE a < 4 ORDER BY a; SELECT count(k), count(coalesce(k, 1)), count(DISTINCT k), count(*) FROM nn_set WHERE a < 4; SELECT a FROM nn_set WHERE coalesce(k, 1) = 1 ORDER BY a; SELECT x, s.k IS NULL AS isnull, coalesce(s.k, 0) AS co FROM nn_x LEFT JOIN nn_set s ON x = s.a ORDER BY 1;
+a|isnull|d3|big|row|co|g
+-+------+--+---+---+--+-
+1|f     |t |f  |f  | 1|f
+2|f     |  |f  |f  |  |f
+3|f     |f |t  |f  | 3|f
+(3 rows)
+
+count|count|count|count
+-----+-----+-----+-----
+    3|    3|    2|    3
+(1 row)
+
+a
+-
+1
+(1 row)
+
+  x|isnull|co
+---+------+--
+-20|t     | 0
+  1|f     | 1
+  2|t     | 0
+  3|f     | 3
+(4 rows)
+
+step s1c: COMMIT;
+step s1fold: SELECT a, k IS NULL AS isnull, k IS DISTINCT FROM 3 AS d3, (k > 1) IS TRUE AS big, ROW(k, a) IS NULL AS row, coalesce(NULL, k, a) AS co, greatest(k, 0) IS NULL AS g FROM nn_set WHERE a < 4 ORDER BY a; SELECT count(k), count(coalesce(k, 1)), count(DISTINCT k), count(*) FROM nn_set WHERE a < 4; SELECT a FROM nn_set WHERE coalesce(k, 1) = 1 ORDER BY a; SELECT x, s.k IS NULL AS isnull, coalesce(s.k, 0) AS co FROM nn_x LEFT JOIN nn_set s ON x = s.a ORDER BY 1;
+a|isnull|d3|big|row| co|g
+-+------+--+---+---+---+-
+1|f     |t |f  |f  |  1|f
+2|f     |t |f  |f  |-20|f
+3|f     |f |t  |f  |  3|f
+(3 rows)
+
+count|count|count|count
+-----+-----+-----+-----
+    3|    3|    3|    3
+(1 row)
+
+a
+-
+1
+(1 row)
+
+  x|isnull| co
+---+------+---
+-20|t     |  0
+  1|f     |  1
+  2|f     |-20
+  3|f     |  3
+(4 rows)
+
+
+starting permutation: s1part s1pset s1part
+step s1part: SELECT count(k), count(*) FROM nn_part; SELECT a, k IS NULL AS isnull, coalesce(k, 0) AS co FROM nn_part ORDER BY a; SELECT count(k) FROM nn_part1; SELECT a FROM nn_part WHERE k IS NULL;
+count|count
+-----+-----
+    2|    3
+(1 row)
+
+a|isnull|co
+-+------+--
+1|f     | 1
+2|t     | 0
+3|f     | 3
+(3 rows)
+
+count
+-----
+    2
+(1 row)
+
+a
+-
+2
+(1 row)
+
+step s1pset: ALTER TABLE nn_part ALTER k SET NOT NULL;
+step s1part: SELECT count(k), count(*) FROM nn_part; SELECT a, k IS NULL AS isnull, coalesce(k, 0) AS co FROM nn_part ORDER BY a; SELECT count(k) FROM nn_part1; SELECT a FROM nn_part WHERE k IS NULL;
+count|count
+-----+-----
+    3|    3
+(1 row)
+
+a|isnull|co
+-+------+--
+1|f     | 1
+2|f     |  
+3|f     | 3
+(3 rows)
+
+count
+-----
+    2
+(1 row)
+
+a
+-
+(0 rows)
+
