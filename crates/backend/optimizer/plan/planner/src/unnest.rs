@@ -13,8 +13,9 @@
 //! Admission: the outer level as decorrelate.rs; the SubLink at an unconditional position (target entry top, WHERE
 //! conjunct or its direct operand, and down through the arguments of an operator, a function or a relabel at such a
 //! position: `args_always_run`, `pgrust.gravity_unnest_args`); D's columns NOT NULL in a relation the outer level does
-//! not null-extend (a NULL binding gives the subselect's empty-input value, which the LEFT JOIN's null-extended row
-//! reproduces); no volatile function in the subselect. D can hold bindings PostgreSQL never evaluates the SubLink for,
+//! not null-extend, and the subselect empty for a NULL one by its own form (`rejects_null`: a snapshot older than the
+//! constraint, or a child of a parent without it, still reads NULLs, and the LEFT JOIN's null-extended row stands for the
+//! empty input); no volatile function in the subselect. D can hold bindings PostgreSQL never evaluates the SubLink for,
 //! so every filter is eager-safe (decorrelate.rs's rule): strict, every expression of the subselect but the wrapper;
 //! contained, also not the aggregate arguments, which may then raise for such a binding. A CTE of a level above that
 //! the subselect reads is held to it as the subselect's own WITH is: its body wholly eager-safe. The wrapper (the
@@ -397,6 +398,13 @@ impl<'a, 'mcx> Lv<'a, 'mcx> {
             None
         } else {
             let r = refs[0].0;
+            if scope.is_none() {
+                for x in &refs {
+                    if !any(domain_conj.iter(), |c| rejects_null(c, 1, x, true))? {
+                        return Ok(None);
+                    }
+                }
+            }
             if refs.iter().any(|x| x.0 != r) || refs.len() + bindings.len() > MAX_KEYS || !self.domain_admits(r, &refs)? {
                 return Ok(None);
             }
@@ -734,6 +742,68 @@ pub(crate) fn has_sublink(node: Node<'_>) -> PgResult<bool> {
         }
     }
     nodes_core::NodeWalker::visit(&mut W, node)
+}
+
+fn any<T>(items: impl Iterator<Item = T>, mut f: impl FnMut(T) -> PgResult<bool>) -> PgResult<bool> {
+    for x in items {
+        if f(x)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a NULL in outer column `x` (a Var `level` levels up) makes `n` NULL, or, for a whole conjunct (`top`), NULL or
+/// false: find_nonnullable_vars' rules, for a Var of a level above.
+fn rejects_null(n: Node<'_>, level: u32, x: &(i32, i16, Oid, i32, Oid), top: bool) -> PgResult<bool> {
+    use types_nodes::primnodes::NullTestType;
+    use types_nodes::{BoolExprType, BoolTestType};
+    let arg = |a: Node<'_>| rejects_null(a, level, x, false);
+    let call = |f: Oid, args: &NodeList<'_>| Ok(lsyscache::func_strict(f)? && any(args.iter(), arg)?);
+    if let Some(v) = n.as_var() {
+        return Ok(v.varlevelsup == level && v.varno == x.0 && v.varattno == x.1);
+    }
+    if let Some(l) = n.as_list() {
+        // a conjunct list
+        return any(l.iter(), |c| rejects_null(c, level, x, top));
+    }
+    match n.node_tag() {
+        NodeTag::T_OpExpr => {
+            let o = n.as_op_expr().expect("OpExpr");
+            call(if o.opfuncid != 0 { o.opfuncid } else { lsyscache::get_opcode(o.opno)? }, &o.args)
+        }
+        NodeTag::T_FuncExpr => {
+            let f = n.as_func_expr().expect("FuncExpr");
+            call(f.funcid, &f.args)
+        }
+        NodeTag::T_RelabelType => arg(n.as_relabel_type().expect("RelabelType").arg),
+        NodeTag::T_BoolExpr => {
+            let b = n.as_bool_expr().expect("BoolExpr");
+            let same = |a: Node<'_>| rejects_null(a, level, x, top && b.boolop != BoolExprType::NOT_EXPR);
+            if top && b.boolop == BoolExprType::AND_EXPR {
+                return any(b.args.iter(), same);
+            }
+            Ok(!any(b.args.iter(), |a| Ok(!same(a)?))?)
+        }
+        // over an empty array ANY is false, ALL true
+        NodeTag::T_ScalarArrayOpExpr => {
+            let a = n.as_scalar_array_op_expr().expect("ScalarArrayOpExpr");
+            if !top || !a.useOr {
+                return Ok(false);
+            }
+            call(if a.opfuncid != 0 { a.opfuncid } else { lsyscache::get_opcode(a.opno)? }, &a.args)
+        }
+        NodeTag::T_NullTest => {
+            let t = n.as_null_test().expect("NullTest");
+            Ok(top && !t.argisrow && t.nulltesttype == NullTestType::IS_NOT_NULL && arg(t.arg.expect("NullTest.arg"))?)
+        }
+        NodeTag::T_BooleanTest => {
+            let t = n.as_boolean_test().expect("BooleanTest");
+            let tells = matches!(t.booltesttype, BoolTestType::IS_TRUE | BoolTestType::IS_FALSE | BoolTestType::IS_NOT_UNKNOWN);
+            Ok(top && tells && arg(t.arg.expect("BooleanTest.arg"))?)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn collect_outer(node: Node<'_>, base: u32, out: &mut Vec<(i32, i16, Oid, i32, Oid)>) -> PgResult<()> {
@@ -1102,6 +1172,13 @@ fn push_arm<'mcx>(mcx: Mcx<'mcx>, arm: &Query<'mcx>, base: u32, r: i32, refs: &[
     collect_outer(Node::mk(mcx, bare)?, base - 1, &mut other)?;
     if !other.is_empty() {
         return Ok(None);
+    }
+    let member = arm.targetList.iter().find_map(|n| n.as_target_entry().filter(|t| !t.resjunk)).expect("one member").expr;
+    for x in refs {
+        // a NULL member matches nothing either (`any_is_equality`)
+        if !any(jt.quals.into_iter(), |w| rejects_null(w, base, x, true))? && !rejects_null(member, base, x, false)? {
+            return Ok(None);
+        }
     }
     let mut found = Vec::new();
     if let Some(w) = jt.quals {
