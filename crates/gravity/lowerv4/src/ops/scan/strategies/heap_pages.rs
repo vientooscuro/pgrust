@@ -230,12 +230,16 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, s: &SiteDesc, relid: u32, 
     // a row that passes pays a re-entry (its tuple, the body's branches) for the late cells: worth it only when the walk
     // past the filters' columns steps over a varlena or a by-reference column; a fixed-width one is a few constant loads
     let late_walk = |e: usize| walk[e.min(walk.len())..].iter().any(|a| !matches!(a, Att::Fixed(_)));
-    let (late_at, early) = late_split(px, k).filter(|&(_, e)| cols.iter().any(|c| c.attno as usize > e) && late_walk(e)).unwrap_or((0, walk.len()));
-    let first = all.iter().copied().filter(|&x| cols[x].attno as usize <= early).collect_in(mcx);
-    let rest = all.iter().copied().filter(|&x| cols[x].attno as usize > early).collect_in(mcx);
-    let day_gate = if late_at == 0 && !ctid && !set && !tableoid {
+    let worth = |&(_, e): &(usize, usize)| cols.iter().any(|c| c.attno as usize > e) && late_walk(e);
+    let split = late_split(px, k, false).filter(worth);
+    let day_gate = if split.is_none() && !ctid && !set && !tableoid {
         date_guard::plan(px, k, &walk[..], &cols[..])
     } else { None };
+    // a published row's step goes before the probe (frame/publish.rs): its scan reads `ctid`
+    let split = if day_gate.is_none() && !ctid { late_split(px, k, true).filter(worth).or(split) } else { split };
+    let (late_at, early) = split.unwrap_or((0, walk.len()));
+    let first = all.iter().copied().filter(|&x| cols[x].attno as usize <= early).collect_in(mcx);
+    let rest = all.iter().copied().filter(|&x| cols[x].attno as usize > early).collect_in(mcx);
     let required = if day_gate.is_none() && !ctid && !set && !tableoid {
         presence::plan(px, k, &walk[..], &cols[..])
     } else { None };
@@ -245,7 +249,9 @@ pub(crate) fn make<'g>(px: &mut Px<'g, '_>, k: usize, s: &SiteDesc, relid: u32, 
 /// decode.late: pipeline `k`'s leading filter ops and the last attribute their quals read, when every column they read is
 /// one of the scan's own attributes or its `ctid` (a whole-row or other system column, a column of another range table
 /// entry or an expression the walk does not know keeps every cell eager: `None`).
-fn late_split(px: &Px<'_, '_>, k: usize) -> Option<(usize, usize)> {
+///
+/// `probe`: a hash probe that drops its unmatched rows, next after them, is one more such op (`probe_split`).
+fn late_split(px: &Px<'_, '_>, k: usize, probe: bool) -> Option<(usize, usize)> {
     let mcx = px.mcx();
     let p = &px.gx.pipelines()[k];
     let Source::Range { scanrelid, .. } = &p.source else { return None };
@@ -271,7 +277,82 @@ fn late_split(px: &Px<'_, '_>, k: usize) -> Option<(usize, usize)> {
         }
         n += 1;
     }
-    (!other && n > 0).then_some((n, last))
+    if other {
+        return None;
+    }
+    if let Some((at, to)) = probe.then(|| probe_split(&p.ops[..], n, *scanrelid as i32)).flatten() {
+        return Some((to, last.max(at)));
+    }
+    (n > 0).then_some((n, last))
+}
+
+/// Where ops `n..` of the scan's pipeline are such a probe, behind a projection or not: the last attribute of scan `varno`
+/// they read, and the op after the probe. A projection's plain columns are none of its reads: it hands their cells on, and
+/// `row_late` finds each by its lane. The probe reads the row it is given (`OUTER_VAR`), the projection's where there is one.
+fn probe_split(ops: &[Op<'_>], n: usize, varno: i32) -> Option<(usize, usize)> {
+    use gravity_decompose::join::JoinDesc;
+    use types_nodes::JoinType;
+    use types_nodes::primnodes::{INNER_VAR, OUTER_VAR};
+    let (list, at) = match ops.get(n)? {
+        Op::Project(l) => (Some(*l), n + 1),
+        _ => (None, n),
+    };
+    let Op::Join(JoinDesc::Probe { jointype, clauses, keys, qual, catalog: false, .. }) = ops.get(at)? else { return None };
+    if !matches!(jointype, JoinType::JOIN_INNER | JoinType::JOIN_RIGHT | JoinType::JOIN_SEMI | JoinType::JOIN_RIGHT_SEMI) {
+        return None;
+    }
+    // the last attribute an expression over the scan's own row reads
+    let own = |q: types_nodes::Node<'_>| -> Option<usize> {
+        let (mut last, mut ok) = (0usize, true);
+        let known = gravity_decompose::expr::walk(q, &mut |x| {
+            if let Some(v) = x.as_var() {
+                ok &= v.varlevelsup == 0 && v.varno == varno && v.varattno > 0;
+                last = last.max(v.varattno.max(0) as usize);
+            }
+            true
+        });
+        (ok && known).then_some(last)
+    };
+    let mut last = 0usize;
+    if let Some(l) = list {
+        for e in l.iter() {
+            let e = e.as_target_entry()?.expr;
+            last = last.max(if e.as_var().is_some() { own(e).map(|_| 0)? } else { own(e)? });
+        }
+    }
+    for q in clauses.iter().chain(keys.iter()).chain(qual.iter()) {
+        let mut ok = true;
+        let known = gravity_decompose::expr::walk(q, &mut |x| {
+            let Some(v) = x.as_var().filter(|v| v.varno != INNER_VAR || v.varlevelsup != 0) else { return true };
+            let read = match (v.varno == OUTER_VAR, list) {
+                _ if v.varlevelsup != 0 || v.varattno <= 0 => None,
+                (true, Some(l)) => l.iter().nth(v.varattno as usize - 1).and_then(|e| own(e.as_target_entry()?.expr)),
+                (true, None) => Some(v.varattno as usize),
+                (false, _) => (v.varno == varno && list.is_none()).then_some(v.varattno as usize),
+            };
+            ok &= read.is_some();
+            last = last.max(read.unwrap_or(0));
+            true
+        });
+        if !(ok && known) {
+            return None;
+        }
+    }
+    Some((last, at + 1))
+}
+
+/// The late columns `idx`, made as the flat `(word, null)` pairs `made`, put where `row` holds them: a step before the late
+/// point may have projected the row (a column twice, or not at all) and joined other cells to it.
+fn fill_late(row: &mut RowVals<'_>, cols: &[PageCol], idx: &[usize], made: &[Value], node: i32) {
+    for (cell, val) in row.row.cells.iter_mut().zip(row.vals.iter_mut()) {
+        let At::Late(x) = cell.at else { continue };
+        let x = x as usize;
+        let Some((c, n)) = cols.get(x).zip(idx.iter().position(|&i| i == x)).filter(|(c, _)| c.cell.rep == cell.rep) else {
+            crate::refuse!(node, Reason::Bug { payload: "a late cell that is no late column of its scan" })
+        };
+        cell.at = c.cell.at;
+        *val = (made[2 * n], (!c.notnull).then_some(made[2 * n + 1]));
+    }
 }
 
 /// The header word at 18 (V4R-371, 2-aligned): `t_infomask2` (natts, its low 11 bits) and `t_infomask` (HEAP_HASNULL at
@@ -792,7 +873,12 @@ impl<'g> PagesMech<'g> {
         for (n, c) in self.cols.iter().enumerate() {
             cols[c.attno as usize - 1] = Some(n as u16);
         }
-        let cells = self.cols.iter().map(|c| c.cell).collect_in(env.mcx);
+        let mut cells: PgVec<'_, Cell> = self.cols.iter().map(|c| c.cell).collect_in(env.mcx);
+        if p.idx.len() < self.cols.len() {
+            for &x in self.rest.iter() {
+                cells[x].at = At::Late(x as u16);
+            }
+        }
         let mut row = RowVals { row: Row { cells }, vals, cols, carry, next, at: j };
         if self.ctid {
             let off = self.tid(b, &w, i);
@@ -970,9 +1056,7 @@ impl<'g> SourceMech for PagesMech<'g> {
                 self.fixed_flat(b, tup, hoff, p).0
             }
         };
-        for (pair, &x) in cells.chunks(2).zip(p.idx.iter()) {
-            row.vals[x] = (pair[0], (!self.cols[x].notnull).then_some(pair[1]));
-        }
+        fill_late(&mut row, &self.cols, p.idx, &cells, self.node);
         row
     }
 
@@ -1000,5 +1084,62 @@ impl<'g> SourceMech for PagesMech<'g> {
         let off = self.tid(b, &w, i);
         let rel = self.set.then(|| set_rel(b, env, self.k(env)));
         Some(Locator { block: b.conv(ConvOp::Zext, Type::I64, w.block), offset: b.conv(ConvOp::Zext, Type::I64, off), pinned: None, rel })
+    }
+}
+
+#[cfg(test)]
+mod late_tests {
+    use gravity_ir::builder::ProgramBuilder;
+    use gravity_program::NumTypmod;
+
+    use super::*;
+
+    fn cell(rep: Rep, at: At) -> Cell {
+        Cell { rep, typid: 0, num: NumTypmod::NONE, life: CellLife { until: Until::Statement, home: CellHome::FrameSlot }, at, null: Nullable::Maybe }
+    }
+
+    /// The values a row of `cells` ends with, by its values before (`100 + i` for cell i) and the late ones (`200 + n`).
+    fn filled(cells: &[Cell], cols: &[PageCol], idx: &[usize]) -> Vec<(i64, At)> {
+        let rig = mcx::MemoryContext::new("late cells");
+        let m = rig.mcx();
+        let mut pb = ProgramBuilder::new();
+        let f = pb.declare_func("f", &[], &[]);
+        let mut b = pb.define(f);
+        let null = b.bconst(true);
+        let vals = (0..cells.len()).map(|i| (b.iconst(Type::I64, 100 + i as i64), None)).collect_in(m);
+        let mut made = Vec::new();
+        for n in 0..idx.len() {
+            made.extend([b.iconst(Type::I64, 200 + n as i64), null]);
+        }
+        let zero = b.iconst(Type::I64, 0);
+        let mut row = RowVals { row: Row { cells: mcx::to_vec_in(cells, m) }, vals, cols: PgVec::new_in(m), carry: Carry::new(zero, m), next: zero, at: zero };
+        fill_late(&mut row, cols, idx, &made, 7);
+        row.vals.iter().zip(row.row.cells.iter()).map(|(v, c)| (b.const_of(v.0).expect("a constant").1 as i64, c.at)).collect()
+    }
+
+    /// A dropped column's own origin and a computed cell's are both `At::Value`, and may be the same one: only the marked
+    /// cells are written, wherever a projection put them.
+    #[test]
+    fn a_computed_cell_is_never_taken_for_a_late_column() {
+        let word = Rep::Word { bytes: 8 };
+        let col = |attno: i16, rep, at| PageCol { k: 0, attno, notnull: false, cell: cell(rep, at) };
+        let cols = [col(1, word, At::Slot(0)), col(2, Rep::VarlenaPtr, At::Value(2)), col(3, word, At::Slot(1))];
+        let (text, last) = (cell(Rep::VarlenaPtr, At::Late(1)), cell(word, At::Late(2)));
+        // ctid beside them (`push_ctid`: the row's cell count), an expression, a build's column of the same number
+        let others = [cell(Rep::VarlenaPtr, At::Value(2)), cell(word, At::Value(1)), cell(word, At::Slot(1))];
+        let row = [text, others[0], last, others[1], text, others[2], cell(word, At::Slot(0))];
+        let got = filled(&row, &cols, &[1, 2]);
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), [200, 101, 201, 103, 200, 105, 106]);
+        assert_eq!(got.iter().map(|x| x.1).collect::<Vec<_>>(), [At::Value(2), At::Value(2), At::Slot(1), At::Value(1), At::Value(2), At::Slot(1), At::Slot(0)]);
+    }
+
+    #[test]
+    fn a_late_cell_of_another_form_or_of_no_late_column_is_refused() {
+        let cols = [PageCol { k: 0, attno: 1, notnull: false, cell: cell(Rep::VarlenaPtr, At::Slot(0)) }];
+        let refused = |c: Cell, idx: &[usize]| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filled(&[c], &cols, idx))).is_err();
+        assert!(refused(cell(Rep::Word { bytes: 8 }, At::Late(0)), &[0]), "a word where the column is a pointer");
+        assert!(refused(cell(Rep::VarlenaPtr, At::Late(0)), &[]), "a column made early");
+        assert!(refused(cell(Rep::VarlenaPtr, At::Late(3)), &[0]), "no column");
+        assert!(!refused(cell(Rep::VarlenaPtr, At::Late(0)), &[0]));
     }
 }

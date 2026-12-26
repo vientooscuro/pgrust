@@ -273,7 +273,7 @@ impl Kept<'_> {
     /// row whose image routes to a spilled partition has its cells and its KeyHash written (`kept_put`; D2715: a partition
     /// past its region's length splits its kept rows by the hash's next bits) and goes to `l_join` with its carry
     /// unchanged; any other row continues here. The branch's memo is its own (its values reach no later block).
-    pub(crate) fn exit(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals, img: &ImageWords, (sp, mask): (Value, Value), l_join: Block) {
+    pub(crate) fn exit(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, (row, full): (&RowVals, crate::frame::frame::Full<'_>), img: &ImageWords, (sp, mask): (Value, Value), l_join: Block) {
         let on = b.icmp(IntCond::Ne, sp, env.zero);
         let (l_route, l_keep, l_go) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));
         b.cond_br(on, (l_route, &[]), (l_go, &[]));
@@ -286,6 +286,7 @@ impl Kept<'_> {
         b.cond_br(out, (l_keep, &[]), (l_go, &[]));
         b.switch_to(l_keep);
         let memo = env.memo.set_aside();
+        let row = &full(b, env, row);
         let n = row.row.cells.len();
         let slot = b.declare_stack_slot((24 * n.max(1)) as u32, 8);
         let at = b.stack_addr(slot);

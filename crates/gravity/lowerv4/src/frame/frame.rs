@@ -6,7 +6,7 @@
 //! an expanding step (H32) stops with the cursor at its row (`RowVals::at`) and continues at its offset word (H17 c). The
 //! frame alone writes the per-open words and emits the cancel checks.
 use gravity_ir::builder::{FunctionBuilder, ProgramBuilder};
-use gravity_ir::{Block, Func, IntBinOp, IntCond, IntUnOp, Type, Value};
+use gravity_ir::{Block, ConvOp, Func, IntBinOp, IntCond, IntUnOp, StackSlot, Type, Value};
 use gravity_program::Pipeline;
 use mcx::{CollectIn, GrowIn};
 
@@ -39,6 +39,9 @@ pub struct Win {
 
 /// A step's continuation: the row it hands on, through the rest of the chain into the end; the carry after is returned.
 pub type Next<'a, 'e> = &'a mut dyn FnMut(&mut FunctionBuilder<'_>, &mut Env<'e, '_>, &RowVals) -> Carry<'e>;
+
+/// A `row_early` row's cells all made (`StepMech::lower_early`).
+pub type Full<'a> = &'a dyn for<'e> Fn(&mut FunctionBuilder<'_>, &mut Env<'e, '_>, &RowVals<'_>) -> RowVals<'e>;
 
 pub type MakeSource = for<'g, 'p> fn(&mut Px<'g, 'p>, usize) -> mcx::PgBox<'g, dyn SourceMech + 'g>;
 pub type MakeStep = for<'g, 'p> fn(&mut Px<'g, 'p>, usize, usize) -> mcx::PgBox<'g, dyn StepMech + 'g>;
@@ -74,6 +77,61 @@ struct Walk<'a> {
     skip: u64,
     fill: Option<(usize, &'a dyn SourceMech, &'a Win)>,
     late: Option<(usize, &'a dyn SourceMech, &'a Win)>,
+    /// Set for a row that may reach the late point more than once (a probe's further matches): the slot is 0 until its
+    /// late cells are made.
+    made: Option<StackSlot>,
+}
+
+/// `w` with the pipeline's late point: the slot where a step before it may hand the row on again.
+fn late_walk<'a>(b: &mut FunctionBuilder<'_>, env: &Env, m: &'a Mechs<'_>, win: &'a Win, w: Walk<'a>) -> Walk<'a> {
+    let late = m.source.late_at();
+    if late == 0 || late > m.steps.len() {
+        return Walk { late: None, made: None, ..w };
+    }
+    let again = m.steps[..late].iter().enumerate().any(|(i, s)| s.expand().is_some() && env.single != Some(i));
+    Walk { late: Some((late, &*m.source as &dyn SourceMech, win)), made: again.then(|| b.declare_stack_slot(8, 8)), ..w }
+}
+
+/// The late cells of a row that comes again: made at its first pass, kept in stack slots, read back at the next.
+fn late_once<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, (src, win): (&dyn SourceMech, &Win), row: RowVals<'e>, made: StackSlot) -> RowVals<'e> {
+    let before = mcx::to_vec_in(&row.vals[..], env.mcx);
+    let flag = b.stack_addr(made);
+    let seen = b.load(Type::I64, flag, 0);
+    let again = b.icmp(IntCond::Ne, seen, env.zero);
+    let (l_make, l_have) = (b.create_block(&[]), b.create_block(&[]));
+    b.cond_br(again, (l_have, &[]), (l_make, &[]));
+    b.switch_to(l_make);
+    let mut full = env.aside(|env| src.row_late(b, env, win, row));
+    let fresh: mcx::PgVec<'e, usize> = (0..before.len()).filter(|&x| full.vals[x] != before[x]).collect_in(env.mcx);
+    let slot = b.declare_stack_slot((16 * fresh.len().max(1)) as u32, 8);
+    let at = b.stack_addr(slot);
+    for (n, &x) in fresh.iter().enumerate() {
+        let (v, null) = full.vals[x];
+        b.store(at, 16 * n as i32, v);
+        if let Some(null) = null {
+            let w = b.conv(ConvOp::Zext, Type::I64, null);
+            b.store(at, 16 * n as i32 + 8, w);
+        }
+    }
+    b.store(flag, 0, env.one);
+    b.br(l_have, &[]);
+    b.switch_to(l_have);
+    let at = b.stack_addr(slot);
+    for (n, &x) in fresh.iter().enumerate() {
+        let (v, null) = full.vals[x];
+        let ty = b.value_type(v);
+        let v = b.load(ty, at, 16 * n as i32);
+        let null = null.map(|_| {
+            let w = b.load(Type::I64, at, 16 * n as i32 + 8);
+            b.icmp(IntCond::Ne, w, env.zero)
+        });
+        full.vals[x] = (v, null);
+    }
+    full
+}
+
+pub(crate) fn copied<'e>(row: &RowVals<'_>, mcx: mcx::Mcx<'e>) -> RowVals<'e> {
+    RowVals { row: crate::cell::Row { cells: mcx::to_vec_in(&row.row.cells[..], mcx) }, vals: mcx::to_vec_in(&row.vals[..], mcx), cols: mcx::to_vec_in(&row.cols[..], mcx), carry: row.carry.copy_in(mcx), next: row.next, at: row.at }
 }
 
 /// The steps from `j` on over `row`, each through the next's continuation; the last hands the row to the end. `env.step`
@@ -84,9 +142,12 @@ fn chain<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, steps: &[mcx::P
         src.passed(b, env, win, row);
     }
     if let Some((_, src, win)) = w.late.filter(|l| l.0 == j) {
-        let copy = RowVals { row: crate::cell::Row { cells: mcx::to_vec_in(&row.row.cells[..], env.mcx) }, vals: mcx::to_vec_in(&row.vals[..], env.mcx), cols: mcx::to_vec_in(&row.cols[..], env.mcx), carry: row.carry.copy_in(env.mcx), next: row.next, at: row.at };
-        let full = src.row_late(b, env, win, copy);
-        return chain(b, env, steps, j, &full, Walk { late: None, ..w }, last);
+        let copy = copied(row, env.mcx);
+        let full = match w.made {
+            Some(made) => late_once(b, env, (src, win), copy, made),
+            None => src.row_late(b, env, win, copy),
+        };
+        return chain(b, env, steps, j, &full, Walk { late: None, made: None, ..w }, last);
     }
     bound(b, env, j);
     match steps.split_first() {
@@ -102,12 +163,16 @@ fn chain<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, steps: &[mcx::P
         Some((s, rest)) => {
             env.step = Some(j);
             let t = super::jit::tag(b, env.jit_body, format_args!("s{j}"), s.mech_name());
-            let c = s.lower(b, env, row, &mut |b, env, r| {
+            let next: Next<'_, 'e> = &mut |b, env, r| {
                 let masked = core::mem::replace(&mut env.masked, false);
                 let c = chain(b, env, rest, j + 1, r, w, &mut *last);
                 (env.masked, env.step) = (masked, Some(j));
                 c
-            });
+            };
+            let c = match w.late {
+                Some((_, src, win)) => s.lower_early(b, env, row, next, &|b, env, r| src.row_late(b, env, win, copied(r, env.mcx))),
+                None => s.lower(b, env, row, next),
+            };
             b.restore_tag(t);
             env.step = None;
             c
@@ -620,7 +685,7 @@ fn flush_path_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, x: &
         let rest = &m.steps[j + 1..];
         env.step = Some(j);
         c = s.flush(b, env, c, &mut |b, env, r| {
-            let c = chain(b, env, rest, j + 1, r, Walk { skip: 0, fill: None, late: None }, &mut |b, env, r| end.lower(b, env, r, &fx));
+            let c = chain(b, env, rest, j + 1, r, Walk { skip: 0, fill: None, late: None, made: None }, &mut |b, env, r| end.lower(b, env, r, &fx));
             env.step = Some(j);
             c
         });
@@ -703,7 +768,7 @@ fn copy_entry_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, x: &
     let row = crate::rerun::epq::copy_row::row(b, env, e, accs);
     let end = &m.end;
     // no node counts the stored row: the recheck's nodes are PostgreSQL's EvalPlanQual copies, not the plan's
-    let c = instr::unbounded(|| chain(b, env, &m.steps, 0, &row, Walk { skip: (1u64 << e.boundary) - 1, fill: None, late: None }, &mut |b, env, r| end.lower(b, env, r, x)));
+    let c = instr::unbounded(|| chain(b, env, &m.steps, 0, &row, Walk { skip: (1u64 << e.boundary) - 1, fill: None, late: None, made: None }, &mut |b, env, r| end.lower(b, env, r, x)));
     // the window's end and write-back as a window's (`wend`, stop.rs `define_exits`): the row counted and handed on,
     // the never-opened source's cursor at 0
     end.window_end(b, env, &c);
@@ -832,7 +897,7 @@ fn row_loop_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &
     start.extend_in(carry0.params());
     let covers = m.source.covers();
     let fill = (covers != 0 && m.source.fills()).then(|| (64 - covers.leading_zeros() as usize, &*m.source as &dyn SourceMech, win));
-    let general = Walk { skip: 0, fill, late: None };
+    let general = Walk { skip: 0, fill, late: None, made: None };
     if let Some(cv) = win.facts.covered.filter(|_| covers != 0) {
         // a covered window runs only the bodies that elide its covered steps (verdict.elide leaves their lanes unread). D3193:
         // the fast one under the window's guard as any other window (with the general body only, an elided filter made a
@@ -841,7 +906,7 @@ fn row_loop_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &
         let c = all(b, env, &[cv]).unwrap_or(cv);
         b.cond_br(c, (l_cov, &start), (l_rest, &[]));
         b.switch_to(l_cov);
-        let (p, skip) = (mcx::to_vec_in(b.block_params(l_cov), env.mcx), Walk { skip: covers, fill: None, late: None });
+        let (p, skip) = (mcx::to_vec_in(b.block_params(l_cov), env.mcx), Walk { skip: covers, fill: None, late: None, made: None });
         match (!lean).then(|| body_guard(b, env, &win.facts)).flatten() {
             Some((g, fast)) => {
                 let l_cfast = b.create_block(&types);
@@ -893,12 +958,11 @@ fn row_loop_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &
                     let take = crate::frame::mask_rows::pick(b, env, stats);
                     b.cond_br(take, (l_rm, &start), (l_fast, &start));
                     (env.body, env.escape) = (fast, Some(l_row));
-                    let late = m.source.late_at();
-                    let late = (late > 0 && late <= m.steps.len()).then_some((late, &*m.source as &dyn SourceMech, win));
+                    let kept_walk = late_walk(b, env, m, win, general);
                     crate::frame::mask_rows::body(b, env, m, win, stats, (l_rm, l_wend, l_row), &mut |b, env, i, c, skip, kept| {
                         env.masked = true;
                         let out = match kept {
-                            Some(row) => one_row_made(b, env, m, x, Walk { skip, late, ..general }, row),
+                            Some(row) => one_row_made(b, env, m, x, Walk { skip, ..kept_walk }, row),
                             None => one_row(b, env, m, win, x, Walk { skip, ..general }, i, c),
                         };
                         env.masked = false;
@@ -1136,10 +1200,9 @@ fn one_row<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, m: &Mechs<'_>
     };
     let next = b.int_bin(IntBinOp::Add, j, env.one);
     // decode.late (straight rows): the cells past the leading filters' reads are made once a row passed them
-    let late = m.source.late_at();
-    let w = match late > 0 && late <= m.steps.len() && w.skip == 0 && w.fill.is_none() && !env.masked {
-        true => Walk { late: Some((late, &*m.source as &dyn SourceMech, win)), ..w },
-        false => Walk { late: None, ..w },
+    let w = match w.skip == 0 && w.fill.is_none() && !env.masked {
+        true => late_walk(b, env, m, win, w),
+        false => Walk { late: None, made: None, ..w },
     };
     let (row, rejected) = if w.skip == 0 && w.fill.is_none() && !env.masked && env.post_match.is_none()
         && !m.steps.is_empty() && m.source.covers() == 0 && !instr::on()
@@ -1181,6 +1244,10 @@ fn one_row_made<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, m: &Mech
 fn row_chain<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, m: &Mechs<'_>, x: &Exits, w: Walk<'_>, row: &RowVals<'e>, mut mark: Option<crate::hir::RowMark>) -> Carry<'e> {
     let loc = m.end.sink() == SinkKind::RowOp || m.end.wants_locator() || m.steps.iter().any(|s| s.wants_locator());
     env.loc = if loc { m.source.locator(b, env, row) } else { None };
+    if let Some(made) = w.made {
+        let flag = b.stack_addr(made);
+        b.store(flag, 0, env.zero);
+    }
     let end = &m.end;
     chain(b, env, &m.steps, 0, row, w, &mut |b, env, r| {
         let c = end.lower(b, env, r, x);
