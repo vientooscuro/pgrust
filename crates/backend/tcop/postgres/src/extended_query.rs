@@ -267,6 +267,11 @@ pub fn exec_parse_message<'mcx>(
      * (prepare.c port precedent), so nothing is copied at CompleteCachedPlan.
      */
     let is_named = !stmt_name.is_empty();
+    // A text whose parse is skipped below still sees what parsing it would: relation_openrv reads the messages for every
+    // table named, under a lock already held too (GRANT, VALIDATE CONSTRAINT and CREATE OR REPLACE wait for no reader).
+    if !xact::IsAbortedTransactionBlockState() {
+        inval_seams::accept_invalidation_messages::call()?;
+    }
     if !is_named {
         let reused = repeat::try_parse(query_string, param_types).and_then(|hit| {
             if hit {

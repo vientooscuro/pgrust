@@ -63,6 +63,7 @@ auth_seams = { path = "../../libpq/auth_seams" }
 pmsignal = { path = "../../storage/ipc/pmsignal" }
 commands_async = { path = "../../commands/commands_async" }
 sinval = { path = "../../storage/ipc/sinval" }
+inval_seams = { path = "../../utils/cache/inval_seams" }
 procsignal = { path = "../../storage/ipc/procsignal" }
 procsignal_seams = { path = "../../storage/ipc/procsignal_seams" }
 superuser_seams = { path = "../../utils/misc/superuser_seams" }
@@ -179,7 +180,6 @@ subtrans_seams = { path = "../../access/transam/subtrans_seams" }
 xloginsert_seams = { path = "../../access/transam/xloginsert_seams" }
 twophase_seams = { path = "../../access/transam/twophase_seams" }
 sinval_seams = { path = "../../storage/ipc/sinval_seams" }
-inval_seams = { path = "../../utils/cache/inval_seams" }
 aclchk_seams = { path = "../../catalog/aclchk_seams" }
 mbutils_seams = { path = "../../utils/mb/mbutils_seams" }
 resowner_seams = { path = "../../utils/resowner/resowner_seams" }
