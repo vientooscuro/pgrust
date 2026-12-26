@@ -377,6 +377,7 @@ pub fn formrdesc(cat: &BootstrapCatalog) -> PgResult<()> {
                 num_check: 0,
                 relchecks: 0,
                 has_not_null: true,
+                not_null_xid: 0,
                 has_generated_stored: false,
                 has_generated_virtual: false,
             },

@@ -450,7 +450,7 @@ fn desc_with_missing<'m>(mcx: Mcx<'m>, missing_val: &'m [u8]) -> TupleDescData<'
         num_defval: 0,
         num_check: 0,
         relchecks: 0,
-        has_not_null: false,
+        has_not_null: false, not_null_xid: 0,
         has_generated_stored: false,
         has_generated_virtual: false,
     };
@@ -549,7 +549,7 @@ fn expand_tuple_short_converts_packable_missing_value() {
         num_defval: 0,
         num_check: 0,
         relchecks: 0,
-        has_not_null: false,
+        has_not_null: false, not_null_xid: 0,
         has_generated_stored: false,
         has_generated_virtual: false,
     };

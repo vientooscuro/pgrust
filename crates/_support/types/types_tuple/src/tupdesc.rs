@@ -170,6 +170,10 @@ pub struct TupleConstr<'mcx> {
     // it and ExecRelCheck compares it against num_check (execMain.c:1796).
     pub relchecks: i16,
     pub has_not_null: bool,
+    /// The newest transaction that made one of its columns NOT NULL or validated it, by the catalog rows that say so
+    /// (`InvalidTransactionId`: none to ask of, a catalog's). A snapshot older than it may read a row version with a NULL
+    /// in such a column.
+    pub not_null_xid: types_core::TransactionId,
     pub has_generated_stored: bool,
     pub has_generated_virtual: bool,
 }

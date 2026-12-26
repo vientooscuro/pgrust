@@ -671,6 +671,12 @@ pub fn GetActiveSnapshot() -> Snapshot {
     })
 }
 
+/// The xmin of the snapshot a statement would read under now: the active one, else the transaction's own under the
+/// isolation levels that keep one. `None`: the next one is taken when it is needed.
+pub fn StatementSnapshotXmin() -> Option<TransactionId> {
+    with_state(|s| s.active.last().map(|a| a.as_snap.xmin).or_else(|| s.first_xact_snapshot.as_ref().map(|f| f.xmin)))
+}
+
 pub fn ActiveSnapshotSet() -> bool {
     with_state(|s| !s.active.is_empty())
 }

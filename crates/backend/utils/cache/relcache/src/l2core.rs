@@ -112,6 +112,7 @@ pub(crate) struct ConstrCore {
     pub num_check: u16,
     pub relchecks: i16,
     pub has_not_null: bool,
+    pub not_null_xid: types_core::TransactionId,
     pub has_generated_stored: bool,
     pub has_generated_virtual: bool,
 }
@@ -272,6 +273,7 @@ impl RelCoreShared {
                     num_check: c.num_check,
                     relchecks: c.relchecks,
                     has_not_null: c.has_not_null,
+                    not_null_xid: c.not_null_xid,
                     has_generated_stored: c.has_generated_stored,
                     has_generated_virtual: c.has_generated_virtual,
                 })
@@ -395,6 +397,7 @@ fn tupdesc_mirror(core: &Arc<RelCoreShared>) -> PgResult<Rc<TupleDescData<'stati
                     num_check: c.num_check,
                     relchecks: c.relchecks,
                     has_not_null: c.has_not_null,
+                    not_null_xid: c.not_null_xid,
                     has_generated_stored: c.has_generated_stored,
                     has_generated_virtual: c.has_generated_virtual,
                 },

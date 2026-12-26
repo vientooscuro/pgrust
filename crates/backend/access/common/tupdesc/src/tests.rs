@@ -263,7 +263,7 @@ fn with_constraints<'m>(mcx: Mcx<'m>) -> TupleDescData<'m> {
                 num_defval: 1,
                 num_check: 1,
                 relchecks: 1,
-                has_not_null: true,
+                has_not_null: true, not_null_xid: 0,
                 has_generated_stored: false,
                 has_generated_virtual: false,
             },

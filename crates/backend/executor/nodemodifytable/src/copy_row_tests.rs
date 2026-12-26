@@ -48,7 +48,7 @@ fn descriptor<'m>(mcx: mcx::Mcx<'m>, checks: bool) -> Rc<TupleDescData<'m>> {
                 num_defval: 0,
                 num_check: u16::from(checks),
                 relchecks: i16::from(checks),
-                has_not_null: false,
+                has_not_null: false, not_null_xid: 0,
                 has_generated_stored: true,
                 has_generated_virtual: false,
             },

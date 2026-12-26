@@ -6,7 +6,8 @@ use relcache::schemapg::ATTRIBUTE_RELID_NUM_INDEX_ID;
 use types_core::fmgr::F_INT2GT;
 use types_core::{
     ATTRIBUTE_RELATION_ID, ATTR_DEFAULT_INDEX_ID, ATTR_DEFAULT_RELATION_ID,
-    CONSTRAINT_RELATION_ID, CONSTRAINT_RELID_TYPID_NAME_INDEX_ID, InvalidOid, Oid, RECORDOID,
+    CONSTRAINT_RELATION_ID, CONSTRAINT_RELID_TYPID_NAME_INDEX_ID, InvalidOid, InvalidTransactionId, Oid, RECORDOID,
+    TransactionId, TransactionIdIsNormal, TransactionIdPrecedes,
 };
 use types_error::{PgError, PgResult, ERRCODE_INTERNAL_ERROR};
 use types_core::{AttrNumber, INDEX_MAX_KEYS};
@@ -76,8 +77,12 @@ pub(crate) fn relation_build_tuple_desc(
     )?;
     let mut rows: PgVec<'_, FormData_pg_attribute> = PgVec::new_in(smcx);
     let mut missing_pairs: Vec<(i16, Datum, Option<PgVec<'_, u8>>)> = Vec::new();
+    let mut not_null_xid = InvalidTransactionId;
     while let Some(tup) = genam::systable_getnext(smcx, &mut scan)? {
         let a = decode(rel.descr(), tup, relid)?;
+        if a.attnotnull {
+            not_null_xid = newest(not_null_xid, tup.t_data().xmin());
+        }
         if a.attnum <= 0 || a.attnum > relnatts {
             return Err(invalid_attribute_number(a.attnum, form));
         }
@@ -135,6 +140,9 @@ pub(crate) fn relation_build_tuple_desc(
         || has_missing
     {
         let is_catalog = catalog_seams::is_catalog_relation_oid::call(relid);
+        if is_catalog {
+            not_null_xid = InvalidTransactionId;
+        }
         let relname = String::from_utf8_lossy(form.relname.name_str());
         let defval = if ndef > 0 {
             attr_default_fetch(mcx, smcx, relid, ndef, &relname)?
@@ -142,7 +150,7 @@ pub(crate) fn relation_build_tuple_desc(
             PgVec::new_in(mcx)
         };
         let check = if relchecks > 0 || (!is_catalog && has_not_null) {
-            check_nn_constraint_fetch(mcx, smcx, relid, relchecks, &relname, &mut td)?
+            check_nn_constraint_fetch(mcx, smcx, relid, relchecks, &relname, &mut td, &mut not_null_xid)?
         } else {
             PgVec::new_in(mcx)
         };
@@ -186,6 +194,7 @@ pub(crate) fn relation_build_tuple_desc(
                 check,
                 missing,
                 has_not_null,
+                not_null_xid,
                 has_generated_stored,
                 has_generated_virtual,
             },
@@ -193,6 +202,11 @@ pub(crate) fn relation_build_tuple_desc(
     }
 
     Ok(Rc::new(td))
+}
+
+/// The later of two transactions; a frozen one, older than any snapshot, is none.
+fn newest(a: TransactionId, b: TransactionId) -> TransactionId {
+    if !TransactionIdIsNormal(b) || a != InvalidTransactionId && TransactionIdPrecedes(b, a) { a } else { b }
 }
 
 // TextDatumGetCString over a possibly packed/toasted pg_node_tree column.
@@ -279,6 +293,7 @@ fn check_nn_constraint_fetch(
     ncheck: i16,
     relname: &str,
     td: &mut TupleDescData<'static>,
+    not_null_xid: &mut TransactionId,
 ) -> PgResult<PgVec<'static, ConstrCheck<'static>>> {
     let mut check: PgVec<'static, ConstrCheck<'static>> = PgVec::new_in(mcx);
     check
@@ -300,6 +315,8 @@ fn check_nn_constraint_fetch(
             if !req(rel.descr(), tup, Anum_pg_constraint_convalidated)?.as_bool() {
                 let attnum = extract_not_null_column(smcx, rel.descr(), tup)?;
                 td.compact_attrs[attnum as usize - 1].attnullability = ATTNULLABLE_INVALID;
+            } else {
+                *not_null_xid = newest(*not_null_xid, tup.t_data().xmin());
             }
             continue;
         }

@@ -538,7 +538,7 @@ fn heap_tupdesc(mcx: Mcx<'_>) -> TupleDescData<'_> {
         if gen {
             defval.push(::types_tuple::tupdesc::AttrDefault { adnum: 1, adbin: Some(::mcx::PgString::from_str_in(GENERATED_7, mcx).unwrap()) });
         }
-        let constr = ::types_tuple::tupdesc::TupleConstr { defval, check, missing: PgVec::new_in(mcx), missing_store: PgVec::new_in(mcx), num_defval: gen as u16, num_check: ck as u16, relchecks: ck as i16, has_not_null: nn, has_generated_stored: gen, has_generated_virtual: false };
+        let constr = ::types_tuple::tupdesc::TupleConstr { defval, check, missing: PgVec::new_in(mcx), missing_store: PgVec::new_in(mcx), num_defval: gen as u16, num_check: ck as u16, relchecks: ck as i16, has_not_null: nn, not_null_xid: 0, has_generated_stored: gen, has_generated_virtual: false };
         d.constr = Some(::mcx::box_new_in(mcx, constr));
     }
     d

@@ -58,9 +58,10 @@ impl Facts for RelcacheFacts<'_> {
         let r = table::table_open(self.mcx, relid as Oid, NoLock).ok()?;
         // a dropped column has no facts (the corpus capture's contract: a write nulls its cell). D2838: never null only
         // under a VALID not-null constraint: PG 18 sets attnotnull for a NOT VALID one too, over rows that may hold NULLs;
-        // the relcache's attnullability (from pg_constraint) tells them apart, as the planner's plancat.rs reads it
+        // the relcache's attnullability (from pg_constraint) tells them apart, as the planner's plancat.rs reads it. Nor
+        // under a snapshot older than the constraint, which may read a row version it never bound
         let i = attno as usize - 1;
-        let a = r.rd_att.attrs.get(i).filter(|a| !a.attisdropped).map(|a| (a.atttypid, a.atttypmod, a.attlen, a.attbyval, r.rd_att.compact_attr(i).attnullability == ATTNULLABLE_VALID));
+        let a = r.rd_att.attrs.get(i).filter(|a| !a.attisdropped).map(|a| (a.atttypid, a.atttypmod, a.attlen, a.attbyval, r.rd_att.compact_attr(i).attnullability == ATTNULLABLE_VALID && never_null(relid, &r)));
         let _ = r.close(NoLock);
         a.and_then(|(t, m, len, byval, notnull)| based(AttFact::plain(t, m, len, byval, notnull)))
     }
@@ -1464,4 +1465,9 @@ mod known_heap_tests {
         init_small::globals::SetMyDatabaseId(db);
         assert!(known_rows_bound(500).is_some());
     }
+}
+
+/// `gravity_deps::never_null` for the columns of `rel` under a valid not-null constraint.
+pub fn never_null(relid: u32, rel: &types_rel::Relation<'_>) -> bool {
+    gravity_deps::never_null(relid, rel.rd_att.constr.as_ref().map_or(0, |c| c.not_null_xid))
 }

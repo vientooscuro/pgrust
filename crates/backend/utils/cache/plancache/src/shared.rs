@@ -88,7 +88,7 @@ pub(super) const BY_ROW: usize = 5;
 fn matters(d: Dep) -> bool {
     use cache_syscache::cacheinfo::{STATEXTDATASTXOID, STATRELATTINH};
     let statistics = |cache: i16| [STATRELATTINH, STATEXTDATASTXOID].contains(&i32::from(cache));
-    !matches!(d, Dep::Stats(_) | Dep::Setting(_)) && !matches!(d, Dep::Cat { cache, .. } | Dep::CatList(cache) if statistics(cache))
+    !matches!(d, Dep::Stats(_) | Dep::Setting(_) | Dep::NotNull(_)) && !matches!(d, Dep::Cat { cache, .. } | Dep::CatList(cache) if statistics(cache))
 }
 
 // Recorded reads as an entry holds them. None: they may not be shared.

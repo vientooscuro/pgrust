@@ -4409,7 +4409,7 @@ pub fn zone_walk_reach(rel: &Relation<'_>, list: &PartList, attno: u32, desc: bo
     // D2838: a NOT VALID not-null constraint sets attnotnull over rows that may hold NULLs; only a VALID one (the
     // relcache's attnullability) says the column holds none
     let i = attno as usize - 1;
-    let nullable = rel.rd_att.attrs.get(i).is_some() && rel.rd_att.compact_attr(i).attnullability != types_tuple::ATTNULLABLE_VALID;
+    let nullable = rel.rd_att.attrs.get(i).is_some() && (rel.rd_att.compact_attr(i).attnullability != types_tuple::ATTNULLABLE_VALID || !crate::facts::never_null(rel.rd_id, rel));
     let counts = if nullable { Some(nonnull_counts(rel, list, attno)?) } else { None };
     let rows_of = |g: u32| {
         if let Some(c) = &counts {

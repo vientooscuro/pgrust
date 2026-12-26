@@ -165,6 +165,7 @@ pub fn CreateTupleDescCopyConstr<'mcx>(
                 num_check: constr.num_check,
                 relchecks: constr.relchecks,
                 has_not_null: constr.has_not_null,
+                not_null_xid: constr.not_null_xid,
                 has_generated_stored: constr.has_generated_stored,
                 has_generated_virtual: constr.has_generated_virtual,
             },
@@ -268,6 +269,7 @@ pub fn equalTupleDescs(tupdesc1: &TupleDescData<'_>, tupdesc2: &TupleDescData<'_
         (None, None) => true,
         (Some(c1), Some(c2)) => {
             if c1.has_not_null != c2.has_not_null
+                || c1.not_null_xid != c2.not_null_xid
                 || c1.has_generated_stored != c2.has_generated_stored
                 || c1.has_generated_virtual != c2.has_generated_virtual
                 || c1.num_defval != c2.num_defval

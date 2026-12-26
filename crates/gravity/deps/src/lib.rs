@@ -14,6 +14,10 @@ pub enum Dep {
     /// `set_setting_probe`), so a read under one value holds under no other. First in order: `current_since` reads these
     /// at every ask (a SET or a role change moves no view).
     Setting(u32),
+    /// Whether the statement's snapshot sees every change that made a column of this relation NOT NULL, asked as a setting
+    /// is. One that does not may read a row version from before the change, with a NULL the catalog, read as of now, rules
+    /// out. Its generation is `not_null_gen`'s: that transaction, and the answer.
+    NotNull(Oid),
     /// A relation's relcache entry: every catalog row a relcache invalidation of it covers.
     Rel(Oid),
     /// One syscache row by its key hash, a negative lookup too: what a catcache invalidation names.
@@ -120,7 +124,10 @@ impl Deps {
 
     /// D4010: setting `key` read at value fingerprint `value`; two values of one key in one recording hold nowhere.
     fn add_setting(&mut self, key: u32, value: u64) {
-        let d = Dep::Setting(key);
+        self.add_asked(Dep::Setting(key), value);
+    }
+
+    fn add_asked(&mut self, d: Dep, value: u64) {
         match self.items.binary_search_by(|e| e.0.cmp(&d)) {
             Ok(i) => self.lagged |= self.items[i].1 != value,
             Err(i) => self.items.insert(i, (d, value)), // alloc: Cold
@@ -174,7 +181,7 @@ impl Deps {
         // C3 S5b: every dependency is read; two rows of one cache read at equal generations are not one read (each row
         // holds its own generation, which only its own messages move)
         self.items.iter().all(|&(d, g)| {
-            let (now, lag) = capture(d);
+            let (now, lag) = again(d, g);
             !lag && stands(d, g, now)
         })
     }
@@ -187,7 +194,7 @@ impl Deps {
         if self.wraps.is_some_and(|w| w != l2cache::oid_wraps()) {
             return true;
         }
-        self.items.iter().any(|&(d, g)| !matches!(d, Dep::Setting(_)) && !stands(d, g, committed(d, db)))
+        self.items.iter().any(|&(d, g)| !asked(d) && !stands(d, g, committed(d, db)))
     }
 
     /// `current` for a thread that lags behind no generation (l2cache `views_level`) of reads the committed generations
@@ -229,7 +236,7 @@ impl Deps {
             return Some("a private build".to_string()); // alloc: Cold
         }
         self.items.iter().find_map(|&(d, g)| {
-            let (now, lag) = capture(d);
+            let (now, lag) = again(d, g);
             (lag || !stands(d, g, now)).then(|| format!("{d:?}@{g}->{now}{}", if lag { " (lagging)" } else { "" })) // alloc: Cold
         })
     }
@@ -238,7 +245,7 @@ impl Deps {
     /// since the last check that held, it holds without a read (a change to any dependency reaches this thread as a view
     /// move when it processes the invalidation, as the backend's own catalog caches see it).
     pub fn current_since(&self, mark: &core::cell::Cell<u64>) -> bool {
-        if matches!(self.items.first(), Some((Dep::Setting(_), _))) && !self.settings_hold() {
+        if self.items.first().is_some_and(|e| asked(e.0)) && !self.settings_hold() {
             mark.set(UNCHECKED);
             return false;
         }
@@ -254,14 +261,14 @@ impl Deps {
     /// `self` and `other` were read under the same values of the same settings.
     pub fn same_settings(&self, other: &Deps) -> bool {
         fn of(d: &Deps) -> impl Iterator<Item = &(Dep, u64)> {
-            d.items.iter().take_while(|e| matches!(e.0, Dep::Setting(_)))
+            d.items.iter().take_while(|e| asked(e.0))
         }
         of(self).eq(of(other))
     }
 
     /// D4010: every setting read holds its value now (a setting moves no view, so `current_since` asks at every ask).
     pub fn settings_hold(&self) -> bool {
-        self.items.iter().take_while(|e| matches!(e.0, Dep::Setting(_))).all(|&(d, g)| capture(d) == (g, false))
+        self.items.iter().take_while(|e| asked(e.0)).all(|&(d, g)| holds(d, g))
     }
 
     /// `other`'s dependencies too, at the older generation where both hold one (the plan's own lists beside what the
@@ -305,7 +312,7 @@ impl Deps {
     fn merge(&mut self, other: &Deps) {
         for &(d, g) in &other.items {
             match self.items.binary_search_by(|e| e.0.cmp(&d)) {
-                Ok(i) if matches!(d, Dep::Setting(_)) => self.lagged |= self.items[i].1 != g,
+                Ok(i) if asked(d) => self.lagged |= self.items[i].1 != g,
                 Ok(i) => self.items[i].1 = if keyed(d) { l2cache::keyed_older(self.items[i].1, g) } else { self.items[i].1.min(g) },
                 Err(i) => self.items.insert(i, (d, g)), // alloc: Cold
             }
@@ -334,7 +341,7 @@ impl Deps {
 /// message of its cache (`prog_gen`), which a created row sends too.
 fn domain(d: Dep) -> l2cache::Domain {
     match d {
-        Dep::Setting(_) => unreachable!("gravity_deps: a setting has no catalog domain (capture reads its probe)"),
+        Dep::Setting(_) | Dep::NotNull(_) => unreachable!("gravity_deps: a setting has no catalog domain (capture reads its probe)"),
         Dep::Rel(r) | Dep::Stats(r) => l2cache::Domain::Rel(r),
         Dep::Cat { cache, .. } | Dep::CatList(cache) => l2cache::Domain::Cat(i32::from(cache)),
     }
@@ -355,9 +362,37 @@ fn stands(d: Dep, then: u64, now: u64) -> bool {
     if keyed(d) { l2cache::keyed_stands(then, now) } else { then == now }
 }
 
+/// Whether `d` is asked at every ask, by its own rule (`holds`): no invalidation tells when its answer changes.
+fn asked(d: Dep) -> bool {
+    matches!(d, Dep::Setting(_) | Dep::NotNull(_))
+}
+
+fn holds(d: Dep, g: u64) -> bool {
+    again(d, g) == (g, false)
+}
+
+/// What `d`, read at generation `g`, reads as now, and whether this thread's view lags.
+fn again(d: Dep, g: u64) -> (u64, bool) {
+    match d {
+        Dep::NotNull(_) => (not_null_gen(g as u32), false),
+        _ => capture(d),
+    }
+}
+
+/// `Dep::NotNull`'s generation now: transaction `xid`, and bit 32 where the snapshot does not see it.
+fn not_null_gen(xid: u32) -> u64 {
+    // none taken yet: the statement's own comes after its locks, so after the change
+    let seen = SNAPSHOT_PROBE.get().and_then(|f| f()).is_none_or(|xmin| types_core::TransactionIdPrecedes(xid, xmin));
+    u64::from(xid) | u64::from(!seen) << 32
+}
+
 fn capture(d: Dep) -> (u64, bool) {
     if let Dep::Setting(key) = d {
         return SETTING_PROBE.get().and_then(|f| f(key)).map_or((u64::MAX, true), |v| (v, false));
+    }
+    // its question is about the transaction it was read at (`again`): without one it holds nowhere
+    if let Dep::NotNull(_) = d {
+        return (u64::MAX, true);
     }
     let dom = domain(d);
     let g = committed(d, init_small::globals::MyDatabaseId());
@@ -384,7 +419,7 @@ fn touched_by_own_ddl(ds: &[Dep], under: bool) -> bool {
             Dep::Rel(r) => parts.0.push(r),
             Dep::Stats(r) => parts.1.push(r),
             Dep::Cat { cache, .. } | Dep::CatList(cache) => parts.2.push(i32::from(cache)),
-            Dep::Setting(_) => {}
+            Dep::Setting(_) | Dep::NotNull(_) => {}
         }
     }
     l2cache::pending_touch(&parts.0, &parts.1, &parts.2, under)
@@ -699,6 +734,7 @@ pub fn suppressed<T>(f: impl FnOnce() -> T) -> T {
 fn encode(d: Dep) -> u64 {
     match d {
         Dep::Setting(key) => u64::from(key),
+        Dep::NotNull(r) => (1 << 61) | u64::from(r),
         Dep::Rel(r) => (1 << 62) | u64::from(r),
         Dep::Stats(r) => (1 << 62) | (2 << 32) | u64::from(r),
         Dep::Cat { cache, hash } => (2 << 62) | (u64::from(cache as u16) << 32) | u64::from(hash),
@@ -710,6 +746,7 @@ fn decode(e: u64) -> Dep {
     match e >> 62 {
         2 => Dep::Cat { cache: (e >> 32) as u16 as i16, hash: e as u32 },
         3 => Dep::CatList((e >> 32) as u16 as i16),
+        0 if e & (1 << 61) != 0 => Dep::NotNull(e as u32),
         0 => Dep::Setting(e as u32),
         1 if e & (2 << 32) != 0 => Dep::Stats(e as u32),
         _ => Dep::Rel(e as u32),
@@ -788,6 +825,45 @@ fn note(d: Dep) {
 /// D4010: the reader of a setting's value fingerprint by key (catalog_namespace installs the search path's). `None` when
 /// it cannot read one: the read then holds nowhere.
 static SETTING_PROBE: pgsync::OnceLock<fn(u32) -> Option<u64>> = pgsync::OnceLock::new();
+
+/// The oldest transaction running when the snapshot a statement reads under now was taken; `None` when it has none yet.
+static SNAPSHOT_PROBE: pgsync::OnceLock<fn() -> Option<u32>> = pgsync::OnceLock::new();
+
+pub fn set_snapshot_probe(f: fn() -> Option<u32>) {
+    let _ = SNAPSHOT_PROBE.set(f);
+}
+
+/// Whether a column of relation `rel` that the catalog calls NOT NULL, `xid` its newest such change
+/// (`TupleConstr::not_null_xid`), holds a value in every row version this statement can read. The answer is recorded: a
+/// program made from it serves only a statement that would get the same one. Every transaction before the snapshot's oldest
+/// running one has ended, so the test asks nothing of the others, and errs towards "it may be NULL".
+pub fn never_null(rel: Oid, xid: u32) -> bool {
+    if !types_core::TransactionIdIsNormal(xid) {
+        return true;
+    }
+    let g = not_null_gen(xid);
+    if armed() {
+        note_not_null_cold(rel, g);
+    }
+    g >> 32 == 0
+}
+
+#[cold]
+#[inline(never)]
+fn note_not_null_cold(rel: Oid, g: u64) {
+    if FREE.with(Cell::get) > 0 {
+        FREE_READS.fetch_add(1, Relaxed);
+        let _ = FREE_FIRST.compare_exchange(0, encode(Dep::NotNull(rel)), Relaxed, Relaxed);
+        return;
+    }
+    STACK.with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            if let Some(top) = s.last_mut() {
+                top.add_asked(Dep::NotNull(rel), g);
+            }
+        }
+    });
+}
 
 pub fn set_setting_probe(f: fn(u32) -> Option<u64>) {
     let _ = SETTING_PROBE.set(f);
@@ -904,6 +980,69 @@ mod tests {
         assert!(!held.stands());
         let lagged = Deps { lagged: true, ..d };
         assert!(!Held::since(Opaque::now(), lagged).stands());
+    }
+
+    std::thread_local! {
+        /// The stand-in snapshot's oldest running transaction, each test thread's own.
+        static XMIN: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// What `never_null` answered holds for a snapshot that gives the same answer and for no other, with no view move in
+    /// between; a transaction since frozen, and no snapshot yet, ask nothing.
+    #[test]
+    fn a_not_null_is_trusted_only_under_a_snapshot_that_sees_it() {
+        const R: u32 = 0xFFFF_E6A3;
+        set_snapshot_probe(|| XMIN.get());
+        let under = |xmin, xid| {
+            XMIN.set(xmin);
+            recording(|| never_null(R, xid))
+        };
+        for xid in [0, 1, 2] {
+            let (sure, d) = under(Some(50), xid);
+            assert!(sure && d.is_empty());
+        }
+        let (sure, seen) = under(Some(101), 100);
+        assert!(sure && seen.contains(Dep::NotNull(R)) && seen.settings_hold() && seen.current());
+        let mark = Cell::new(UNCHECKED);
+        assert!(seen.current_since(&mark));
+        // running, or later begun, when the snapshot was taken
+        for older in [100, 99, 3] {
+            let (sure, unseen) = under(Some(older), 100);
+            assert!(!sure && unseen.current());
+            assert!(!seen.settings_hold() && !seen.current() && !seen.current_since(&mark) && !seen.same_settings(&unseen));
+            assert!(seen.moved().is_some() && unseen.moved().is_none());
+            let mut both = seen.clone();
+            both.merge(&unseen);
+            XMIN.set(Some(101));
+            assert!(!both.current() && !unseen.settings_hold() && seen.current_since(&mark));
+        }
+        assert!(under(None, 100).0 && seen.settings_hold(), "the statement's own snapshot comes after its locks");
+        // past the wrap
+        assert!(under(Some(20), u32::MAX - 20).0 && !under(Some(u32::MAX - 20), 20).0);
+        for d in [Dep::NotNull(R), Dep::NotNull(5), Dep::Setting(5), Dep::Rel(R)] {
+            assert_eq!(decode(encode(d)), d);
+        }
+        assert!(!seen.superseded_in(0));
+    }
+
+    /// The relation's own invalidation beside it: every holder's question is answered, none by a panic.
+    #[test]
+    fn an_invalidated_relation_is_named_beside_its_not_null() {
+        const R: u32 = 0xFFFF_E6A4;
+        set_snapshot_probe(|| XMIN.get());
+        XMIN.set(Some(101));
+        let (_, d) = recording(|| {
+            note_rel(R);
+            never_null(R, 100)
+        });
+        assert!(d.moved().is_none() && d.current());
+        invalidate_rel_for_test(R);
+        assert!(!d.current() && d.settings_hold());
+        assert!(d.moved().is_some_and(|why| why.contains("Rel")));
+        XMIN.set(Some(100));
+        assert!(d.moved().is_some_and(|why| why.contains("NotNull")));
+        assert_eq!(capture(Dep::NotNull(R)), (u64::MAX, true));
+        assert!(!touched_by_own_ddl(&[Dep::NotNull(R)], false));
     }
 
     /// D4010: a read under the search path holds while the path resolves as it did, with no view move in between (a SET
