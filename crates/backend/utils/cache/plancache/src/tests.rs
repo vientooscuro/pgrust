@@ -2623,6 +2623,61 @@ fn entries_stand_by_what_was_read_of_a_catalog() {
     DropCachedPlan(h);
 }
 
+/// A statement is offered with the plan it ran by, not always its first: Parse, Bind, Bind, Execute. Past the offer the plan
+/// of one more argument is planned unrecorded; it depends on every change, and the statement's own reads still serve others.
+#[test]
+fn a_plan_is_recorded_until_the_statement_is_offered() {
+    let _serial = shared_setup();
+    let store = TestStore::new(64 << 20);
+    let recorded = |sql: &str| {
+        let probe = open_probe();
+        let (h, reads) = gravity_deps::recording(|| {
+            gravity_deps::note_cat(TYPEOID, NAMED_TYPE);
+            shared_source(sql)
+        });
+        KeepCachedPlanReads(h, reads);
+        (h, probe)
+    };
+    let others = || {
+        l2cache::invalidate_key(l2cache::Domain::Cat(TYPEOID), l2cache::cat_key(TYPEOID, InvalidOid, 0x5e00_7780));
+        l2cache::sync_view(l2cache::Domain::Cat(TYPEOID));
+    };
+    let entries = |sql: &str| store.candidates(&open_probe(), sql, &[INT4OID]).len();
+    let has_reads = |plan| with_plan(plan, |p| p.reads.is_some());
+
+    let sql = "SELECT shared by its second plan";
+    let (h, probe) = recorded(sql);
+    for key in [1, 2] {
+        let (plan, _) = bound(h, key);
+        assert!(has_reads(plan), "argument {key}");
+        if key == 2 {
+            assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+        }
+        ReleaseCachedPlan(plan);
+    }
+    others();
+    assert_eq!(entries(sql), 1, "another's row");
+    DropCachedPlanReads(h);
+    let (third, _) = bound(h, 3);
+    assert!(!has_reads(third), "one more argument");
+    ReleaseCachedPlan(third);
+    DropCachedPlan(h);
+
+    let sql = "SELECT shared without the plan's reads";
+    let (h, probe) = recorded(sql);
+    let (plan, _) = bound(h, 1);
+    with_plan(plan, |p| p.reads = None);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+    ReleaseCachedPlan(plan);
+    let (plan, _) = bound(h, 2);
+    assert_eq!(store.publish(h, plan, &probe, &[INT4OID]), SharedEvent::Published);
+    ReleaseCachedPlan(plan);
+    assert_eq!(entries(sql), 2);
+    others();
+    assert_eq!(entries(sql), 1, "the entry whose plan was recorded stands");
+    DropCachedPlan(h);
+}
+
 /// One session's look at an entry's generations serves every later one until some catalog changes, and only if the entry
 /// stood; a session that has not taken a change in finds nothing of its own to adopt.
 #[test]

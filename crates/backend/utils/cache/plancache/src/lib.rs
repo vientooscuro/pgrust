@@ -1764,12 +1764,11 @@ fn BuildCachedPlan(
     let settings = guc::store::plan_settings_fingerprint();
     let outer = shared::begin_plan();
     let folds = fmgr_core::withheld_folds();
-    // Recorded are the plans another session is likely to ask for: the first of a source analyzed here and one without
-    // arguments. The plan of one more argument, if it is published, depends on every change of the catalogs instead.
-    let reading = with_source(h, |src| {
-        src.records && (boundParams.is_null() || src.head.is_none() && src.num_custom_plans == 0)
-    })
-    .then(gravity_deps::Recording::start);
+    // Recorded are the plans another session is likely to ask for: one without arguments, and any until the statement is
+    // offered, which goes out with the plan it ran by. The plan of one more argument, if it is published, depends on every
+    // change of the catalogs instead.
+    let reading = with_source(h, |src| src.records && (boundParams.is_null() || src.reads.is_some()))
+        .then(gravity_deps::Recording::start);
     let result = ladder::under(rung, || {
         build_stmt_list(ctx_mcx(plan_ctx), query_list, query_string, cursor_options, requires_snapshot, boundParams)
     });
