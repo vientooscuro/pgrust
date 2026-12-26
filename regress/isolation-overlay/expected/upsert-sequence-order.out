@@ -217,3 +217,124 @@ count|first|second|  sum
    49|   -1|    26|31302
 (1 row)
 
+
+starting permutation: plan upplan
+step plan: EXPLAIN (COSTS OFF) INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING;
+QUERY PLAN                           
+-------------------------------------
+Insert on usc_t                      
+  Conflict Resolution: NOTHING       
+  ->  Hash Right Join                
+        Hash Cond: (f.k = d.k)       
+        ->  Seq Scan on usc_f f      
+        ->  Hash                     
+              ->  Seq Scan on usc_d d
+(7 rows)
+
+step upplan: EXPLAIN (COSTS OFF) INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT (id) DO UPDATE SET v = usc_t.v;
+QUERY PLAN                              
+----------------------------------------
+Insert on usc_t                         
+  Conflict Resolution: UPDATE           
+  Conflict Arbiter Indexes: usc_t_id_key
+  ->  Hash Right Join                   
+        Hash Cond: (f.k = d.k)          
+        ->  Seq Scan on usc_f f         
+        ->  Hash                        
+              ->  Seq Scan on usc_d d   
+(8 rows)
+
+
+starting permutation: one keep rows
+step one: INSERT INTO usc_t VALUES (1, -1);
+step keep: INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT (id) DO UPDATE SET v = usc_t.v;
+step rows: SELECT count(*), min(v) FILTER (WHERE id = 1) AS first, min(v) FILTER (WHERE id = 2) AS second, sum(id * v) FROM usc_t;
+count|first|second|  sum
+-----+-----+------+-----
+   50|   -1|    25|32582
+(1 row)
+
+
+starting permutation: one never rows
+step one: INSERT INTO usc_t VALUES (1, -1);
+step never: INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT (id) DO UPDATE SET v = 0 WHERE usc_t.v > 0;
+step rows: SELECT count(*), min(v) FILTER (WHERE id = 1) AS first, min(v) FILTER (WHERE id = 2) AS second, sum(id * v) FROM usc_t;
+count|first|second|  sum
+-----+-----+------+-----
+   50|   -1|    25|32582
+(1 row)
+
+
+starting permutation: begin one keep commit rows
+step begin: BEGIN;
+step one: INSERT INTO usc_t VALUES (1, -1);
+step keep: INSERT INTO usc_t SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT (id) DO UPDATE SET v = usc_t.v; <waiting ...>
+step commit: COMMIT;
+step keep: <... completed>
+step rows: SELECT count(*), min(v) FILTER (WHERE id = 1) AS first, min(v) FILTER (WHERE id = 2) AS second, sum(id * v) FROM usc_t;
+count|first|second|  sum
+-----+-----+------+-----
+   50|   -1|    25|32582
+(1 row)
+
+
+starting permutation: upident
+step upident: INSERT INTO usc_i VALUES (1, -1); INSERT INTO usc_i (v) SELECT d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT (id) DO UPDATE SET v = usc_i.v; SELECT count(*), sum(v), sum(id * v) FROM usc_i;
+count| sum|  sum
+-----+----+-----
+   50|1254|32582
+(1 row)
+
+
+starting permutation: pair
+step pair: INSERT INTO usc_k VALUES (1, 1), (20, 1); INSERT INTO usc_k SELECT d.v, nextval('usc_inc') FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING; SELECT count(*), sum(v), sum(id * v) FROM usc_k;
+count| sum|  sum
+-----+----+-----
+   51|1276|32604
+(1 row)
+
+
+starting permutation: partial
+step partial: INSERT INTO usc_p VALUES (1, 1), (2, 2), (20, 1); INSERT INTO usc_p SELECT d.v, nextval('usc_inc') FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING; SELECT count(*), sum(v), sum(id * v) FROM usc_p;
+count| sum|  sum
+-----+----+-----
+   52|1278|32608
+(1 row)
+
+
+starting permutation: expr
+step expr: INSERT INTO usc_e VALUES (1, 1), (2, 2), (20, 1); INSERT INTO usc_e SELECT d.v, nextval('usc_inc') FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT DO NOTHING; SELECT count(*), sum(v), sum(id * v) FROM usc_e;
+count| sum|  sum
+-----+----+-----
+   51|1277|32567
+(1 row)
+
+
+starting permutation: taken other urows
+step taken: INSERT INTO usc_u VALUES (1, 20);
+step other: INSERT INTO usc_u SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT (v) DO NOTHING;
+step urows: SELECT count(*), sum(v), sum(id * v) FROM usc_u;
+count| sum|  sum
+-----+----+-----
+   50|1275|32603
+(1 row)
+
+
+starting permutation: taken upother urows
+step taken: INSERT INTO usc_u VALUES (1, 20);
+step upother: INSERT INTO usc_u SELECT nextval('usc_inc'), d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT (v) DO UPDATE SET v = excluded.v;
+step urows: SELECT count(*), sum(v), sum(id * v) FROM usc_u;
+count| sum|  sum
+-----+----+-----
+   50|1275|32603
+(1 row)
+
+
+starting permutation: moved urows
+step moved: INSERT INTO usc_u VALUES (20, 1); INSERT INTO usc_u SELECT d.k, d.v FROM usc_f f RIGHT JOIN usc_d d ON f.k = d.k ON CONFLICT (id) DO UPDATE SET v = excluded.v;
+step urows: SELECT count(*), sum(v), sum(id * v) FROM usc_u;
+count| sum|  sum
+-----+----+-----
+   50|1275|42925
+(1 row)
+
