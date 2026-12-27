@@ -62,7 +62,7 @@ step grpfix { SELECT x.id % 2 AS k, max(lower(x.w)) OVER () AS m, count(*) FROM 
 step grpfix2 { SELECT length(x.w) AS k, max(lower(x.w)) OVER () AS m, lower(x.w) AS l FROM sir_n x WHERE lower(x.w) = 'a' GROUP BY lower(x.w), length(x.w); }
 step grpsum { SELECT x.id % 2 AS k, max(x.id % 4 + x.r) OVER (ORDER BY x.id % 2) AS m, count(*) FROM sir_n x WHERE x.id % 4 + x.r = 4 GROUP BY x.id % 4 + x.r, x.id % 2 ORDER BY 1; }
 step grphaving { SELECT x.id % 2 AS k, max(x.id % 2) OVER () AS m FROM sir_n x WHERE lower(x.w) = 'a' GROUP BY lower(x.w), x.id % 2 HAVING count(*) > length(lower(x.w)) ORDER BY 1; }
-step grpequal { SELECT lower(y.w) AS l, count(*), dense_rank() OVER (ORDER BY lower(x.w)) AS r FROM sir_n x JOIN sir_n y ON lower(x.w) = lower(y.w) GROUP BY lower(x.w), lower(y.w) ORDER BY 1; }
+step grpequal { SELECT lower(y.w) AS l, count(*), dense_rank() OVER (ORDER BY lower(x.w)) AS r FROM sir_n x JOIN sir_n y ON lower(x.w) = lower(y.w) GROUP BY lower(x.w), lower(y.w) ORDER BY 3; }
 step grpsets { SELECT x.id % 3 AS k, x.id % 2 AS j, count(*), max(x.id % 3) OVER () AS m FROM sir_n x GROUP BY ROLLUP (x.id % 3, x.id % 2) ORDER BY 1, 2; }
 step grpcoll { SELECT lower(x.w COLLATE sir_ci) AS l, x.id % 2 AS k, count(*) FROM sir_n x WHERE x.w COLLATE sir_ci = 'a' GROUP BY x.w COLLATE sir_ci, x.id % 2 ORDER BY 2; }
 step grpcollwin { SELECT x.id % 2 AS k, count(*), max(lower(x.w COLLATE sir_ci)) OVER () AS m FROM sir_n x WHERE x.w COLLATE sir_ci = 'a' GROUP BY x.w COLLATE sir_ci, x.id % 2 ORDER BY 1; }
