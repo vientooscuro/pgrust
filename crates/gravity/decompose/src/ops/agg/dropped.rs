@@ -44,7 +44,7 @@ pub(super) fn dropped<'p>(b: &Builder<'p, '_>, tlist: &'p NodeList<'p>, qual: &'
     let mut cands: ArenaVec<Node<'p>> = ArenaVec::new_in(b.arena); // alloc: Cold
     for te in tlist.iter().filter_map(|n| n.as_target_entry()) {
         let e = te.expr;
-        if te.ressortgroupref == 0 || relabels(e).as_var().is_some() || cands.iter().any(|&c| types_nodes::equal(c, e)) {
+        if te.ressortgroupref == 0 || bare_equal(e) || cands.iter().any(|&c| types_nodes::equal(c, e)) {
             continue;
         }
         let mut reads = false;
@@ -89,6 +89,16 @@ pub(super) fn dropped<'p>(b: &Builder<'p, '_>, tlist: &'p NodeList<'p>, qual: &'
         }
     }
     out
+}
+
+/// `e` is an input column, or one under relabels its equality is the same through: a group by the column is one by `e`.
+/// Not a column under another collation (`x COLLATE ci`) or type (`v::bpchar`, a citext), whose equal values the
+/// column's own equality tells apart: that is an expression of it, one value per group where the column is not.
+fn bare_equal(e: Node<'_>) -> bool {
+    const TEXT: [u32; 2] = [25, 1043];
+    let (x, ty) = (relabels(e), nodes_core::expr_type(e));
+    let own = nodes_core::expr_type(x);
+    x.as_var().is_some() && nodes_core::expr_collation(e) == nodes_core::expr_collation(x) && (ty == own || (TEXT.contains(&ty) && TEXT.contains(&own)))
 }
 
 /// `dropped`'s walk: the free columns `n` reads outside the aggregates, each with the innermost of `cands` it sits in

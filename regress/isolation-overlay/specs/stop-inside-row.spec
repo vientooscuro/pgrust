@@ -1,7 +1,7 @@
 # A call that stops inside a row (a function's loop over a query, a full batch, an inner built at the first outer row) goes on with that
 # row: a LIMIT or DISTINCT ON over a join counts it once, when the joins after it are through with it. And a group whose key
 # is computed from a column a window's input passes up beside it stays one group, as does one whose
-# column the planner dropped as equal to a key or a constant, or whose window computes such an expression, and a RIGHT join that spills hands its
+# column the planner dropped as equal to a key or a constant, or whose window computes such an expression or groups under another collation or type, and a RIGHT join that spills hands its
 # rows on to two more joins.
 setup
 {
@@ -14,10 +14,11 @@ setup
   INSERT INTO sir_s SELECT rid, 't' FROM sir_r;
   INSERT INTO sir_v SELECT i, 1 + k % 5 FROM generate_series(1, 6) i, generate_series(1, 50 * i) k;
   CREATE UNIQUE INDEX sir_ri ON sir_r (cid, rid);
+  CREATE COLLATION sir_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
   CREATE TABLE sir_h (id int);
   CREATE TABLE sir_l (hid int, v int);
-  CREATE TABLE sir_n (id int PRIMARY KEY, a numeric, b numeric, t text, w text, r int);
-  INSERT INTO sir_n SELECT i, i % 4 + 0.5, i % 5 + 0.5, 't' || i, (ARRAY['A', 'a', 'B', 'b', 'a'])[1 + i % 5], 4 - i % 4 FROM generate_series(1, 20) i;
+  CREATE TABLE sir_n (id int PRIMARY KEY, a numeric, b numeric, t text, w text, r int, v varchar);
+  INSERT INTO sir_n SELECT i, i % 4 + 0.5, i % 5 + 0.5, 't' || i, (ARRAY['A', 'a', 'B', 'b', 'a'])[1 + i % 5], 4 - i % 4, repeat('v', 1 + i % 4 / 2) || repeat(' ', i % 3) FROM generate_series(1, 20) i;
   INSERT INTO sir_h VALUES (1), (2);
   INSERT INTO sir_l VALUES (1, 1), (1, 3), (1, 2), (2, 5), (2, 7), (2, NULL);
   CREATE TABLE sir_a AS SELECT i id, i % 5000 g, i % 100 a, i % 40 b FROM generate_series(1, 20000) i;
@@ -36,7 +37,7 @@ setup
 }
 setup { ANALYZE sir_c, sir_r, sir_s, sir_v, sir_h, sir_n, sir_l, sir_a, sir_p, sir_x, sir_y; }
 
-teardown { DROP TABLE sir_c, sir_r, sir_s, sir_v, sir_h, sir_n, sir_l, sir_a, sir_p, sir_x, sir_y; DROP FUNCTION sir_rows; }
+teardown { DROP TABLE sir_c, sir_r, sir_s, sir_v, sir_h, sir_n, sir_l, sir_a, sir_p, sir_x, sir_y; DROP FUNCTION sir_rows; DROP COLLATION sir_ci; }
 
 session s1
 setup { SET enable_mergejoin = off; SET enable_hashjoin = off; SET enable_material = off; SET enable_memoize = off; SET max_parallel_workers_per_gather = 0; }
@@ -63,6 +64,10 @@ step grpsum { SELECT x.id % 2 AS k, max(x.id % 4 + x.r) OVER (ORDER BY x.id % 2)
 step grphaving { SELECT x.id % 2 AS k, max(x.id % 2) OVER () AS m FROM sir_n x WHERE lower(x.w) = 'a' GROUP BY lower(x.w), x.id % 2 HAVING count(*) > length(lower(x.w)) ORDER BY 1; }
 step grpequal { SELECT lower(y.w) AS l, count(*), dense_rank() OVER (ORDER BY lower(x.w)) AS r FROM sir_n x JOIN sir_n y ON lower(x.w) = lower(y.w) GROUP BY lower(x.w), lower(y.w) ORDER BY 1; }
 step grpsets { SELECT x.id % 3 AS k, x.id % 2 AS j, count(*), max(x.id % 3) OVER () AS m FROM sir_n x GROUP BY ROLLUP (x.id % 3, x.id % 2) ORDER BY 1, 2; }
+step grpcoll { SELECT lower(x.w COLLATE sir_ci) AS l, x.id % 2 AS k, count(*) FROM sir_n x WHERE x.w COLLATE sir_ci = 'a' GROUP BY x.w COLLATE sir_ci, x.id % 2 ORDER BY 2; }
+step grpcollwin { SELECT x.id % 2 AS k, count(*), max(lower(x.w COLLATE sir_ci)) OVER () AS m FROM sir_n x WHERE x.w COLLATE sir_ci = 'a' GROUP BY x.w COLLATE sir_ci, x.id % 2 ORDER BY 1; }
+step grpbpchar { SELECT x.v::bpchar || '|' AS v, x.id % 2 AS k, count(*) FROM sir_n x WHERE x.v::bpchar = 'v' GROUP BY x.v::bpchar, x.id % 2 ORDER BY 2; }
+step grphash { SET enable_hashagg = on; SET enable_sort = off; }
 step grpmerge { SET enable_hashjoin = off; SET enable_nestloop = off; }
 
 session s3
@@ -71,5 +76,5 @@ step spill { SELECT count(*), sum(p.cost), sum(x.b), max(y.t) FROM sir_a r LEFT 
 
 permutation wait waitin
 permutation lim liminner diston toplim stream
-permutation grp grpone grpcnt grpwin grpsame grpconst grppk grpfix grpfix2 grpsum grphaving grpequal grpsets grpmerge grp grpcnt grpwin grpsame grpconst grpfix grpequal grpsets
+permutation grp grpone grpcnt grpwin grpsame grpconst grppk grpfix grpfix2 grpsum grphaving grpequal grpsets grpcoll grpcollwin grpbpchar grpmerge grp grpcnt grpwin grpsame grpconst grpfix grpequal grpsets grpcoll grpbpchar grphash grpcoll grpcollwin grpbpchar grpfix
 permutation spill
