@@ -59,14 +59,32 @@ pub(crate) fn full(b: &mut FunctionBuilder<'_>, env: &Env, c: &Carry, cur: gravi
     env.full(b, c, cur)
 }
 
+/// The offset words of the expanding steps after the one being lowered (`Env::step`): one set at a stop says that step
+/// stopped inside the row handed on, which the resume re-enters for it (D688).
+pub(crate) fn later<'e>(env: &Env<'e, '_>) -> mcx::PgVec<'e, i32> {
+    env.expands.iter().filter(|e| env.step.is_some_and(|j| e.0 > j)).map(|e| e.1).collect_in(env.mcx)
+}
+
+/// `past` (a stop's cursor is past the row) with none of the `later` words set. An expanding step's row has one cursor for
+/// both (`next` is `at`: more rows may follow at it), so the cursor alone does not say that the row is through.
+pub(crate) fn past_all(b: &mut FunctionBuilder<'_>, env: &Env, past: gravity_ir::Value, later: &[i32]) -> gravity_ir::Value {
+    later.iter().fold(past, |past, &o| {
+        let w = env.load_word(b, o);
+        let clear = b.icmp(IntCond::Eq, w, env.zero);
+        b.int_bin(IntBinOp::And, past, clear)
+    })
+}
+
 /// `next` for a row a step lets through, `count` storing the step's state for the row (a LIMIT's count) once the row is
 /// through. A stop inside `next` leaves through `l_seen` (`env.x.l_stop_in` while `next` lowers): a cursor past the row
 /// (`row.next`: the row stored, the sink's stop) stores it there, since `next` does not return; a cursor at the row
 /// (`row.at`: an expanding step's stop, H32) stores nothing, as the resume re-enters the row and stores it when the row is
-/// through. A cursor that is neither leaves with UNSUPPORTED_SHAPE, never a miscount (D357).
+/// through. A cursor that is neither leaves with UNSUPPORTED_SHAPE, never a miscount (D357). Nor does a stop
+/// inside a later expanding step (`past_all`), whatever its cursor.
 pub(crate) fn through<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>, count: &dyn Fn(&mut FunctionBuilder<'_>)) -> Carry<'e> {
     let l_seen = b.create_block(&[Type::I64, Type::I64, Type::I64]);
     b.mark_cold(l_seen);
+    let later = later(env);
     let stop_in = core::mem::replace(&mut env.x.l_stop_in, l_seen);
     let c = next(b, env, row);
     env.x.l_stop_in = stop_in;
@@ -82,6 +100,7 @@ pub(crate) fn through<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, ro
     let uns = b.iconst(Type::I64, unsupported(UNSUPPORTED_SHAPE));
     b.br(env.x.l_exit, &[uns]);
     b.switch_to(l_known);
+    let past = past_all(b, env, past, &later);
     b.cond_br(past, (l_count, &[]), (l_on, &[]));
     b.switch_to(l_count);
     count(b);

@@ -297,6 +297,7 @@ impl Stream<'_, '_> {
         let grow = crate::table::emit_group::record_row(&self.rec, &self.keys, self.node, self.ncols, b, env, rec, (carry, past, at));
         let l_seen = b.create_block(&[Type::I64, Type::I64, Type::I64]);
         b.mark_cold(l_seen);
+        let later = crate::frame::carry::later(env);
         let stop_in = core::mem::replace(&mut env.x.l_stop_in, l_seen);
         let c = next(b, env, &grow);
         (env.x.l_stop_in, env.aggs) = (stop_in, aggs);
@@ -312,6 +313,8 @@ impl Stream<'_, '_> {
         let uns = b.iconst(Type::I64, unsupported(UNSUPPORTED_SHAPE));
         b.br(env.x.l_exit, &[uns]);
         b.switch_to(l_known);
+        // a later expanding step stopped inside the group's row: the group stays open and is handed on again for it
+        let is_past = crate::frame::carry::past_all(b, env, is_past, &later);
         b.cond_br(is_past, (l_mark, &[]), (l_on, &[]));
         b.switch_to(l_mark);
         b.store(st, self.open, env.zero);

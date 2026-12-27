@@ -11,7 +11,6 @@
 //! rule: a word image only when it is the type's equality (floats' canonical -0 = +0, one NaN), text / numeric / fixed /
 //! hosted / code by their arm (an arm not built refuses by its name), a nondeterministic collation by key.coll's sort-key
 //! Fp128 (face/keyimg.rs). A parallel or union pipeline refuses by Shape (serial only). Owner M3-GROUPED. Budget 160 lines.
-use gravity_abi::status::{unsupported, UNSUPPORTED_SHAPE};
 use gravity_decompose::catalog::typefacts::{self, KeyColl, TypeFacts};
 use gravity_decompose::Op;
 use gravity_ir::builder::FunctionBuilder;
@@ -281,7 +280,7 @@ impl<'g> StepMech for FirstOfRun<'g> {
             }
             b.store(st, self.seen, one);
         };
-        let c2 = through(b, env, row, next, &store, self.mcx);
+        let c2 = crate::frame::carry::through(b, env, row, next, &store);
         store(b);
         b.br(l_cont, &c2.params());
         b.switch_to(l_cont);
@@ -303,35 +302,4 @@ fn copy_key(b: &mut FunctionBuilder<'_>, st: Value, off: i32, n: u16, datum: Opt
     }
     b.br(l_on, &[]);
     b.switch_to(l_on);
-}
-
-/// frame.carry's `through` (D357), for a step outside M1: `next` for a passed row, `store` once the row is through. A
-/// stop inside `next` past the row stores; one at the row stores nothing (the resume re-enters it); any other cursor
-/// leaves with UNSUPPORTED_SHAPE, never a lost or doubled row.
-fn through<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, next: Next<'_, 'e>, store: &dyn Fn(&mut FunctionBuilder<'_>), mcx: Mcx<'_>) -> Carry<'e> {
-    let l_seen = b.create_block(&[Type::I64, Type::I64, Type::I64]);
-    b.mark_cold(l_seen);
-    let stop_in = core::mem::replace(&mut env.x.l_stop_in, l_seen);
-    let c = next(b, env, row);
-    env.x.l_stop_in = stop_in;
-    let here = b.current();
-    b.switch_to(l_seen);
-    let p = mcx::to_vec_in(&b.block_params(l_seen)[..], mcx);
-    let past = b.icmp(IntCond::Eq, p[1], row.next);
-    let at = b.icmp(IntCond::Eq, p[1], row.at);
-    let known = b.int_bin(IntBinOp::Or, past, at);
-    let (l_known, l_bad, l_store, l_on) = (b.create_block(&[]), b.create_block(&[]), b.create_block(&[]), b.create_block(&[]));
-    b.cond_br(known, (l_known, &[]), (l_bad, &[]));
-    b.switch_to(l_bad);
-    let uns = b.iconst(Type::I64, unsupported(UNSUPPORTED_SHAPE));
-    b.br(env.x.l_exit, &[uns]);
-    b.switch_to(l_known);
-    b.cond_br(past, (l_store, &[]), (l_on, &[]));
-    b.switch_to(l_store);
-    store(b);
-    b.br(l_on, &[]);
-    b.switch_to(l_on);
-    b.br(stop_in, &p[..]);
-    b.switch_to(here);
-    c
 }
