@@ -83,6 +83,8 @@ mod t_epq_copy_refused;
 mod t_expr_r336_anti_junk;
 #[path = "../../lowerv4/tests/group_d2855_absorb_keeps_rewind.rs"]
 mod t_group_d2855_absorb_keeps_rewind;
+#[path = "../../lowerv4/tests/hashjoin_chain_spill.rs"]
+mod t_hashjoin_chain_spill;
 #[path = "../../lowerv4/tests/hashjoin_d1486_joinarms.rs"]
 mod t_hashjoin_d1486_joinarms;
 #[path = "../../lowerv4/tests/hashjoin_d3168_memo_program.rs"]
