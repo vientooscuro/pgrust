@@ -413,6 +413,9 @@ pub(super) fn map<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, s0: &Sets<'_, 'p>
         sh.key(b, &child, at.key[j], coll, k, id)?;
         sh.eq_op(b, op);
     }
+    let mut keyed: ArenaVec<i16> = ArenaVec::new_in(b.arena); // alloc: Cold
+    keyed.extend(sh.keys.iter().map(|key| key.resno));
+    let tlist = unread_first(b, &a.plan, &keyed, tlist, k, id)?;
     sh.duplicate_keys(b, &child, &[tlist, qual], query_grouping(tlist), &[], k, id)?;
     let refs = collect(b.arena, &[tlist, qual], k, id)?;
     let mut distinct_key = NONE;

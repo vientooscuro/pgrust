@@ -422,6 +422,7 @@ fn map_agg<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, user_eq: bool) -> Result
     // row), or its calls make the grouped distinct form (`pair_distinct`). Any other such node is the plain fold's,
     // which keeps the expressions' columns from its first row (D345)
     let alone = keyed.is_empty() && a.aggstrategy == AGG_SORTED && (unsorted.is_some() || collect(b.arena, &[tlist, qual], k, id).is_ok_and(|r| pair_distinct(b, &child, &r, k, id)));
+    let tlist = unread_first(b, &a.plan, &keyed, tlist, k, id)?;
     let lost = dropped::dropped(b, tlist, qual, &keyed, fd, alone);
     let above = dropped::window_dropped(b, &a.plan, tlist, &keyed, fd);
     let mut covered: ArenaVec<i16> = ArenaVec::new_in(b.arena); // alloc: Cold
@@ -749,17 +750,20 @@ fn map_set<'p>(b: &mut Builder<'p, '_>, plan: &'p Plan<'p>, k: Kind, form: Group
     let fd = k == Kind::Group && query_grouping(&plan.targetlist);
     let mut keyed: ArenaVec<i16> = ArenaVec::new_in(b.arena); // alloc: Cold
     keyed.extend(sh.keys.iter().map(|key| key.resno));
-    let lost = dropped::dropped(b, &plan.targetlist, &plan.qual, &keyed, fd, false);
-    sh.duplicate_keys(b, &child, &[&plan.targetlist, &plan.qual], fd, &lost.covered, k, id)?;
+    let tlist = if k == Kind::Group { unread_first(b, plan, &keyed, &plan.targetlist, k, id)? } else { &plan.targetlist };
+    let lost = dropped::dropped(b, tlist, &plan.qual, &keyed, fd, false);
+    sh.duplicate_keys(b, &child, &[tlist, &plan.qual], fd, &lost.covered, k, id)?;
     if k == Kind::Group {
         // EXPR-ODDS B (main 09-28): a Group's column outside its keys that the keys determine by its relation's primary
         // key (a GROUP BY column remove_useless_groupby_columns dropped as the key's): a trivial SubqueryScan's removal
         // relabels the Group's target list with the scan's ressortgroupref 0 (setrefs.c clean_up_removed_plan_level), so
         // `fd` above is off; PostgreSQL's check_functional_grouping admits the primary key alone
-        sh.pk_keys(b, &child, &[&plan.targetlist, &plan.qual], (cols, eqops, colls), k, id)?;
+        sh.pk_keys(b, &child, &[tlist, &plan.qual], (cols, eqops, colls), k, id)?;
     }
-    let (tlist, qual) = dropped::rekey(b, &mut child, &mut sh, &lost, &plan.targetlist, &plan.qual, None, k, id)?;
-    let distinct_on = form == GroupForm::Unique && pinned_vars(b.arena, &[&plan.targetlist, &plan.qual], true).iter().any(|&(c, _)| !sh.keys.iter().any(|key| key.resno == c));
+    let (tlist, qual) = dropped::rekey(b, &mut child, &mut sh, &lost, tlist, &plan.qual, None, k, id)?;
+    // a Group too shows its run's first row in a column no key determines (its kept Sort's order)
+    let first = form == GroupForm::Unique || (k == Kind::Group && absorbed.is_none());
+    let distinct_on = first && pinned_vars(b.arena, &[tlist, qual], true).iter().any(|&(c, _)| !sh.keys.iter().any(|key| key.resno == c));
     if distinct_on || stops || family {
         // V4R-147 DISTINCT ON: an output column outside the keys is the run's first row's, so the run's rows stream
         // through a first-of-run op over the ordered input (no record, no breaker); under the stop road's LIMIT an input
@@ -1280,6 +1284,16 @@ fn unread_cols<'p>(b: &Builder<'p, '_>, plan: &'p Plan<'p>, keyed: &[i16], tlist
         out.lappend(mcx, entry).map_err(oom)?;
     }
     Ok(Node::mk_list(mcx, out).map_err(oom)?.as_list().expect("a list node"))
+}
+
+/// `unread_cols` ahead of the keys (`duplicate_keys`, `dropped`): a column whose value never shows needs no key, and the
+/// keys may not determine it (#217: `GROUP BY v % 2` under a window over `v % 2`, whose flattened input passes `v` up
+/// beside the key; keyed, it split each group by its values). Without a node allocator the lists stay as they are.
+fn unread_first<'p>(b: &Builder<'p, '_>, plan: &'p Plan<'p>, keyed: &[i16], tlist: &'p NodeList<'p>, k: Kind, id: i32) -> Result<&'p NodeList<'p>, Refusal> {
+    if b.alloc.is_none() || keyed.is_empty() {
+        return Ok(tlist);
+    }
+    unread_cols(b, plan, keyed, tlist, k, id)
 }
 
 /// NEW-numeric-1: whether an error the calls of Agg `a` raise reaches the statement before any of its rows left, so the
