@@ -846,34 +846,6 @@ fn target_sgref_in_group_clause(run: &PlannerRun<'_>, sgref: u32) -> PgResult<bo
             }))))
 }
 
-/// D4169: whether the group input target (`make_group_input_target` over `final_target`) holds every one of `vars`:
-/// a group column equal to it, or a column the rest of the target list or HAVING reads. Under `hashed_distinct_regroups`
-/// a GROUP BY item is a group column of that target, so its own columns are there only where something else reads them;
-/// `make_window_input_target` keeps such an item whole where they are not (flattened, a node above the group would read
-/// a column the group's input does not carry: setrefs' "variable not found in subplan target list").
-pub(crate) fn group_input_holds<'mcx>(
-    run: &PlannerRun<'mcx>,
-    final_target: types_pathnodes::PtId,
-    vars: &[types_nodes::Node<'mcx>],
-) -> PgResult<bool> {
-    let mut have: mcx::PgVec<'mcx, types_nodes::Node<'mcx>> = mcx::PgVec::new_in(run.mcx);
-    let n = run.root.pathtarget(final_target).exprs.len();
-    for i in 0..n {
-        let ft = run.root.pathtarget(final_target);
-        let expr = *run.root.expr_node(ft.exprs[i]);
-        let sgref = ft.sortgrouprefs.get(i).copied().unwrap_or(0);
-        if target_sgref_in_group_clause(run, sgref)? {
-            have.push(expr);
-        } else {
-            pull_agg_input_vars(expr, &mut have);
-        }
-    }
-    if let Some(having) = run.parse().havingQual {
-        pull_agg_input_vars(having, &mut have);
-    }
-    Ok(vars.iter().all(|&v| have.iter().any(|&h| types_nodes::equal(h, v))))
-}
-
 // make_group_input_target (planner.c).
 fn make_group_input_target<'mcx>(
     run: &mut PlannerRun<'mcx>,

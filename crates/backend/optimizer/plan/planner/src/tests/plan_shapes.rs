@@ -1047,7 +1047,7 @@ fn group_by_key_order_by_key_limit_plans_hashed_grouping_under_sort() {
 // EquivalenceClass makes the GROUP BY item redundant, so the hashed DISTINCT form regroups by the item itself
 // (hashed_distinct_regroups), a group column of its input. The window input target flattened the item to `pk`, a
 // column that input does not carry, and setrefs raised "variable not found in subplan target list". It keeps the item
-// whole there; where another entry reads `pk` (max(pk)) the item flattens as before.
+// whole, also where another entry reads `pk` (max(pk)): a dropped item is one value per group, its columns are not.
 fn window_over_regroup<'m>(mcx: Mcx<'m>, max_pk: bool) -> Query<'m> {
     use types_nodes::parsenodes::WindowClause;
     use types_nodes::primnodes::WindowFunc;
@@ -1113,7 +1113,7 @@ fn d4169_window_keeps_a_regrouped_item_its_group_input_lacks() {
 }
 
 #[test]
-fn d4169_window_flattens_a_regrouped_item_whose_columns_the_input_holds() {
+fn d4169_window_keeps_a_regrouped_item_whose_columns_the_input_holds() {
     let _guc = GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _columnar = ColumnarPosture::hold();
     let cx = setup();
@@ -1122,7 +1122,7 @@ fn d4169_window_flattens_a_regrouped_item_whose_columns_the_input_holds() {
     assert_eq!(plan.node_tag(), NodeTag::T_WindowAgg, "a WindowAgg over the group");
     let agg = plan.as_plan().unwrap().lefttree.unwrap();
     let a = agg.as_agg().expect("the group under the WindowAgg");
-    let first = a.plan.targetlist.nth(0).as_target_entry().unwrap().expr.as_var().expect("a column of the input");
+    let first = a.plan.targetlist.nth(0).as_target_entry().unwrap().expr.as_var().expect("the item, read from the input");
     let e = scan_expr_of(agg, first.varattno);
-    assert_eq!(e.as_var().map(|v| v.varattno), Some(1), "flattened to pk, as before: max(pk) brings it into the input");
+    assert_eq!(e.node_tag(), NodeTag::T_OpExpr, "the item whole, though max(pk) brings pk into the input too");
 }

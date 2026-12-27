@@ -234,53 +234,51 @@ pub(crate) fn make_window_input_target<'mcx>(
         sgrefs.push(gc.as_sort_group_clause().expect("SortGroupClause").tleSortGroupRef);
     }
 
-    // D4169: the hashed DISTINCT form that regroups by the query's own GROUP BY items (grouping.rs
-    // hashed_distinct_regroups: every item EquivalenceClass-redundant) carries each item as a group column of its input,
-    // not the item's columns; an item flattened here to a column that input lacks is kept whole instead (the group hands
-    // it on, the node above reads it). Every other item flattens as PostgreSQL's does.
-    let regroups = crate::grouping::hashed_distinct_regroups(run)?;
-    let group_items: PgVec<'_, u32> = {
-        let mut v = PgVec::new_in(mcx);
-        if regroups {
-            for n in run.parse().groupClause.iter() {
-                v.push(n.as_sort_group_clause().expect("groupClause cell").tleSortGroupRef);
-            }
-        }
-        v
+    // D4169 (a hashed DISTINCT that regroups by the query's own GROUP BY items) needs its dropped items whole too: its input
+    // carries each as a group column, not the item's columns.
+    let whole = |expr: Node<'mcx>, at: usize, sgref: u32| {
+        Node::mk(
+            mcx,
+            types_nodes::primnodes::TargetEntry {
+                expr,
+                resno: (at + 1) as i16,
+                resname: None,
+                ressortgroupref: sgref,
+                resorigtbl: 0,
+                resorigcol: 0,
+                resjunk: false,
+            },
+        )
     };
-
     let mut tlist = NodeList::nil();
     let mut kept_exprs: PgVec<'_, Node<'mcx>> = PgVec::new_in(mcx);
     let mut vars: PgVec<'_, Node<'mcx>> = PgVec::new_in(mcx);
+    let mut dropped: PgVec<'_, (Node<'mcx>, u32)> = PgVec::new_in(mcx);
     let n = run.root.pathtarget(final_target).exprs.len();
     for i in 0..n {
         let ft = run.root.pathtarget(final_target);
         let expr = *run.root.expr_node(ft.exprs[i]);
         let sgref = ft.sortgrouprefs.get(i).copied().unwrap_or(0);
-        let mut keep = sgref != 0 && sgrefs.contains(&sgref);
-        if !keep && sgref != 0 && group_items.contains(&sgref) {
-            let mut cols: PgVec<'_, Node<'mcx>> = PgVec::new_in(mcx);
-            pull_window_input_vars(expr, &mut cols);
-            keep = !crate::grouping::group_input_holds(run, final_target, &cols)?;
+        let keep = sgref != 0 && sgrefs.contains(&sgref);
+        // A GROUP BY expression dropped from the keys as redundant (it equals a constant or an earlier key) stays whole:
+        // the group computes its one value. PostgreSQL flattens it to its columns, which are not one value per group, and
+        // computes it again over the first row's; the executor carries no such row. It goes after the keys: a window's Sort
+        // takes the first column of its key's EquivalenceClass, which is to be the window's own.
+        let grouped = |r: u32| run.parse().groupClause.iter().any(|n| n.as_sort_group_clause().is_some_and(|c| c.tleSortGroupRef == r));
+        if !keep && sgref != 0 && expr.as_var().is_none() && grouped(sgref) {
+            dropped.push((expr, sgref));
+            continue;
         }
         if keep {
-            let tle = Node::mk(
-                mcx,
-                types_nodes::primnodes::TargetEntry {
-                    expr,
-                    resno: (tlist.len() + 1) as i16,
-                    resname: None,
-                    ressortgroupref: sgref,
-                    resorigtbl: 0,
-                    resorigcol: 0,
-                    resjunk: false,
-                },
-            )?;
-            tlist.lappend(mcx, tle)?;
+            tlist.lappend(mcx, whole(expr, tlist.len(), sgref)?)?;
             kept_exprs.push(expr);
         } else {
             pull_window_input_vars(expr, &mut vars);
         }
+    }
+    for &(expr, sgref) in dropped.iter() {
+        tlist.lappend(mcx, whole(expr, tlist.len(), sgref)?)?;
+        kept_exprs.push(expr);
     }
 
     // add_new_columns_to_pathtarget: dedupe by equal().
