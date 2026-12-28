@@ -1,0 +1,32 @@
+Parsed test spec with 1 sessions
+
+starting permutation: lim raise rec grp
+step lim: WITH r AS MATERIALIZED (SELECT id i, id l FROM lbd_t WHERE id < 31 LIMIT 30) SELECT count(*), count(c.l) FROM (SELECT b.i, a.id FROM r b LEFT JOIN lbd_u a ON b.i = a.g OFFSET 0) b LEFT JOIN r c ON b.i = c.i;
+count|count
+-----+-----
+  261|  261
+(1 row)
+
+step raise: WITH r AS MATERIALIZED (SELECT id i, 1 / id l FROM lbd_t WHERE id < 31) SELECT count(*), count(c.l), sum(c.i) FROM (SELECT b.i, a.id FROM r b LEFT JOIN lbd_u a ON b.i = a.g OFFSET 0) b LEFT JOIN r c ON b.i = c.i;
+count|count| sum
+-----+-----+----
+  261|  261|1617
+(1 row)
+
+step rec: WITH RECURSIVE r(i, l) AS (SELECT 1, 0 UNION ALL SELECT i + 1, 0 FROM r WHERE i < 30) SELECT count(*), count(c.l) FROM r b LEFT JOIN lbd_u a ON b.i = a.g LEFT JOIN r c ON b.i = c.i AND a.id IS NOT NULL;
+count|count
+-----+-----
+  261|  240
+(1 row)
+
+step grp: WITH r AS MATERIALIZED (SELECT id i, 1 / id l FROM lbd_t WHERE id < 31) SELECT b.i, count(*), count(c.l) FROM (SELECT b.i, a.id FROM r b LEFT JOIN lbd_u a ON b.i = a.g OFFSET 0) b LEFT JOIN r c ON b.i = c.i GROUP BY 1 HAVING b.i % 5 = 0 ORDER BY 1;
+ i|count|count
+--+-----+-----
+ 5|   27|   27
+10|    1|    1
+15|    1|    1
+20|    1|    1
+25|    1|    1
+30|    1|    1
+(6 rows)
+

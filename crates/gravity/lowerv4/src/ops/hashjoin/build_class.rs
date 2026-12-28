@@ -501,6 +501,7 @@ fn lazy_group_with<'g>(px: &crate::frame::px::Px<'g, '_>, b: usize, q: usize, re
         && group.last() == Some(&b)
         && group.iter().all(|&x| !px.pass_after.contains(&x))
         && only(b, readers)
+        && !tail_reads(gx, b, q)
         && group[..group.len() - 1].iter().all(|&x| only(x, &all) || inner && only(x, &mcx::concat_in(&[&all[..], readers], gx.mcx)[..]))
         && !px.lazy.iter().any(|&(x, _)| group.contains(&x) || x == q)
         && (group[0] + 1..q).filter(|&c| !all.contains(&c) && !before.contains(&c) && !later.contains(&c)).all(|x| {
@@ -522,6 +523,19 @@ fn lazy_group_with<'g>(px: &crate::frame::px::Px<'g, '_>, b: usize, q: usize, re
         px.lazy_raises.borrow_mut().extend(raised.into_iter().map(|x| (b, q, x))); // alloc: Program
     }
     ok.then_some(group)
+}
+
+/// `q` is a drain that no spool feeds, or its probe pipeline, and the drain's ops past the join read build `b`: both
+/// pipelines run those ops, each in its own call, so a build that waits for one's first row is not there for the other's.
+fn tail_reads(gx: &Gx<'_, '_>, b: usize, q: usize) -> bool {
+    let ps = gx.pipelines();
+    (0..ps.len()).any(|d| {
+        let m = ps[d].ops.iter().find_map(|op| if let Op::Join(JoinDesc::Drain { matches, .. }) = op { Some(*matches) } else { None });
+        let probe = m.and_then(|m| gx.life_of(d, m)).map(|l| l.0 as usize);
+        probe.is_some_and(|k| d == q || k == q)
+            && ps[d].desc.consumes.iter().any(|&s| gx.life_of(d, s).is_some_and(|l| l.0 as usize == b))
+            && crate::ops::hashjoin::drain::lower::spooled_probe(gx, d).is_none()
+    })
 }
 
 /// D3745 (pganalyze's relation stats: a LEFT join's build over a CTE that calls pg_lock_status(), with correlated

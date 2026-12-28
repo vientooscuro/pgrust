@@ -525,3 +525,4 @@ test: gate-probe-set
 test: lazy-set-inner-run
 test: rerun-empty-build
 test: setop-empty-left
+test: lazy-build-drain

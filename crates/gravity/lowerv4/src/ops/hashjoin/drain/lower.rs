@@ -60,7 +60,7 @@ fn source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
 }
 
 /// Drain pipeline `d`'s probe and Drain op when that probe's drain is spooled (`Gx::spooled_drain`).
-fn spooled_probe(gx: &Gx<'_, '_>, d: usize) -> Option<(usize, usize)> {
+pub(crate) fn spooled_probe(gx: &Gx<'_, '_>, d: usize) -> Option<(usize, usize)> {
     let (jd, m) = gx.pipelines()[d].ops.iter().enumerate().find_map(|(j, o)| match o {
         Op::Join(JoinDesc::Drain { matches, .. }) => Some((j, *matches)),
         _ => None,
