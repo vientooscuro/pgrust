@@ -338,3 +338,61 @@ k|g|  v
 3|3|130
 (3 rows)
 
+
+starting permutation: b1 v1 end c1 see
+step b1: BEGIN;
+step v1: UPDATE rst_t SET v = v + 100 WHERE k <= 4;
+step end: WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r), c AS MATERIALIZED (SELECT n FROM r WHERE n < 4) UPDATE rst_t t SET v = 9 FROM (SELECT n FROM c LIMIT 3) x WHERE t.k = x.n RETURNING t.k, t.v; <waiting ...>
+step c1: COMMIT;
+step end: <... completed>
+k|v
+-+-
+1|9
+2|9
+3|9
+(3 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g|  v
+-+-+---
+1|1|  9
+2|2|  9
+3|3|  9
+4|0|140
+5|1| 50
+6|2| 60
+7|3| 70
+8|0| 80
+(8 rows)
+
+
+starting permutation: b1 g1 nst c1 see
+step b1: BEGIN;
+step g1: UPDATE rst_t SET g = g + 1 WHERE k <= 4;
+step nst: UPDATE rst_t t SET v = (SELECT sum(a.w) FROM rst_u u JOIN rst_s a ON a.k <= u.g WHERE u.g <= t.g) FROM rst_s x WHERE x.k = t.k RETURNING t.k, t.v; <waiting ...>
+step c1: COMMIT;
+step nst: <... completed>
+k|  v
+-+---
+1| 44
+2|110
+3|220
+4| 11
+6| 44
+7|110
+8|   
+(7 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g|  v
+-+-+---
+1|2| 44
+2|3|110
+3|4|220
+4|1| 11
+5|1| 50
+6|2| 44
+7|3|110
+8|0|   
+(8 rows)
+
