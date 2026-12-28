@@ -1,0 +1,26 @@
+Parsed test spec with 1 sessions
+
+starting permutation: raise text all
+step raise: SELECT id FROM lsi_s WHERE id IN (SELECT (SELECT 10 / c.g FROM lsi_s e ORDER BY e.id LIMIT 1) / c.id FROM lsi_c c) ORDER BY 1;
+id
+--
+ 1
+ 2
+(2 rows)
+
+step text: SELECT id FROM lsi_s WHERE id IN (SELECT length((SELECT left(c.t, 2) FROM lsi_s e ORDER BY e.id LIMIT 1)) / c.id FROM lsi_c c) ORDER BY 1;
+id
+--
+ 1
+ 2
+(2 rows)
+
+step all: SELECT id FROM lsi_s WHERE 1 IN (SELECT 1 FROM lsi_c c WHERE c.id / c.id = ALL (SELECT (SELECT length(d.t) FROM lsi_s e ORDER BY e.id LIMIT 1) - 2 FROM lsi_c d)) ORDER BY 1;
+id
+--
+ 1
+ 2
+ 3
+ 4
+(4 rows)
+

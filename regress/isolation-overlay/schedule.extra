@@ -522,3 +522,4 @@ test: gsets-one-arm
 test: gate-outer-row
 test: json-table-collation
 test: gate-probe-set
+test: lazy-set-inner-run

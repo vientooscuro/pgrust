@@ -48,8 +48,10 @@ impl Lazy {
             return Err(bad("a LAZY nest.subplan's build pipeline is not the program's"));
         }
         let build = || {
-            let members = program.members(pipeline).members;
+            let mut members = program.members(pipeline).members;
             crate::ops::subplan::initplan::init::exclusive_slots(program, &members, "nest.subplan (LAZY)")?;
+            // a rerun set's member runs at its owner's row, whose parameters it reads: not with the build
+            crate::rerun::retain_direct(program, pipeline, &mut members);
             Ok(members.into()) // alloc: Program
         };
         let members = match memo {
