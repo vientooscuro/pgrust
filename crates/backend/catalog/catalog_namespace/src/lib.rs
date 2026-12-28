@@ -51,6 +51,7 @@ pub use path::{
     active_path_generation, active_search_path, assign_search_path, check_search_path, fetch_search_path,
     fetch_search_path_array, CopySearchPathMatcher, GetSearchPathMatcher, InitializeSearchPath,
     SearchPathMatcher, ActiveSearchPathGeneration, SearchPathMatchesCurrentEnvironment,
+    StandingSearchPathGeneration,
 };
 pub use visibility::{
     CollationIsVisible, CollationIsVisibleExt, ConversionIsVisible, ConversionIsVisibleExt,

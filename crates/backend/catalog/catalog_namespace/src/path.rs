@@ -359,6 +359,14 @@ pub(crate) fn recomputeNamespacePath() -> PgResult<()> {
     Ok(())
 }
 
+/// `ActiveSearchPathGeneration` where the path stands resolved for the current user and no reader records it: no catalog
+/// is read. `None`: ask that.
+#[inline]
+pub fn StandingSearchPathGeneration() -> Option<u64> {
+    let stands = BASE_SEARCH_PATH_VALID.with(Cell::get) && NAMESPACE_USER.with(Cell::get) == miscinit_seams::get_user_id::call();
+    (stands && !gravity_deps::armed()).then(|| ACTIVE_PATH_GENERATION.with(Cell::get))
+}
+
 /// D4010: the resolved path's fingerprint, its namespace OIDs in order (a few words: hashed at each ask, so no cache can
 /// outlive a session swap of the path).
 fn path_fingerprint() -> u64 {

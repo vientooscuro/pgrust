@@ -39,6 +39,7 @@ use types_portal::params::{ParamExternData, PARAM_FLAG_CONST};
 use crate::ast::*;
 use crate::errcodes::EXCEPTION_LABEL_MAP;
 
+mod quick;
 pub(crate) mod warm;
 
 // CHECK_FOR_INTERRUPTS() (miscadmin.h), the heapam pattern: cold seam call
@@ -65,6 +66,7 @@ pub const RC_CONTINUE: i32 = 3;
 
 const BOOLOID: Oid = 16;
 const INT8OID: Oid = 20;
+const INT4OID: Oid = 23;
 const TEXTOID: Oid = 25;
 const UNKNOWNOID: Oid = 705;
 const RECORDOID: Oid = 2249;
@@ -851,6 +853,8 @@ struct SimpleExpr {
     // The expression is one Param of a record datum (dno, planned type):
     // a record assignment from it copies the record's fields directly.
     bare_rec: Option<(Dno, Oid)>,
+    // The same value read without the program, for an expression simple enough.
+    quick: Option<Box<quick::Quick>>,
     // Datum references compile to ParamCallback steps (C EEOP_PARAM_CALLBACK
     // via plpgsql_param_compile, pl_exec.c:6465-6488) that fetch through
     // simple_param_eval from the estate armed for each evaluation
@@ -3420,6 +3424,7 @@ impl<'a> Estate<'a> {
                 ro_params,
                 adopt_call,
                 bare_rec,
+                quick: quick::Quick::of(self.func, plan_expr.0, plan_expr.1),
                 ctx,
             })))
         })();
@@ -3580,6 +3585,16 @@ impl<'a> Estate<'a> {
         Ok(rc)
     }
 
+    // exec_eval_boolean and its cleanup, where a NULL condition is a false one.
+    fn exec_eval_cond(&mut self, expr: &PlExpr) -> PgResult<bool> {
+        if let Some((v, isnull, BOOLOID, _)) = self.eval_quick(expr)? {
+            return Ok(!isnull && v.as_bool());
+        }
+        let (value, isnull) = self.exec_eval_boolean(expr)?;
+        self.exec_eval_cleanup();
+        Ok(!isnull && value)
+    }
+
     fn exec_eval_boolean(&mut self, expr: &PlExpr) -> PgResult<(bool, bool)> {
         let (v, mut isnull, t, m) = self.exec_eval_expr(expr)?;
         let v = self.exec_cast_value(v, &mut isnull, t, m, BOOLOID, -1)?;
@@ -3602,6 +3617,9 @@ impl<'a> Estate<'a> {
     ) -> PgResult<Datum> {
         if valtype == reqtype && (valtypmod == reqtypmod || reqtypmod == -1) {
             return Ok(value);
+        }
+        if (valtype, reqtype) == (INT4OID, INT8OID) {
+            return Ok(if *isnull { value } else { Datum::from_i64(i64::from(value.as_i32())) });
         }
         self.do_cast_value(value, isnull, valtype, valtypmod, reqtype, reqtypmod)
     }
@@ -4026,15 +4044,11 @@ impl<'a> Estate<'a> {
                 Ok(RC_OK)
             }
             PlStmt::If { cond, then_body, elsifs, else_body, .. } => {
-                let (value, isnull) = self.exec_eval_boolean(cond)?;
-                self.exec_eval_cleanup();
-                if !isnull && value {
+                if self.exec_eval_cond(cond)? {
                     return self.exec_stmts(then_body);
                 }
                 for (c, body) in elsifs {
-                    let (value, isnull) = self.exec_eval_boolean(c)?;
-                    self.exec_eval_cleanup();
-                    if !isnull && value {
+                    if self.exec_eval_cond(c)? {
                         return self.exec_stmts(body);
                     }
                 }
@@ -4050,9 +4064,7 @@ impl<'a> Estate<'a> {
                 }
             },
             PlStmt::While { label, cond, body, .. } => loop {
-                let (value, isnull) = self.exec_eval_boolean(cond)?;
-                self.exec_eval_cleanup();
-                if isnull || !value {
+                if !self.exec_eval_cond(cond)? {
                     return Ok(RC_OK);
                 }
                 let rc = self.exec_stmts(body)?;
@@ -4068,9 +4080,7 @@ impl<'a> Estate<'a> {
             }
             PlStmt::ExitContinue { is_exit, label, cond, .. } => {
                 if let Some(c) = cond {
-                    let (value, isnull) = self.exec_eval_boolean(c)?;
-                    self.exec_eval_cleanup();
-                    if isnull || !value {
+                    if !self.exec_eval_cond(c)? {
                         return Ok(RC_OK);
                     }
                 }
@@ -4234,9 +4244,7 @@ impl<'a> Estate<'a> {
         }
 
         for (expr, stmts) in whens {
-            let (value, isnull) = self.exec_eval_boolean(expr)?;
-            self.exec_eval_cleanup();
-            if !isnull && value {
+            if self.exec_eval_cond(expr)? {
                 if have_t {
                     self.set_var(t_varno, Datum::null(), true, false);
                 }
@@ -4649,6 +4657,32 @@ impl<'a> Estate<'a> {
     }
 
     fn exec_assign_expr(&mut self, target: Dno, expr: &PlExpr) -> PgResult<()> {
+        if let Some((value, isnull, valtype, valtypmod)) = self.eval_quick(expr)? {
+            if !self.assign_same_type(target, value, isnull, valtype, valtypmod)? {
+                self.exec_assign_value(target, value, isnull, valtype, valtypmod)?;
+                self.exec_eval_cleanup();
+            }
+            return Ok(());
+        }
+        self.exec_assign_general(target, expr)
+    }
+
+    // exec_assign_value for a scalar variable of the value's own type, which needs no cast. Ok(false) = not that.
+    #[inline]
+    fn assign_same_type(&mut self, target: Dno, value: Datum, isnull: bool, valtype: Oid, valtypmod: i32) -> PgResult<bool> {
+        let func = self.func;
+        let PlDatum::Var(v) = &func.datums[target as usize] else { return Ok(false) };
+        let t = &v.datatype;
+        if t.typoid != valtype || (t.atttypmod != valtypmod && t.atttypmod != -1) || t.typisarray || (isnull && v.notnull) {
+            return Ok(false);
+        }
+        let stored = self.assign_copy_to_datum_ctx(value, isnull, t.typlen, t.typbyval)?;
+        self.set_var(target, stored, isnull, !isnull && !t.typbyval);
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn exec_assign_general(&mut self, target: Dno, expr: &PlExpr) -> PgResult<()> {
         // C's plan prepare resolves the recfield target via make_datum_param
         // -> exec_get_datum_type, which errors positionless under the SPI
         // context callback; mirror that before planning.
@@ -6753,7 +6787,6 @@ impl<'a> Estate<'a> {
 
     // exec_eval_integer (pl_exec.c): cast to int4.
     fn exec_eval_integer(&mut self, expr: &PlExpr) -> PgResult<(i32, bool)> {
-        const INT4OID: Oid = 23;
         let (v, mut isnull, t, m) = self.exec_eval_expr(expr)?;
         let v = self.exec_cast_value(v, &mut isnull, t, m, INT4OID, -1)?;
         Ok((v.as_i32(), isnull))
@@ -7859,7 +7892,6 @@ pub(crate) mod cfi_tests {
     fn record_fields_include_system_attributes() {
         // The rec field reads look up pg_type shapes: install the seams here, never rely on a sibling (D2523).
         install_type_seams();
-        const INT4OID: Oid = 23;
         const TIDOID: Oid = 27;
         const OIDOID: Oid = 26;
         let mut func = tiny_function();
@@ -7924,7 +7956,6 @@ pub(crate) mod cfi_tests {
     #[test]
     fn a_field_whose_type_changed_since_planning_is_not_constant() {
         install_type_seams();
-        const INT4OID: Oid = 23;
         let mut func = tiny_function();
         func.datums.push(PlDatum::Rec(PlRec {
             dno: 0,
@@ -7964,7 +7995,6 @@ pub(crate) mod cfi_tests {
     #[test]
     fn share_scope_names_what_the_analysis_reads() {
         install_type_seams();
-        const INT4OID: Oid = 23;
         let function = |fn_xmin| {
             let mut func = tiny_function();
             (func.fn_oid, func.fn_xmin) = (20_000, fn_xmin);
@@ -8098,7 +8128,6 @@ pub(crate) mod cfi_tests {
     fn whole_record_assignment_carries_the_source_tuple() {
         // The rec field reads look up pg_type shapes: install the seams here, never rely on a sibling (D2523).
         install_type_seams();
-        const INT4OID: Oid = 23;
         const TIDOID: Oid = 27;
         const OIDOID: Oid = 26;
         let mut func = tiny_function();
@@ -8430,7 +8459,6 @@ pub(crate) mod cfi_tests {
     // DatumGetArrayTypePCopy takes every varlena form.
     #[test]
     fn foreach_array_copy_accepts_short_header_datum() {
-        const INT4OID: Oid = 23;
         let ctx = MemoryContext::new("foreach-test");
         let mcx = ctx.mcx();
         let values = [Datum::from_i32(1), Datum::from_i32(2), Datum::from_i32(3)];
