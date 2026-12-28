@@ -18,6 +18,7 @@ pub(crate) mod returning;
 pub(crate) mod rowop;
 pub(crate) mod rowop_epq;
 pub(crate) mod rowop_step;
+pub(crate) mod write_order;
 pub(crate) mod rowop_sub;
 pub mod strategies;
 pub(crate) mod triggers;

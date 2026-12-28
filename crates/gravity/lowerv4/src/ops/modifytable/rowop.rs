@@ -358,11 +358,13 @@ fn trigger_order_kept(gx: &crate::graph::Gx<'_, '_>) -> bool {
     };
     // a writing CTE with RETURNING may be read before the statement's ModifyTable ends (fail closed: read)
     let mut fired: PgVec<'_, (u32, bool)> = PgVec::new_in(gx.mcx);
+    let mut writes: PgVec<'_, (usize, &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>)> = PgVec::new_in(gx.mcx);
     for (k, p) in gx.pipelines().iter().enumerate() {
         for o in p.ops.iter() {
             if let Op::Write(w) = o {
                 if fires(w) {
                     fired.push_in((root(w), gx.cte_write(k) && w.returning.is_some()));
+                    writes.push_in((k, w));
                 }
             }
         }
@@ -370,7 +372,7 @@ fn trigger_order_kept(gx: &crate::graph::Gx<'_, '_>) -> bool {
     if fired.iter().all(|&(r, _)| r == fired[0].0) {
         return true;
     }
-    (main_writes(gx) && fired.iter().all(|&(_, read)| !read)) || one_row_chain(gx)
+    (main_writes(gx) && fired.iter().all(|&(_, read)| !read)) || one_row_chain(gx) || matches!(writes[..], [a, b] if super::write_order::ordered(gx, a, b, &|k, w| one_row(gx, k, w)))
 }
 
 /// D2812 ONE-ROW CHAIN (fail closed): the statement's only two writes are data-modifying CTEs, `a` and `b`, where `a`
@@ -394,43 +396,49 @@ fn one_row_chain(gx: &crate::graph::Gx<'_, '_>) -> bool {
         let rels = core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid));
         w.route.is_none() && w.targets.len() <= 1 && w.merge.is_none() && rels.map(|r| gx.facts.trig_ext(r)).all(|t| t.known && (t.statement | t.transition) & write_bits(w) == 0)
     };
-    // the ops before pipeline `k`'s one write, each `ok`
-    let before = |k: usize, ok: &dyn Fn(&Op<'_>) -> bool| {
-        let ops = &ps[k].ops;
-        let n = ops.iter().filter(|o| matches!(o, Op::Write(_))).count();
-        n == 1 && ops.iter().take_while(|o| !matches!(o, Op::Write(_))).all(ok) && ps[k].union.is_none()
-    };
-    let one_row = |k: usize, w: &WriteDesc<'_>| {
-        let mut eqs: PgVec<'_, i16> = PgVec::new_in(gx.mcx);
-        let rti = match &ps[k].source {
-            Source::Index { am: Am::Heap, scanrelid, relid, keys, .. } if *relid == w.plan.target_rel => {
-                eqs.extend_in(keys.iter().filter(|x| x.form == KeyForm::Op && x.attno > 0 && gx.facts.op_eq(x.opno)).map(|x| x.attno));
-                *scanrelid
-            }
-            Source::Bitmap { am: Am::Heap, scanrelid, relid, recheck, .. } if *relid == w.plan.target_rel => {
-                recheck.iter().for_each(|x| eq_cols(gx, x, *scanrelid, &mut eqs));
-                *scanrelid
-            }
-            Source::Range { am: Am::Heap, scanrelid, relid, .. } if *relid == w.plan.target_rel => *scanrelid,
-            _ => return false,
-        };
-        if u32::from(rti) != w.rti || !before(k, &|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_))) {
-            return false;
-        }
-        for o in ps[k].ops.iter().take_while(|o| !matches!(o, Op::Write(_))) {
-            if let Op::Filter(x) = o {
-                eq_cols(gx, *x, rti, &mut eqs);
-            }
-        }
-        crate::ops::shared::unique::unique_on(gx, w.plan.target_rel, &eqs[..])
-    };
     let chain = |(ka, wa): (usize, &WriteDesc<'_>), (kb, wb): (usize, &WriteDesc<'_>)| {
         let Some(slot) = ps[ka].desc.produces() else { return false };
         let reads = matches!(ps[kb].source, Source::Breaker { slot: s } if s == slot) && ps[kb].desc.consumes.iter().all(|&x| x == slot);
-        wa.returning.is_some() && reads && before(kb, &|o| matches!(o, Op::Filter(_) | Op::Project(_))) && one_row(ka, wa)
+        wa.returning.is_some() && reads && before(gx, kb, &|o| matches!(o, Op::Filter(_) | Op::Project(_))) && one_row(gx, ka, wa)
     };
     let &[x, y] = &writes[..] else { return false };
     gx.cte_write(x.0) && gx.cte_write(y.0) && quiet(x.1) && quiet(y.1) && (chain(x, y) || chain(y, x))
+}
+
+/// The ops before pipeline `k`'s one write, each `ok`.
+fn before(gx: &crate::graph::Gx<'_, '_>, k: usize, ok: &dyn Fn(&Op<'_>) -> bool) -> bool {
+    let p = &gx.pipelines()[k];
+    let n = p.ops.iter().filter(|o| matches!(o, Op::Write(_))).count();
+    n == 1 && p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).all(ok) && p.union.is_none()
+}
+
+/// Write `w` of pipeline `k` writes at most one row of its target's own scan (`one_row_chain`).
+fn one_row(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>) -> bool {
+    use gravity_decompose::graph::KeyForm;
+    use gravity_decompose::{Am, Source};
+    let ps = gx.pipelines();
+    let mut eqs: PgVec<'_, i16> = PgVec::new_in(gx.mcx);
+    let rti = match &ps[k].source {
+        Source::Index { am: Am::Heap, scanrelid, relid, keys, .. } if *relid == w.plan.target_rel => {
+            eqs.extend_in(keys.iter().filter(|x| x.form == KeyForm::Op && x.attno > 0 && gx.facts.op_eq(x.opno)).map(|x| x.attno));
+            *scanrelid
+        }
+        Source::Bitmap { am: Am::Heap, scanrelid, relid, recheck, .. } if *relid == w.plan.target_rel => {
+            recheck.iter().for_each(|x| eq_cols(gx, x, *scanrelid, &mut eqs));
+            *scanrelid
+        }
+        Source::Range { am: Am::Heap, scanrelid, relid, .. } if *relid == w.plan.target_rel => *scanrelid,
+        _ => return false,
+    };
+    if u32::from(rti) != w.rti || !before(gx, k, &|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_))) {
+        return false;
+    }
+    for o in ps[k].ops.iter().take_while(|o| !matches!(o, Op::Write(_))) {
+        if let Op::Filter(x) = o {
+            eq_cols(gx, *x, rti, &mut eqs);
+        }
+    }
+    crate::ops::shared::unique::unique_on(gx, w.plan.target_rel, &eqs[..])
 }
 
 /// The attributes of scan `rti` that qual `x` fixes to one value (`one_row_chain`): the AND of `column = value` conjuncts
@@ -454,7 +462,7 @@ fn eq_cols(gx: &crate::graph::Gx<'_, '_>, x: types_nodes::Node<'_>, rti: u16, ou
 
 /// D2644: the trigger events write `w` fires, as command bits: an INSERT ... ON CONFLICT DO UPDATE's UPDATE ones too (its
 /// BEFORE / AFTER STATEMENT UPDATE, fireBSTriggers / fireASTriggers, and the conflict arm's BEFORE / AFTER ROW UPDATE).
-fn write_bits(w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>) -> u8 {
+pub(super) fn write_bits(w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>) -> u8 {
     use gravity_decompose::ops::modifytable::trig_facts::{cmd_bits, TRIG_UPDATE};
     cmd_bits(w.cmd) | if w.on_conflict.as_ref().is_some_and(|oc| oc.update) { TRIG_UPDATE } else { 0 }
 }
