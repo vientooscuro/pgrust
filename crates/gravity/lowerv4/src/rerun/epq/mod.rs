@@ -1,4 +1,5 @@
 //! `rerun::epq` (v5 serial step, landing 5: module lines written by modexit.py).
+pub mod at_run;
 pub mod copy_row;
 pub(crate) mod beside;
 pub(crate) mod epq_ir;

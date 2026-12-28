@@ -11,7 +11,7 @@
 //!   run again as ExecScan's EvalPlanQual path runs them (frame.rs `copy_entry`). The source and the ops below it (the
 //!   subquery's own) never run, and `marks.rs` marks the producers only it reads `recheck_skip` (the driver's rerun opens
 //!   their slots empty): a volatile subquery is evaluated once, as in PostgreSQL.
-mod raw;
+pub(super) mod raw;
 
 use std::cell::Cell as SiteCell;
 use std::rc::Rc;

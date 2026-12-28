@@ -79,9 +79,9 @@ pub(crate) fn make_end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMe
     // D2739 NEST-INNER (subq-0323): a data-modifying CTE's target as a nest's inner rechecks in the IR (write/rowop_epq.rs
     // `nest_inner`), the site as wide as the target for the newest version
     let j = p.ops.iter().position(|o| matches!(o, Op::Write(_))).unwrap_or(0);
-    let inner = if super::rowop_epq::in_ir(gx, k) { super::rowop_epq::nest_inner(gx, k, j, w).map(|x| x.1) } else { None };
+    let inner = if super::rowop_epq::redone(gx, k) { super::rowop_epq::nest_inner(gx, k, j, w).map(|x| x.1) } else { None };
     // D3870 BUILT-HELD: or the target hashed, probed by a COPY-marked CTE's rows (write/rowop_epq.rs `built_held`)
-    let held = if inner.is_none() && super::rowop_epq::in_ir(gx, k) { super::rowop_epq::built_held(gx, k, j, w).map(|x| x.1) } else { None };
+    let held = if inner.is_none() && super::rowop_epq::redone(gx, k) { super::rowop_epq::built_held(gx, k, j, w).map(|x| x.1) } else { None };
     let natts = if inner.is_some() || held.is_some() { super::rowop_epq::epq_width(w) as u16 } else { 0 };
     let decl = RowOpDecl { op: WRITE_DELETE, relid: w.plan.target_rel, natts, plan, loc, conflict: false };
     let op = super::rowop_step::make_op(px, k, decl);
@@ -116,7 +116,7 @@ fn union_end<'g>(px: &mut Px<'g, '_>, k: usize, w: &WriteDesc<'_>, node: i32) ->
     let (relid, plan) = union_plan(px, k, w, node);
     let union = union_of(px, k, node, w);
     let (loc, tid) = locate(px, node, w, Some(feeds[0]));
-    let epq = super::rowop_epq::in_ir(gx, k);
+    let epq = super::rowop_epq::redone(gx, k);
     let natts = if epq { super::rowop_epq::epq_width(w) as u16 } else { 0 };
     let decl = RowOpDecl { op: WRITE_DELETE, relid, natts, plan, loc, conflict: false };
     let op = super::rowop_step::make_op(px, k, decl);

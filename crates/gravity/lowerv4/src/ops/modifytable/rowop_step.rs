@@ -56,8 +56,9 @@ pub(crate) fn make_op<'g>(px: &mut Px<'g, '_>, k: usize, d: RowOpDecl) -> PgBox<
     // `Writer::sys_off`); `cells` hands them after the written row's
     let sys = wants_sys.then(|| shared_site(px, &site, d.relid, SYS_CELLS, Beside::Sys));
     let fed = crate::ops::modifytable::rowop_sub::fed(px, k, node);
-    let epq = super::rowop_epq::in_ir(px.gx, k);
-    mcx::pg_box_dyn!(px.mcx(), RowOpStep { op: d.op, relid: d.relid, natts: d.natts, site, loc: d.loc, conflict, old, old_n, sys, node, write_node, marks, fed, epq, nothing } => dyn RowOpMech + 'g)
+    let epq = super::rowop_epq::redone(px.gx, k);
+    let at_run = crate::rerun::epq::at_run::refused(k);
+    mcx::pg_box_dyn!(px.mcx(), RowOpStep { op: d.op, relid: d.relid, natts: d.natts, site, loc: d.loc, conflict, old, old_n, sys, node, write_node, marks, fed, epq, at_run, nothing } => dyn RowOpMech + 'g)
 }
 
 struct RowOpStep<'g> {
@@ -81,6 +82,8 @@ struct RowOpStep<'g> {
     fed: crate::ops::modifytable::rowop_sub::Fed<'g>,
     /// D655 Row C (V4R-534): WRITE_RECHECK reruns in the IR (write/rowop_epq.rs), the kind's `Arm::Epq`.
     epq: bool,
+    /// WRITE_RECHECK raises (rerun/epq/at_run.rs).
+    at_run: bool,
     /// An INSERT ... ON CONFLICT DO NOTHING whose skipped rows are its conflicts (EXPLAIN ANALYZE counts them).
     nothing: bool,
 }
@@ -202,6 +205,7 @@ impl RowOpMech for RowOpStep<'_> {
             (Some(((e, cells), l)), _) => super::rowop_epq::retry(b, env, row, (self.site.get(), self.node, op), e, cells, &|b, env, c| self.store_cells(b, env, c), l, l_join, &x),
             // D655 Row C: the MERGE's redo loop (merge/epq.rs)
             (None, Some(l)) => b.br(l, &[]),
+            (None, None) if self.at_run => crate::rerun::epq::at_run::raise(b, env),
             (None, None) => b.br(x.l_stop_in, &[row.carry.out, row.next, rs]),
         }
         // CONFLICT with its arm, a MERGE's NOT_MATCHED with its NOT MATCHED actions (W6), else SKIPPED: the carry as it came

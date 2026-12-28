@@ -173,6 +173,8 @@ pub(crate) struct Lock<'g> {
     /// lockrows FAMLIMIT (`family_limit`): the family's tableoid junk column names the row's leaf (the position's relation)
     /// and the arm whose in-IR recheck runs, one per leaf.
     fam: Option<Fam<'g>>,
+    /// WRITE_RECHECK raises (rerun/epq/at_run.rs).
+    at_run: bool,
 }
 
 /// lockrows FAMLIMIT: the tableoid junk column, the oid type's facts, and each leaf's (relid, in-IR recheck over its arm).
@@ -196,6 +198,56 @@ fn shape(node: i32, why: ShapeWhy) -> ! {
 }
 
 fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech + 'g> {
+    match crate::rerun::epq::at_run::refused(k) {
+        true => at_run_lock(px, k, j),
+        false => crate::rerun::epq::at_run::asking(k, || make_rechecked(px, k, j)),
+    }
+}
+
+/// The lock at op `j` of pipeline `k` whose recheck refuses at run time (rerun/epq/at_run.rs): locked at its one mark's
+/// row, the statement's one lock or a `Program.locks` entry beside the write that reads it (plan.rs `Plan::write_pair`). In
+/// a CTE only where the statement reads the CTE whole: PostgreSQL locks the rows its readers pull.
+fn at_run_lock<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech + 'g> {
+    use crate::rerun::epq::marks::EMIT_ONLY;
+    let gx = px.gx;
+    let p = &gx.pipelines()[k];
+    let node = p.node_ops.iter().rev().find(|n| n.first_op as usize <= j).map_or(p.node_id, |n| n.node_id);
+    let Op::Lock(d) = &p.ops[j] else { crate::refuse!(node, Reason::Bug { payload: "a write.lock step over another op" }) };
+    if matches!(p.desc.parallel, Parallel::Eligible) {
+        crate::refuse!(node, Reason::Bug { payload: "a row lock on a parallel-eligible pipeline (decompose makes a lock serial)" });
+    }
+    if crate::ops::shared::dummy::dummy(gx, k, j) {
+        return mcx::pg_box_dyn!(px.mcx(), NoRows => dyn StepMech + 'g);
+    }
+    let ps = gx.pipelines();
+    let Some(m) = crate::rerun::epq::at_run::one_mark(d).filter(|_| k < ps.len()) else { shape(node, EMIT_ONLY) };
+    let acts = |f: &dyn Fn(&Op<'_>) -> bool| ps.iter().chain(ps.inners().into_iter().map(|x| x.1)).flat_map(|p| p.ops.iter()).filter(|o| f(o)).count();
+    let locks = acts(&|o| matches!(o, Op::Lock(_)));
+    let writes = acts(&|o| matches!(o, Op::Write(w) if w.cmd != gravity_program::Cmd::Select));
+    let mark = match locks == 1 && writes == 0 {
+        true if gx.cte_write(k) && !Census(gx).cte_whole(k, limit_op) => shape(node, EMIT_ONLY),
+        true => {
+            px.claim_write(node, &d.plan);
+            0
+        }
+        false => {
+            let limited = p.ops[j + 1..].iter().any(limit_op);
+            if !Plan(px).write_pair(k, j, node, d, limited, |_, _, _| true, limit_op) {
+                shape(node, EMIT_ONLY);
+            }
+            Census(gx).claim_entry(k, limit_op)
+        }
+    };
+    let relid = d.plan.target_rel;
+    let own = crate::ops::lockrows::marks::own(&p.source) == Some(m.rti) && !matches!(p.source, Source::Breaker { .. });
+    let Some(tf) = typefacts::facts_of(gx.facts, crate::cell::TIDOID) else { crate::refuse!(node, Reason::Bug { payload: "the tid type the catalog does not know" }) };
+    let junk = (!own).then_some((m.ctid_col, tf));
+    let site = px.add_late_site(SiteDesc::write(relid, 0));
+    let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: None, mark, junk, fam: None, again: None, at_run: true } => dyn StepMech + 'g)
+}
+
+fn make_rechecked<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech + 'g> {
     let p = &px.gx.pipelines()[k];
     let node = p.node_ops.iter().rev().find(|n| n.first_op as usize <= j).map_or(p.node_id, |n| n.node_id);
     let Op::Lock(d) = &p.ops[j] else { crate::refuse!(node, Reason::Bug { payload: "a write.lock step over another op" }) };
@@ -265,7 +317,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     if px.write_plan().is_some() && mark == 0 {
         let shared = px.ext::<LockArms>(Face::RowOp).filter(|c| arm && c.node == node && px.write_plan() == Some(&d.plan));
         let Some(c) = shared else { crate::not_built!(node, Variant::Kind(KindId::NestCte)) };
-        return mcx::pg_box_dyn!(px.mcx(), Lock { site: c.site.clone(), relid, node, marks, epq, mark, junk: None, fam: None, again } => dyn StepMech + 'g);
+        return mcx::pg_box_dyn!(px.mcx(), Lock { site: c.site.clone(), relid, node, marks, epq, mark, junk: None, fam: None, again, at_run: false } => dyn StepMech + 'g);
     }
     // lockrows JOBQ: the statement's own write keeps the program's write plan (its claim may come before or after this make)
     if !pair && !sub_claim {
@@ -288,7 +340,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     if arm && mark == 0 {
         *px.ext_mut::<LockArms>(Face::RowOp) = LockArms { node, site: site.clone() };
     }
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq, mark, junk: None, fam: None, again } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq, mark, junk: None, fam: None, again, at_run: false } => dyn StepMech + 'g)
 }
 
 /// D3563 (plan.rs `breaker_limit`, 15b alone): whether lock op `j` of pipeline `p` sits past the Sort emit's projection and a
@@ -809,11 +861,11 @@ fn ref_build_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, (k, j): 
     match rb.toid {
         Some(col) => {
             let Some(of) = typefacts::facts_of(px.gx.facts, types_core::catalog::OIDOID) else { crate::refuse!(node, Reason::Bug { payload: "the oid type the catalog does not know" }) };
-            mcx::pg_box_dyn!(px.mcx(), Lock { site, relid: d.plan.target_rel, node, marks, epq: None, mark, junk, fam: Some(Fam { col, of, arms: epqs }), again: None } => dyn StepMech + 'g)
+            mcx::pg_box_dyn!(px.mcx(), Lock { site, relid: d.plan.target_rel, node, marks, epq: None, mark, junk, fam: Some(Fam { col, of, arms: epqs }), again: None, at_run: false } => dyn StepMech + 'g)
         }
         None => {
             let epq = epqs.into_iter().next().map(|e| e.1);
-            mcx::pg_box_dyn!(px.mcx(), Lock { site, relid: d.plan.target_rel, node, marks, epq, mark, junk, fam: None, again: None } => dyn StepMech + 'g)
+            mcx::pg_box_dyn!(px.mcx(), Lock { site, relid: d.plan.target_rel, node, marks, epq, mark, junk, fam: None, again: None, at_run: false } => dyn StepMech + 'g)
         }
     }
 }
@@ -915,7 +967,7 @@ fn family_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, arms: &[(us
     let site = px.add_late_site(SiteDesc::write(d.plan.target_rel, natts));
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
     let fam = Some(Fam { col, of, arms: epqs });
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid: d.plan.target_rel, node, marks, epq: None, mark, junk: Some((ctid, tf)), fam, again: None } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid: d.plan.target_rel, node, marks, epq: None, mark, junk: Some((ctid, tf)), fam, again: None, at_run: false } => dyn StepMech + 'g)
 }
 
 /// lockrows 15b (plan.rs `breaker_limit`): the lock step, its site a write site wide enough for the newest version's cells (the
@@ -929,12 +981,15 @@ fn breaker_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, (q, jq): (
     // probes evaluated again in the redo against sets of its own, as the LockRows' fresh EvalPlanQual estate builds
     // them
     let sets = fetch.is_empty() && crate::rerun::epq::set_lock::probes_sets(px.gx, q, jq);
+    // or SubPlan steps that act on nothing (set_lock.rs `quiet_step`), made again for the redo
+    let steps = (fetch.is_empty() && !sets && crate::rerun::epq::set_lock::quiet_steps(px.gx, q, jq)).then(|| crate::rerun::epq::set_lock::redo_steps(px, q, jq, node));
     let epq = match fetch.is_empty() {
         false => PgRc::new_in(crate::ops::lockrows::epq::epq_of_ref(px, q, jq, node, relid, fetch).fetching_by(mark), px.mcx()),
         true if sets => {
             let own = crate::rerun::epq::set_lock::redo_probes(px, q, jq, node);
             PgRc::new_in(crate::ops::lockrows::epq::epq_of_subs(px, q, jq, node, relid).twinning(true).owning(own), px.mcx())
         }
+        true if steps.is_some() => PgRc::new_in(crate::ops::lockrows::epq::epq_of_subs(px, q, jq, node, relid).twinning(false), px.mcx()),
         true => PgRc::new_in(crate::ops::lockrows::epq::epq_of_breaker(px, q, jq, node, relid), px.mcx()),
     };
     if mark == 0 {
@@ -943,7 +998,11 @@ fn breaker_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, (q, jq): (
     let natts = px.gx.facts.rel(relid).map_or(0, |r| r.natts.max(0) as u16);
     let site = px.add_late_site(SiteDesc::write(relid, natts));
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((col, tf)), fam: None, again: None } => dyn StepMech + 'g)
+    let lock: PgBox<'g, dyn StepMech + 'g> = mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((col, tf)), fam: None, again: None, at_run: false } => dyn StepMech + 'g);
+    match steps {
+        Some(own) => mcx::pg_box_dyn!(px.mcx(), crate::rerun::epq::sub_lock::SortClaim { lock, own } => dyn StepMech + 'g),
+        None => lock,
+    }
 }
 
 /// D3565 REFDRAIN (`ref_drain`): `breaker_lock`'s lock over the Sort of a Hash Right Anti Join's drain, the locked relation
@@ -959,7 +1018,7 @@ fn drain_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, rd: &crate::
     let natts = px.gx.facts.rel(relid).map_or(0, |r| r.natts.max(0) as u16);
     let site = px.add_late_site(SiteDesc::write(relid, natts));
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((rd.col, tf)), fam: None, again: None } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((rd.col, tf)), fam: None, again: None, at_run: false } => dyn StepMech + 'g)
 }
 
 /// D3802 SORTCHAIN (rerun/epq/sort_chain.rs): `breaker_lock`'s lock over the Sort, its site made first: the recheck
@@ -975,7 +1034,7 @@ fn sort_chain_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, sc: &cr
         px.claim_write(node, &d.plan);
     }
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((sc.ctid, tf)), fam: None, again: None } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((sc.ctid, tf)), fam: None, again: None, at_run: false } => dyn StepMech + 'g)
 }
 
 /// D3607 COPYPROBE: `breaker_lock` whose recheck redoes lock pipeline `k`'s ops before the lock `j`, its hash probes of
@@ -990,7 +1049,7 @@ fn probe_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, (k, j): (usi
     let natts = px.gx.facts.rel(relid).map_or(0, |r| r.natts.max(0) as u16);
     let site = px.add_late_site(SiteDesc::write(relid, natts));
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((col, tf)), fam: None, again: None } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((col, tf)), fam: None, again: None, at_run: false } => dyn StepMech + 'g)
 }
 
 /// D3563 (`sort_tail`): `breaker_lock`'s 15b lock whose recheck redoes the Sort's producer `q` up to its sort build,
@@ -1006,7 +1065,7 @@ fn tail_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, ((q, jq), (k,
     let natts = px.gx.facts.rel(relid).map_or(0, |r| r.natts.max(0) as u16);
     let site = px.add_late_site(SiteDesc::write(relid, natts));
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((col, tf)), fam: None, again: None } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((col, tf)), fam: None, again: None, at_run: false } => dyn StepMech + 'g)
 }
 
 /// REFNEST's lock (rerun/epq/ref_nest.rs `form`): the lock at op `j` of pipeline `k`, its position the row's junk ctid
@@ -1023,7 +1082,7 @@ fn ref_nest_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, (k, j): (
     let natts = px.gx.facts.rel(relid).map_or(0, |r| r.natts.max(0) as u16);
     let site = px.add_late_site(SiteDesc::write(relid, natts));
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((ctid, tf)), fam: None, again: None } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((ctid, tf)), fam: None, again: None, at_run: false } => dyn StepMech + 'g)
 }
 
 /// D3379 LOCKNEST (rerun/epq/ref_nest.rs `lock_form`): the lock at op `j` of pipeline `k` on the inner `ik` of its INNER
@@ -1041,7 +1100,7 @@ fn lock_nest_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, (k, j): 
     let natts = px.gx.facts.rel(relid).map_or(0, |r| r.natts.max(0) as u16);
     let site = px.add_late_site(SiteDesc::write(relid, natts));
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((ctid, tf)), fam: None, again: None } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((ctid, tf)), fam: None, again: None, at_run: false } => dyn StepMech + 'g)
 }
 
 /// D3506 SETLOCK (rerun/epq/set_lock.rs `form`): the lock at op `j` of hashed SubPlan set build `k`, rechecked in the
@@ -1057,7 +1116,7 @@ fn set_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, (k, j): (usize
     let natts = px.gx.facts.rel(relid).map_or(0, |r| r.natts.max(0) as u16);
     let at = px.add_late_site(SiteDesc::write(relid, natts));
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    mcx::pg_box_dyn!(px.mcx(), Lock { site: at, relid, node, marks, epq: Some(epq), mark, junk: None, fam: None, again: None } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site: at, relid, node, marks, epq: Some(epq), mark, junk: None, fam: None, again: None, at_run: false } => dyn StepMech + 'g)
 }
 
 /// lockrows SUBLOCK (rerun/epq/sub_lock.rs `form`): the lock at op `j` of SubPlan inner `k`, its position the row's junk ctid, its
@@ -1109,7 +1168,7 @@ fn sub_lock<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, (k, j): (usize
     let natts = px.gx.facts.rel(relid).map_or(0, |r| r.natts.max(0) as u16);
     let site = px.add_late_site(SiteDesc::write(relid, natts));
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((s.ctid, tf)), fam: None, again: None } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark, junk: Some((s.ctid, tf)), fam: None, again: None, at_run: false } => dyn StepMech + 'g)
 }
 
 /// D3506 EXISTS SORT (rerun/epq/sub_lock.rs `sort_claim`): `breaker_lock` for the claim, `Program.locks`' entry 1 (the
@@ -1123,7 +1182,7 @@ fn sort_sub_claim<'g>(px: &mut Px<'g, '_>, node: i32, d: &LockDesc<'_>, (q, jq):
     let natts = px.gx.facts.rel(relid).map_or(0, |r| r.natts.max(0) as u16);
     let site = px.add_late_site(SiteDesc::write(relid, natts));
     let marks = crate::rerun::epq::marks::Marks::none(px.mcx());
-    let lock: PgBox<'g, dyn StepMech + 'g> = mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark: 1, junk: Some((col, tf)), fam: None, again: None } => dyn StepMech + 'g);
+    let lock: PgBox<'g, dyn StepMech + 'g> = mcx::pg_box_dyn!(px.mcx(), Lock { site, relid, node, marks, epq: Some(epq), mark: 1, junk: Some((col, tf)), fam: None, again: None, at_run: false } => dyn StepMech + 'g);
     mcx::pg_box_dyn!(px.mcx(), crate::rerun::epq::sub_lock::SortClaim { lock, own } => dyn StepMech + 'g)
 }
 
@@ -1327,7 +1386,7 @@ pub(crate) fn junk_tid(b: &mut FunctionBuilder<'_>, env: &mut Env, row: &RowVals
 impl<'g> StepMech for Lock<'g> {
     /// The runner's recheck sends the rechecked row to the client (module doc): the end is the serial out-block sink.
     fn end_is(&mut self, end: &dyn EndMech) {
-        if self.epq.is_none() && self.fam.is_none() && end.sink() != SinkKind::Serial {
+        if self.epq.is_none() && self.fam.is_none() && !self.at_run && end.sink() != SinkKind::Serial {
             shape(self.node, NOT_SINK);
         }
     }
@@ -1381,7 +1440,7 @@ impl<'g> StepMech for Lock<'g> {
                 src
             }
         };
-        if self.junk.is_some() && self.epq.is_none() && self.fam.is_none() {
+        if self.junk.is_some() && self.epq.is_none() && self.fam.is_none() && !self.at_run {
             crate::refuse!(self.node, Reason::Bug { payload: "a junk-ctid row lock without its in-IR recheck" });
         }
         crate::rerun::epq::marks::store(b, env, row, self.node, &self.marks);
@@ -1418,6 +1477,7 @@ impl<'g> StepMech for Lock<'g> {
         b.cond_br(is_rc, (l_rc, &[]), (l_done, &[]));
         b.switch_to(l_rc);
         match (&self.epq, &self.fam, leaf) {
+            _ if self.at_run => crate::rerun::epq::at_run::raise(b, env),
             (Some(e), _, _) => {
                 let c = e.lower(b, env, row, self.site.get(), self.node, &mut *next);
                 b.br(l_join, &c.params());

@@ -169,3 +169,61 @@ pub(crate) fn probes_sets(gx: &Gx<'_, '_>, k: usize, j: usize) -> bool {
     let mut subs = gx.pipelines()[k].ops[..j].iter().filter(|o| matches!(o, Op::SubPlan(_))).peekable();
     subs.peek().is_some() && subs.all(|o| set_probe(o, &sets))
 }
+
+/// Op `i` of pipeline `q` is a SubPlan step whose value over a row's newest version the redo of a claim beside a write takes
+/// from what the statement built, or evaluates again: a one-word hashed probe of a set built once by a plan that acts on
+/// nothing (`quiet_set`: EvalPlanQual's fresh SubPlan state builds it again from the same rows under the statement's
+/// snapshot), or a nested SubPlan over a relation's own scan, opened again over the newest version.
+pub(crate) fn quiet_step(gx: &Gx<'_, '_>, q: usize, i: usize) -> bool {
+    use gravity_decompose::ops::shared::subplan::{SubLink, SubSite};
+    let Some(Op::SubPlan(d)) = gx.pipelines()[q].ops.get(i) else { return false };
+    if d.site != SubSite::Row {
+        return false;
+    }
+    match &d.form {
+        SubForm::Hashed { slot } => d.link == SubLink::Any && d.ids.len() == 1 && quiet_set(gx, d.plan_id, *slot),
+        SubForm::Nested { inner } => {
+            let again = gx.graph.reruns.iter().any(|r| r.plan_id == d.plan_id);
+            let init = |x: &gravity_decompose::InitPlan<'_>| inner.node_ops.iter().any(|n| n.node_id == x.attach);
+            !again && inner.source.relation().is_some() && inner.ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_))) && !gx.graph.init_plans.iter().any(init)
+        }
+        _ => false,
+    }
+}
+
+/// The one pipeline filling hashed SubPlan `plan`'s set in `slot` reads a scan or a product no write or lock feeds, runs
+/// filters and projections alone, nothing VOLATILE, and is never run again.
+fn quiet_set(gx: &Gx<'_, '_>, plan: i32, slot: u8) -> bool {
+    let ps = gx.pipelines();
+    let mut fills = (0..ps.len()).filter(|&q| ps[q].desc.produces() == Some(slot) && matches!(ps[q].ops.last(), Some(Op::SubPlan(b)) if matches!(b.form, SubForm::Build) && b.plan_id == plan));
+    let (Some(kb), None) = (fills.next(), fills.next()) else { return false };
+    let lazy = matches!(ps[kb].ops.last(), Some(Op::SubPlan(b)) if crate::ops::subplan::hashed::lazy_build(b));
+    let acts = |q: usize| ps[q].ops.iter().any(|o| matches!(o, Op::Write(_) | Op::Lock(_)));
+    !lazy && !crate::lifetime::subplan::rebuilt(gx, kb) && crate::ops::modifytable::rowop_epq::plain_set(gx, kb) && !gx.with_producers([kb]).iter().any(|&q| acts(q))
+}
+
+/// Every SubPlan step among pipeline `q`'s ops before `j` is a `quiet_step`, at least one.
+pub(crate) fn quiet_steps(gx: &Gx<'_, '_>, q: usize, j: usize) -> bool {
+    let mut subs = (0..j).filter(|&i| matches!(gx.pipelines()[q].ops[i], Op::SubPlan(_))).peekable();
+    subs.peek().is_some() && subs.all(|i| quiet_step(gx, q, i))
+}
+
+/// The slots of the sets the hashed ones of those steps probe.
+pub(crate) fn quiet_slots<'g>(gx: &Gx<'g, '_>, q: usize, j: usize) -> PgVec<'g, u8> {
+    let slot = |i: usize| match &gx.pipelines()[q].ops[i] {
+        Op::SubPlan(d) if quiet_step(gx, q, i) => if let SubForm::Hashed { slot } = d.form { Some(slot) } else { None },
+        _ => None,
+    };
+    let mut out: PgVec<'g, u8> = (0..j).filter_map(slot).collect_in(gx.mcx);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Those steps made again for the redo of the lock over pipeline `q`'s Sort (`SortClaim` lends them), by SubPlan id.
+pub(crate) fn redo_steps<'g>(px: &mut crate::frame::px::Px<'g, '_>, q: usize, jq: usize, node: i32) -> PgVec<'g, (i32, mcx::PgBox<'g, dyn crate::face::step::StepMech + 'g>)> {
+    let (gx, mcx) = (px.gx, px.mcx());
+    let at: PgVec<'_, usize> = (0..jq).filter(|&i| matches!(gx.pipelines()[q].ops[i], Op::SubPlan(_))).collect_in(gx.mcx);
+    let hashed = |i: usize| matches!(&gx.pipelines()[q].ops[i], Op::SubPlan(d) if matches!(d.form, SubForm::Hashed { .. }));
+    at.into_iter().map(|i| if hashed(i) { crate::ops::subplan::hashed::redo_probe(px, q, i, node) } else { crate::ops::subplan::per_row::redo_sub(px, q, i) }).collect_in(mcx)
+}

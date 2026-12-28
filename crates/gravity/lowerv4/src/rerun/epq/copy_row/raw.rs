@@ -53,6 +53,15 @@ gravity_abi::host! {
 }
 
 gravity_abi::host! {
+    /// The refusal of at_run.rs `raise`, stashed for the raise.
+    pub(in crate::rerun::epq) fn recheck_refused() -> i64 {
+        let e = gravity_fn::PgError::error("gravity: refused (a recheck of a concurrently updated row in a statement whose plan has no recheck)");
+        gravity_fn::stash_error(Box::new(e.with_hint("Retry the statement.").with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED))); // alloc: Cold
+        0
+    }
+}
+
+gravity_abi::host! {
     /// The refusal of `refuse_plain`, stashed for the raise.
     pub(super) fn copy_refused() -> i64 {
         let e = gravity_fn::PgError::error("gravity: refused (a recheck of a concurrently updated row beside a subquery's row (EvalPlanQual takes the row it had))");

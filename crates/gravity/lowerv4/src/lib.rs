@@ -138,7 +138,7 @@ fn lower_scoped<'p>(arena: ArenaRef, mcx: Mcx<'_>, graph: &PipelineGraph<'p>, fa
     })
     .map_err(|r| {
         if !matches!(r.reason, Reason::NotBuilt { .. } | Reason::Interrupted) {
-            eprintln!("gravity lowerv4: refused node={} {}", r.node, r.reason);
+            crate::rerun::epq::at_run::log(format!("gravity lowerv4: refused node={} {}", r.node, r.reason)); // alloc: Cold
         }
         r.to_seam()
     })

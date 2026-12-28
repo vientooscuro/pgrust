@@ -110,7 +110,7 @@ fn make_end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
         return super::returning::make_end(px, k);
     }
     // D652-S1 (write/rowop_epq.rs `subs_in_ir`): over SubPlan steps the recheck is the IR's, the row op the step's mech
-    if super::rowop_epq::in_ir(gx, k) {
+    if super::rowop_epq::redone(gx, k) {
         let j = p.ops.iter().position(|o| matches!(o, Op::Write(_))).unwrap_or(0);
         let (loc, tid) = crate::ops::modifytable::update_built::locate(px, node, w, None);
         // the site is as wide as the target: WRITE_EPQ_ROW puts the newest version in its cells, which the redo reads

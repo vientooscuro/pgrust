@@ -142,6 +142,16 @@ pub(crate) fn cte_in_ir(gx: &Gx<'_, '_>, k: usize) -> bool {
 }
 
 pub(crate) fn in_ir(gx: &Gx<'_, '_>, k: usize) -> bool {
+    use crate::rerun::epq::at_run;
+    at_run::refused(k) || at_run::asking(k, || in_ir_of(gx, k))
+}
+
+/// `in_ir`, the recheck one the IR redoes: not refused at run time (rerun/epq/at_run.rs).
+pub(crate) fn redone(gx: &Gx<'_, '_>, k: usize) -> bool {
+    !crate::rerun::epq::at_run::refused(k) && in_ir(gx, k)
+}
+
+fn in_ir_of(gx: &Gx<'_, '_>, k: usize) -> bool {
     let p = &gx.pipelines()[k];
     let Some((j, w)) = p.ops.iter().enumerate().find_map(|(j, o)| if let Op::Write(w) = o { Some((j, w)) } else { None }) else { return false };
     if p.desc.produces().is_none() {
@@ -1425,7 +1435,7 @@ fn set_step(d: &gravity_decompose::ops::shared::subplan::SubPlanDesc<'_>) -> Opt
 /// D3601 (2): pipeline `q` of a hashed set (`cte_built`) reads a CTE's store or a relation's heap scan and runs only
 /// filters and projections up to the set's build (its last op), nothing VOLATILE: built again from the same rows it is
 /// the same set.
-fn plain_set(gx: &Gx<'_, '_>, q: usize) -> bool {
+pub(crate) fn plain_set(gx: &Gx<'_, '_>, q: usize) -> bool {
     use gravity_decompose::ops::shared::subplan::SubForm;
     let p = &gx.pipelines()[q];
     let vol = |x: Node<'_>| crate::effects::volatile(gx, x);
@@ -1567,14 +1577,14 @@ fn own_ref_merge(gx: &Gx<'_, '_>, k: usize, j: usize) -> Option<(usize, usize, (
 /// the IR (`probed`).
 pub(crate) fn own_merge(gx: &Gx<'_, '_>, k: usize, i: usize) -> bool {
     let Some(j) = gx.pipelines()[k].ops.iter().position(|o| matches!(o, Op::Write(_))) else { return false };
-    own_ref_merge(gx, k, j).is_some_and(|(at, _, _)| at == i) && in_ir(gx, k)
+    own_ref_merge(gx, k, j).is_some_and(|(at, _, _)| at == i) && redone(gx, k)
 }
 
 /// D3792 (update.rs's chain): op `i` of pipeline `k` is a nest over a merge or hash join's Material (`held_nest`) and
 /// the write rechecks in the IR (`in_ir`: `probed` takes it), never the runner's recheck (which would read the whole
 /// Material: nest_outer.rs, D1933 (c)).
 pub(super) fn nest_in_ir(gx: &Gx<'_, '_>, k: usize, i: usize) -> bool {
-    held_nest(gx, k, i).is_some() && in_ir(gx, k)
+    held_nest(gx, k, i).is_some() && redone(gx, k)
 }
 
 /// D3792 (nest_write.rs `dml_form`): op `i` of pipeline `k` is a nest over a merge or hash join's Material
@@ -1599,7 +1609,7 @@ pub(crate) fn drain_held(gx: &Gx<'_, '_>, d: usize) -> bool {
 pub(super) fn held_inner(gx: &Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> bool {
     let p = &gx.pipelines()[k];
     let Some(j) = p.ops.iter().position(|o| matches!(o, Op::Write(_))) else { return false };
-    (0..j).any(|i| held_at(gx, k, i)) && nest_inner(gx, k, j, w).is_some() && in_ir(gx, k)
+    (0..j).any(|i| held_at(gx, k, i)) && nest_inner(gx, k, j, w).is_some() && redone(gx, k)
 }
 
 /// D3795: the statement's own UPDATE / DELETE (not a data-modifying CTE's) of the form `held_inner` names: no other
@@ -1871,8 +1881,14 @@ pub(super) fn claim_lock(gx: &Gx<'_, '_>, q: usize) -> bool {
         let jk = ps[k].ops.iter().position(|o| matches!(o, Op::Write(_))).unwrap_or(ps[k].ops.len());
         crate::rerun::epq::inits::cte_write_armed(gx, k, jk).into_iter().any(|x| gx.with_producers([gx.graph.init_plans[x].pipeline as usize]).contains(&q))
     };
+    // or it is below the subquery whose row that write's COPY mark carries, wherever the write's join reads it (a nest over
+    // the subquery's rows a HashAggregate de-duplicates): the write's redo holds that row
+    let below = |k: usize| {
+        let at = ps[q].ops.iter().position(|o| matches!(o, Op::Lock(_)));
+        write(k).zip(at).is_some_and(|(w, j)| crate::ops::lockrows::plan::below_copy(gx, q, j, w.mark_descs))
+    };
     let mut claims = (0..ps.len()).filter(|&k| gx.cte_write(k)).filter(|&k| {
-        write(k).is_some_and(|w| matches!(w.cmd, Cmd::Update | Cmd::Delete) && (ps[k].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Probe { slot, .. }) if claim_built(gx, k, *slot, w).is_some_and(|(b, _)| b == q))) || init(k)))
+        write(k).is_some_and(|w| matches!(w.cmd, Cmd::Update | Cmd::Delete) && (ps[k].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Probe { slot, .. }) if claim_built(gx, k, *slot, w).is_some_and(|(b, _)| b == q))) || init(k) || below(k)))
     });
     let (Some(k), None) = (claims.next(), claims.next()) else { return false };
     let insert = |w: &WriteDesc<'_>| w.cmd == Cmd::Insert && w.on_conflict.is_none() && w.merge.is_none();

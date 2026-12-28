@@ -61,6 +61,8 @@ pub(crate) struct RowOpEnd<'g> {
     write_node: i32,
     /// D655: the joined relations' marks, stored as their sites' positions before the host call.
     marks: Marks<'g>,
+    /// WRITE_RECHECK raises (rerun/epq/at_run.rs).
+    at_run: bool,
 }
 
 /// A site number, placed at the make or at emit (`Px::place_late_sites`), read while lowering.
@@ -112,12 +114,14 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
         Cmd::Update | Cmd::Delete | Cmd::Merge => {
             // D3605: or a producer's nest inner's (nest_write.rs `producer_inners`)
             let inners = w.is_some_and(|w| super::nest_ref::chain(px.gx, k, w) || super::nest_write::dml_chain(px.gx, k, w) || super::nest_write::producer_inners(px.gx, k, w) || super::update_built::nest_chain(px.gx, k, w));
-            let marks = crate::rerun::epq::marks::sites_in(px, k, node, w.map_or(&[][..], |w| &w.mark_descs[..]), &|rti| w.is_some_and(|w| w.targets.iter().any(|t| t.rti == rti)), inners);
-            if let Some(w) = w {
-                let targets: PgVec<'_, u32> = w.targets.iter().map(|t| t.rti).collect_in(px.mcx());
-                crate::rerun::epq::write_road::admit(px, k, node, w.mark_descs, &targets[..]);
-            }
-            marks
+            crate::rerun::epq::at_run::asking(k, || {
+                let marks = crate::rerun::epq::marks::sites_in(px, k, node, w.map_or(&[][..], |w| &w.mark_descs[..]), &|rti| w.is_some_and(|w| w.targets.iter().any(|t| t.rti == rti)), inners);
+                if let Some(w) = w {
+                    let targets: PgVec<'_, u32> = w.targets.iter().map(|t| t.rti).collect_in(px.mcx());
+                    crate::rerun::epq::write_road::admit(px, k, node, w.mark_descs, &targets[..]);
+                }
+                marks
+            })
         }
         _ => Marks::none(px.mcx()),
     };
@@ -169,7 +173,7 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
     // recheck scans a union's members again (no position stored, their sites still numbered before its own scan's)
     // or a union of constant rows alone, which has no site (`marks.tid`: the marks of a write reading a product)
     let over_join = marks.tid.is_some();
-    let site = match late || arm || set || init || over_join || super::post::apart(px.gx, k) || !plan.cte && ctes_drained(px.gx) {
+    let site = match late || crate::rerun::epq::at_run::refused(k) || arm || set || init || over_join || super::post::apart(px.gx, k) || !plan.cte && ctes_drained(px.gx) {
         true => px.add_late_site(SiteDesc::write(relid, natts)),
         false => std::rc::Rc::new(core::cell::Cell::new(px.add_site(SiteDesc::write(relid, natts)))),
     };
@@ -211,7 +215,7 @@ pub(crate) fn cte_write_alone(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &gravi
     let insert = w.cmd == Cmd::Insert && w.checks.is_empty() && w.merge.is_none();
     let in_ir = matches!(w.cmd, Cmd::Update | Cmd::Delete) && w.checks.is_empty() && gx.cte_write(k) && super::rowop_epq::in_ir(gx, k);
     let merge_inserts = w.cmd == Cmd::Merge && gx.cte_write(k) && w.on_conflict.is_none() && w.merge.as_ref().is_some_and(super::merge::nm::insert_only);
-    insert || in_ir || super::merge::epq::beside(gx, k, w) || merge_inserts
+    insert || in_ir || super::merge::epq::beside(gx, k, w) || merge_inserts || crate::rerun::epq::at_run::beside(gx, k, w)
 }
 
 fn two_plans_served(gx: &crate::graph::Gx<'_, '_>) -> bool {
@@ -238,12 +242,12 @@ fn two_plans_served(gx: &crate::graph::Gx<'_, '_>) -> bool {
     let cte_merge_inserts = |k: usize, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>| w.cmd == Cmd::Merge && gx.cte_write(k) && w.on_conflict.is_none() && w.merge.as_ref().is_some_and(super::merge::nm::insert_only);
     gx.pipelines().iter().enumerate().all(|(k, p)| {
         p.ops.iter().all(|o| match o {
-            Op::Write(w) => insert(w) || cte_rechecks_in_ir(k, w) || own_copies(k, w) || merge_inserts(k, w) || cte_merge_in_ir(k, w) || cte_merge_inserts(k, w),
+            Op::Write(w) => insert(w) || cte_rechecks_in_ir(k, w) || own_copies(k, w) || merge_inserts(k, w) || cte_merge_in_ir(k, w) || cte_merge_inserts(k, w) || crate::rerun::epq::at_run::beside(gx, k, w),
             // D3488 CTECLAIM: or a writing CTE's job-queue claim, its lock and its write each rechecked in its own IR
             // D3507: or CTELOCK's claim beside the statement's write and data-modifying CTEs' writes rechecking in
             // their IR
             // D3506 SETLOCK: or a lock in a hashed SubPlan's plan, its own Program.locks entry rechecked in the IR
-            Op::Lock(_) => super::rowop_epq::claim_lock(gx, k) || crate::rerun::epq::beside::cte_claim_beside(gx, k) || crate::rerun::epq::set_lock::locks(gx).iter().any(|x| x.0 == k),
+            Op::Lock(_) => super::rowop_epq::claim_lock(gx, k) || crate::rerun::epq::beside::cte_claim_beside(gx, k) || crate::rerun::epq::set_lock::locks(gx).iter().any(|x| x.0 == k) || crate::rerun::epq::at_run::refused(k),
             _ => true,
         })
     })
@@ -571,7 +575,7 @@ pub(crate) fn shared_site(px: &mut Px<'_, '_>, site: &Late, relid: u32, cells: u
 /// The row-op end for pipeline `k` (M1's DELETE).
 pub(crate) fn end<'g>(px: &mut Px<'g, '_>, k: usize, r: RowOp) -> PgBox<'g, dyn EndMech + 'g> {
     let (site, node, write_node, marks) = claim(px, k, r.relid, r.natts, r.plan, false);
-    mcx::pg_box_dyn!(px.mcx(), RowOpEnd { op: r.op, relid: r.relid, site, node, write_node, marks } => dyn EndMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), RowOpEnd { op: r.op, relid: r.relid, site, node, write_node, marks, at_run: crate::rerun::epq::at_run::refused(k) } => dyn EndMech + 'g)
 }
 
 /// D3681: `source` is a relation-set site's (decompose ops/append.rs `join_twin`), whose rows each carry their own relation.
@@ -664,8 +668,12 @@ impl EndMech for RowOpEnd<'_> {
         b.mark_cold(l_rc);
         b.cond_br(is_rc, (l_rc, &[]), (l_on, &[]));
         b.switch_to(l_rc);
-        let rs = b.iconst(Type::I64, recheck(src));
-        b.br(x.l_stop_in, &[out, row.next, rs]);
+        if self.at_run {
+            crate::rerun::epq::at_run::raise(b, env);
+        } else {
+            let rs = b.iconst(Type::I64, recheck(src));
+            b.br(x.l_stop_in, &[out, row.next, rs]);
+        }
         b.switch_to(l_on);
         carry
     }

@@ -1221,7 +1221,9 @@ impl<'g> Plan<'_, 'g, '_> {
         // D3506 SETLOCK: or a claim whose SubPlan steps below it all probe the sets of locks in hashed SubPlans' plans
         // (rerun/epq/set_lock.rs `probes_sets`): its own relation alone besides (`set_site`)
         let sets = crate::rerun::epq::set_lock::probes_sets(px.gx, k, j);
-        let site: fn(&gravity_decompose::PipelineNode<'_>, usize, &LockDesc<'_>) -> bool = if sets { super::lower::set_site } else if px.gx.cte_write(k) { cte_site } else { super::lower::one_site };
+        // or SubPlan steps that act on nothing (`quiet_step`)
+        let quiet = !sets && mark == 0 && crate::rerun::epq::set_lock::quiet_steps(px.gx, k, j);
+        let site: fn(&gravity_decompose::PipelineNode<'_>, usize, &LockDesc<'_>) -> bool = if sets || quiet { super::lower::set_site } else if px.gx.cte_write(k) { cte_site } else { super::lower::one_site };
         let pair = mark == 0 && Plan(px).write_pair(k, j, node, d, p.ops[j + 1..].iter().any(super::lower::limit_op), site, super::lower::limit_op);
         if pair {
             mark = Census(px.gx).claim_entry(k, super::lower::limit_op);
@@ -1256,7 +1258,7 @@ impl<'g> Plan<'_, 'g, '_> {
         // plans (rerun/epq/set_lock.rs): the redo probes sets of its own, as the LockRows' fresh EvalPlanQual estate builds
         // them
         let twin = !product && pair && sets;
-        let subs = subs || twin;
+        let subs = subs || twin || !product && pair && quiet;
         (FormId::Runner, Form::Runner(RunnerAnswer { mark, pair, sub_claim, product, subs, twin }))
     }
 }
@@ -1321,7 +1323,11 @@ fn breaker_limit(gx: &crate::graph::Gx<'_, '_>, k: usize, j: usize, d: &LockDesc
     // D3506 SETLOCK: a CTE claim's producer may probe the sets of locks in hashed SubPlans' plans
     // (rerun/epq/set_lock.rs): the slots it reads besides, the recheck's redo probing sets of its own (`breaker_lock`)
     let sets = if matches!(at, super::lower::Beside::Cte) { crate::rerun::epq::set_lock::set_slots(gx) } else { PgVec::new_in(gx.mcx) };
-    let plain = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_)) || crate::rerun::epq::set_lock::set_probe(o, &sets);
+    // or, beside the claim's write, SubPlan steps that act on nothing (set_lock.rs `quiet_step`), redone over the newest
+    // version (alone, the runner's recheck serves them)
+    let quiet = !matches!(at, super::lower::Beside::Alone) && sets.is_empty() && crate::rerun::epq::set_lock::quiet_steps(gx, q, jq);
+    let sets = if quiet { crate::rerun::epq::set_lock::quiet_slots(gx, q, jq) } else { sets };
+    let plain = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_)) || quiet && matches!(o, Op::SubPlan(_)) || crate::rerun::epq::set_lock::set_probe(o, &sets);
     let ja = r.and_then(|_| pq.ops[..jq].iter().position(|o| !plain(o)));
     let anti = match (r, ja) {
         (None, _) => None,

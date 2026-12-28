@@ -266,7 +266,7 @@ fn row_op<'g>(px: &mut Px<'g, '_>, k: usize, w: &WriteDesc<'_>) -> (PgBox<'g, dy
         let mut cells = set_cells(gx, k, w, rti);
         let plan = ret_width(gx, k, w, plan, &mut cells);
         // D652-S2: a recheck in the IR reads the newest version of the row's target from the site (write/rowop_epq.rs)
-        if super::rowop_epq::in_ir(gx, k) {
+        if super::rowop_epq::redone(gx, k) {
             cells.extend_in((cells.len()..super::rowop_epq::epq_width(w)).map(|_| Src::Null));
         }
         // UNION: rows out of a settled union of the targets' feeds are no Append arm's, so write/rowop.rs

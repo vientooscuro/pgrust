@@ -1998,12 +1998,15 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
     let lean = crate::inputs::knobs::tier0::take_lean();
     let grants0 = gravity_decompose::effects::grants();
     let (plan, composed) = loop {
-        let mut plan = Located::new(arena);
-        // the compiler's EXECUTE gates are deferred: the check is every execution's (`eval_keys`)
-        let (composed, guards) = {
+        // a refusal of a recheck lowers again, that recheck refused at run time (lowerv4 rerun/epq/at_run.rs)
+        let refuses = |c: &(Located<'static>, (gravity_lower::Result<gravity_lower::Composed>, _))| !c.0.seq.overflow && matches!(&c.1 .0, Err(r) if !r.is_interrupted() && r.native_rel == 0);
+        let (plan, (composed, guards)) = gravity_lowerv4::rerun::epq::at_run::retrying(graph, || {
+            let mut plan = Located::new(arena);
+            // the compiler's EXECUTE gates are deferred: the check is every execution's (`eval_keys`)
             let _defer = gravity_expr::nodes::func::acl_defer();
-            gravity_lowerv4::frame::frame::with_lean(lean, || gravity_lower::inputs::key::guarded(|| gravity_lower::lower_composed(arena, pcx.mcx(), graph, facts, &gravity_expr::PgCatalog, &mut plan, gravity_lower::LowerOpts { instrument: is_instrumented(), publish: is_publishing(), shape: Some(key.0) })))
-        };
+            let c = gravity_lowerv4::frame::frame::with_lean(lean, || gravity_lower::inputs::key::guarded(|| gravity_lower::lower_composed(arena, pcx.mcx(), graph, facts, &gravity_expr::PgCatalog, &mut plan, gravity_lower::LowerOpts { instrument: is_instrumented(), publish: is_publishing(), shape: Some(key.0) })));
+            (plan, c)
+        }, refuses);
         match composed {
             // a pending interrupt stopped the lowerer (D231): a cancel is the statement's error; one that raised nothing, lower again
             Err(r) if r.is_interrupted() => cancelpoll::interrupts::check()?,
