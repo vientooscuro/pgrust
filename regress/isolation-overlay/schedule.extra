@@ -570,3 +570,15 @@ test: recursion-outer-row-sort
 test: table-func-initplan
 test: two-held-builds
 test: write-union-initplan
+
+test: write-cte-claim-subplan
+
+test: write-recheck-at-run
+
+test: write-cte-fk-order
+
+test: write-cte-merge-triggers
+
+test: write-cte-merge-pairs
+
+test: write-cte-partitioned

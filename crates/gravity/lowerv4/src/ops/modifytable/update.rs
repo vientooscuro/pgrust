@@ -309,6 +309,7 @@ fn row_op<'g>(px: &mut Px<'g, '_>, k: usize, w: &WriteDesc<'_>) -> (PgBox<'g, dy
     let plan = if w.returning.is_some() && w.old_new.old { plan.with_old() } else { plan };
     let plan = crate::ops::modifytable::ret_sys::sys_update(w, plan); // D774: RETURNING's system columns, the host's
     let (loc, tid) = locate(px, node, w, built); // D838: a hashed target's junk ctid (write/update_built.rs)
+    super::delete_built::located(gx, k, w, node, loc == LocFrom::Driving);
     let decl = RowOpDecl { op: WRITE_UPDATE, relid, natts, plan, loc, conflict: false };
     (super::rowop_step::make_op(px, k, decl), cells, tid, None)
 }

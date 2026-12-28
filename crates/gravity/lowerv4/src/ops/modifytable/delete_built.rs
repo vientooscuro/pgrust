@@ -154,6 +154,15 @@ pub(super) fn placed(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &WriteDesc<'_>,
     }
 }
 
+/// Refuses write `w` of pipeline `k`, its recheck refused at run time, whose position is the driving source's (`driving`)
+/// where that source is no scan: the target's rows come out of a breaker no form takes their junk ctid from.
+pub(super) fn located(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, node: i32, driving: bool) {
+    let breaker = matches!(gx.pipelines()[k].source, gravity_decompose::Source::Breaker { .. });
+    if driving && breaker && crate::rerun::epq::at_run::refused_write(gx, w) {
+        crate::refuse!(node, Reason::Shape { why: ShapeWhy("a write whose target's rows come out of a breaker with no position") });
+    }
+}
+
 /// ROWC-UNION: every result relation of write `w` laid out as the first (its attributes' types, dropped columns and root
 /// columns by attno), so the first's RETURNING list reads any row's own cells as the multi-target host hands them back.
 /// D2783: the root column too, as `ret_map` maps (a leaf whose same-typed columns sit in another order).

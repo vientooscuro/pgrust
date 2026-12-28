@@ -416,6 +416,7 @@ pub(crate) fn make_delete<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<
     // D1933B: or the inner of one nested loop (write/nest_write.rs `dml`), as write.lock's end admits it
     let built = if w.targets.len() > 1 { None } else { crate::ops::modifytable::nest_write::dml(gx, k, w, node).or_else(|| crate::ops::modifytable::merge::admit::built_target(gx, k, w)) };
     let (loc, tid) = crate::ops::modifytable::update_built::locate(px, node, w, built);
+    super::delete_built::located(gx, k, w, node, loc == crate::face::end::LocFrom::Driving);
     let decl = RowOpDecl { op: WRITE_DELETE, relid, natts: natts as u16, plan, loc, conflict: false };
     let op = super::rowop_step::make_op(px, k, decl);
     ret.stored = super::ret_stored::of(px, k, w, node);
