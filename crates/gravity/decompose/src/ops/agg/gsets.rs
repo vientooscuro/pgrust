@@ -186,7 +186,13 @@ fn arm_order<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>, grouped: &[ArenaVec<i16>])
     let Ok(refs) = collect(b.arena, &lists, Kind::Agg, a.plan.plan_node_id) else { return false };
     let sampled = refs.iter().any(|&r| crate::effects::agg::agg_inputs(r).any(|i| Sampled::expr_reads(b, i)));
     let volatile = crate::effects::of_plan(&cx, left).acts || crate::effects::agg::volatile_inputs(&cx, &lists);
-    !volatile && !sampled && !Sampled::plan_reads(b, left) && (rewalk_cheap(left) || walks_wide(left))
+    !volatile && !sampled && !subs(&refs) && !Sampled::plan_reads(b, left) && (rewalk_cheap(left) || walks_wide(left))
+}
+
+/// An aggregate input among `refs` calls a SubPlan: the arms then read it from a run that computed it once per input row
+/// (an arm mapping it again would read one row's answer for every group), as each sorted phase of nodeAgg does.
+fn subs(refs: &[Node<'_>]) -> bool {
+    refs.iter().any(|&r| crate::effects::agg::agg_inputs(r).any(expr::has_subplan))
 }
 
 /// D1061 (the user's 05:03Z rule: a VOLATILE call runs where and as often as PostgreSQL runs it): when the node's input
@@ -228,7 +234,7 @@ impl<'p> Spool<'p> {
         let sampled = refs.iter().any(|&r| crate::effects::agg::agg_inputs(r).any(|i| Sampled::expr_reads(b, i)));
         let cx = crate::effects::Cx::new(b.stmt, b.facts, b.arena);
         let volatile = crate::effects::of_plan(&cx, left).acts || crate::effects::agg::volatile_inputs(&cx, &[&a.plan.targetlist, &a.plan.qual]);
-        let plain = !volatile && !sampled && !Sampled::plan_reads(b, left);
+        let plain = !volatile && !sampled && !subs(&refs) && !Sampled::plan_reads(b, left);
         if plain && (rewalk_cheap(left) || walks_wide(left)) {
             return Ok(None);
         }

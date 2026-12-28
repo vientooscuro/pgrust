@@ -1,0 +1,55 @@
+Parsed test spec with 1 sessions
+
+starting permutation: one many sets pct sorted
+step one: SELECT x.id, array_agg((SELECT count(*) FROM gas_s s WHERE s.id <= x.id)) FROM gas_x x WHERE id < 4 GROUP BY ROLLUP (x.id) ORDER BY 1;
+id|array_agg
+--+---------
+ 1|{1}      
+ 2|{2}      
+ 3|{3}      
+  |{1,2,3}  
+(4 rows)
+
+step many: SELECT x.g, string_agg((SELECT sum(s.id) FROM gas_s s WHERE s.id <= x.id)::text, ',' ORDER BY x.id) FROM gas_x x GROUP BY ROLLUP (x.g) ORDER BY 1;
+g|string_agg       
+-+-----------------
+0|6,15             
+1|1,10,15          
+2|3,15             
+ |1,3,6,10,15,15,15
+(4 rows)
+
+step sets: SELECT x.g, x.id, max((SELECT max(s.id)::text FROM gas_s s WHERE s.id <= x.id)), sum((SELECT count(*) FROM gas_s s WHERE s.id <= x.id)) FROM gas_x x GROUP BY GROUPING SETS ((x.g), (x.id), ()) ORDER BY 1, 2;
+g|id|max|sum
+-+--+---+---
+0|  |  5|  8
+1|  |  5| 10
+2|  |  5|  7
+ | 1|  1|  1
+ | 2|  2|  2
+ | 3|  3|  3
+ | 4|  4|  4
+ | 5|  5|  5
+ | 6|  5|  5
+ | 7|  5|  5
+ |  |  5| 25
+(11 rows)
+
+step pct: SELECT x.g, percentile_disc(0) WITHIN GROUP (ORDER BY (SELECT sum(s.id) FROM gas_s s WHERE s.id < x.id)) FROM gas_x x GROUP BY ROLLUP (x.g) ORDER BY 1;
+g|percentile_disc
+-+---------------
+0|              3
+1|              6
+2|              1
+ |              1
+(4 rows)
+
+step sorted: SET enable_hashagg = off; SELECT x.g, string_agg((SELECT x.t || count(*) FROM gas_s s WHERE s.id <= x.id), ',' ORDER BY x.id) FROM gas_x x GROUP BY ROLLUP (x.g) ORDER BY 1;
+g|string_agg                 
+-+---------------------------
+0|x33,x65                    
+1|x11,x44,x75                
+2|x22,x55                    
+ |x11,x22,x33,x44,x55,x65,x75
+(4 rows)
+
