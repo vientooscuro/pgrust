@@ -26,6 +26,7 @@ use gravity_ir::builder::{FunctionBuilder, ProgramBuilder};
 use gravity_ir::{Block, IntBinOp, IntCond, Type, Value};
 use gravity_program::{NumTypmod, Pipeline, Rep, Until};
 use types_nodes::list::NodeList;
+use types_nodes::Node;
 
 use crate::rerun::spool::child::Child;
 use crate::rerun::spool::rec::Rec;
@@ -162,6 +163,7 @@ fn make_end<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn EndMech + 'g
         px.hold(k, l);
     }
     let (rec, _) = Rec::declare(px, k, k, p.node_id, cols, 0);
+    let rec = rec.without(unread(px.gx, k));
     // D1107's eager refill (rerun/spool/form.rs `refilled`): a rerun set's member runs at every re-open of its owner
     let refill = px.gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(k as u16)));
     if refill {
@@ -169,6 +171,40 @@ fn make_end<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn EndMech + 'g
         crate::rerun::sets::reset_fill(px, k, &[rec.words().1], node);
     }
     mcx::pg_box_dyn!(px.mcx(), Fill { rec, refill, fresh: None, ahead } => dyn EndMech + 'g)
+}
+
+/// The columns of Material fill `k`'s row that its heap scan leaves out (decompose drafts no lane for a column no
+/// node reads: a cross join's inner whose rows alone count): bare entries over them, through the projections below the
+/// Spool. Any other source or op below it: none, and a missing cell refuses (`Rec::store`).
+pub(crate) fn unread<'g>(gx: &crate::graph::Gx<'g, '_>, k: usize) -> PgVec<'g, i16> {
+    let p = &gx.pipelines()[k];
+    let none = || PgVec::new_in(gx.mcx);
+    let Source::Range { site, am: gravity_decompose::Am::Heap, .. } = &p.source else { return none() };
+    let mut have: PgVec<'g, i16> = site.lanes().iter().filter_map(|l| if let gravity_program::LaneId::Attr(a) = l.id { Some(a) } else { None }).collect_in(gx.mcx);
+    let mut out = none();
+    for op in p.ops[..p.ops.len() - 1].iter() {
+        match op {
+            Op::Filter(_) | Op::Gate(_) => {}
+            Op::Project(l) => {
+                let kept = |e: Node<'_>| crate::step::project::bare_var(e.as_target_entry().map_or(e, |t| t.expr)).is_none_or(|a| have.contains(&a));
+                let (some, no): (Vec<_>, Vec<_>) = l.iter().enumerate().map(|(r, e)| (r as i16 + 1, kept(e))).partition(|x| x.1); // alloc: Program
+                have = some.into_iter().map(|x| x.0).collect_in(gx.mcx);
+                out = no.into_iter().map(|x| x.0).collect_in(gx.mcx);
+            }
+            _ => return none(),
+        }
+    }
+    out
+}
+
+/// The columns pipeline `k`'s row carries when it reads a Material's spool whose fill leaves some out (`unread`): a bare
+/// entry over another passes on as no cell (step/project.rs `carried`); `None` for any other pipeline.
+pub(crate) fn carried<'g>(gx: &crate::graph::Gx<'g, '_>, k: usize) -> Option<PgVec<'g, i16>> {
+    let &Source::Breaker { slot } = &gx.pipelines()[k].source else { return None };
+    let f = gx.life_of(k, slot)?.0 as usize;
+    let [.., Op::Project(cols), Op::Join(JoinDesc::Spool)] = &gx.pipelines()[f].ops[..] else { return None };
+    let out = unread(gx, f);
+    (!out.is_empty()).then(|| (1..=cols.len() as i16).filter(|a| !out.contains(a)).collect_in(gx.mcx))
 }
 
 /// S2a (nest/union_arms.rs): a settled union's feed end over the union's record; `refill`: it empties the record at its
@@ -356,7 +392,7 @@ fn make_reader<'g, 'p>(px: &mut Px<'g, 'p>, ik: usize, slot: u8) -> PgBox<'g, dy
         return union_reader(px, (ik, kf), cols, w_j, node);
     }
     if !pull {
-        let rec = Rec::find(px, kf, node, cols);
+        let rec = Rec::find(px, kf, node, cols).without(unread(gx, kf));
         // D1108's held form: the Material slot's index among the nest pipeline's consumed regions, whose run the fill's
         // merge stamped held when the fill raised
         let held = px.held_sort.contains(&kf).then(|| {
@@ -420,6 +456,7 @@ fn make_reader<'g, 'p>(px: &mut Px<'g, 'p>, ik: usize, slot: u8) -> PgBox<'g, dy
         shape(node, LOUD_CHILD);
     }
     let (rec, st) = Rec::declare(px, ik, kf, node, cols, if locked { 4 } else { 2 });
+    let rec = rec.without(unread(gx, kf));
     st_at.set(st);
     let cap = body.iter().filter(|_| locked).find_map(|o| match crate::frame::iface::demand(o) {
         Some(d) => if let Bound::Const(n) = d.count { Some(*n) } else { None },

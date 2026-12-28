@@ -36,6 +36,9 @@ pub(crate) struct Rec<'g> {
     /// 0), where a spooled drain puts its drained row at the sealed count (`store` unbumped) and `read` reads record `count`
     /// from (drain/spool.rs `DrainReader`): the merged cell takes no record (exec ops/material/raw.rs `op_merged`).
     put: Option<u16>,
+    /// The columns (attno) the child's scan leaves out, as no node above the spool reads them: stored NULL, read back as no
+    /// cell, so a reader of one refuses.
+    absent: Option<PgVec<'g, i16>>,
 }
 
 impl<'g> Rec<'g> {
@@ -57,7 +60,7 @@ impl<'g> Rec<'g> {
         // the proto names every word (the handle, the count, the extras), so a recheck that reruns the
         // fill can lay its own empty spool over all of them (exec rerun/epq.rs `fresh_spools`)
         px.declare_proto(Proto::new(ProtoKind::Spool, k as u16).peer(fill as u16).words(h, 2 + extra).arg(bytes as u64));
-        (Rec { tfs, bytes, h, n: h + 1, node, owned: false, put: None }, h + 2)
+        (Rec { tfs, bytes, h, n: h + 1, node, owned: false, put: None, absent: None }, h + 2)
     }
 
     /// D3040: this record's spool made OWNED (`m8::SPOOL_OWNED` on its proto): a parallel fill, each owner (its ctx's
@@ -93,6 +96,16 @@ impl<'g> Rec<'g> {
         self
     }
 
+    /// This record with the columns `absent` left out (`Rec::absent`); its fill's end and its readers name the same ones.
+    pub(crate) fn without(mut self, absent: PgVec<'g, i16>) -> Rec<'g> {
+        self.absent = Some(absent).filter(|a| !a.is_empty());
+        self
+    }
+
+    fn left_out(&self, c: usize) -> bool {
+        self.absent.as_ref().is_some_and(|a| a.contains(&(c as i16 + 1)))
+    }
+
     /// The record fill pipeline `fill`'s end declared (`declare`), for its reader.
     pub(crate) fn find(px: &Px<'g, '_>, fill: usize, node: i32, cols: &NodeList<'_>) -> Rec<'g> {
         let tfs = types(px, node, cols);
@@ -106,14 +119,14 @@ impl<'g> Rec<'g> {
         };
         let h = p.words.base;
         let owned = p.arg & m8::SPOOL_OWNED != 0;
-        Rec { bytes: record_bytes(tfs.len()), tfs, h, n: h + 1, node, owned, put: None }
+        Rec { bytes: record_bytes(tfs.len()), tfs, h, n: h + 1, node, owned, put: None, absent: None }
     }
 
     /// setop.recursive's two tables (worklist setop P6): the record a spool declared at handle word `h` holds (its count
     /// word after it), found by the word, never by a peer: the recursive union swaps two spools' words each generation.
     pub(crate) fn by_words(px: &Px<'g, '_>, h: u16, node: i32, cols: &NodeList<'_>) -> Rec<'g> {
         let tfs = types(px, node, cols);
-        Rec { bytes: record_bytes(tfs.len()), tfs, h, n: h + 1, node, owned: false, put: None }
+        Rec { bytes: record_bytes(tfs.len()), tfs, h, n: h + 1, node, owned: false, put: None, absent: None }
     }
 
     /// D3054: whether the spool is owned (`owned`): its count is the sealed one, read after the fill.
@@ -199,8 +212,12 @@ impl<'g> Rec<'g> {
     /// `cells` stored as record `n` (the count); `bump`: the count bumped (`append`), else the record is `n`'s until the
     /// next store (nest/spool_drain.rs's put at the count).
     pub(crate) fn store(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, cells: &[Option<CellRef<'_>>], bump: bool) {
+        let (zero, none) = (env.zero, b.bconst(true));
         let mut cx = env.lx(b, self.node);
         let vals: PgVec<'_, (Value, Value)> = self.tfs.iter().enumerate().map(|(c, tf)| {
+            if self.left_out(c as usize) {
+                return (zero, none);
+            }
             let Some(cr) = cells.get(c).copied().flatten() else { shape(self.node, "a spooled column past the child's row") };
             crate::rep::datum(&mut cx, cr, tf)
         }).collect_in(env.mcx);
@@ -308,7 +325,7 @@ impl<'g> Rec<'g> {
             let life = CellLife { until: Until::Row, home: CellHome::FrameSlot };
             Cell { rep: Rep::of_storage(tf.typlen, tf.byval), typid: tf.typid, num: NumTypmod::NONE, life, at: At::Slot(c as u16), null: Nullable::Maybe }
         }).collect_in(mcx);
-        RowVals { row: Row { cells }, cols: (0..nc as u16).map(Some).collect_in(mcx), vals, carry, next, at: j }
+        RowVals { row: Row { cells }, cols: (0..nc as u16).map(|c| (!self.left_out(c as usize)).then_some(c)).collect_in(mcx), vals, carry, next, at: j }
     }
 }
 

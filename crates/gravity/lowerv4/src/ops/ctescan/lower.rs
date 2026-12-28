@@ -540,6 +540,15 @@ pub(crate) fn carried<'g>(gx: &Gx<'g, '_>, k: usize) -> Option<PgVec<'g, i16>> {
     kept(gx, q, cols.len())
 }
 
+/// The columns an anonymous store (a pulled Material's) keeps where its scan leaves out one no node reads.
+fn unread_out<'g>(gx: &Gx<'g, '_>, k: usize, ncols: usize) -> Option<PgVec<'g, i16>> {
+    if is_cte(gx, k) || !crate::lifetime::cte::pulled_material(gx, k) {
+        return None;
+    }
+    let out = crate::ops::material::lower::unread(gx, k);
+    (!out.is_empty()).then(|| (1..=ncols as i16).filter(|a| !out.contains(a)).collect_in(gx.mcx))
+}
+
 /// The record of the columns `keep` names (`None`: every column), each column's type facts (rerun/spool/rec.rs `types`).
 fn kept_types<'g>(px: &Px<'g, '_>, node: i32, cols: &NodeList<'_>, keep: &[i16]) -> PgVec<'g, TypeFacts> {
     keep.iter().map(|&a| {
@@ -553,7 +562,7 @@ fn kept_types<'g>(px: &Px<'g, '_>, node: i32, cols: &NodeList<'_>, keep: &[i16])
 /// declared once per CTE by its end or its first reader.
 fn object<'g>(px: &mut Px<'g, '_>, k: usize, node: i32) -> (Rec<'g>, Option<PgVec<'g, i16>>, u16, u16) {
     let cols = cols(px, k, node);
-    let keep = kept(px.gx, k, cols.len());
+    let keep = kept(px.gx, k, cols.len()).or_else(|| unread_out(px.gx, k, cols.len()));
     let find = |px: &Px<'g, '_>| match &keep {
         None => Rec::find(px, k, node, cols),
         Some(keep) => Rec::find_tfs(px, k, node, kept_types(px, node, cols, keep)),

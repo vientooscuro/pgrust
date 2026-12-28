@@ -122,7 +122,7 @@ fn carried<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> Option<PgVec<'g, i16>
     // D2633: a CteScan's row carries the columns its CTE's store keeps (ops/ctescan/lower.rs `carried`)
     let mut cols = match lanes {
         Some(cols) => crate::ops::scan::index_only::row_cols(px.gx, k, cols),
-        None => crate::ops::ctescan::lower::carried(px.gx, k)?,
+        None => crate::ops::ctescan::lower::carried(px.gx, k).or_else(|| crate::ops::material::lower::carried(px.gx, k))?,
     };
     for op in px.gx.pipelines()[k].ops[..j].iter() {
         match op {

@@ -1,0 +1,27 @@
+Parsed test spec with 1 sessions
+
+starting permutation: counted filtered read empty
+step counted: SELECT w + 1 FROM (SELECT sum(b.p) w FROM cju_t o CROSS JOIN (SELECT max(a) p FROM cju_t) b) s;
+?column?
+--------
+      26
+(1 row)
+
+step filtered: SELECT w + 1 FROM (SELECT count(b.p) w FROM cju_t o CROSS JOIN (SELECT max(a) p FROM cju_t) b WHERE o.a > 2) s;
+?column?
+--------
+       4
+(1 row)
+
+step read: SELECT w || '!' FROM (SELECT max(o.b || b.p) w FROM cju_t o CROSS JOIN (SELECT max(a) p FROM cju_t) b) s;
+?column?
+--------
+x55!    
+(1 row)
+
+step empty: SELECT w + 1 FROM (SELECT sum(b.p) w FROM cju_e o CROSS JOIN (SELECT max(a) p FROM cju_t) b) s;
+?column?
+--------
+        
+(1 row)
+
