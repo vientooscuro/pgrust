@@ -1,0 +1,50 @@
+Parsed test spec with 1 sessions
+
+starting permutation: full empty chain sum group
+step full: SELECT o, x FROM generate_series(5, 7) WITH ORDINALITY f(v, o) FULL JOIN smt_t ON o = x ORDER BY 1, 2;
+o|x
+-+-
+1|1
+2| 
+3| 
+ |6
+ |7
+ |9
+(6 rows)
+
+step empty: SELECT o, x FROM unnest(ARRAY[]::text[]) WITH ORDINALITY f(v, o) FULL JOIN smt_t ON o = x ORDER BY 1, 2;
+o|x
+-+-
+ |1
+ |6
+ |7
+ |9
+(4 rows)
+
+step chain: SELECT f.o, x, g.o FROM generate_series(5, 7) WITH ORDINALITY f(v, o) FULL JOIN smt_t ON f.o = x FULL JOIN generate_series(1, 2) WITH ORDINALITY g(v, o) ON x = g.o ORDER BY 1, 2, 3;
+o|x|o
+-+-+-
+1|1|1
+2| | 
+3| | 
+ |6| 
+ |7| 
+ |9| 
+ | |2
+(7 rows)
+
+step sum: SELECT count(*), sum(x) FROM generate_series(5, 7) WITH ORDINALITY f(v, o) FULL JOIN smt_t ON o = x;
+count|sum
+-----+---
+    6| 23
+(1 row)
+
+step group: SELECT o, count(x) FROM generate_series(5, 7) WITH ORDINALITY f(v, o) FULL JOIN smt_t ON o = x GROUP BY o ORDER BY 1;
+o|count
+-+-----
+1|    1
+2|    0
+3|    0
+ |    3
+(4 rows)
+

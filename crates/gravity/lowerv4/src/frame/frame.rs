@@ -549,13 +549,20 @@ fn lower_fn<'m>(pb: &mut ProgramBuilder, core: Core, hir: Ir, exs: &'m [Ex<'_>],
     };
     // D2580: the count reached, once written back, flushes the holding steps after the step met (`Env::full`), else is done
     let l_full_then = if env.full_from.is_some() { b.create_block(&[]) } else { x.l_done };
-    let ends = (if once { x.l_done } else { l_loop }, l_full_then);
+    // a once source has no second window to meet its end at: a holding step's rows leave at the end of the one it has
+    let l_once = if once && flushes { b.create_block(&[]) } else { x.l_done };
+    let ends = (if once { l_once } else { l_loop }, l_full_then);
     match m.site {
         Some(k) => stop::define_exits(&mut b, &mut env, &x, ends, WriteBack::Site(k), &mut finish),
         None => {
             let mut own = |b: &mut FunctionBuilder<'_>, env: &mut Env, out: Value, cur: Value| src.write_back(b, env, cur, out);
             stop::define_exits(&mut b, &mut env, &x, ends, WriteBack::Own(&mut own), &mut finish)
         }
+    }
+    if once && flushes && reached(&b, l_once) {
+        b.switch_to(l_once);
+        let from = b.iconst(Type::I64, -1);
+        b.br(l_end, &[from]);
     }
     if let Some(f) = env.full_from.filter(|_| reached(&b, l_full_then)) {
         b.switch_to(l_full_then);
