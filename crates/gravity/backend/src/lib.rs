@@ -937,8 +937,8 @@ impl Module {
     }
 
     /// The IR; `None` once `made` is set. A run that took it ends on it.
-    fn ir(&self) -> Option<std::sync::Arc<Program>> {
-        pgsync::lock(&self.ir).clone()
+    fn ir(&self) -> Option<IrHold> {
+        pgsync::lock(&self.ir).clone().map(|p| IrHold(Some(p)))
     }
 
     fn made(&self) -> &std::sync::Arc<cache::Entry> {
@@ -961,23 +961,33 @@ impl Module {
 
     fn free(&self) {
         let gone = pgsync::lock(&self.ir).take();
-        gone.into_iter().for_each(let_go);
+        drop(IrHold(gone));
     }
 
     fn promoted(&self, es: &[Func], i: usize) -> Result<Code, String> {
         let Some(ir) = self.ir() else { return Ok(cache::code_of(self.made(), es[i])) };
-        let code = promoted(&ir, es, i, self.key);
-        let_go(ir);
-        let code = code?;
+        let code = promoted(ir.program(), es, i, self.key)?;
+        drop(ir);
         self.land();
         Ok(code)
     }
 }
 
-/// A hold on a module's IR ends; the last one frees it where it was made (`tiered_codes`), on the program caches' account.
-fn let_go(ir: std::sync::Arc<Program>) {
-    let _home = (std::sync::Arc::strong_count(&ir) == 1).then(|| cache::home().enter());
-    drop(ir);
+/// A hold on a module's IR. It ends, an unwind's way too, on the program caches' account, where the IR was made
+/// (`tiered_codes`): any hold may be the last, which frees it.
+struct IrHold(Option<std::sync::Arc<Program>>);
+
+impl IrHold {
+    fn program(&self) -> &std::sync::Arc<Program> {
+        self.0.as_ref().expect("held until the drop")
+    }
+}
+
+impl Drop for IrHold {
+    fn drop(&mut self) {
+        let _home = cache::home().enter();
+        drop(self.0.take());
+    }
 }
 
 impl Drop for Module {
@@ -1166,6 +1176,16 @@ pub fn warm() -> PgResult<()> {
     b.ret(&[k]);
     drop(b);
     compiled_all(&pb.finish(), &[f]).map(|_| ())
+}
+
+/// One interpreted call. The one landing pad: a trap's panic (or a host's unwind) is parked and `Code::call` resumes it on
+/// return.
+fn interpret(program: &Program, entry: Func, ctx: *mut gravity_abi::Ctx) -> i64 {
+    gravity_abi::status::unwind::pad(|| match gravity_interp::Interp::new(program).run(entry, &[ctx as u64]) {
+        Ok(r) => r[0] as i64,
+        Err(trap) => panic!("gravity_backend: the interpreter trapped in {}: {trap:?}", program.func(entry).name),
+    })
+    .unwrap_or(0)
 }
 
 struct Tier0State {

@@ -83,12 +83,7 @@ gravity_abi::host! {
     pub(super) unsafe fn interp_run(state: *const (), ctx: *mut Ctx) -> i64 {
         // SAFETY: `Code::call` passes the data pointer of the `InterpState` box `interp` stored.
         let st = unsafe { &*(state as *const InterpState) };
-        // The one landing pad: a trap's panic (or a host's unwind) is parked and `Code::call` resumes it on return.
-        gravity_abi::status::unwind::pad(|| match gravity_interp::Interp::new(&st.program).run(st.entry, &[ctx as u64]) {
-            Ok(r) => r[0] as i64,
-            Err(trap) => panic!("gravity_backend: the interpreter trapped in {}: {trap:?}", st.program.func(st.entry).name),
-        })
-        .unwrap_or(0)
+        super::interpret(&st.program, st.entry, ctx)
     }
 
     /// Tier 0's run: over the module's IR, or its compiled code once that took the IR's place (between two calls of one
@@ -98,13 +93,7 @@ gravity_abi::host! {
         // SAFETY: `Code::call` passes the data pointer of the `Tier0State` box `tiered_codes` stored.
         let st = unsafe { &*(state as *const Tier0State) };
         match st.module.ir() {
-            Some(program) => {
-                let run = InterpState { program, entry: st.entry };
-                // SAFETY: `run` outlives the call; `ctx` is the caller's contract, passed on.
-                let r = unsafe { interp_run(&run as *const InterpState as *const (), ctx) };
-                super::let_go(run.program);
-                r
-            }
+            Some(ir) => super::interpret(ir.program(), st.entry, ctx),
             // SAFETY: as above; the code is the same entry's, over the same layout.
             None => unsafe { super::cache::code_of(st.module.made(), st.entry).call(ctx) },
         }
