@@ -679,6 +679,15 @@ impl Facts for RelcacheFacts<'_> {
         crate::ops::modifytable::trigger::trig_ext_of(relid as Oid)
     }
 
+    fn check_acts(&self, relid: u32) -> bool {
+        let Ok(r) = table::table_open(self.mcx, relid as Oid, NoLock) else { return true };
+        let acts = r.rd_att.constr.as_ref().is_some_and(|c| c.relchecks as usize != c.check.len() || c.check.iter().any(|k| k.ccbin.as_ref().is_none_or(|b| node_string_acts(b.as_str()))));
+        // an AFTER ROW trigger's WHEN runs as its row goes (TriggerEnabled), its function at the statement's end
+        let when = r.rd_hastriggers && relcache_seams::relation_get_trigger_desc::call(relid as Oid).map_or(true, |d| d.is_some_and(|d| d.triggers.iter().any(|t| t.tgqual.as_ref().is_some_and(|q| node_string_acts(q.as_str())))));
+        let _ = r.close(NoLock);
+        acts || when
+    }
+
     /// The routed INSERT's leaves (`route_leaves.rs`): the partition tree walked as tuple routing walks it
     /// (`pg_inherits` in OID order, detach-pending partitions left out, sub-partitioned levels descended). PostgreSQL
     /// locks a leaf only when a row first routes to it, so admission never waits on one and never keeps one (D573: a
@@ -937,6 +946,28 @@ fn write_form(r: &types_rel::Relation<'_>) -> Option<WriteForm> {
         ),
     };
     Some(WriteForm { rowsecurity: r.rd_rel.relrowsecurity, relchecks, checks, defaults })
+}
+
+/// Whether a stored expression (`pg_node_tree` text) may call user code (a function, an operator or a coercion's type past
+/// the built-in OIDs, a domain) or a builtin that runs a query of its own, moves a sequence or reads its state. Read off
+/// the text: a check asks this per lowering, and only a wrong `false` would do harm.
+fn node_string_acts(text: &str) -> bool {
+    use gravity_decompose::catalog::typefacts::FIRST_NORMAL_OID;
+    let mut words = text.split_ascii_whitespace().map(|w| w.trim_end_matches(['}', ')']));
+    while let Some(w) = words.next() {
+        match w {
+            "{COERCETODOMAIN" | "{SUBPLAN" | "{SUBLINK" | "{NEXTVALUEEXPR" => return true,
+            ":funcid" | ":opno" | ":opfuncid" | ":hashfuncid" | ":negfuncid" | ":resulttype" | ":minmaxtype" => {
+                let Some(o) = words.next().and_then(|o| o.parse::<u32>().ok()) else { return true };
+                let call = w == ":funcid" && (gravity_decompose::effects::runs_own_query(o) || types_core::quiet::call_local_state(o) || o == types_core::quiet::NEXTVAL);
+                if o >= FIRST_NORMAL_OID || call {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// D3681: one index as `write_twin` compares it: access method; (natts, key natts, unique, nulls not distinct, primary,

@@ -37,6 +37,12 @@ const CLOCKS: [u32; 2] = [2649, 274];
 /// nextval(regclass).
 const NEXTVAL: u32 = 1574;
 
+/// pg_proc: pg_notify; pg_advisory_lock(bigint), for every advisory lock function; uuidv7() and uuidv7(interval).
+const PG_NOTIFY: u32 = 3036;
+const ADVISORY: u32 = 2880;
+const UUIDV7: u32 = 6429;
+const UUIDV7_SHIFT: u32 = 6430;
+
 struct Walk<'a, 'p> {
     /// None: a reader with no statement (lowering's): every SubPlan and scanned relation is then unknown.
     stmt: Option<&'p PlannedStmt<'p>>,
@@ -81,6 +87,10 @@ struct Walk<'a, 'p> {
     poll: Option<&'a dyn Fn()>,
     /// `of_all_plans_typed`: whether an expression of a user type was met; none: not looked for.
     user_type: Option<bool>,
+    /// `each_part`: the sequences its nextval calls take a number of (0: one the call does not name).
+    numbers: ArenaVec<u32>,
+    /// `each_part`: a node calls user code no function of it names, or a builtin that runs a query of its own.
+    unseen: bool,
 }
 
 /// What a walk leaves out of the subtree it reads.
@@ -233,6 +243,56 @@ fn asks(e: Node<'_>, id: i32, holds: bool) -> bool {
         }
         _ => false,
     }
+}
+
+/// Each part of the statement alone, by its plan id (0: its own tree; a CTE's, an InitPlan's or a SubPlan's plan), with
+/// whether its code may read or write outside the statement's snapshot (user code, a builtin that runs a query, reads or
+/// sets a sequence's state or acts otherwise) and the sequences it takes numbers of. A CTE Scan or a SubPlan's call reads another part. A ModifyTable
+/// is read by its child and its own expressions (SET, VALUES, RETURNING, ON CONFLICT, MERGE actions, check options), its
+/// write apart.
+pub fn each_part<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, f: &mut dyn FnMut(i32, bool, &[u32])) {
+    let n = stmt.subplans.len() as i32;
+    for id in 0..=n {
+        let Some(root) = (if id == 0 { stmt.planTree } else { subplan_root(stmt, id) }) else { continue };
+        let mut w = Walk::new(Some(stmt), facts, arena);
+        w.identity = true;
+        w.seen.extend(1..=n); // alloc: Cold
+        match root.as_modify_table() {
+            Some(m) => w.written(m),
+            None => w.plan(root),
+        }
+        f(id, w.acts_outside(), &w.numbers);
+    }
+}
+
+/// Join `root` hands on its rows without code that may read or write outside the statement's snapshot, or a number of a
+/// sequence (`each_part`): its inputs, clauses and join quals. Its target list and filter run on the rows it hands on.
+pub fn quiet_join<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, root: Node<'p>) -> bool {
+    let mut w = Walk::new(Some(stmt), facts, arena);
+    w.identity = true;
+    w.seen.extend(1..=stmt.subplans.len() as i32); // alloc: Cold
+    let (Some(p), Some(kids)) = (root.as_plan(), root.as_plan().and_then(|p| p.lefttree.zip(p.righttree))) else { return false };
+    if !p.initPlan.is_nil() {
+        return false;
+    }
+    if let Some(j) = root.as_hash_join() {
+        [&j.join.joinqual, &j.hashclauses, &j.hashkeys].into_iter().for_each(|l| w.list(l));
+    } else if let Some(j) = root.as_merge_join() {
+        [&j.join.joinqual, &j.mergeclauses].into_iter().for_each(|l| w.list(l));
+    } else if let Some(j) = root.as_nest_loop() {
+        w.list(&j.join.joinqual);
+        for np in j.nestParams.iter() {
+            match np.as_nest_loop_param() {
+                Some(np) => w.expr(np.paramval),
+                None => w.unknown(),
+            }
+        }
+    } else {
+        return false;
+    }
+    w.plan(kids.0);
+    w.plan(kids.1);
+    !w.acts_outside() && w.numbers.is_empty()
 }
 
 /// The facts of the whole statement in one walk: its tree, then each subplan the tree did not reach. A SubPlan's or a
@@ -612,7 +672,7 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: false, arm: false, union: None, shows: false, asked: ArenaVec::new_in(arena), ctes_asked: ArenaVec::new_in(arena), poll: None, inits: ArenaVec::new_in(arena), fixed: ArenaVec::new_in(arena), verdicts: ArenaVec::new_in(arena), user_type: None } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, fixed: ArenaVec::new_in(arena), through: false, arm: false, inits: ArenaVec::new_in(arena), poll: None, ctes_asked: ArenaVec::new_in(arena), asked: ArenaVec::new_in(arena), shows: false, union: None, verdicts: ArenaVec::new_in(arena), user_type: None, numbers: ArenaVec::new_in(arena), unseen: false } // alloc: Cold
     }
 
     fn of_source(stmt: &'p PlannedStmt<'p>, facts: &'a dyn Facts, arena: ArenaRef, poll: &'a dyn Fn()) -> Walk<'a, 'p> {
@@ -678,7 +738,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             | NodeTag::T_CaseTestExpr | NodeTag::T_NullTest | NodeTag::T_BooleanTest | NodeTag::T_SQLValueFunction => false,
             _ => return false,
         };
-        if arm.is_some() && !next && self.sees(|w| {
+        if arm.is_some() && !next && self.may_see(|w| {
             w.node(e);
         }) {
             return false;
@@ -700,13 +760,13 @@ impl<'a, 'p> Walk<'a, 'p> {
     fn blind(&mut self, arms: &'p NodeList<'p>, k: Node<'p>) -> bool {
         (self.arm, self.union) = (true, Some((arms, 0)));
         self.seen.clear();
-        let sees = self.sees(|w| w.plan(k));
+        let sees = self.may_see(|w| w.plan(k));
         (self.arm, self.union) = (false, None);
         !sees
     }
 
     /// Whether a call `f` walks may see the write.
-    fn sees(&mut self, f: impl FnOnce(&mut Self)) -> bool {
+    fn may_see(&mut self, f: impl FnOnce(&mut Self)) -> bool {
         let found = core::mem::replace(&mut self.found, Found::CLEAN);
         let shows = core::mem::replace(&mut self.shows, false);
         f(self);
@@ -715,6 +775,21 @@ impl<'a, 'p> Walk<'a, 'p> {
         let sees = f.insert_moves || f.local_state || self.shows;
         self.shows = shows;
         sees
+    }
+
+    fn acts_outside(&self) -> bool {
+        self.unseen || self.found.user_call || self.found.local_state || self.found.insert_moves
+    }
+
+    /// `each_part`, `source_moves`: a ModifyTable's child and expressions.
+    fn written(&mut self, m: &'p types_nodes::plannodes::ModifyTable<'p>) {
+        match m.plan.lefttree {
+            Some(c) => self.plan(c),
+            None => self.unknown(),
+        }
+        self.list(&m.plan.qual);
+        self.list(&m.plan.initPlan);
+        self.own(m);
     }
 
     /// `source_moves`: InitPlan `i` an arm reads: whether a call of its plan may see the write (`shows`), or it is one the walk
@@ -761,7 +836,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     /// `source_moves`: a ModifyTable's own expressions (its child, qual and InitPlans are `plan`'s).
-    fn written(&mut self, m: &'p types_nodes::plannodes::ModifyTable<'p>) {
+    fn own(&mut self, m: &'p types_nodes::plannodes::ModifyTable<'p>) {
         for l in [&m.returningLists, &m.onConflictSet, &m.mergeJoinConditions] {
             self.list(l);
         }
@@ -830,6 +905,18 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// A call of `oid`, over `args` and the node's input collation where the node has them (a FuncExpr's, an OpExpr's).
     fn call(&mut self, oid: u32, args: Option<(&NodeList<'_>, u32)>) {
+        // `each_part`: a builtin that acts on nothing a table holds shows its place beside another of its kind alone, as a
+        // sequence's numbers do (pg_notify; the advisory locks); any other VOLATILE one past a draw or a clock is code
+        match oid {
+            PG_NOTIFY => self.numbers.push(PG_NOTIFY), // alloc: Cold
+            2880..=2892 | 3089..=3096 => self.numbers.push(ADVISORY), // alloc: Cold
+            UUIDV7 | UUIDV7_SHIFT => {}
+            _ => self.unseen |= !types_core::quiet::call_local_act(oid) && self.facts.func(oid).is_none_or(|p| p.volatility == crate::effects::Volatility::Volatile),
+        }
+        if let Some((l, _)) = args.filter(|_| oid == types_core::quiet::NEXTVAL) {
+            let seq = if l.len() == 1 { l.nth(0).as_const().filter(|c| !c.constisnull) } else { None };
+            self.numbers.push(seq.map_or(0, |c| c.constvalue.as_u32())); // alloc: Cold
+        }
         self.call_in(oid, args, false);
     }
 
@@ -1005,6 +1092,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             *user |= crate::catalog::expr_type::type_of(n).map_or(!clause, |ty| ty >= FIRST_NORMAL_OID);
         }
         if self.identity && n.node_tag() == NodeTag::T_NextValueExpr {
+            self.numbers.push(n.as_variant::<types_nodes::primnodes::NextValueExpr>().map_or(0, |v| v.seqid)); // alloc: Cold
             return self.call(crate::catalog::casts::NEXTVAL, None);
         }
         match self.node(n) {
@@ -1032,6 +1120,10 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
         }
         self.found.may_write |= crate::effects::node_may_write(self.facts, n);
+        let user = |o: u32| o >= FIRST_NORMAL_OID;
+        self.unseen |= n.as_func_expr().is_some_and(|x| crate::effects::runs_own_query(x.funcid))
+            || n.as_row_compare_expr().is_some_and(|r| r.opnos.iter().any(user))
+            || n.as_min_max_expr().is_some_and(|m| user(m.minmaxtype) && self.facts.type_io(m.minmaxtype).is_none_or(|t| t.0 != ENUM_IN));
         match n.node_tag() {
             // cmin, xmax, cmax: a later command of the same transaction moves them in a row the snapshot still sees
             NodeTag::T_Var if n.as_var().is_some_and(|v| (-5..=-3).contains(&v.varattno)) => self.found.reads_session = true,
@@ -1414,7 +1506,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             NodeTag::T_ModifyTable if self.through => {
                 if let Some(m) = n.as_modify_table() {
-                    self.written(m);
+                    self.own(m);
                 }
             }
             // JSON_TABLE, XMLTABLE: their expressions, and each column's input function (`filled`)

@@ -1,5 +1,6 @@
 # Two writes of tables with foreign keys, one reading the other's RETURNING rows: the checks run in the order PostgreSQL
-# queues them, so the first violation names the same constraint. Refused (0A000) where PostgreSQL may never pull the CTE.
+# queues them, so the first violation names the same constraint. Refused (0A000) where PostgreSQL may never pull the CTE, or where a
+# CTE nothing reads has an InitPlan of its own beside the statement's own write.
 
 setup
 {
@@ -25,6 +26,9 @@ step three { WITH o AS (INSERT INTO fc VALUES (5) RETURNING id), a AS (INSERT IN
 step threeok { WITH o AS (INSERT INTO fo VALUES (4, 1) RETURNING id), a AS (INSERT INTO fi SELECT o.id, 1 FROM o), b AS (INSERT INTO fl SELECT o.id FROM o) SELECT id FROM o; }
 step count { WITH o AS (INSERT INTO fo VALUES (5, 7) RETURNING id) INSERT INTO fi SELECT 10, 8 + count(o.id) FROM (SELECT id FROM fo WHERE id < 0) s LEFT JOIN o ON o.id = s.id; }
 step empty { WITH o AS (INSERT INTO fo VALUES (5, 7) RETURNING id) INSERT INTO fi SELECT 10, 8 FROM (SELECT id FROM fo WHERE id < 0) s JOIN o ON o.id = s.id; }
+step init { WITH o AS (INSERT INTO fo SELECT 6, 6 + count(*) FROM fc), p AS (DELETE FROM fl WHERE oid < (SELECT count(*) FROM fc)) INSERT INTO fi VALUES (10, 8); }
+step initdel { WITH o AS (UPDATE fo SET cust = 7 WHERE id > (SELECT count(*) FROM fc)) UPDATE fi SET cust = 8; }
+step fill { INSERT INTO fi VALUES (10, 1); }
 step merge { SET enable_hashjoin = off; SET enable_nestloop = off; }
 step anti { WITH o AS (INSERT INTO fo VALUES (5, 7) RETURNING id) INSERT INTO fi SELECT 10, 8 + count(*) FROM (SELECT id FROM fo WHERE id < 0) s WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.id = s.id); }
 step rows { SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi); }
@@ -42,3 +46,5 @@ permutation count rows
 permutation empty rows
 permutation anti rows
 permutation merge anti rows
+permutation init rows
+permutation fill initdel rows

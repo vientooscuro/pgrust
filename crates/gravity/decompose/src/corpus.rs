@@ -156,6 +156,10 @@ impl Facts for FixtureFacts {
         self.trig_exts.iter().find(|(r, _)| *r == relid).map_or(TrigExt::UNKNOWN, |(_, t)| *t)
     }
 
+    fn check_acts(&self, relid: u32) -> bool {
+        self.trig_ext(relid) == TrigExt::UNKNOWN
+    }
+
     /// The tree walk of `hosts/src/facts.rs::leaves_under` over the `-- part` lines (none under the root = unknown).
     fn partition_leaves(&self, root: u32, f: &mut dyn FnMut(LeafFact)) -> bool {
         if !self.parts.iter().any(|p| p.0 == root) {

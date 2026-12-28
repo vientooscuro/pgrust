@@ -135,6 +135,10 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
     // makes between them (their own refusals by name come first, as before D1687)
     // D3276 (DRAINED LOCK): or a drained CTE's write beside the statement's row lock (`lock_beside_drained`), which then
     // claims the program's plan as the statement's own
+    let noticed = super::pg_order::noticed(px.gx);
+    if noticed && !super::pg_order::exact(px.gx) {
+        crate::refuse!(node, Reason::Shape { why: super::pg_order::ORDER });
+    }
     let beside = px.write_plan().is_some() || plan.cte && (main_writes(px.gx) && two_plans_served(px.gx) || px.gx.lock_beside_drained());
     if beside {
         let shared = px.ext::<Arms>(Face::RowOp).filter(|c| arm && c.write_node == write_node && px.write_plan().is_some_and(|s| shares(s, &plan, several)));
@@ -149,18 +153,18 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
             }
             crate::not_built!(node, crate::admit::refusal::Variant::Kind(KindId::NestCte))
         }
-        if !super::write_order::data(px.gx) {
+        if !noticed && !super::write_order::data(px.gx) {
             crate::refuse!(node, Reason::Shape { why: super::write_order::DATA_ORDER });
         }
         // D2605 PULLED: unless every writing CTE is pulled by its readers, each ModifyTable's statement triggers then firing at
         // its own first call and end (`pulled_ends`); D2605 EARLY: unless the CTE's end is the own write pipeline's, which
         // then queues its AFTER STATEMENT events (early_as.rs)
         let pulled = pulled_ends(px.gx);
-        if !trigger_order_kept(px.gx) && !pulled && !super::early_as::declare(px) {
+        if !noticed && !trigger_order_kept(px.gx) && !pulled && !super::early_as::declare(px) {
             crate::refuse!(node, Reason::Shape { why: crate::admit::refusal::ShapeWhy("two write plans whose targets both fire statement or AFTER ROW triggers, beside a writing CTE the statement reads or under a SELECT (PG queues a writing CTE's AFTER STATEMENT events when its ModifyTable ends: D2605)") });
         }
         // D2772 POST: unless the CTE's pipelines run after the statement's own, its writer bound at the turn (post.rs)
-        if apart_order_lost(px.gx) && super::post::set(px.gx).is_none() && !pulled {
+        if !noticed && apart_order_lost(px.gx) && super::post::set(px.gx).is_none() && !pulled {
             crate::refuse!(node, Reason::Shape { why: APART_ORDER });
         }
         if !main_writes(px.gx) && px.gx.lock_beside_drained() {
@@ -345,7 +349,8 @@ pub(super) fn apart_order_lost(gx: &crate::graph::Gx<'_, '_>) -> bool {
     use gravity_decompose::ops::shared::modifytable::WriteDesc;
     let ps = gx.pipelines();
     let writes: PgVec<'_, (usize, &WriteDesc<'_>)> = (0..ps.len()).flat_map(|k| ps[k].ops.iter().filter_map(move |o| if let Op::Write(w) = o { Some((k, w)) } else { None })).collect_in(gx.mcx);
-    let unread = |k: usize| ps[k].desc.produces().is_none_or(|s| !ps.iter().any(|x| x.desc.consumes.contains(&s)));
+    // by its life: a slot number an InitPlan's aggregate reuses is no read of the CTE
+    let unread = |k: usize| !(0..ps.len()).any(|q| q != k && ps[q].desc.consumes.iter().any(|&s| gx.life_of(q, s).is_some_and(|l| l.0 as usize == k)));
     let fires = |w: &WriteDesc<'_>, f: &dyn Fn(TrigExt) -> u8| super::write_order::fires(gx, w, f);
     let own = writes.iter().any(|&(k, w)| !gx.cte_write(k) && w.cmd != Cmd::Select);
     let ctes: PgVec<'_, &WriteDesc<'_>> = writes.iter().filter(|&&(k, _)| gx.cte_write(k) && unread(k)).map(|&(_, w)| w).collect_in(gx.mcx);
@@ -535,19 +540,18 @@ pub(crate) fn writes(px: &mut Px<'_, '_>, at: &dyn Fn(usize) -> Option<usize>, p
 /// EARLY (early_as.rs) does not serve; not where PostgreSQL may skip a pull (write_order.rs `skips`); not beside post pipelines (post.rs) or a row lock, and only for INSERT / UPDATE /
 /// DELETE writes (a MERGE's statement triggers may be another writer's: fail closed).
 pub(crate) fn pulled_ends(gx: &crate::graph::Gx<'_, '_>) -> bool {
-    let ps = gx.pipelines();
-    let writes: PgVec<'_, (usize, &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>)> = (0..ps.len()).flat_map(|k| ps[k].ops.iter().filter_map(move |o| if let Op::Write(w) = o { Some((k, w)) } else { None })).filter(|(_, w)| w.cmd != Cmd::Select).collect_in(gx.mcx);
-    let ctes = writes.iter().filter(|(k, _)| gx.cte_write(*k)).count();
     // D3462: no writing CTE, no pulled ends; the trigger-order tests below read every write's targets' trigger facts (a
     // relcache entry each, per target per write: a write over 4100 leaves lowered for minutes), so they are not asked
-    if ctes == 0 {
+    let ctes = (0..gx.pipelines().len()).any(|k| gx.cte_write(k) && gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::Write(w) if w.cmd != Cmd::Select)));
+    if !ctes {
         return false;
     }
-    let locks = ps.iter().any(|p| p.ops.iter().any(|o| matches!(o, Op::Lock(_))));
-    let plain = writes.iter().all(|(_, w)| matches!(w.cmd, Cmd::Insert | Cmd::Update | Cmd::Delete) && w.merge.is_none());
-    let pulled = writes.iter().filter(|(k, _)| gx.cte_write(*k)).all(|&(k, _)| crate::frame::iface::cte_pulled_write(gx, k));
+    // a statement something of which may see the order runs in PostgreSQL's (pg_order.rs)
+    if super::pg_order::noticed(gx) {
+        return super::pg_order::pulled(gx);
+    }
     let asked = !trigger_order_kept(gx) || apart_order_lost(gx);
-    ctes > 0 && !locks && plain && pulled && asked && super::post::set(gx).is_none() && super::early_as::shape(gx).is_none() && !super::write_order::skips(gx)
+    asked && super::pg_order::pulled(gx) && super::early_as::shape(gx).is_none() && !super::write_order::skips(gx)
 }
 
 /// D2489: a later arm's plan `p` is the plan the first arm stored (`s`): equal, but for the route's leaves when `several`

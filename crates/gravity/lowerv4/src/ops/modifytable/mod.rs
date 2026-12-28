@@ -9,6 +9,7 @@ pub(crate) mod nest_outer;
 pub(crate) mod nest_ref;
 pub(crate) mod nest_write;
 pub(crate) mod onconflict;
+pub(crate) mod pg_order;
 pub(crate) mod post;
 pub(crate) mod premise;
 pub(crate) mod ret_cols;

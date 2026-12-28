@@ -140,7 +140,7 @@ fn drained<'g>(gx: &Gx<'g, '_>) -> PgVec<'g, usize> {
 }
 
 /// The statement's writes, a ModifyTable's arms as its first pipeline: (pipeline, desc).
-fn writes<'g, 'a, 'p>(gx: &'a Gx<'g, 'p>) -> PgVec<'g, (usize, &'a WriteDesc<'p>)> {
+pub(super) fn writes<'g, 'a, 'p>(gx: &'a Gx<'g, 'p>) -> PgVec<'g, (usize, &'a WriteDesc<'p>)> {
     let ps = gx.pipelines();
     let mut out: PgVec<'g, (usize, &'a WriteDesc<'p>)> = PgVec::new_in(gx.mcx);
     let mut own = false;
@@ -176,6 +176,11 @@ pub(super) fn fires(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, f: &dyn Fn(TrigExt) -> u
     let bits = super::rowop::write_bits(w) | if moves { TRIG_INSERT | TRIG_DELETE } else { 0 };
     let hit = |t: TrigExt| !t.known || f(t) & bits != 0;
     named(gx, w).iter().any(|&r| hit(gx.facts.trig_ext(r))) || spreads(gx, w) && (!w.leaves_known || w.leaves.iter().any(|l| l.has_triggers && hit(l.trig)))
+}
+
+/// A CHECK constraint, or a trigger's WHEN, of a relation write `w` reaches runs code (`Facts::check_acts`).
+pub(super) fn checked(gx: &Gx<'_, '_>, w: &WriteDesc<'_>) -> bool {
+    named(gx, w).iter().any(|&r| gx.facts.check_acts(r)) || spreads(gx, w) && (!w.leaves_known || w.leaves.iter().any(|l| gx.facts.check_acts(l.relid)))
 }
 
 /// Whether writes `a` and `b` may touch one row, or a trigger function of one see or change the other's: they write a
@@ -242,7 +247,7 @@ pub(super) fn data(gx: &Gx<'_, '_>) -> bool {
 
 /// Write `x`, a CTE's, has written its one row, or all of them, before write `y`, which reads its RETURNING rows, writes
 /// its first.
-fn after(gx: &Gx<'_, '_>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)) -> bool {
+pub(super) fn after(gx: &Gx<'_, '_>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)) -> bool {
     let Some(((id, top), s)) = read_by(gx, x, y).zip(gx.graph.stmt) else { return false };
     match super::rowop::one_row(gx, x.0, x.1) || values_row(gx, x.0) {
         true => reaches(s, top, id, false),

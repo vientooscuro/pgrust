@@ -854,6 +854,11 @@ pub trait Facts {
     fn trig_ext(&self, _relid: u32) -> crate::ops::modifytable::trig_facts::TrigExt {
         crate::ops::modifytable::trig_facts::TrigExt::UNKNOWN
     }
+    /// A row written to the relation may run code that another write, or a function reading one, shows the place of: a CHECK
+    /// constraint, or a trigger's WHEN, calling anything but quiet builtins. True when the source cannot say.
+    fn check_acts(&self, _relid: u32) -> bool {
+        true
+    }
     /// The fingerprint of the expression an index's key column `col` (0-based position, `keys[col] == 0`)
     /// computes (`pg_index.indexprs`, its `Var`s over the indexed relation as range-table index 1): none for a
     /// plain column, an unknown index or an expression `expr_fp` does not cover (D5 facts, §7 l).

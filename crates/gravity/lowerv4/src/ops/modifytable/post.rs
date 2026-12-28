@@ -16,9 +16,9 @@
 //!
 //! Fail closed (`set` is `None`, and the statement keeps D1687's order and refusals): none of the statement's own write
 //! pipelines is a CTE's (or it has none and a row lock outside every CTE, none inside one, the CTEs' targets firing no
-//! trigger: D3379 LOCKPOST); nothing reads a CTE's product, none has a RETURNING list (its rows would go to a store:
+//! trigger: D3379 LOCKPOST; or it is a SELECT and something may see the order: pg_order.rs); nothing reads a CTE's product, none has a RETURNING list (its rows would go to a store:
 //! D2815), no two CTEs write one relation, and a relation the own write and a CTE both write fires no trigger (its facts
-//! known: D3379 POSTSAME); no InitPlan but CTE links; no rerun set holds a post pipeline; a post pipeline reads only its
+//! known: D3379 POSTSAME); no rerun set holds a post pipeline; a post pipeline reads only its
 //! group's products, and no slot number is made both inside and outside the set; the set is the graph's first pipelines
 //! and not all of them. D3507 (graphile-worker's get_job: `WITH j AS (SELECT .. LIMIT 1 FOR UPDATE SKIP LOCKED), q AS
 //! (UPDATE job_queues .. FROM j ..) UPDATE jobs .. FROM j ..`): or a post pipeline also reads the store of a CTE that
@@ -81,10 +81,7 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     let n = ps.len();
     let g = gx.graph;
     let write = |k: usize| ps[k].ops.iter().find_map(|o| if let Op::Write(w) = o { Some(w) } else { None }).filter(|w| w.cmd != Cmd::Select);
-    // every InitPlan a CTE's link (`cte_write` names a CTE link's pipeline); the program serial: `mark`'s
-    if !g.init_plans.iter().all(|i| gx.cte_write(i.pipeline as usize)) {
-        return None;
-    }
+    // `cte_write` names a CTE link's pipeline; a plain InitPlan's stay with the statement's own
     let ctes: PgVec<'_, usize> = (0..n).filter(|&k| gx.cte_write(k) && write(k).is_some()).collect_in(mcx);
     if ctes.is_empty() {
         return None;
@@ -96,9 +93,8 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
         Some(l) => Some(l.0 as usize),
         None => (0..q).rev().find(|&x| ps[x].desc.produces() == Some(s)),
     };
-    // D3507: beside a claim inside a CTE that writes nothing (its lock there), a producer's readers are those of its
-    // life (`producer`), a slot number another life reuses (the own write's hash build beside q's, the claim's sort
-    // read past q's own unread store) no read of it
+    // a producer's readers are those of its life (`producer`), a slot number another life reuses (the own write's hash build
+    // beside q's, a CTE's own InitPlan's aggregate) no read of it
     let claimish = (0..n).any(|x| gx.cte_write(x) && write(x).is_none() && ps[x].ops.iter().any(|o| matches!(o, Op::Lock(_))));
     let life_readers = |q: usize| (0..n).filter(|&r| r != q && ps[r].desc.consumes.iter().enumerate().any(|(j, &s)| producer(r, j, s) == Some(q))).collect_in(mcx);
     // each CTE unread, no Append arm, no RETURNING list, its targets none of another CTE's (two ModifyTables of one
@@ -106,7 +102,7 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     let mut crels: PgVec<'_, u32> = PgVec::new_in(mcx);
     for &c in &ctes {
         let cw = write(c)?;
-        if ps[c].ops.iter().any(crate::graph::is_arm) || !if claimish { life_readers(c) } else { readers(c) }.is_empty() {
+        if ps[c].ops.iter().any(crate::graph::is_arm) || !life_readers(c).is_empty() {
             return None;
         }
         // D2815: a CTE with a RETURNING list stores its rows (nest.cte's pulled set, drained at the statement's end:
@@ -139,7 +135,8 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     let lock = |k: usize| ps[k].ops.iter().any(|o| matches!(o, Op::Lock(_)));
     let locks = own.is_empty() && (0..n).any(|k| !gx.cte_write(k) && lock(k)) && !(0..n).any(|k| gx.cte_write(k) && lock(k)) && crels.iter().all(quiet);
     match own.first() {
-        None if !locks => return None,
+        // a SELECT of its own, its rows made first where the order may show (pg_order.rs)
+        None if !locks && ((0..n).any(lock) || !super::pg_order::noticed(gx)) => return None,
         None => {}
         Some(first) => {
             let same = |w: &WriteDesc<'_>| w.cmd == first.cmd && w.targets.iter().map(|t| t.relid).eq(first.targets.iter().map(|t| t.relid));
@@ -152,6 +149,7 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     let mut groups: PgVec<'_, PgVec<'_, usize>> = ctes.iter().map(|&c| mcx::pg_vec![in mcx; c]).collect_in(mcx);
     loop {
         let fed = |q: usize, gr: &[usize]| {
+            // (by the slot: the arms that fill one share a life)
             let r = if claimish { life_readers(q) } else { readers(q) };
             !r.is_empty() && r.iter().all(|x| gr.contains(x))
         };
@@ -230,7 +228,7 @@ pub(crate) fn apart(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// it), or trigger events the D1687 order would move (rowop.rs APART_ORDER).
 fn relied(gx: &Gx<'_, '_>) -> bool {
     let ps = gx.pipelines();
-    super::rowop::apart_order_lost(gx) || super::write_order::touching(gx) || (0..ps.len()).any(|k| !gx.cte_write(k) && ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if matches!(w.cmd, Cmd::Update | Cmd::Delete))))
+    super::pg_order::noticed(gx) || super::rowop::apart_order_lost(gx) || super::write_order::touching(gx) || (0..ps.len()).any(|k| !gx.cte_write(k) && ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if matches!(w.cmd, Cmd::Update | Cmd::Delete))))
 }
 
 /// The post pipelines moved to the program's end (frame/program.rs `emit`, before the pipelines' functions are made;

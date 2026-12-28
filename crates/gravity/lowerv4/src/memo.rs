@@ -65,6 +65,8 @@ pub(crate) struct Memo {
     pub(crate) user_code: Option<(usize, bool)>,
     /// effects/visible/union.rs `reads_moves`, under the facts at the address `.0`.
     pub(crate) source_moves: Option<(usize, bool)>,
+    /// ops/modifytable/pg_order.rs `noticed`, under the facts at the address `.0`.
+    pub(crate) noticed: Option<(usize, bool)>,
     /// D3681: `Gx::reads_product`: how many graph pipelines produce a slot or hold no Append arm.
     pub(crate) products: Option<usize>,
     /// pg_order.rs `sorted_drain`: per graph pipeline, its build and its order's index in `graph.drain_orders` (outer `None`:

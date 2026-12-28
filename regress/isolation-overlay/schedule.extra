@@ -588,3 +588,5 @@ test: write-cte-order
 test: write-cte-leaf-trigger
 
 test: write-current-of-recheck
+
+test: write-cte-noticed
