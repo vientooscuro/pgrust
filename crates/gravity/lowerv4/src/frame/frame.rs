@@ -1558,14 +1558,16 @@ fn set_runners<'g>(pipelines: &[Pipeline], protos: &[gravity_program::protos::Pr
 }
 
 /// D3907: the last runner of a deferred pipeline reading pipeline `x`'s life of slot `s`, if any: the pipeline a lazy build
-/// or a LAZY hashed set runs beside, that one's own runner when it is deferred too.
+/// or a LAZY hashed set runs beside, that one's own runner when it is deferred too. One that waits for something else (a rerun
+/// set's member, an InitPlan's, a pulled plan's) may run at any later pipeline, and again: the program's last.
 fn deferred_runner(deferred: &[bool], pipelines: &[Pipeline], sets: &[Option<usize>], x: usize, s: u8) -> Option<usize> {
     let on = |m: usize| usize::try_from(pipelines[m].lazy_for).ok().or(sets[m]).filter(|&q| q > m && deferred.get(m) == Some(&true));
     let mut runner = None;
     for (m, d) in pipelines.iter().enumerate().skip(x + 1) {
         let reads = d.consumes.iter().position(|&c| c == s).is_some_and(|i| d.consumes_from.get(i).is_none_or(|l| l.0 as usize == x));
         if reads {
-            runner = runner.max(core::iter::successors(on(m), |&q| on(q)).last());
+            let last = core::iter::successors(on(m), |&q| on(q)).last();
+            runner = runner.max(last.map(|q| if deferred.get(q) == Some(&true) { pipelines.len() - 1 } else { q }));
         }
         if d.produces() == Some(s) {
             break;
@@ -2448,16 +2450,18 @@ mod tests {
         let a = arena.handle();
         let br = |slot: u8| End::Breaker(Breaker { kind: BreakerKind::HashAgg, slot, bytes: 0, budget: Budget::Share, spill: Spill::None });
         let rig = mcx::MemoryContext::new("test");
-        for (set, late, want) in [(false, 1, 3), (false, 2, -1), (true, 1, 3), (true, 2, -1)] {
+        for (set, late, member, want) in [(false, 1, false, 3), (false, 2, false, -1), (true, 1, false, 3), (true, 2, false, -1), (true, 1, true, 4), (false, 1, true, 4)] {
             let read = |k: usize| {
                 let p = Pipeline::eligible(-1, br(k as u8), 0).consuming_from_in(a, 0, LifeId(0));
                 if k != late { p } else if set { Pipeline { live_through: 3, ..p } } else { Pipeline { lazy_for: 3, ..p } }
             };
-            let mut ps = [Pipeline::eligible(-1, br(0), 0), read(1), read(2), Pipeline::eligible(-1, End::Sink, 0).consuming_from_in(a, 1, LifeId(1)).consuming_from_in(a, 2, LifeId(2))];
+            let probe = Pipeline::eligible(-1, br(3), 0).consuming_from_in(a, 1, LifeId(1)).consuming_from_in(a, 2, LifeId(2));
+            let mut ps = [Pipeline::eligible(-1, br(0), 0), read(1), read(2), probe, Pipeline::eligible(-1, End::Sink, 0).consuming_from_in(a, 3, LifeId(3))];
             let protos = [Proto::new(ProtoKind::SubHash, late as u16).arg(1 | 8 << 8 | SUBHASH_LAZY)];
-            let deferred: Vec<bool> = (0..4).map(|k| k == late).collect();
+            // `member`: the probe is a rerun set's, run again by p4
+            let deferred: Vec<bool> = (0..5).map(|k| k == late || member && k == 3).collect();
             super::hold_for_late_readers(&deferred, &mut ps, &protos[..set as usize], rig.mcx());
-            assert_eq!(ps[0].live_through, want, "set {set}, late {late}");
+            assert_eq!(ps[0].live_through, want, "set {set}, late {late}, member {member}");
         }
     }
 
