@@ -126,6 +126,11 @@ pub(crate) fn beside(gx: &Gx<'_, '_>, k: usize, w: &gravity_decompose::ops::shar
     refused(k) && w.on_conflict.is_none() && (w.checks.is_empty() || !gx.cte_write(k))
 }
 
+/// Write `w`'s recheck is refused at run time: its rows need a position alone, whatever made them.
+pub(crate) fn refused_write(gx: &Gx<'_, '_>, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>) -> bool {
+    REFUSED.with_borrow(|r| r.iter().any(|&k| gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::Write(x) if core::ptr::eq(x, w)))))
+}
+
 /// The recheck met: the statement's error.
 pub(crate) fn raise(b: &mut FunctionBuilder<'_>, env: &mut Env) {
     let h = b.declare_host_once("epq::recheck_refused", &[], Some(Type::I64), super::copy_row::raw::recheck_refused as *const () as usize, HostFlags { may_error: true, ..HostFlags::default() });

@@ -21,7 +21,7 @@ use crate::frame::frame::EndMaker;
 use crate::frame::px::Px;
 use crate::frame::row::{Carry, RowVals};
 use crate::frame::stop::Exits;
-use crate::admit::refusal::Reason;
+use crate::admit::refusal::{Reason, ShapeWhy};
 use crate::ops::Table;
 
 use crate::ops::modifytable::update_built::{junk_tid, locate, union_of, union_rel, Tid, Union};
@@ -138,9 +138,20 @@ pub(super) fn union_feeds<'g>(gx: &crate::graph::Gx<'g, '_>, k: usize, w: &Write
     let first = crate::ops::modifytable::merge::route::union_targets(gx, k, w);
     let nested = if first.is_none() { crate::ops::modifytable::update_built::nest_union(gx, k, w) } else { None };
     let in_nest = |o: &Op<'_>| nested.is_some() && matches!(o, Op::Join(JoinDesc::Nest { .. }));
+    // the arms' Sort a merge join reads (merge/route.rs `sorted_arms`), where nothing rechecks the write's row
+    let merged = |o: &Op<'_>| first.is_some() && matches!(o, Op::Join(JoinDesc::Merge { .. })) && crate::rerun::epq::at_run::refused_write(gx, w);
     let lead = nested.is_some() && crate::ops::modifytable::update_built::copied_union(gx, k, w);
-    let chain = p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).enumerate().all(|(i, o)| i == 0 && (first.is_some() || lead) || in_nest(o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_)) || crate::rerun::epq::marks::write_joins(o) || crate::ops::modifytable::update_built::left_built(gx, k, w, o));
+    let chain = p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).enumerate().all(|(i, o)| i == 0 && (first.is_some() || lead) || in_nest(o) || merged(o) || matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_)) || crate::rerun::epq::marks::write_joins(o) || crate::ops::modifytable::update_built::left_built(gx, k, w, o));
     first.or(nested).filter(|_| chain)
+}
+
+/// Refuses write `w` of several result relations whose rows pipeline `k` reads back from a breaker in no union form: they
+/// carry no locator, and no arm names their relation.
+pub(super) fn placed(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, node: i32) {
+    let p = &gx.pipelines()[k];
+    if w.targets.len() > 1 && matches!(p.source, gravity_decompose::Source::Breaker { .. }) && !p.ops.iter().any(crate::graph::is_arm) {
+        crate::refuse!(node, Reason::Shape { why: ShapeWhy("a write of several result relations whose rows come out of a breaker in no union form") });
+    }
 }
 
 /// ROWC-UNION: every result relation of write `w` laid out as the first (its attributes' types, dropped columns and root

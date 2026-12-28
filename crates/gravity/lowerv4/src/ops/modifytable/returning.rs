@@ -392,6 +392,7 @@ pub(crate) fn make_delete<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<
         ret.stored = super::ret_stored::of(px, k, w, node);
         return mcx::pg_box_dyn!(px.mcx(), DeleteRet { op, ret, tid, node, epq, union, map } => dyn StepMech + 'g);
     }
+    super::delete_built::placed(gx, k, w, node);
     // R5 (D764): an arm of several result relations deletes its own target's row under the plan write.route routed over
     // every target (write/delete.rs's own end), through the one site every arm shares (write/rowop.rs `claim`): as wide
     // as the widest target, whose first cells the host fills with the arm's deleted row

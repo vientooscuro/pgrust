@@ -64,7 +64,8 @@ pub(crate) const HELD_UNION_CALLS: &str = "a union a rerun set refills at every 
 
 /// G2(c) part 2 (merge/route.rs `union_targets`): the feeds by target index (`targets` order) of the settled union
 /// pipeline `k` reads first (its Union op, an initial pruning or none), each a heap range or index scan of one of write
-/// `w`'s result relations under filters and projections into the union's slot; else `None`.
+/// `w`'s result relations under filters and projections into the union's slot; else `None`. A write whose recheck is refused
+/// at run time takes any heap scan's feed, a bitmap scan's or one with SubPlan steps too: nothing runs it again.
 pub(crate) fn target_feeds<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) -> Option<PgVec<'g, usize>> {
     use gravity_decompose::Am;
     let ps = gx.pipelines();
@@ -80,14 +81,17 @@ pub(crate) fn target_feeds<'g>(gx: &Gx<'g, '_>, k: usize, w: &WriteDesc<'_>) -> 
         return None;
     }
     let mut by = mcx::pg_vec![in gx.mcx; usize::MAX; w.targets.len()];
+    let any = crate::rerun::epq::at_run::refused_write(gx, w);
+    let step = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Project(_)) || any && matches!(o, Op::Gate(_) | Op::SubPlan(_));
     for &f in feeds.iter() {
         let q = &ps[f];
         let (rti, relid) = match &q.source {
             Source::Range { am: Am::Heap, scanrelid, relid, .. } | Source::Index { am: Am::Heap, scanrelid, relid, only: false, .. } => (u32::from(*scanrelid), *relid),
+            Source::Bitmap { am: Am::Heap, scanrelid, relid, .. } if any => (u32::from(*scanrelid), *relid),
             _ => return None,
         };
         let Some((last, body)) = q.ops.split_last() else { return None };
-        if feed_of(q) != Some(slot) || matches!(last, Op::Filter(_) | Op::Project(_)) || !q.desc.consumes.is_empty() || !body.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_))) {
+        if feed_of(q) != Some(slot) || matches!(last, Op::Filter(_) | Op::Project(_)) || !any && !q.desc.consumes.is_empty() || !body.iter().all(step) {
             return None;
         }
         let i = w.targets.iter().position(|t| t.rti == rti && t.relid == relid)?;

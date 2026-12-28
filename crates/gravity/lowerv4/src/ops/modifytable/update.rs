@@ -285,7 +285,10 @@ fn row_op<'g>(px: &mut Px<'g, '_>, k: usize, w: &WriteDesc<'_>) -> (PgBox<'g, dy
                 let plan = match crate::ops::modifytable::ret_sys::sys_plan_at(gx, k, w) { Some(h) => plan.with_sys(h), None => plan };
                 (plan, locate(px, node, w, built))
             }
-            None => (plan, (LocFrom::Driving, None)),
+            None => {
+                super::delete_built::placed(gx, k, w, node);
+                (plan, (LocFrom::Driving, None))
+            }
         };
         let decl = RowOpDecl { op: WRITE_UPDATE, relid, natts: cells.len() as u16, plan, loc, conflict: false };
         return (super::rowop_step::make_op(px, k, decl), cells, tid, union);
