@@ -1,0 +1,74 @@
+Parsed test spec with 1 sessions
+
+starting permutation: tree dist two
+step tree: WITH RECURSIVE r(id, d) AS (SELECT 1, 0 UNION ALL SELECT e.b, d + 1 FROM r JOIN ra_e e ON e.a = r.id) SELECT count(*), max(d), sum(id) FROM r;
+count|max|   sum
+-----+---+------
+ 1001|  9|501501
+(1 row)
+
+step dist: WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT e.b % 50 + 1 FROM r JOIN ra_e e ON e.a = r.id) SELECT count(*), sum(id) FROM r;
+count| sum
+-----+----
+   50|1275
+(1 row)
+
+step two: WITH RECURSIVE r(id, d) AS (SELECT 1, 0 UNION ALL SELECT e.b, d + 1 FROM r JOIN ra_e e ON e.a = r.id) SELECT count(*) FROM r x JOIN r y ON x.id = y.id AND x.d = y.d;
+count
+-----
+ 1001
+(1 row)
+
+
+starting permutation: err stop past over endless
+step err: WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r JOIN ra_one ON true WHERE 10 / (200 - n) IS NOT NULL) SELECT count(*) FROM r;
+ERROR:  division by zero
+step stop: WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r JOIN ra_one ON true WHERE 10 / (200 - n) IS NOT NULL) SELECT n FROM r WHERE n % 50 = 0 LIMIT 3;
+  n
+---
+ 50
+100
+150
+(3 rows)
+
+step past: WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r JOIN ra_one ON true WHERE 10 / (200 - n) IS NOT NULL) SELECT max(n) FROM (SELECT n FROM r LIMIT 200) x;
+max
+---
+200
+(1 row)
+
+step over: WITH RECURSIVE r(n) AS (SELECT 2147483000 UNION ALL SELECT n + 1 FROM r JOIN ra_one ON true) SELECT count(*) FROM r;
+ERROR:  integer out of range
+step endless: WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT (n + 1) % 1000 FROM r JOIN ra_one ON true) SELECT sum(n) FROM (SELECT n FROM r LIMIT 5000) x;
+    sum
+-------
+2497500
+(1 row)
+
+
+starting permutation: begin f10 f15 end tree
+step begin: BEGIN; DECLARE ra_c CURSOR FOR WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r JOIN ra_one ON true WHERE 10 / (20 - n) IS NOT NULL) SELECT n FROM r;
+step f10: FETCH 10 FROM ra_c;
+ n
+--
+ 1
+ 2
+ 3
+ 4
+ 5
+ 6
+ 7
+ 8
+ 9
+10
+(10 rows)
+
+step f15: FETCH 15 FROM ra_c;
+ERROR:  division by zero
+step end: ROLLBACK;
+step tree: WITH RECURSIVE r(id, d) AS (SELECT 1, 0 UNION ALL SELECT e.b, d + 1 FROM r JOIN ra_e e ON e.a = r.id) SELECT count(*), max(d), sum(id) FROM r;
+count|max|   sum
+-----+---+------
+ 1001|  9|501501
+(1 row)
+
