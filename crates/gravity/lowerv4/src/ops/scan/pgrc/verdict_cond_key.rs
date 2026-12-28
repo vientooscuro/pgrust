@@ -97,7 +97,7 @@ fn lowered(p: &Program<'_>, id: NodeId, cat: &dyn Catalog<'_>, out: &mut PgVec<'
         // END`, the call's literals kept in order in its cold arm (M6-REPS, jsonb.inplace's C4 / C12 quals)
         // M6 R3 (source/jsonb_codes.rs): `CASE WHEN lane IS NULL THEN <compare> ELSE <compare over the lane> END`, whose
         // lane arm reads the compare's own literal nodes: they are read once, in the compare
-        ExprNode::Case(k) if k.arg.is_none() && matches!(span(k.whens)?.first().map(|w| &p.nodes[w.0 as usize]), Some(ExprNode::NullTest(t)) if matches!(p.nodes.get(t.arg.0 as usize), Some(ExprNode::Var(v)) if v.attno >= crate::frame::site::SHRED_AT)) => return lowered(p, *span(k.whens)?.get(1)?, cat, out),
+        ExprNode::Case(k) if k.arg.is_none() && matches!(span(k.whens)?.first().map(|w| &p.nodes[w.0 as usize]), Some(ExprNode::NullTest(t)) if matches!(p.nodes.get(t.arg.0 as usize), Some(ExprNode::Var(v)) if v.attno >= crate::frame::site::SHRED_AT && !crate::face::ext::ext_site(v.attno))) => return lowered(p, *span(k.whens)?.get(1)?, cat, out),
         ExprNode::Case(k) if k.arg.is_none() => return span(k.whens)?.iter().chain(k.default.iter()).try_for_each(|&k| lowered(p, k, cat, out)),
         _ => return None,
     };
