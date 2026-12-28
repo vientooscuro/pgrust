@@ -438,14 +438,15 @@ fn a_refused_plan_gives_way_to_the_cheapest_admitted_one() {
     let get = || GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
     let cost = |p| cached_plan_cost(CachedPlanStmtList(p), false);
     let refused = get();
-    let mut asked = Vec::new();
+    let (mut asked, mut again) = (Vec::new(), Vec::new());
     // no plan admitted: the source keeps the one it had
-    let none = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |p, _, _| {
-        asked.push(cost(p));
+    let none = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |p, _, last| {
+        if last { again.push(cost(p)) } else { asked.push(cost(p)) }
         Ok(false)
     });
     assert!(none.unwrap().is_none());
     assert_eq!(asked, [5.0, 10.0, 30.0, 40.0, 50.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0], "the cheapest first");
+    assert_eq!((again.len(), &again[..3]), (asked.len() + 1, &[1.0, 5.0, 10.0][..]), "then once more, the plan it had first");
     assert_eq!(with_source(h, |s| (s.rung, s.gplan)), (None, Some(refused)));
     // the cheapest is refused too: the next one runs, and takes the generic slot
     let new = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |p, _, _| Ok(cost(p) > 5.0)).unwrap().unwrap();
