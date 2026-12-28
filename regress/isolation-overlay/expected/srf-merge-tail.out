@@ -1,6 +1,6 @@
 Parsed test spec with 1 sessions
 
-starting permutation: full empty chain sum group
+starting permutation: full empty chain sum group except intersect
 step full: SELECT o, x FROM generate_series(5, 7) WITH ORDINALITY f(v, o) FULL JOIN smt_t ON o = x ORDER BY 1, 2;
 o|x
 -+-
@@ -47,4 +47,16 @@ o|count
 3|    0
  |    3
 (4 rows)
+
+step except: SELECT 1 EXCEPT SELECT 2 FROM smt_t;
+?column?
+--------
+       1
+(1 row)
+
+step intersect: SELECT 'a' INTERSECT ALL SELECT 'a' FROM smt_t;
+?column?
+--------
+a       
+(1 row)
 
