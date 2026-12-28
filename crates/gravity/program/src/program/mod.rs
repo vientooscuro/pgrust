@@ -607,11 +607,11 @@ impl Program {
         &self.codes[pipeline]
     }
 
-    /// Eviction weight only. A page program's entries and promotion
-    /// closures share one owned IR, already charged on the memory ledger.
+    /// Eviction weight only: the code, or what the tier-0 codes hold together until all run compiled (already charged on
+    /// the memory ledger).
     pub fn cache_bytes(&self) -> usize {
-        let ir = self.codes.iter().find_map(Code::tier0).map_or(0, |t| t.page_ir_bytes());
-        self.code_bytes().saturating_add(ir)
+        let held = self.codes.iter().find_map(Code::tier0).map_or(0, |t| t.held_bytes());
+        self.code_bytes().max(held)
     }
 
     /// The machine code the program holds: each mapping once (D3615: one compile maps every pipeline's entry, and each of

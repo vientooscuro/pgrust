@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use pgsync::OnceLock;
 
@@ -29,7 +30,9 @@ pub struct Tiered {
     failure: OnceLock<String>,
     runs: AtomicU64,
     cap: u64,
-    page_ir_bytes: usize,
+    page: bool,
+    /// What the module's tier-0 codes hold together: its IR, then the compiled module that takes the IR's place.
+    held: Arc<AtomicUsize>,
     /// D3867: a bound on the rows any plan node of the statement admitted emits (exec knobs/tier0.rs `rows_read`), which
     /// holds each pipeline's `predicted_rows` at the gate; `u64::MAX` = none.
     bound: u64,
@@ -141,8 +144,9 @@ enum StagedTo {
 }
 
 impl Tiered {
-    pub(crate) fn page_ir_bytes(&self) -> usize {
-        self.page_ir_bytes
+    /// `Code::tier0_held`'s bytes now.
+    pub fn held_bytes(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
     }
 
     /// The row cap the gate compares each pipeline's `predicted_rows` against (`pgrust.gravity_tier0_rows` at the compile).
@@ -164,7 +168,7 @@ impl Tiered {
     /// A page whose inexpensive producers would otherwise make the
     /// driver wait for the entire module before the first row.
     pub fn prefers_leader(&self) -> bool {
-        self.page_ir_bytes != 0 && !self.settled() && (self.runs() == 0 || self.compiling())
+        self.page && !self.settled() && (self.runs() == 0 || self.compiling())
     }
 
     /// A hint only. Promotion still goes through the code cache after the job ends.
@@ -263,14 +267,22 @@ impl Code {
     /// Tier-0 code over `interp`; `up` compiles (the process code cache) at the promotion; `cap` is the gate's row cap.
     pub fn tiered(interp: Code, cap: u64, up: Box<dyn Fn() -> Result<Code, String> + Send + Sync>) -> Code {
         TIER0_LIVE.store(true, Ordering::Relaxed);
-        let t = Tiered { interp, compiled: OnceLock::new(), failure: OnceLock::new(), runs: AtomicU64::new(0), cap, page_ir_bytes: 0, bound: u64::MAX, module: 0, background: std::sync::Weak::new(), up };
+        let t = Tiered { interp, compiled: OnceLock::new(), failure: OnceLock::new(), runs: AtomicU64::new(0), cap, page: false, held: Arc::new(AtomicUsize::new(0)), bound: u64::MAX, module: 0, background: std::sync::Weak::new(), up };
         Code { entry: interp_identity, bytes: 0, owner: Owner::Tiered(Box::new(t)), id: None, mapping: 0, staged: None } // alloc: Program
     }
 
-    /// Bytes of one IR shared by all the module's interpreter entries.
-    pub fn tier0_page_bytes(mut self, bytes: usize) -> Code {
+    /// The bytes all the module's tier-0 codes hold together, kept by their maker (`Program::cache_bytes`).
+    pub fn tier0_held(mut self, held: Arc<AtomicUsize>) -> Code {
         if let Owner::Tiered(t) = &mut self.owner {
-            t.page_ir_bytes = bytes;
+            t.held = held;
+        }
+        self
+    }
+
+    /// A page program's code (`Tiered::prefers_leader`).
+    pub fn tier0_page(mut self, page: bool) -> Code {
+        if let Owner::Tiered(t) = &mut self.owner {
+            t.page = page;
         }
         self
     }
@@ -458,13 +470,14 @@ mod tests {
     use super::stage_memo::{self, Split};
 
     #[test]
-    fn page_tier_charges_one_ir_without_changing_code_bytes() {
+    fn a_tier0_program_weighs_what_its_codes_hold_together() {
         use super::{Code, interp_identity};
         use crate::{End, Layout, Pipeline, Program, Reason, WritePlan, cache::ProgramCache};
         let layout = Layout { nsites: 0, out_natts: 0, out_rows: 1, scratch_bytes: 0, exec_bytes: 0 };
+        let held = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(16384));
         let entries = (0..3).map(|_| {
             let code = Code::tiered(Code::hand(interp_identity), 80, Box::new(|| Ok(Code::mapped(interp_identity, 512, Box::new(())))))
-                .tier0_page_bytes(16384);
+                .tier0_held(held.clone());
             (Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite), code)
         });
         let p = std::sync::Arc::new(Program::with_declared_pipelines(layout, &[], &[], WritePlan::SELECT, entries));
@@ -473,12 +486,14 @@ mod tests {
         assert_eq!(p.cache_bytes(), 16384);
         cache.install(p.key, p.clone());
         assert_eq!(cache.l2_bytes(), 16384);
-        // Promotion keeps both the fallback and compiler closures alive.
+        // the compiled module takes the IR's place
+        held.store(2048, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(p.cache_bytes(), 2048);
         for i in 0..3 {
             assert!(p.code_of(i).tier0().unwrap().promote());
         }
         assert_eq!(p.code_bytes(), 3 * 512);
-        assert_eq!(p.cache_bytes(), p.code_bytes() + 16384);
+        assert_eq!(p.cache_bytes(), 2048, "the module's bytes, not its codes' again");
         // A replacement subtracts the weight at insertion, not the new size.
         cache.install(p.key, p.clone());
         assert_eq!(cache.l2_bytes(), p.cache_bytes());
@@ -493,7 +508,7 @@ mod tests {
         let fresh = || Code::tiered(native(), 80, Box::new(|| Ok(Code::hand(interp_identity))));
         assert!(!fresh().tier0().unwrap().prefers_leader());
         let pending = std::sync::Arc::new(());
-        let code = fresh().tier0_page_bytes(4096).tier0_background(std::sync::Arc::downgrade(&pending));
+        let code = fresh().tier0_page(true).tier0_background(std::sync::Arc::downgrade(&pending));
         let t = code.tier0().unwrap();
         assert!(t.prefers_leader());
         t.note_run();
@@ -504,7 +519,7 @@ mod tests {
         assert!(t.settled());
         assert!(!t.prefers_leader());
 
-        let failed = Code::tiered(native(), 80, Box::new(|| Err(String::from("refusal")))).tier0_page_bytes(4096);
+        let failed = Code::tiered(native(), 80, Box::new(|| Err(String::from("refusal")))).tier0_page(true);
         let f = failed.tier0().unwrap();
         assert!(f.prefers_leader());
         assert!(!f.promote());

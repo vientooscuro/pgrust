@@ -474,6 +474,16 @@ fn touch(e: &Entry) {
     }
 }
 
+/// The module filed under `key`, neither used nor counted (tier 0's codes take it over their IR, lib.rs `Module::land`).
+pub(crate) fn filed(key: CodeKey) -> Option<Arc<Entry>> {
+    CACHE.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.map.get(&key).cloned()
+}
+
+/// `codes_of` for one entry of a module its caller holds.
+pub(crate) fn code_of(e: &Arc<Entry>, f: Func) -> Code {
+    codes_of(e, &[f]).pop().expect("one entry, one code")
+}
+
 /// The hit half of `get_or_compile_all` (tier 0's lookup, H16 (d)): `program`'s codes when its module is cached (touched,
 /// a hit counted), else `None` with nothing counted.
 pub fn lookup_all(program: &Program, entries: &[Func]) -> Option<(Vec<Code>, Outcome)> {

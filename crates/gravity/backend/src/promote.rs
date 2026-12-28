@@ -20,6 +20,8 @@ struct Job {
     // The last strong reference disappears on completion, refusal, queue removal or unwind.
     _active: Arc<()>,
     program: Arc<Program>,
+    /// Tier 0's module: its compiled code takes the IR's place (`crate::Module::land`).
+    module: Option<Arc<crate::Module>>,
     entries: Arc<[Func]>,
     /// D3811's fault injection (`crate::TIER0_HOLD_ENV`, read at server start): ms the compile holds its key first.
     hold_ms: u64,
@@ -73,8 +75,8 @@ fn pool_threads() -> usize {
 
 /// Return a non-owning handle to the queued or running compile. A refused job
 /// leaves the driver's synchronous fallback available on the next execution.
-pub(crate) fn submit(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, key: crate::cache::CodeKey) -> Weak<()> {
-    enqueue(program, entries, hold_ms, key, false)
+pub(crate) fn submit(program: Arc<Program>, module: Arc<crate::Module>, entries: Arc<[Func]>, hold_ms: u64, key: crate::cache::CodeKey) -> Weak<()> {
+    enqueue(program, Some(module), entries, hold_ms, key, false)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -86,10 +88,10 @@ pub(crate) fn spare() -> bool {
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn submit_spare(program: Arc<Program>, entries: Arc<[Func]>, key: crate::cache::CodeKey) {
-    let _ = enqueue(program, entries, 0, key, true);
+    let _ = enqueue(program, None, entries, 0, key, true);
 }
 
-fn enqueue(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, key: crate::cache::CodeKey, idle: bool) -> Weak<()> {
+fn enqueue(program: Arc<Program>, module: Option<Arc<crate::Module>>, entries: Arc<[Func]>, hold_ms: u64, key: crate::cache::CodeKey, idle: bool) -> Weak<()> {
     if !on() {
         return Weak::new();
     }
@@ -99,7 +101,7 @@ fn enqueue(program: Arc<Program>, entries: Arc<[Func]>, hold_ms: u64, key: crate
     if idle && (q.running >= pool_threads() || !q.jobs.is_empty()) {
         return Weak::new();
     }
-    if !q.push(Job { program, entries, hold_ms, key, _active: active }, COMPILE_QUEUE_MAX) {
+    if !q.push(Job { program, module, entries, hold_ms, key, _active: active }, COMPILE_QUEUE_MAX) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return Weak::new();
     }
@@ -182,6 +184,9 @@ fn run(job: Job) -> Option<Box<dyn std::any::Any + Send>> {
             None
         }
     };
+    if let Some(m) = &job.module {
+        m.land();
+    }
     drop(job);
     exit
 }
@@ -225,7 +230,7 @@ mod tests {
         drop(b);
         let program = pb.finish();
         let key = crate::cache::key_of(&program);
-        Job { program: Arc::new(program), entries: vec![f].into(), hold_ms: 0, key, _active: Arc::new(()) }
+        Job { program: Arc::new(program), module: None, entries: vec![f].into(), hold_ms: 0, key, _active: Arc::new(()) }
     }
 
     #[test]

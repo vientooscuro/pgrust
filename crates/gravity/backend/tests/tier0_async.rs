@@ -47,6 +47,26 @@ fn a_tier_zero_miss_is_filed_by_the_pool_beside_its_interpreted_run() {
     assert_eq!(cache::stats().misses, misses, "the promotion compiled nothing");
 }
 
+/// Once the pool filed the module, a tier-0 code holds that and no IR: it ran so before any promotion, promotes without the
+/// code cache, and weighs the module alone. Each program of a statement run once kept its IR, some hundreds of KB.
+#[test]
+fn a_filed_module_takes_the_irs_place_in_its_tier_zero_codes() {
+    let _cache = cache_lock();
+    std::env::set_var("PGRUST_GRAVITY_TIER0", "force");
+    let (p, f) = konst(5102);
+    let (codes, _) = mapped_cached_all(&p, &[f]).unwrap();
+    promote::quiesce();
+    let module = cache::lookup_all(&p, &[f]).expect("the pool filed it").1.bytes;
+    let t = codes[0].tier0().expect("tier-0 code");
+    assert_eq!((t.promoted(), t.held_bytes()), (false, module));
+    cache::reset();
+    assert_eq!((codes[0].kind(), call(&codes[0])), ("tier0", 5102));
+    let misses = cache::stats().misses;
+    assert!(t.promote(), "{:?}", t.failure());
+    assert_eq!((codes[0].kind(), call(&codes[0])), ("mapped", 5102));
+    assert_eq!(cache::stats().misses, misses, "nothing was compiled again");
+}
+
 #[test]
 fn callers_missing_one_key_at_once_compile_it_once() {
     let _cache = cache_lock();

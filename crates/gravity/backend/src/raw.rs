@@ -90,6 +90,20 @@ gravity_abi::host! {
         })
         .unwrap_or(0)
     }
+
+    /// Tier 0's run: over the module's IR, or its compiled code once that took the IR's place (between two calls of one
+    /// execution too, as where another session promotes the code).
+    #[unwind]
+    pub(super) unsafe fn tier0_run(state: *const (), ctx: *mut Ctx) -> i64 {
+        // SAFETY: `Code::call` passes the data pointer of the `Tier0State` box `tiered_codes` stored.
+        let st = unsafe { &*(state as *const Tier0State) };
+        match st.module.ir() {
+            // SAFETY: the state outlives the call; `ctx` is the caller's contract, passed on.
+            Some(program) => unsafe { interp_run(&InterpState { program, entry: st.entry } as *const InterpState as *const (), ctx) },
+            // SAFETY: as above; the code is the same entry's, over the same layout.
+            None => unsafe { super::cache::code_of(st.module.made(), st.entry).call(ctx) },
+        }
+    }
 }
 
 /// The wasm32 server's install path (wasm.rs): the embedder's two host imports, an installed module's entries as table

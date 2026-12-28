@@ -22,7 +22,7 @@ mod raw;
 pub mod wasm;
 pub use cache::{Lookup, Outcome};
 pub use raw::{mapped, with_row_estimate};
-use raw::{interp_run, rows_read};
+use raw::{interp_run, rows_read, tier0_run};
 
 /// The entry signature every `Code` speaks (abi-v2 §2): one `Ptr` (the ctx) in, one `I64` (the status) out.
 pub fn check_entry(program: &Program, entry: Func) -> Result<(), String> {
@@ -920,6 +920,55 @@ fn tier0_ok(program: &Program) -> Result<(), String> {
     Ok(())
 }
 
+/// What the tier-0 codes of one module share: its IR until its compiled code is filed, then that code alone. A program
+/// that never runs again would keep its IR, some ten times its code, for as long as the program tiers keep the program.
+pub(crate) struct Module {
+    key: cache::CodeKey,
+    ir: pgsync::Mutex<Option<std::sync::Arc<Program>>>,
+    made: pgsync::OnceLock<std::sync::Arc<cache::Entry>>,
+    /// `Code::tier0_held`.
+    held: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Module {
+    fn new(key: cache::CodeKey, ir: std::sync::Arc<Program>) -> std::sync::Arc<Module> {
+        let held = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(ir.bytes())); // alloc: Program
+        std::sync::Arc::new(Module { key, ir: pgsync::Mutex::new(Some(ir)), made: pgsync::OnceLock::new(), held }) // alloc: Program
+    }
+
+    /// The IR; `None` once `made` is set. A run that took it ends on it.
+    fn ir(&self) -> Option<std::sync::Arc<Program>> {
+        pgsync::lock(&self.ir).clone()
+    }
+
+    fn made(&self) -> &std::sync::Arc<cache::Entry> {
+        self.made.get().expect("the IR goes after the module is made")
+    }
+
+    /// The module's compile filed it (or failed: nothing changes): the IR goes. Not on wasm, whose codes are table
+    /// indexes the installation gives.
+    pub(crate) fn land(&self) {
+        if cfg!(target_family = "wasm") || self.made.get().is_some() {
+            return;
+        }
+        let Some(e) = cache::filed(self.key) else { return };
+        let bytes = e.bytes();
+        if self.made.set(e).is_ok() {
+            let gone = pgsync::lock(&self.ir).take();
+            self.held.store(bytes, std::sync::atomic::Ordering::Relaxed);
+            drop(gone);
+        }
+    }
+
+    fn promoted(&self, es: &[Func], i: usize) -> Result<Code, String> {
+        let Some(ir) = self.ir() else { return Ok(cache::code_of(self.made(), es[i])) };
+        let code = promoted(&ir, es, i, self.key)?;
+        drop(ir);
+        self.land();
+        Ok(code)
+    }
+}
+
 /// One tier-0 code per entry: the interpreter over a copy of the IR now, the whole module compiled through the cache at
 /// the promotion (every entry's `up` compiles it once; the later ones hit). Each code's identity is the IR's content key
 /// and its entry (D303): the program key tells two tier-0 programs of one descriptor shape apart.
@@ -930,12 +979,15 @@ fn tiered_codes(program: &Program, entries: &[Func], cap: u64, bound: u64, key: 
     // one copy of the IR for every entry's interpreter and the promotion's compile, on the program caches (it outlives the
     // statement: the codes and the compile pool hold it)
     let shared = std::sync::Arc::new(program.clone_owned(Some(cache::PROGRAM_CACHES))); // alloc: Program
-    let page_bytes = if page_leader { shared.bytes() } else { 0 };
+    for &f in entries {
+        check_entry(&shared, f).map_err(|e| Box::new(PgError::error(e)))?;
+    }
+    let module = Module::new(key, shared.clone());
     let all: std::sync::Arc<[Func]> = entries.into(); // alloc: Program
     // A zero cap reserves compilation for the first driver start.
     let pending = if cap != 0 && tier0_env() != Tier0Env::Fail && cache::budget_bytes() != 0 {
         let hold = tier0_hold_ms();
-        let job = promote::submit(shared.clone(), all.clone(), hold, key);
+        let job = promote::submit(shared, module.clone(), all.clone(), hold, key);
         // D3811 explicitly exercises cancellation while waiting for a held cache key.
         if hold == 0 { job } else { std::sync::Weak::new() }
     } else {
@@ -943,10 +995,10 @@ fn tiered_codes(program: &Program, entries: &[Func], cap: u64, bound: u64, key: 
     };
     let mut out = Vec::with_capacity(entries.len()); // alloc: Program
     for (i, &f) in entries.iter().enumerate() {
-        let t0 = interp_shared(shared.clone(), f, id).map_err(|e| Box::new(PgError::error(e)))?;
-        let (p, es) = (shared.clone(), all.clone());
-        let up = move || promoted(&p, &es, i, key);
-        out.push(Code::tiered(t0, cap, Box::new(up)).tier0_bound(bound).tier0_page_bytes(page_bytes).tier0_module(id).tier0_background(pending.clone()).with_identity(id ^ f.0 as u128)); // alloc: Program
+        let t0 = Code::interp(tier0_run, Box::new(Tier0State { module: module.clone(), entry: f })).with_identity(id ^ f.0 as u128); // alloc: Program
+        let (m, es) = (module.clone(), all.clone());
+        let up = move || m.promoted(&es, i);
+        out.push(Code::tiered(t0, cap, Box::new(up)).tier0_bound(bound).tier0_held(module.held.clone()).tier0_page(page_leader).tier0_module(id).tier0_background(pending.clone()).with_identity(id ^ f.0 as u128)); // alloc: Program
     }
     Ok((out, Outcome { lookup: Lookup::Miss, key, bytes: 0, timing: Default::default(), ns: 0 }))
 }
@@ -1093,6 +1145,11 @@ pub fn warm() -> PgResult<()> {
     b.ret(&[k]);
     drop(b);
     compiled_all(&pb.finish(), &[f]).map(|_| ())
+}
+
+struct Tier0State {
+    module: std::sync::Arc<Module>,
+    entry: Func,
 }
 
 struct InterpState {

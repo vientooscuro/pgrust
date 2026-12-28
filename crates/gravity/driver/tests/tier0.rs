@@ -262,7 +262,7 @@ fn active_compile_never_bypasses_width_or_row_limits() {
 #[test]
 fn native_scan_leaves_only_the_serial_page_tiered() {
     for (widths, rows, promote) in [([4, 0], 10, false), ([4, 2], 10, true), ([0, 0], 101, true)] {
-        let page = Code::tiered(Code::hand(k_interp), 100, Box::new(|| Ok(Code::hand(k_compiled)))).tier0_page_bytes(8192);
+        let page = Code::tiered(Code::hand(k_interp), 100, Box::new(|| Ok(Code::hand(k_compiled)))).tier0_page(true);
         let pipelines = [
             (Pipeline::eligible(-1, End::Sink, 4000), Code::hand(k_compiled)),
             (Pipeline::eligible(-1, End::Sink, rows), page),
