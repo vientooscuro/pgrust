@@ -359,7 +359,9 @@ fn trigger_order_basic(gx: &crate::graph::Gx<'_, '_>) -> bool {
     if fired.len() < 2 || fired.iter().all(one) {
         return true;
     }
-    (main_writes(gx) && fired.iter().all(|f| !f.1)) || one_row_chain(gx)
+    // two such CTEs only in the post order (post.rs), the later plan first
+    let ctes = || fired.iter().filter(|f| gx.cte_write(f.2 .0)).count();
+    (main_writes(gx) && fired.iter().all(|f| !f.1) && (ctes() < 2 || super::post::set(gx).is_some())) || one_row_chain(gx)
 }
 
 /// The writes whose targets fire statement or AFTER ROW triggers on their commands: the root written, whether the statement
