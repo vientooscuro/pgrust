@@ -514,71 +514,20 @@ fn log_duration_line(kind: i32, msec_str: &str, parsetree_list: &[RawStmt<'_>], 
     rep.finish(loc(1367, "exec_simple_query"))
 }
 
-/// Re-plan and retry (v0.4, FALLBACK-OPTIONS.md option (d), approved 2026-10-19): the planner settings each retry plans
-/// under, in order: `(defaults, settings)`, `defaults` first resetting every plan-method switch the statement's session
-/// may have turned off (`REPLAN_DEFAULTS`). Each one steers the planner away from one node family (or two) whose shapes
-/// Gravity's lowering may refuse (a Material or Memoize over a rescanned inner, a join method's drain or nest form, a
-/// parallel plan); the settings are planner costs only, so the plan's answer is the statement's whichever is chosen.
-const REPLAN_SETTINGS: &[(bool, &[(&str, &str)])] = &[
-    (false, &[("enable_material", "off")]),
-    (false, &[("enable_memoize", "off")]),
-    (false, &[("enable_hashjoin", "off")]),
-    (false, &[("enable_mergejoin", "off")]),
-    (false, &[("enable_nestloop", "off")]),
-    (false, &[("enable_hashagg", "off")]),
-    (false, &[("max_parallel_workers_per_gather", "0")]),
-    (false, &[("enable_material", "off"), ("enable_memoize", "off")]),
-    (false, &[("enable_indexscan", "off"), ("enable_indexonlyscan", "off"), ("enable_bitmapscan", "off")]),
-    (true, &[]),
-    (true, &[("enable_hashagg", "off")]),
-    (true, &[("enable_material", "off"), ("enable_memoize", "off")]),
-    (true, &[("enable_nestloop", "off")]),
-];
-
-/// The plan-method switches a `defaults` retry turns back on (a session's `SET enable_hashjoin = off` included).
-const REPLAN_DEFAULTS: &[&str] = &[
-    "enable_seqscan",
-    "enable_indexscan",
-    "enable_indexonlyscan",
-    "enable_bitmapscan",
-    "enable_tidscan",
-    "enable_sort",
-    "enable_incremental_sort",
-    "enable_hashagg",
-    "enable_material",
-    "enable_memoize",
-    "enable_nestloop",
-    "enable_mergejoin",
-    "enable_hashjoin",
-];
-
 /// The first OID of a user-made object (FirstNormalObjectId): a function, operator or domain at or past it is user code.
 const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
-/// count(*) and count(any): the aggregates whose answer is the same whatever order their rows arrive in.
-const F_COUNT_STAR: u32 = 2803;
-const F_COUNT_ANY: u32 = 2147;
-
-/// Re-plan and retry: a statement whose answer may depend on the plan that runs it, so another plan could answer what
-/// PostgreSQL's plan would not, in the statement or any subquery:
-/// - user code: a function, a domain, or an operator that is user-made or belongs to a user-made operator family (the
-///   family's support functions are what a Sort, a hash or merge join, a group or an index walk calls), or a relation
-///   with an index of a user-made operator class (a plan may walk it): their notices, side effects and errors follow the
-///   calls the plan makes;
-/// - an aggregate other than count (array_agg, string_agg, float sums and the like read their rows' order), a window
-///   function, an ARRAY(subquery) or a DISTINCT ON whose subquery has no ORDER BY, or a LIMIT / OFFSET with no ORDER BY
-///   (which rows it keeps, and in which order, is the plan's).
-struct PlanDependent {
-    /// The user code alone, and also what the planner may call on a bound value (`references_user_code`).
-    user_only: bool,
-}
+/// User code in a statement or any subquery: a function, a domain, or an operator that is user-made or belongs to a
+/// user-made operator family (the family's support functions are what a Sort, a hash or merge join, a group or an index
+/// walk calls).
+struct UserCode;
 
 /// The statement replay binds recorded arguments only to a statement whose binding and planning call no user code:
-/// `q` references none (as `PlanDependent` sees it: functions, domains, operators and their families), nor a
+/// `q` references none (as `UserCode` sees it), nor a
 /// partitioned table (a plan-time prune calls its key's support functions on the values). An index of a user-made
 /// operator class is not a reason: the planner calls its support functions (a cost estimate's GIN extractQuery) only
 /// for a clause whose operator is in its family, which the operator check already finds.
 pub(crate) fn references_user_code<'mcx>(q: &'mcx Query<'mcx>) -> PgResult<bool> {
-    nodes_core::NodeWalker::visit_query_ref(&mut PlanDependent { user_only: true }, q)
+    nodes_core::NodeWalker::visit_query_ref(&mut UserCode, q)
 }
 
 /// Operator `opno` is user-made, or a member of a user-made operator family.
@@ -591,28 +540,12 @@ fn user_operator(opno: u32) -> PgResult<bool> {
     Ok(user)
 }
 
-/// Relation `relid` has an index with a user-made operator class on a key column.
-fn user_index(relid: u32) -> PgResult<bool> {
-    let scratch = ::mcx::MemoryContext::new("replan index check");
-    for index in relcache::RelationGetIndexList(scratch.mcx(), relid)?.iter() {
-        let Some(ix) = syscache_seams::lookup_pg_index_ls_shape::call(*index)? else { continue };
-        for col in 0..ix.indnkeyatts.max(0) as i32 {
-            if syscache_seams::pg_index_indclass_element::call(*index, col)?.is_some_and(|c| c >= FIRST_NORMAL_OBJECT_ID) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-impl<'mcx> nodes_core::NodeWalker<'mcx> for PlanDependent {
+impl<'mcx> nodes_core::NodeWalker<'mcx> for UserCode {
     fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
         if nodes_core::check_functions_in_node(node, &mut |f| Ok(f >= FIRST_NORMAL_OBJECT_ID))? {
             return Ok(true);
         }
         let dependent = match node.node_tag() {
-            NodeTag::T_Aggref if !self.user_only => !matches!(node.as_aggref().map(|a| a.aggfnoid), Some(F_COUNT_STAR | F_COUNT_ANY)),
-            NodeTag::T_WindowFunc if !self.user_only => true,
             NodeTag::T_SortGroupClause => node.as_sort_group_clause().map_or(Ok(false), |c| Ok::<_, Box<types_error::PgError>>(user_operator(c.sortop)? || user_operator(c.eqop)?))?,
             NodeTag::T_MinMaxExpr => node.as_min_max_expr().is_some_and(|m| m.minmaxtype >= FIRST_NORMAL_OBJECT_ID),
             NodeTag::T_SubscriptingRef => node.as_subscripting_ref().is_some_and(|r| r.refcontainertype >= FIRST_NORMAL_OBJECT_ID),
@@ -625,10 +558,6 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for PlanDependent {
                 let r = node.as_row_compare_expr().expect("T_RowCompareExpr");
                 r.opfamilies.iter().any(|f| f >= FIRST_NORMAL_OBJECT_ID) || r.opnos.iter().try_fold(false, |u, o| Ok::<_, Box<types_error::PgError>>(u || user_operator(o)?))?
             }
-            NodeTag::T_SubLink if !self.user_only => node.as_sub_link().is_some_and(|s| {
-                s.subLinkType == types_nodes::primnodes::SubLinkType::ARRAY_SUBLINK
-                    && s.subselect.as_query().is_some_and(|q| q.sortClause.is_nil())
-            }),
             _ => false,
         };
         if dependent {
@@ -641,10 +570,6 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for PlanDependent {
     }
 
     fn visit_query_ref(&mut self, q: &'mcx Query<'mcx>) -> PgResult<bool> {
-        let cut = q.limitCount.is_some() || q.limitOffset.is_some();
-        if !self.user_only && (q.hasWindowFuncs || ((cut || q.hasDistinctOn) && q.sortClause.is_nil())) {
-            return Ok(true);
-        }
         for l in [&q.sortClause, &q.groupClause, &q.distinctClause] {
             for c in l.iter().filter_map(|n| n.as_sort_group_clause()) {
                 if user_operator(c.sortop)? || user_operator(c.eqop)? {
@@ -654,20 +579,14 @@ impl<'mcx> nodes_core::NodeWalker<'mcx> for PlanDependent {
         }
         for rte in q.rtable.iter().filter_map(|n| n.as_range_tbl_entry()) {
             if rte.rtekind == types_nodes::parsenodes::RTEKind::RTE_RELATION
-                && (if self.user_only { rte.relkind == b'p' } else { user_index(rte.relid)? })
+                && rte.relkind == b'p'
             {
                 return Ok(true);
             }
         }
         // The window and aggregate orderings' operators are SortGroupClauses too.
-        nodes_core::query_tree_walker(q, self, if self.user_only { nodes_core::QTW_EXAMINE_SORTGROUP } else { 0 })
+        nodes_core::query_tree_walker(q, self, nodes_core::QTW_EXAMINE_SORTGROUP)
     }
-}
-
-/// Re-plan and retry: query `q` sends at most one row whatever plan runs it: a plain aggregate (no GROUP BY, grouping
-/// sets, set-returning target or set operation), so no plan choice orders its rows.
-fn one_row(q: &Query<'_>) -> bool {
-    q.hasAggs && q.groupClause.is_nil() && q.groupingSets.is_nil() && !q.hasTargetSRFs && q.setOperations.is_none()
 }
 
 /// Re-plan and retry: plan `p` is one the road may plan again (a plain SELECT: no row lock, no data-modifying WITH), with
@@ -726,132 +645,6 @@ fn message_source(raw: &RawStmt<'_>, text: &str) -> PgResult<plancache::CachedPl
             Err(e)
         }
     }
-}
-
-/// Only an admission refusal is retryable. Try a known alternative
-/// first for a plain, plan-independent SELECT, then the settings one
-/// after another for a single aggregate row. `None`: the portal's start
-/// refuses it again and looks for the cheapest plan admitted (pquery
-/// `start_other_plan`).
-fn replan_refused<'mcx>(
-    mcx: Mcx<'mcx>,
-    message: MessageStatement<'_>,
-    receiver: &mut tcop_dest::DestReceiver<'_>,
-    first: &types_error::PgError,
-) -> PgResult<Option<QueryCompletion>> {
-    use gravity_entry_seams::{Replan, alternative_for};
-    let targeted = if alternative_for::is_installed() {
-        match alternative_for::call(first) {
-            Some(Replan::Avoid(methods)) => methods.iter().map(|&name| (name, "off")).collect::<Vec<_>>(), // alloc: Cold
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
-    let direct = (!targeted.is_empty()).then_some((false, targeted.as_slice(), true));
-    let search = REPLAN_SETTINGS.iter().copied().filter(|&(defaults, opts)| defaults || opts != targeted.as_slice())
-        .map(|(defaults, opts)| (defaults, opts, false));
-    for (defaults, settings, known) in direct.into_iter().chain(search) {
-        let plan = match replan_under(mcx, message, defaults, settings, known) {
-            Ok(Some(plan)) => plan,
-            // a statement the road does not take (no longer one read-only statement), or a planning error the first
-            // plan did not meet
-            Ok(None) | Err(_) => break,
-        };
-        gravity_entry_seams::replan_arm::call();
-        match gravity_entry_seams::simple::call(&plan, receiver) {
-            Err(_) if gravity_entry_seams::simple_refused_at_admission::call() => continue,
-            // Once execution begins, preserve its SQLSTATE and never retry.
-            Err(e) => {
-                gravity_entry_seams::replan_end::call(false);
-                return Err(e);
-            }
-            Ok(None) => break,
-            r => {
-                // another plan was served: the first plan's refusal line goes
-                gravity_entry_seams::replan_end::call(true);
-                if gravity_entry_seams::note_replanned::is_installed() {
-                    let mut named: Vec<String> = settings.iter().map(|(n, v)| format!("{n}={v}")).collect(); // alloc: Cold
-                    if defaults {
-                        named.insert(0, "plan methods at their defaults".to_string()); // alloc: Cold
-                    }
-                    gravity_entry_seams::note_replanned::call(&named.join(" "));
-                }
-                return r;
-            }
-        }
-    }
-    // the portal's start has its own refusal line
-    gravity_entry_seams::replan_end::call(true);
-    Ok(None)
-}
-
-/// Re-plan and retry: `message` parsed, analyzed, rewritten and planned under `settings` (after
-/// `REPLAN_DEFAULTS` back on when `defaults`); `None`
-/// when it is no longer one read-only SELECT that calls no VOLATILE function.
-fn replan_under<'mcx>(
-    mcx: Mcx<'mcx>,
-    message: MessageStatement<'_>,
-    defaults: bool,
-    settings: &[(&str, &str)],
-    known: bool,
-) -> PgResult<Option<PlannedStmt<'mcx>>> {
-    let parsetree = &message.parse(mcx)?;
-    let snapshot_set = if analyze_seams::analyze_requires_snapshot::call(parsetree) {
-        let snap = snapmgr::GetTransactionSnapshot()?;
-        snapmgr::PushActiveSnapshot(&snap)?;
-        true
-    } else {
-        false
-    };
-    let nest = guc::NewGUCNestLevel();
-    let planned = (|| -> PgResult<Option<PlannedStmt<'mcx>>> {
-        let on = REPLAN_DEFAULTS.iter().filter(|_| defaults).map(|&n| (n, "on"));
-        for (name, value) in on.chain(settings.iter().copied()) {
-            guc::set_config_option(
-                name,
-                Some(value),
-                types_guc::PGC_USERSET,
-                types_guc::PGC_S_SESSION,
-                guc::GUC_ACTION_SAVE,
-                true,
-                ERROR,
-                false,
-            )?;
-        }
-        let queries = pg_analyze_and_rewrite_fixedparams(mcx, parsetree, message.text, &[], QueryEnvHandle::NULL)?;
-        if queries.len() != 1 {
-            return Ok(None);
-        }
-        let query = queries.into_iter().next().expect("one query");
-        if query.commandType != CmdType::CMD_SELECT || query.utilityStmt.is_some() || query.hasModifyingCTE || !query.rowMarks.is_nil() {
-            return Ok(None);
-        }
-        // the order of the rows sent is the plan's (a hash join and a merge join emit one result in two orders; an ORDER
-        // BY's ties keep their input order, and equal keys may differ in bytes: numeric 1.0 and 1.00): only a statement
-        // that sends at most one row, a plain aggregate's (`PlanDependent` leaves count only), sends PostgreSQL's bytes
-        // whatever plan runs it. A targeted substitution has already
-        // passed the plan-dependence and volatility checks above.
-        if !known && !one_row(&query) {
-            return Ok(None);
-        }
-        let node = Node::mk(mcx, query)?;
-        if clauses::contain_volatile_functions(node)? || nodes_core::NodeWalker::visit(&mut PlanDependent { user_only: false }, node)? {
-            return Ok(None);
-        }
-        // SAFETY: a fresh node; this call holds its only access.
-        let query: Query<'mcx> = unsafe { node.with_mut::<Query, _>(core::mem::take) }.expect("the analyzed query");
-        let mut one = PgVec::new_in(mcx);
-        one.try_reserve_exact(1).map_err(|_| mcx.oom(1))?;
-        one.push(query);
-        let plans = pg_plan_queries(mcx, one, message.text, CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL)?;
-        Ok(plans.into_iter().next())
-    })();
-    guc::AtEOXact_GUC(false, nest);
-    if snapshot_set {
-        snapmgr::PopActiveSnapshot()?;
-    }
-    planned
 }
 
 // D4563: a statement Gravity failed leaves C's FAILED unnamed portal (its query defined) to the transaction's cleanup: an
@@ -1060,8 +853,11 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
                     gravity_entry_seams::replan_arm::call();
                 }
                 let served = match gravity_entry_seams::simple::call(&plantree_list[0], &mut greceiver) {
-                    Err(e) if replan && gravity_entry_seams::simple_refused_at_admission::call() => {
-                        replan_refused(smcx, message, &mut greceiver, &e)
+                    // the portal's start refuses it again, with a refusal line of its own, and plans it anew (pquery
+                    // `start_other_plan`)
+                    Err(_) if replan && gravity_entry_seams::simple_refused_at_admission::call() => {
+                        gravity_entry_seams::replan_end::call(true);
+                        Ok(None)
                     }
                     // the portal's start refuses it again and plans it anew (pquery `start_other_plan`, `run_replanned`)
                     Err(_)
