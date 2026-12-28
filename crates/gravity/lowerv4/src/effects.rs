@@ -1019,21 +1019,27 @@ pub(crate) fn window_acts(op: &Op<'_>, a: &dyn Fn(Node<'_>) -> bool, user_op: &d
 /// FUNCTION 1) or canonical function is user code. `DECISIONS.md` 4 (D) b: a part runs ahead unchecked only where this is
 /// false (`Px::ahead_unchecked` reads user code by the side class).
 pub(crate) fn hides_calls(gx: &Gx<'_, '_>, b: usize, windows: bool) -> bool {
-    hides_in(gx, b, windows, true, true)
+    hides_in(gx, b, windows, true, true, false)
 }
 
 /// D3566 (`licence_unchecked`'s user code): `hides_calls` with a WindowAgg read into, but a TABLESAMPLE source hides a call
 /// only through a method that is not built in or arguments that call: its draw runs no user code (a rescan drawing its
 /// sample again is the re-run rules' question, which `hides_calls` keeps for a kept build).
 pub(crate) fn hides_user_code(gx: &Gx<'_, '_>, b: usize) -> bool {
-    hides_in(gx, b, true, false, true)
+    hides_in(gx, b, true, false, true, false)
+}
+
+/// `hides_user_code`, a DISTINCT ON's first-of-run step and an INTERSECT / EXCEPT read by their equality operators, where
+/// it reads them as hiding a call.
+pub(crate) fn hides_user_code_past_runs(gx: &Gx<'_, '_>, b: usize) -> bool {
+    hides_in(gx, b, true, false, true, true)
 }
 
 /// D3788 (build_class `lazy_group_by`'s raise-only rule): `hides_user_code` over pipeline `b`'s own ops and source, not
 /// what feeds it: a pipeline the program runs between a lazy group and its reader, whose feeders run where they run
 /// whichever order the group takes (each one between is asked in turn), and a member of the group itself.
 pub(crate) fn own_hides_user_code(gx: &Gx<'_, '_>, b: usize) -> bool {
-    hides_in(gx, b, true, false, false)
+    hides_in(gx, b, true, false, false, false)
 }
 
 /// D3587 (`Px::run_ahead`): the statement calls user code somewhere: decompose rerun's F4 reading (`Found::user_call`)
@@ -1084,7 +1090,7 @@ pub(crate) fn cte_calls_builtins(gx: &Gx<'_, '_>, arena: gravity_program::ArenaR
 
 /// `hides_calls` and `hides_user_code`: `draws`, a TABLESAMPLE source hides a call (a rescan draws its sample again);
 /// `fed`, the pipelines feeding `b` (build_class `feed`) are read with it (`own_hides_user_code` reads `b` alone).
-fn hides_in(gx: &Gx<'_, '_>, b: usize, windows: bool, draws: bool, fed: bool) -> bool {
+fn hides_in(gx: &Gx<'_, '_>, b: usize, windows: bool, draws: bool, fed: bool, runs: bool) -> bool {
     use gravity_decompose::graph::{Bound, Source};
     use gravity_decompose::join::JoinDesc;
     use gravity_decompose::ops::shared::append::AppendDesc;
@@ -1135,6 +1141,8 @@ fn hides_in(gx: &Gx<'_, '_>, b: usize, windows: bool, draws: bool, fed: bool) ->
             // (`op_user_code`); what its seed and terms call is read by the union's own flags (fail closed): the term's
             // user or VOLATILE calls (`term_volatile`) and a seed or once-run term input that is not quiet (`early_quiet`)
             Op::SetOp(gravity_decompose::ops::shared::setop::SetDesc::Iter(it)) => it.term_volatile || !it.early_quiet || it.dedup.iter().any(|k| op_user_code(gx, k.opno)),
+            Op::FirstOfRun(t) if runs => t.keys.iter().any(|k| op_user_code(gx, k.opno)),
+            Op::SetOp(gravity_decompose::ops::shared::setop::SetDesc::Set { keys, tlist, .. }) if runs => keys.iter().any(|k| op_user_code(gx, k.opno)) || tlist.iter().any(|n| calls(n)),
             _ => true,
         }
     };

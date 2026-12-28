@@ -585,6 +585,7 @@ fn admit(gx: &Gx<'_, '_>, arena: ArenaRef, k: usize, slot: Option<u8>, node: i32
     let any = any || crate::rerun::spool::arm_fill::whole_union(gx, emit); // rowsecurity#343: run whole at the first arm's nest
     let any = any || crate::rerun::union_reads::every_read(gx, emit); // D3261: every CTE reader reads it whole
     let any = any || crate::rerun::union_reads::drained_write(gx, emit, &feeds); // D3499: a data-modifying CTE drains it
+    let any = any || crate::rerun::union_reads::root_write(gx, emit, &feeds); // the statement's own INSERT reads it whole
     let any = any || crate::rerun::union_reads::written_arms(gx, &feeds); // D4202: every arm reads a data-modifying CTE's store
     let any = any || sorted_input(gx, crate::rerun::inner::op_node(&ps[emit], 0), NodeTag::T_Append);
     let full = !any && (capped(gx, emit, &feeds) || crate::rerun::union_reads::full_read(gx, emit) || crate::rerun::union_reads::sink_read(gx, emit));

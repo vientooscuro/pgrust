@@ -352,6 +352,31 @@ pub(crate) fn drained_write(gx: &Gx<'_, '_>, emit: usize, feeds: &[usize]) -> bo
         })
 }
 
+/// The root-write rule: the emit is the statement's own INSERT over the union, with no RETURNING, which PostgreSQL runs to
+/// its end (ExecutorRun of a statement that returns nothing takes no row count), so it reads every arm to its end. The
+/// write and the emit's steps are `drained_write`'s; an arm may be any plan that calls no user or VOLATILE function and
+/// locks no row, over no data-modifying CTE: it reads under the statement's snapshot, so filled ahead of the writes it
+/// hands on the same rows, and an error it raises aborts the statement either way.
+pub(crate) fn root_write(gx: &Gx<'_, '_>, emit: usize, feeds: &[usize]) -> bool {
+    use crate::effects::visible::hashjoin::{groups_side, side};
+    use crate::ops::hashjoin::build_class::Side;
+    let ps = gx.pipelines();
+    let calm = |x: Node<'_>| calm_in(gx, x);
+    let silent = |f: usize| side(gx, f) != Side::UserFn && groups_side(gx, f) != Side::UserFn && !crate::effects::hides_user_code_past_runs(gx, f) && !crate::effects::fed_user_code(gx, f);
+    emit == gx.graph.root as usize
+        && gx.graph.stmt.is_some_and(|s| !s.hasModifyingCTE)
+        && !feeds.is_empty()
+        && feeds.iter().all(|&f| f < ps.len() && !rerun_member(gx, f) && silent(f))
+        && ps[emit].ops.iter().any(|op| matches!(op, Op::Write(w) if w.cmd == Cmd::Insert && w.returning.is_none()))
+        && ps[emit].ops.iter().all(|op| match op {
+            Op::Append(AppendDesc::Union { prune: None, .. }) => true,
+            Op::Filter(x) => calm(*x),
+            Op::Project(l) => l.iter().all(calm),
+            Op::Write(w) => calm_write(gx, w),
+            _ => false,
+        })
+}
+
 /// D4202, the written-arms rule (D3499's mirror: the writes under the union, not over it). Every feed reads a
 /// data-modifying CTE's store (`inner_arms::cte_arm`: filled once) through calm steps, and that CTE's producer
 /// writes (`Gx::cte_write`): PostgreSQL runs such a write to its end at the statement's end whatever its readers read
