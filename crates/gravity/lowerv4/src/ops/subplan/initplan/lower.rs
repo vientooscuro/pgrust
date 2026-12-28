@@ -169,6 +169,12 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
     if gx.graph.reruns.iter().any(|r| r.pipelines.iter().any(|&p| m.contains(&(p as usize))) && !inside(r) && !m.iter().all(|&q| r.pipelines.contains(&(q as u16)) || kept(r, q))) {
         shape(node, "an InitPlan whose members a rerun set holds only in part (D1262: PG keeps a member no changed parameter reaches)");
     }
+    // decompose maps a SubPlan once per arm of the Append above it, its InitPlan with it; every copy shares the param's one
+    // cell, whose run is the last copy's: over a UNION ALL's record that run hands the other arms no row
+    let copies = gx.graph.init_plans.iter().filter(|i| i.param == init.param && !matches!(i.link, SubLink::Cte)).count();
+    if copies > 1 && m.iter().any(|&q| gx.pipelines()[q].ops.iter().any(|op| matches!(op, gravity_decompose::Op::Append(_)))) {
+        shape(node, "an InitPlan over a UNION ALL, mapped once per arm of the plan above it");
+    }
     let (exists, n) = match init.link {
         SubLink::Exists => (true, 0),
         // one column per setParam (ExecSetParamPlan's `slot_getattr(slot, ++i)`)
