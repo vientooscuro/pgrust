@@ -257,12 +257,17 @@ fn node<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, n: Node<'p>) {
         NodeTag::T_Aggref => {
             let a = n.as_aggref().unwrap();
             (a.aggfnoid, a.aggstar, a.aggkind, a.aggdistinct.len() as u32, a.aggorder.len() as u32).hash(h);
+            (a.aggvariadic, a.aggsplit as u32, a.aggtranstype, a.aggfilter.is_some()).hash(h);
+            // which argument each ORDER BY / DISTINCT item (a SortGroupClause, below) names
+            if !(a.aggorder.is_nil() && a.aggdistinct.is_nil()) {
+                a.args.iter().for_each(|t| t.as_target_entry().map(|t| t.ressortgroupref).hash(h));
+            }
             coll(h, a.aggcollid);
             coll(h, a.inputcollid);
         }
         NodeTag::T_WindowFunc => {
             let w = n.as_window_func().unwrap();
-            (w.winfnoid, w.winref, w.winstar, w.winagg).hash(h);
+            (w.winfnoid, w.winref, w.winstar, w.winagg, w.aggfilter.is_some()).hash(h);
             coll(h, w.wincollid);
             coll(h, w.inputcollid);
         }
@@ -387,7 +392,8 @@ fn node<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, n: Node<'p>) {
             (j.op as u32, j.wrapper as u32, j.omit_quotes, j.use_io_coercion, j.use_json_coercion).hash(h);
             coll(h, j.collation);
             j.column_name.hash(h);
-            j.returning.map(|r| (r.typid, r.typmod)).hash(h);
+            returning(h, j.returning);
+            json_format(h, j.format);
             for a in j.passing_names.iter() {
                 a.as_string().map(|s| s.sval).hash(h);
             }
@@ -399,11 +405,13 @@ fn node<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, n: Node<'p>) {
         NodeTag::T_JsonIsPredicate => {
             let p = n.as_json_is_predicate().unwrap();
             (p.item_type as u32, p.unique_keys).hash(h);
+            json_format(h, p.format);
         }
         NodeTag::T_JsonConstructorExpr => {
             let c = n.as_json_constructor_expr().unwrap();
             (c.r#type as u32, c.absent_on_null, c.unique).hash(h);
-            c.returning.map(|r| (r.typid, r.typmod)).hash(h);
+            (c.func.is_some(), c.coercion.is_some()).hash(h);
+            returning(h, c.returning);
         }
         // D1101 (D1099's audit, main 10:17Z): the precision is the program's (gravity_expr bakes it), so it keys the content:
         // CURRENT_TIMESTAMP(0) after CURRENT_TIMESTAMP(3) ran the precision-3 program (the front key hashed it already)
@@ -413,7 +421,7 @@ fn node<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, n: Node<'p>) {
         }
         NodeTag::T_SubPlan => {
             let s = n.as_sub_plan().unwrap();
-            s.plan_id.hash(h);
+            (s.plan_id, s.subLinkType as u32, s.useHashTable, s.unknownEqFalse).hash(h);
             coll(h, s.firstColCollation);
         }
         // D422: the cursor's form, never its name (a word bound per execution, `WordSrc::Cursor`)
@@ -429,15 +437,25 @@ fn node<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, n: Node<'p>) {
             (r.retlevelsup, r.retold).hash(h);
             node(h, v, r.retexpr);
         }
-        // a nest's parameter: the outer column it passes, which `expr::kids` does not open. Two nests that pass different
-        // columns ran one program. The column itself is no visited node: the nodes' places in the order stay
+        // a nest's parameter: its number and the outer row's value, a column or a hoisted value over a SubPlan (decompose
+        // facts/hoist.rs), which `expr::kids` does not open. The value is visited as any expression: admission gates its
+        // functions by this walk
         NodeTag::T_NestLoopParam => {
             let p = n.as_nest_loop_param().unwrap();
             p.paramno.hash(h);
-            let pos = h.pos;
-            node(h, &mut |_| {}, p.paramval);
-            h.pos = pos;
+            node(h, v, p.paramval);
         }
+        // an aggregate's ORDER BY or DISTINCT item, which `expr::kids` hands on and does not open: its operators and its NULLs
+        NodeTag::T_SortGroupClause => {
+            let s = n.as_sort_group_clause().unwrap();
+            (s.tleSortGroupRef, s.eqop, s.sortop, s.reverse_sort, s.nulls_first, s.hashable).hash(h);
+        }
+        NodeTag::T_CaseTestExpr => {
+            let c = n.as_case_test_expr().unwrap();
+            typmod_code(h, c.typeMod);
+            coll(h, c.collation);
+        }
+        NodeTag::T_JsonValueExpr => json_format(h, n.as_json_value_expr().unwrap().format),
         NodeTag::T_NextValueExpr => {
             let s = n.as_variant::<types_nodes::primnodes::NextValueExpr>().unwrap();
             (s.seqid, s.typeId).hash(h);
@@ -455,6 +473,17 @@ fn node<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, n: Node<'p>) {
     h.island += island as u32;
     gravity_decompose::expr::kids(n, &mut |k| node(h, v, k));
     h.island -= island as u32;
+}
+
+/// A JSON input's or output's FORMAT clause.
+fn json_format(h: &mut Fnv128, f: Option<&types_nodes::primnodes::JsonFormat>) {
+    f.map(|f| (f.format_type as u32, f.encoding as u32)).hash(h);
+}
+
+/// A JSON function's RETURNING clause.
+fn returning(h: &mut Fnv128, r: Option<&types_nodes::primnodes::JsonReturning<'_>>) {
+    r.map(|r| (r.typid, r.typmod)).hash(h);
+    json_format(h, r.and_then(|r| r.format));
 }
 
 /// V4R-110: `value`, a constant list (an `= ANY` / `IN` array, an index key's), keyed by its class (gravity_expr konst.rs
@@ -1223,7 +1252,7 @@ fn pipeline_body<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, p: &PipelineNode<'p>, few
                 4u8.hash(h);
                 (d.presorted, d.keys.len() as u8).hash(h);
                 for k in d.keys.iter() {
-                    (k.resno, k.opno, k.desc, k.nulls_first, k.kind as u8).hash(h);
+                    (k.resno, k.opno, k.desc, k.nulls_first, k.kind as u8, k.coll.oid).hash(h);
                 }
                 match d.form {
                     SortForm::Runs => 0u8.hash(h),
@@ -1550,8 +1579,8 @@ fn join<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, d: &JoinDesc<'p>) {
             0u8.hash(h);
             nodes(h, v, keys);
         }
-        JoinDesc::Probe { slot, jointype, clauses, keys, qual, unique, marks, decls: _, inner_node: _, outer_first, catalog: _ } => {
-            (1u8, *slot, *jointype as u32, *unique, *marks, *outer_first).hash(h);
+        JoinDesc::Probe { slot, jointype, clauses, keys, qual, unique, marks, decls: _, inner_node: _, outer_first, catalog } => {
+            (1u8, *slot, *jointype as u32, *unique, *marks, *outer_first, *catalog).hash(h);
             nodes(h, v, clauses);
             nodes(h, v, keys);
             nodes(h, v, qual);
