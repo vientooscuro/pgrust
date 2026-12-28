@@ -1,0 +1,47 @@
+Parsed test spec with 1 sessions
+
+starting permutation: id x lid lx
+step id: SELECT o.id, o.x, i.id FROM npp_a o JOIN npp_b i ON i.a = o.id ORDER BY 1;
+id| x|id
+--+--+--
+ 1|11| 1
+ 2|12| 2
+ 3|13| 3
+ 4|10| 4
+ 5|11| 5
+ 6|12| 6
+(6 rows)
+
+step x: SELECT o.id, o.x, i.id FROM npp_a o JOIN npp_b i ON i.a = o.x ORDER BY 1;
+id| x|id
+--+--+--
+ 1|11|11
+ 2|12|12
+ 3|13|13
+ 4|10|10
+ 5|11|11
+ 6|12|12
+(6 rows)
+
+step lid: SELECT o.id, o.x, s.k FROM npp_a o JOIN LATERAL (SELECT i.id k FROM npp_b i WHERE i.a = o.id OFFSET 0) s ON true ORDER BY 1;
+id| x|k
+--+--+-
+ 1|11|1
+ 2|12|2
+ 3|13|3
+ 4|10|4
+ 5|11|5
+ 6|12|6
+(6 rows)
+
+step lx: SELECT o.id, o.x, s.k FROM npp_a o JOIN LATERAL (SELECT i.id k FROM npp_b i WHERE i.a = o.x OFFSET 0) s ON true ORDER BY 1;
+id| x| k
+--+--+--
+ 1|11|11
+ 2|12|12
+ 3|13|13
+ 4|10|10
+ 5|11|11
+ 6|12|12
+(6 rows)
+

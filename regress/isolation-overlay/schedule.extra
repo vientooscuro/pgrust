@@ -509,3 +509,4 @@ test: recheck-reads-on-cte
 test: recheck-sorted-target
 test: rerun-join-drain
 test: rerun-sets-over-cte
+test: nest-param-program

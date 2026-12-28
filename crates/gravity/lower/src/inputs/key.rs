@@ -429,6 +429,19 @@ fn node<'p>(h: &mut Fnv128, v: Visit<'_, 'p>, n: Node<'p>) {
             (r.retlevelsup, r.retold).hash(h);
             node(h, v, r.retexpr);
         }
+        // a nest's parameter: the outer column it passes, which `expr::kids` does not open. Two nests that pass different
+        // columns ran one program. The column itself is no visited node: the nodes' places in the order stay
+        NodeTag::T_NestLoopParam => {
+            let p = n.as_nest_loop_param().unwrap();
+            p.paramno.hash(h);
+            let pos = h.pos;
+            node(h, &mut |_| {}, p.paramval);
+            h.pos = pos;
+        }
+        NodeTag::T_NextValueExpr => {
+            let s = n.as_variant::<types_nodes::primnodes::NextValueExpr>().unwrap();
+            (s.seqid, s.typeId).hash(h);
+        }
         NodeTag::T_TargetEntry => {
             let t = n.as_target_entry().unwrap();
             (t.resno, t.resjunk).hash(h);

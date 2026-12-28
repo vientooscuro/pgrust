@@ -21,6 +21,8 @@ mod t_inputs_key_lit_guard;
 mod t_inputs_key_literal_table;
 #[path = "inputs_key_memo_ops.rs"]
 mod t_inputs_key_memo_ops;
+#[path = "inputs_key_nest_param.rs"]
+mod t_inputs_key_nest_param;
 #[path = "inputs_key_svf_typmod.rs"]
 mod t_inputs_key_svf_typmod;
 #[path = "inputs_key_write_faces.rs"]
