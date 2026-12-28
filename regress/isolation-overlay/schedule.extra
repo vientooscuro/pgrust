@@ -584,3 +584,5 @@ test: write-cte-merge-pairs
 test: write-cte-partitioned
 
 test: write-cte-order
+
+test: write-cte-leaf-trigger

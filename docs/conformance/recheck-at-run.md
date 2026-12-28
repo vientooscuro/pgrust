@@ -34,7 +34,8 @@ a lock in a CTE the statement reads in part (PostgreSQL locks the rows its reade
 A row two writes of one statement both reach is written by the first; the other finds it changed by its own command and
 leaves it (`TM_SelfModified`; `MERGE` and `ON CONFLICT` raise). PostgreSQL's order is its plan's: the statement's own write
 pulls the CTEs it reads, and those nothing reads run after it, the later one first. Two writes that may touch one row (one
-relation, or a root on either side, or a `BEFORE ROW` trigger on either) are served only where the order here is proven
+relation, a leaf one of them may route a row to), or one of which fires a trigger as its rows go or as it starts, on any
+relation or leaf it writes (its function may read or write any table), are served only where the order here is proven
 that (lowerv4 `ops/modifytable/write_order.rs` `data`), else refused.
 
 NOT a surface: the order of writes that share no relation, unless a sequence or another `VOLATILE` function they both call

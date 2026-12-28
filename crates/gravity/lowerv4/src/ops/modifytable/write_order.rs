@@ -6,6 +6,7 @@
 //! Hash, Sort or Agg above that scan has read `x` to its end by then. Neither target fires statement or
 //! transition-table triggers on its command: those events queue at the ModifyTable's end.
 use gravity_abi::breaker::BreakerKind;
+use gravity_decompose::ops::modifytable::trig_facts::TrigExt;
 use gravity_decompose::ops::shared::modifytable::WriteDesc;
 use gravity_decompose::ops::shared::subplan::{SubForm, SubLink};
 use gravity_decompose::{Op, Source};
@@ -26,7 +27,6 @@ pub(super) fn ordered(gx: &Gx<'_, '_>, writes: &[(usize, &WriteDesc<'_>)]) -> bo
     let plain = |w: &WriteDesc<'_>| w.merge.is_none() && w.on_conflict.is_none();
     let once = writes.iter().all(|w| plain(w.1) && w.1.cmd == writes[0].1.cmd && w.1.plan.target_rel == writes[0].1.plan.target_rel);
     let quiet = |w: &WriteDesc<'_>| {
-        use gravity_decompose::ops::modifytable::trig_facts::TrigExt;
         let still = |t: TrigExt| t.known && (t.transition | if once { 0 } else { t.statement }) & super::rowop::write_bits(w) == 0;
         w.route.is_none() && w.targets.len() <= 1 && core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).all(|r| still(gx.facts.trig_ext(r)))
     };
@@ -154,22 +154,46 @@ fn writes<'g, 'a, 'p>(gx: &'a Gx<'g, 'p>) -> PgVec<'g, (usize, &'a WriteDesc<'p>
     out
 }
 
-/// Whether writes `a` and `b` may touch one row, or one's trigger functions see the other's: they write a common relation,
-/// a row one routes may land in a leaf the other writes, or a target fires a row trigger as its rows go.
+/// The relations write `w` names: its target, its result relations (an inheritance tree's children are among them) and its
+/// route's root.
+fn named<'g>(gx: &Gx<'g, '_>, w: &WriteDesc<'_>) -> PgVec<'g, u32> {
+    core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).chain(w.route.as_ref().map(|r| r.root_relid)).collect_in(gx.mcx)
+}
+
+/// Write `w` may put a row in any leaf of its partitioned root: a routed INSERT, a MERGE, or a row that moves. Every other
+/// write stays in its result relations.
+fn spreads(gx: &Gx<'_, '_>, w: &WriteDesc<'_>) -> bool {
+    w.route.as_ref().is_some_and(|r| (r.cross_partition || matches!(w.cmd, Cmd::Insert | Cmd::Merge)) && gx.facts.rel(r.root_relid).is_none_or(|f| f.relkind == b'p'))
+}
+
+/// Whether write `w` fires a trigger of the kinds `f` reads off a relation's facts: on a relation it names, or on any leaf
+/// its rows may land in (a trigger or a foreign key may sit on one leaf alone); a moved row fires a DELETE's and an
+/// INSERT's too (ExecCrossPartitionUpdate). Unknown facts or leaves fire.
+pub(super) fn fires(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, f: &dyn Fn(TrigExt) -> u8) -> bool {
+    use gravity_decompose::ops::modifytable::trig_facts::{TRIG_DELETE, TRIG_INSERT};
+    let moves = w.route.as_ref().is_some_and(|r| r.cross_partition);
+    let bits = super::rowop::write_bits(w) | if moves { TRIG_INSERT | TRIG_DELETE } else { 0 };
+    let hit = |t: TrigExt| !t.known || f(t) & bits != 0;
+    named(gx, w).iter().any(|&r| hit(gx.facts.trig_ext(r))) || spreads(gx, w) && (!w.leaves_known || w.leaves.iter().any(|l| l.has_triggers && hit(l.trig)))
+}
+
+/// Whether writes `a` and `b` may touch one row, or a trigger function of one see or change the other's: they write a
+/// common relation, a row one routes may land in a leaf the other writes, or one fires a trigger as its rows go or as it
+/// starts (a function may read and write any table).
 fn touch(gx: &Gx<'_, '_>, a: &WriteDesc<'_>, b: &WriteDesc<'_>) -> bool {
-    let rels = |w: &WriteDesc<'_>| -> PgVec<'_, u32> { core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).chain(w.route.as_ref().map(|r| r.root_relid)).collect_in(gx.mcx) };
-    // a routed INSERT, or a row that may move, lands in any leaf of its partitioned root; every other write in its targets
-    let spreads = |w: &WriteDesc<'_>| w.route.as_ref().is_some_and(|r| (r.cross_partition || matches!(w.cmd, Cmd::Insert | Cmd::Merge)) && gx.facts.rel(r.root_relid).is_none_or(|f| f.relkind == b'p'));
-    let lands = |w: &WriteDesc<'_>, o: &WriteDesc<'_>| spreads(w) && (!w.leaves_known || spreads(o) && !o.leaves_known || {
-        let to = rels(o);
-        w.leaves.iter().any(|l| to.contains(&l.relid) || spreads(o) && o.leaves.iter().any(|x| x.relid == l.relid))
+    let lands = |w: &WriteDesc<'_>, o: &WriteDesc<'_>| spreads(gx, w) && (!w.leaves_known || spreads(gx, o) && !o.leaves_known || {
+        let to = named(gx, o);
+        w.leaves.iter().any(|l| to.contains(&l.relid) || spreads(gx, o) && o.leaves.iter().any(|x| x.relid == l.relid))
     });
-    let now = |w: &WriteDesc<'_>| rels(w).iter().any(|&r| {
-        let t = gx.facts.trig_ext(r);
-        !t.known || (t.before_row | t.instead_row) & super::rowop::write_bits(w) != 0
-    });
-    let rb = rels(b);
-    rels(a).iter().any(|r| rb.contains(r)) || lands(a, b) || lands(b, a) || now(a) || now(b)
+    let now = |w: &WriteDesc<'_>| fires(gx, w, &|t| t.before_row | t.instead_row | t.statement);
+    let rb = named(gx, b);
+    named(gx, a).iter().any(|r| rb.contains(r)) || lands(a, b) || lands(b, a) || now(a) || now(b)
+}
+
+/// Two writes whose statement triggers fire once for both (trigger.c: one relation, one command), before either's rows.
+fn one_event(a: &WriteDesc<'_>, b: &WriteDesc<'_>) -> bool {
+    let plain = |w: &WriteDesc<'_>| w.merge.is_none() && w.on_conflict.is_none() && w.route.is_none();
+    plain(a) && plain(b) && a.cmd == b.cmd && a.plan.target_rel == b.plan.target_rel
 }
 
 /// Two of the statement's writes may touch one row (`touch`).
@@ -196,7 +220,10 @@ pub(super) fn data(gx: &Gx<'_, '_>) -> bool {
     let ordered = |a: (usize, &WriteDesc<'_>), b: (usize, &WriteDesc<'_>)| {
         let (x, y) = (gx.cte_write(a.0), gx.cte_write(b.0));
         // both unread: the drain runs after every other pipeline
-        let two = |p: usize, q: usize| last(p) && last(q) || tail(p) && tail(q) || drained.contains(&p) && drained.contains(&q) || tail(p) && drained.contains(&q) && plan_id(p) > plan_id(q);
+        // (the `tails` writers bind at the statement's start, where PostgreSQL's ModifyTables fire BEFORE STATEMENT triggers as
+        // each starts)
+        let still = one_event(a.1, b.1) || !fires(gx, a.1, &|t| t.statement) && !fires(gx, b.1, &|t| t.statement);
+        let two = |p: usize, q: usize| last(p) && last(q) || still && tail(p) && tail(q) || drained.contains(&p) && drained.contains(&q) || still && tail(p) && drained.contains(&q) && plan_id(p) > plan_id(q);
         // the statement's own, `m`, before unread `c`
         let own = |c: usize| last(c) || drained.contains(&c);
         // `r` read to its end by the statement's emit, `d` drained after it

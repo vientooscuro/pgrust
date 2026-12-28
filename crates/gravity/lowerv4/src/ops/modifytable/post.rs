@@ -177,7 +177,7 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     // D3507: or a slot number another pipeline makes too whose every reader is outside the set (the own write's hash
     // build beside q's: `order` runs that life to its end before the set's first pipeline makes the number again)
     let readers_of = |x: usize| (0..n).filter(move |&r| ps[r].desc.consumes.iter().enumerate().any(|(j, &s)| Some(s) == made(x) && producer(r, j, s) == Some(x)));
-    let ended = |x: usize| readers_of(x).all(|r| !post.contains(&r)) && !claim_store(x);
+    let ended = |x: usize| !prefix && readers_of(x).all(|r| !post.contains(&r)) && !claim_store(x);
     let apart = post.iter().filter_map(|&q| made(q)).all(|s| (0..n).filter(|x| !post.contains(x)).all(|x| made(x) != Some(s) || ended(x)));
     let reruns = g.reruns.iter().all(|r| r.pipelines.iter().all(|&q| !post.contains(&(q as usize))));
     if !(reads_own && apart && reruns) {
@@ -297,9 +297,8 @@ pub(super) fn tails<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> 
     // a group reads its own products, or a CTE's store made before the first group
     let own = (0..n).filter(|&q| of(q).is_some()).all(|q| reads(q).all(|p| p.is_some_and(|p| of(p) == of(q) || of(p).is_none() && gx.cte_write(p) && p < first)));
     let made = |q: usize| ps[q].desc.produces();
-    // (none between the groups: a life outside spans them all or none, and each group's own ends in it)
-    let whole = (first..n).take_while(|&q| of(q).is_some()).count() == groups.iter().map(|g| g.len()).sum::<usize>();
-    let apart = whole || (0..n).filter(|&q| of(q).is_some() && made(q).is_some()).all(|q| (0..n).all(|x| of(x) == of(q) || made(x) != made(q)));
+    // (two groups' too: turned about, a build read the other group's table in the slot they share)
+    let apart = (0..n).filter(|&q| of(q).is_some() && made(q).is_some()).all(|q| (0..n).all(|x| of(x) == of(q) || made(x) != made(q)));
     let reruns = g.reruns.iter().all(|r| r.pipelines.iter().all(|&q| of(q as usize).is_none()));
     if !(own && apart && reruns) {
         return None;

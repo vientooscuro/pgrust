@@ -346,14 +346,7 @@ pub(super) fn apart_order_lost(gx: &crate::graph::Gx<'_, '_>) -> bool {
     let ps = gx.pipelines();
     let writes: PgVec<'_, (usize, &WriteDesc<'_>)> = (0..ps.len()).flat_map(|k| ps[k].ops.iter().filter_map(move |o| if let Op::Write(w) = o { Some((k, w)) } else { None })).collect_in(gx.mcx);
     let unread = |k: usize| ps[k].desc.produces().is_none_or(|s| !ps.iter().any(|x| x.desc.consumes.contains(&s)));
-    let fires = |w: &WriteDesc<'_>, f: &dyn Fn(TrigExt) -> u8| {
-        // the plan's target, every result relation and a route's root (a partitioned root's statement triggers)
-        let root = w.route.as_ref().map(|r| r.root_relid);
-        core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).chain(root).any(|r| {
-            let t = gx.facts.trig_ext(r);
-            !t.known || f(t) & write_bits(w) != 0
-        })
-    };
+    let fires = |w: &WriteDesc<'_>, f: &dyn Fn(TrigExt) -> u8| super::write_order::fires(gx, w, f);
     let own = writes.iter().any(|&(k, w)| !gx.cte_write(k) && w.cmd != Cmd::Select);
     let ctes: PgVec<'_, &WriteDesc<'_>> = writes.iter().filter(|&&(k, _)| gx.cte_write(k) && unread(k)).map(|&(_, w)| w).collect_in(gx.mcx);
     let cte_now = ctes.iter().any(|w| fires(w, &|t| t.before_row | t.instead_row | t.statement));
@@ -396,12 +389,7 @@ fn fired<'g, 'a, 'p>(gx: &'a crate::graph::Gx<'g, 'p>) -> PgVec<'g, Fired<'a, 'p
     // the root, which `plan.target_rel` alone missed: an own UPDATE of a partitioned root beside a CTE it read served its
     // AFTER STATEMENT event ahead of the CTE's), as `apart_order_lost` reads them; a write keyed by its root
     let root = |w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>| w.route.as_ref().map_or(w.plan.target_rel, |r| r.root_relid);
-    let fires = |w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>| {
-        core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).chain(w.route.as_ref().map(|r| r.root_relid)).any(|r| {
-            let t = gx.facts.trig_ext(r);
-            !t.known || (t.statement | t.after_row) & write_bits(w) != 0
-        })
-    };
+    let fires = |w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>| super::write_order::fires(gx, w, &|t| t.statement | t.after_row);
     // a writing CTE with RETURNING may be read before the statement's ModifyTable ends (fail closed: read)
     let mut out: PgVec<'_, Fired<'_, '_>> = PgVec::new_in(gx.mcx);
     for (k, p) in gx.pipelines().iter().enumerate() {
