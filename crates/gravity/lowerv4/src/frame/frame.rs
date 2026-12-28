@@ -1521,10 +1521,11 @@ pub(crate) fn renumber_deferred(arena: gravity_program::ArenaRef, deferred: &[bo
     // the lazy group leaves out) keeps its life to that reader's run inside runner `q`, but decompose freed its number at
     // the reader's place, so a pipeline after it up to `q` (the runner's own sort end) produced the live number again
     // (driver `open_slot`: L3). Such a production takes the lowest number no pipeline uses, its readers and protocols with it.
+    let sets = set_runners(pipelines, protos, mcx);
     for x in (0..pipelines.len()).filter(|&x| deferred.get(x) != Some(&true)) {
         let Some(s) = pipelines[x].produces() else { continue };
         let arms = arms_at(pipelines, protos, seeded, x, s, mcx);
-        let Some(q) = deferred_runner(deferred, pipelines, x, s).filter(|_| arms.last() == Some(&x)) else { continue };
+        let Some(q) = deferred_runner(deferred, pipelines, &sets, x, s).filter(|_| arms.last() == Some(&x)) else { continue };
         if !(x + 1..=q.min(pipelines.len() - 1)).any(|z| deferred.get(z) != Some(&true) && pipelines[z].produces() == Some(s)) {
             continue;
         }
@@ -1545,19 +1546,52 @@ fn arms_at(pipelines: &[Pipeline], protos: &[gravity_program::protos::Proto], se
     gravity_program::protos::arms_of(pipelines, &merged[..], x, s)
 }
 
-/// D3907: the last runner (`lazy_for`) of a deferred pipeline reading pipeline `x`'s life of slot `s`, if any.
-fn deferred_runner(deferred: &[bool], pipelines: &[Pipeline], x: usize, s: u8) -> Option<usize> {
+/// Per pipeline, the last probe of the LAZY hashed set it is a member of: the set's build runs its members at any of them.
+fn set_runners<'g>(pipelines: &[Pipeline], protos: &[gravity_program::protos::Proto], mcx: mcx::Mcx<'g>) -> mcx::PgVec<'g, Option<usize>> {
+    use gravity_program::protos::{members_in, ProtoKind, SUBHASH_LAZY};
+    let mut at = mcx::pg_vec![in mcx; None; pipelines.len()];
+    for p in protos.iter().filter(|p| p.kind == ProtoKind::SubHash && p.arg & SUBHASH_LAZY != 0).map(|p| p.pipeline as usize) {
+        let Some(last) = usize::try_from(pipelines[p].live_through).ok() else { continue };
+        members_in(pipelines, protos, p).members.into_iter().for_each(|m| at[m as usize] = at[m as usize].max(Some(last)));
+    }
+    at
+}
+
+/// D3907: the last runner of a deferred pipeline reading pipeline `x`'s life of slot `s`, if any: the pipeline a lazy build
+/// or a LAZY hashed set runs beside, that one's own runner when it is deferred too.
+fn deferred_runner(deferred: &[bool], pipelines: &[Pipeline], sets: &[Option<usize>], x: usize, s: u8) -> Option<usize> {
+    let on = |m: usize| usize::try_from(pipelines[m].lazy_for).ok().or(sets[m]).filter(|&q| q > m && deferred.get(m) == Some(&true));
     let mut runner = None;
     for (m, d) in pipelines.iter().enumerate().skip(x + 1) {
         let reads = d.consumes.iter().position(|&c| c == s).is_some_and(|i| d.consumes_from.get(i).is_none_or(|l| l.0 as usize == x));
-        if reads && deferred.get(m) == Some(&true) {
-            runner = runner.max(usize::try_from(d.lazy_for).ok());
+        if reads {
+            runner = runner.max(core::iter::successors(on(m), |&q| on(q)).last());
         }
         if d.produces() == Some(s) {
             break;
         }
     }
     runner
+}
+
+/// A slot frees after its last consumer in program order. A deferred reader runs later, beside its runner, so a pipeline run
+/// in program order with a reader past a deferred one (a filled CTE read by a lazy build and by an earlier probe's
+/// aggregate) is held through that runner.
+pub(crate) fn hold_for_late_readers(deferred: &[bool], pipelines: &mut [Pipeline], protos: &[gravity_program::protos::Proto], mcx: mcx::Mcx<'_>) {
+    if !deferred.contains(&true) {
+        return;
+    }
+    let sets = set_runners(pipelines, protos, mcx);
+    for x in (0..pipelines.len()).filter(|&x| deferred.get(x) != Some(&true)) {
+        let Some(s) = pipelines[x].produces() else { continue };
+        let Some(q) = deferred_runner(deferred, pipelines, &sets, x, s) else { continue };
+        let next = (x + 1..pipelines.len()).find(|&k| pipelines[k].produces() == Some(s)).unwrap_or(pipelines.len());
+        let mut late = (x + 1..next).filter(|&k| pipelines[k].consumes.contains(&s)).map(|k| deferred.get(k) == Some(&true));
+        // one deferred reader, the last: its own end, when it runs, frees the slot
+        if late.by_ref().find(|&d| d).is_some() && late.next().is_some() {
+            pipelines[x].live_through = pipelines[x].live_through.max(q as i16);
+        }
+    }
 }
 
 /// Slot `s` of pipeline `x`'s life renamed `to`: `x`'s breaker, each reader of that life (its consumed slot, a spill
@@ -2401,6 +2435,30 @@ mod tests {
         let mut ps = make(3);
         run(&mut ps);
         assert_eq!((ps[1].produces(), ps[2].consumes, ps[2].produces(), ps[3].produces()), (Some(1), &[1u8][..], Some(0), Some(3)));
+    }
+
+    /// p0 fills 0; p1 reads it for a lazy build of p3's probe; p2 reads it in program order: p0's slot lives through p3, whose
+    /// first row runs p1. With p1 its last reader, p1's end frees it. So for p1 a LAZY hashed set's build, probed in p3.
+    #[test]
+    fn a_producer_a_deferred_pipeline_reads_lives_through_its_runner() {
+        use gravity_abi::breaker::{Breaker, BreakerKind, Budget, Spill};
+        use gravity_program::protos::{Proto, ProtoKind, SUBHASH_LAZY};
+        use gravity_program::{Arena, End, LifeId, Pipeline};
+        let arena = Arena::new(1 << 16);
+        let a = arena.handle();
+        let br = |slot: u8| End::Breaker(Breaker { kind: BreakerKind::HashAgg, slot, bytes: 0, budget: Budget::Share, spill: Spill::None });
+        let rig = mcx::MemoryContext::new("test");
+        for (set, late, want) in [(false, 1, 3), (false, 2, -1), (true, 1, 3), (true, 2, -1)] {
+            let read = |k: usize| {
+                let p = Pipeline::eligible(-1, br(k as u8), 0).consuming_from_in(a, 0, LifeId(0));
+                if k != late { p } else if set { Pipeline { live_through: 3, ..p } } else { Pipeline { lazy_for: 3, ..p } }
+            };
+            let mut ps = [Pipeline::eligible(-1, br(0), 0), read(1), read(2), Pipeline::eligible(-1, End::Sink, 0).consuming_from_in(a, 1, LifeId(1)).consuming_from_in(a, 2, LifeId(2))];
+            let protos = [Proto::new(ProtoKind::SubHash, late as u16).arg(1 | 8 << 8 | SUBHASH_LAZY)];
+            let deferred: Vec<bool> = (0..4).map(|k| k == late).collect();
+            super::hold_for_late_readers(&deferred, &mut ps, &protos[..set as usize], rig.mcx());
+            assert_eq!(ps[0].live_through, want, "set {set}, late {late}");
+        }
     }
 
     /// D3219: an Init's members (all deferred): p0 builds 0; p1 probes it, the seeded first arm of a GROUP BY into 2; p2

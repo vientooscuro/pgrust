@@ -145,6 +145,8 @@ mod t_scan_m2_distinct_count_alone;
 mod t_scan_m2_index;
 #[path = "../../lowerv4/tests/scan_sortmerge_t2.rs"]
 mod t_scan_sortmerge_t2;
+#[path = "../../lowerv4/tests/shapes_served.rs"]
+mod t_shapes_served;
 #[path = "../../lowerv4/tests/sort_d370_span_groups.rs"]
 mod t_sort_d370_span_groups;
 #[path = "../../lowerv4/tests/sort_d643_topk_finish.rs"]

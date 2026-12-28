@@ -655,6 +655,7 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
     crate::ops::append::merge_pull_runs::rehome(gx, arena, &|k| mechs.iter().position(|m| m.k == k), &mut pipelines, node);
     frame::renumber_deferred(arena, &deferred, &mut pipelines, &mut px.protos, node, plan_mcx);
     crate::frame::tail::renumber_seeded(arena, &mut pipelines, &mut px.protos, node); // D1188: a seeded drain's arms slot its probe reads
+    frame::hold_for_late_readers(&deferred, &mut pipelines, &px.protos, plan_mcx);
     // D1036: a run nested inside an outer row (an Init's members, a lazy build, a pulled set) takes a hosted lane of its own; the program's
     // on-demand groups bound how deep they nest, refused by name past the lanes (never a runtime error where PG answers)
     if gravity_program::protos::on_demand_groups(&pipelines, &px.protos) > gravity_driver::NESTED_LANES as usize {
