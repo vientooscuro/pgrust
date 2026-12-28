@@ -30,3 +30,11 @@ fn a_filled_cte_lives_through_a_lazy_builds_probe() {
         assert!(freed_after(&l, x) >= q, "pipeline {x}'s slot frees before pipeline {q} runs its reader");
     }
 }
+
+/// Two hashed subqueries over one filled CTE, each built at its first probe.
+#[test]
+fn a_filled_cte_lives_through_the_probes_of_the_sets_over_it() {
+    let l = lowered("two-sets-one-cte.plan");
+    let probe = l.descs.pipelines.len() - 1;
+    assert!((0..probe).any(|p| l.descs.pipelines[p].produces().is_some() && freed_after(&l, p) >= probe));
+}
