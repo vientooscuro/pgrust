@@ -205,30 +205,61 @@ fn a_filed_program_is_on_the_program_caches_account_until_its_last_drop() {
     assert_eq!(on(), p0, "the last drop takes it back");
 }
 
-/// A tier-0 program weighs its IR at its filing and its smaller code later: a full shard weighs its values again before it
-/// evicts, and evicts by what they weigh now. A program larger than its shard is filed (it counts a quarter of the shard
-/// until the next filing), one past a quarter of the tier is not.
+/// A tier-0 program weighs its IR at its filing and its smaller code later: a full tier weighs its values again before it
+/// evicts, evicts the least recently used of all shards, and files a value larger than a shard's part.
 #[test]
 fn a_weighed_tier_evicts_by_the_bytes_of_now() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    let ks: Vec<u128> = same_shard_keys(7);
-    let c: SharedCache<Arc<AtomicUsize>> = SharedCache::new_weighed(SHARDS * 8, SHARDS * 1000, |v| v.load(Relaxed));
-    let put = |i: usize, n: usize| c.insert(ks[i], Arc::new(AtomicUsize::new(n)), n);
-    let (a, b) = (put(0, 500), put(1, 500));
-    a.store(100, Relaxed);
-    put(2, 400);
-    assert_eq!((c.stats().entries, c.stats().evictions), (3, 0), "100 + 500 + 400: all fit");
-    put(3, 400);
-    assert_eq!(c.stats().entries, 2, "the two oldest went");
-    assert!(!c.contains(ks[0]) && !c.contains(ks[1]) && b.load(Relaxed) == 500);
-    put(4, 3000);
-    assert!(c.contains(ks[4]) && !c.contains(ks[2]), "a large one is shared, the least recently used went for it");
-    put(5, 10);
-    assert_eq!((c.contains(ks[4]), c.contains(ks[5]), c.stats().entries), (false, true, 1), "still as large at the next filing: it went");
-    put(6, SHARDS * 1000 / 4 + 1);
-    assert!(!c.contains(ks[6]), "past a quarter of the tier");
-    let mut seen = Vec::new();
-    c.each(|k, v, _| seen.push((k, v.load(Relaxed))));
-    assert_eq!(seen, [(ks[5], 10)]);
-    assert!(c.take(ks[5]).is_some() && c.take(ks[5]).is_none());
+    let c: SharedCache<Arc<AtomicUsize>> = SharedCache::new_weighed(SHARDS * 64, SHARDS * 1000, |v| v.load(Relaxed));
+    let put = |k: u128, n: usize| c.insert_filed(k, Arc::new(AtomicUsize::new(n)), n);
+    let first = put(0, 4000).0;
+    (1..=3).for_each(|k| assert!(put(k, 4000).1, "a quarter of the tier each"));
+    first.store(100, Relaxed);
+    assert!(put(4, 3900).1);
+    assert_eq!((c.stats().entries, c.stats().evictions, c.stats().bytes), (5, 0, 16_000), "the first weighs its code now");
+    assert!(put(5, 1000).1);
+    assert!(!c.contains(0) && !c.contains(1) && c.contains(2), "the two least recently used went, whatever their shards");
+    assert!(!put(6, 4001).1 && !c.contains(6), "past a quarter of the tier");
+    let mut seen = 0;
+    c.each(|_, v, _| seen += v.load(Relaxed));
+    assert_eq!((seen, c.stats().bytes), (12_900, 12_900));
+    assert!(c.take(5).is_some() && c.take(5).is_none());
+    c.reset();
+    assert!(put(7, 4000).1 && c.stats().bytes == 4000, "a reset gives every byte back");
+}
+
+/// The tiers of a 512 MB server (64 MB each) under many distinct large programs whose compiles land late or never, from
+/// several sessions at once: the real bytes filed never pass the budget, in whichever shards they are.
+#[test]
+fn large_programs_that_never_compile_stay_within_a_small_tiers_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    const BUDGET: usize = 64 << 20;
+    let c: SharedCache<Arc<AtomicUsize>> = SharedCache::new_weighed(4096, BUDGET, |v| v.load(Relaxed));
+    let real = || {
+        let mut n = 0;
+        c.each(|_, v, _| n += v.load(Relaxed));
+        n
+    };
+    // 1 to 15 MB of IR; every seventh compiles later
+    let file = |t: u128, i: u128| {
+        let n = (1 + (i * 7 + t) as usize % 15) << 20;
+        let v = c.insert_filed(t << 64 | i, Arc::new(AtomicUsize::new(n)), n).0;
+        if i % 7 == 0 {
+            v.store(n / 10, Relaxed);
+        }
+    };
+    for i in 0..500 {
+        file(9, i);
+        assert!(real() <= BUDGET, "{} MB filed", real() >> 20);
+    }
+    thread::scope(|s| {
+        for t in 0..4u128 {
+            let file = &file;
+            s.spawn(move || (0..500).for_each(|i| file(t, i)));
+        }
+    });
+    let st = c.stats();
+    assert!(st.entries > 3 && st.bytes >= real() && st.bytes <= BUDGET, "{st:?}");
+    c.reset();
+    assert_eq!(c.stats().bytes, 0);
 }

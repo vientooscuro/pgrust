@@ -195,8 +195,13 @@ pub struct SharedCache<V> {
     shards: Box<[pgsync::RwLock<HashMap<u128, SharedEntry<V>>>]>,
     max_entries: usize,
     budget_bytes: usize,
-    /// A value's footprint now, where it changes after the filing (a tier-0 program's: its IR, then its code).
+    /// A value's footprint now, where it changes after the filing (a tier-0 program's: its IR, then its code). Such a tier
+    /// is bounded by its whole budget over `total`, not shard by shard: one value may be larger than a shard's part.
     weigh: Option<fn(&V) -> usize>,
+    /// The bytes of every entry, and of the ones a filing makes room for now (`Weight`).
+    total: Arc<std::sync::atomic::AtomicUsize>,
+    /// One filing weighs the tier and evicts at a time (`make_room`).
+    room: pgsync::Mutex<()>,
     hits: std::sync::atomic::AtomicU64,
     misses: std::sync::atomic::AtomicU64,
     inserts: std::sync::atomic::AtomicU64,
@@ -206,11 +211,32 @@ pub struct SharedCache<V> {
 /// One clock for every tier, so the uses of a program two of them hold compare.
 static USES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// An entry's bytes in its tier's `total`, out of it with the entry whichever way that goes.
+struct Weight {
+    bytes: usize,
+    total: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Weight {
+    fn new(bytes: usize, total: &Arc<std::sync::atomic::AtomicUsize>) -> Weight {
+        total.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        Weight { bytes, total: total.clone() }
+    }
+
+    fn set(&mut self, bytes: usize) {
+        *self = Weight::new(bytes, &self.total);
+    }
+}
+
+impl Drop for Weight {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 struct SharedEntry<V> {
     value: V,
-    bytes: usize,
-    /// Counted under its weight at the filing (`insert_over`): weighed at the shard's next filing.
-    fresh: bool,
+    weight: Weight,
     last_use: std::sync::atomic::AtomicU64,
 }
 
@@ -232,10 +258,10 @@ impl<V: Clone> SharedCache<V> {
     pub fn new(max_entries: usize, budget_bytes: usize) -> SharedCache<V> {
         use std::sync::atomic::AtomicU64;
         let shards = (0..SHARDS).map(|_| pgsync::RwLock::new(HashMap::new())).collect::<Vec<_>>().into_boxed_slice(); // alloc: Cold
-        SharedCache { shards, max_entries: (max_entries / SHARDS).max(1), budget_bytes: budget_bytes / SHARDS, weigh: None, hits: AtomicU64::new(0), misses: AtomicU64::new(0), inserts: AtomicU64::new(0), evictions: AtomicU64::new(0) }
+        SharedCache { shards, max_entries: (max_entries / SHARDS).max(1), budget_bytes: budget_bytes / SHARDS, weigh: None, total: Arc::default(), room: pgsync::Mutex::new(()), hits: AtomicU64::new(0), misses: AtomicU64::new(0), inserts: AtomicU64::new(0), evictions: AtomicU64::new(0) }
     }
 
-    /// `new`, whose shard weighs its values again before it evicts for bytes.
+    /// `new`, whose values are weighed again before any goes for bytes.
     pub fn new_weighed(max_entries: usize, budget_bytes: usize, weigh: fn(&V) -> usize) -> SharedCache<V> {
         SharedCache { weigh: Some(weigh), ..SharedCache::new(max_entries, budget_bytes) }
     }
@@ -278,43 +304,85 @@ impl<V: Clone> SharedCache<V> {
         self.insert_over(key, value, bytes, |_| true)
     }
 
-    /// `insert_filed`, where a value already filed is kept only while `live` holds of it (a stale one is replaced). A
-    /// weighed tier's value is mostly at its largest now (a program not compiled yet): it counts at most a quarter of its
-    /// shard until the next filing weighs it, and is refused only past a quarter of the whole tier.
+    /// `insert_filed`, where a value already filed is kept only while `live` holds of it (a stale one is replaced). In a
+    /// weighed tier `bytes` count in full from before the filing: a value over a quarter of the tier, or one no eviction
+    /// makes room for, is not filed.
     pub fn insert_over(&self, key: u128, value: V, bytes: usize, live: impl Fn(&V) -> bool) -> (V, bool) {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         // declared before the lock: what goes out drops after it is released
         let mut gone: Vec<V> = Vec::new(); // alloc: Cold
-        let mut s = self.shard(key).write().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = s.get(&key) {
+        let standing = |s: &mut HashMap<u128, SharedEntry<V>>, gone: &mut Vec<V>| {
+            let e = s.get(&key)?;
             if live(&e.value) {
                 e.last_use.store(self.tick(), Relaxed);
-                return (e.value.clone(), false);
+                return Some(e.value.clone());
             }
             gone.extend(s.remove(&key).map(|e| e.value)); // alloc: Cold
             self.evictions.fetch_add(1, Relaxed);
+            None
+        };
+        if self.weigh.is_some() {
+            if let Some(v) = standing(&mut self.shard(key).write().unwrap_or_else(|e| e.into_inner()), &mut gone) {
+                return (v, false);
+            }
         }
-        let (most, filed_at) = if self.weigh.is_some() { (self.budget_bytes * SHARDS / 4, bytes.min(self.budget_bytes / 4)) } else { (self.budget_bytes, bytes) };
-        if bytes > most {
+        if bytes > if self.weigh.is_some() { self.budget_bytes * SHARDS / 4 } else { self.budget_bytes } {
             return (value, false);
         }
-        let (fresh, bytes) = (filed_at < bytes, filed_at);
-        let mut used: usize = s.values().map(|e| e.bytes).sum();
-        if let Some(weigh) = self.weigh.filter(|_| used + bytes > self.budget_bytes || s.values().any(|e| e.fresh)) {
-            s.values_mut().for_each(|e| (e.bytes, e.fresh) = (weigh(&e.value), false));
-            used = s.values().map(|e| e.bytes).sum();
+        let weight = Weight::new(bytes, &self.total);
+        if self.weigh.is_some_and(|w| !self.make_room(w, &mut gone)) {
+            return (value, false);
         }
+        let mut s = self.shard(key).write().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = standing(&mut s, &mut gone) {
+            return (v, false);
+        }
+        let mut used: usize = if self.weigh.is_some() { 0 } else { bytes + s.values().map(|e| e.weight.bytes).sum::<usize>() };
         // bounded("other: each turn removes one entry of the shard, until none is left")
-        while !s.is_empty() && (s.len() >= self.max_entries || used + bytes > self.budget_bytes) {
+        while !s.is_empty() && (s.len() >= self.max_entries || used > self.budget_bytes) {
             let victim = s.iter().min_by_key(|(_, e)| e.last_use.load(Relaxed)).map(|(k, _)| *k).expect("a non-empty shard");
             let e = s.remove(&victim).expect("victim present");
-            used -= e.bytes;
+            used = used.saturating_sub(e.weight.bytes);
             gone.push(e.value); // alloc: Cold
             self.evictions.fetch_add(1, Relaxed);
         }
-        s.insert(key, SharedEntry { value: value.clone(), bytes, fresh, last_use: AtomicU64::new(self.tick()) }); // alloc: Program
+        s.insert(key, SharedEntry { value: value.clone(), weight, last_use: AtomicU64::new(self.tick()) }); // alloc: Program
         self.inserts.fetch_add(1, Relaxed);
         (value, true)
+    }
+
+    /// Whether `total` is within the tier's budget, once every value is weighed again and, still over it, the least
+    /// recently used of all shards went (a sixteenth more than needed, so a full tier is not weighed at each filing).
+    fn make_room(&self, weigh: fn(&V) -> usize, gone: &mut Vec<V>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let budget = self.budget_bytes * SHARDS;
+        if self.total.load(Relaxed) <= budget {
+            return true;
+        }
+        let _one = pgsync::lock(&self.room);
+        let mut by_use: Vec<(u64, usize, u128)> = Vec::new(); // alloc: Cold
+        for (i, s) in self.shards.iter().enumerate() {
+            let mut s = s.write().unwrap_or_else(|e| e.into_inner());
+            for (k, e) in s.iter_mut() {
+                e.weight.set(weigh(&e.value));
+                by_use.push((e.last_use.load(Relaxed), i, *k)); // alloc: Cold
+            }
+        }
+        if self.total.load(Relaxed) <= budget {
+            return true;
+        }
+        by_use.sort_unstable();
+        for (_, i, k) in by_use {
+            if self.total.load(Relaxed) <= budget - budget / 16 {
+                break;
+            }
+            let e = self.shards[i].write().unwrap_or_else(|e| e.into_inner()).remove(&k);
+            if let Some(e) = e {
+                gone.push(e.value); // alloc: Cold
+                self.evictions.fetch_add(1, Relaxed);
+            }
+        }
+        self.total.load(Relaxed) <= budget
     }
 
     pub fn contains(&self, key: u128) -> bool {
@@ -416,7 +484,7 @@ impl<V: Clone> SharedCache<V> {
         for s in self.shards.iter() {
             let s = s.read().unwrap_or_else(|e| e.into_inner());
             entries += s.len();
-            bytes += s.values().map(|e| e.bytes).sum::<usize>();
+            bytes += s.values().map(|e| e.weight.bytes).sum::<usize>();
         }
         SharedStats { hits: self.hits.load(Relaxed), misses: self.misses.load(Relaxed), inserts: self.inserts.load(Relaxed), evictions: self.evictions.load(Relaxed), entries, bytes }
     }
