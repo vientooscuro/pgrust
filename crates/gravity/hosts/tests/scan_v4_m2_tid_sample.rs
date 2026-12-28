@@ -107,6 +107,12 @@ fn tid_points_ranges_recheck_and_current_of() {
     *CURSORS.lock().unwrap() = vec![("a", Some(tids[42])), ("b", Some(tids[7]))];
     assert_eq!(drain(&mut cur, &[word(&a)]), vec![42], "cursor a's row");
     assert_eq!(drain(&mut cur, &[word(&b)]), vec![7], "cursor b's row through the same recipe");
+    // TidRecheck: the newest version is taken where the cursor still names the old one, another relation's never
+    for (rel, n) in [(HEAP_OID, 1), (HEAP_OID + 1, 0)] {
+        cur.substitute(gravity_hosts::ops::scan::index_source::pos_of(rel, &tids[9]));
+        cur.seek(&[word(&a)], &[0]).unwrap();
+        assert_eq!(cur.window(&mut Window::over(&mut site)).unwrap(), n, "the substituted row of relation {rel}");
+    }
     *CURSORS.lock().unwrap() = vec![("b", Some(tids[7]))];
     cur.seek(&[word(&a)], &[0]).expect_err("cursor a is closed");
     let e = gravity_hosts::take_error().expect("the host stashes execCurrentOf's error");

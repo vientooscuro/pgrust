@@ -3,7 +3,8 @@
 //!   list (TidListEval: NULLs and TIDs outside the relation dropped), each fetched once under the snapshot (TidNext), or
 //!   the range bounds (TidRangeEval: a NULL bound is no rows) walked by the heap's TID range scan. `WHERE CURRENT OF` asks
 //!   the cursor's position (`execCurrentOf`) and fetches the newest version from it (`table_tuple_get_latest_tid`).
-//!   EvalPlanQual rechecks the substituted TID against the list or the range (TidRecheck / TidRangeRecheck).
+//!   EvalPlanQual rechecks the substituted TID against the list or the range (TidRecheck / TidRangeRecheck); CURRENT OF's
+//!   is taken as it is.
 //! - `TsmFilter`: TABLESAMPLE over the heap range source (`heap_source.rs` `SampleFilter`): PostgreSQL's TSM picks the
 //!   blocks and the offsets, a picked offset kept when visible; the percent and REPEATABLE are the site's key words.
 //! Created by M2 (owner M2-HOSTS).
@@ -74,6 +75,10 @@ fn needed_fetch(heap: &Relation<'static>, attnos: &[i16]) -> PgResult<tableam::I
 }
 
 impl TidRecipe {
+    /// TidRecheck's `tss_isCurrentOf`: the recheck takes the newest version and never asks the cursor, still at the old one.
+    fn current_of(&self) -> bool {
+        self.clauses.iter().any(|c| matches!(c, TidClause::Current { .. }))
+    }
     pub fn from_plan(heap: &Relation<'_>, attnos: &[i16], clauses: Vec<TidClause>, range: bool) -> PgResult<TidRecipe> {
         if !tid_am(heap) {
             return Err(crate::pg_err("gravity: a TID scan over a relation without a table access method"));
@@ -234,7 +239,9 @@ impl TidSource {
         if let Some(pos) = self.substituted.take() {
             self.open = false;
             let tid = tid_of(pos);
-            let held = if self.recipe.range { ItemPointerCompare(&tid, &self.lo) >= 0 && ItemPointerCompare(&tid, &self.hi) <= 0 } else { self.tids.binary_search_by(|p| ItemPointerCompare(p, &tid).cmp(&0)).is_ok() };
+            let held = if self.recipe.current_of() {
+                pos.rel == self.recipe.heap
+            } else if self.recipe.range { ItemPointerCompare(&tid, &self.lo) >= 0 && ItemPointerCompare(&tid, &self.hi) <= 0 } else { self.tids.binary_search_by(|p| ItemPointerCompare(p, &tid).cmp(&0)).is_ok() };
             if !held || !crate::ops::shared::heap_fetch::fetch_any(mcx, heap, &tid, slot)? {
                 return Ok(false);
             }
@@ -292,6 +299,10 @@ impl Source for TidSource {
         self.pos = ScanPos::NONE;
         // EvalPlanQual's recheck evaluates the list / range first (TidRecheck, TidRangeRecheck): a source that never ran
         // its own scan (the recheck's) holds no bounds until it does
+        if self.substituted.is_some() && self.recipe.current_of() {
+            self.open = true;
+            return Ok(());
+        }
         let held = if self.recipe.range { self.eval_range(keys, keys_null) } else { self.eval_points(keys, keys_null) }.map_err(crate::stash)?;
         self.open = self.substituted.is_some() || held;
         Ok(())

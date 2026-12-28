@@ -586,3 +586,5 @@ test: write-cte-partitioned
 test: write-cte-order
 
 test: write-cte-leaf-trigger
+
+test: write-current-of-recheck
