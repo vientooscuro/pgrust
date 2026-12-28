@@ -1,0 +1,383 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b cur change upd c2 c rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step cur: DECLARE c CURSOR FOR SELECT * FROM cu WHERE id = 12; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step change: UPDATE cu SET v = 100 WHERE id = 12;
+step upd: UPDATE cu SET v = v + 1 WHERE CURRENT OF c RETURNING *; <waiting ...>
+step c2: COMMIT;
+step upd: <... completed>
+id|  v
+--+---
+12|101
+(1 row)
+
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|  v
+--+---
+12|101
+(1 row)
+
+tableoid|id|v
+--------+--+-
+cp0     |12|0
+(1 row)
+
+n
+-
+(0 rows)
+
+
+starting permutation: b cur change again upd c2 c rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step cur: DECLARE c CURSOR FOR SELECT * FROM cu WHERE id = 12; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step change: UPDATE cu SET v = 100 WHERE id = 12;
+step again: UPDATE cu SET v = v + 100 WHERE id = 12;
+step upd: UPDATE cu SET v = v + 1 WHERE CURRENT OF c RETURNING *; <waiting ...>
+step c2: COMMIT;
+step upd: <... completed>
+id|  v
+--+---
+12|201
+(1 row)
+
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|  v
+--+---
+12|201
+(1 row)
+
+tableoid|id|v
+--------+--+-
+cp0     |12|0
+(1 row)
+
+n
+-
+(0 rows)
+
+
+starting permutation: b cur change c2 upd c rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step cur: DECLARE c CURSOR FOR SELECT * FROM cu WHERE id = 12; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step change: UPDATE cu SET v = 100 WHERE id = 12;
+step c2: COMMIT;
+step upd: UPDATE cu SET v = v + 1 WHERE CURRENT OF c RETURNING *;
+id|  v
+--+---
+12|101
+(1 row)
+
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|  v
+--+---
+12|101
+(1 row)
+
+tableoid|id|v
+--------+--+-
+cp0     |12|0
+(1 row)
+
+n
+-
+(0 rows)
+
+
+starting permutation: b cur change upd a2 c rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step cur: DECLARE c CURSOR FOR SELECT * FROM cu WHERE id = 12; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step change: UPDATE cu SET v = 100 WHERE id = 12;
+step upd: UPDATE cu SET v = v + 1 WHERE CURRENT OF c RETURNING *; <waiting ...>
+step a2: ROLLBACK;
+step upd: <... completed>
+id|v
+--+-
+12|1
+(1 row)
+
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|v
+--+-
+12|1
+(1 row)
+
+tableoid|id|v
+--------+--+-
+cp0     |12|0
+(1 row)
+
+n
+-
+(0 rows)
+
+
+starting permutation: b cur drop upd c2 c rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step cur: DECLARE c CURSOR FOR SELECT * FROM cu WHERE id = 12; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step drop: DELETE FROM cu WHERE id = 12;
+step upd: UPDATE cu SET v = v + 1 WHERE CURRENT OF c RETURNING *; <waiting ...>
+step c2: COMMIT;
+step upd: <... completed>
+id|v
+--+-
+(0 rows)
+
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|v
+--+-
+(0 rows)
+
+tableoid|id|v
+--------+--+-
+cp0     |12|0
+(1 row)
+
+n
+-
+(0 rows)
+
+
+starting permutation: b cur change del c2 c rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step cur: DECLARE c CURSOR FOR SELECT * FROM cu WHERE id = 12; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step change: UPDATE cu SET v = 100 WHERE id = 12;
+step del: DELETE FROM cu WHERE CURRENT OF c RETURNING *; <waiting ...>
+step c2: COMMIT;
+step del: <... completed>
+id|  v
+--+---
+12|100
+(1 row)
+
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|v
+--+-
+(0 rows)
+
+tableoid|id|v
+--------+--+-
+cp0     |12|0
+(1 row)
+
+n
+-
+(0 rows)
+
+
+starting permutation: b curlock change upd c c2 rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step curlock: DECLARE c CURSOR FOR SELECT * FROM cu WHERE id = 12 FOR UPDATE; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step change: UPDATE cu SET v = 100 WHERE id = 12; <waiting ...>
+step upd: UPDATE cu SET v = v + 1 WHERE CURRENT OF c RETURNING *;
+id|v
+--+-
+12|1
+(1 row)
+
+step c: COMMIT;
+step change: <... completed>
+step c2: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|  v
+--+---
+12|100
+(1 row)
+
+tableoid|id|v
+--------+--+-
+cp0     |12|0
+(1 row)
+
+n
+-
+(0 rows)
+
+
+starting permutation: b curjoin change upd c2 c rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step curjoin: DECLARE c CURSOR FOR SELECT a.* FROM cu a JOIN cp ON cp.id = a.id WHERE a.id = 12; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step change: UPDATE cu SET v = 100 WHERE id = 12;
+step upd: UPDATE cu SET v = v + 1 WHERE CURRENT OF c RETURNING *;
+ERROR:  cursor "c" is not a simply updatable scan of table "cu"
+step c2: COMMIT;
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|  v
+--+---
+12|100
+(1 row)
+
+tableoid|id|v
+--------+--+-
+cp0     |12|0
+(1 row)
+
+n
+-
+(0 rows)
+
+
+starting permutation: b curpart changepart updpart c2 c rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step curpart: DECLARE c CURSOR FOR SELECT * FROM cp WHERE id >= 12; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step changepart: UPDATE cp SET v = 100 WHERE id = 12;
+step updpart: UPDATE cp SET v = v + 1 WHERE CURRENT OF c RETURNING *; <waiting ...>
+step c2: COMMIT;
+step updpart: <... completed>
+id|  v
+--+---
+12|101
+(1 row)
+
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|v
+--+-
+12|0
+(1 row)
+
+tableoid|id|  v
+--------+--+---
+cp0     |12|101
+(1 row)
+
+n
+-
+(0 rows)
+
+
+starting permutation: b curpart move updpart c2 c rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step curpart: DECLARE c CURSOR FOR SELECT * FROM cp WHERE id >= 12; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step move: UPDATE cp SET id = 150 WHERE id = 12;
+step updpart: UPDATE cp SET v = v + 1 WHERE CURRENT OF c RETURNING *; <waiting ...>
+step c2: COMMIT;
+step updpart: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|v
+--+-
+12|0
+(1 row)
+
+tableoid| id|v
+--------+---+-
+cp1     |150|0
+(1 row)
+
+n
+-
+(0 rows)
+
+
+starting permutation: b change loop c2 c rows
+step b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step change: UPDATE cu SET v = 100 WHERE id = 12;
+step loop: DO $$ DECLARE n int; c CURSOR FOR SELECT * FROM cu WHERE id = 12; BEGIN FOR r IN c LOOP UPDATE cu SET v = v + 1 WHERE CURRENT OF c; GET DIAGNOSTICS n = ROW_COUNT; INSERT INTO cn VALUES (n); END LOOP; END $$; <waiting ...>
+step c2: COMMIT;
+step loop: <... completed>
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|  v
+--+---
+12|101
+(1 row)
+
+tableoid|id|v
+--------+--+-
+cp0     |12|0
+(1 row)
+
+n
+-
+1
+(1 row)
+
+
+starting permutation: rr cur change upd c2 c rows
+step rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step cur: DECLARE c CURSOR FOR SELECT * FROM cu WHERE id = 12; FETCH 1 FROM c;
+id|v
+--+-
+12|0
+(1 row)
+
+step change: UPDATE cu SET v = 100 WHERE id = 12;
+step upd: UPDATE cu SET v = v + 1 WHERE CURRENT OF c RETURNING *; <waiting ...>
+step c2: COMMIT;
+step upd: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step c: COMMIT;
+step rows: SELECT * FROM cu WHERE id = 12 OR v <> 0; SELECT tableoid::regclass, * FROM cp WHERE id IN (12, 150) OR v <> 0; SELECT * FROM cn;
+id|  v
+--+---
+12|100
+(1 row)
+
+tableoid|id|v
+--------+--+-
+cp0     |12|0
+(1 row)
+
+n
+-
+(0 rows)
+

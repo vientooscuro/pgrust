@@ -1,0 +1,246 @@
+Parsed test spec with 1 sessions
+
+starting permutation: insmain rows
+step insmain: WITH d AS (DELETE FROM lo WHERE id = 1) INSERT INTO lt VALUES (12, 0);
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|0
+11|0
+12|3
+(3 rows)
+
+id|v
+--+-
+ 2|2
+ 3|3
+(2 rows)
+
+
+starting permutation: insinit rows
+step insinit: WITH d AS (DELETE FROM lo WHERE id = 1) INSERT INTO lt SELECT 12 + max(id) * 0, 0 FROM lo;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: two writes of one statement into relations they may share, in an order not proven PostgreSQL's (node 4))
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|0
+11|0
+(2 rows)
+
+id|v
+--+-
+ 1|1
+ 2|2
+ 3|3
+(3 rows)
+
+
+starting permutation: inscte rows
+step inscte: WITH i AS (INSERT INTO lt VALUES (12, 0)), d AS (DELETE FROM lo WHERE id = 1) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|0
+11|0
+12|2
+(3 rows)
+
+id|v
+--+-
+ 2|2
+ 3|3
+(2 rows)
+
+
+starting permutation: insret rows
+step insret: WITH d AS (DELETE FROM lo WHERE id < 3 RETURNING id) INSERT INTO lt SELECT id + 11, 0 FROM d;
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|0
+11|0
+12|2
+13|1
+(4 rows)
+
+id|v
+--+-
+ 3|3
+(1 row)
+
+
+starting permutation: insmany rows
+step insmany: WITH d AS (DELETE FROM lo WHERE id < 3 RETURNING id) INSERT INTO lt SELECT id + 11, 0 FROM d ORDER BY id;
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|0
+11|0
+12|1
+13|1
+(4 rows)
+
+id|v
+--+-
+ 3|3
+(1 row)
+
+
+starting permutation: movmain rows
+step movmain: WITH d AS (DELETE FROM lo WHERE id = 1) UPDATE lt SET id = id + 10 WHERE id = 1;
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+11|0
+11|3
+(2 rows)
+
+id|v
+--+-
+ 2|2
+ 3|3
+(2 rows)
+
+
+starting permutation: movcte rows
+step movcte: WITH m AS (UPDATE lt SET id = id + 10 WHERE id = 1), d AS (DELETE FROM lo WHERE id = 1) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+11|0
+11|2
+(2 rows)
+
+id|v
+--+-
+ 2|2
+ 3|3
+(2 rows)
+
+
+starting permutation: movtwo rows
+step movtwo: WITH m AS (UPDATE lt SET id = id + 10 WHERE id = 1), d AS (DELETE FROM lo WHERE id = 1 RETURNING id) SELECT * FROM d;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking UPDATE / DELETE in a data-modifying CTE through several targets or a partitioned / inheritance root (D655 Row C) (node 3))
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|0
+11|0
+(2 rows)
+
+id|v
+--+-
+ 1|1
+ 2|2
+ 3|3
+(3 rows)
+
+
+starting permutation: writer insmain rows
+step writer: DROP TRIGGER c ON lt1; CREATE TRIGGER w BEFORE INSERT ON lt1 FOR EACH ROW EXECUTE FUNCTION lt_write();
+step insmain: WITH d AS (DELETE FROM lo WHERE id = 1) INSERT INTO lt VALUES (12, 0);
+ERROR:  tuple to be deleted was already modified by an operation triggered by the current command
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|0
+11|0
+(2 rows)
+
+id|v
+--+-
+ 1|1
+ 2|2
+ 3|3
+(3 rows)
+
+
+starting permutation: writer inscte rows
+step writer: DROP TRIGGER c ON lt1; CREATE TRIGGER w BEFORE INSERT ON lt1 FOR EACH ROW EXECUTE FUNCTION lt_write();
+step inscte: WITH i AS (INSERT INTO lt VALUES (12, 0)), d AS (DELETE FROM lo WHERE id = 1) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|0
+11|0
+12|0
+(3 rows)
+
+id|  v
+--+---
+ 2|102
+ 3|103
+(2 rows)
+
+
+starting permutation: writer insret rows
+step writer: DROP TRIGGER c ON lt1; CREATE TRIGGER w BEFORE INSERT ON lt1 FOR EACH ROW EXECUTE FUNCTION lt_write();
+step insret: WITH d AS (DELETE FROM lo WHERE id < 3 RETURNING id) INSERT INTO lt SELECT id + 11, 0 FROM d;
+ERROR:  tuple to be deleted was already modified by an operation triggered by the current command
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|0
+11|0
+(2 rows)
+
+id|v
+--+-
+ 1|1
+ 2|2
+ 3|3
+(3 rows)
+
+
+starting permutation: writer movmain rows
+step writer: DROP TRIGGER c ON lt1; CREATE TRIGGER w BEFORE INSERT ON lt1 FOR EACH ROW EXECUTE FUNCTION lt_write();
+step movmain: WITH d AS (DELETE FROM lo WHERE id = 1) UPDATE lt SET id = id + 10 WHERE id = 1;
+ERROR:  tuple to be deleted was already modified by an operation triggered by the current command
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|0
+11|0
+(2 rows)
+
+id|v
+--+-
+ 1|1
+ 2|2
+ 3|3
+(3 rows)
+
+
+starting permutation: fkleaf fkboth rows
+step fkleaf: DROP TRIGGER c ON lt1; UPDATE lt SET v = 1; ALTER TABLE lt1 ADD CONSTRAINT lt1_v FOREIGN KEY (v) REFERENCES lo;
+step fkboth: WITH i AS (INSERT INTO lt VALUES (12, 77)), r AS (INSERT INTO lr VALUES (88, 0)) SELECT 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: two write plans whose targets both fire statement or AFTER ROW triggers, beside a writing CTE the statement reads or under a SELECT (PG queues a writing CTE's AFTER STATEMENT events when its ModifyTable ends: D2605) (node 4))
+step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
+id|v
+--+-
+ 1|1
+11|1
+(2 rows)
+
+id|v
+--+-
+ 1|1
+ 2|2
+ 3|3
+(3 rows)
+

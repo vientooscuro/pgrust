@@ -105,3 +105,44 @@ count|count
     2|    1
 (1 row)
 
+
+starting permutation: count rows
+step count: WITH o AS (INSERT INTO fo VALUES (5, 7) RETURNING id) INSERT INTO fi SELECT 10, 8 + count(o.id) FROM (SELECT id FROM fo WHERE id < 0) s LEFT JOIN o ON o.id = s.id;
+ERROR:  insert or update on table "fi" violates foreign key constraint "fi_cust"
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: empty rows
+step empty: WITH o AS (INSERT INTO fo VALUES (5, 7) RETURNING id) INSERT INTO fi SELECT 10, 8 FROM (SELECT id FROM fo WHERE id < 0) s JOIN o ON o.id = s.id;
+ERROR:  insert or update on table "fo" violates foreign key constraint "fo_cust"
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: anti rows
+step anti: WITH o AS (INSERT INTO fo VALUES (5, 7) RETURNING id) INSERT INTO fi SELECT 10, 8 + count(*) FROM (SELECT id FROM fo WHERE id < 0) s WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.id = s.id);
+ERROR:  insert or update on table "fi" violates foreign key constraint "fi_cust"
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: merge anti rows
+step merge: SET enable_hashjoin = off; SET enable_nestloop = off;
+step anti: WITH o AS (INSERT INTO fo VALUES (5, 7) RETURNING id) INSERT INTO fi SELECT 10, 8 + count(*) FROM (SELECT id FROM fo WHERE id < 0) s WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.id = s.id);
+ERROR:  insert or update on table "fi" violates foreign key constraint "fi_cust"
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    0
+(1 row)
+

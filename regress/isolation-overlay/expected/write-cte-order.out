@@ -1,0 +1,102 @@
+Parsed test spec with 1 sessions
+
+starting permutation: initplan rows
+step initplan: WITH a AS (UPDATE wo SET v = 100 WHERE id = 1) UPDATE wo SET v = v + (SELECT max(x) FROM ws) WHERE id = 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking write that reads another pipeline's product (D652) (node 1))
+step rows: SELECT * FROM wo;
+id|v
+--+-
+ 1|1
+(1 row)
+
+
+starting permutation: delinit rows
+step delinit: WITH a AS (UPDATE wo SET v = 100 WHERE id = 1) DELETE FROM wo WHERE id = 1 AND v < (SELECT max(x) FROM ws);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking write that reads another pipeline's product (D652) (node 1))
+step rows: SELECT * FROM wo;
+id|v
+--+-
+ 1|1
+(1 row)
+
+
+starting permutation: second rows
+step second: WITH a AS (UPDATE wo SET v = 100 WHERE id = 1), b AS (INSERT INTO wx VALUES (1) RETURNING x) UPDATE wo SET v = v + 7 WHERE id = 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: NotBuilt M8: nest nest.cte (node 5))
+step rows: SELECT * FROM wo;
+id|v
+--+-
+ 1|1
+(1 row)
+
+
+starting permutation: unread rows
+step unread: WITH a AS (UPDATE wo SET v = 1000 WHERE id = 1), b AS (UPDATE wo SET v = 2000 WHERE id = 1) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM wo;
+id|   v
+--+----
+ 1|2000
+(1 row)
+
+
+starting permutation: merge rows
+step merge: WITH a AS (UPDATE wo SET v = 100 WHERE id = 1) MERGE INTO wo USING ws ON wo.id = 1 WHEN MATCHED THEN UPDATE SET v = wo.v + (SELECT max(x) FROM ws);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking write that reads another pipeline's product (D652) (node 2))
+step rows: SELECT * FROM wo;
+id|v
+--+-
+ 1|1
+(1 row)
+
+
+starting permutation: upddel rows
+step upddel: WITH a AS (UPDATE wo SET v = 1000 WHERE id = 1), b AS (DELETE FROM wo WHERE id = 1) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM wo;
+id|v
+--+-
+(0 rows)
+
+
+starting permutation: delupd rows
+step delupd: WITH a AS (DELETE FROM wo WHERE id = 1), b AS (UPDATE wo SET v = 5 WHERE id = 1) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM wo;
+id|v
+--+-
+ 1|5
+(1 row)
+
+
+starting permutation: third rows
+step third: WITH a AS (DELETE FROM wo WHERE id = 1 RETURNING id), b AS (INSERT INTO wx SELECT id FROM a) INSERT INTO wo VALUES (1, 9) ON CONFLICT DO NOTHING;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: two writes of one statement into relations they may share, in an order not proven PostgreSQL's (node 3))
+step rows: SELECT * FROM wo;
+id|v
+--+-
+ 1|1
+(1 row)
+
+
+starting permutation: off joined gone
+step off: SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_hashagg = off; SET enable_sort = off; SET enable_material = off; SET enable_memoize = off;
+step joined: WITH d AS (DELETE FROM wt t USING wj s WHERE t.id = s.tid AND EXISTS (SELECT 1 FROM wu u WHERE u.k = t.k) RETURNING t.id) INSERT INTO wd SELECT id FROM d ON CONFLICT DO NOTHING;
+step gone: SELECT count(*), min(g), max(g), (SELECT count(*) FROM wd) FROM generate_series(1, 100) g WHERE NOT EXISTS (SELECT 1 FROM wt WHERE id = g);
+count|min|max|count
+-----+---+---+-----
+   10| 51| 60|   10
+(1 row)
+

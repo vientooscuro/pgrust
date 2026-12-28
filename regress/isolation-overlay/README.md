@@ -38,5 +38,10 @@ upstream.
   19's answers. Every permutation without a concurrent update is PostgreSQL's
   output.
 - `expected/write-cte-merge-pairs.out`. Two data-modifying CTEs writing one
-  table whose statement triggers differ are refused (0A000); the other
+  table whose statement triggers differ, or whose order is not proven
+  PostgreSQL's, are refused (0A000); the other permutations are PostgreSQL
+  19's output.
+- `expected/write-cte-order.out`, `expected/write-cte-leaf-trigger.out`. Two
+  writes that may touch one row, or one of whose triggers may see the other,
+  are refused (0A000) in an order not proven PostgreSQL's; the other
   permutations are PostgreSQL 19's output.
