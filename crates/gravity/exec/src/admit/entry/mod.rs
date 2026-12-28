@@ -67,6 +67,7 @@ pub fn init_seams() {
     gravity_entry_seams::start_bound::set(start_bound);
     gravity_entry_seams::admit_nested::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, gravity_entry_seams::Reader::Nested));
     gravity_entry_seams::admit_whole::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, gravity_entry_seams::Reader::Whole));
+    gravity_entry_seams::admit_last::set(|cplan, pstmt, params, reader| super::last_resort::ask(pstmt, || admit_alone(cplan, pstmt, params, reader)));
     gravity_entry_seams::admit_filling::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, gravity_entry_seams::Reader::Filling));
     gravity_entry_seams::cursor_replanned::set(cursor_replanned);
     es::executor_run::set(executor_run);

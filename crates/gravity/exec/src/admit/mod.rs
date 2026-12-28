@@ -131,6 +131,7 @@ pub mod explain;
 pub mod front_tier;
 mod gates;
 pub mod kept;
+pub(crate) mod last_resort;
 pub mod lean;
 pub mod memo;
 pub mod plan;
@@ -1997,10 +1998,11 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
     let recording = gravity_deps::Recording::start();
     let lean = crate::inputs::knobs::tier0::take_lean();
     let grants0 = gravity_decompose::effects::grants();
+    let may_move = last_resort::may_move(pstmt);
     let (plan, composed) = loop {
         // a refusal of a recheck lowers again, that recheck refused at run time (lowerv4 rerun/epq/at_run.rs)
         let refuses = |c: &(Located<'static>, (gravity_lower::Result<gravity_lower::Composed>, _))| !c.0.seq.overflow && matches!(&c.1 .0, Err(r) if !r.is_interrupted() && r.native_rel == 0);
-        let (plan, (composed, guards)) = gravity_lowerv4::rerun::epq::at_run::retrying(graph, || {
+        let (plan, (composed, guards)) = gravity_lowerv4::rerun::epq::at_run::retrying(graph, may_move, || {
             let mut plan = Located::new(arena);
             // the compiler's EXECUTE gates are deferred: the check is every execution's (`eval_keys`)
             let _defer = gravity_expr::nodes::func::acl_defer();
@@ -2035,7 +2037,8 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
                 gravity_hosts::ops::scan::am_rows::shape_rows(r.native_rel);
             }
             let why = r.to_string(); // alloc: Cold
-            if r.native_rel == 0 && shared.is_some() {
+            // (not one another plan of the search may lift by moving its recheck)
+            if r.native_rel == 0 && shared.is_some() && (may_move || !gravity_lowerv4::rerun::epq::at_run::movable(graph)) {
                 let granted = gravity_decompose::effects::grants() != grants0;
                 share_refusal(refusal_key(key, graph), &why, &guards, recording, plan_deps, granted);
             }

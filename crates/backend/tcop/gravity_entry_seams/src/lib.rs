@@ -68,10 +68,19 @@ pub fn admit_for<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params
     }
 }
 
-/// Whether Gravity admits `pstmt` as it stands for `reader`. A refusal is the answer no, with or without a plan to try
-/// instead.
-pub fn admits<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle, reader: Reader) -> PgResult<bool> {
-    let answer = admit_for(cplan, pstmt, params, reader);
+seam_core::seam!(
+    /// `admit_for` where no other plan of the statement was admitted: a recheck without a form is then refused only when a
+    /// row needs it.
+    pub fn admit_last<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle, reader: Reader) -> PgResult<BindOutcome>
+);
+
+/// Whether Gravity admits `pstmt` as it stands for `reader`; `last`: no other plan was admitted (`admit_last`). A refusal is
+/// the answer no, with or without a plan to try instead.
+pub fn admits<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle, reader: Reader, last: bool) -> PgResult<bool> {
+    let answer = match last && admit_last::is_installed() {
+        true => admit_last::call(cplan, pstmt, params, reader),
+        false => admit_for(cplan, pstmt, params, reader),
+    };
     match answer {
         Ok(BindOutcome::Bound(admitted)) => Ok(admitted),
         Ok(BindOutcome::Alternative { .. }) => Ok(false),

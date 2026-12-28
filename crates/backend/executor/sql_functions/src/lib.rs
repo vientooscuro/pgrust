@@ -1271,7 +1271,7 @@ fn start_replanned(state: &mut SqlFcacheState<'_>, i: usize, eflags: i32, origin
         [s] if plancache::plain_read(s) => plancache::Search::Read,
         _ => plancache::Search::Write,
     };
-    let found = plancache::GetAdmittedPlan(source, params, QueryEnvHandle::NULL, state.cplan, search, gravity_entry_seams::Reader::Nested as u8, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, gravity_entry_seams::Reader::Nested))?;
+    let found = plancache::GetAdmittedPlan(source, params, QueryEnvHandle::NULL, state.cplan, search, gravity_entry_seams::Reader::Nested as u8, &mut |plan, stmt, last| gravity_entry_seams::admits(plan, stmt, params, gravity_entry_seams::Reader::Nested, last))?;
     let Some(new) = found else { return Err(original) };
     let old = std::mem::replace(&mut state.cplan, new);
     plancache::ReleaseCachedPlan(old);
@@ -1318,7 +1318,7 @@ fn start_alternative(
     };
     let list = plancache::CachedPlanStmtList(candidate.handle);
     let admitted = match list {
-        [s] if plancache::plain_read(s) => !gravity_entry_seams::admit_nested::is_installed() || match gravity_entry_seams::admits(candidate.handle, s, state.params_h, gravity_entry_seams::Reader::Nested) {
+        [s] if plancache::plain_read(s) => !gravity_entry_seams::admit_nested::is_installed() || match gravity_entry_seams::admits(candidate.handle, s, state.params_h, gravity_entry_seams::Reader::Nested, false) {
             Ok(admitted) => admitted,
             Err(e) => {
                 plancache::ReleaseCachedPlan(candidate.handle);

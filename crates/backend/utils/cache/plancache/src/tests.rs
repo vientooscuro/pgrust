@@ -332,7 +332,7 @@ fn a_dropped_source_offers_no_other_plan() {
     for dead in [h, CachedPlanSourceHandle(0)] {
         assert!(!CachedPlanSourceIsValid(dead));
         assert!(GetAlternativePlan(dead, plan, ParamListHandle::NULL, None, &[]).unwrap().is_none());
-        let found = GetAdmittedPlan(dead, ParamListHandle::NULL, QueryEnvHandle::NULL, plan, Search::Write, 0, &mut |_, _| panic!("a plan of a dropped source"));
+        let found = GetAdmittedPlan(dead, ParamListHandle::NULL, QueryEnvHandle::NULL, plan, Search::Write, 0, &mut |_, _, _| panic!("a plan of a dropped source"));
         assert!(found.unwrap().is_none());
     }
     assert_eq!(PLANNER_CALLS.with(Cell::get), calls, "nothing planned");
@@ -348,7 +348,7 @@ fn a_source_dropped_while_its_other_plans_are_tried_harms_none_of_them() {
         let h = make_saved_source(true);
         let refused = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
         let mut asked = 0;
-        let found = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |_, _| {
+        let found = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |_, _, _| {
             asked += 1;
             if asked == 1 {
                 DropCachedPlan(h);
@@ -374,12 +374,12 @@ fn a_cursors_other_plan_leaves_the_source_as_it_was() {
     let h = make_saved_source(true);
     let get = || GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
     let refused = get();
-    let other = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Cursor, 0, &mut |_, _| Ok(true)).unwrap().unwrap();
+    let other = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Cursor, 0, &mut |_, _, _| Ok(true)).unwrap().unwrap();
     assert!(other != refused);
     assert_eq!(with_source(h, |src| src.rung), None);
     // the next cursor's search asks the plan taken first; one that found none is not made again
     let mut asked = 0;
-    let again = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Cursor, 0, &mut |_, _| Ok({ asked += 1; true })).unwrap().unwrap();
+    let again = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Cursor, 0, &mut |_, _, _| Ok({ asked += 1; true })).unwrap().unwrap();
     assert_eq!(asked, 1);
     ReleaseCachedPlan(again);
     let next = get();
@@ -398,7 +398,7 @@ fn a_reads_search_is_remembered_for_its_reader() {
     let refused = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
     let ask = |reader, answer| {
         let mut asked = 0;
-        let found = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Read, reader, &mut |_, _| Ok({ asked += 1; answer })).unwrap();
+        let found = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Read, reader, &mut |_, _, _| Ok({ asked += 1; answer })).unwrap();
         found.into_iter().for_each(ReleaseCachedPlan);
         asked
     };
@@ -418,7 +418,7 @@ fn an_admitted_plan_takes_the_slot_of_the_arguments_it_was_built_for() {
     let h = make_saved_source(true);
     with_int_param(7, |params| {
         let (refused, _) = GetBoundPlan(h, params).unwrap();
-        let mut admit = |_: CachedPlanHandle, _: &'static PlannedStmt<'static>| Ok(true);
+        let mut admit = |_: CachedPlanHandle, _: &'static PlannedStmt<'static>, _: bool| Ok(true);
         let new = GetAdmittedPlan(h, params, QueryEnvHandle::NULL, refused, Search::Read, 0, &mut admit).unwrap().unwrap();
         ReleaseCachedPlan(refused);
         let calls = PLANNER_CALLS.with(Cell::get);
@@ -440,7 +440,7 @@ fn a_refused_plan_gives_way_to_the_cheapest_admitted_one() {
     let refused = get();
     let mut asked = Vec::new();
     // no plan admitted: the source keeps the one it had
-    let none = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |p, _| {
+    let none = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |p, _, _| {
         asked.push(cost(p));
         Ok(false)
     });
@@ -448,7 +448,7 @@ fn a_refused_plan_gives_way_to_the_cheapest_admitted_one() {
     assert_eq!(asked, [5.0, 10.0, 30.0, 40.0, 50.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0], "the cheapest first");
     assert_eq!(with_source(h, |s| (s.rung, s.gplan)), (None, Some(refused)));
     // the cheapest is refused too: the next one runs, and takes the generic slot
-    let new = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |p, _| Ok(cost(p) > 5.0)).unwrap().unwrap();
+    let new = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |p, _, _| Ok(cost(p) > 5.0)).unwrap().unwrap();
     assert_eq!(cost(new), 10.0);
     ReleaseCachedPlan(refused);
     let calls = PLANNER_CALLS.with(Cell::get);
@@ -1324,7 +1324,7 @@ fn a_refused_plan_is_not_replaced_by_one_of_another_query() {
     let role = |r| miscinit::SetUserIdAndSecContext(r, 0);
     let instead = |h, refused| {
         let null = ParamListHandle::NULL;
-        let ladder = GetAdmittedPlan(h, null, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |_, _| Ok(true)).unwrap();
+        let ladder = GetAdmittedPlan(h, null, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |_, _, _| Ok(true)).unwrap();
         let other = GetAlternativePlan(h, refused, null, None, &[]).unwrap().map(|a| a.handle);
         for p in ladder.into_iter().chain(other) {
             ReleaseCachedPlan(p);

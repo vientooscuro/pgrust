@@ -163,7 +163,8 @@ fn tried_now() -> (Oid, u64, u64) {
 
 /// The cheapest plan of `h`'s one statement, built for `params` as the refused plan was, that `admit` takes; `None` when it
 /// takes none. The caller's pin on it is its own; a refused plan that is the source's own gives up its slot to it.
-/// `reader`: who reads the rows, as `admit` asks it.
+/// `reader`: who reads the rows, as `admit` asks it. A write none of whose plans is taken is asked about once more, with
+/// `admit`'s last argument set: the plan it had first, then the cheapest.
 pub fn GetAdmittedPlan(
     h: CachedPlanSourceHandle,
     params: ParamListHandle,
@@ -171,7 +172,7 @@ pub fn GetAdmittedPlan(
     refused: CachedPlanHandle,
     search: Search,
     reader: u8,
-    admit: &mut dyn FnMut(CachedPlanHandle, &'static PlannedStmt<'static>) -> PgResult<bool>,
+    admit: &mut dyn FnMut(CachedPlanHandle, &'static PlannedStmt<'static>, bool) -> PgResult<bool>,
 ) -> PgResult<Option<CachedPlanHandle>> {
     if !CachedPlanSourceLives(h) {
         return Ok(None);
@@ -198,9 +199,10 @@ pub fn GetAdmittedPlan(
         return Ok(None);
     }
     let mut first: Option<bool> = None;
+    const NO_RUNG: usize = RUNGS.len();
     let mut search_in = |rungs: core::ops::Range<usize>| -> PgResult<Option<usize>> {
         for rung in rungs {
-            with_source(h, |src| src.rung = Some(rung as u8));
+            with_source(h, |src| src.rung = Some(rung as u8).filter(|_| rung < NO_RUNG));
             // The rungs built so far are still plans of the refused one's query.
             let Some(plan) = build_instead(h, refused, bound, queryEnv)? else {
                 cut_short = true;
@@ -214,11 +216,12 @@ pub fn GetAdmittedPlan(
                 plans.push((cached_plan_cost(p.stmt_list, false), rung, plan));
             });
         }
-        plans.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (i, &(_, _, plan)) in plans.iter().enumerate() {
+        let last = plans.last().is_some_and(|p| p.1 == NO_RUNG);
+        plans.sort_by(|a, b| (a.1 != NO_RUNG).cmp(&(b.1 != NO_RUNG)).then(a.0.total_cmp(&b.0)));
+        for (i, &(_, rung, plan)) in plans.iter().enumerate() {
             if let [stmt] = CachedPlanStmtList(plan) {
                 // asked of a recursion's plan alone, and once: the refused plan answers for every rung
-                if union_first::reads_first(stmt)? {
+                if rung != NO_RUNG && union_first::reads_first(stmt)? {
                     if first.is_none() {
                         first = Some(adds_wait(h, refused, bound, queryEnv)?);
                     }
@@ -226,7 +229,7 @@ pub fn GetAdmittedPlan(
                         continue;
                     }
                 }
-                if admit(plan, stmt)? {
+                if admit(plan, stmt, last)? {
                     return Ok(Some(i));
                 }
             }
@@ -239,11 +242,15 @@ pub fn GetAdmittedPlan(
                 return Ok(Some(i));
             }
         }
-        search_in(0..RUNGS.len())
+        let found = search_in(0..RUNGS.len())?;
+        if found.is_some() || search != Search::Write {
+            return Ok(found);
+        }
+        search_in(NO_RUNG..NO_RUNG + 1)
     };
     let found = if search == Search::Cursor { read_whole(look) } else { look() };
     let chosen = found.as_ref().ok().copied().flatten().map(|i| plans.swap_remove(i));
-    with_source(h, |src| src.rung = chosen.filter(|_| search == Search::Write).map_or(kept, |c| Some(c.1 as u8)));
+    with_source(h, |src| src.rung = chosen.filter(|_| search == Search::Write).map_or(kept, |c| Some(c.1 as u8).filter(|_| c.1 < NO_RUNG)));
     for (_, _, plan) in plans {
         ReleaseCachedPlan(plan);
     }

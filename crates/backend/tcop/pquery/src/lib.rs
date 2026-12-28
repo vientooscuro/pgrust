@@ -279,7 +279,7 @@ pub fn admitted_plan(
     if !gravity_entry_seams::admit_whole::is_installed() {
         return Ok(None);
     }
-    plancache::GetAdmittedPlan(source, params, query_env, refused, search, reader as u8, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, reader))
+    plancache::GetAdmittedPlan(source, params, query_env, refused, search, reader as u8, &mut |plan, stmt, last| gravity_entry_seams::admits(plan, stmt, params, reader, last))
 }
 
 /// The QueryDesc of a utility's query, planned as `plan`, started; under another plan of `query`, a copy made before the

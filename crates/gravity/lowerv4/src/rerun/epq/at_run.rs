@@ -52,8 +52,9 @@ pub(crate) fn log(line: String) {
 }
 
 /// `lower` (a whole lowering, its word plan with it), run again while it refuses and one more recheck may move to run time;
-/// `refuses`: the lowering's result is such a refusal. The first refusal when every try ends in one.
-pub fn retrying<T>(graph: &PipelineGraph<'_>, mut lower: impl FnMut() -> T, refuses: impl Fn(&T) -> bool) -> T {
+/// `refuses`: the lowering's result is such a refusal. The first refusal when every try ends in one, or none is allowed
+/// (`may_move`).
+pub fn retrying<T>(graph: &PipelineGraph<'_>, may_move: bool, mut lower: impl FnMut() -> T, refuses: impl Fn(&T) -> bool) -> T {
     struct Reset(Vec<usize>, Option<Option<String>>);
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -67,7 +68,7 @@ pub fn retrying<T>(graph: &PipelineGraph<'_>, mut lower: impl FnMut() -> T, refu
     if !refuses(&first) {
         return first;
     }
-    let all = candidates(graph);
+    let all = if may_move { candidates(graph) } else { Vec::new() }; // alloc: Cold
     let mut one = true;
     loop {
         let set = REFUSED.with_borrow(|r| r.clone()); // alloc: Cold
@@ -93,6 +94,11 @@ pub fn retrying<T>(graph: &PipelineGraph<'_>, mut lower: impl FnMut() -> T, refu
         eprintln!("{line}");
     }
     first
+}
+
+/// The graph holds a write or lock whose recheck `retrying` may move to run time.
+pub fn movable(graph: &PipelineGraph<'_>) -> bool {
+    !candidates(graph).is_empty()
 }
 
 /// The pipelines that may stop for a recheck: an UPDATE's, a DELETE's or a MERGE's, or a row lock's of one relation.
