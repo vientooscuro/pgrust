@@ -2008,6 +2008,11 @@ pub mod rtpool {
         (gravity_hosts::membroker::backstop_bytes, gravity_hosts::membroker::backstop_reclaim)
     }
 
+    /// The backstop's last rung, the compiled programs (`memruntime::set_backstop_programs`).
+    pub fn gravity_backstop_programs() -> (fn() -> u64, fn(u64) -> u64) {
+        (gravity_hosts::membroker::program_bytes, gravity_hosts::membroker::program_reclaim)
+    }
+
     /// D4353: the memory ladder's R2a count (`memruntime::set_ladder_elastic`).
     pub fn gravity_ladder_elastic() -> fn() -> u64 {
         gravity_hosts::membroker::ladder_elastic

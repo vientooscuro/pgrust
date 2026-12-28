@@ -215,6 +215,8 @@ pub fn ServerLoop() -> PgResult<i32> {
         // D3992: the backstop reclaims there before it cancels
         let (backstop_bytes, backstop_reclaim) = launch_backend::rtpool::gravity_backstop_rungs();
         memruntime::set_backstop_rungs(backstop_bytes, backstop_reclaim);
+        let (program_bytes, program_reclaim) = launch_backend::rtpool::gravity_backstop_programs();
+        memruntime::set_backstop_programs(program_bytes, program_reclaim);
         // D4353: the ladder's R2a count, what its reclaim can free now
         memruntime::set_ladder_elastic(launch_backend::rtpool::gravity_ladder_elastic());
         // D4353 (C): R2a stops at each cache's protected floor; R2b's bytes (LADDER-DESIGN 0b)

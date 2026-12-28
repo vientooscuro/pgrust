@@ -131,6 +131,15 @@ pub fn backstop_reclaim(want: u64) -> u64 {
     gravity_driver::mem::reclaim::reclaim_backstop(want)
 }
 
+/// The backstop's last rung (`memruntime::set_backstop_programs`): the compiled programs one pass could free, and a pass.
+pub fn program_bytes() -> u64 {
+    gravity_driver::mem::reclaim::program_bytes()
+}
+
+pub fn program_reclaim(want: u64) -> u64 {
+    gravity_driver::mem::reclaim::reclaim_programs(want)
+}
+
 /// D4353: the memory ladder's R2a count (`memruntime::set_ladder_elastic`): what its reclaim can free now.
 pub fn ladder_elastic() -> u64 {
     gravity_driver::mem::reclaim::ladder_elastic()

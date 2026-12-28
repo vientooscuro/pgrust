@@ -206,11 +206,12 @@ fn a_filed_program_is_on_the_program_caches_account_until_its_last_drop() {
 }
 
 /// A tier-0 program weighs its IR at its filing and its smaller code later: a full shard weighs its values again before it
-/// evicts, and evicts by what they weigh now. A trim takes the least recently used out, what a holder keeps alive too.
+/// evicts, and evicts by what they weigh now. A program larger than its shard is filed (it counts a quarter of the shard
+/// until the next filing), one past a quarter of the tier is not.
 #[test]
-fn a_weighed_tier_evicts_by_the_bytes_of_now_and_trims() {
+fn a_weighed_tier_evicts_by_the_bytes_of_now() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    let ks: Vec<u128> = same_shard_keys(4);
+    let ks: Vec<u128> = same_shard_keys(7);
     let c: SharedCache<Arc<AtomicUsize>> = SharedCache::new_weighed(SHARDS * 8, SHARDS * 1000, |v| v.load(Relaxed));
     let put = |i: usize, n: usize| c.insert(ks[i], Arc::new(AtomicUsize::new(n)), n);
     let (a, b) = (put(0, 500), put(1, 500));
@@ -220,8 +221,14 @@ fn a_weighed_tier_evicts_by_the_bytes_of_now_and_trims() {
     put(3, 400);
     assert_eq!(c.stats().entries, 2, "the two oldest went");
     assert!(!c.contains(ks[0]) && !c.contains(ks[1]) && b.load(Relaxed) == 500);
-    assert_eq!(c.filed_bytes(), 800);
-    assert_eq!(c.trim(1), 400);
-    assert!(!c.contains(ks[2]) && c.contains(ks[3]), "the least recently used first");
-    assert_eq!((c.trim(usize::MAX), c.stats().entries, c.trim(1)), (400, 0, 0));
+    put(4, 3000);
+    assert!(c.contains(ks[4]) && !c.contains(ks[2]), "a large one is shared, the least recently used went for it");
+    put(5, 10);
+    assert_eq!((c.contains(ks[4]), c.contains(ks[5]), c.stats().entries), (false, true, 1), "still as large at the next filing: it went");
+    put(6, SHARDS * 1000 / 4 + 1);
+    assert!(!c.contains(ks[6]), "past a quarter of the tier");
+    let mut seen = Vec::new();
+    c.each(|k, v, _| seen.push((k, v.load(Relaxed))));
+    assert_eq!(seen, [(ks[5], 10)]);
+    assert!(c.take(ks[5]).is_some() && c.take(ks[5]).is_none());
 }

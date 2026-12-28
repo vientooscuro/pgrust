@@ -2274,8 +2274,9 @@ fn file_at(b: &mut Backend, key: ContentKey, h: &Filed) {
     level_file(key, h);
 }
 
-/// REACH: once the reclaimer found memory short, what this level and thread filed goes before the next filing.
-fn shed_when_short(b: &mut Backend) {
+/// REACH: once the reclaimer or the watchdog found memory short, what this level and thread filed goes before the next
+/// filing, or at the session's idle release.
+pub(crate) fn shed_when_short(b: &mut Backend) {
     let short = mcx::memory_short_epoch();
     if core::mem::replace(&mut b.short, short) != short {
         b.cache.reset();
@@ -2331,13 +2332,47 @@ fn adopt_hosted(h: &Filed) {
 /// and keyed once per depth (a deep level is built afresh after each run of its caller, reentry `Above`). A static
 /// level's filing is kept here too, and a miss at any level takes it: the program and its templates as filed, the host state
 /// rebuilt for the taking level from the program's template (D3438 `hir::rebuild`), never shared. A deep level files nothing
-/// here: its recipes were built in its own context, freed with the level. Dropped whole at a flush (as every level's caches)
-/// and when full; an entry whose recorded reads moved is not taken (`level_take`).
+/// here: its recipes were built in its own context, freed with the level. Dropped whole at a flush (as every level's caches);
+/// when full the least recently used go (`make_room`); an entry whose recorded reads moved is not taken (`level_take`).
 struct LevelTier {
     flush: u64,
-    filed: std::collections::HashMap<ContentKey, (Arc<Program>, Arc<GraphTpl>, Arc<RecipeSet>)>,
-    /// The programs' `filed_weight` at their filing, at most `LEVEL_BYTES`.
+    filed: std::collections::HashMap<ContentKey, LevelFiled>,
+    /// The sum of the filings' bytes, at most `LEVEL_BYTES`.
     bytes: usize,
+    uses: u64,
+}
+
+struct LevelFiled {
+    filed: (Arc<Program>, Arc<GraphTpl>, Arc<RecipeSet>),
+    bytes: usize,
+    used: u64,
+}
+
+impl LevelTier {
+    /// Every filing at what its programs weigh now, once whatever its keys; then the least recently used go until an
+    /// eighth of either bound is free, so a full tier is not weighed at each filing.
+    fn make_room(&mut self) {
+        let mut seen = std::collections::HashSet::new(); // alloc: Cold
+        for f in self.filed.values_mut() {
+            f.bytes = if seen.insert(Arc::as_ptr(&f.filed.0)) { level_weight(&f.filed.0, &f.filed.1) } else { 0 }; // alloc: Cold
+        }
+        self.bytes = self.filed.values().map(|f| f.bytes).sum();
+        let mut by_use: Vec<(u64, ContentKey)> = self.filed.iter().map(|(k, f)| (f.used, *k)).collect(); // alloc: Cold
+        by_use.sort_unstable_by_key(|x| x.0);
+        for (_, k) in by_use {
+            if self.bytes <= LEVEL_BYTES / 8 * 7 && self.filed.len() <= MEMO_ENTRIES / 8 * 7 {
+                break;
+            }
+            if let Some(f) = self.filed.remove(&k) {
+                self.bytes -= f.bytes;
+            }
+        }
+    }
+}
+
+/// A filing's `filed_weight`, its InitPlans' and arms' programs with it.
+fn level_weight(program: &Program, tpl: &GraphTpl) -> usize {
+    filed_weight(program) + tpl.inits.iter().map(|i| filed_weight(&i.program)).chain(tpl.arms.iter().map(|a| filed_weight(&a.program))).sum::<usize>()
 }
 
 /// As a level's own program cache (`Backend::sized_as`).
@@ -2363,7 +2398,7 @@ fn level_tier<R>(f: impl FnOnce(&mut LevelTier) -> R) -> R {
     LEVEL_TIER.with(|t| {
         let mut t = t.borrow_mut();
         let flush = crate::admit::reentry::flush_gen();
-        let tier = t.get_or_insert_with(|| LevelTier { flush, filed: std::collections::HashMap::new(), bytes: 0 });
+        let tier = t.get_or_insert_with(|| LevelTier { flush, filed: std::collections::HashMap::new(), bytes: 0, uses: 0 });
         if tier.flush != flush {
             tier.filed.clear();
             (tier.flush, tier.bytes) = (flush, 0);
@@ -2377,19 +2412,27 @@ fn level_file(key: ContentKey, h: &Filed) {
         return;
     }
     level_tier(|t| {
-        let bytes = filed_weight(&h.0);
-        if t.filed.len() >= MEMO_ENTRIES || t.bytes + bytes > LEVEL_BYTES {
-            t.filed.clear();
-            t.bytes = 0;
+        if let Some(old) = t.filed.remove(&key) {
+            t.bytes -= old.bytes;
         }
+        let bytes = level_weight(&h.0, &h.1);
+        if t.filed.len() >= MEMO_ENTRIES || t.bytes + bytes > LEVEL_BYTES {
+            t.make_room();
+        }
+        t.uses += 1;
         t.bytes += bytes;
-        t.filed.insert(key, (h.0.clone(), h.1.clone(), h.2.clone())); // alloc: Program
+        t.filed.insert(key, LevelFiled { filed: (h.0.clone(), h.1.clone(), h.2.clone()), bytes, used: t.uses }); // alloc: Program
     });
 }
 
 fn level_take(key: ContentKey) -> Option<Filed> {
     // C3 S4b: while its lowering's recorded dependencies are current, as a level's own filing (`lookup`)
-    let (program, tpl, recipes) = level_tier(|t| t.filed.get(&key).filter(|f| f.1.deps.current() || note_stale("level", &f.1.deps)).cloned())?;
+    let (program, tpl, recipes) = level_tier(|t| {
+        t.uses += 1;
+        let f = t.filed.get_mut(&key).filter(|f| f.filed.1.deps.current() || note_stale("level", &f.filed.1.deps))?;
+        f.used = t.uses;
+        Some(f.filed.clone())
+    })?;
     let owner = match program.hosted.as_ref() {
         Some(host) => Some(gravity_lowerv4::hir::rebuild(host)?),
         None => None,
@@ -2482,18 +2525,87 @@ fn filed_weight(p: &Program) -> usize {
     p.cache_bytes() + p.arena_used() + p.hosted.as_deref().map_or(0, gravity_lowerv4::hir::template_bytes)
 }
 
-/// The programs the two tiers file, in bytes (one both hold counts once: the larger tier's sum).
-pub(crate) fn programs_filed() -> usize {
-    SHARED.get().map_or(0, |s| s.filed_bytes()).max(front_tier::filed_bytes())
+/// A program the process-wide tiers file, as the memory watchdog's pass sees it.
+struct Tiered {
+    program: *const Program,
+    /// The tiers' own holds, and every hold when it was first met: more than theirs, a session holds it too.
+    tiers: usize,
+    holds: usize,
+    used: u64,
+    bytes: usize,
+    /// Its keys in the program tier and in the front tier.
+    keys: Vec<u128>,
+    fronts: Vec<u128>,
 }
 
-/// The memory ladder's and the watchdog's trim of the program tiers, `want` bytes off each, as they hold mostly the same
-/// programs. A program a session holds stays until that session files or ends (`shed_when_short`).
-pub(crate) fn trim_programs(want: usize) {
-    front_tier::trim(want);
+/// The programs nothing but the tiers holds, least recently used first: what a pass may let go. A session's stays, as its
+/// going would free nothing and the next session would compile a second copy.
+fn idle_programs() -> Vec<Tiered> {
+    let mut all: std::collections::HashMap<*const Program, Tiered> = std::collections::HashMap::new(); // alloc: Cold
+    let mut note = |p: &Arc<Program>, used: u64, key: Option<u128>, front: Option<u128>, held: bool| {
+        let t = all.entry(Arc::as_ptr(p)).or_insert_with(|| Tiered { program: Arc::as_ptr(p), tiers: 0, holds: Arc::strong_count(p), used: 0, bytes: filed_weight(p), keys: Vec::new(), fronts: Vec::new() }); // alloc: Cold
+        t.tiers += 1;
+        t.holds += usize::from(held);
+        t.used = t.used.max(used);
+        t.keys.extend(key); // alloc: Cold
+        t.fronts.extend(front); // alloc: Cold
+    };
     if let Some(s) = SHARED.get() {
-        s.trim(want);
+        s.each(|k, (p, _), used| note(p, used, Some(k), None, false));
     }
+    front_tier::each(|k, p, used, held| note(p, used, None, Some(k), held));
+    let mut idle: Vec<Tiered> = all.into_values().filter(|t| t.holds <= t.tiers).collect(); // alloc: Cold
+    idle.sort_unstable_by_key(|t| t.used);
+    idle
+}
+
+/// The longest a pass drops programs on the memory watchdog's thread.
+const PASS_NS: u64 = 25_000_000;
+/// The most of the shared statements a pass lets go.
+const PASS_STATEMENTS: usize = 64 << 20;
+
+fn statements_pass() -> usize {
+    (plancache::SharedStatementStored() / 2).min(PASS_STATEMENTS)
+}
+
+/// What one pass of the memory watchdog could free (`free_programs`): the older half of the idle programs, so the ones in
+/// use since stay, and of the shared statements.
+pub(crate) fn programs_pass() -> u64 {
+    let idle: usize = idle_programs().iter().map(|t| t.bytes).sum();
+    (idle / 2 + statements_pass()) as u64
+}
+
+/// The memory watchdog's pass: up to `want` bytes of `programs_pass`, by what the memory accounts say left.
+pub(crate) fn free_programs(want: u64) -> u64 {
+    let held = || {
+        memledger::fold();
+        memledger::account_row(PROGRAM_CACHES.acct()).account_bytes.max(0) as u64 + plancache::SharedStatementStored() as u64
+    };
+    let (before, t0) = (held(), pg_clock::mono_ns());
+    let idle = idle_programs();
+    let most = (idle.iter().map(|t| t.bytes).sum::<usize>() / 2).min(usize::try_from(want).unwrap_or(usize::MAX));
+    let (mut modules, mut mappings) = (std::collections::HashSet::new(), std::collections::HashSet::new()); // alloc: Cold
+    let mut gone = 0;
+    for t in idle {
+        if gone >= most || pg_clock::mono_ns() - t0 > PASS_NS {
+            break;
+        }
+        for k in t.keys {
+            let Some(s) = SHARED.get().filter(|s| s.peek(k).is_some_and(|(p, _)| Arc::as_ptr(&p) == t.program)) else { continue };
+            if let Some((p, tpl)) = s.take(k) {
+                modules.extend(p.code_modules()); // alloc: Cold
+                mappings.extend(p.code_mappings()); // alloc: Cold
+                drop((p, tpl));
+            }
+        }
+        t.fronts.into_iter().for_each(front_tier::take);
+        gone += t.bytes;
+    }
+    // their modules after them: the code cache holds each once more
+    gravity_backend::cache::release(&modules, &mappings);
+    let left = want.saturating_sub(before.saturating_sub(held()));
+    plancache::TrimSharedStatements(statements_pass().min(usize::try_from(left).unwrap_or(usize::MAX)));
+    before.saturating_sub(held())
 }
 
 /// D4579: DROP DATABASE (l2cache's forget-database hook, `init_seams`): the tier lets go every program lowered in `db`.
@@ -3693,5 +3805,57 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pass_tests {
+    use super::*;
+    use super::front_tier::tests::filing;
+
+    /// The memory watchdog's pass lets go only a program no session holds, the least recently used first, half of them at
+    /// most; both tiers' holds are the tiers'.
+    #[test]
+    fn a_pass_frees_idle_programs_alone() {
+        let keys = [0x7a55_0001u128, 0x7a55_0002, 0x7a55_0003];
+        let file = |k: u128| {
+            let h = filing();
+            shared_cache().insert(k, (h.0.clone(), SharedTpl(h.1.clone())), 64);
+            shared_cache().insert(k << 64, (h.0.clone(), SharedTpl(h.1.clone())), 64);
+            h.0
+        };
+        let held = file(keys[0]);
+        let (a, b) = (Arc::as_ptr(&file(keys[1])), Arc::as_ptr(&file(keys[2])));
+        let idle: Vec<*const Program> = idle_programs().iter().map(|t| t.program).collect();
+        let at = |p: *const Program| idle.iter().position(|&q| q == p);
+        assert!(at(Arc::as_ptr(&held)).is_none(), "a session holds it");
+        assert!(at(a).unwrap() < at(b).unwrap(), "the least recently used first");
+        free_programs(u64::MAX);
+        assert!(shared_cache().contains(keys[0]) && shared_cache().contains(keys[0] << 64), "the held one stays");
+        assert!(!shared_cache().contains(keys[1]) && !shared_cache().contains(keys[1] << 64), "under both its keys");
+        for k in keys {
+            shared_cache().remove(k);
+            shared_cache().remove(k << 64);
+        }
+    }
+
+    /// A program filed under its key and its variant key weighs once, a replaced filing no more, and a full tier lets the
+    /// least recently used go, not all.
+    #[test]
+    fn a_level_tier_weighs_once_and_drops_the_oldest() {
+        let mut t = LevelTier { flush: 0, filed: std::collections::HashMap::new(), bytes: 0, uses: 0 };
+        let mut put = |k: usize, h: &Filed| {
+            t.uses += 1;
+            t.filed.insert(ContentKey(k as u128), LevelFiled { filed: (h.0.clone(), h.1.clone(), h.2.clone()), bytes: LEVEL_BYTES, used: t.uses });
+        };
+        let twice = filing();
+        put(MEMO_ENTRIES, &twice);
+        put(MEMO_ENTRIES + 1, &twice);
+        let h = filing();
+        (0..MEMO_ENTRIES).for_each(|k| put(k, &h));
+        t.make_room();
+        assert_eq!(t.filed.len(), MEMO_ENTRIES / 8 * 7);
+        assert!(!t.filed.contains_key(&ContentKey(MEMO_ENTRIES as u128)) && t.filed.contains_key(&ContentKey(MEMO_ENTRIES as u128 - 1)));
+        assert!(t.bytes <= level_weight(&h.0, &h.1), "one program under every key");
     }
 }

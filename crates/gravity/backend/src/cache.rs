@@ -654,6 +654,25 @@ pub fn trim_to(target: usize) -> usize {
     gone.iter().map(Gone::bytes).sum()
 }
 
+/// The memory watchdog's trim of the program tiers: of the modules those programs ran from (`Code::module` keys, or
+/// `Code::mapping`s), the ones nothing but the cache holds now. One pass, never waiting for the lock. The bytes let go.
+pub fn release(keys: &std::collections::HashSet<u128>, mappings: &std::collections::HashSet<usize>) -> usize {
+    let mut gone = Vec::new(); // alloc: Cold
+    {
+        let Ok(mut g) = CACHE.try_write() else { return 0 };
+        let Some(s) = g.as_mut() else { return 0 };
+        let named: Vec<CodeKey> = s.map.iter().filter(|(k, e)| Arc::strong_count(e) == 1 && (keys.contains(&k.0) || mappings.contains(&(Arc::as_ptr(e) as usize)))).map(|(k, _)| *k).collect(); // alloc: Cold
+        for k in named {
+            if let Some(e) = s.map.remove(&k) {
+                s.bytes -= e.bytes;
+                gone.push(e); // alloc: Cold
+            }
+        }
+    }
+    EVICTIONS.fetch_add(gone.len() as u64, Ordering::Relaxed);
+    gone.iter().map(|e| e.bytes).sum()
+}
+
 /// D4298: the bytes of the modules running code holds now and of the staged IR a compile reads (never evicted: the
 /// ladder's floor for the cache); a held lock reads as all of the cache in use.
 pub fn in_use_bytes() -> usize {

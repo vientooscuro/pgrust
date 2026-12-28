@@ -311,6 +311,7 @@ fn idle_shed() {
     crate::admit::reentry::for_each_idle(|b| {
         b.entry.park().trim_idle();
         b.plan_scratch.drain();
+        crate::admit::shed_when_short(b);
     });
     // D4550: S5's plan memo (a per-backend cache) trims at idle too: dropped whole
     super::point::idle_release();

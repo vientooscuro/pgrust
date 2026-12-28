@@ -271,7 +271,7 @@ pub fn backstop_bytes() -> u64 {
         .filter_map(|c| budget::hooks(*c))
         .filter(|h| h.reclaim.is_some())
         .fold(0u64, |a, h| a.saturating_add((h.current)().saturating_sub((h.floor)())));
-    parked.saturating_add(sets).saturating_add(caches).saturating_add(tail_elastic())
+    parked.saturating_add(sets).saturating_add(caches)
 }
 
 /// D4353: the memory ladder's R2a count: `backstop_bytes`' rungs, each cache's bytes capped at what its reclaim can free
@@ -501,12 +501,7 @@ fn ladder_reclaim_steps(want: u64, past: &dyn Fn() -> bool) -> u64 {
             }
         }
     }
-    settle(freed.saturating_add(reclaim_tail(want.saturating_sub(freed), past)))
-}
-
-/// D4298 (T4): the tail holders, in TAIL's order, down to their bytes in use (no protected floor). The bytes freed.
-fn reclaim_tail(want: u64, past: &dyn Fn() -> bool) -> u64 {
-    let mut freed = 0u64;
+    // D4298 (T4): then the tail holders, in TAIL's order, down to their bytes in use (no protected floor)
     for &c in &mempolicy::ladder::TAIL {
         if freed >= want || past() {
             break;
@@ -517,7 +512,7 @@ fn reclaim_tail(want: u64, past: &dyn Fn() -> bool) -> u64 {
             freed = freed.saturating_add(trim(cur.saturating_sub(want - freed).max(keep)));
         }
     }
-    freed
+    settle(freed)
 }
 
 /// D4353 (C): the protected cache bytes R2b may evict now (section 0b): what R2a leaves above the bytes in use. R2b's
@@ -532,17 +527,28 @@ pub fn ladder_protected() -> u64 {
 
 /// D3992: the backstop's reclaim of `want` bytes before it cancels, on the memory watchdog's thread: the burst road over
 /// every cache, then the allocator's retained pages. D3999: first every kept cursor lets its part go (D3268's release:
-/// the parked slot sets now, each backend's park at its next statement), so the cache rung may evict those parts. Last
-/// the tail holders (the catalog L2, the programs): a cancel frees none of theirs. The bytes freed.
+/// the parked slot sets now, each backend's park at its next statement), so the cache rung may evict those parts. The
+/// bytes freed.
 pub fn reclaim_backstop(want: u64) -> u64 {
     crate::slots::note_released(0);
     crate::slots::drain_released();
-    let freed = reclaim_in(want, true, true);
-    if freed < want {
-        // the sessions' holds on what the tail lets go
-        mcx::memory_short_now();
-    }
-    settle(freed.saturating_add(reclaim_tail(want.saturating_sub(freed), &|| false)))
+    settle(reclaim_in(want, true, true))
+}
+
+/// The compiled programs (exec's: the bytes one pass could free, a pass for up to n bytes): the memory watchdog's alone,
+/// at the rate it sets (`mempolicy::watchdog::programs_due`), so no walk above counts or frees them.
+static PROGRAMS: pgsync::OnceLock<(fn() -> u64, fn(u64) -> u64)> = pgsync::OnceLock::new();
+
+pub fn set_programs(bytes: fn() -> u64, reclaim: fn(u64) -> u64) {
+    let _ = PROGRAMS.set((bytes, reclaim));
+}
+
+pub fn program_bytes() -> u64 {
+    PROGRAMS.get().map_or(0, |(bytes, _)| bytes())
+}
+
+pub fn reclaim_programs(want: u64) -> u64 {
+    settle(PROGRAMS.get().map_or(0, |(_, reclaim)| reclaim(want)))
 }
 
 /// The background reclaimer's tick (the hosts' reclaim thread, every `TICK_MS` while it applies): the managed caches

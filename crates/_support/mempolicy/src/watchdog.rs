@@ -97,6 +97,21 @@ pub fn backstop(resident: u64, limit: u64, pct: i32, top_pct: u64, reclaimable: 
     Some(Backstop { trim, revoke: excess - trim, cancel: trimmed || top })
 }
 
+/// The least time between two passes over the compiled programs (`programs_due`). CHOSEN: a pass costs their statements a
+/// compile each, seconds of work in all, so once a minute at most.
+pub const PROGRAMS_COOLDOWN_MS: u64 = 60_000;
+
+/// Whether the backstop may free compiled programs at this sample, past what its other rungs can (`others` < the excess):
+/// once an episode (`spent`; one ends with a sample under the line) and a cool-down, as what a pass leaves past the line
+/// is no program's, and never where the sample the cancel would wait for (`grown` since the last) is past the top tier.
+#[allow(clippy::too_many_arguments)]
+pub fn programs_due(resident: u64, grown: u64, limit: u64, pct: i32, top_pct: u64, others: u64, spent: bool, since_ms: u64) -> bool {
+    !spent
+        && since_ms >= PROGRAMS_COOLDOWN_MS
+        && resident.saturating_add(grown) < (limit / 100).saturating_mul(top_pct)
+        && backstop(resident, limit, pct, top_pct, u64::MAX, false).is_some_and(|s| s.trim > others)
+}
+
 /// Whether this backstop sample cancels. D4314 (a) (memlead's ruling, approved): the bytes asked of running statements
 /// (`_asked`) are never relief: an ask sent does not hold the cancel, so with revoke on the cancel comes no later than
 /// with the threshold alone. Relief is a measured drop only: resident under the line at the next sample (`backstop`
@@ -351,5 +366,23 @@ mod tests {
         assert!(!acts(resident, 350 * M, resident - line - 1, line));
         assert!(acts(resident, resident, 0, line), "alone in its cgroup: its own view is the resident");
         assert!(acts(0, 0, 0, 0), "nothing held: acts as before");
+    }
+}
+
+#[cfg(test)]
+mod programs_tests {
+    use super::*;
+
+    #[test]
+    fn programs_go_once_an_episode_where_a_sample_can_wait_and_the_others_do_not_suffice() {
+        const GIB: u64 = 1 << 30;
+        let (limit, at) = (16 * GIB, |pct: u64| 16 * GIB / 100 * pct);
+        let due = |grown, others, spent, since| programs_due(at(91), grown, limit, 90, 95, others, spent, since);
+        assert!(due(at(1), 0, false, u64::MAX) && due(0, 0, false, PROGRAMS_COOLDOWN_MS));
+        assert!(!due(0, 0, true, u64::MAX), "spent this episode");
+        assert!(!due(0, 0, false, PROGRAMS_COOLDOWN_MS - 1), "cooling down");
+        assert!(!due(at(5), 0, false, u64::MAX), "the next sample would be past the top tier: cancel now");
+        assert!(!due(0, limit, false, u64::MAX), "the cheaper rungs suffice");
+        assert!(!programs_due(at(89), 0, limit, 90, 95, 0, false, u64::MAX), "under the line");
     }
 }

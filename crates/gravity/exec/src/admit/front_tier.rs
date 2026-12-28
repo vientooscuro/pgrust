@@ -87,13 +87,19 @@ fn tier() -> &'static Tier {
     TIER.get_or_init(|| Tier::new(ENTRIES, super::tier_bytes()))
 }
 
-/// The tier's part of the memory watchdog's trim (`super::trim_programs`).
-pub(super) fn trim(want: usize) -> usize {
-    TIER.get().map_or(0, |t| t.0.trim(want))
+/// Each variant's program with its front key and the key's last use; `held`: a session holds the variant or its list, so
+/// the program through them.
+pub(super) fn each(mut f: impl FnMut(u128, &Arc<Program>, u64, bool)) {
+    let Some(t) = TIER.get() else { return };
+    t.0.each(|k, v, used| {
+        let listed = Arc::strong_count(v) > 1;
+        v.iter().filter_map(|w| w.body.as_ref().map(|b| (b, listed || Arc::strong_count(w) > 1))).for_each(|(b, held)| f(k, &b.program, used, held));
+    });
 }
 
-pub(super) fn filed_bytes() -> usize {
-    TIER.get().map_or(0, |t| t.0.filed_bytes())
+/// Lets go front key `main` whole, unless its shard is held now.
+pub(super) fn take(main: u128) {
+    drop(TIER.get().and_then(|t| t.0.take(main)));
 }
 
 /// `PGRUST_GRAVITY_SHARED_FRONT` as the switch reads it: on unless it says `off`.
