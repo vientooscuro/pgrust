@@ -935,6 +935,17 @@ impl Program {
         p
     }
 
+    /// `clone_owned` in a root of one block that takes nothing from a thread's context pools and gives none back
+    /// (`SendRoot::new_owned_unpooled`): for a copy one thread makes and another frees, both in `owner`'s home.
+    pub fn clone_unpooled(&self, owner: memledger::Owner) -> Program {
+        let used = self.root.used();
+        let mut p = Program::in_root(SendRoot::new_owned_unpooled_sized(ROOT_NAME, owner, used + used / 8), Some(owner));
+        let m = p.mint();
+        p.funcs = clone_vec(&self.funcs, &m);
+        p.host_fns = clone_vec(&self.host_fns, &m);
+        p
+    }
+
     /// Function `f` copied as a new function of this program (a template to rewrite: lowerv4 `twin`).
     pub fn dup_func(&mut self, f: Func) -> Function {
         let m = self.mint();

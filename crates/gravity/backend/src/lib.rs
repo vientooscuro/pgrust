@@ -954,18 +954,35 @@ impl Module {
         let Some(e) = cache::filed(self.key) else { return };
         let bytes = e.bytes();
         if self.made.set(e).is_ok() {
-            let gone = pgsync::lock(&self.ir).take();
             self.held.store(bytes, std::sync::atomic::Ordering::Relaxed);
-            drop(gone);
+            self.free();
         }
+    }
+
+    fn free(&self) {
+        let gone = pgsync::lock(&self.ir).take();
+        gone.into_iter().for_each(let_go);
     }
 
     fn promoted(&self, es: &[Func], i: usize) -> Result<Code, String> {
         let Some(ir) = self.ir() else { return Ok(cache::code_of(self.made(), es[i])) };
-        let code = promoted(&ir, es, i, self.key)?;
-        drop(ir);
+        let code = promoted(&ir, es, i, self.key);
+        let_go(ir);
+        let code = code?;
         self.land();
         Ok(code)
+    }
+}
+
+/// A hold on a module's IR ends; the last one frees it where it was made (`tiered_codes`), on the program caches' account.
+fn let_go(ir: std::sync::Arc<Program>) {
+    let _home = (std::sync::Arc::strong_count(&ir) == 1).then(|| cache::home().enter());
+    drop(ir);
+}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        self.free();
     }
 }
 
@@ -978,7 +995,11 @@ fn tiered_codes(program: &Program, entries: &[Func], cap: u64, bound: u64, key: 
     let id = key.0;
     // one copy of the IR for every entry's interpreter and the promotion's compile, on the program caches (it outlives the
     // statement: the codes and the compile pool hold it)
-    let shared = std::sync::Arc::new(program.clone_owned(Some(cache::PROGRAM_CACHES))); // alloc: Program
+    let shared = {
+        // the compile pool may free it: made and freed on the program caches' account (`Module::free`)
+        let _home = cache::home().enter();
+        std::sync::Arc::new(program.clone_unpooled(cache::PROGRAM_CACHES)) // alloc: Program
+    };
     for &f in entries {
         check_entry(&shared, f).map_err(|e| Box::new(PgError::error(e)))?;
     }
@@ -987,7 +1008,7 @@ fn tiered_codes(program: &Program, entries: &[Func], cap: u64, bound: u64, key: 
     // A zero cap reserves compilation for the first driver start.
     let pending = if cap != 0 && tier0_env() != Tier0Env::Fail && cache::budget_bytes() != 0 {
         let hold = tier0_hold_ms();
-        let job = promote::submit(shared, module.clone(), all.clone(), hold, key);
+        let job = promote::submit(shared, std::sync::Arc::downgrade(&module), all.clone(), hold, key);
         // D3811 explicitly exercises cancellation while waiting for a held cache key.
         if hold == 0 { job } else { std::sync::Weak::new() }
     } else {

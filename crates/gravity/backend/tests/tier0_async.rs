@@ -147,9 +147,9 @@ fn a_compile_that_fails_or_panics_leaves_its_key_unfiled_and_wakes_its_waiters()
 }
 
 /// D4762: the module the pool filed for a tier-0 program that never promoted is named by its codes (`Code::module`; their
-/// mapping is 0), so the program tier's doom reaches it by its key and the next `evict_doomed` takes it (nothing holds it).
-/// A doomed module a live code still holds (a promoted tier-0 code runs from it) stays until that code lets go: the pass
-/// takes only modules whose map entry is the last holder.
+/// mapping is 0), so the program tier's doom reaches it by its key and the next `evict_doomed` after they went takes it.
+/// A doomed module a live code still holds (promoted or not) stays until that code lets go: the pass takes only modules
+/// whose map entry is the last holder.
 #[test]
 fn a_never_promoted_tier_zero_module_is_doomed_by_its_key_and_a_held_one_waits() {
     let _cache = cache_lock();
@@ -167,11 +167,12 @@ fn a_never_promoted_tier_zero_module_is_doomed_by_its_key_and_a_held_one_waits()
     assert_eq!((held[0].kind(), held[0].module()), ("mapped", oq.key.0), "promoted from the pool's module, which it holds");
     let entries = cache::stats().entries;
     assert_eq!(cache::doom_modules([codes[0].module(), held[0].module()].into_iter()), 2, "both doomed by their keys");
+    assert_eq!(cache::evict_doomed(), 0, "both held");
+    drop(codes);
     assert!(cache::evict_doomed() > 0, "the unheld one evicted");
     assert_eq!(cache::stats().entries, entries - 1, "the held one stays");
     assert_eq!(call(&held[0]), 5763, "and runs");
     drop(held);
     assert!(cache::evict_doomed() > 0, "let go: the next pass takes it");
     assert!(cache::lookup_all(&p, &[f]).is_none() && cache::lookup_all(&q, &[g]).is_none(), "both gone from the cache");
-    assert_eq!(call(&codes[0]), 5762, "the unpromoted code still runs interpreted");
 }
