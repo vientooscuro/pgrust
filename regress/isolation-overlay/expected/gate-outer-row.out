@@ -1,0 +1,73 @@
+Parsed test spec with 1 sessions
+
+starting permutation: int isnull text num lateral limit init
+step int: SELECT id, (SELECT c FROM (SELECT count(*) c FROM gor_s) w WHERE a.g = 5 ORDER BY c) FROM gor_a a ORDER BY 1;
+id|c
+--+-
+ 1| 
+ 2| 
+ 3|8
+ 4| 
+ 5|8
+(5 rows)
+
+step isnull: SELECT id, (SELECT c FROM (SELECT count(*) c FROM gor_s) w WHERE a.g IS NULL ORDER BY c) FROM gor_a a ORDER BY 1;
+id|c
+--+-
+ 1| 
+ 2| 
+ 3| 
+ 4|8
+ 5| 
+(5 rows)
+
+step text: SELECT id, (SELECT c FROM (SELECT count(*) c FROM gor_s) w WHERE a.t LIKE 'a%' ORDER BY c) FROM gor_a a ORDER BY 1;
+id|c
+--+-
+ 1|8
+ 2| 
+ 3|8
+ 4| 
+ 5| 
+(5 rows)
+
+step num: SELECT id, (SELECT c FROM (SELECT max(id) c FROM gor_s) w WHERE a.n = 1 ORDER BY c) FROM gor_a a ORDER BY 1;
+id|c
+--+-
+ 1|8
+ 2| 
+ 3| 
+ 4|8
+ 5| 
+(5 rows)
+
+step lateral: SELECT a.id, x.c FROM gor_a a LEFT JOIN LATERAL (SELECT c FROM (SELECT count(*) c FROM gor_s) w WHERE a.g = 5 ORDER BY c) x ON true ORDER BY 1;
+id|c
+--+-
+ 1| 
+ 2| 
+ 3|8
+ 4| 
+ 5|8
+(5 rows)
+
+step limit: SELECT a.id, x.c FROM gor_a a LEFT JOIN LATERAL (SELECT c FROM (SELECT id c FROM gor_s ORDER BY g, id OFFSET 2) w WHERE a.g = 5 ORDER BY c LIMIT 1) x ON true ORDER BY 1;
+id|c
+--+-
+ 1| 
+ 2| 
+ 3|1
+ 4| 
+ 5|1
+(5 rows)
+
+step init: SELECT id, (SELECT c FROM (SELECT count(*) c FROM gor_s) w WHERE (SELECT max(g) FROM gor_s) = 2 ORDER BY c) FROM gor_a a ORDER BY 1;
+id|c
+--+-
+ 1|8
+ 2|8
+ 3|8
+ 4|8
+ 5|8
+(5 rows)
+

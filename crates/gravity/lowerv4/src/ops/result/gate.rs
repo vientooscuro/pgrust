@@ -220,6 +220,31 @@ const SKIPPED_GATE_RAISES: &str = "a one-time gate whose qual may raise in a pip
 /// Refused where that feeder may run while a mask skips the gate's pipeline, over an InitPlan's parameter, or remade.
 const CALLING_GATE: &str = "a one-time gate whose qual calls a user or VOLATILE function above a pipeline that feeds it alone and is not quiet (PG evaluates the qual once per call, before that pipeline runs; a check there would evaluate it once more: D2571)";
 
+/// `bound_later` under a `k` that is not quiet: PG never runs it while the gate is false, and here it runs before the
+/// gate's parameter is known.
+const LATE_GATE: &str = "a one-time gate over an outer row's parameter above a pipeline that runs once, before the parameter is bound, and is not quiet";
+
+/// Whether the qual `n` of a gate in pipeline `q` reads a parameter the owner of a rerun set binds per run, `k` outside that
+/// set: `k` runs once, before the first binding, so a check there would read an unset word (and one verdict would stand
+/// for every run). A parameter fixed for the statement (an uncorrelated InitPlan's) is read as ever.
+fn bound_later(px: &Px<'_, '_>, k: usize, q: usize, n: types_nodes::Node<'_>) -> bool {
+    let g = px.gx.graph;
+    if !g.reruns.iter().any(|r| r.pipelines.contains(&(q as u16)) && !r.pipelines.contains(&(k as u16))) {
+        return false;
+    }
+    let fixed = g.stmt.map(|s| gravity_decompose::rerun::fixed_params(s, px.arena));
+    let mut late = false;
+    let mut read = |x: types_nodes::Node<'_>| {
+        late |= x.as_param().is_some_and(|p| p.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXEC && fixed.as_ref().is_none_or(|f| !f.contains(&p.paramid)));
+        !late
+    };
+    match n.as_list() {
+        Some(l) => l.iter().for_each(|c| { gravity_decompose::expr::walk(c, &mut read); }),
+        None => { gravity_decompose::expr::walk(n, &mut read); }
+    }
+    late
+}
+
 /// step.gate's feeder row: step.limit's (`limit_feeder`) makes the gates' checks with the Limits' in one step (the frame
 /// takes one feeder per pipeline, frame/mechs.rs), so this row makes none.
 fn feeder_gate<'g>(_px: &mut Px<'g, '_>, _k: usize) -> Option<PgBox<'g, dyn StepMech + 'g>> {
@@ -386,6 +411,10 @@ fn limit_feeder<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> Option<PgBox<'g, dyn S
                         }
                     }
                 }
+                Op::Gate(n) if feeds_alone(gx, k, q, j, false) && bound_later(px, k, q, *n) => match r.quiet {
+                    true => None,
+                    false => crate::refuse!(qp.node_id, Reason::Shape { why: ShapeWhy(LATE_GATE) }),
+                },
                 // D1755: a qual over a per-execution parameter (an InitPlan's) too, but not where a mask may skip `q`
                 Op::Gate(n) if feeds_alone(gx, k, q, j, false) => {
                     let (exec, rf) = n.as_list().map_or_else(|| (has_exec(*n), crate::effects::raise_free(gx, *n)), |l| (l.iter().any(has_exec), l.iter().all(|c| crate::effects::raise_free(gx, c))));
@@ -506,7 +535,7 @@ pub(crate) fn feeder_checks_gate(px: &mut Px<'_, '_>, k: usize, q: usize, j: usi
     if qual_calls(gx, n) {
         !r.quiet && !r.masked(q, j) && !exec
     } else {
-        !exec || !r.masked(q, j)
+        !exec || !r.masked(q, j) && !bound_later(px, k, q, n)
     }
 }
 
