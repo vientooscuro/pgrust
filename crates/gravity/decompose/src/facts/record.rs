@@ -22,8 +22,8 @@ const DEPTH: u8 = 32;
 /// SetOp, which must agree); else, for an argument still over the node's own input (`agg`: its Vars are the node's),
 /// that Var's input column. `None` when the columns are not known before a row.
 pub fn key_row<'p>(b: &Builder<'p, '_>, id: i32, resno: i16, e: Node<'p>, agg: bool) -> Option<Node<'p>> {
-    if is_row(b.facts, e) {
-        return Some(e);
+    if let Some(r) = built(b.facts, e) {
+        return Some(r);
     }
     let node = plan_node(b, id)?;
     let col = match () {
@@ -119,6 +119,31 @@ pub(super) fn is_row(f: &dyn Facts, e: Node<'_>) -> bool {
     row_args(e).is_some() || desc_cols(f, e).is_some()
 }
 
+/// The ROW() standing for the columns of what `e` builds itself: `e` when it is one (`is_row`), or a CASE's or COALESCE's
+/// arms when every one of them is such a value or a NULL and the rows agree.
+fn built<'p>(f: &dyn Facts, e: Node<'p>) -> Option<Node<'p>> {
+    crate::walk::stack_check(); // D3748
+    let e = relabels(e);
+    if is_row(f, e) {
+        return Some(e);
+    }
+    let mut row = None;
+    let mut arm = |x: Node<'p>| {
+        if !relabels(x).as_const().is_some_and(|c| c.constisnull) {
+            let r = built(f, x)?;
+            row = Some(match row { None => r, Some(acc) => agree(f, acc, r)? });
+        }
+        Some(())
+    };
+    if let Some(c) = e.as_case_expr() {
+        c.args.iter().try_for_each(|w| arm(w.as_case_when()?.result?))?;
+        c.defresult.map_or(Some(()), &mut arm)?;
+    } else {
+        e.as_coalesce_expr()?.args.iter().try_for_each(&mut arm)?;
+    }
+    row
+}
+
 /// The arguments of `e` when it is a ROW() of type `record`, through relabels.
 pub(super) fn row_args<'p>(e: Node<'p>) -> Option<&'p types_nodes::list::NodeList<'p>> {
     relabels(e).as_row_expr().filter(|r| anonymous_record(r.row_typeid)).map(|r| &r.args)
@@ -164,8 +189,8 @@ fn column<'p>(b: &Builder<'p, '_>, n: Node<'p>, col: i16, depth: u8) -> Option<N
 /// The ROW() expression `e`, evaluated by plan node `n` over its inputs, produces.
 fn expr<'p>(b: &Builder<'p, '_>, n: Node<'p>, e: Node<'p>, depth: u8) -> Option<Node<'p>> {
     let e = relabels(e);
-    if is_row(b.facts, e) {
-        return Some(e);
+    if let Some(r) = built(b.facts, e) {
+        return Some(r);
     }
     let v = e.as_var().filter(|v| v.varlevelsup == 0)?;
     let p = n.as_plan()?;

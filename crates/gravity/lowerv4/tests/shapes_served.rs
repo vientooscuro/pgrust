@@ -69,3 +69,9 @@ fn a_window_ordered_by_an_expression_equal_to_a_constant_lowers() {
 fn a_clock_read_before_a_raising_set_lowers() {
     lowered("clock-before-raising-set.plan");
 }
+
+/// A record key a CASE builds, one ROW() layout in every arm that is not NULL.
+#[test]
+fn a_distinct_case_of_rows_lowers() {
+    lowered("distinct-case-of-rows.plan");
+}
