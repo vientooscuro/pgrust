@@ -74,7 +74,7 @@ use crate::ops::lockrows::lower::{FAMILY_JOIN, LIMIT_ABOVE, NOT_OWN, NOT_SINK, O
 
 /// A lock on a nested loop's inner relation: the runner substitutes the inner once, where PG's rescan of the inner per
 /// outer row (nodeNestloop.c ExecNestLoop) resets it; a batched window's position is the window's last row, not the row's.
-const NEST_INNER: ShapeWhy = ShapeWhy("a row lock on a relation a nested loop's inner scans (EPQ over several sites: the inner's rescan)");
+pub(crate) const NEST_INNER: ShapeWhy = ShapeWhy("a row lock on a relation a nested loop's inner scans (EPQ over several sites: the inner's rescan)");
 
 fn shape(node: i32, why: ShapeWhy) -> ! {
     crate::refuse!(node, Reason::Shape { why })

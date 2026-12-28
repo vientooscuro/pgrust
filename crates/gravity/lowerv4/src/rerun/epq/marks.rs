@@ -64,6 +64,7 @@ use crate::admit::refusal::{Reason, ShapeWhy};
 
 /// The named refusals (module doc).
 pub const COPY_MARK: ShapeWhy = ShapeWhy("a write or lock whose ROW_MARK_COPY relation is no VALUES, subquery, function or table function scan");
+pub const PARENT_REF: ShapeWhy = ShapeWhy("a write's REFERENCE mark over an inheritance or partitioned parent (the children carry the row: EPQ over the parent's arms)");
 pub const EMIT_ONLY: ShapeWhy = ShapeWhy("a rechecking write or lock in a pipeline that produces for another (D655: the recheck reruns the producers, then the emit)");
 pub const SWAPPED: ShapeWhy = ShapeWhy("a marked relation whose scan a join.buildside swap moved to another pipeline (D655)");
 pub const REJOINED: ShapeWhy = ShapeWhy("a MERGE with other than WHEN MATCHED actions, or a RETURNING list reading a column of another relation than the union's subquery, over a flattened UNION ALL whose members the recheck scans again (PostgreSQL reads the ORIGINAL plan row: D3641)");
@@ -1125,6 +1126,7 @@ fn copy_kind(gx: &Gx<'_, '_>, node: i32, rti: u32) -> ! {
     } else {
         shape(node, COPY_MARK)
     };
+    crate::rerun::epq::at_run::copied_kind();
     crate::not_built!(node, crate::admit::refusal::Variant::Kind(k))
 }
 
@@ -1461,7 +1463,7 @@ fn scan_of(s: &Source<'_>) -> Option<(u32, u32)> {
 /// Any other form (a locking mark, no tableoid column, two families sharing one) keeps the refusal by name.
 pub fn parent_mark(node: i32, marks: &[RowMark]) {
     if write_families(marks).is_none() {
-        crate::refuse!(node, crate::admit::refusal::Reason::Shape { why: crate::admit::refusal::ShapeWhy("a write's REFERENCE mark over an inheritance or partitioned parent (the children carry the row: EPQ over the parent's arms)") })
+        crate::refuse!(node, crate::admit::refusal::Reason::Shape { why: PARENT_REF })
     }
 }
 

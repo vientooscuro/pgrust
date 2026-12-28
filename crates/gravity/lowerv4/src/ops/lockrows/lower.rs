@@ -138,7 +138,7 @@ pub(crate) const ROWS: crate::ops::Table = crate::ops::Table { kinds: &[(KindId:
 pub(crate) const SET_UNPAIRED: ShapeWhy = ShapeWhy("a lock probing a hashed SubPlan whose plan locks, beside no write it pairs with (D3506)");
 pub(crate) const LIMIT_ABOVE: ShapeWhy = ShapeWhy("a LIMIT / OFFSET above LockRows over a join (the runner's EPQ, L0-h)");
 /// V4R-316: a SubPlan op below the lock, which the in-IR recheck would run again over the newer version.
-const SUBPLAN_EPQ: ShapeWhy = ShapeWhy("a LIMIT / OFFSET above LockRows over a SubPlan (the recheck's subplan, L0-h)");
+pub(crate) const SUBPLAN_EPQ: ShapeWhy = ShapeWhy("a LIMIT / OFFSET above LockRows over a SubPlan (the recheck's subplan, L0-h)");
 pub(crate) const OP_ABOVE: ShapeWhy = ShapeWhy("an op above LockRows other than its projection (EPQ resume, L0-h)");
 pub(crate) const NOT_OWN: ShapeWhy = ShapeWhy("a row lock over a join, sort, subquery or non-heap source (EPQ over several sites)");
 pub(crate) const NOT_SINK: ShapeWhy = ShapeWhy("a row lock whose rows do not go to the client (EPQ sends the rechecked row there)");
@@ -221,6 +221,9 @@ fn at_run_lock<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn Ste
     }
     let ps = gx.pipelines();
     let Some(m) = crate::rerun::epq::at_run::one_mark(d).filter(|_| k < ps.len()) else { shape(node, EMIT_ONLY) };
+    if !gx.facts.rel(d.plan.target_rel).is_some_and(|r| r.am == Am::Heap) {
+        shape(node, EMIT_ONLY);
+    }
     let ops = || ps.iter().chain(ps.inners().into_iter().map(|x| x.1)).flat_map(|p| p.ops.iter());
     let alone = ops().filter(|o| matches!(o, Op::Lock(_))).count() == 1 && !ops().any(|o| matches!(o, Op::Write(w) if w.cmd != gravity_program::Cmd::Select));
     let mark = match alone {

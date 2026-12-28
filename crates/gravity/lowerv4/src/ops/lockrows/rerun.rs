@@ -27,11 +27,11 @@ use types_nodes::plannodes::RowMarkType;
 use crate::graph::Gx;
 use crate::admit::refusal::{Reason, ShapeWhy};
 
-const RERUN_FIRST: ShapeWhy = ShapeWhy("a row lock whose recheck reruns first a producer PG's EvalPlanQual may not run, one that may raise or call a function (D2033)");
-const BUILD_FIRST: ShapeWhy = ShapeWhy("a row lock whose later rechecks PG may run build-first over a build that may be empty, skipping an outer side that may raise or call a function (D2050)");
+pub(crate) const RERUN_FIRST: ShapeWhy = ShapeWhy("a row lock whose recheck reruns first a producer PG's EvalPlanQual may not run, one that may raise or call a function (D2033)");
+pub(crate) const BUILD_FIRST: ShapeWhy = ShapeWhy("a row lock whose later rechecks PG may run build-first over a build that may be empty, skipping an outer side that may raise or call a function (D2050)");
 /// A producer's FULL / ANTI / RIGHT join, or its LEFT join beside a COPY mark: marks.rs `sites` empties a REFERENCE mark's
 /// site for a NULL ctid (D2048), which a LEFT join's null-extended row alone is known to need.
-const NULL_SIDE: ShapeWhy = ShapeWhy("a row lock whose recheck reruns a producer holding an outer join (a null-extended row's NULL mark, D2048)");
+pub(crate) const NULL_SIDE: ShapeWhy = ShapeWhy("a row lock whose recheck reruns a producer holding an outer join (a null-extended row's NULL mark, D2048)");
 
 /// Refuses lock pipeline `k` (marks `marks`) by NULL_SIDE, RERUN_FIRST or BUILD_FIRST unless every producer its recheck
 /// reruns is quiet or one PG runs whenever the lock's plan runs, and every outer side PG's later rechecks may skip is quiet.

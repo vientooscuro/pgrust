@@ -103,7 +103,7 @@ use crate::rerun::epq::epq_ir::{self, BuildKeys, Epq};
 use super::lower::MergeEnd;
 
 /// SORTED (`held_source`): a source column the merge join's outer row does not hold (never: the clause read it there).
-const HELD: crate::admit::refusal::ShapeWhy = crate::admit::refusal::ShapeWhy("a writing CTE's MERGE recheck over a source column its merge join's outer row does not hold (D3379)");
+pub(crate) const HELD: crate::admit::refusal::ShapeWhy = crate::admit::refusal::ShapeWhy("a writing CTE's MERGE recheck over a source column its merge join's outer row does not hold (D3379)");
 
 /// The redo of a MERGE that rechecks in the IR (module doc).
 pub(crate) struct Redo<'g> {

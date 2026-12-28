@@ -13,7 +13,7 @@ use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::IntBinOp;
 use mcx::{CollectIn, PgBox, PgVec};
 
-use crate::face::end::{EndMech, RowOpDecl, RowOpMech, RowOpRow, SinkKind, TargetsRoad};
+use crate::face::end::{EndMech, LocFrom, RowOpDecl, RowOpMech, RowOpRow, SinkKind, TargetsRoad};
 use crate::face::kinds::KindId;
 use crate::face::strategy::WRITE_ROUTE;
 use crate::frame::env::Env;
@@ -150,16 +150,37 @@ pub(super) fn union_feeds<'g>(gx: &crate::graph::Gx<'g, '_>, k: usize, w: &Write
 pub(super) fn placed(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, node: i32) {
     let p = &gx.pipelines()[k];
     if w.targets.len() > 1 && matches!(p.source, gravity_decompose::Source::Breaker { .. }) && !p.ops.iter().any(crate::graph::is_arm) {
+        // (`target_feeds` takes more forms where nothing runs a feed again)
+        crate::rerun::epq::at_run::note(k);
         crate::refuse!(node, Reason::Shape { why: ShapeWhy("a write of several result relations whose rows come out of a breaker in no union form") });
     }
 }
 
-/// Refuses write `w` of pipeline `k`, its recheck refused at run time, whose position is the driving source's (`driving`)
-/// where that source is no scan: the target's rows come out of a breaker no form takes their junk ctid from.
-pub(super) fn located(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &WriteDesc<'_>, node: i32, driving: bool) {
-    let breaker = matches!(gx.pipelines()[k].source, gravity_decompose::Source::Breaker { .. });
-    if driving && breaker && crate::rerun::epq::at_run::refused_write(gx, w) {
-        crate::refuse!(node, Reason::Shape { why: ShapeWhy("a write whose target's rows come out of a breaker with no position") });
+/// Pipeline `k`'s source gives write `w`'s position: it scans one of its result relations at that relation's own range table
+/// index, a relation set of them, or is the dummy relation, whose row never comes.
+pub(super) fn own_source(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &WriteDesc<'_>) -> bool {
+    use gravity_decompose::Source;
+    let p = &gx.pipelines()[k];
+    match &p.source {
+        Source::Range { scanrelid, relid, .. } | Source::Index { scanrelid, relid, .. } | Source::Bitmap { scanrelid, relid, .. } | Source::Tid { scanrelid, relid, .. } => {
+            super::rowop::set_source(&p.source) || (w.rti, w.plan.target_rel) == (u32::from(*scanrelid), *relid) || w.targets.iter().any(|t| (t.rti, t.relid) == (u32::from(*scanrelid), *relid))
+        }
+        Source::Const => crate::ops::shared::dummy::dummy(gx, k, p.ops.iter().position(|o| matches!(o, Op::Write(_))).unwrap_or(p.ops.len())),
+        _ => false,
+    }
+}
+
+/// `at`, the position of write `w`'s row, unless it is the driving source's and that is no scan of its target: then, for a
+/// write whose recheck is refused at run time, the target's junk ctid column alone (no site is rechecked).
+pub(super) fn position(px: &Px<'_, '_>, k: usize, w: &WriteDesc<'_>, at: (LocFrom, Tid)) -> (LocFrom, Tid) {
+    let gx = px.gx;
+    if at.0 != LocFrom::Driving || w.targets.len() != 1 || own_source(gx, k, w) || !crate::rerun::epq::at_run::refused_write(gx, w) {
+        return at;
+    }
+    let col = w.targets[0].junk_col;
+    match gravity_decompose::catalog::typefacts::facts_of(gx.facts, crate::cell::TIDOID).filter(|_| col > 0) {
+        Some(tf) => (LocFrom::JunkCtid { site: 0 }, Some((col, tf))),
+        None => at,
     }
 }
 

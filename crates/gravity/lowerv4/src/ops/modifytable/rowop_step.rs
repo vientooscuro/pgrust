@@ -46,6 +46,14 @@ pub(crate) fn make_op<'g>(px: &mut Px<'g, '_>, k: usize, d: RowOpDecl) -> PgBox<
         let t = px.gx.facts.trig_ext(d.relid);
         t.known && t.before_row & TRIG_INSERT == 0 && d.plan.route.as_ref().is_none_or(|r| r.leaves.iter().all(|l| !l.before_row))
     };
+    let w = px.gx.pipelines()[k].ops.iter().find_map(|o| if let gravity_decompose::Op::Write(w) = o { Some(w) } else { None });
+    if let Some(w) = w.filter(|w| d.loc == LocFrom::Driving && d.op != WRITE_INSERT && !w.merge.as_ref().is_some_and(|m| super::merge::nm::insert_only(m) || super::nest_write::dummy_side(px.gx, k))) {
+        if !super::delete_built::own_source(px.gx, k, w) {
+            // (a junk position serves where no site is rechecked: delete_built.rs `position`)
+            crate::rerun::epq::at_run::note(k);
+            crate::refuse!(px.gx.pipelines()[k].node_id, Reason::Shape { why: crate::admit::refusal::ShapeWhy("a write whose driving source is no scan of its target, with no junk position") });
+        }
+    }
     let (site, node, write_node, marks) = claim(px, k, d.relid, d.natts, d.plan, true);
     let conflict = d.conflict.then(|| shared_site(px, &site, d.relid, d.natts, Beside::Conflict));
     // M4-RET R4a: RETURNING OLD's site, the successor of the site the host updates (the write site's; under DO UPDATE the

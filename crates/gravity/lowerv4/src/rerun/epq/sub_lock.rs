@@ -67,7 +67,7 @@ use crate::graph::Gx;
 use crate::ops::lockrows::lock_init;
 
 /// The runner's recheck of a write or lock whose pipeline embeds an inner that locks: its node never locks (D604).
-const SUBLOCK_RUNNER: ShapeWhy = ShapeWhy("a runner-rechecked write or lock over an inner that locks rows (the recheck node never locks again, D604; lockrows SUBLOCK)");
+pub(crate) const SUBLOCK_RUNNER: ShapeWhy = ShapeWhy("a runner-rechecked write or lock over an inner that locks rows (the recheck node never locks again, D604; lockrows SUBLOCK)");
 
 /// `form`'s answer: the lock's junk ctid column, its locking mark as a `Program.locks` entry, the graph pipeline whose
 /// SubPlan op embeds the inner, and whether the statement writes (the lock then beside the write, `LockSite` mark 1).

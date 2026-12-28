@@ -582,3 +582,5 @@ test: write-cte-merge-triggers
 test: write-cte-merge-pairs
 
 test: write-cte-partitioned
+
+test: write-cte-order

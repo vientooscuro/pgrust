@@ -23,6 +23,7 @@ step two { WITH a AS (INSERT INTO fo VALUES (2, 7)), b AS (INSERT INTO fi VALUES
 step twook { WITH a AS (INSERT INTO fo VALUES (2, 1)), b AS (INSERT INTO fi VALUES (10, 1)) SELECT 1; }
 step three { WITH o AS (INSERT INTO fc VALUES (5) RETURNING id), a AS (INSERT INTO fo SELECT 3, o.id + 1 FROM o), b AS (INSERT INTO fi SELECT 10, o.id + 2 FROM o) SELECT id FROM o; }
 step threeok { WITH o AS (INSERT INTO fo VALUES (4, 1) RETURNING id), a AS (INSERT INTO fi SELECT o.id, 1 FROM o), b AS (INSERT INTO fl SELECT o.id FROM o) SELECT id FROM o; }
+step count { WITH o AS (INSERT INTO fo VALUES (5, 7) RETURNING id) INSERT INTO fi SELECT 10, 8 + count(o.id) FROM (SELECT id FROM fo WHERE id < 0) s LEFT JOIN o ON o.id = s.id; }
 step rows { SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi); }
 
 permutation ok rows
@@ -34,3 +35,4 @@ permutation two rows
 permutation twook rows
 permutation three rows
 permutation threeok rows
+permutation count rows

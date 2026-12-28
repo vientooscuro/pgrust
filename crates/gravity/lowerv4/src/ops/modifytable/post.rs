@@ -230,7 +230,7 @@ pub(crate) fn apart(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// it), or trigger events the D1687 order would move (rowop.rs APART_ORDER).
 fn relied(gx: &Gx<'_, '_>) -> bool {
     let ps = gx.pipelines();
-    super::rowop::apart_order_lost(gx) || (0..ps.len()).any(|k| !gx.cte_write(k) && ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if matches!(w.cmd, Cmd::Update | Cmd::Delete))))
+    super::rowop::apart_order_lost(gx) || super::write_order::touching(gx) || (0..ps.len()).any(|k| !gx.cte_write(k) && ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if matches!(w.cmd, Cmd::Update | Cmd::Delete))))
 }
 
 /// The post pipelines moved to the program's end (frame/program.rs `emit`, before the pipelines' functions are made;
@@ -260,8 +260,8 @@ pub(crate) fn order<T>(gx: &Gx<'_, '_>, items: &mut Vec<T>, k: impl Fn(&T) -> us
 }
 
 /// The groups (`groups`' shape) of the data-modifying CTEs nothing reads, none with a RETURNING list, under a statement that
-/// writes and locks nothing itself, in the order PostgreSQL's ExecPostprocessPlan runs them (the later CTE plan first), where
-/// their triggers' order shows (two of them at least fire any; write_order.rs asks). Each runs one after the other here
+/// writes and locks nothing itself, in the order PostgreSQL's ExecPostprocessPlan runs them (the later CTE plan first), which
+/// their triggers, the rows two of them write and a sequence they share show. Each runs one after the other here
 /// too, in the program's place of the first; `None` where that place comes before a CTE's store one of them reads, or a slot
 /// number is made in a group and outside it (the driver frees by index).
 pub(super) fn tails<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
@@ -282,8 +282,7 @@ pub(super) fn tails<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> 
         return None;
     }
     let heads: PgVec<'_, usize> = (0..n).filter(|&k| write(k).is_some_and(|w| w.returning.is_none()) && readers(k).is_empty()).collect_in(mcx);
-    let fires = |k: usize| write(k).is_some_and(|w| w.targets.iter().map(|t| t.relid).chain([w.plan.target_rel]).chain(w.route.as_ref().map(|r| r.root_relid)).any(|r| gx.facts.trig_ext(r) != TrigExt::NONE));
-    if heads.len() < 2 || heads.iter().any(|&k| ps[k].ops.iter().any(crate::graph::is_arm)) || heads.iter().filter(|&&k| fires(k)).count() < 2 {
+    if heads.len() < 2 || heads.iter().any(|&k| ps[k].ops.iter().any(crate::graph::is_arm)) {
         return None;
     }
     let mut groups: PgVec<'_, PgVec<'_, usize>> = heads.iter().map(|&c| mcx::pg_vec![in mcx; c]).collect_in(mcx);

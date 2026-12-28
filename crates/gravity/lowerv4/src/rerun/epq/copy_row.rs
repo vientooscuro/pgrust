@@ -147,7 +147,7 @@ const RECORDOID: u32 = 2249;
 /// D3374: the placeholder representation of a dropped attribute's NULL cell (never read).
 const INT4OID: u32 = 23;
 
-const DEEP: ShapeWhy = ShapeWhy("a COPY-marked subquery or function row entering past the 64th op of its pipeline (D732-rest, D890)");
+pub(crate) const DEEP: ShapeWhy = ShapeWhy("a COPY-marked subquery or function row entering past the 64th op of its pipeline (D732-rest, D890)");
 
 /// Graph pipeline `k`'s copy entry: a SubqueryScan it runs, or (D890) a FROM function it calls, whose whole row a write's
 /// or lock's COPY mark carries (decompose `RecordRow`; where it enters: `boundary`); the copy site added late and

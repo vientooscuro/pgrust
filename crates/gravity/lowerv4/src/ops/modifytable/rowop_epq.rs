@@ -123,10 +123,10 @@ pub(crate) fn conjuncts<'p>(q: Node<'p>) -> impl Iterator<Item = Node<'p>> {
 }
 
 /// The named refusals (module doc).
-const ROWC_MERGE: ShapeWhy = ShapeWhy("a MERGE in a data-modifying CTE (its EvalPlanQual re-evaluates the WHEN clauses: D655 Row C)");
-const ROWC_ROUTED: ShapeWhy = ShapeWhy("a rechecking UPDATE / DELETE in a data-modifying CTE through several targets or a partitioned / inheritance root (D655 Row C)");
+pub(crate) const ROWC_MERGE: ShapeWhy = ShapeWhy("a MERGE in a data-modifying CTE (its EvalPlanQual re-evaluates the WHEN clauses: D655 Row C)");
+pub(crate) const ROWC_ROUTED: ShapeWhy = ShapeWhy("a rechecking UPDATE / DELETE in a data-modifying CTE through several targets or a partitioned / inheritance root (D655 Row C)");
 const ROWC_BEFORE_ROW: ShapeWhy = ShapeWhy("a rechecking UPDATE / DELETE in a data-modifying CTE whose trigger facts are unknown, or a write of several result relations whose target fires a BEFORE ROW trigger (D655 Row C)");
-const ROWC_INITPLAN: ShapeWhy = ShapeWhy("a rechecking UPDATE / DELETE in a data-modifying CTE whose ops below the write read an InitPlan (EvalPlanQual forces a pending one and its first recheck runs it again: D655 Row C)");
+pub(crate) const ROWC_INITPLAN: ShapeWhy = ShapeWhy("a rechecking UPDATE / DELETE in a data-modifying CTE whose ops below the write read an InitPlan (EvalPlanQual forces a pending one and its first recheck runs it again: D655 Row C)");
 
 fn shape(node: i32, why: ShapeWhy) -> ! {
     crate::refuse!(node, Reason::Shape { why })

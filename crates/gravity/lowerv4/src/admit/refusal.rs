@@ -263,6 +263,7 @@ pub fn check_interrupts(node: i32) {
 #[cold]
 #[inline(never)]
 pub fn raise(node: i32, reason: Reason) -> ! {
+    crate::rerun::epq::at_run::raised(&reason);
     std::panic::resume_unwind(Box::new(Refusal { reason, node, native_rel: 0 })) // alloc: Cold
 }
 

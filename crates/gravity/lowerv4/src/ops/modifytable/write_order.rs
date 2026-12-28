@@ -10,14 +10,15 @@ use gravity_decompose::ops::shared::modifytable::WriteDesc;
 use gravity_decompose::ops::shared::subplan::SubLink;
 use gravity_decompose::{Op, Source};
 use gravity_program::Cmd;
+use mcx::{CollectIn, GrowIn, PgVec};
 use types_nodes::jointype::JoinType;
 use types_nodes::{Node, NodeTag};
 
 use crate::graph::Gx;
 
 /// Every two of `writes`, the statement's writes that fire row triggers (pipeline, desc), queue their events in
-/// PostgreSQL's order. `one_row`: a write of at most one row (rowop.rs).
-pub(super) fn ordered(gx: &Gx<'_, '_>, writes: &[(usize, &WriteDesc<'_>)], one_row: &dyn Fn(usize, &WriteDesc<'_>) -> bool) -> bool {
+/// PostgreSQL's order.
+pub(super) fn ordered(gx: &Gx<'_, '_>, writes: &[(usize, &WriteDesc<'_>)]) -> bool {
     // statement triggers of one relation and command fire once for all its ModifyTables (trigger.c), before the first row and
     // after the last
     let plain = |w: &WriteDesc<'_>| w.merge.is_none() && w.on_conflict.is_none();
@@ -27,20 +28,12 @@ pub(super) fn ordered(gx: &Gx<'_, '_>, writes: &[(usize, &WriteDesc<'_>)], one_r
         let still = |t: TrigExt| t.known && (t.transition | if once { 0 } else { t.statement }) & super::rowop::write_bits(w) == 0;
         w.route.is_none() && w.targets.len() <= 1 && core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).all(|r| still(gx.facts.trig_ext(r)))
     };
-    let after = |x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)| {
-        let Some(id) = gx.graph.init_plans.iter().find(|i| i.pipeline as usize == x.0 && matches!(i.link, SubLink::Cte)).map(|i| i.plan_id) else { return false };
-        let Some(top) = plan_of(gx, y.0) else { return false };
-        x.1.returning.is_some() && match one_row(x.0, x.1) || values_row(gx, x.0) {
-            true => reaches(top, id, false),
-            false => reaches(top, id, true) && read_whole(gx, x.0, y.0),
-        }
-    };
     // two CTEs nothing reads: each runs to its end once the statement's rows are made, the later plan first (post.rs `tails`,
     // or the drain of their stores: rerun/epq/marks.rs `drained`)
     let tails = super::post::tails(gx);
     let drained = crate::rerun::epq::marks::drained(gx);
     let apart = |a: usize, b: usize| tails.as_ref().is_some_and(|t| [a, b].iter().all(|k| t.iter().any(|g| g[0] == *k))) || drained.contains(&a) && drained.contains(&b);
-    writes.iter().all(|w| quiet(w.1)) && writes.iter().enumerate().all(|(i, &a)| writes[i + 1..].iter().all(|&b| after(a, b) || after(b, a) || apart(a.0, b.0)))
+    writes.iter().all(|w| quiet(w.1)) && writes.iter().enumerate().all(|(i, &a)| writes[i + 1..].iter().all(|&b| after(gx, a, b) || after(gx, b, a) || apart(a.0, b.0)))
 }
 
 /// The child plan of the ModifyTable of pipeline `k`'s write.
@@ -60,21 +53,40 @@ fn values_row(gx: &Gx<'_, '_>, k: usize) -> bool {
 }
 
 /// No row leaves plan `n` before a CTE Scan of plan `id` in it gave its first row or its end; `whole`: before that scan
-/// gave its end.
+/// gave its end. A row made of no row of the side that holds the scan (an outer or anti join's, an aggregate's over no
+/// input) proves nothing by coming after that side ended, which may be without a look at the CTE: there the side must read
+/// the scan to its end whenever it ends (`drains`).
 fn reaches(n: Node<'_>, id: i32, whole: bool) -> bool {
+    use JoinType::*;
     crate::stack_check();
     let Some(p) = n.as_plan() else { return false };
-    let (outer, inner) = (|| p.lefttree.is_some_and(|c| reaches(c, id, whole)), || p.righttree.is_some_and(|c| reaches(c, id, whole)));
+    let row = |c: Option<Node<'_>>| c.is_some_and(|c| reaches(c, id, whole));
+    let end = |c: Option<Node<'_>>| c.is_some_and(|c| drains(c, id));
+    let (outer, inner) = (p.lefttree, p.righttree);
     match n.node_tag() {
         NodeTag::T_CteScan => !whole && n.as_cte_scan().is_some_and(|c| c.ctePlanId == id),
-        NodeTag::T_Hash | NodeTag::T_Sort => p.lefttree.is_some_and(|c| if whole { drains(c, id) || reaches(c, id, true) } else { reaches(c, id, false) }),
-        NodeTag::T_Agg => p.lefttree.is_some_and(|c| whole && blocks(n) && drains(c, id) || reaches(c, id, whole)),
-        NodeTag::T_Material | NodeTag::T_Unique | NodeTag::T_Limit | NodeTag::T_Group | NodeTag::T_WindowAgg | NodeTag::T_IncrementalSort => outer(),
-        NodeTag::T_Result => outer(),
-        NodeTag::T_SubqueryScan => n.as_subquery_scan().and_then(|s| s.subplan).is_some_and(|c| reaches(c, id, whole)),
-        NodeTag::T_NestLoop | NodeTag::T_HashJoin => outer() || inner(),
-        // an outer join's merge gives an unmatched row of one side before the other's first
-        NodeTag::T_MergeJoin => n.as_merge_join().is_some_and(|m| m.join.jointype == JoinType::JOIN_INNER) && (outer() || inner()),
+        NodeTag::T_Hash | NodeTag::T_Sort => end(outer) || row(outer),
+        NodeTag::T_Agg => n.as_agg().is_some_and(|a| {
+            let groups = a.numCols > 0 && a.groupingSets.is_nil() && a.chain.is_nil();
+            (!whole || blocks(n)) && end(outer) || groups && row(outer)
+        }),
+        NodeTag::T_Material | NodeTag::T_Unique | NodeTag::T_Limit | NodeTag::T_Group | NodeTag::T_WindowAgg | NodeTag::T_IncrementalSort | NodeTag::T_Result => row(outer),
+        NodeTag::T_SubqueryScan => row(n.as_subquery_scan().and_then(|s| s.subplan)),
+        // each row holds an outer row; and an inner one, or it comes once the inner side ended
+        NodeTag::T_NestLoop => n.as_nest_loop().is_some_and(|j| match j.join.jointype {
+            JOIN_INNER | JOIN_SEMI => row(outer) || row(inner),
+            JOIN_LEFT | JOIN_ANTI => row(outer) || end(inner),
+            _ => false,
+        }),
+        // the hash is built before the first row; an unmatched inner row comes once the outer side ended
+        NodeTag::T_HashJoin => n.as_hash_join().is_some_and(|j| match j.join.jointype {
+            JOIN_INNER | JOIN_SEMI | JOIN_RIGHT_SEMI => row(outer) || row(inner),
+            JOIN_LEFT | JOIN_ANTI => row(outer) || end(inner),
+            JOIN_RIGHT | JOIN_RIGHT_ANTI => end(outer) || row(inner),
+            JOIN_FULL => end(outer) || end(inner),
+            _ => false,
+        }),
+        NodeTag::T_MergeJoin => n.as_merge_join().is_some_and(|j| matches!(j.join.jointype, JOIN_INNER)) && (row(outer) || row(inner)),
         _ => false,
     }
 }
@@ -95,6 +107,115 @@ fn drains(n: Node<'_>, id: i32) -> bool {
         NodeTag::T_SubqueryScan => n.as_subquery_scan().and_then(|s| s.subplan).is_some_and(|c| drains(c, id)),
         _ => false,
     }
+}
+
+/// Two writes of one statement that may write one row, in an order that is not proven PostgreSQL's: the later one finds
+/// the row changed by its own command and leaves it (TM_SelfModified), so the order shows in the data.
+pub(super) const DATA_ORDER: crate::admit::refusal::ShapeWhy = crate::admit::refusal::ShapeWhy("two writes of one statement into relations they may share, in an order not proven PostgreSQL's");
+
+/// The statement's writes, a ModifyTable's arms as its first pipeline: (pipeline, desc).
+fn writes<'g, 'a, 'p>(gx: &'a Gx<'g, 'p>) -> PgVec<'g, (usize, &'a WriteDesc<'p>)> {
+    let ps = gx.pipelines();
+    let mut out: PgVec<'g, (usize, &'a WriteDesc<'p>)> = PgVec::new_in(gx.mcx);
+    let mut own = false;
+    for (k, p) in ps.iter().enumerate() {
+        let Some(w) = p.ops.iter().find_map(|o| if let Op::Write(w) = o { Some(w) } else { None }).filter(|w| w.cmd != Cmd::Select) else { continue };
+        // every write outside the CTEs is the statement's one ModifyTable's
+        if !gx.cte_write(k) && core::mem::replace(&mut own, true) {
+            continue;
+        }
+        out.push_in((k, w));
+    }
+    out
+}
+
+/// Whether writes `a` and `b` may touch one row, or one's trigger functions see the other's: they name a common relation;
+/// or one goes through a root, whose leaves are not all named; or a target fires a row trigger as its rows go.
+fn touch(gx: &Gx<'_, '_>, a: &WriteDesc<'_>, b: &WriteDesc<'_>) -> bool {
+    let rels = |w: &WriteDesc<'_>| -> PgVec<'_, u32> { core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).chain(w.route.as_ref().map(|r| r.root_relid)).collect_in(gx.mcx) };
+    let now = |w: &WriteDesc<'_>| rels(w).iter().any(|&r| {
+        let t = gx.facts.trig_ext(r);
+        !t.known || (t.before_row | t.instead_row) & super::rowop::write_bits(w) != 0
+    });
+    let (ra, rb) = (rels(a), rels(b));
+    a.route.is_some() || b.route.is_some() || ra.iter().any(|r| rb.contains(r)) || now(a) || now(b)
+}
+
+/// Two of the statement's writes may touch one row (`touch`).
+pub(super) fn touching(gx: &Gx<'_, '_>) -> bool {
+    let ws = writes(gx);
+    ws.iter().enumerate().any(|(i, a)| ws[i + 1..].iter().any(|b| touch(gx, a.1, b.1)))
+}
+
+/// Every two writes of the statement that may touch one row run in PostgreSQL's order here (fail closed):
+/// - one reads the other's RETURNING rows, which it has all, or the one, before its first row (`after`), or row by row as
+///   its own pipeline's source, here as in PostgreSQL's plan (`streams`);
+/// - nothing reads either: the statement's own first, then the CTEs, the later plan first (post.rs `set`, `tails`; the
+///   drained ones after the emit, rerun/epq/marks.rs `drained`), as ExecPostprocessPlan runs `es_auxmodifytables`;
+/// - the statement reads one to its end and the other is drained after it.
+pub(super) fn data(gx: &Gx<'_, '_>) -> bool {
+    let ws = writes(gx);
+    let plan_id = |k: usize| gx.graph.init_plans.iter().find(|i| i.pipeline as usize == k && matches!(i.link, SubLink::Cte)).map_or(0, |i| i.plan_id);
+    let post = super::post::set(gx);
+    let tails = super::post::tails(gx);
+    let drained = crate::rerun::epq::marks::drained(gx);
+    let last = |k: usize| post.as_ref().is_some_and(|s| s.contains(&k));
+    let tail = |k: usize| tails.as_ref().is_some_and(|t| t.iter().any(|g| g[0] == k));
+    let main = gx.graph.stmt.and_then(|s| s.planTree);
+    let ordered = |a: (usize, &WriteDesc<'_>), b: (usize, &WriteDesc<'_>)| {
+        let (x, y) = (gx.cte_write(a.0), gx.cte_write(b.0));
+        // both unread: the drain runs after every other pipeline
+        let two = |p: usize, q: usize| last(p) && last(q) || tail(p) && tail(q) || drained.contains(&p) && drained.contains(&q) || tail(p) && drained.contains(&q) && plan_id(p) > plan_id(q);
+        // the statement's own, `m`, before unread `c`
+        let own = |c: usize| last(c) || drained.contains(&c);
+        // `r` read to its end by the statement's emit, `d` drained after it
+        let read = |r: usize, d: usize| drained.contains(&d) && !drained.contains(&r) && !tail(r) && main.is_some_and(|m| m.as_modify_table().is_none() && drains(m, plan_id(r)));
+        let unread = match (x, y) {
+            (true, true) => two(a.0, b.0) || two(b.0, a.0) || read(a.0, b.0) || read(b.0, a.0),
+            (true, false) => own(a.0),
+            (false, true) => own(b.0),
+            (false, false) => false,
+        };
+        unread || after(gx, a, b) || after(gx, b, a) || streams(gx, a, b) || streams(gx, b, a)
+    };
+    ws.iter().enumerate().all(|(i, &a)| ws[i + 1..].iter().all(|&b| !touch(gx, a.1, b.1) || ordered(a, b)))
+}
+
+/// Write `x`, a CTE's, has written its one row, or all of them, before write `y`, which reads its RETURNING rows, writes
+/// its first.
+fn after(gx: &Gx<'_, '_>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)) -> bool {
+    let Some((id, top)) = read_by(gx, x, y) else { return false };
+    match super::rowop::one_row(gx, x.0, x.1) || values_row(gx, x.0) {
+        true => reaches(top, id, false),
+        false => reaches(top, id, true) && read_whole(gx, x.0, y.0),
+    }
+}
+
+/// CTE `x`'s plan id and write `y`'s child plan, `x` with a RETURNING list.
+fn read_by<'p>(gx: &Gx<'_, 'p>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)) -> Option<(i32, Node<'p>)> {
+    let id = gx.graph.init_plans.iter().find(|i| i.pipeline as usize == x.0 && matches!(i.link, SubLink::Cte)).map(|i| i.plan_id)?;
+    x.1.returning.map(|_| ())?;
+    Some((id, plan_of(gx, y.0)?))
+}
+
+/// Write `y` writes for each row its CTE Scan of `x` pulls before it pulls the next, here and in its plan: only a Subquery
+/// Scan or a Result between the two, `y`'s pipeline filtering and projecting `x`'s pulled store.
+fn streams(gx: &Gx<'_, '_>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)) -> bool {
+    fn plain(n: Node<'_>, id: i32) -> bool {
+        match n.node_tag() {
+            NodeTag::T_CteScan => n.as_cte_scan().is_some_and(|c| c.ctePlanId == id),
+            NodeTag::T_Result => n.as_plan().and_then(|p| p.lefttree).is_some_and(|c| plain(c, id)),
+            NodeTag::T_SubqueryScan => n.as_subquery_scan().and_then(|s| s.subplan).is_some_and(|c| plain(c, id)),
+            _ => false,
+        }
+    }
+    let ps = gx.pipelines();
+    let Some((id, top)) = read_by(gx, x, y) else { return false };
+    let s = ps[x.0].desc.produces();
+    let source = matches!(ps[y.0].source, Source::Breaker { slot } if Some(slot) == s);
+    let ops = ps[y.0].ops.iter().take_while(|o| !matches!(o, Op::Write(_))).all(|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_)));
+    let readers = (0..ps.len()).filter(|&q| s.is_some_and(|s| ps[q].desc.consumes.contains(&s))).count();
+    plain(top, id) && source && ops && readers == 1 && crate::frame::iface::cte_pulled_write(gx, x.0)
 }
 
 /// Every read of `x`'s rows that feeds write pipeline `y` is a hash build's, a sort's or an aggregate's, whole: `y` itself

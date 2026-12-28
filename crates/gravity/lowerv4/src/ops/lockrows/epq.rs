@@ -13,32 +13,32 @@ use crate::rerun::epq::epq_ir::Epq;
 
 /// A scan reading a system column past ctid and tableoid (the site's cells hold the attributes and the position only;
 /// tableoid is the scanned leaf's constant), or a projection below the lock whose form decompose did not record.
-const SYS_EPQ: ShapeWhy = ShapeWhy("a LIMIT / OFFSET above LockRows over a system column or an unrecorded projection (L0-h)");
+pub(crate) const SYS_EPQ: ShapeWhy = ShapeWhy("a LIMIT / OFFSET above LockRows over a system column or an unrecorded projection (L0-h)");
 /// V4R-512: the same in a lock whose rows feed another pipeline's product.
-const SYS_PRODUCT: ShapeWhy = ShapeWhy("a row lock feeding another pipeline's product over a system column or an unrecorded projection (V4R-512)");
+pub(crate) const SYS_PRODUCT: ShapeWhy = ShapeWhy("a row lock feeding another pipeline's product over a system column or an unrecorded projection (V4R-512)");
 /// lockrows 15b: the same in a lock over a Sort of its own relation's scan under a LIMIT / OFFSET (`breaker_limit`).
-const SYS_BREAKER: ShapeWhy = ShapeWhy("a LIMIT / OFFSET above LockRows over a Sort over a system column or an unrecorded projection (lockrows 15b)");
+pub(crate) const SYS_BREAKER: ShapeWhy = ShapeWhy("a LIMIT / OFFSET above LockRows over a Sort over a system column or an unrecorded projection (lockrows 15b)");
 /// lockrows REFFETCH: the same in a lock over a Sort of a join whose other side is REFERENCE-marked (`ref_limit`).
-const SYS_REF: ShapeWhy = ShapeWhy("a LIMIT / OFFSET above LockRows over a Sort of a REFERENCE-marked join over a system column or an unrecorded projection (lockrows REFFETCH)");
+pub(crate) const SYS_REF: ShapeWhy = ShapeWhy("a LIMIT / OFFSET above LockRows over a Sort of a REFERENCE-marked join over a system column or an unrecorded projection (lockrows REFFETCH)");
 /// lockrows REFBUILD: the same in a lock whose locked relation is on the build side of the join it probes (`ref_build`).
-const SYS_BUILD: ShapeWhy = ShapeWhy("a row lock on the build side of a REFERENCE-marked join over a system column or an unrecorded projection (lockrows REFBUILD)");
+pub(crate) const SYS_BUILD: ShapeWhy = ShapeWhy("a row lock on the build side of a REFERENCE-marked join over a system column or an unrecorded projection (lockrows REFBUILD)");
 /// D3565 REFDRAIN: the same in a lock over the Sort of a Hash Right Anti Join's drain of the locked relation (plan.rs `ref_drain`).
-const SYS_DRAIN: ShapeWhy = ShapeWhy("a row lock over the Sort of a right anti join's drain of the locked relation over a system column or an unrecorded projection (D3565 REFDRAIN)");
+pub(crate) const SYS_DRAIN: ShapeWhy = ShapeWhy("a row lock over the Sort of a right anti join's drain of the locked relation over a system column or an unrecorded projection (D3565 REFDRAIN)");
 /// lockrows REFNEST: the same in a lock over a nest whose inner is REFERENCE-marked (rerun/epq/ref_nest.rs).
-const SYS_NEST: ShapeWhy = ShapeWhy("a row lock over a nest of a REFERENCE-marked relation over a system column or an unrecorded projection (lockrows REFNEST)");
+pub(crate) const SYS_NEST: ShapeWhy = ShapeWhy("a row lock over a nest of a REFERENCE-marked relation over a system column or an unrecorded projection (lockrows REFNEST)");
 /// D3379 LOCKNEST: the same in a lock on a nest's inner beside its REFERENCE-marked outer (rerun/epq/ref_nest.rs `lock_form`).
-const SYS_LOCK_NEST: ShapeWhy = ShapeWhy("a row lock on a nest's inner relation over a system column or an unrecorded projection (lockrows LOCKNEST)");
+pub(crate) const SYS_LOCK_NEST: ShapeWhy = ShapeWhy("a row lock on a nest's inner relation over a system column or an unrecorded projection (lockrows LOCKNEST)");
 /// D3379 LOCKPAIR: the same in a lock on both sides of a nest (rerun/epq/ref_nest.rs `pair_form`).
-const SYS_LOCK_PAIR: ShapeWhy = ShapeWhy("a row lock on both sides of a nest over a system column or an unrecorded projection (D3379 LOCKPAIR)");
+pub(crate) const SYS_LOCK_PAIR: ShapeWhy = ShapeWhy("a row lock on both sides of a nest over a system column or an unrecorded projection (D3379 LOCKPAIR)");
 /// D3802 SORTCHAIN: the same in a lock over a Sort of a join chain whose locked relation is a nest's inner
 /// (rerun/epq/sort_chain.rs).
-const SYS_SORT_CHAIN: ShapeWhy = ShapeWhy("a row lock over a Sort of REFERENCE-marked joins locking a nest's inner over a system column or an unrecorded projection (D3802 SORTCHAIN)");
+pub(crate) const SYS_SORT_CHAIN: ShapeWhy = ShapeWhy("a row lock over a Sort of REFERENCE-marked joins locking a nest's inner over a system column or an unrecorded projection (D3802 SORTCHAIN)");
 /// lockrows SUBLOCK: the same in a lock inside a SubPlan's inner (rerun/epq/sub_lock.rs).
 const SYS_SUB: ShapeWhy = ShapeWhy("a row lock inside a SubPlan's inner over a system column or an unrecorded projection (lockrows SUBLOCK)");
 /// D3607 COPYPROBE: the same in a lock over hash probes of COPY-marked rows (rerun/epq/ref_copy.rs `probe_form`).
-const SYS_COPY_PROBE: ShapeWhy = ShapeWhy("a row lock over hash probes of COPY-marked rows over a system column or an unrecorded projection (D3607 COPYPROBE)");
+pub(crate) const SYS_COPY_PROBE: ShapeWhy = ShapeWhy("a row lock over hash probes of COPY-marked rows over a system column or an unrecorded projection (D3607 COPYPROBE)");
 /// D652-S1's lock half: the same in a lock beside per-row SubPlan steps (write/lockrows.rs `subs_in_ir`).
-const SYS_SUBS: ShapeWhy = ShapeWhy("a row lock beside SubPlan steps over a system column or an unrecorded projection (D652-S1)");
+pub(crate) const SYS_SUBS: ShapeWhy = ShapeWhy("a row lock beside SubPlan steps over a system column or an unrecorded projection (D652-S1)");
 
 /// The lock's recheck in the IR (write/epq_ir.rs): the source's recheck quals and the ops below op `j`; `limit`: a LIMIT /
 /// OFFSET above the lock, else (V4R-512) the pipeline makes another's product.

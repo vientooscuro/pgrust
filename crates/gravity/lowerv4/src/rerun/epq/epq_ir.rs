@@ -36,7 +36,7 @@ use crate::frame::site::CTID_AT;
 use crate::admit::refusal::{Reason, ShapeWhy};
 
 /// D1672: a TID clause's value the in-IR recheck cannot test (computed from executor parameters, or no comparison).
-const TID: ShapeWhy = ShapeWhy("a recheck in the IR over a TID scan (PG's TidRecheck / TidRangeRecheck, D1672)");
+pub(crate) const TID: ShapeWhy = ShapeWhy("a recheck in the IR over a TID scan (PG's TidRecheck / TidRangeRecheck, D1672)");
 /// D655 Row C (V4R-534): `epq_of`'s `sys` for the write row-op's recheck in a data-modifying CTE (write/rowop_epq.rs).
 pub(crate) const ROWC_SYS: ShapeWhy = ShapeWhy("a rechecking UPDATE / DELETE in a data-modifying CTE over a system column or an unrecorded projection (D655 Row C)");
 
@@ -185,14 +185,14 @@ const BUILD_OP: &str = "a REFBUILD redo over an op other than a filter, gate, pr
 
 /// D1933 (c): a write's redo past a nest whose inner row is out of its reach (never: nest.loop pushes it for the steps
 /// after it, the write's among them).
-const NEST_ROW: ShapeWhy = ShapeWhy("a rechecking write past a nest whose inner row its EvalPlanQual redo cannot reach (D1933 (c))");
+pub(crate) const NEST_ROW: ShapeWhy = ShapeWhy("a rechecking write past a nest whose inner row its EvalPlanQual redo cannot reach (D1933 (c))");
 
 /// producerchain D: a write's redo past a hash probe whose matched record is out of its reach (never: the probe pushes its
 /// image and payload row for the steps after it, the write's among them; join.mult's weighted row pushes none).
-const PROBE_ROW: ShapeWhy = ShapeWhy("a rechecking write past a hash probe whose matched record its EvalPlanQual redo cannot reach (producerchain D)");
+pub(crate) const PROBE_ROW: ShapeWhy = ShapeWhy("a rechecking write past a hash probe whose matched record its EvalPlanQual redo cannot reach (producerchain D)");
 /// producerchain D: a probe whose hash clauses run again on each candidate (hashjoin keys.rs `confirms`, D1899): the redo
 /// matches by the key images alone.
-const CONFIRMS: ShapeWhy = ShapeWhy("a rechecking write past a hash probe whose clauses run on each candidate (D1899; producerchain D)");
+pub(crate) const CONFIRMS: ShapeWhy = ShapeWhy("a rechecking write past a hash probe whose clauses run on each candidate (D1899; producerchain D)");
 
 /// D652-S1: a write's redo reaching a SubPlan its reader evaluates where it reaches it (a lazy step: its lent row is the
 /// version the recheck replaced), when an op at or past the write reads it too (D3451 LAZYSUB serves the rest).

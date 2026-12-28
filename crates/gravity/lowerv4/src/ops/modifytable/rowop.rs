@@ -142,8 +142,15 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
             return (c.site.clone(), node, write_node, marks);
         }
         // a second write outside every CTE (two row ops of the statement's own) keeps the refusal
-        if arm || !plan.cte || !two_plans_served(px.gx) && !px.gx.lock_beside_drained() {
+        let served = two_plans_served(px.gx) || px.gx.lock_beside_drained();
+        if arm || !plan.cte || !served {
+            if !served {
+                unserved(px.gx).into_iter().for_each(crate::rerun::epq::at_run::note);
+            }
             crate::not_built!(node, crate::admit::refusal::Variant::Kind(KindId::NestCte))
+        }
+        if !super::write_order::data(px.gx) {
+            crate::refuse!(node, Reason::Shape { why: super::write_order::DATA_ORDER });
         }
         // D2605 PULLED: unless every writing CTE is pulled by its readers, each ModifyTable's statement triggers then firing at
         // its own first call and end (`pulled_ends`); D2605 EARLY: unless the CTE's end is the own write pipeline's, which
@@ -219,6 +226,21 @@ pub(crate) fn cte_write_alone(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &gravi
 }
 
 fn two_plans_served(gx: &crate::graph::Gx<'_, '_>) -> bool {
+    misfits(gx).is_empty()
+}
+
+/// The one write or lock `two_plans_served` refuses that would fit, its recheck refused at run time.
+fn unserved(gx: &crate::graph::Gx<'_, '_>) -> Option<usize> {
+    let fits = |k: usize| gx.pipelines()[k].ops.iter().all(|o| match o {
+        Op::Write(w) => w.cmd == Cmd::Insert || crate::rerun::epq::at_run::besides(gx, k, w),
+        _ => true,
+    });
+    let m = misfits(gx);
+    m.iter().all(|&k| fits(k)).then(|| m.first().copied()).flatten()
+}
+
+/// The pipelines whose write or lock `two_plans_served` does not take.
+fn misfits<'g>(gx: &crate::graph::Gx<'g, '_>) -> PgVec<'g, usize> {
     // D3480: an INSERT without ON CONFLICT may carry check options (a view's WITH CHECK OPTION, a policy's WITH CHECK):
     // they run on its new row in its own writer's write_row call (strategies/checks_ir.rs, hosts write_check.rs; a writer
     // beside the program write reads its own, exec ops/modifytable/beside.rs), as a writing CTE's insert-only MERGE
@@ -240,8 +262,8 @@ fn two_plans_served(gx: &crate::graph::Gx<'_, '_>) -> bool {
     // D655 Row C: or a writing CTE's MERGE that rechecks in its own IR (merge/epq.rs `beside`)
     let cte_merge_in_ir = |k: usize, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>| super::merge::epq::beside(gx, k, w);
     let cte_merge_inserts = |k: usize, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>| w.cmd == Cmd::Merge && gx.cte_write(k) && w.on_conflict.is_none() && w.merge.as_ref().is_some_and(super::merge::nm::insert_only);
-    gx.pipelines().iter().enumerate().all(|(k, p)| {
-        p.ops.iter().all(|o| match o {
+    let fits = |k: usize| {
+        gx.pipelines()[k].ops.iter().all(|o| match o {
             Op::Write(w) => insert(w) || cte_rechecks_in_ir(k, w) || own_copies(k, w) || merge_inserts(k, w) || cte_merge_in_ir(k, w) || cte_merge_inserts(k, w) || crate::rerun::epq::at_run::beside(gx, k, w),
             // D3488 CTECLAIM: or a writing CTE's job-queue claim, its lock and its write each rechecked in its own IR
             // D3507: or CTELOCK's claim beside the statement's write and data-modifying CTEs' writes rechecking in
@@ -250,7 +272,8 @@ fn two_plans_served(gx: &crate::graph::Gx<'_, '_>) -> bool {
             Op::Lock(_) => super::rowop_epq::claim_lock(gx, k) || crate::rerun::epq::beside::cte_claim_beside(gx, k) || crate::rerun::epq::set_lock::locks(gx).iter().any(|x| x.0 == k) || crate::rerun::epq::at_run::refused(k),
             _ => true,
         })
-    })
+    };
+    (0..gx.pipelines().len()).filter(move |&k| !fits(k)).collect_in(gx.mcx)
 }
 
 /// D3484 (INITCTE): the statement's writing CTEs are rerun/epq/inits.rs `init_ctes`' (only non-CTE InitPlans read them,
@@ -347,7 +370,7 @@ pub(super) fn apart_order_lost(gx: &crate::graph::Gx<'_, '_>) -> bool {
 /// its facts are unknown), or when the two writes are a one-row chain of data-modifying CTEs (`one_row_chain`, D2812).
 fn trigger_order_kept(gx: &crate::graph::Gx<'_, '_>) -> bool {
     let writes = || -> PgVec<'_, _> { fired(gx).iter().map(|f| f.2).collect_in(gx.mcx) };
-    trigger_order_basic(gx) || super::write_order::ordered(gx, &writes(), &|k, w| one_row(gx, k, w))
+    trigger_order_basic(gx) || super::write_order::ordered(gx, &writes())
 }
 
 /// `trigger_order_kept` by the writes' places alone.
@@ -431,7 +454,7 @@ fn before(gx: &crate::graph::Gx<'_, '_>, k: usize, ok: &dyn Fn(&Op<'_>) -> bool)
 }
 
 /// Write `w` of pipeline `k` writes at most one row of its target's own scan (`one_row_chain`).
-fn one_row(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>) -> bool {
+pub(super) fn one_row(gx: &crate::graph::Gx<'_, '_>, k: usize, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>) -> bool {
     use gravity_decompose::graph::KeyForm;
     use gravity_decompose::{Am, Source};
     let ps = gx.pipelines();
