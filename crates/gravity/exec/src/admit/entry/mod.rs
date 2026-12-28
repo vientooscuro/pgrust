@@ -602,7 +602,7 @@ fn reached_later(pstmt: &'static PlannedStmt<'static>) -> bool {
 /// A named cursor's portal (`fetch_portal` with a name: DECLARE's, a PL/pgSQL cursor's, a named protocol portal) starts
 /// `pstmt`: its FETCHes take a counted part of the rows at a time (run.rs `Serve::named_cursor`).
 pub(crate) fn named_cursor(pstmt: &'static PlannedStmt<'static>) -> bool {
-    fetch_portal(pstmt) && pquery::ActivePortal().is_some_and(|p| !p.borrow().name.is_empty())
+    fetch_portal(pstmt) && pquery::ActivePortal().is_some_and(|p| pquery::is_cursor(&p))
 }
 
 leader_tls::leader_tls! {
@@ -1220,7 +1220,7 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
     }
     // another plan of a named cursor being started (pquery `start_other_plan`): its FETCHes stop early (`WHOLE_READ`), which
     // a statement that leaves a trace takes no whole reader's program for (`QueryDesc::ahead`)
-    let cursor = pquery::ActivePortal().is_some_and(|p| p.borrow().status == types_portal::PORTAL_DEFINED && !p.borrow().name.is_empty());
+    let cursor = pquery::ActivePortal().is_some_and(|p| p.borrow().status == types_portal::PORTAL_DEFINED && pquery::is_cursor(&p));
     let (traced, raises) = if cursor { trace_of(pstmt).map_or((true, true), |a| (false, a.may_raise)) } else { (false, false) };
     if cursor && plancache::plain_read(pstmt) && !replans(pstmt) {
         return Ok(BindOutcome::Bound(false));

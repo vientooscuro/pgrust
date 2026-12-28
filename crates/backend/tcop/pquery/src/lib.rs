@@ -632,6 +632,12 @@ pub fn PortalStartFrom(
     }
 }
 
+/// `portal` is a named one, whose FETCHes may stop early; SQL's EXECUTE names a portal too, a hidden one it runs to its end.
+pub fn is_cursor(portal: &Portal<'static>) -> bool {
+    let p = portal.borrow();
+    !p.name.is_empty() && p.visible
+}
+
 /// A portal's SELECT, which Gravity refused at its admission (`error`), started under another plan,
 /// which takes the refused one's place in the portal.
 #[cold]
@@ -644,7 +650,7 @@ fn start_other_plan(
     error: Box<types_error::PgError>,
 ) -> PgResult<()> {
     let read = matches!(stmt_list::resolve(portal.borrow().stmts), [s] if plancache::plain_read(s));
-    let named = !portal.borrow().name.is_empty();
+    let named = is_cursor(portal);
     let first = error.clone();
     // a function the planner folds may CLOSE this very cursor, which PostgreSQL has not opened yet when it plans
     portalmem::PinPortal(portal)?;

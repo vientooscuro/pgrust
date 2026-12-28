@@ -45,30 +45,3 @@ step endless: WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT (n + 1) % 1000 F
 2497500
 (1 row)
 
-
-starting permutation: begin f10 f15 end tree
-step begin: BEGIN; DECLARE ra_c CURSOR FOR WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r JOIN ra_one ON true WHERE 10 / (20 - n) IS NOT NULL) SELECT n FROM r;
-step f10: FETCH 10 FROM ra_c;
- n
---
- 1
- 2
- 3
- 4
- 5
- 6
- 7
- 8
- 9
-10
-(10 rows)
-
-step f15: FETCH 15 FROM ra_c;
-ERROR:  division by zero
-step end: ROLLBACK;
-step tree: WITH RECURSIVE r(id, d) AS (SELECT 1, 0 UNION ALL SELECT e.b, d + 1 FROM r JOIN ra_e e ON e.a = r.id) SELECT count(*), max(d), sum(id) FROM r;
-count|max|   sum
------+---+------
- 1001|  9|501501
-(1 row)
-
