@@ -436,7 +436,6 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     let act_rerun = |q: usize| gx.graph.reruns.iter().any(|r| acts.contains(&r.plan_id) && r.pipelines.iter().any(|&m| usize::from(m) == q));
     // mergecmd ACTION-CTE (regress with#239 / #241): or a pulled CTE only those action SubPlans read (`act_ctes`)
     let act_cte = act_ctes(gx, k, wk, &act_rerun);
-    let act_set = |q: usize| act_rerun(q) || act_cte.contains(&q);
     // subplan (W6-D1112 row B): the set of a check option's hashed SubPlan only the write's host-fed probe reads (`wco_sets`)
     let wco = wco_sets(gx, k);
     // lockrows REFFAM: the lock's own pipeline over a settled union (ops/lockrows/marks.rs `make`) reads every feed's rows
@@ -451,7 +450,9 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     let moving = write && wd.is_some_and(moves);
     // D3826: or the SubPlan steps before a write's nest (ops/modifytable/nest_write.rs `dml_form`), the outer's filter
     let nested = write && !moving && wd.is_some_and(|w| crate::ops::modifytable::nest_write::dml_form(gx, k, w).is_some());
-    let subset = if lock { sub_sets(gx, k, &made[..], &skip[..]) } else if moving || nested { move_sets(gx, k, &made[..], &skip[..]) } else { PgVec::new_in(mcx) };
+    // or any other UPDATE's or DELETE's: the same steps, run again over the newest version
+    let plain = write && wd.is_some_and(|w| matches!(w.cmd, gravity_program::Cmd::Update | gravity_program::Cmd::Delete));
+    let subset = if lock { sub_sets(gx, k, &made[..], &skip[..]) } else if moving || nested || plain { move_sets(gx, k, &made[..], &skip[..]) } else { PgVec::new_in(mcx) };
     // D3568 HASHSET (`hashed_sets`): or the set a hashed SubPlan step there probes, rebuilt or probed as built
     // D3778: or a write's, its sets all kept ones (`kept_sets`)
     let mut hashed = if lock { hashed_sets(gx, k, &made[..], &skip[..]) } else if write { kept_sets(gx, k, &made[..], &skip[..]) } else { PgVec::new_in(mcx) };
@@ -462,6 +463,8 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
             hashed.extend_in(kept_sets(gx, a, &(0..a).collect_in(mcx)[..], &[]));
         }
     }
+    let read_cte = if lock || plain { sub_ctes(px, k, &made[..], &skip[..], &subset[..]) } else { PgVec::new_in(mcx) };
+    let act_set = |q: usize| act_rerun(q) || act_cte.contains(&q) || read_cte.contains(&q);
     if subset.iter().any(|q| !made.contains(q) && !init.contains(q)) {
         fires::fire("epq.sub_set"); // shapecheck fire signal (D3379 SUBSET): a lock's recheck reruns a producer's SubPlan step over its set
     }
@@ -646,6 +649,46 @@ fn act_ctes<'g>(gx: &Gx<'g, '_>, k: usize, w: Option<&gravity_decompose::ops::sh
         !r.is_empty() && r.iter().all(|&q| q == k || act(q))
     })
     .collect_in(gx.mcx)
+}
+
+/// `act_ctes` for a row lock, an UPDATE or a DELETE: the pipeline of each pulled CTE that only the SubPlan steps of
+/// pipeline `k` read (their nested inners) or the sets those steps run again (`subset`), so that the recheck reads the
+/// statement's one store as PostgreSQL's does. A CTE read only in part so far would be pulled on from the recheck's node,
+/// which starts its plan over, so only one the statement reads to its end first (exec rerun/epq.rs `forced`).
+fn sub_ctes<'g>(px: &Px<'g, '_>, k: usize, made: &[usize], skip: &[usize], subset: &[usize]) -> PgVec<'g, usize> {
+    let gx = px.gx;
+    let ps = gx.pipelines();
+    let n = ps.len();
+    let mut out = PgVec::new_in(gx.mcx);
+    if !gx.graph.init_plans.iter().any(|i| matches!(i.link, gravity_decompose::ops::shared::subplan::SubLink::Cte)) {
+        return out;
+    }
+    let inners = ps.inners();
+    let runs = |q: usize| q == k || made.contains(&q) && !skip.contains(&q) || subset.contains(&q);
+    // the pipeline and op an embedded inner lies under, through its nesting
+    let top = |mut i: usize| loop {
+        let (o, j) = inners[i].0;
+        if o < n {
+            return (o, j);
+        }
+        i = o - n;
+    };
+    let read = |x: &gravity_decompose::PipelineNode<'_>, slot: u8| matches!(x.source, Source::Breaker { slot: s } if s == slot);
+    let descs: PgVec<'_, gravity_program::Pipeline> = ps.iter().map(|p| p.desc.clone()).collect_in(gx.mcx);
+    for i in gx.graph.init_plans.iter().filter(|i| matches!(i.link, gravity_decompose::ops::shared::subplan::SubLink::Cte)) {
+        let c = i.pipeline as usize;
+        let Some(slot) = ps.get(c).filter(|p| c < n && c != k && p.desc.consumes.is_empty()).and_then(|p| p.desc.produces()) else { continue };
+        let lent = inners.iter().enumerate().filter(|(_, x)| read(x.1, slot)).all(|(i, _)| {
+            let (o, j) = top(i);
+            runs(o) && matches!(ps[o].ops[j], Op::SubPlan(_))
+        });
+        let mut readers = (0..n).filter(|&q| q != c && gravity_program::lives::reads(&descs[..], q, gravity_program::LifeId(c as u16))).peekable();
+        let own = |q: usize| read(&ps[q], slot) && !subset.contains(&q);
+        if lent && readers.peek().is_some() && readers.all(|q| runs(q) && !own(q)) && crate::ops::ctescan::lower::runs_on(px, c) {
+            out.push_in(c);
+        }
+    }
+    out
 }
 
 /// D3278 (DRAINED): the pipelines of every data-modifying CTE no pipeline reads, its RETURNING rows going to a store

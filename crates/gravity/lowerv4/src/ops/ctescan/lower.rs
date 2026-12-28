@@ -647,9 +647,7 @@ fn object<'g>(px: &mut Px<'g, '_>, k: usize, node: i32) -> (Rec<'g>, Option<PgVe
         0 => 0,
         _ => px.gx.graph.init_plans.iter().find(|i| i.pipeline as usize == k && matches!(i.link, SubLink::Cte)).map_or(0, |i| (i.plan_id.clamp(0, 0xffff) as u64) << gravity_program::protos::CTE_RANK_SHIFT),
     };
-    // only a statement that writes or locks rows rechecks one
-    let locks = px.gx.graph.stmt.is_some_and(|s| s.commandType != types_nodes::CmdType::CMD_SELECT || s.hasModifyingCTE || !s.rowMarks.is_nil());
-    let still = if drain == 0 && locks && reads_only(px.gx, k) && crate::effects::cte_runs_on(px.gx, px.arena, k) { gravity_program::protos::CTE_READS_ONLY } else { 0 };
+    let still = if drain == 0 && runs_on(px, k) { gravity_program::protos::CTE_READS_ONLY } else { 0 };
     px.declare_proto(Proto::new(ProtoKind::Cte, k as u16).words(h, 1).arg(x as u64 | drain | ahead | still | rank));
     (rec, keep, h, x)
 }
@@ -907,6 +905,13 @@ enum Pull {
 
 /// The CTE object's answer for an error it holds behind the rows its pull stored (exec ops/ctescan/proto.rs `HELD`).
 const HELD: i64 = 2;
+
+/// A recheck has the statement read CTE `k` to its end first (`CTE_READS_ONLY`): in a statement that writes or locks rows, a
+/// plan without a visible effect that calls builtins alone.
+pub(crate) fn runs_on(px: &Px<'_, '_>, k: usize) -> bool {
+    let locks = px.gx.graph.stmt.is_some_and(|s| s.commandType != types_nodes::CmdType::CMD_SELECT || s.hasModifyingCTE || !s.rowMarks.is_nil());
+    locks && reads_only(px.gx, k) && crate::effects::cte_runs_on(px.gx, px.arena, k)
+}
 
 /// CTE `k`'s plan has no visible effect (`CTE_READS_ONLY`): no VOLATILE call, no write, no row lock. It may raise: the CTE
 /// object holds the error until a reader reads past the rows before it.
