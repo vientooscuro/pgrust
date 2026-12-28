@@ -1,0 +1,59 @@
+Parsed test spec with 1 sessions
+
+starting permutation: scalar late lateral reader
+step scalar: WITH w AS MATERIALIZED (SELECT x, y FROM rsc_src WHERE x < 5) SELECT t.id, (SELECT count(*) FROM rsc_i i WHERE i.k = t.k AND (i.a IN (SELECT x FROM w) OR i.b IN (SELECT y FROM w))) FROM rsc_t t ORDER BY 1;
+id|count
+--+-----
+ 0|    0
+ 1|   11
+ 2|   13
+ 3|   12
+ 4|   13
+ 5|   11
+ 6|   13
+ 7|   12
+ 8|   13
+(9 rows)
+
+step late: WITH w AS MATERIALIZED (SELECT x, y FROM rsc_src WHERE x < 5) SELECT t.id, (SELECT count(*) FROM rsc_i i WHERE i.k = t.k AND (i.a >= 0 AND t.id < 4 OR i.a IN (SELECT x FROM w) OR i.b IN (SELECT y FROM w))) FROM rsc_t t ORDER BY 1;
+id|count
+--+-----
+ 0|    0
+ 1|   15
+ 2|   15
+ 3|   15
+ 4|   13
+ 5|   11
+ 6|   13
+ 7|   12
+ 8|   13
+(9 rows)
+
+step lateral: WITH w AS MATERIALIZED (SELECT x, y FROM rsc_src WHERE x < 5) SELECT t.id, s.* FROM rsc_t t JOIN LATERAL (SELECT count(*), sum(i.a) FROM rsc_i i WHERE i.k = t.k AND (i.a IN (SELECT x FROM w) OR i.b IN (SELECT y FROM w))) s ON true ORDER BY 1;
+id|count|sum
+--+-----+---
+ 0|    0|   
+ 1|   11| 25
+ 2|   13| 30
+ 3|   12| 30
+ 4|   13| 30
+ 5|   11| 25
+ 6|   13| 30
+ 7|   12| 30
+ 8|   13| 30
+(9 rows)
+
+step reader: WITH w AS MATERIALIZED (SELECT x, y FROM rsc_src WHERE x < 5) SELECT t.id, w.y, (SELECT count(*) FROM rsc_i i WHERE i.k = t.k AND (i.b > 90 OR i.a IN (SELECT x FROM w))) FROM rsc_t t LEFT JOIN w ON w.x = t.id ORDER BY 1;
+id|y|count
+--+-+-----
+ 0| |    0
+ 1|1|   10
+ 2|2|   10
+ 3|3|   10
+ 4|0|   10
+ 5| |   10
+ 6| |   10
+ 7| |   10
+ 8| |   10
+(9 rows)
+

@@ -1,0 +1,103 @@
+Parsed test spec with 1 sessions
+
+starting permutation: right full anti semi scalar exists memo two
+step right: SELECT o.id, s.* FROM rjd_a o JOIN LATERAL (SELECT i.id k, j.z FROM rjd_b i LEFT JOIN rjd_c j ON j.b = i.id WHERE i.a = o.id OFFSET 0) s ON true WHERE o.id BETWEEN 26 AND 29 AND (o.g IN (SELECT y FROM rjd_b) OR o.id = 3) ORDER BY 1, 2;
+id| k| z
+--+--+--
+26|26|10
+26|71|  
+27|27|13
+27|72|  
+28|28|16
+28|73|  
+(6 rows)
+
+step full: SELECT o.id, s.* FROM rjd_a o JOIN LATERAL (SELECT i.id k, j.id FROM (SELECT * FROM rjd_b WHERE a = o.id) i FULL JOIN (SELECT * FROM rjd_c WHERE id < o.g) j ON j.b = i.id OFFSET 0) s ON true WHERE o.id BETWEEN 26 AND 29 AND (o.g IN (SELECT y FROM rjd_b) OR o.id = 3) ORDER BY 1, 2, 3;
+id| k|id
+--+--+--
+26|26|  
+26|71|  
+27|27|  
+27|72|  
+27|  | 1
+28|28|  
+28|73|  
+28|  | 1
+28|  | 2
+(9 rows)
+
+step anti: SELECT o.id, s.* FROM rjd_a o JOIN LATERAL (SELECT i.id k FROM rjd_b i WHERE i.a = o.id AND NOT EXISTS (SELECT 1 FROM rjd_c j WHERE j.b = i.id) OFFSET 0) s ON true WHERE o.id BETWEEN 26 AND 29 AND (o.g IN (SELECT y FROM rjd_b) OR o.id = 3) ORDER BY 1, 2;
+id| k
+--+--
+26|71
+27|72
+28|73
+(3 rows)
+
+step semi: SELECT o.id, s.* FROM rjd_a o JOIN LATERAL (SELECT i.id k FROM rjd_b i WHERE i.a = o.id AND EXISTS (SELECT 1 FROM rjd_c j WHERE j.b = i.id) OFFSET 0) s ON true WHERE o.id BETWEEN 26 AND 29 AND (o.g IN (SELECT y FROM rjd_b) OR o.id = 3) ORDER BY 1, 2;
+id| k
+--+--
+26|26
+27|27
+28|28
+(3 rows)
+
+step scalar: SELECT o.id, (SELECT string_agg(coalesce(j.z, -1)::text, ',' ORDER BY i.id) FROM rjd_b i LEFT JOIN rjd_c j ON j.b = i.id WHERE i.a = o.id) FROM rjd_a o WHERE o.id BETWEEN 26 AND 29 AND (o.g IN (SELECT y FROM rjd_b) OR o.id = 3) ORDER BY 1;
+id|string_agg
+--+----------
+26|10,-1     
+27|13,-1     
+28|16,-1     
+(3 rows)
+
+step exists: SELECT o.id FROM rjd_a o WHERE EXISTS (SELECT 1 FROM rjd_b i LEFT JOIN rjd_c j ON j.b = i.id WHERE i.a = o.id AND i.id > 70 AND j.z IS NULL OFFSET 0) AND (o.g IN (SELECT y FROM rjd_b) OR o.id = 3) ORDER BY 1;
+id
+--
+26
+27
+28
+30
+31
+32
+33
+35
+36
+37
+38
+40
+(12 rows)
+
+step memo: SELECT o.id, s.* FROM rjd_a o JOIN LATERAL (SELECT i.id k, j.z FROM rjd_b i LEFT JOIN rjd_c j ON j.b = i.id WHERE i.a = o.g OFFSET 0) s ON true WHERE o.id < 12 AND (o.g IN (SELECT y FROM rjd_b) OR o.id = 3) ORDER BY 1, 2;
+id| k| z
+--+--+--
+ 1| 1| 3
+ 1|46| 2
+ 2| 2| 6
+ 2|47| 5
+ 3| 3| 9
+ 3|48| 8
+ 5|45|16
+ 5|90|  
+ 6| 1| 3
+ 6|46| 2
+ 7| 2| 6
+ 7|47| 5
+ 8| 3| 9
+ 8|48| 8
+10|45|16
+10|90|  
+11| 1| 3
+11|46| 2
+(18 rows)
+
+step two: SET enable_seqscan = off; SET enable_hashjoin = off; SELECT o.id, o.g, s0.*, s1.* FROM rjd_a o JOIN LATERAL (SELECT i.id k1, j.z v1 FROM rjd_b i LEFT JOIN rjd_c j ON j.b = i.id WHERE i.a = o.g OFFSET 0) s0 ON true JOIN LATERAL (SELECT i.id k2 FROM rjd_b i WHERE i.a = o.g AND coalesce(i.y, 0) < 28 ORDER BY i.id LIMIT 1) s1 ON s1.k2 % 2 = 0 WHERE (o.g IN (SELECT y FROM rjd_b) OR o.id IN (SELECT b FROM rjd_c)) AND o.x > 6 ORDER BY 1, 2, 3, 4, 5 LIMIT 6;
+id|g|k1|v1|k2
+--+-+--+--+--
+ 9|4| 4|12| 4
+ 9|4|49|11| 4
+12|2| 2| 6| 2
+12|2|47| 5| 2
+14|4| 4|12| 4
+14|4|49|11| 4
+(6 rows)
+
