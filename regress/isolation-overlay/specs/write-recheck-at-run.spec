@@ -1,7 +1,6 @@
 # Writes and row locks whose recheck of a concurrently updated row has no form here: the statement is served, and where the
-# recheck is met it is refused (0A000). PostgreSQL 19 answers steps upd, mer and del after c1 with the rechecked rows:
-# upd 1|101 and 2|102, mer 1, 2 and 3, del 2.
-# Under REPEATABLE READ both raise 40001.
+# recheck is met it is refused (0A000): steps mer and del, which PostgreSQL 19 answers after c1 with 1, 2 and 3 and with 2
+# rows deleted. Under REPEATABLE READ both raise 40001.
 
 setup
 {

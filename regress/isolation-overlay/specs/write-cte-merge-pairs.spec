@@ -44,9 +44,9 @@ step main { WITH a AS (MERGE INTO mm USING (VALUES (2)) s(id) ON mm.id = s.id WH
 step rowmm { WITH a AS (MERGE INTO mr USING ms s ON mr.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v), b AS (MERGE INTO mr USING (VALUES (2)) s(id) ON mr.id = s.id WHEN MATCHED THEN DELETE) SELECT 1; }
 step rowmi { WITH a AS (MERGE INTO mr USING ms s ON mr.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v), b AS (INSERT INTO mr VALUES (7, 2, 7)) SELECT 1; }
 step rowfk { WITH a AS (MERGE INTO mr USING ms s ON mr.id = s.id WHEN MATCHED THEN UPDATE SET k = 8), b AS (INSERT INTO mr VALUES (7, 9, 7)) SELECT 1; }
-step pmm { WITH a AS (MERGE INTO mq USING ms s ON mq.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v RETURNING mq.id), b AS (MERGE INTO mq USING (VALUES (2)) s(id) ON mq.id = s.id WHEN MATCHED THEN DELETE RETURNING mq.id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b); }
-step pleaf { WITH a AS (MERGE INTO mq USING ms s ON mq.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v RETURNING mq.id), b AS (MERGE INTO mq0 USING (VALUES (2)) s(id) ON mq0.id = s.id WHEN MATCHED THEN DELETE RETURNING mq0.id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b); }
-step pmi { WITH a AS (MERGE INTO mq USING ms s ON mq.id = s.id WHEN MATCHED THEN DELETE RETURNING mq.id), b AS (INSERT INTO mq VALUES (7, 2, 7) RETURNING id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b); }
+step pmm { WITH a AS (MERGE INTO mq USING (SELECT * FROM ms ORDER BY id LIMIT 9) s ON mq.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v RETURNING mq.id), b AS (MERGE INTO mq USING (VALUES (2)) s(id) ON mq.id = s.id WHEN MATCHED THEN DELETE RETURNING mq.id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b); }
+step pleaf { WITH a AS (MERGE INTO mq USING (SELECT * FROM ms ORDER BY id LIMIT 9) s ON mq.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v RETURNING mq.id), b AS (MERGE INTO mq0 USING (VALUES (2)) s(id) ON mq0.id = s.id WHEN MATCHED THEN DELETE RETURNING mq0.id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b); }
+step pmi { WITH a AS (MERGE INTO mq USING (SELECT * FROM ms ORDER BY id LIMIT 9) s ON mq.id = s.id WHEN MATCHED THEN DELETE RETURNING mq.id), b AS (INSERT INTO mq VALUES (7, 2, 7) RETURNING id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b); }
 step rows { SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id; }
 
 permutation mread rows

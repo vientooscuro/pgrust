@@ -1,0 +1,67 @@
+Parsed test spec with 1 sessions
+
+starting permutation: upd rows
+s1: NOTICE:  BEFORE UPDATE
+s1: NOTICE:  AFTER UPDATE
+step upd: WITH m AS (MERGE INTO mt USING ms s ON mt.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v RETURNING mt.id, mt.v) SELECT * FROM m;
+id| v
+--+--
+ 1|10
+(1 row)
+
+step rows: SELECT * FROM mt ORDER BY id; SELECT * FROM mp ORDER BY id;
+id| v
+--+--
+ 1|10
+ 2| 2
+(2 rows)
+
+id|v
+--+-
+ 1|1
+ 2|2
+(2 rows)
+
+
+starting permutation: del rows
+s1: NOTICE:  BEFORE DELETE
+s1: NOTICE:  AFTER DELETE
+step del: WITH m AS (MERGE INTO mt USING ms s ON mt.id = s.id WHEN MATCHED THEN DELETE RETURNING mt.id) SELECT * FROM m;
+id
+--
+ 1
+(1 row)
+
+step rows: SELECT * FROM mt ORDER BY id; SELECT * FROM mp ORDER BY id;
+id|v
+--+-
+ 2|2
+(1 row)
+
+id|v
+--+-
+ 1|1
+ 2|2
+(2 rows)
+
+
+starting permutation: part rows
+step part: WITH m AS (MERGE INTO mp USING ms s ON mp.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v RETURNING mp.id, mp.v) SELECT * FROM m;
+id| v
+--+--
+ 1|10
+(1 row)
+
+step rows: SELECT * FROM mt ORDER BY id; SELECT * FROM mp ORDER BY id;
+id|v
+--+-
+ 1|1
+ 2|2
+(2 rows)
+
+id| v
+--+--
+ 1|10
+ 2| 2
+(2 rows)
+

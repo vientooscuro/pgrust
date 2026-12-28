@@ -1,0 +1,107 @@
+Parsed test spec with 1 sessions
+
+starting permutation: ok rows
+step ok: WITH o AS (INSERT INTO fo VALUES (1, 1) RETURNING id), i AS (INSERT INTO fi SELECT o.id, 1 FROM o, (VALUES (1), (2)) v(n) RETURNING oid) SELECT o.id, count(*) FROM o, i GROUP BY 1;
+id|count
+--+-----
+ 1|    2
+(1 row)
+
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    2|    2
+(1 row)
+
+
+starting permutation: both rows
+step both: WITH o AS (INSERT INTO fo VALUES (1, 7) RETURNING id), i AS (INSERT INTO fi SELECT o.id, 8 FROM o) SELECT id FROM o;
+ERROR:  insert or update on table "fo" violates foreign key constraint "fo_cust"
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: child rows
+step child: WITH o AS (INSERT INTO fo VALUES (1, 1) RETURNING id) INSERT INTO fi SELECT o.id, 8 FROM o;
+ERROR:  insert or update on table "fi" violates foreign key constraint "fi_cust"
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: inq rows
+step inq: WITH i AS (INSERT INTO fi SELECT 10, g FROM generate_series(1, 3) g RETURNING oid) UPDATE fo SET cust = 9 WHERE id IN (SELECT oid FROM i);
+ERROR:  insert or update on table "fi" violates foreign key constraint "fi_cust"
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: inq1 rows
+step inq1: WITH i AS (INSERT INTO fi SELECT 10, 1 FROM generate_series(1, 3) g RETURNING oid), u AS (UPDATE fo SET cust = 1 WHERE id IN (SELECT oid FROM i)) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    3
+(1 row)
+
+
+starting permutation: two rows
+step two: WITH a AS (INSERT INTO fo VALUES (2, 7)), b AS (INSERT INTO fi VALUES (10, 8)) SELECT 1;
+ERROR:  insert or update on table "fi" violates foreign key constraint "fi_cust"
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: twook rows
+step twook: WITH a AS (INSERT INTO fo VALUES (2, 1)), b AS (INSERT INTO fi VALUES (10, 1)) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    2|    1
+(1 row)
+
+
+starting permutation: three rows
+step three: WITH o AS (INSERT INTO fc VALUES (5) RETURNING id), a AS (INSERT INTO fo SELECT 3, o.id + 1 FROM o), b AS (INSERT INTO fi SELECT 10, o.id + 2 FROM o) SELECT id FROM o;
+ERROR:  insert or update on table "fi" violates foreign key constraint "fi_cust"
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: threeok rows
+step threeok: WITH o AS (INSERT INTO fo VALUES (4, 1) RETURNING id), a AS (INSERT INTO fi SELECT o.id, 1 FROM o), b AS (INSERT INTO fl SELECT o.id FROM o) SELECT id FROM o;
+id
+--
+ 4
+(1 row)
+
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    2|    1
+(1 row)
+

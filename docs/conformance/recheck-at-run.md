@@ -11,7 +11,8 @@ first, as PostgreSQL's does: there is no recheck.
   lowering meets too was not the recheck's, and the statement keeps it.
 - A write or row lock without a `LIMIT` or `ON CONFLICT` is planned again after a refusal (plancache `replannable`), and
   another plan may have a real recheck. The recheck moves only on the last plan asked about (exec `admit/last_resort.rs`,
-  which counts plancache's `RUNGS`).
+  which counts plancache's `RUNGS`), so a statement whose last plan the lowering does not take stays refused although its
+  first plan would be served so.
 - The server log names the reason of a program made so: `gravity lowerv4: refused .. ; served, its recheck refused at run
   time`.
 

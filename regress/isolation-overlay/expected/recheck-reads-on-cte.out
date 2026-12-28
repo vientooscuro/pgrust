@@ -169,9 +169,10 @@ id|   r|v
 starting permutation: b1 touch rec c1 see
 step b1: BEGIN;
 step touch: UPDATE ro_t SET r = r + 2 WHERE id IN (3, 5);
-step rec: WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c) UPDATE ro_t t SET v = (SELECT count(*) * 100000 + sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM (SELECT generate_series(1, 9) AS id OFFSET 0) s WHERE s.id = t.id RETURNING t.*;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking write that reads another pipeline's product (D652) (node 2))
+step rec: WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c) UPDATE ro_t t SET v = (SELECT count(*) * 100000 + sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM (SELECT generate_series(1, 9) AS id OFFSET 0) s WHERE s.id = t.id RETURNING t.*; <waiting ...>
 step c1: COMMIT;
+step rec: <... completed>
+ERROR:  gravity: refused (a recheck of a concurrently updated row in a statement whose plan has no recheck)
 step see: SELECT * FROM ro_t ORDER BY id;
 id|r|v
 --+-+-
@@ -190,9 +191,10 @@ id|r|v
 starting permutation: b1 touch lock c1 see
 step b1: BEGIN;
 step touch: UPDATE ro_t SET r = r + 2 WHERE id IN (3, 5);
-step lock: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) SELECT t.*, (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM ro_t t ORDER BY id FOR UPDATE;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a row lock whose recheck reruns first a producer PG's EvalPlanQual may not run, one that may raise or call a function (D2033) (node 0))
+step lock: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) SELECT t.*, (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM ro_t t ORDER BY id FOR UPDATE; <waiting ...>
 step c1: COMMIT;
+step lock: <... completed>
+ERROR:  gravity: refused (a recheck of a concurrently updated row in a statement whose plan has no recheck)
 step see: SELECT * FROM ro_t ORDER BY id;
 id|r|v
 --+-+-
@@ -211,9 +213,10 @@ id|r|v
 starting permutation: b1 far lock c1 see
 step b1: BEGIN;
 step far: UPDATE ro_t SET r = 9000 WHERE id = 3;
-step lock: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) SELECT t.*, (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM ro_t t ORDER BY id FOR UPDATE;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a row lock whose recheck reruns first a producer PG's EvalPlanQual may not run, one that may raise or call a function (D2033) (node 0))
+step lock: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) SELECT t.*, (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM ro_t t ORDER BY id FOR UPDATE; <waiting ...>
 step c1: COMMIT;
+step lock: <... completed>
+ERROR:  gravity: refused (a recheck of a concurrently updated row in a statement whose plan has no recheck)
 step see: SELECT * FROM ro_t ORDER BY id;
 id|   r|v
 --+----+-

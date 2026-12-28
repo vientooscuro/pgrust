@@ -1,0 +1,200 @@
+Parsed test spec with 2 sessions
+
+starting permutation: cte rows
+step cte: WITH n AS (SELECT id FROM cq q WHERE state = 'queued' AND (ukey IS NULL OR NOT EXISTS (SELECT 1 FROM cq r WHERE r.ukey = q.ukey AND r.state = 'running')) ORDER BY prio DESC LIMIT 2 FOR UPDATE) UPDATE cq SET state = 'mine' FROM n WHERE cq.id = n.id RETURNING cq.id, cq.prio;
+id|prio
+--+----
+ 1|   9
+ 2|   8
+(2 rows)
+
+step rows: SELECT * FROM cq ORDER BY id;
+id|state  |ukey|prio
+--+-------+----+----
+ 1|mine   |    |   9
+ 2|mine   |b   |   8
+ 3|queued |c   |   7
+ 4|queued |    |   6
+ 5|running|c   |   5
+(5 rows)
+
+
+starting permutation: b1 take cte c1 rows
+step b1: BEGIN;
+step take: UPDATE cq SET state = 'running' WHERE id = 1;
+step cte: WITH n AS (SELECT id FROM cq q WHERE state = 'queued' AND (ukey IS NULL OR NOT EXISTS (SELECT 1 FROM cq r WHERE r.ukey = q.ukey AND r.state = 'running')) ORDER BY prio DESC LIMIT 2 FOR UPDATE) UPDATE cq SET state = 'mine' FROM n WHERE cq.id = n.id RETURNING cq.id, cq.prio; <waiting ...>
+step c1: COMMIT;
+step cte: <... completed>
+id|prio
+--+----
+ 2|   8
+ 4|   6
+(2 rows)
+
+step rows: SELECT * FROM cq ORDER BY id;
+id|state  |ukey|prio
+--+-------+----+----
+ 1|running|    |   9
+ 2|mine   |b   |   8
+ 3|queued |c   |   7
+ 4|mine   |    |   6
+ 5|running|c   |   5
+(5 rows)
+
+
+starting permutation: b1 key cte c1 rows
+step b1: BEGIN;
+step key: UPDATE cq SET ukey = 'c' WHERE id = 2;
+step cte: WITH n AS (SELECT id FROM cq q WHERE state = 'queued' AND (ukey IS NULL OR NOT EXISTS (SELECT 1 FROM cq r WHERE r.ukey = q.ukey AND r.state = 'running')) ORDER BY prio DESC LIMIT 2 FOR UPDATE) UPDATE cq SET state = 'mine' FROM n WHERE cq.id = n.id RETURNING cq.id, cq.prio; <waiting ...>
+step c1: COMMIT;
+step cte: <... completed>
+id|prio
+--+----
+ 1|   9
+ 4|   6
+(2 rows)
+
+step rows: SELECT * FROM cq ORDER BY id;
+id|state  |ukey|prio
+--+-------+----+----
+ 1|mine   |    |   9
+ 2|queued |c   |   8
+ 3|queued |c   |   7
+ 4|mine   |    |   6
+ 5|running|c   |   5
+(5 rows)
+
+
+starting permutation: b1 prio cte c1 rows
+step b1: BEGIN;
+step prio: UPDATE cq SET prio = 0 WHERE id = 1;
+step cte: WITH n AS (SELECT id FROM cq q WHERE state = 'queued' AND (ukey IS NULL OR NOT EXISTS (SELECT 1 FROM cq r WHERE r.ukey = q.ukey AND r.state = 'running')) ORDER BY prio DESC LIMIT 2 FOR UPDATE) UPDATE cq SET state = 'mine' FROM n WHERE cq.id = n.id RETURNING cq.id, cq.prio; <waiting ...>
+step c1: COMMIT;
+step cte: <... completed>
+id|prio
+--+----
+ 1|   0
+ 2|   8
+(2 rows)
+
+step rows: SELECT * FROM cq ORDER BY id;
+id|state  |ukey|prio
+--+-------+----+----
+ 1|mine   |    |   0
+ 2|mine   |b   |   8
+ 3|queued |c   |   7
+ 4|queued |    |   6
+ 5|running|c   |   5
+(5 rows)
+
+
+starting permutation: b1 take skip c1 rows
+step b1: BEGIN;
+step take: UPDATE cq SET state = 'running' WHERE id = 1;
+step skip: WITH n AS (SELECT id FROM cq q WHERE state = 'queued' AND (ukey IS NULL OR NOT EXISTS (SELECT 1 FROM cq r WHERE r.ukey = q.ukey AND r.state = 'running')) ORDER BY prio DESC LIMIT 2 FOR UPDATE SKIP LOCKED) UPDATE cq SET state = 'mine' FROM n WHERE cq.id = n.id RETURNING cq.id, cq.prio;
+id|prio
+--+----
+ 2|   8
+ 4|   6
+(2 rows)
+
+step c1: COMMIT;
+step rows: SELECT * FROM cq ORDER BY id;
+id|state  |ukey|prio
+--+-------+----+----
+ 1|running|    |   9
+ 2|mine   |b   |   8
+ 3|queued |c   |   7
+ 4|mine   |    |   6
+ 5|running|c   |   5
+(5 rows)
+
+
+starting permutation: b1 take inq c1 rows
+step b1: BEGIN;
+step take: UPDATE cq SET state = 'running' WHERE id = 1;
+step inq: UPDATE cq SET state = 'mine' WHERE id IN (SELECT id FROM cq q WHERE state = 'queued' AND (ukey IS NULL OR NOT EXISTS (SELECT 1 FROM cq r WHERE r.ukey = q.ukey AND r.state = 'running')) ORDER BY prio DESC LIMIT 2 FOR UPDATE) RETURNING id, prio; <waiting ...>
+step c1: COMMIT;
+step inq: <... completed>
+id|prio
+--+----
+ 2|   8
+ 4|   6
+(2 rows)
+
+step rows: SELECT * FROM cq ORDER BY id;
+id|state  |ukey|prio
+--+-------+----+----
+ 1|running|    |   9
+ 2|mine   |b   |   8
+ 3|queued |c   |   7
+ 4|mine   |    |   6
+ 5|running|c   |   5
+(5 rows)
+
+
+starting permutation: b1 key inq c1 rows
+step b1: BEGIN;
+step key: UPDATE cq SET ukey = 'c' WHERE id = 2;
+step inq: UPDATE cq SET state = 'mine' WHERE id IN (SELECT id FROM cq q WHERE state = 'queued' AND (ukey IS NULL OR NOT EXISTS (SELECT 1 FROM cq r WHERE r.ukey = q.ukey AND r.state = 'running')) ORDER BY prio DESC LIMIT 2 FOR UPDATE) RETURNING id, prio; <waiting ...>
+step c1: COMMIT;
+step inq: <... completed>
+id|prio
+--+----
+ 1|   9
+ 4|   6
+(2 rows)
+
+step rows: SELECT * FROM cq ORDER BY id;
+id|state  |ukey|prio
+--+-------+----+----
+ 1|mine   |    |   9
+ 2|queued |c   |   8
+ 3|queued |c   |   7
+ 4|mine   |    |   6
+ 5|running|c   |   5
+(5 rows)
+
+
+starting permutation: b1 take one c1 rows
+step b1: BEGIN;
+step take: UPDATE cq SET state = 'running' WHERE id = 1;
+step one: UPDATE cq SET state = 'mine' WHERE id = (SELECT id FROM cq q WHERE state = 'queued' AND (ukey IS NULL OR NOT EXISTS (SELECT 1 FROM cq r WHERE r.ukey = q.ukey AND r.state = 'running')) ORDER BY prio DESC LIMIT 1 FOR UPDATE) RETURNING id, prio; <waiting ...>
+step c1: COMMIT;
+step one: <... completed>
+id|prio
+--+----
+ 2|   8
+(1 row)
+
+step rows: SELECT * FROM cq ORDER BY id;
+id|state  |ukey|prio
+--+-------+----+----
+ 1|running|    |   9
+ 2|mine   |b   |   8
+ 3|queued |c   |   7
+ 4|queued |    |   6
+ 5|running|c   |   5
+(5 rows)
+
+
+starting permutation: b1 take move c1 rows
+step b1: BEGIN;
+step take: UPDATE cq SET state = 'running' WHERE id = 1;
+step move: WITH d AS (DELETE FROM cq WHERE id IN (SELECT id FROM cq WHERE state = 'queued' ORDER BY id LIMIT 2 FOR UPDATE) RETURNING id, state) INSERT INTO cdone SELECT id, state FROM d RETURNING *; <waiting ...>
+step c1: COMMIT;
+step move: <... completed>
+id|state 
+--+------
+ 2|queued
+ 3|queued
+(2 rows)
+
+step rows: SELECT * FROM cq ORDER BY id;
+id|state  |ukey|prio
+--+-------+----+----
+ 1|running|    |   9
+ 4|queued |    |   6
+ 5|running|c   |   5
+(3 rows)
+

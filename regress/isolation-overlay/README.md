@@ -33,9 +33,8 @@ upstream.
   `UPDATE` summing the first four of 1, 2, 3 .. gives 7 for a row no other
   session touched. pgrust reads the CTE on first and gives 10. The steps
   `rec` and `lock` are refused (0A000).
-- `expected/write-recheck-at-run.out`, `expected/write-cte-partitioned.out`. A
-  recheck with no form here is refused (0A000) where it is met
-  (docs/conformance/recheck-at-run.md); the specs' headers give PostgreSQL
+- `expected/write-recheck-at-run.out`. A recheck with no form here is refused (0A000) where it is met
+  (docs/conformance/recheck-at-run.md); the spec's header gives PostgreSQL
   19's answers. Every permutation without a concurrent update is PostgreSQL's
   output.
 - `expected/write-cte-merge-pairs.out`. Two data-modifying CTEs writing one

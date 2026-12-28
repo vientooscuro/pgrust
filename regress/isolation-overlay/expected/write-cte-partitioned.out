@@ -1,0 +1,85 @@
+Parsed test spec with 2 sessions
+
+starting permutation: bitmap rows
+step bitmap: SET enable_seqscan = off; SET enable_indexscan = off; WITH d AS (DELETE FROM pt WHERE id < 12 RETURNING id, v) SELECT * FROM d ORDER BY id;
+id| v
+--+--
+ 1| 1
+ 2| 2
+11|11
+(3 rows)
+
+step rows: RESET ALL; SELECT * FROM pt ORDER BY id;
+id| v
+--+--
+12|12
+(1 row)
+
+
+starting permutation: sub rows
+step sub: WITH d AS (DELETE FROM pt WHERE v > 11 OR EXISTS (SELECT 1 FROM ps WHERE ps.id = pt.id) RETURNING id) SELECT count(*) FROM d;
+count
+-----
+    3
+(1 row)
+
+step rows: RESET ALL; SELECT * FROM pt ORDER BY id;
+id|v
+--+-
+ 2|2
+(1 row)
+
+
+starting permutation: merge rows
+step merge: SET enable_hashjoin = off; SET enable_nestloop = off; WITH d AS (DELETE FROM pt USING ps WHERE pt.id = ps.id RETURNING pt.id) SELECT count(*) FROM d;
+count
+-----
+    2
+(1 row)
+
+step rows: RESET ALL; SELECT * FROM pt ORDER BY id;
+id| v
+--+--
+ 2| 2
+12|12
+(2 rows)
+
+
+starting permutation: upd rows
+step upd: SET enable_seqscan = off; SET enable_indexscan = off; WITH d AS (UPDATE pt SET v = 0 WHERE id < 12 RETURNING id, v) SELECT * FROM d ORDER BY id;
+id|v
+--+-
+ 1|0
+ 2|0
+11|0
+(3 rows)
+
+step rows: RESET ALL; SELECT * FROM pt ORDER BY id;
+id| v
+--+--
+ 1| 0
+ 2| 0
+11| 0
+12|12
+(4 rows)
+
+
+starting permutation: b1 u1 bitmap c1 rows
+step b1: BEGIN;
+step u1: UPDATE pt SET v = v + 10 WHERE id = 1;
+step bitmap: SET enable_seqscan = off; SET enable_indexscan = off; WITH d AS (DELETE FROM pt WHERE id < 12 RETURNING id, v) SELECT * FROM d ORDER BY id; <waiting ...>
+step c1: COMMIT;
+step bitmap: <... completed>
+id| v
+--+--
+ 1|11
+ 2| 2
+11|11
+(3 rows)
+
+step rows: RESET ALL; SELECT * FROM pt ORDER BY id;
+id| v
+--+--
+12|12
+(1 row)
+

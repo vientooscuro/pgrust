@@ -1,0 +1,489 @@
+Parsed test spec with 1 sessions
+
+starting permutation: mread rows
+step mread: WITH a AS (MERGE INTO mm USING ms s ON mm.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v RETURNING mm.id), b AS (MERGE INTO mm USING (VALUES (2)) s(id) ON mm.id = s.id WHEN MATCHED THEN DELETE RETURNING mm.id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: two write plans whose targets both fire statement or AFTER ROW triggers, beside a writing CTE the statement reads or under a SELECT (PG queues a writing CTE's AFTER STATEMENT events when its ModifyTable ends: D2605) (node 7))
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: munread rows
+step munread: WITH a AS (MERGE INTO mm USING ms s ON mm.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v), b AS (MERGE INTO mm USING (VALUES (2)) s(id) ON mm.id = s.id WHEN MATCHED THEN DELETE) SELECT 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: two write plans whose targets both fire statement or AFTER ROW triggers, beside a writing CTE the statement reads or under a SELECT (PG queues a writing CTE's AFTER STATEMENT events when its ModifyTable ends: D2605) (node 7))
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: minsert rows
+step minsert: WITH a AS (MERGE INTO mm USING ms s ON mm.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v), b AS (INSERT INTO mm VALUES (7, 2, 7)) SELECT 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: two write plans whose targets both fire statement or AFTER ROW triggers, beside a writing CTE the statement reads or under a SELECT (PG queues a writing CTE's AFTER STATEMENT events when its ModifyTable ends: D2605) (node 7))
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: insertm rows
+step insertm: WITH a AS (INSERT INTO mm VALUES (7, 2, 7) RETURNING id), b AS (MERGE INTO mm USING ms s ON mm.id = s.id WHEN MATCHED THEN DELETE RETURNING mm.id) SELECT a.id, b.id FROM a, b;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: two write plans whose targets both fire statement or AFTER ROW triggers, beside a writing CTE the statement reads or under a SELECT (PG queues a writing CTE's AFTER STATEMENT events when its ModifyTable ends: D2605) (node 7))
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: iunread rows
+s1: NOTICE:  BEFORE STATEMENT INSERT <NULL>
+s1: NOTICE:  BEFORE ROW INSERT 8
+s1: NOTICE:  BEFORE ROW INSERT 7
+s1: NOTICE:  AFTER ROW INSERT 8
+s1: NOTICE:  AFTER ROW INSERT 7
+s1: NOTICE:  AFTER STATEMENT INSERT <NULL>
+step iunread: WITH a AS (INSERT INTO mm VALUES (7, 2, 7)), b AS (INSERT INTO mm VALUES (8, 2, 8)) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+ 7|2|7
+ 8|2|8
+(5 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: fk rows
+step fk: WITH a AS (MERGE INTO mm USING ms s ON mm.id = s.id WHEN MATCHED THEN UPDATE SET k = 8), b AS (INSERT INTO mm VALUES (7, 9, 7)) SELECT 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: two write plans whose targets both fire statement or AFTER ROW triggers, beside a writing CTE the statement reads or under a SELECT (PG queues a writing CTE's AFTER STATEMENT events when its ModifyTable ends: D2605) (node 7))
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: leaf rows
+step leaf: WITH a AS (MERGE INTO mg USING ms s ON mg.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v RETURNING mg.id), b AS (MERGE INTO mg0 USING (VALUES (2)) s(id) ON mg0.id = s.id WHEN MATCHED THEN DELETE RETURNING mg0.id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a MERGE in a data-modifying CTE (its EvalPlanQual re-evaluates the WHEN clauses: D655 Row C) (node 3))
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: main rows
+step main: WITH a AS (MERGE INTO mm USING (VALUES (2)) s(id) ON mm.id = s.id WHEN MATCHED THEN DELETE) MERGE INTO mm USING ms s ON mm.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking write that reads another pipeline's product (D652) (node 2))
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: rowmm rows
+s1: NOTICE:  BEFORE ROW DELETE 2
+s1: NOTICE:  BEFORE ROW UPDATE 1
+s1: NOTICE:  AFTER ROW DELETE 2
+s1: NOTICE:  AFTER ROW UPDATE 1
+step rowmm: WITH a AS (MERGE INTO mr USING ms s ON mr.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v), b AS (MERGE INTO mr USING (VALUES (2)) s(id) ON mr.id = s.id WHEN MATCHED THEN DELETE) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k| v
+--+-+--
+ 1|1|10
+ 3|1| 3
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: rowmi rows
+s1: NOTICE:  BEFORE ROW INSERT 7
+s1: NOTICE:  BEFORE ROW UPDATE 1
+s1: NOTICE:  AFTER ROW INSERT 7
+s1: NOTICE:  AFTER ROW UPDATE 1
+step rowmi: WITH a AS (MERGE INTO mr USING ms s ON mr.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v), b AS (INSERT INTO mr VALUES (7, 2, 7)) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k| v
+--+-+--
+ 1|1|10
+ 2|1| 2
+ 3|1| 3
+ 7|2| 7
+(4 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: rowfk rows
+s1: NOTICE:  BEFORE ROW INSERT 7
+s1: NOTICE:  BEFORE ROW UPDATE 1
+step rowfk: WITH a AS (MERGE INTO mr USING ms s ON mr.id = s.id WHEN MATCHED THEN UPDATE SET k = 8), b AS (INSERT INTO mr VALUES (7, 9, 7)) SELECT 1;
+ERROR:  insert or update on table "mr" violates foreign key constraint "mr_k"
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+
+starting permutation: pmm rows
+step pmm: WITH a AS (MERGE INTO mq USING (SELECT * FROM ms ORDER BY id LIMIT 9) s ON mq.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v RETURNING mq.id), b AS (MERGE INTO mq USING (VALUES (2)) s(id) ON mq.id = s.id WHEN MATCHED THEN DELETE RETURNING mq.id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+count|count
+-----+-----
+    1|    1
+(1 row)
+
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k| v
+--+-+--
+ 1|1|10
+ 3|1| 3
+(2 rows)
+
+
+starting permutation: pleaf rows
+step pleaf: WITH a AS (MERGE INTO mq USING (SELECT * FROM ms ORDER BY id LIMIT 9) s ON mq.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v RETURNING mq.id), b AS (MERGE INTO mq0 USING (VALUES (2)) s(id) ON mq0.id = s.id WHEN MATCHED THEN DELETE RETURNING mq0.id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+count|count
+-----+-----
+    1|    1
+(1 row)
+
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k| v
+--+-+--
+ 1|1|10
+ 3|1| 3
+(2 rows)
+
+
+starting permutation: pmi rows
+step pmi: WITH a AS (MERGE INTO mq USING (SELECT * FROM ms ORDER BY id LIMIT 9) s ON mq.id = s.id WHEN MATCHED THEN DELETE RETURNING mq.id), b AS (INSERT INTO mq VALUES (7, 2, 7) RETURNING id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+count|count
+-----+-----
+    1|    1
+(1 row)
+
+step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+(2 rows)
+
+id|k|v
+--+-+-
+ 1|1|1
+ 2|1|2
+ 3|1|3
+(3 rows)
+
+id|k|v
+--+-+-
+ 2|1|2
+ 3|1|3
+ 7|2|7
+(3 rows)
+

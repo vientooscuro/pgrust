@@ -1,6 +1,5 @@
 # Writes through a partitioned root in a data-modifying CTE, whose leaves' rows come out of bitmap scans, SubPlan filters or a
-# merge join: the statement is served; the recheck of a concurrently updated row there is refused (0A000), where PostgreSQL
-# 19 answers step bitmap with rows 1|11, 2|2 and 11|11.
+# merge join.
 
 setup
 {
