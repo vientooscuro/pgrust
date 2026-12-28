@@ -27,3 +27,9 @@ upstream.
   quals drop is dropped, as in PostgreSQL. Every other permutation is
   PostgreSQL's output. The spec's header names the refused steps and
   PostgreSQL's answers.
+- `expected/recheck-reads-on-cte.out`. A CTE read in part before a recheck.
+  PostgreSQL 19 pulls it on from the recheck's plan copy, which starts the
+  CTE's plan over, so the shared store holds its first rows twice: an
+  `UPDATE` summing the first four of 1, 2, 3 .. gives 7 for a row no other
+  session touched. pgrust reads the CTE on first and gives 10. The steps
+  `rec` and `lock` are refused (0A000).

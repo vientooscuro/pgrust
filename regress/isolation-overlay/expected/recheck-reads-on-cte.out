@@ -52,13 +52,13 @@ id|r|     v
 --+-+------
  1|1|100001
  2|2|200003
- 3|5|500009
- 4|4|400007
- 5|7|700016
- 6|6|600012
- 7|7|700016
- 8|8|800020
- 9|9|900025
+ 3|5|500015
+ 4|4|400010
+ 5|7|700028
+ 6|6|600021
+ 7|7|700028
+ 8|8|800036
+ 9|9|900045
 (9 rows)
 
 step see: SELECT * FROM ro_t ORDER BY id;
@@ -66,13 +66,13 @@ id|r|     v
 --+-+------
  1|1|100001
  2|2|200003
- 3|5|500009
- 4|4|400007
- 5|7|700016
- 6|6|600012
- 7|7|700016
- 8|8|800020
- 9|9|900025
+ 3|5|500015
+ 4|4|400010
+ 5|7|700028
+ 6|6|600021
+ 7|7|700028
+ 8|8|800036
+ 9|9|900045
 (9 rows)
 
 
@@ -86,13 +86,13 @@ id|   r|        v
 --+----+---------
  1|   1|   100001
  2|   2|   200003
- 3|9000|940477509
- 4|   4|   400007
- 5|   5|   500009
- 6|   6|   600012
- 7|   7|   700016
- 8|   8|   800021
- 9|   9|   900027
+ 3|9000|940504500
+ 4|   4|   400010
+ 5|   5|   500015
+ 6|   6|   600021
+ 7|   7|   700028
+ 8|   8|   800036
+ 9|   9|   900045
 (9 rows)
 
 step see: SELECT * FROM ro_t ORDER BY id;
@@ -100,13 +100,13 @@ id|   r|        v
 --+----+---------
  1|   1|   100001
  2|   2|   200003
- 3|9000|940477509
- 4|   4|   400007
- 5|   5|   500009
- 6|   6|   600012
- 7|   7|   700016
- 8|   8|   800021
- 9|   9|   900027
+ 3|9000|940504500
+ 4|   4|   400010
+ 5|   5|   500015
+ 6|   6|   600021
+ 7|   7|   700028
+ 8|   8|   800036
+ 9|   9|   900045
 (9 rows)
 
 
@@ -169,56 +169,30 @@ id|   r|v
 starting permutation: b1 touch rec c1 see
 step b1: BEGIN;
 step touch: UPDATE ro_t SET r = r + 2 WHERE id IN (3, 5);
-step rec: WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c) UPDATE ro_t t SET v = (SELECT count(*) * 100000 + sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM (SELECT generate_series(1, 9) AS id OFFSET 0) s WHERE s.id = t.id RETURNING t.*; <waiting ...>
+step rec: WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c) UPDATE ro_t t SET v = (SELECT count(*) * 100000 + sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM (SELECT generate_series(1, 9) AS id OFFSET 0) s WHERE s.id = t.id RETURNING t.*;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking write that reads another pipeline's product (D652) (node 2))
 step c1: COMMIT;
-step rec: <... completed>
-id|r|     v
---+-+------
- 1|1|100001
- 2|2|200003
- 3|5|500009
- 4|4|400007
- 5|7|700016
- 6|6|600012
- 7|7|700016
- 8|8|800020
- 9|9|900025
-(9 rows)
-
 step see: SELECT * FROM ro_t ORDER BY id;
-id|r|     v
---+-+------
- 1|1|100001
- 2|2|200003
- 3|5|500009
- 4|4|400007
- 5|7|700016
- 6|6|600012
- 7|7|700016
- 8|8|800020
- 9|9|900025
+id|r|v
+--+-+-
+ 1|1|0
+ 2|2|0
+ 3|5|0
+ 4|4|0
+ 5|7|0
+ 6|6|0
+ 7|7|0
+ 8|8|0
+ 9|9|0
 (9 rows)
 
 
 starting permutation: b1 touch lock c1 see
 step b1: BEGIN;
 step touch: UPDATE ro_t SET r = r + 2 WHERE id IN (3, 5);
-step lock: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) SELECT t.*, (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM ro_t t ORDER BY id FOR UPDATE; <waiting ...>
+step lock: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) SELECT t.*, (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM ro_t t ORDER BY id FOR UPDATE;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a row lock whose recheck reruns first a producer PG's EvalPlanQual may not run, one that may raise or call a function (D2033) (node 0))
 step c1: COMMIT;
-step lock: <... completed>
-id|r|v|sum
---+-+-+---
- 1|1|0|  1
- 2|2|0|  3
- 3|5|0| 15
- 4|4|0| 10
- 5|7|0| 28
- 6|6|0| 21
- 7|7|0| 28
- 8|8|0| 36
- 9|9|0| 45
-(9 rows)
-
 step see: SELECT * FROM ro_t ORDER BY id;
 id|r|v
 --+-+-
@@ -237,22 +211,9 @@ id|r|v
 starting permutation: b1 far lock c1 see
 step b1: BEGIN;
 step far: UPDATE ro_t SET r = 9000 WHERE id = 3;
-step lock: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) SELECT t.*, (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM ro_t t ORDER BY id FOR UPDATE; <waiting ...>
+step lock: WITH c AS MATERIALIZED (SELECT g AS n FROM generate_series(1, 10000) g) SELECT t.*, (SELECT sum(n) FROM (SELECT n FROM c LIMIT t.r) q) FROM ro_t t ORDER BY id FOR UPDATE;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a row lock whose recheck reruns first a producer PG's EvalPlanQual may not run, one that may raise or call a function (D2033) (node 0))
 step c1: COMMIT;
-step lock: <... completed>
-id|   r|v|     sum
---+----+-+--------
- 1|   1|0|       1
- 2|   2|0|       3
- 3|9000|0|40423581
- 4|   4|0|      10
- 5|   5|0|      15
- 6|   6|0|      21
- 7|   7|0|      28
- 8|   8|0|      36
- 9|   9|0|      45
-(9 rows)
-
 step see: SELECT * FROM ro_t ORDER BY id;
 id|   r|v
 --+----+-
