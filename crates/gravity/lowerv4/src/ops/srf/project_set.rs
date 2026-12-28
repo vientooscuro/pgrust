@@ -161,10 +161,12 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let mut ents: PgVec<'_, Ent> = PgVec::new_in(mcx);
     let ahead = early_entries(px, k, j);
     let mut early: PgVec<'_, Early> = PgVec::new_in(mcx);
+    // the last set function that acts (its calls may read the clock too): an entry before it was read before it ran
+    let acting = d.functions.iter().filter(|f| effects::of_call(gx.facts, f.funcid).acts).map(|f| f.resno).max().unwrap_or(0);
     for te in d.tlist.iter().filter_map(|n| n.as_target_entry()) {
         match d.functions.iter().position(|f| f.resno == te.resno) {
             Some(i) => ents.push_in(Ent::Set(i)),
-            None if plain(te.expr) || !ahead.contains(&te.resno) && reads_clock(te.expr) => {}
+            None if plain(te.expr) || !ahead.contains(&te.resno) && te.resno > acting && reads_clock(te.expr) => {}
             None => {
                 let ex = xm.compile_at(px, (k, j), te.expr, None, node);
                 // D2021: a lazy SubPlan that acts (subplan/per_row.rs `order`) is read here like a VOLATILE call
@@ -214,8 +216,8 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
 }
 
 /// An entry that only reads the clock (`clock_timestamp()`, `clock_timestamp() IS NOT NULL`): VOLATILE, but it raises
-/// nothing and leaves nothing behind, so neither its place among the functions' opens nor PG's one more evaluation in the
-/// ending call shows. The Project after this step reads it per output row.
+/// nothing and leaves nothing behind, so neither its place among the opens of functions that act on nothing nor PG's one
+/// more evaluation in the ending call shows. The Project after this step reads it per output row.
 fn reads_clock(e: Node<'_>) -> bool {
     const CLOCK_TIMESTAMP: u32 = 2649;
     gravity_decompose::expr::walk(e, &mut |n| match n.node_tag() {
