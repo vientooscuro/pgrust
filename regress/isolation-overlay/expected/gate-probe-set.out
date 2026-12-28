@@ -1,0 +1,63 @@
+Parsed test spec with 1 sessions
+
+starting permutation: ne num case tab notin from
+step ne: SELECT id, EXISTS (SELECT WHERE g <> ANY (SELECT id)) FROM gps_a a ORDER BY 1;
+id|exists
+--+------
+ 1|t     
+ 2|t     
+ 3|f     
+ 4|f     
+ 5|f     
+(5 rows)
+
+step num: SELECT id, EXISTS (SELECT WHERE n <> ANY (SELECT floor(n))) FROM gps_a a ORDER BY 1;
+id|exists
+--+------
+ 1|t     
+ 2|f     
+ 3|f     
+ 4|t     
+ 5|f     
+(5 rows)
+
+step case: SELECT id, EXISTS (SELECT WHERE CASE WHEN g = 5 THEN id END = ANY (SELECT id)) FROM gps_a a ORDER BY 1;
+id|exists
+--+------
+ 1|f     
+ 2|t     
+ 3|f     
+ 4|f     
+ 5|t     
+(5 rows)
+
+step tab: SELECT id, EXISTS (SELECT WHERE CASE WHEN g = 5 THEN id END = ANY (SELECT id FROM gps_s s WHERE s.id = a.id)) FROM gps_a a ORDER BY 1;
+id|exists
+--+------
+ 1|f     
+ 2|t     
+ 3|f     
+ 4|f     
+ 5|t     
+(5 rows)
+
+step notin: SELECT id, (SELECT a.g WHERE a.g NOT IN (SELECT s.g FROM gps_s s WHERE s.id > a.id OFFSET 0)) FROM gps_a a ORDER BY 1;
+id|g
+--+-
+ 1|9
+ 2|5
+ 3|3
+ 4| 
+ 5|5
+(5 rows)
+
+step from: SELECT id, (SELECT max(t.g) FROM gps_s t WHERE a.g NOT IN (SELECT s.g FROM gps_s s WHERE s.id > a.id OFFSET 0)) FROM gps_a a ORDER BY 1;
+id|max
+--+---
+ 1|  3
+ 2|  3
+ 3|  3
+ 4|   
+ 5|  3
+(5 rows)
+

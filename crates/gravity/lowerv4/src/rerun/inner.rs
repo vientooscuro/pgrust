@@ -69,6 +69,8 @@ pub(crate) struct Inner<'g> {
     /// before the gates read them (PG's ExecReScan re-arms them at the rescan, before the Result's first call), also when a
     /// gate fails and the set never runs; the set's run after a passing gate re-arms nothing.
     rearm: bool,
+    /// The set runs before the gates (`gates_probe`).
+    early: bool,
     /// nest.memo (M8-MEMO-CTE): the Memoize and its fill step's index in `steps`.
     memo: Option<(usize, crate::ops::memoize::lower::Memo<'g>)>,
     /// D1018 row A: a LIMIT among the steps, the word an outer stop's cursor waits in (nest/inner_limit.rs).
@@ -419,6 +421,7 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     let limit = (ip.ops.iter().any(stops) || crate::rerun::inner_probe::needs_end(gx, ik, ip, lazy)).then(|| px.frame_word(WordKey::Open { face: Face::Nest, k: ik, j: u64::MAX, i: 3 }) as i32 * 8);
     let at = (0..ip.ops.len()).filter(|&i| !matches!(ip.ops[i], Op::Gate(_))).collect_in(mcx);
     let rearm = crate::lifetime::nestloop::rearm_before_gates(gx, rerun.as_ref().map(|r| r.set), !gates.is_empty() || zero);
+    let early = rerun.as_ref().is_some_and(|r| gates_probe(gx, ik, r.set, node));
     let probe = ip.ops.iter().any(|op| matches!(op, Op::Join(JoinDesc::Probe { .. })));
     // A `nest_joins` inner (one heap scan under filters and projections) running a COPY-marked subquery
     // row's SubqueryScan takes the row's copy entry: a recheck's re-open is that one row (`copy_walk`); so does a
@@ -451,7 +454,41 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     }
     // (`merge` holds for any breaker source the owner's set runs, a streamed union's last feed too)
     let below = instr_plan(gx, k, ik, rerun.is_none() && !refill && !win && (union.is_some() || !merge), union.as_ref(), m.or(gates.last().map(|g| g.2)));
-    Inner { node, k: ik, source, steps, site, pos, expands, gates, at, shut, ex, words, resets, rerun, rearm, memo, limit, probe, copy, guard, held, below, ahead }
+    Inner { node, k: ik, source, steps, site, pos, expands, gates, at, shut, ex, words, resets, rerun, rearm, early, memo, limit, probe, copy, guard, held, below, ahead }
+}
+
+/// Whether a one-time gate of inner `ik` probes a hashed SubPlan's set that the inner's rerun set `set` fills: the re-open
+/// then runs the set before its gates (else a probe reads the last call's set, or none). PG runs no member under a false
+/// gate, so each one that run reaches is quiet; a LAZY set's fill is only re-armed there and builds at the gate's probe.
+fn gates_probe(gx: &crate::graph::Gx<'_, '_>, ik: usize, set: usize, node: i32) -> bool {
+    use gravity_decompose::ops::shared::subplan::SubForm;
+    let (ps, ip, members) = (gx.pipelines(), &gx.pipelines()[ik], &gx.graph.reruns[set].pipelines);
+    let gated = |id: i32| {
+        let mut met = false;
+        for g in ip.ops.iter().filter_map(|op| if let Op::Gate(g) = op { Some(*g) } else { None }) {
+            gravity_decompose::expr::walk(g, &mut |x| {
+                met |= x.as_sub_plan().is_some_and(|s| s.plan_id == id);
+                !met
+            });
+        }
+        met
+    };
+    let (mut any, mut lazy) = (false, PgVec::new_in(gx.mcx));
+    for op in ip.ops.iter() {
+        let Op::SubPlan(d) = op else { continue };
+        let SubForm::Hashed { slot } = d.form else { continue };
+        if gated(d.plan_id) && gx.life_of(ik, slot).is_some_and(|l| members.contains(&l.0)) {
+            any = true;
+            if crate::ops::subplan::hashed::lazy_build(d) {
+                lazy.extend_in(crate::ops::hashjoin::build_class::feed(gx, ik, core::iter::once(slot)));
+            }
+        }
+    }
+    let waits = |m: usize| lazy.contains(&m) && !members.iter().any(|&c| !lazy.contains(&(c as usize)) && ps[c as usize].desc.consumes.iter().any(|&s| gx.life_of(c as usize, s).is_some_and(|l| l.0 as usize == m)));
+    if any && members.iter().any(|&m| !waits(m as usize) && !crate::effects::visible::merge::quiet(gx, m as usize, usize::MAX)) {
+        shape(node, "a one-time gate that probes a set its own subquery fills, beside work that may raise or act");
+    }
+    any
 }
 
 /// EXPLAIN ANALYZE (frame/instr.rs `plan_inner`): an inner whose rows its own steps hand on (`simple`: a scan or siteless
@@ -784,6 +821,10 @@ impl<'g> Inner<'g> {
         if self.rearm {
             self.rerun.iter().for_each(|r| r.rearm(b, env));
         }
+        // a gate probes a set this run fills (`gates_probe`): the run comes first
+        if self.early {
+            self.rerun.iter().for_each(|r| r.run(b, env));
+        }
         let mut hi = usize::MAX;
         for &(n, q, gi) in self.gates.iter() {
             // D2228: the steps above this gate (and below the last) make their reads first, top-down; a zero count shuts
@@ -811,7 +852,7 @@ impl<'g> Inner<'g> {
             }
         }
         crate::frame::instr::count_loops(b, env.ctx, &|n| self.below.contains(&n), env.mcx);
-        self.rerun.iter().for_each(|r| r.run(b, env));
+        self.rerun.iter().filter(|_| !self.early).for_each(|r| r.run(b, env));
         let r = self.source.open(b, env);
         b.br(l_open, &[r]);
         b.switch_to(l_shut);

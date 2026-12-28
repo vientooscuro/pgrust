@@ -521,3 +521,4 @@ test: srf-merge-tail
 test: gsets-one-arm
 test: gate-outer-row
 test: json-table-collation
+test: gate-probe-set
