@@ -17,7 +17,7 @@ pub struct RunMerge {
     pub buf: u32,
     pub heap_len: u32,
     pub emitted: u64,
-    /// [key words low byte, own protocol, var, var offset (2, LE), key words high byte, 0]
+    /// [key words low byte, own protocol, var, var offset (its two low bytes, LE), key words high byte, var offset's third byte]
     pub(crate) _pad: [u8; 7],
     pub kind: u8,
     /// D1061: the region's bytes the emit laid the merge over, for the next reader of the same run (its header is gone).
@@ -179,6 +179,19 @@ mod pass_tests {
     }
 }
 
+/// `RunMerge::_pad`: `nkey` key words, the caller-owned protocol, a variable record's length word's offset; `None` for an
+/// offset past the header's three bytes (no run row is 16 MB wide).
+pub(crate) fn pad_of(nkey: u16, own_protocol: bool, var: Option<u32>) -> Option<[u8; 7]> {
+    let [a, b, c, past] = var.unwrap_or(0).to_le_bytes();
+    (past == 0).then_some([nkey as u8, (nkey != 0 || own_protocol) as u8, var.is_some() as u8, a, b, (nkey >> 8) as u8, c])
+}
+
+/// The offset `pad_of` packed; `None` for fixed records.
+#[inline(always)]
+pub(crate) fn pad_var(p: &[u8; 7]) -> Option<usize> {
+    (p[2] != 0).then(|| u32::from_le_bytes([p[3], p[4], p[6], 0]) as usize)
+}
+
 #[cfg(test)]
 mod key_words_tests {
     use super::*;
@@ -190,5 +203,15 @@ mod key_words_tests {
             let m = RunMerge { nruns: 1, rec: 8, buf: 8, heap_len: 0, emitted: 0, _pad: [nkey as u8, 1, 0, 0, 0, (nkey >> 8) as u8, 0], kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, _pad2: [0; 2], big_stash: 0, big_cap: 0, big_last: 0, big_seen: 0, _pad3: [0; 2], reader: 0 };
             assert_eq!(key_words(&m), nkey as usize);
         }
+    }
+
+    /// A run row of 900 `name` columns holds its length word past 64 kB.
+    #[test]
+    fn a_length_words_offset_past_two_bytes_round_trips() {
+        for off in [0u32, 24, 0xffff, 0x1_0000, 65_808, 0xff_ffff] {
+            assert_eq!(pad_var(&pad_of(282, true, Some(off)).unwrap()), Some(off as usize));
+        }
+        assert_eq!(pad_var(&pad_of(2, true, None).unwrap()), None);
+        assert_eq!(pad_of(0, true, Some(1 << 24)), None);
     }
 }

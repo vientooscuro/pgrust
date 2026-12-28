@@ -57,12 +57,12 @@ pub unsafe fn open_by(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nk
 }
 /// `open_by` over variable-length records (M4 sort rows carrying their by-reference bytes): `rec` is the fixed head every record has, the record's total length (8-rounded) is the `u32` at `rec_off` inside it; a record longer than a run's buffer grows that run's buffer past the region (D1327 `grow`).
 /// # Safety — as `open`.
-pub unsafe fn open_var_by(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, rec_off: u16, cmp: Cmp<'_>) -> Result<bool, i64> {
+pub unsafe fn open_var_by(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, rec_off: u32, cmp: Cmp<'_>) -> Result<bool, i64> {
     open_impl(ctx, own, usable, rec, 0, true, 0, Some(rec_off), cmp)
 }
 /// `open_var_by` over run stream `stream` (`slot + 1`; 0 the pipeline's own), D457's consumed sort.
 /// # Safety — as `open`.
-pub unsafe fn open_var_in(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, rec_off: u16, stream: u64, cmp: Cmp<'_>) -> Result<bool, i64> {
+pub unsafe fn open_var_in(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, rec_off: u32, stream: u64, cmp: Cmp<'_>) -> Result<bool, i64> {
     open_impl(ctx, own, usable, rec, 0, true, stream, Some(rec_off), cmp)
 }
 /// The record at `row`'s length: the `rec_off` word for variable records, `rec` else.
@@ -74,9 +74,9 @@ unsafe fn rec_len(m: &RunMerge, row: *const u8) -> usize {
     }
 }
 fn var_off(m: &RunMerge) -> Option<usize> {
-    (m._pad[2] != 0).then(|| u16::from_le_bytes([m._pad[3], m._pad[4]]) as usize)
+    super::super::runmerge::pad_var(&m._pad)
 }
-unsafe fn open_impl(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16, own_protocol: bool, stream: u64, var: Option<u16>, cmp: Cmp<'_>) -> Result<bool, i64> {
+unsafe fn open_impl(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16, own_protocol: bool, stream: u64, var: Option<u32>, cmp: Cmp<'_>) -> Result<bool, i64> {
     let nruns = spill(ctx, SPILL_RUNS, stream as i64);
     if nruns < 0 {
         return Err(ERROR);
@@ -100,7 +100,7 @@ unsafe fn open_impl(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey
 /// run's slice, `SPILL_RUN_SLICE`) in one merge: no pass (the caller sized `usable` for every run's least buffer, else
 /// `UNSUPPORTED_SCRATCH`); `Ok(false)` without runs.
 /// # Safety — as `open`, over `own`.
-pub unsafe fn open_slices(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16, var: Option<u16>, nruns: usize, open: &dyn Fn(usize) -> i64, cmp: Cmp<'_>) -> Result<bool, i64> {
+pub unsafe fn open_slices(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16, var: Option<u32>, nruns: usize, open: &dyn Fn(usize) -> i64, cmp: Cmp<'_>) -> Result<bool, i64> {
     if nruns == 0 {
         return Ok(false);
     }
@@ -117,7 +117,7 @@ pub unsafe fn open_slices(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize
 /// 4x PG's sort spilled 5.4x PG's temp bytes. Returns the final runs as two token ranges: the last pass's merged runs
 /// (contiguous: a pass writes its runs in order into its own file) and the untouched runs after them (`lay`'s ranges).
 #[cold]
-unsafe fn merge_passes(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, stream: u64, var: Option<u16>, cmp: Cmp<'_>, nruns: usize) -> Result<[(u32, usize); 2], i64> {
+unsafe fn merge_passes(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, stream: u64, var: Option<u32>, cmp: Cmp<'_>, nruns: usize) -> Result<[(u32, usize); 2], i64> {
     let min = min_buf(rec, var.is_some());
     let (fan, last) = (fan_in(usable, min, min, nruns), fan_in(usable, min, 0, nruns));
     let (mut base, mut n, mut pass) = (0u32, nruns, 0u64);
@@ -151,7 +151,7 @@ unsafe fn merge_passes(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, s
 /// left: its token (`SPILL_RUN_OPEN`'s), `None` without runs. A lone put run is read as put (token 0: no pass).
 /// # Safety — as `open`.
 #[cold]
-pub(crate) unsafe fn merge_to_one(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, stream: u64, var: Option<u16>, cmp: Cmp<'_>) -> Result<Option<u32>, i64> {
+pub(crate) unsafe fn merge_to_one(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, stream: u64, var: Option<u32>, cmp: Cmp<'_>) -> Result<Option<u32>, i64> {
     let nruns = spill(ctx, SPILL_RUNS, stream as i64);
     if nruns < 0 {
         return Err(ERROR);
@@ -184,7 +184,7 @@ pub(crate) unsafe fn merge_to_one(ctx: *mut Ctx, own: *mut u8, usable: usize, re
 }
 /// Lay the merge of `nruns` runs, run `r`'s reader `open(r)` (D2572: `merge_passes`' final runs, the first token range's
 /// then the second's; D3190: a co-split claim's slices), over `own`'s `usable` bytes and fill the buffers.
-unsafe fn lay(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16, own_protocol: bool, var: Option<u16>, cmp: Cmp<'_>, nruns: usize, open: &dyn Fn(usize) -> i64) -> Result<bool, i64> {
+unsafe fn lay(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16, own_protocol: bool, var: Option<u32>, cmp: Cmp<'_>, nruns: usize, open: &dyn Fn(usize) -> i64) -> Result<bool, i64> {
     if var.is_some() {
         // D1327: the region's big buffers of the merge laid before (a pass's, a rescan's) free for this one
         let w = [own as u64, 0u64];
@@ -192,14 +192,14 @@ unsafe fn lay(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16,
             return Err(ERROR);
         }
     }
+    let Some(pad) = super::super::runmerge::pad_of(nkey, own_protocol, var) else { return Err(unsupported(UNSUPPORTED_SCRATCH)) };
     let hdr = core::mem::size_of::<RunMerge>();
     let fixed = fixed_bytes(nruns);
     let unit = if var.is_some() { 8 } else { rec };
     let buf = (usable.saturating_sub(fixed) / nruns) / unit * unit;
     core::ptr::write_bytes(own, 0, fixed);
     let m = &mut *(own as *mut RunMerge);
-    let vo = var.unwrap_or(0).to_le_bytes();
-    *m = RunMerge { nruns: nruns as u32, rec: rec as u32, buf: buf as u32, heap_len: 0, emitted: 0, _pad: [nkey as u8, (nkey != 0 || own_protocol) as u8, var.is_some() as u8, vo[0], vo[1], (nkey >> 8) as u8, 0], kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, _pad2: [0; 2], big_stash: 0, big_cap: 0, big_last: 0, big_seen: 0, _pad3: [0; 2], reader: 0 };
+    *m = RunMerge { nruns: nruns as u32, rec: rec as u32, buf: buf as u32, heap_len: 0, emitted: 0, _pad: pad, kind: RUNMERGE_KIND, region: 0, active: 0, tag: 0, _pad2: [0; 2], big_stash: 0, big_cap: 0, big_last: 0, big_seen: 0, _pad3: [0; 2], reader: 0 };
     let curs = own.add(hdr) as *mut RunCur;
     let tree = own.add(hdr + nruns * core::mem::size_of::<RunCur>()) as *mut u32;
     for r in 0..nruns {
@@ -221,7 +221,7 @@ unsafe fn lay(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, nkey: u16,
 /// the high 32 bits), laid over `own`'s `usable` bytes (the runs' buffers and an output buffer of the same width); returns
 /// the merged run's token.
 #[cold]
-unsafe fn merge_pass(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, at_pass: u64, var: Option<u16>, cmp: Cmp<'_>, base: u32, k: usize) -> Result<u32, i64> {
+unsafe fn merge_pass(ctx: *mut Ctx, own: *mut u8, usable: usize, rec: usize, at_pass: u64, var: Option<u32>, cmp: Cmp<'_>, base: u32, k: usize) -> Result<u32, i64> {
     let stream = at_pass & 0xffff_ffff; // the pass and `MERGE_FRESH` ride the high bits
     let idx = spill(ctx, SPILL_MERGE_BEGIN, at_pass as i64);
     if idx < 0 {

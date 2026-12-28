@@ -44,3 +44,9 @@ fn a_filled_cte_lives_through_the_probes_of_the_sets_over_it() {
 fn an_or_of_191_text_comparisons_lowers() {
     lowered("or-text-191.plan");
 }
+
+/// A sort by a text column of a row of hundreds of columns.
+#[test]
+fn a_text_sort_key_of_a_wide_row_lowers() {
+    lowered("wide-text-sort.plan");
+}

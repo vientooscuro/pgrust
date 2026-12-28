@@ -103,7 +103,7 @@ pub(crate) unsafe fn lay(ctx: *mut Ctx, own: *mut u8, full: *const u32, stream: 
         Some(v) => {
             let rc = RowCmp::of(full);
             CMP_ERR.with(|c| c.set(false));
-            let m = merge_to_one(ctx, own, usable, rec, stream, Some(v.rec_off as u16), &|a, b| rc.cmp(a, b));
+            let m = merge_to_one(ctx, own, usable, rec, stream, Some(v.rec_off as u32), &|a, b| rc.cmp(a, b));
             if CMP_ERR.with(|c| c.get()) {
                 spill(ctx, SPILL_RUN_BASE, 0);
                 return crate::host_abi::cmp_failed("a sort merge compare failed") as *const u8;

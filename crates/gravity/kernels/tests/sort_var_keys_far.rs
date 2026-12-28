@@ -4,7 +4,7 @@
 //! a key's prefix word compared equal (stats_import#137-140: 30 keys, texts and arrays past 16). A table with no var
 //! section still orders keys past 16 by their pairs.
 use core::cmp::Ordering;
-use gravity_kernels::host_abi::{RowCmp, SortSpec, KFLAG_BPCHAR, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, ROWCMP_KEYS, VAR_TBL, VAR_WIDTH};
+use gravity_kernels::host_abi::{RowCmp, SortSpec, KFLAG_BPCHAR, KFLAG_FAR, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, KFLAG_WIDE, ROWCMP_KEYS, VAR_TBL, VAR_WIDTH};
 
 const NKEY: usize = 20;
 /// Keys 17, 18 and 19 have var tails in these slots after the `NKEY` pairs.
@@ -115,4 +115,27 @@ fn a_table_with_no_var_section_orders_keys_past_sixteen_by_their_pairs() {
     assert_eq!(c(&a, &b), Ordering::Less, "key 18's word");
     assert_eq!(c(&b, &a), Ordering::Greater);
     assert_eq!(c(&a, &row(1)), Ordering::Equal);
+}
+
+/// A row of hundreds of columns: key 0's slot lies past the 255 words a `SortSpec` entry reaches, its offset's high byte in
+/// `KFLAG_FAR` under `KFLAG_WIDE`, and key 0 orders by its tail as in any other row.
+#[test]
+fn a_wide_rows_first_key_reads_its_far_slot() {
+    const AT: usize = 8 * 300;
+    let row = |v: &[u8]| {
+        let mut r = vec![0u64; 400];
+        (r[0], r[1]) = (1, 7);
+        r[300] = (v.len() + 4) as u64 | 80u64 << 32;
+        let copy: Vec<u8> = ((v.len() as u32 + 4) << 2).to_ne_bytes().iter().chain(v).copied().chain([0; 8]).collect();
+        copy.chunks_exact(8).enumerate().for_each(|(i, w)| r[310 + i] = u64::from_ne_bytes(w.try_into().unwrap()));
+        r
+    };
+    let (a, b) = (row(b"strawberry fool"), row(b"strawberry jam"));
+    for (desc, want) in [(false, Ordering::Less), (true, Ordering::Greater)] {
+        let near = SortSpec::pack(&[(Some(((AT % 2048) as u32, VAR_WIDTH)), desc)]).unwrap().0 as u32;
+        let t = [8 * 400, 2, 290 | VAR_TBL, 0, near, 0, 1, 0, 1, AT as u32, 0, near << KFLAG_SPEC_SHIFT | KFLAG_WIDE | 1 << KFLAG_FAR.trailing_zeros()];
+        let c = |x: &[u64], y: &[u64]| unsafe { RowCmp::of(t.as_ptr()).cmp(x.as_ptr() as *const u8, y.as_ptr() as *const u8) };
+        assert_eq!(c(&a, &b), want, "desc {desc}");
+        assert_eq!(c(&a, &a), Ordering::Equal);
+    }
 }

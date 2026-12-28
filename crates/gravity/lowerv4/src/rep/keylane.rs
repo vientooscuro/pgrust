@@ -42,6 +42,8 @@ pub(crate) struct Key {
     pub nulls_first: bool,
     pub coll: KeyColl,
     pub tail: u16,
+    /// The high byte of the tail's word offset, past the reach of `tail`'s own byte (`KFLAG_WIDE`).
+    pub far: u8,
     pub bpchar: bool,
     pub proc: u32,
     /// A comparator-ordered key of its type's default btree family (not D1346's `own_family`): a numeric one's prefix word
@@ -89,10 +91,11 @@ pub(crate) fn keys(node: i32, sk: &[SortKey], tlist: Option<&NodeList<'_>>, tail
     let mut spec = 0u64;
     for (i, sk) in sk.iter().enumerate() {
         let Some(col) = key_col(sk, tlist, tails.len()) else { shape("a sort key that is not a column of the sorted row") };
-        let mut tail = 0;
+        let (mut tail, mut far) = (0, 0);
         if let Some((off, width)) = tails[col as usize] {
-            if off / 8 > 255 { shape(if width == VAR_WIDTH { "a text sort key past the run row's slot reach" } else { "a name sort key past the run row's image reach" }) }
-            tail = (off / 8) as u16 | width << 8 | (sk.desc as u16) << 15;
+            if off / 8 > u16::MAX as u32 { shape(if width == VAR_WIDTH { "a text sort key past the run row's slot reach" } else { "a name sort key past the run row's image reach" }) }
+            far = (off / 8 >> 8) as u8;
+            tail = (off / 8 & 0xff) as u16 | width << 8 | (sk.desc as u16) << 15;
             if i < 4 {
                 spec |= (tail as u64) << (16 * i);
             }
@@ -103,7 +106,7 @@ pub(crate) fn keys(node: i32, sk: &[SortKey], tlist: Option<&NodeList<'_>>, tail
         if sk.compare_fn() && proc == 0 {
             shape("a sort key of a non-default btree family off its comparator (D1346)");
         }
-        keys.push(Key { col, desc: sk.desc, nulls_first: sk.nulls_first, coll: sk.coll, tail, bpchar: sk.is_bpchar(), proc, dflt: proc != 0 && !sk.own_family, eq_tie: proc != 0 && sk.eq_tie, user: proc != 0 && user, total: proc != 0 && !user && total }); // alloc: Program
+        keys.push(Key { col, desc: sk.desc, nulls_first: sk.nulls_first, coll: sk.coll, tail, far, bpchar: sk.is_bpchar(), proc, dflt: proc != 0 && !sk.own_family, eq_tie: proc != 0 && sk.eq_tie, user: proc != 0 && user, total: proc != 0 && !user && total }); // alloc: Program
     }
     (keys, spec)
 }
@@ -427,7 +430,7 @@ mod tests {
             let row = RowVals { row: Row { cells: mcx::pg_vec![in rig.mcx(); cell] }, vals: mcx::pg_vec![in rig.mcx(); (v, Some(null))], cols: mcx::pg_vec![in rig.mcx(); Some(0)], carry: Carry::new(zero, rig.mcx()), next: one, at: zero };
             let out = {
                 let mut cx = Lx::new(&mut b, 9, rig.mcx());
-                pairs(&mut cx, 9, &row, &[Key { col: 0, desc, nulls_first, coll: C, tail: 0, bpchar: false, proc: 0, dflt: false, eq_tie: false, user: false, total: false }], &[tf], rig.mcx())
+                pairs(&mut cx, 9, &row, &[Key { col: 0, desc, nulls_first, coll: C, tail: 0, far: 0, bpchar: false, proc: 0, dflt: false, eq_tie: false, user: false, total: false }], &[tf], rig.mcx())
             };
             b.ret(&out[0]);
             let prog = pb.finish();
@@ -507,7 +510,7 @@ mod tests {
             let cell = Cell { rep: Rep::Code { dict: gravity_program::DictRef::lane(0) }, typid: 25, num: NumTypmod::NONE, life: CellLife { until: Until::Row, home: CellHome::RowCx }, at: At::Value(0), null: Nullable::Never };
             let row = RowVals { row: Row { cells: mcx::pg_vec![in rig.mcx(); cell] }, vals: mcx::pg_vec![in rig.mcx(); (v, None)], cols: mcx::pg_vec![in rig.mcx(); Some(0)], carry: Carry::new(zero, rig.mcx()), next: zero, at: zero };
             let mut cx = Lx::new(&mut b, 9, rig.mcx());
-            pairs(&mut cx, 9, &row, &[Key { col: 0, desc: false, nulls_first: false, coll: C, tail: 0, bpchar: false, proc: 0, dflt: false, eq_tie: false, user: false, total: false }], &[tf], rig.mcx());
+            pairs(&mut cx, 9, &row, &[Key { col: 0, desc: false, nulls_first: false, coll: C, tail: 0, far: 0, bpchar: false, proc: 0, dflt: false, eq_tie: false, user: false, total: false }], &[tf], rig.mcx());
         });
         let e = r.expect_err("a code key refuses");
         assert!(format!("{e:?}").contains("RepVarlenaOrder"), "{e:?}");
@@ -558,6 +561,9 @@ mod tests {
         let near = &run(0, 1)[..17];
         let (ks, _) = crate::catch(9, || keys(9, near, None, &tails3, &|_, c| user(c))).expect("no tail past sixteen: trunk's form");
         assert_eq!((ks[0].proc, ks.len()), (7, 17), "the user-reach key keeps its comparator where trunk served it");
+        // a slot past a `SortSpec` entry's 255 words: the offset's high byte beside the entry
+        let (ks, _) = keys(9, &[sk(2, true)], None, &[None, Some((8 * 0x1fe, VAR_WIDTH))], &|_, _| (0, false, false));
+        assert_eq!((ks[0].tail, ks[0].far), (0xfe | VAR_WIDTH << 8 | 1 << 15, 1), "a slot 510 words into the row");
     }
 
     /// R2 13b: a key sorted by bpchar's operator over a text / varchar column takes bpchar's facts (its prefix and tail trim);
@@ -566,7 +572,7 @@ mod tests {
     fn a_bpchar_key_over_text_trims() {
         use gravity_abi::breaker::KeyKind;
         use gravity_decompose::ops::shared::sort::KeyImage;
-        let key = |bpchar: bool| Key { col: 0, desc: false, nulls_first: false, coll: C, tail: 0, bpchar, proc: 0, dflt: false, eq_tie: false, user: false, total: false };
+        let key = |bpchar: bool| Key { col: 0, desc: false, nulls_first: false, coll: C, tail: 0, far: 0, bpchar, proc: 0, dflt: false, eq_tie: false, user: false, total: false };
         let trims = |t: u32, bpchar: bool| key_tf(row_of(t).unwrap(), &key(bpchar)).image.is_bpchar();
         assert!(trims(25, true) && trims(1043, true) && trims(1042, true) && trims(1042, false), "bpchar's order trims");
         assert!(!trims(25, false) && !trims(1043, false) && !trims(19, true) && !trims(17, true), "any other key compares every byte");

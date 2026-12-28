@@ -10,7 +10,7 @@ use gravity_abi::status::CANCELLED;
 use crate::table::emit::{Road, Work};
 
 use super::super::polled::{sort_by, Poll, Stopped, SORT_RUN};
-use super::super::rowsort::{order_failed, polled_scratch, sort_by_order_polled, var_alloc, var_cmp_as, want_begin, Order, RAISED, SortSpec, VarShape, BIG, CMP_ERR, KFLAG_BPCHAR, KFLAG_EQTIE, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, KFLAG_TOTAL, KFLAG_USER, KFLAG_WORDEXACT, ROWCMP_KEYS, SEALED, SMALL_SORT_ROWS, SMALL_SORT_ROW_BYTES, SORTRUN_BIG, SORT_MODE_MEM, SORT_MODE_MERGE, SORT_TBL_HDR, SPOOL_EMPTY, SPOOL_SPILLED_WHAT, STASH, VAR_TBL, VAR_WIDTH, WANT, WANT_GEN, WORD_WIDTH};
+use super::super::rowsort::{order_failed, polled_scratch, sort_by_order_polled, var_alloc, var_cmp_as, want_begin, Order, RAISED, SortSpec, VarShape, BIG, CMP_ERR, KFLAG_BPCHAR, KFLAG_EQTIE, KFLAG_FAR, KFLAG_WIDE, KFLAG_HOSTED, KFLAG_SPEC_SHIFT, KFLAG_TOTAL, KFLAG_USER, KFLAG_WORDEXACT, ROWCMP_KEYS, SEALED, SMALL_SORT_ROWS, SMALL_SORT_ROW_BYTES, SORTRUN_BIG, SORT_MODE_MEM, SORT_MODE_MERGE, SORT_TBL_HDR, SPOOL_EMPTY, SPOOL_SPILLED_WHAT, STASH, VAR_TBL, VAR_WIDTH, WANT, WANT_GEN, WORD_WIDTH};
 
 /// The run row comparator of a table: the key words, then a fixed image's bytes or a variable image's tail (the equal-short-key shortcut, the bytes under a bytes-ordered collation, `varstr_cmp` through the collation once per tie).
 #[derive(Clone, Copy)]
@@ -30,12 +30,15 @@ pub struct RowCmp {
     wexact: u16,
     /// The hosted keys whose comparator is user code (`KFLAG_USER`), and whether any key holds one (past `ROWCMP_KEYS` too).
     user: u16,
+    /// The keys compared from the fields above; those past them read the table (`cmp_far`): keys past `ROWCMP_KEYS`, or every
+    /// key of a row so wide that a tail lies past a `SortSpec` entry's reach (`KFLAG_WIDE`).
+    near: u8,
     exact: bool,
     /// TOTAL-ORDER: whether a hosted key (past `ROWCMP_KEYS` too) lacks `KFLAG_TOTAL`, its comparator one that may reach
     /// user code: the sorts order by PostgreSQL's qsort (`Order::Lenient`).
     lenient: bool,
     procs: usize,
-    /// W8-SETOP-WIDEKEYS: the var section's `(coll, kflags)` words (`VarShape::keys`) when a key is past `ROWCMP_KEYS`
+    /// W8-SETOP-WIDEKEYS: the var section's `(coll, kflags)` words (`VarShape::keys`) when a key is past `near`
     /// (`cmp_far` reads theirs there, as `procs` points into the table); 0 otherwise.
     far: usize,
 }
@@ -730,7 +733,8 @@ pub unsafe fn sort_span(ctx: *mut Ctx, rc: Option<&RowCmp>, idx: &mut [u32], scr
 
 impl RowCmp {
     pub(crate) const fn fixed(nkey: usize, spec: SortSpec) -> RowCmp {
-        RowCmp { nkey, spec, coll: [0; ROWCMP_KEYS], bpchar: 0, ext: [0; ROWCMP_KEYS - 4], hosted: 0, eqtie: 0, wexact: 0, user: 0, exact: false, lenient: false, procs: 0, far: 0 }
+        let near = if nkey < ROWCMP_KEYS { nkey } else { ROWCMP_KEYS } as u8;
+        RowCmp { nkey, spec, near, coll: [0; ROWCMP_KEYS], bpchar: 0, ext: [0; ROWCMP_KEYS - 4], hosted: 0, eqtie: 0, wexact: 0, user: 0, exact: false, lenient: false, procs: 0, far: 0 }
     }
 
     /// # Safety
@@ -757,7 +761,10 @@ impl RowCmp {
                     c.procs = p as usize;
                 }
             }
-            if c.nkey > ROWCMP_KEYS {
+            if c.nkey != 0 && *v.keys.add(1) & KFLAG_WIDE != 0 {
+                c.near = 0;
+            }
+            if c.nkey > c.near as usize {
                 c.far = v.keys as usize;
             }
             c.exact = (0..c.nkey).any(|k| *v.keys.add(2 * k + 1) & KFLAG_USER != 0);
@@ -810,7 +817,7 @@ impl RowCmp {
     /// # Safety
     /// Both tables are live (a hosted key's support function is read from its table).
     pub unsafe fn cross_ok(&self, other: &RowCmp, nkey: usize) -> bool {
-        if nkey == 0 || nkey > ROWCMP_KEYS || nkey > self.nkey || nkey > other.nkey || self.exact || other.exact || self.lenient || other.lenient {
+        if nkey == 0 || nkey > self.near as usize || nkey > other.near as usize || self.exact || other.exact || self.lenient || other.lenient {
             return false;
         }
         (0..nkey).all(|k| {
@@ -843,7 +850,8 @@ impl RowCmp {
 
     /// `cmp` from key `k0` on (a head's tie: its key 0 decided equal).
     unsafe fn cmp_from(&self, k0: usize, a: *const u8, b: *const u8) -> Ordering {
-        for k in k0..self.nkey.min(ROWCMP_KEYS) {
+        let near = self.near as usize;
+        for k in k0..near {
             let (x, y) = (a as *const u64, b as *const u64);
             let (off, len, desc) = self.key(k);
             let img = || if len >= WORD_WIDTH as usize || self.hosted >> k & 1 != 0 {
@@ -855,13 +863,13 @@ impl RowCmp {
                 return o;
             }
         }
-        if self.nkey > ROWCMP_KEYS {
-            return self.cmp_far(k0.max(ROWCMP_KEYS), a, b);
+        if self.nkey > near {
+            return self.cmp_far(k0.max(near), a, b);
         }
         Ordering::Equal
     }
 
-    /// W8-SETOP-WIDEKEYS: keys `k0..nkey` past `ROWCMP_KEYS` (out of line: a sort by fewer keys keeps its code), each as
+    /// W8-SETOP-WIDEKEYS: keys `k0..nkey` past `near` (out of line: a sort by fewer keys keeps its code), each as
     /// `cmp_from` orders one, its `SortSpec` entry, collation, `KFLAG_BPCHAR` and `KFLAG_HOSTED` read from the table's var
     /// section (`far`); with none (a fixed run: its keys past four have no tail, runs/keylane.rs) by its pair alone.
     #[cold]
@@ -872,6 +880,7 @@ impl RowCmp {
             let (x, y) = (a as *const u64, b as *const u64);
             let (coll, f) = if far.is_null() { (0, 0) } else { (*far.add(2 * k), *far.add(2 * k + 1)) };
             let (off, len, desc) = SortSpec((f >> KFLAG_SPEC_SHIFT) as u64).key(0);
+            let off = off + 8 * ((f & KFLAG_FAR) as usize);
             let img = || self.far_tail(k, coll, f, a.add(off), b.add(off), len);
             if let Some(o) = Self::step([*x.add(2 * k), *y.add(2 * k)], [*x.add(2 * k + 1), *y.add(2 * k + 1)], len, desc, img) {
                 return o;
@@ -880,7 +889,7 @@ impl RowCmp {
         Ordering::Equal
     }
 
-    /// Key `k`'s image past `ROWCMP_KEYS` (`cmp_far`), under its var section words `coll` and `f`: a fixed image's bytes, a
+    /// Key `k`'s image past `near` (`cmp_far`), under its var section words `coll` and `f`: a fixed image's bytes, a
     /// hosted key's comparator (the table's hosted section), a var copy's payloads (`var_cmp_as`).
     unsafe fn far_tail(&self, k: usize, coll: u32, f: u32, sa: *const u8, sb: *const u8, len: usize) -> Ordering {
         if f & KFLAG_HOSTED != 0 {
@@ -917,7 +926,7 @@ impl RowCmp {
 
     /// D1581 (G4): key 0 is a by-reference key its tail compares by payload (not hosted): a sort may order `Head`s.
     pub(crate) fn heads_ok(&self) -> bool {
-        self.nkey != 0 && self.key(0).1 == VAR_WIDTH as usize && self.hosted & 1 == 0
+        self.near != 0 && self.key(0).1 == VAR_WIDTH as usize && self.hosted & 1 == 0
     }
 
     /// D1581 (G4): row `i`'s head: key 0's flags and word and its payload's address and length (none for a NULL), so a
@@ -1209,7 +1218,7 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
                     // D1293: the open's tree compares the runs' heads; a failed one raises here (`next_in` clears
                     // `CMP_ERR` before its drain, so the open's failure was lost and the first rows came out misordered)
                     CMP_ERR.with(|c| c.set(false));
-                    let opened = runmerge::open_var_in(ctx, own, usable - sb, row_bytes, v.rec_off as u16, stream, &cmp);
+                    let opened = runmerge::open_var_in(ctx, own, usable - sb, row_bytes, v.rec_off as u32, stream, &cmp);
                     if CMP_ERR.with(|c| c.get()) {
                         return cmp_failed("a sort merge compare failed");
                     }
@@ -1391,7 +1400,7 @@ pub unsafe fn begin_slices(ctx: *mut Ctx, area: *mut u8, usable: usize, tbl: *co
             let rc = RowCmp::of(tbl);
             let cmp = |a: *const u8, b: *const u8| rc.cmp(a, b);
             CMP_ERR.with(|c| c.set(false));
-            let opened = runmerge::open_slices(ctx, area, usable - sb, row_bytes, 0, Some(v.rec_off as u16), nruns, open, &cmp);
+            let opened = runmerge::open_slices(ctx, area, usable - sb, row_bytes, 0, Some(v.rec_off as u32), nruns, open, &cmp);
             if CMP_ERR.with(|c| c.get()) {
                 return cmp_failed("a sort merge compare failed");
             }

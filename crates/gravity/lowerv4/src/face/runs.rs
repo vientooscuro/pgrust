@@ -273,7 +273,9 @@ pub(crate) struct Shape {
 impl Shape {
     pub(crate) fn datums(&self) -> i32 { 16 * self.keys.len() as i32 }
     pub(crate) fn nulls(&self) -> i32 { self.datums() + 8 * self.cols.len() as i32 }
-    pub(crate) fn var(&self) -> bool { self.cols.iter().any(|c| matches!(c.form, Form::Var { .. })) || self.keys.iter().enumerate().any(|(i, x)| crate::rep::keylane::var_key(i, x.tail, x.proc)) }
+    pub(crate) fn var(&self) -> bool { self.cols.iter().any(|c| matches!(c.form, Form::Var { .. })) || self.keys.iter().enumerate().any(|(i, x)| crate::rep::keylane::var_key(i, x.tail, x.proc)) || self.wide() }
+    /// A key's tail lies past a `SortSpec` entry's reach (`KFLAG_WIDE`): the table's var section holds every key's entry.
+    fn wide(&self) -> bool { self.keys.iter().any(|k| k.far != 0) }
     pub(crate) fn tails(&self) -> bool { self.keys.iter().any(|k| k.tail != 0) }
     /// Each key's having an image tail (`natural::mark`).
     pub(crate) fn tailed<'m>(&self, mcx: Mcx<'m>) -> PgVec<'m, bool> { self.keys.iter().map(|k| k.tail != 0).collect_in(mcx) }
@@ -350,8 +352,8 @@ impl Shape {
         let tails = crate::rep::keylane::tails(&out, &packed, 16 * nk, &by_cmp, px.mcx());
         let proc = |sk: &SortKey, c: usize| if exact { crate::rep::keylane::exact_proc(px.gx.catalog, node, sk, &out[c].tf) } else { crate::rep::keylane::cmp_proc(px.gx.catalog, node, sk, &out[c].tf) };
         let (keys, spec) = crate::rep::keylane::keys(node, keys, tlist, &tails, &proc);
-        // V4R-386 / V4R-548: a hosted key (an enum word, a collated name), or a tail from key 4, makes a var run of no var column (its entry rides the table): its record word last
-        (rec_off, at) = if !var && keys.iter().enumerate().any(|(i, x)| crate::rep::keylane::var_key(i, x.tail, x.proc)) { (at, at + 8) } else { (rec_off, at) };
+        // V4R-386 / V4R-548: a hosted key (an enum word, a collated name), or a tail from key 4 or past a `SortSpec`'s reach, makes a var run of no var column (its entry rides the table): its record word last
+        (rec_off, at) = if !var && keys.iter().enumerate().any(|(i, x)| crate::rep::keylane::var_key(i, x.tail, x.proc) || x.far != 0) { (at, at + 8) } else { (rec_off, at) };
         Shape { cols: out, keys, row_bytes: at, spec, rec_off }
     }
 
@@ -385,7 +387,8 @@ fn table(b: &mut FunctionBuilder<'_>, s: &Shape) -> (Value, StackSlot) {
         for (i, k) in s.keys.iter().enumerate() {
             let (text, bpchar) = crate::rep::keylane::key_tf(&s.cols[k.col as usize].tf, k).image.bytes_form().unwrap_or((false, false));
             let coll = if k.proc != 0 { k.coll.oid } else if text && k.tail != 0 && !k.coll.bytes_order { k.coll.oid } else { 0 };
-            let ext = if i >= 4 { (k.tail as u32) << h::KFLAG_SPEC_SHIFT } else { 0 };
+            let ext = if i >= 4 || s.wide() { (k.tail as u32) << h::KFLAG_SPEC_SHIFT } else { 0 };
+            let ext = ext | if s.wide() { h::KFLAG_WIDE | (k.far as u32) << h::KFLAG_FAR.trailing_zeros() } else { 0 };
             // KFLAG_EQTIE: a hosted key whose comparator cannot raise on two equal copies ties them with no call: a builtin over
             // a scalar type that reads no catalog, type cache or collation (`resolved::pool_safe`'s numeric_cmp, network_cmp,
             // bitcmp, varbitcmp), or an anonymous record of plain columns (`Key::eq_tie`, setop_core-0129); any other record,

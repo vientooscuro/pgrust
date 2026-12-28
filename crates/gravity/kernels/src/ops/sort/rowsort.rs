@@ -178,6 +178,10 @@ pub const KFLAG_USER: u32 = 32;
 /// array's over builtin elements), so its order is total and its sorts keep std's sort (`Order::Images`). A hosted key
 /// without it orders by PostgreSQL's qsort (`Order::Lenient`), which never panics on an order that is not total.
 pub const KFLAG_TOTAL: u32 = 64;
+/// Every key of a table one of whose tails lies past a `SortSpec` entry's 255 words (a run row of hundreds of columns): each
+/// key's entry rides `kflags >> KFLAG_SPEC_SHIFT`, the high byte of its word offset in `KFLAG_FAR`, and `RowCmp` reads them there.
+pub const KFLAG_WIDE: u32 = 128;
+pub const KFLAG_FAR: u32 = 0xff00;
 /// A key at 4 or past: its `SortSpec` entry in `kflags >> KFLAG_SPEC_SHIFT` (a var run's `RowCmp` compares its tail; `cmp_rows` never does).
 pub const KFLAG_SPEC_SHIFT: u32 = 16;
 /// The keys a `RowCmp` holds; a var run's keys past them are read from its table (`RowCmp::cmp_far`, W8-SETOP-WIDEKEYS).
