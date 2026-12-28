@@ -221,10 +221,9 @@ fn at_run_lock<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn Ste
     }
     let ps = gx.pipelines();
     let Some(m) = crate::rerun::epq::at_run::one_mark(d).filter(|_| k < ps.len()) else { shape(node, EMIT_ONLY) };
-    let acts = |f: &dyn Fn(&Op<'_>) -> bool| ps.iter().chain(ps.inners().into_iter().map(|x| x.1)).flat_map(|p| p.ops.iter()).filter(|o| f(o)).count();
-    let locks = acts(&|o| matches!(o, Op::Lock(_)));
-    let writes = acts(&|o| matches!(o, Op::Write(w) if w.cmd != gravity_program::Cmd::Select));
-    let mark = match locks == 1 && writes == 0 {
+    let ops = || ps.iter().chain(ps.inners().into_iter().map(|x| x.1)).flat_map(|p| p.ops.iter());
+    let alone = ops().filter(|o| matches!(o, Op::Lock(_))).count() == 1 && !ops().any(|o| matches!(o, Op::Write(w) if w.cmd != gravity_program::Cmd::Select));
+    let mark = match alone {
         true if gx.cte_write(k) && !Census(gx).cte_whole(k, limit_op) => shape(node, EMIT_ONLY),
         true => {
             px.claim_write(node, &d.plan);

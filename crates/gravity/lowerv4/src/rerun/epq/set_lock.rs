@@ -171,7 +171,7 @@ pub(crate) fn probes_sets(gx: &Gx<'_, '_>, k: usize, j: usize) -> bool {
 }
 
 /// Op `i` of pipeline `q` is a SubPlan step whose value over a row's newest version the redo of a claim beside a write takes
-/// from what the statement built, or evaluates again: a one-word hashed probe of a set built once by a plan that acts on
+/// from what the statement built, or evaluates again: a hashed probe of a set built once by a plan that acts on
 /// nothing (`quiet_set`: EvalPlanQual's fresh SubPlan state builds it again from the same rows under the statement's
 /// snapshot), or a nested SubPlan over a relation's own scan, opened again over the newest version.
 pub(crate) fn quiet_step(gx: &Gx<'_, '_>, q: usize, i: usize) -> bool {
@@ -181,7 +181,7 @@ pub(crate) fn quiet_step(gx: &Gx<'_, '_>, q: usize, i: usize) -> bool {
         return false;
     }
     match &d.form {
-        SubForm::Hashed { slot } => d.link == SubLink::Any && d.ids.len() == 1 && quiet_set(gx, d.plan_id, *slot),
+        SubForm::Hashed { slot } => d.link == SubLink::Any && quiet_set(gx, d.plan_id, *slot),
         SubForm::Nested { inner } => {
             let again = gx.graph.reruns.iter().any(|r| r.plan_id == d.plan_id);
             let init = |x: &gravity_decompose::InitPlan<'_>| inner.node_ops.iter().any(|n| n.node_id == x.attach);
@@ -225,5 +225,5 @@ pub(crate) fn redo_steps<'g>(px: &mut crate::frame::px::Px<'g, '_>, q: usize, jq
     let (gx, mcx) = (px.gx, px.mcx());
     let at: PgVec<'_, usize> = (0..jq).filter(|&i| matches!(gx.pipelines()[q].ops[i], Op::SubPlan(_))).collect_in(gx.mcx);
     let hashed = |i: usize| matches!(&gx.pipelines()[q].ops[i], Op::SubPlan(d) if matches!(d.form, SubForm::Hashed { .. }));
-    at.into_iter().map(|i| if hashed(i) { crate::ops::subplan::hashed::redo_probe(px, q, i, node) } else { crate::ops::subplan::per_row::redo_sub(px, q, i) }).collect_in(mcx)
+    at.into_iter().map(|i| if hashed(i) { crate::ops::subplan::hashed::redo_quiet(px, q, i, node) } else { crate::ops::subplan::per_row::redo_sub(px, q, i) }).collect_in(mcx)
 }

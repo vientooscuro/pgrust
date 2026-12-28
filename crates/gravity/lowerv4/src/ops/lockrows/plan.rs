@@ -191,6 +191,14 @@ impl<'g> Census<'_, 'g, '_> {
         store.is_some_and(whole) || crate::ops::shared::limit::cte_lock_cap(gx, k).is_some()
     }
 
+    /// Pipeline `k` holds the statement's one row lock, inside a CTE read whole (`cte_whole`), and nothing writes.
+    pub(crate) fn lone(&self, k: usize, limit_op: fn(&Op<'_>) -> bool) -> bool {
+        let ps = self.0.pipelines();
+        let ops = || ps.iter().chain(ps.inners().into_iter().map(|x| x.1)).flat_map(|p| p.ops.iter());
+        let writes = ops().any(|o| matches!(o, Op::Write(w) if w.cmd != gravity_program::Cmd::Select));
+        !writes && ops().filter(|o| matches!(o, Op::Lock(_))).count() == 1 && self.cte_whole(k, limit_op)
+    }
+
     /// D3558 (PgQueuer's dequeue: `WITH next_job_queued AS (SELECT id FROM pgq WHERE .. ORDER BY priority DESC, id LIMIT 5 FOR
     /// UPDATE SKIP LOCKED), next_job_retry AS (.. LIMIT 5 FOR UPDATE SKIP LOCKED), .., updated AS (UPDATE pgq .. WHERE id = ANY
     /// (SELECT id FROM combined_jobs) RETURNING *) ..`): the pipelines of the program's LockRows, in order, when there are
@@ -504,6 +512,7 @@ const REFINES: &[(FormId, FormId, Edge, &str)] = &[
     (FormId::Sort15b, FormId::Marks, Edge::Wins, "under a LIMIT / OFFSET the runner's recheck refuses LIMIT_ABOVE; 15b's IR recheck reruns Sort -> scan over the test tuple and hands the row to the Limit, as EvalPlanQual and ExecLockRows do"),
     (FormId::RefCopy, FormId::Marks, Edge::Wins, "the Sort's producer nests over a COPY-marked row: the IR recheck hands the stored row to the inner (EvalPlanQualFetchRowMark's copy leg) and the row to the bound"),
     (FormId::CteSort, FormId::Marks, Edge::Wins, "a claim in a CTE beside the statement's write is a Program.locks entry of its own, rechecked as the CTE's LockRows is under its own EvalPlanQual; declined (no such write), the marks form"),
+    (FormId::CteSort, FormId::Marks, Edge::Declines, "a claim in a CTE beside no write that reads it whole: the marks form, which refuses it"),
     (FormId::JobqSort, FormId::Marks, Edge::Wins, "the job-queue claim in an InitPlan beside the statement's write is a Program.locks entry of its own, the write's recheck copying the InitPlan's value; declined, the marks form"),
     (FormId::JobqHash, FormId::Marks, Edge::Wins, "the job-queue claim under the write's COPY mark is a Program.locks entry of its own, the write's recheck reading the subquery's row from that mark; declined, the marks form"),
     (FormId::RefFetch, FormId::Marks, Edge::Wins, "under a LIMIT the REFERENCE side's row is refetched at its junk ctid in the IR recheck (EvalPlanQualFetchRowMark) and the row handed to the Limit; the runner's recheck refuses LIMIT_ABOVE"),
@@ -976,6 +985,11 @@ impl<'g> Plan<'_, 'g, '_> {
         // CTESORT: that lock inside a CTE that writes nothing, its store read whole by the
         // statement's one write (CTELOCK's form, plan.rs `Plan::write_pair`): a Program.locks entry of its own beside the write
         if let Some((q, jq, col)) = breaker_limit(px.gx, k, j, d, super::lower::Beside::Cte) {
+            // or the statement's one lock, its CTE read whole and nothing written
+            if Census(px.gx).lone(k, super::lower::limit_op) {
+                crate::ops::lockrows::lock_init::admit_ir(px, k, node);
+                return (FormId::CteSort, Form::Breaker { at: (q, jq), col, fetch: Fetch::None, mark: 0 });
+            }
             if Plan(px).write_pair(k, j, node, d, true, |_, _, _| true, super::lower::limit_op) {
                 crate::ops::lockrows::lock_init::admit_ir(px, k, node);
                 // D3558: one of several CTE claims, its own Program.locks entry
@@ -1258,7 +1272,7 @@ impl<'g> Plan<'_, 'g, '_> {
         // plans (rerun/epq/set_lock.rs): the redo probes sets of its own, as the LockRows' fresh EvalPlanQual estate builds
         // them
         let twin = !product && pair && sets;
-        let subs = subs || twin || !product && pair && quiet;
+        let subs = subs || twin || !product && quiet && (pair || Census(px.gx).lone(k, super::lower::limit_op));
         (FormId::Runner, Form::Runner(RunnerAnswer { mark, pair, sub_claim, product, subs, twin }))
     }
 }
@@ -1340,7 +1354,9 @@ fn breaker_limit(gx: &crate::graph::Gx<'_, '_>, k: usize, j: usize, d: &LockDesc
     let nsets = pq.desc.consumes.iter().filter(|s| sets.contains(s)).count();
     let reads = pq.desc.consumes.len() == usize::from(extra.is_some()) + nsets && (!matches!(at, super::lower::Beside::Alone) || Census(gx).alone_with(k, j, q, extra) || extra.is_none() && Census(gx).beside_drained(k, q));
     // under a LIMIT / OFFSET; D3562 REFANTI: or with no bound over that anti join (the runner's recheck opens no anti join)
-    let bound = p.ops[j + 1..].iter().any(super::lower::limit_op) || anti.is_some();
+    // or inside a CTE, or below the subquery whose row a write's COPY mark carries: never the runner's recheck
+    let copied = || matches!(at, super::lower::Beside::Copy) && ps.iter().any(|x| x.ops.iter().any(|o| matches!(o, Op::Write(w) if below_copy(gx, k, j, w.mark_descs))));
+    let bound = p.ops[j + 1..].iter().any(super::lower::limit_op) || anti.is_some() || matches!(at, super::lower::Beside::Cte) || copied();
     (own && below && after && reads && bound).then_some((q, jq, m.ctid_col))
 }
 

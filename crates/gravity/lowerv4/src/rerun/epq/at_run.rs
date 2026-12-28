@@ -83,6 +83,9 @@ pub fn retrying<T>(graph: &PipelineGraph<'_>, mut lower: impl FnMut() -> T, refu
         REFUSED.with_borrow_mut(|r| r.extend(more)); // alloc: Cold
         let next = lower();
         if !refuses(&next) {
+            if let Some(line) = LOG.take().flatten() {
+                eprintln!("{line}; served, its recheck refused at run time");
+            }
             return next;
         }
     }

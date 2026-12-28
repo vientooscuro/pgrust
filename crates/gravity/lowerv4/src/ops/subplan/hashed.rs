@@ -849,6 +849,15 @@ pub(crate) fn redo_probe<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, node: i32)
     }
 }
 
+/// The hashed probe at op `j` of pipeline `k` made again as `redo_probe`'s, of a set without a twin (rerun/epq/set_lock.rs
+/// `quiet_step`): one key word or several.
+pub(crate) fn redo_quiet<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, node: i32) -> (i32, PgBox<'g, dyn StepMech + 'g>) {
+    let gx = px.gx;
+    let Some(Op::SubPlan(d)) = gx.pipelines()[k].ops.get(j) else { bug(node, "a redo probe over another op") };
+    let gravity_decompose::ops::shared::subplan::SubForm::Hashed { slot } = d.form else { bug(node, "a redo probe that is not hashed") };
+    (d.plan_id, make_probe(px, k, j, d, (slot, crate::ops::subplan::site::Lend::Row, false, false), node))
+}
+
 /// `make_probe`'s step: the one-word probe, else the several-word one (`Err`).
 fn probe_of<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, j: usize, d: &SubPlanDesc<'p>, (slot, lend, fed, arm): (u8, crate::ops::subplan::site::Lend, bool, bool), node: i32) -> Result<Probe, PgBox<'g, dyn StepMech + 'g>> {
     let gx = px.gx;
