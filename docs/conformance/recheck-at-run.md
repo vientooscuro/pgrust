@@ -46,5 +46,6 @@ shows it, or both raise: the statement fails either way, by the error of the wri
 PostgreSQL queues the row events of a statement as its rows go and fires a ModifyTable's statement triggers at its own start
 and end. Two writes of one statement that both fire triggers are served where the order here is proven the same (lowerv4
 `ops/modifytable/write_order.rs`, `post.rs`): one reads the other's `RETURNING` rows, which are at most one or read to the end
-first; or nothing reads either, and the later CTE runs first. Any other pair is refused (D2605), two writes of one table
+first; or nothing reads either, and the later CTE runs first. Where PostgreSQL may never pull the CTE (a hash or a sorted merge inner beside an empty
+outer) the plan is refused, and another plan of the statement may serve it in the order PostgreSQL gives that plan. Any other pair is refused (D2605), two writes of one table
 among them.

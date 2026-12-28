@@ -532,7 +532,7 @@ pub(crate) fn writes(px: &mut Px<'_, '_>, at: &dyn Fn(usize) -> Option<usize>, p
 /// STATEMENT events when the set ran to its end; the statement's own write (outside every CTE) binds at the start and
 /// queues them when the main plan ends, before the drain (driver node/ends.rs). Its rows' events queue as its rows go,
 /// interleaved as the pulls interleave them. Asked only where `trigger_order_kept` or `apart_order_lost` would refuse and
-/// EARLY (early_as.rs) does not serve; not beside post pipelines (post.rs) or a row lock, and only for INSERT / UPDATE /
+/// EARLY (early_as.rs) does not serve; not where PostgreSQL may skip a pull (write_order.rs `skips`); not beside post pipelines (post.rs) or a row lock, and only for INSERT / UPDATE /
 /// DELETE writes (a MERGE's statement triggers may be another writer's: fail closed).
 pub(crate) fn pulled_ends(gx: &crate::graph::Gx<'_, '_>) -> bool {
     let ps = gx.pipelines();
@@ -547,7 +547,7 @@ pub(crate) fn pulled_ends(gx: &crate::graph::Gx<'_, '_>) -> bool {
     let plain = writes.iter().all(|(_, w)| matches!(w.cmd, Cmd::Insert | Cmd::Update | Cmd::Delete) && w.merge.is_none());
     let pulled = writes.iter().filter(|(k, _)| gx.cte_write(*k)).all(|&(k, _)| crate::frame::iface::cte_pulled_write(gx, k));
     let asked = !trigger_order_kept(gx) || apart_order_lost(gx);
-    ctes > 0 && !locks && plain && pulled && asked && super::post::set(gx).is_none() && super::early_as::shape(gx).is_none()
+    ctes > 0 && !locks && plain && pulled && asked && super::post::set(gx).is_none() && super::early_as::shape(gx).is_none() && !super::write_order::skips(gx)
 }
 
 /// D2489: a later arm's plan `p` is the plan the first arm stored (`s`): equal, but for the route's leaves when `several`

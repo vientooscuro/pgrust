@@ -7,6 +7,7 @@
 //! transition-table triggers on its command: those events queue at the ModifyTable's end.
 use gravity_abi::breaker::BreakerKind;
 use gravity_decompose::ops::modifytable::trig_facts::TrigExt;
+use gravity_decompose::join::JoinDesc;
 use gravity_decompose::ops::shared::modifytable::WriteDesc;
 use gravity_decompose::ops::shared::subplan::{SubForm, SubLink};
 use gravity_decompose::{Op, Source};
@@ -259,6 +260,28 @@ fn lends(gx: &Gx<'_, '_>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)
     gx.cte_write(x.0) && !gx.cte_write(y.0) && values_row(gx, y.0) && crate::frame::iface::cte_pulled_write(gx, x.0) && alone()
 }
 
+/// A hash build or a merge join's sorted inner that pulls a writing CTE runs before its join here, where PostgreSQL fetches
+/// the join's first outer row first and reads no inner beside an empty outer (nodeHashjoin.c HJ_BUILD_HASHTABLE,
+/// nodeMergejoin.c EXEC_MJ_INITIALIZE_OUTER): the CTE's events then queue after the other write's, not before. Not where no
+/// other write has a row, or a statement trigger, without a row of that CTE.
+pub(super) fn skips(gx: &Gx<'_, '_>) -> bool {
+    use JoinType::{JOIN_FULL, JOIN_RIGHT, JOIN_RIGHT_ANTI};
+    let ps = gx.pipelines();
+    let writes = writes(gx);
+    let first = |q: usize| ps[q].ops.iter().any(|o| match o {
+        Op::Join(JoinDesc::Probe { outer_first, .. }) => *outer_first,
+        Op::Join(JoinDesc::Merge { jointype, .. }) => !matches!(jointype, JOIN_RIGHT | JOIN_RIGHT_ANTI | JOIN_FULL),
+        _ => false,
+    });
+    let builds = |b: usize| ps[b].desc.breaker().is_some_and(|k| matches!(k.kind, BreakerKind::HashBuild | BreakerKind::Sort));
+    let source = |q: usize, t: u8| matches!(ps[q].source, Source::Breaker { slot } if slot == t);
+    let joined = |b: usize| ps[b].desc.produces().is_some_and(|t| (0..ps.len()).any(|q| first(q) && !source(q, t) && gx.life_of(q, t).is_some_and(|l| l.0 as usize == b)));
+    let skipped = |x: usize| (0..ps.len()).any(|b| b != x && builds(b) && joined(b) && gx.with_producers([b]).contains(&x));
+    let needs = |x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)| read_by(gx, x, y).zip(gx.graph.stmt).is_some_and(|((id, top), s)| reaches(s, top, id, false));
+    let still = |w: &WriteDesc<'_>| !fires(gx, w, &|t| t.statement | t.transition);
+    writes.iter().any(|&x| gx.cte_write(x.0) && skipped(x.0) && !writes.iter().all(|&y| y.0 == x.0 || still(x.1) && still(y.1) && needs(x, y)))
+}
+
 /// CTE `x`'s plan id and write `y`'s child plan, `x` with a RETURNING list.
 fn read_by<'p>(gx: &Gx<'_, 'p>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)) -> Option<(i32, Node<'p>)> {
     let id = gx.graph.init_plans.iter().find(|i| i.pipeline as usize == x.0 && matches!(i.link, SubLink::Cte)).map(|i| i.plan_id)?;
@@ -295,7 +318,7 @@ fn read_whole(gx: &Gx<'_, '_>, x: usize, y: usize) -> bool {
     let whole = |q: usize| {
         let set = matches!(ps[q].ops.last(), Some(Op::SubPlan(d)) if matches!(d.form, SubForm::Build));
         let sink = set || ps[q].desc.breaker().is_some_and(|b| matches!(b.kind, BreakerKind::HashBuild | BreakerKind::HashAgg | BreakerKind::PlainAgg | BreakerKind::Sort | BreakerKind::Distinct));
-        let plain = ps[q].ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_) | Op::Join(gravity_decompose::join::JoinDesc::Build { .. })) || matches!(o, Op::SubPlan(d) if matches!(d.form, SubForm::Build)));
+        let plain = ps[q].ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_) | Op::Join(JoinDesc::Build { .. })) || matches!(o, Op::SubPlan(d) if matches!(d.form, SubForm::Build)));
         sink && plain && matches!(ps[q].source, Source::Breaker { slot } if slot == s)
     };
     !ps[y].desc.consumes.contains(&s) && feeds.iter().filter(|&&q| q != x && ps[q].desc.consumes.contains(&s)).all(|&q| whole(q))
