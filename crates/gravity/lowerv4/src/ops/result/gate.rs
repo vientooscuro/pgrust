@@ -428,10 +428,14 @@ fn limit_feeder<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> Option<PgBox<'g, dyn S
                         }
                     }
                 }
-                Op::Gate(n) if feeds_alone(gx, k, q, j, false) && bound_later(px, k, q, *n) => match r.quiet || crate::effects::visible::merge::quiet(gx, k, usize::MAX) {
-                    true => None,
-                    false => crate::refuse!(qp.node_id, Reason::Shape { why: ShapeWhy(LATE_GATE) }),
-                },
+                Op::Gate(n) if feeds_alone(gx, k, q, j, false) && bound_later(px, k, q, *n) => {
+                    // `k` runs whether or not the gate ever opens: a raise of its own only under a licence to run ahead
+                    let raises = gravity_decompose::effects::Effects::RAISES;
+                    if !(r.quiet || crate::effects::visible::merge::quiet(gx, k, usize::MAX)) && px.run_ahead(k, raises).or_else(|| px.ahead_unchecked(k, raises)).is_none() {
+                        crate::refuse!(qp.node_id, Reason::Shape { why: ShapeWhy(LATE_GATE) })
+                    }
+                    None
+                }
                 // D1755: a qual over a per-execution parameter (an InitPlan's) too, but not where a mask may skip `q`
                 Op::Gate(n) if feeds_alone(gx, k, q, j, false) => {
                     let (exec, rf) = n.as_list().map_or_else(|| (has_exec(*n), crate::effects::raise_free(gx, *n)), |l| (l.iter().any(has_exec), l.iter().all(|c| crate::effects::raise_free(gx, c))));
