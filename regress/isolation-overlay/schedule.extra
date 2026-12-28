@@ -512,3 +512,8 @@ test: rerun-sets-over-cte
 test: nest-param-program
 test: nest-param-execute
 test: cursor-loop-ahead
+test: fix-planner-joins
+test: fix-runtime-keys
+test: fix-index-rows
+test: fix-expressions
+test: fix-server-stops

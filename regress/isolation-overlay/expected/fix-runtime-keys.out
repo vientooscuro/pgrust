@@ -1,0 +1,75 @@
+Parsed test spec with 1 sessions
+
+starting permutation: nested join either left lateral param plain ordered nine_keys dropped
+step nested: SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off; SET enable_memoize = off; SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET plan_cache_mode = force_generic_plan;
+step join: SELECT count(*), min(x) FROM (SELECT x FROM ko o JOIN ki i ON i.id = o.id WHERE o.v LIKE '%m7' AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) LIMIT 100000) s;
+count|  min
+-----+-----
+   49|17556
+(1 row)
+
+step either: SELECT count(*), min(x) FROM (SELECT x FROM ko o JOIN ki i ON i.id = o.id WHERE o.v LIKE '%m7' AND (i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) OR i.x = 6) LIMIT 100000) s;
+count|min
+-----+---
+   50|  6
+(1 row)
+
+step left: SELECT count(*), count(x) FROM (SELECT x FROM ko o LEFT JOIN ki i ON i.id = o.id AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) LIMIT 100000) s;
+count|count
+-----+-----
+ 2481| 2481
+(1 row)
+
+step lateral: SELECT o.id, l.n FROM ko o CROSS JOIN LATERAL (SELECT count(*) n FROM ki i WHERE i.id = o.id AND i.h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz)) l WHERE o.v LIKE '%m7';
+id| n
+--+--
+ 7|49
+(1 row)
+
+step param: PREPARE k (timestamptz) AS SELECT count(*) FROM (SELECT x FROM ko o JOIN ki i ON i.id = o.id WHERE o.v LIKE '%m7' AND i.h >= $1 - interval '1 hour' LIMIT 100000) s; EXECUTE k ('2028-01-01 01:00+00'); EXECUTE k ('2028-04-01 01:00+00'); EXECUTE k (NULL);
+count
+-----
+   49
+(1 row)
+
+count
+-----
+    6
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+step plain: RESET ALL;
+step ordered: SELECT count(*), sum(x) FROM (SELECT h, x FROM kr WHERE h >= date_trunc('hour', '2028-01-01 00:00+00'::timestamptz) ORDER BY h OFFSET 0) s; DO $$ BEGIN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF) SELECT h, x FROM kr WHERE h >= date_trunc(''hour'', ''2028-01-01 00:00+00''::timestamptz) ORDER BY h'; END $$; SELECT 'alive' AS server;
+ count|        sum
+------+-----------
+182481|19846633560
+(1 row)
+
+server
+------
+alive 
+(1 row)
+
+step nine_keys: SET enable_hashagg = off; SELECT a, b, c, d, e, f, g, h, i, count(DISTINCT x), string_agg(DISTINCT x::text, ',') FROM k9 GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9 ORDER BY 1, 2; RESET enable_hashagg;
+a|b|c|d|e|f|g|h|i|count|string_agg
+-+-+-+-+-+-+-+-+-+-----+----------
+0|0|0|0|0|0|0|0|0|    5|0,1,2,3,4 
+0|1|0|1|0|1|0|1|0|    5|0,1,2,3,4 
+0|2|0|2|0|2|0|2|0|    5|0,1,2,3,4 
+1|0|1|0|1|0|1|0|1|    5|0,1,2,3,4 
+1|1|1|1|1|1|1|1|1|    5|0,1,2,3,4 
+1|2|1|2|1|2|1|2|1|    5|0,1,2,3,4 
+(6 rows)
+
+step dropped: SELECT * FROM (SELECT b, a / b AS x, c = 'q' AS y, row_number() OVER (PARTITION BY b ORDER BY a) AS n FROM kw) z WHERE n <= 1 ORDER BY b;
+b|x|y|n
+-+-+-+-
+1|3|f|1
+2|0|t|1
+3|0|f|1
+(3 rows)
+

@@ -1,0 +1,90 @@
+Parsed test spec with 1 sessions
+
+starting permutation: rollup rollup_copy rollup_join outer_var search whole_row alive
+step rollup: SELECT array[]::varchar(500)[] GROUP BY ROLLUP (cast('true' AS boolean)); SELECT 1+2 AS three, (1+2)*10 AS x WHERE false GROUP BY ROLLUP (three);
+array
+-----
+{}   
+{}   
+(2 rows)
+
+three|x
+-----+-
+     | 
+(1 row)
+
+step rollup_copy: SELECT (1+2)*10 AS a, (1+2)*10 AS b, count(*) FROM rf WHERE id > f2 GROUP BY ROLLUP (1); SELECT (1+2)*10 AS a, (1+2)*10 AS b, count(*) FROM rf GROUP BY ROLLUP (1) ORDER BY 1; SELECT 5 AS a, id, 5 AS b, count(*) FROM rf GROUP BY CUBE (1, 2) ORDER BY 1, 2, 3; SELECT 5 AS a, count(*) FROM rf WHERE id > f2 GROUP BY ROLLUP (1) HAVING 5 = 5; SELECT now() = now() AS a, now() = now() AS b, count(*) FROM rf GROUP BY ROLLUP (1) ORDER BY 1;
+a|b|count
+-+-+-----
+ | |    0
+(1 row)
+
+ a| b|count
+--+--+-----
+30|30|    2
+  |30|    2
+(2 rows)
+
+a|id|b|count
+-+--+-+-----
+5| 1|5|    1
+5| 2|5|    1
+5|  |5|    2
+ | 1|5|    1
+ | 2|5|    1
+ |  |5|    2
+(6 rows)
+
+a|count
+-+-----
+(0 rows)
+
+a|b|count
+-+-+-----
+t|t|    2
+ |t|    2
+(2 rows)
+
+step rollup_join: SELECT 'x'::text AS a, 'x'::text || 'y' AS b, count(*) FROM rf r JOIN rf s USING (id) GROUP BY ROLLUP (1) ORDER BY 1; SELECT 'x'::text AS a, 'x'::text || 'y' AS b, count(*) FROM rf r JOIN rf s USING (id) WHERE r.f2 < 0 GROUP BY ROLLUP (1);
+a|b |count
+-+--+-----
+x|xy|    2
+ |xy|    2
+(2 rows)
+
+a|b|count
+-+-+-----
+ | |    0
+(1 row)
+
+step outer_var: SELECT s.* FROM (VALUES (1), (2)) AS o (a), LATERAL (SELECT o.a, coalesce(o.a, -1) AS b FROM rf GROUP BY ROLLUP (o.a)) s ORDER BY s.a, s.b;
+a| b
+-+--
+1| 1
+2| 2
+ |-1
+ |-1
+(4 rows)
+
+step search: WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT max(x) OVER (ORDER BY x) + 1 FROM t WHERE x < 3) SEARCH DEPTH FIRST BY x SET o SELECT * FROM t; WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT DISTINCT x FROM t) CYCLE x SET m USING p SELECT * FROM t;
+x|o            
+-+-------------
+1|{(1)}        
+2|{(1),(2)}    
+3|{(1),(2),(3)}
+(3 rows)
+
+x|m|p        
+-+-+---------
+1|f|{(1)}    
+1|t|{(1),(1)}
+(2 rows)
+
+step whole_row: CREATE FUNCTION rfw(int) RETURNS SETOF rf LANGUAGE sql AS 'SELECT s FROM (SELECT * FROM rf) s';
+ERROR:  cannot cast type record to rf
+step alive: SELECT count(*) FROM rf;
+count
+-----
+    2
+(1 row)
+

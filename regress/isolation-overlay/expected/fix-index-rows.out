@@ -1,0 +1,74 @@
+Parsed test spec with 1 sessions
+
+starting permutation: index gin_scalar gin_method gin_not quad_insert quad_box knn brin analyze_range begin undone cluster commit
+step index: SET enable_seqscan = off;
+step gin_scalar: SELECT count(*) FROM gj WHERE j @@ 'strict $ == "a scalar"'; SELECT count(*) FROM gp WHERE j @? 'strict $ ? (@ == "a scalar")';
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step gin_method: SELECT count(*) FROM gj WHERE j @@ '$.age == "25".double()'; SELECT count(*) FROM gp WHERE j @@ '$.age == "25".double()';
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    1
+(1 row)
+
+step gin_not: SELECT count(*) FROM gj WHERE j @@ '!(!($.bad == false) && $.coauthors == 98)'; SELECT count(*) FROM gp WHERE j @@ '!(!($.bad == false) && $.coauthors == 98)';
+count
+-----
+    4
+(1 row)
+
+count
+-----
+    4
+(1 row)
+
+step quad_insert: INSERT INTO qp VALUES (point(3, 5 + 1e-6)); INSERT INTO qp VALUES (point(114 - 5e-7, 5 + 1e-6));
+step quad_box: SELECT count(*) FROM qp WHERE p <@ box(point(113.999999, 5.0000004), point(113.9999999, 5.0000016)); SELECT count(*) FROM qp WHERE p <@ box(point(0, 4.99999), point(400, 4.9999995));
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+step knn: SELECT ctid, p <-> point '(100,140)' AS d FROM tri ORDER BY p <-> point '(100,140)' LIMIT 3; SELECT p <-> point '(100,140)' AS d FROM tri ORDER BY p <-> point '(100,140)' LIMIT 2 FOR UPDATE;
+ctid  |                 d
+------+------------------
+(1,50)|28.284271247461902
+(1,52)|28.284271247461902
+(1,51)|28.284271247461902
+(3 rows)
+
+                 d
+------------------
+28.284271247461902
+28.284271247461902
+(2 rows)
+
+step brin: INSERT INTO bo VALUES (-repeat('9', 131072)::numeric), (repeat('9', 131072)::numeric); CREATE INDEX ON bo USING brin (n numeric_minmax_multi_ops); TRUNCATE bo; INSERT INTO bo VALUES (1), (1e500); CREATE INDEX ON bo USING brin (n numeric_minmax_multi_ops);
+step analyze_range: CREATE TABLE ra (r nummultirange); INSERT INTO ra VALUES (nummultirange(numrange(1e1000, 2e1000), numrange(-9e131071, 9e131071))); ANALYZE ra; DROP TABLE ra;
+step begin: BEGIN; CREATE TABLE cu (a int PRIMARY KEY, b int); INSERT INTO cu VALUES (1, 3);
+step undone: SAVEPOINT s; UPDATE cu SET b = 4; ROLLBACK TO s;
+step cluster: CLUSTER cu USING cu_pkey;
+step commit: COMMIT; SELECT * FROM cu; DROP TABLE cu;
+a|b
+-+-
+1|3
+(1 row)
+

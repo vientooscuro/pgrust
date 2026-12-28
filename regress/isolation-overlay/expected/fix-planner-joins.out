@@ -1,0 +1,195 @@
+Parsed test spec with 1 sessions
+
+starting permutation: memo_param memo_point prune_prefix prune_max prune_min prune_subplan distinct_on removed_join cloned wrapped lateral_oj lateral_ring anti hidden_lateral nested_phv row_sublink nulled_row nest_phv sort_lateral child_phv full_const merge_source
+step memo_param: SELECT sum(c) FROM (SELECT (SELECT count(*) FROM tk t1 INNER JOIN tk t2 ON t1.unique1 = t2.hundred + t0.ten WHERE t1.twenty = t0.ten) AS c FROM tk t0 WHERE t0.unique1 < 2) s;
+ sum
+----
+1000
+(1 row)
+
+step memo_point: SELECT sum(c) FROM (SELECT (SELECT count(*) FROM tk t1 INNER JOIN tk t2 ON t1.unique1 = t2.hundred + (t0.p <-> point '(0,0)')::int WHERE t1.twenty = (t0.p <-> point '(0,0)')::int) AS c FROM (VALUES (point '(0,0)'), (point '(1,0)')) t0(p)) s;
+ sum
+----
+1000
+(1 row)
+
+step prune_prefix: SELECT * FROM mp WHERE a <= 1 ORDER BY a, b;
+a|b
+-+-
+1|5
+1|9
+(2 rows)
+
+step prune_max: SELECT * FROM mx WHERE a = 32 AND b >= -7; SELECT * FROM mx WHERE a >= 19 AND b >= 3 ORDER BY a, b;
+ a|b
+--+-
+32|5
+(1 row)
+
+ a|b
+--+-
+19|7
+25|3
+32|5
+(3 rows)
+
+step prune_min: SELECT * FROM mn WHERE a = 5 AND b <= 7; SELECT * FROM mn WHERE a <= 13 AND b <= 7 ORDER BY a, b;
+a|b
+-+-
+5|7
+(1 row)
+
+ a|b
+--+-
+ 5|7
+13|2
+(2 rows)
+
+step prune_subplan: SELECT * FROM ap WHERE id = (NULL::int IN (SELECT f1 FROM i4))::int;
+id
+--
+(0 rows)
+
+step distinct_on: SELECT da.* FROM da LEFT JOIN (SELECT DISTINCT ON (id) id, generate_series(1, 2) AS g FROM dg ORDER BY id) s ON da.a = s.id ORDER BY 1;
+a
+-
+1
+1
+2
+2
+(4 rows)
+
+step removed_join: WITH viewer AS (SELECT 'bob' AS id) SELECT count(*) FROM items LEFT JOIN follows ON follows.item_id = items.id AND follows.user_id = 'bob' LEFT JOIN viewer ON true WHERE items.owner = viewer.id;
+count
+-----
+    0
+(1 row)
+
+step cloned: SELECT * FROM z1 LEFT JOIN z2 ON (z1.f1 = f2) LEFT JOIN z3 ON (f2 = f3) LEFT JOIN z1 zb ON (f3 = zb.f1) WHERE z1.f1 = 53; SELECT * FROM z1 LEFT JOIN z1 zb ON (z1.f1 = zb.f1 AND zb.f1 = 53) LEFT JOIN (z3 LEFT JOIN z2 ON (f3 = f2)) ON (zb.f1 = f3);
+f1|f2|f3|f1
+--+--+--+--
+53|53|  |  
+(1 row)
+
+f1|f1|f3|f2
+--+--+--+--
+53|53|  |  
+(1 row)
+
+step wrapped: SET join_collapse_limit = 1; SELECT * FROM i4 t1 JOIN (i4 t2 CROSS JOIN LATERAL (SELECT q1 FROM i8 WHERE q2 < t1.f1 UNION ALL SELECT q1 FROM i8 WHERE q2 < t1.f1) s) ON t1.f1 = s.q1 + t1.f1; RESET join_collapse_limit;
+f1|f1|q1
+--+--+--
+(0 rows)
+
+step lateral_oj: SELECT count(*) FROM i4 t1 LEFT JOIN (SELECT b.q1 AS bx, 1 AS one FROM i4 a LEFT JOIN i8 b ON a.f1 = b.q2) t2 ON true LEFT JOIN LATERAL (SELECT c.f1 AS cnt FROM i4 c WHERE c.f1 = t2.one OFFSET 0) t3 ON t2.bx = t3.cnt;
+count
+-----
+   25
+(1 row)
+
+step lateral_ring: SELECT count(*) FROM i4 t1 LEFT JOIN i4 t2 ON true, LATERAL (SELECT t2.f1 OFFSET 0) s1 LEFT JOIN i8 t3 ON s1.f1 = t3.q1, LATERAL (SELECT t3.q2 OFFSET 0) s2 WHERE s2.q2 > t1.f1;
+count
+-----
+    0
+(1 row)
+
+step anti: SELECT s.* FROM (VALUES (1)) AS v(z) LEFT JOIN (SELECT 123456 AS c, t1.f1 AS x FROM i4 t1 WHERE NOT EXISTS (SELECT 1 FROM tk t2 WHERE t2.unique1 = t1.f1)) s ON true WHERE s.x = s.c;
+     c|     x
+------+------
+123456|123456
+(1 row)
+
+step hidden_lateral: SELECT i4.f1, ss.x, i8.q1 FROM i4, LATERAL (SELECT (j IS NULL)::int FROM ((SELECT i4.f1) s LEFT JOIN (SELECT 1) v ON false) j) ss(x) LEFT JOIN i8 ON ss.x = i8.q1 ORDER BY 1;
+         f1|x|q1
+-----------+-+--
+-2147483647|0|  
+    -123456|0|  
+          0|0|  
+     123456|0|  
+ 2147483647|0|  
+(5 rows)
+
+step nested_phv: SELECT ss.z FROM (SELECT 1) s1 LEFT JOIN ((SELECT 1) s2 LEFT JOIN (SELECT 1 AS x) v ON true CROSS JOIN (LATERAL (SELECT coalesce(v.x, 0) AS z, f1 FROM i4) ss CROSS JOIN LATERAL (SELECT ss.f1 OFFSET 0) g)) ON true;
+z
+-
+1
+1
+1
+1
+1
+(5 rows)
+
+step row_sublink: SELECT 1 FROM ((SELECT (SELECT 1) AS x) ss1 CROSS JOIN i4) j WHERE (1, 1) IN (SELECT (j IS NULL)::int, count(*) FROM i4);
+?column?
+--------
+(0 rows)
+
+step nulled_row: SELECT t23, count(*) FROM i8 t1 LEFT JOIN (i8 t2 JOIN i4 t3 ON t3.f1 = 0) t23 ON (t1.q2 = t23.q1) GROUP BY t23 ORDER BY 1; SELECT i4.f1, (SELECT j::text) FROM i4 LEFT JOIN (LATERAL (SELECT i4.f1) ss(x) CROSS JOIN (SELECT 1) s2(y)) j ON (i4.f1 = 0) ORDER BY 1;
+t23                                   |count
+--------------------------------------+-----
+(123,456,0)                           |    1
+(123,4567890123456789,0)              |    1
+(4567890123456789,-4567890123456789,0)|    2
+(4567890123456789,123,0)              |    2
+(4567890123456789,4567890123456789,0) |    2
+                                      |    2
+(6 rows)
+
+         f1|j    
+-----------+-----
+-2147483647|     
+    -123456|     
+          0|(0,1)
+     123456|     
+ 2147483647|     
+(5 rows)
+
+step nest_phv: SELECT v.k FROM (SELECT 1) d LEFT JOIN (SELECT t1.f1, 1 FROM i4 t1, one t2 LEFT JOIN one t3 ON true) s(x, y) ON true LEFT JOIN LATERAL (SELECT s.y FROM one t4) v(k) ON true WHERE v.k > s.x;
+k
+-
+1
+1
+1
+(3 rows)
+
+step sort_lateral: SET enable_hashjoin = off; SET enable_nestloop = off; SELECT * FROM i4 t1 LEFT JOIN LATERAL (SELECT t1.f1 FROM i4 t3 WHERE t3.f1 = 0) s(x) ON true JOIN i4 t2 ON -s.x = t2.f1 WHERE t1.f1 = 123456; RESET enable_hashjoin; RESET enable_nestloop;
+    f1|     x|     f1
+------+------+-------
+123456|123456|-123456
+(1 row)
+
+step child_phv: SET enable_partitionwise_join = on; SET enable_hashjoin = off; SET enable_mergejoin = off; SELECT t1.a, t1.c, t2.b, t2.c FROM p1 t1 LEFT JOIN (SELECT b, COALESCE(c, 'x') AS c FROM p2 WHERE a = 0) t2 ON t1.a = t2.b WHERE t1.c = t2.c ORDER BY t1.a, t2.b; RESET enable_hashjoin; RESET enable_mergejoin; RESET enable_partitionwise_join;
+  a|   c|  b|   c
+---+----+---+----
+  0|0000|  0|0000
+150|0150|150|0150
+300|0300|300|0300
+450|0450|450|0450
+(4 rows)
+
+step full_const: SELECT * FROM (i4 a CROSS JOIN i4 b) FULL JOIN i4 c ON a.f1 = b.f1 AND a.f1 = c.f1 WHERE coalesce(a.f1, b.f1) = 0 ORDER BY b.f1; SELECT * FROM (i4 a CROSS JOIN i4 b) FULL JOIN i4 c ON a.f1 - c.f1 = b.f1 AND a.f1 = c.f1 WHERE coalesce(a.f1 - c.f1, b.f1) = 123456 ORDER BY a.f1;
+f1|         f1|f1
+--+-----------+--
+ 0|-2147483647|  
+ 0|    -123456|  
+ 0|          0| 0
+ 0|     123456|  
+ 0| 2147483647|  
+(5 rows)
+
+         f1|    f1|f1
+-----------+------+--
+-2147483647|123456|  
+    -123456|123456|  
+          0|123456|  
+     123456|123456|  
+ 2147483647|123456|  
+(5 rows)
+
+step merge_source: BEGIN; MERGE INTO mt t USING (ms s JOIN ms2 s2 ON s.a = s2.a) ON s.a = t.a WHEN MATCHED THEN UPDATE SET b = s.b WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action(), s.c, s2.c AS c2, s.c IS NULL AS c_null, s2.c IS NULL c2_null, t.*; ROLLBACK;
+merge_action|c   |c2  |c_null|c2_null|a| b|c   
+------------+----+----+------+-------+-+--+----
+UPDATE      |src1|src2|f     |f      |1| 2|tgt1
+DELETE      |    |    |t     |t      |2|20|tgt2
+(2 rows)
+
