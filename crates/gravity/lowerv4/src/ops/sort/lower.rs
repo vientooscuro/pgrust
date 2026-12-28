@@ -610,7 +610,7 @@ impl RunEmit {
         // an embedded inner where its running call declares it (D2331: a join drain's own list, rerun/sets.rs `run_region`)
         let inner = k >= px.gx.pipelines().len();
         let at = match (breaker_of(&p.desc), &p.source) {
-            (e, &Source::Breaker { slot }) if inner || e.is_some() => match if inner { crate::rerun::sets::run_region(px, k, slot) } else { px.gx.pipelines().consumed_at(k, slot) } {
+            (e, &Source::Breaker { slot }) if inner || e.is_some() => match if inner { crate::rerun::sets::run_region(px, k, slot) } else { px.consumed(k, slot) } {
                 Some(i) => Some((i as u64, slot as u64, k >= px.gx.pipelines().len())),
                 None => bug(p.node_id, "a sort's reader that does not consume its slot"),
             },

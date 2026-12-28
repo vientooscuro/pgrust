@@ -101,13 +101,14 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     let Some(life) = gx.life_of(k, slot) else { crate::refuse!(node, Reason::Bug { payload: "a drain without its build" }) };
     let drop = Some(*matches);
     // D2632: a nest's embedded inner (join#212 / join#213) runs in its owner's call over the owner's regions, which list the
-    // owner's own slots (a sorted outer's run) beside its inners' (pipes.rs `consumed_at`): it declares no list of its own
+    // owner's own slots (a sorted outer's run) beside its inners' (rerun/sets.rs `run_region`: a LAZY hashed SubPlan's set
+    // leaves that list, so an index over decompose's read the spool as the build and drained nothing): it declares no list of its own
     // under the owner's ident (that list's indices read the run as the build) and reads the build at the owner's index
     let inner = k >= gx.pipelines().len();
     if !inner {
         px.set_consumes(p.desc.consumes.iter().copied().filter(|&s| Some(s) != drop).collect()); // alloc: Program
     }
-    let consumed = if inner { gx.pipelines().consumed_at(k, slot) } else { px.consumed(k, slot) };
+    let consumed = if inner { crate::rerun::sets::run_region(px, k, slot) } else { px.consumed(k, slot) };
     let Some(consumed) = consumed else { crate::refuse!(node, Reason::Bug { payload: "a drain of a slot its pipeline does not consume" }) };
     let Some(vars) = outer_vars(p, px.mcx()) else { crate::refuse!(node, Reason::Shape { why: ShapeWhy("a drain whose outer columns the walker cannot bound (no projection, a whole-row or system column)") }) };
     let outer = vars.into_iter().map(|(a, t)| (a, crate::step::expr::tf_of(gx, t))).collect_in(px.mcx());

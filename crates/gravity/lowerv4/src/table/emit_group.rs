@@ -950,7 +950,7 @@ impl<'g, 'p> Emit<'g, 'p> {
             px.wide.push_in(k);
         }
         // D4620: a cascade's base's records and its cascaded sets' (never batched: the slot has more readers than the emit)
-        let extras = crate::ops::agg::cascade::extras(gx, k, g, drain);
+        let extras = crate::ops::agg::cascade::extras(px, k, g, drain);
         let refills = plain && !hosted && !wide && k < gx.pipelines().len() && !recheck && !rerun(k) && !rerun(g.producer.0 as usize) && batches && extras.is_none();
         Emit { rec, node, keys, words, floor, sort, procs, drain, copy, ncols, late, at, pinned: false, more, wide, to_sink: wide && to_sink, marks: wide && marks, sorted_wide, merge: None, refills, having, having_node, extras, cut: None }
     }

@@ -70,7 +70,8 @@ pub(crate) fn base_group(gx: &Gx<'_, '_>, g: &GroupDecl<'_>) -> bool {
 
 /// The consumed regions of pipeline `k`, an emit of group `g`, that hold `g`'s cascaded sets' groups, in their order:
 /// `None` where `g` is no cascade's base. A drain of the emit's array (`drain`) gathers nothing again: none.
-pub(crate) fn extras<'g>(gx: &Gx<'g, '_>, k: usize, g: &GroupDecl<'_>, drain: bool) -> Option<PgVec<'g, u64>> {
+pub(crate) fn extras<'g>(px: &Px<'g, '_>, k: usize, g: &GroupDecl<'_>, drain: bool) -> Option<PgVec<'g, u64>> {
+    let gx = px.gx;
     if drain || !base_group(gx, g) {
         return None;
     }
@@ -78,7 +79,7 @@ pub(crate) fn extras<'g>(gx: &Gx<'g, '_>, k: usize, g: &GroupDecl<'_>, drain: bo
     let node = p.node_id;
     let mut v = PgVec::new_in(gx.mcx);
     for c in gx.graph.cascades.iter().filter(|c| c.base == g.producer) {
-        let at = gx.pipelines().consumed_at(k, c.slot).filter(|_| gx.life_of(k, c.slot) == Some(c.producer));
+        let at = px.consumed(k, c.slot).filter(|_| gx.life_of(k, c.slot) == Some(c.producer));
         let Some(i) = at else { bug(node, "a cascade base's emit that does not read a cascaded set's group (D4620)") };
         v.push_in(i as u64);
     }
