@@ -191,7 +191,8 @@ pub(crate) fn derived_attno(gx: &Gx<'_, '_>, producer: usize, node: i32, e: Node
 }
 
 /// The one column a derived key reads: every `Var` under it (any node decompose's walker knows: functions, operators,
-/// NULLIF, CASE, COALESCE, relabels) is the same column; `None` with two columns, no column or a node the walker does not know.
+/// NULLIF, CASE, COALESCE, relabels) is the same column; `None` with two columns, no column (a whole row is none) or a node
+/// the walker does not know.
 fn one_var<'p>(e: Node<'p>) -> Option<&'p Var<'p>> {
     let mut found: Option<&'p Var<'p>> = None;
     let mut one = true;
@@ -204,7 +205,7 @@ fn one_var<'p>(e: Node<'p>) -> Option<&'p Var<'p>> {
         }
         true
     });
-    found.filter(|_| one && known)
+    found.filter(|v| one && known && v.varattno != 0)
 }
 
 /// Key `k`'s representative, for an `Fp128` key: the code column of the producer's row it keeps (the key's own column, or
@@ -1415,4 +1416,19 @@ pub(crate) fn record_row<'e>(r: &GroupRec<'_, '_>, keys: &[crate::table::emit_ke
     }
     env.aggs = Some(crate::ops::group::stream::finals_of(r, b, env, rec, &row));
     row
+}
+
+#[cfg(test)]
+mod one_var_tests {
+    use types_nodes::primnodes::Var;
+    use types_nodes::Node;
+
+    /// `d::text` over a whole row `d` reads every column, so no one column stands for its key; `lower(b)` reads one.
+    #[test]
+    fn a_whole_row_is_no_one_column() {
+        let m = crate::step::expr::test_lists();
+        let var = |varattno: i16| Node::mk(m, Var { varno: 1, varattno, vartype: 25, vartypmod: -1, ..Default::default() }).expect("var");
+        assert!(super::one_var(var(0)).is_none());
+        assert_eq!(super::one_var(var(2)).map(|v| v.varattno), Some(2));
+    }
 }
