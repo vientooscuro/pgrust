@@ -1,0 +1,20 @@
+Parsed test spec with 1 sessions
+
+starting permutation: doc passing conflict
+step doc: SELECT id, o FROM jtc_t, JSON_TABLE(CASE WHEN t < 'b' THEN '[1]' ELSE '[2]' END, '$[*]' COLUMNS (o int PATH '$')) ORDER BY 1;
+id|o
+--+-
+ 1|1
+ 2|2
+ 3|2
+(3 rows)
+
+step passing: SELECT id, o FROM jtc_t, JSON_TABLE(jsonb '[1, 2]', '$[*] ? ($z == true)' PASSING t = 'a' AS z COLUMNS (o int PATH '$')) ORDER BY 1, 2;
+id|o
+--+-
+ 1|1
+ 1|2
+(2 rows)
+
+step conflict: SELECT * FROM JSON_TABLE(CASE WHEN 'a' COLLATE "C" < 'b' COLLATE "POSIX" THEN '[1]' END, '$[*]' COLUMNS (o int PATH '$'));
+ERROR:  collation mismatch between explicit collations "C" and "POSIX"
