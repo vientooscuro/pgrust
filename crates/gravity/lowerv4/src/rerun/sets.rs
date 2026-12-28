@@ -780,7 +780,7 @@ pub(crate) fn kept_whole(gx: &crate::graph::Gx<'_, '_>, r: &gravity_decompose::g
 }
 
 /// Whether set `s` leaves member `q` to a set nested in it (`nested`).
-fn nested_away(gx: &crate::graph::Gx<'_, '_>, s: usize, q: u16) -> bool {
+pub(crate) fn nested_away(gx: &crate::graph::Gx<'_, '_>, s: usize, q: u16) -> bool {
     (0..gx.graph.reruns.len()).any(|t| nested(gx, t, s, q))
 }
 

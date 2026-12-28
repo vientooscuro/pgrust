@@ -411,7 +411,7 @@ fn limit_feeder<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> Option<PgBox<'g, dyn S
                         }
                     }
                 }
-                Op::Gate(n) if feeds_alone(gx, k, q, j, false) && bound_later(px, k, q, *n) => match r.quiet {
+                Op::Gate(n) if feeds_alone(gx, k, q, j, false) && bound_later(px, k, q, *n) => match r.quiet || crate::effects::visible::merge::quiet(gx, k, usize::MAX) {
                     true => None,
                     false => crate::refuse!(qp.node_id, Reason::Shape { why: ShapeWhy(LATE_GATE) }),
                 },

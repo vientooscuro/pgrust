@@ -457,12 +457,15 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     Inner { node, k: ik, source, steps, site, pos, expands, gates, at, shut, ex, words, resets, rerun, rearm, early, memo, limit, probe, copy, guard, held, below, ahead }
 }
 
-/// Whether a one-time gate of inner `ik` probes a hashed SubPlan's set that the inner's rerun set `set` fills: the re-open
-/// then runs the set before its gates (else a probe reads the last call's set, or none). PG runs no member under a false
-/// gate, so each one that run reaches is quiet; a LAZY set's fill is only re-armed there and builds at the gate's probe.
+/// Whether a one-time gate of inner `ik` reads a SubPlan whose rows (a hashed set, a Materialize) the inner's rerun set
+/// `set` fills: the re-open then runs the set before its gates (else the gate reads the last call's rows, or none). PG runs
+/// no member under a false gate, so each one that run reaches is quiet; a LAZY set's fill is only re-armed there and
+/// builds at the gate's probe.
 fn gates_probe(gx: &crate::graph::Gx<'_, '_>, ik: usize, set: usize, node: i32) -> bool {
     use gravity_decompose::ops::shared::subplan::SubForm;
-    let (ps, ip, members) = (gx.pipelines(), &gx.pipelines()[ik], &gx.graph.reruns[set].pipelines);
+    let (ps, ip) = (gx.pipelines(), &gx.pipelines()[ik]);
+    // a member of a set nested in this one runs at that set's own calls
+    let members: PgVec<'_, usize> = gx.graph.reruns[set].pipelines.iter().filter(|&&m| !crate::rerun::sets::nested_away(gx, set, m)).map(|&m| m as usize).collect_in(gx.mcx);
     let gated = |id: i32| {
         let mut met = false;
         for g in ip.ops.iter().filter_map(|op| if let Op::Gate(g) = op { Some(*g) } else { None }) {
@@ -473,20 +476,26 @@ fn gates_probe(gx: &crate::graph::Gx<'_, '_>, ik: usize, set: usize, node: i32) 
         }
         met
     };
+    let filled = |q: usize, s: u8| gx.life_of(q, s).is_some_and(|l| members.contains(&(l.0 as usize)));
     let (mut any, mut lazy) = (false, PgVec::new_in(gx.mcx));
-    for op in ip.ops.iter() {
+    for (i, op) in ip.ops.iter().enumerate() {
         let Op::SubPlan(d) = op else { continue };
-        let SubForm::Hashed { slot } = d.form else { continue };
-        if gated(d.plan_id) && gx.life_of(ik, slot).is_some_and(|l| members.contains(&l.0)) {
-            any = true;
-            if crate::ops::subplan::hashed::lazy_build(d) {
-                lazy.extend_in(crate::ops::hashjoin::build_class::feed(gx, ik, core::iter::once(slot)));
-            }
+        if !gated(d.plan_id) {
+            continue;
         }
+        any |= match d.form {
+            SubForm::Hashed { slot } => filled(ik, slot) && {
+                if crate::ops::subplan::hashed::lazy_build(d) {
+                    lazy.extend_in(crate::ops::hashjoin::build_class::feed(gx, ik, core::iter::once(slot)));
+                }
+                true
+            },
+            _ => ps.inner_of(ik, i).is_some_and(|x| ps[x].desc.consumes.iter().any(|&s| filled(x, s))),
+        };
     }
-    let waits = |m: usize| lazy.contains(&m) && !members.iter().any(|&c| !lazy.contains(&(c as usize)) && ps[c as usize].desc.consumes.iter().any(|&s| gx.life_of(c as usize, s).is_some_and(|l| l.0 as usize == m)));
-    if any && members.iter().any(|&m| !waits(m as usize) && !crate::effects::visible::merge::quiet(gx, m as usize, usize::MAX)) {
-        shape(node, "a one-time gate that probes a set its own subquery fills, beside work that may raise or act");
+    let waits = |m: usize| lazy.contains(&m) && !members.iter().any(|&c| !lazy.contains(&c) && ps[c].desc.consumes.iter().any(|&s| gx.life_of(c, s).is_some_and(|l| l.0 as usize == m)));
+    if any && members.iter().any(|&m| !waits(m) && !crate::rerun::sets::rearm_only(gx, &gx.graph.reruns[set].pipelines, m) && !crate::effects::visible::merge::quiet(gx, m, usize::MAX)) {
+        shape(node, "a one-time gate that reads rows its own subquery fills, beside work that may raise or act");
     }
     any
 }
