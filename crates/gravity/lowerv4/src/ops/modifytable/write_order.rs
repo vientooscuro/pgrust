@@ -1,6 +1,6 @@
 //! The AFTER ROW events of two writes where one, `y`, reads the RETURNING rows of the other, a data-modifying CTE `x` (a
 //! foreign key's checks on both tables: `WITH o AS (INSERT INTO orders .. RETURNING id) INSERT INTO items SELECT o.id, ..
-//! FROM o, ..`). PostgreSQL queues every event of a statement in one list as its rows go (AfterTriggerSaveEvent), so the
+//! FROM o, ..`), or of two that read nothing of each other. PostgreSQL queues every event of a statement in one list as its rows go (AfterTriggerSaveEvent), so the
 //! order is the plan's pull order. Here `x`'s events all come first, and `ordered` holds where PostgreSQL's do too, by `y`'s
 //! plan: each row of `y` is made after its CTE Scan of `x` gave a row or its end, and either `x` writes at most one row, or a
 //! Hash, Sort or Agg above that scan has read `x` to its end by then. Neither target fires statement or
@@ -18,10 +18,14 @@ use crate::graph::Gx;
 /// Every two of `writes`, the statement's writes that fire row triggers (pipeline, desc), queue their events in
 /// PostgreSQL's order. `one_row`: a write of at most one row (rowop.rs).
 pub(super) fn ordered(gx: &Gx<'_, '_>, writes: &[(usize, &WriteDesc<'_>)], one_row: &dyn Fn(usize, &WriteDesc<'_>) -> bool) -> bool {
+    // statement triggers of one relation and command fire once for all its ModifyTables (trigger.c), before the first row and
+    // after the last
+    let plain = |w: &WriteDesc<'_>| w.merge.is_none() && w.on_conflict.is_none();
+    let once = writes.iter().all(|w| plain(w.1) && w.1.cmd == writes[0].1.cmd && w.1.plan.target_rel == writes[0].1.plan.target_rel);
     let quiet = |w: &WriteDesc<'_>| {
         use gravity_decompose::ops::modifytable::trig_facts::TrigExt;
-        let still = |t: TrigExt| t.known && (t.statement | t.transition) & super::rowop::write_bits(w) == 0;
-        w.route.is_none() && w.targets.len() <= 1 && w.merge.is_none() && core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).all(|r| still(gx.facts.trig_ext(r)))
+        let still = |t: TrigExt| t.known && (t.transition | if once { 0 } else { t.statement }) & super::rowop::write_bits(w) == 0;
+        w.route.is_none() && w.targets.len() <= 1 && core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).all(|r| still(gx.facts.trig_ext(r)))
     };
     let after = |x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)| {
         let Some(id) = gx.graph.init_plans.iter().find(|i| i.pipeline as usize == x.0 && matches!(i.link, SubLink::Cte)).map(|i| i.plan_id) else { return false };

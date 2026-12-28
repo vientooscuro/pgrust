@@ -44,6 +44,10 @@ pub(crate) fn cte_write(graph: &PipelineGraph<'_>, k: usize) -> bool {
 /// and each writer beside it. Fail closed: a check option of no single write plan, and two writers beside of one relation
 /// whose facts would mix (a writer beside's are found by its relation), refuse by name.
 pub(crate) fn set(reg: &mut HostRegistry, program: &Program, pstmt: &'static PlannedStmt<'static>, tpl: &[CheckTpl], checks: Option<Vec<CheckSpec>>) -> Result<(), Refused> {
+    if program.write.cte && program.write.cmd == Cmd::Merge {
+        let Some(ops) = program_merge(program, pstmt) else { return crate::admit::refuse("hosts", MERGE_UNTOLD) };
+        reg.set_merge_ops(ops);
+    }
     // D3348: a writer beside finds its modified columns by its relation and command (`modified_cols_by_rel`, each
     // writing CTE's own): fail closed when two writing CTEs of one relation and command update different columns.
     // D3623: unless every writer beside names its own ModifyTable (`WriteAt::node`), which it finds its columns by
@@ -77,28 +81,40 @@ pub(crate) fn set(reg: &mut HostRegistry, program: &Program, pstmt: &'static Pla
     if let Some(c) = own.next().filter(|c| !c.is_empty()) {
         reg.set_checks(c);
     }
-    let facts = program.writes.iter().zip(own).map(|(w, c)| {
-        let merge = if w.plan.cmd == Cmd::Merge { merge_ops(pstmt, rel(&w.plan)) } else { MergeOps::NONE };
-        (rel(&w.plan), (!c.is_empty()).then(|| Rc::from(c)), merge) // alloc: Program
-    });
-    reg.set_beside(facts.collect()); // alloc: Program
+    let mut facts = Vec::with_capacity(program.writes.len()); // alloc: Program
+    for (w, c) in program.writes.iter().zip(own) {
+        let merge = match w.plan.cmd == Cmd::Merge {
+            true => match one_merge(pstmt, &|id| id == w.node) {
+                Some(ops) => ops,
+                None => return crate::admit::refuse("hosts", MERGE_UNTOLD),
+            },
+            false => MergeOps::NONE,
+        };
+        facts.push((rel(&w.plan), (!c.is_empty()).then(|| Rc::from(c)), merge)); // alloc: Program
+    }
+    reg.set_beside(facts);
     Ok(())
 }
 
-/// The subcommands of the program's write when it is a writing CTE's MERGE (a SELECT over it).
-pub(crate) fn program_write_merge(program: &Program, pstmt: &'static PlannedStmt<'static>) -> Option<MergeOps> {
-    (program.write.cte && program.write.cmd == Cmd::Merge).then(|| merge_ops(pstmt, rel(&program.write)))
+/// The subcommands of the program's own write, a writing CTE's MERGE (a SELECT over it): its ModifyTable is the one MERGE no
+/// writer beside names (`WriteAt::node`); `None` when that is not exactly one.
+fn program_merge(program: &Program, pstmt: &'static PlannedStmt<'static>) -> Option<MergeOps> {
+    one_merge(pstmt, &|id| !program.writes.iter().any(|w| w.node == id))
 }
 
-/// The subcommands of the one writing CTE's MERGE into `rel` (its root or a result relation), `statement::subcommands`
-/// of its ModifyTable; none when no such ModifyTable or several.
-fn merge_ops(pstmt: &'static PlannedStmt<'static>, rel: u32) -> MergeOps {
-    let relid = |rti: u32| crate::shapes::rte(pstmt, rti).map(|r| r.relid);
-    let of = |m: &&types_nodes::plannodes::ModifyTable<'static>| m.rootRelation != 0 && relid(m.rootRelation) == Some(rel) || m.resultRelations.iter().any(|r| relid(r as u32) == Some(rel));
-    let mut mts = pstmt.subplans.iter().flatten().filter_map(|n| n.as_modify_table()).filter(|m| m.operation == CmdType::CMD_MERGE && !m.canSetTag).filter(of);
-    let (Some(mt), None) = (mts.next(), mts.next()) else { return MergeOps::NONE };
-    super::statement::subcommands(mt)
+/// The subcommands (`statement::subcommands`) of the one writing CTE's MERGE whose ModifyTable's plan node `of` takes, never
+/// told by its relation, which another MERGE may write too; `None` when not exactly one.
+fn one_merge(pstmt: &'static PlannedStmt<'static>, of: &dyn Fn(i32) -> bool) -> Option<MergeOps> {
+    let mts = pstmt.subplans.iter().flatten().filter_map(|n| n.as_modify_table());
+    let mut own = mts.filter(|m| m.operation == CmdType::CMD_MERGE && !m.canSetTag && of(m.plan.plan_node_id));
+    match (own.next(), own.next()) {
+        (Some(mt), None) => Some(super::statement::subcommands(mt)),
+        _ => None,
+    }
 }
+
+/// A writing CTE's MERGE whose ModifyTable is not told: with no subcommands its statement triggers would not fire.
+const MERGE_UNTOLD: &str = "a writing CTE's MERGE whose ModifyTable is not exactly one of the plan's";
 
 /// D1687: each writing CTE's `insertedCols` / `updatedCols` (its own ModifyTable's, `canSetTag` false: the first of its
 /// result relations that carries a `perminfoindex`, a routed write's root), by its relation and command, which a writer

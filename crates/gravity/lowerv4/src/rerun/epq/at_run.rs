@@ -128,7 +128,9 @@ pub(crate) fn beside(gx: &Gx<'_, '_>, k: usize, w: &gravity_decompose::ops::shar
 
 /// Write `w`'s recheck is refused at run time: its rows need a position alone, whatever made them.
 pub(crate) fn refused_write(gx: &Gx<'_, '_>, w: &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>) -> bool {
-    REFUSED.with_borrow(|r| r.iter().any(|&k| gx.pipelines()[k].ops.iter().any(|o| matches!(o, Op::Write(x) if core::ptr::eq(x, w)))))
+    let at = (w as *const gravity_decompose::ops::shared::modifytable::WriteDesc<'_>).cast::<()>();
+    let own = |o: &Op<'_>| matches!(o, Op::Write(x) if core::ptr::eq(core::ptr::from_ref(x).cast::<()>(), at));
+    REFUSED.with_borrow(|r| r.iter().any(|&k| gx.pipelines()[k].ops.iter().any(own)))
 }
 
 /// The recheck met: the statement's error.

@@ -261,7 +261,7 @@ pub(crate) fn order<T>(gx: &Gx<'_, '_>, items: &mut Vec<T>, k: impl Fn(&T) -> us
 
 /// The groups (`groups`' shape) of the data-modifying CTEs nothing reads, none with a RETURNING list, under a statement that
 /// writes and locks nothing itself, in the order PostgreSQL's ExecPostprocessPlan runs them (the later CTE plan first), where
-/// their row triggers' order shows (rowop.rs `trigger_order_basic`; write_order.rs asks). Each runs one after the other here
+/// their triggers' order shows (two of them at least fire any; write_order.rs asks). Each runs one after the other here
 /// too, in the program's place of the first; `None` where that place comes before a CTE's store one of them reads, or a slot
 /// number is made in a group and outside it (the driver frees by index).
 pub(super) fn tails<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
@@ -282,8 +282,8 @@ pub(super) fn tails<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> 
         return None;
     }
     let heads: PgVec<'_, usize> = (0..n).filter(|&k| write(k).is_some_and(|w| w.returning.is_none()) && readers(k).is_empty()).collect_in(mcx);
-    // (the trigger facts of every target last: a relcache entry each)
-    if heads.len() < 2 || heads.iter().any(|&k| ps[k].ops.iter().any(crate::graph::is_arm)) || super::rowop::trigger_order_basic(gx) {
+    let fires = |k: usize| write(k).is_some_and(|w| w.targets.iter().map(|t| t.relid).chain([w.plan.target_rel]).chain(w.route.as_ref().map(|r| r.root_relid)).any(|r| gx.facts.trig_ext(r) != TrigExt::NONE));
+    if heads.len() < 2 || heads.iter().any(|&k| ps[k].ops.iter().any(crate::graph::is_arm)) || heads.iter().filter(|&&k| fires(k)).count() < 2 {
         return None;
     }
     let mut groups: PgVec<'_, PgVec<'_, usize>> = heads.iter().map(|&c| mcx::pg_vec![in mcx; c]).collect_in(mcx);

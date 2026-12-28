@@ -338,10 +338,9 @@ pub(super) fn admit_any(b: &mut Backend, mcx: Mcx<'static>, pstmt: &'static Plan
         // D3623: a writing CTE's write as the program's own (a SELECT over writing CTEs) reads its own ModifyTable's
         let own = crate::ops::modifytable::beside::program_write_cols(&a.program, pstmt);
         a.registry.set_modified_cols(own.or_else(|| admit::modified_cols(pstmt)));
-        if a.cmd == Cmd::Merge {
-            // a writing CTE's MERGE as the program's own reads its own ModifyTable's
-            let own = crate::ops::modifytable::beside::program_write_merge(&a.program, pstmt);
-            a.registry.set_merge_ops(own.unwrap_or_else(|| crate::ops::modifytable::statement::merge_ops(pstmt)));
+        // (a writing CTE's MERGE as the program's own: ops/modifytable/beside.rs `set`)
+        if a.cmd == Cmd::Merge && !a.program.write.cte {
+            a.registry.set_merge_ops(crate::ops::modifytable::statement::merge_ops(pstmt));
         }
     }
     if let Some(a) = a.as_ref() {

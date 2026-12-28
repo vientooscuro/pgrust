@@ -351,9 +351,12 @@ fn trigger_order_kept(gx: &crate::graph::Gx<'_, '_>) -> bool {
 }
 
 /// `trigger_order_kept` by the writes' places alone.
-pub(super) fn trigger_order_basic(gx: &crate::graph::Gx<'_, '_>) -> bool {
+fn trigger_order_basic(gx: &crate::graph::Gx<'_, '_>) -> bool {
     let fired = fired(gx);
-    if fired.iter().all(|f| f.0 == fired[0].0) {
+    // one ModifyTable, its arms counted once; two of one relation order their events as any two do
+    let arm = |k: usize| gx.pipelines()[k].ops.iter().any(crate::graph::is_arm);
+    let one = |f: &Fired<'_, '_>| f.0 == fired[0].0 && arm(f.2 .0) && arm(fired[0].2 .0) && gx.cte_write(f.2 .0) == gx.cte_write(fired[0].2 .0);
+    if fired.len() < 2 || fired.iter().all(one) {
         return true;
     }
     (main_writes(gx) && fired.iter().all(|f| !f.1)) || one_row_chain(gx)
