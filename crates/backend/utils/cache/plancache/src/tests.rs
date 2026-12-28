@@ -37,7 +37,7 @@ thread_local! {
     static USAGE_TITLES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-const RUNG_COSTS: [f64; 5] = [50.0, 10.0, 30.0, 5.0, 40.0];
+const RUNG_COSTS: [f64; 12] = [50.0, 10.0, 30.0, 5.0, 40.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0];
 
 fn stub_planner<'a, 'mcx>(
     mcx: mcx::Mcx<'mcx>,
@@ -391,6 +391,46 @@ fn a_cursors_other_plan_leaves_the_source_as_it_was() {
 }
 
 #[test]
+fn a_reads_search_is_remembered_for_its_reader() {
+    install();
+    push_snapshot();
+    let h = make_saved_source(true);
+    let refused = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    let ask = |reader, answer| {
+        let mut asked = 0;
+        let found = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Read, reader, &mut |_, _| Ok({ asked += 1; answer })).unwrap();
+        found.into_iter().for_each(ReleaseCachedPlan);
+        asked
+    };
+    let all = RUNG_COSTS.len();
+    assert_eq!((ask(0, false), ask(0, false), ask(0, false)), (all, all, 0), "given up after the second search");
+    assert_eq!(ask(1, false), all, "another reader's search is its own");
+    assert_eq!(with_source(h, |src| src.rung), None);
+    assert_eq!(ask(1, true), 1);
+    ReleaseCachedPlan(refused);
+    DropCachedPlan(h);
+}
+
+#[test]
+fn an_admitted_plan_takes_the_slot_of_the_arguments_it_was_built_for() {
+    install();
+    push_snapshot();
+    let h = make_saved_source(true);
+    with_int_param(7, |params| {
+        let (refused, _) = GetBoundPlan(h, params).unwrap();
+        let mut admit = |_: CachedPlanHandle, _: &'static PlannedStmt<'static>| Ok(true);
+        let new = GetAdmittedPlan(h, params, QueryEnvHandle::NULL, refused, Search::Read, 0, &mut admit).unwrap().unwrap();
+        ReleaseCachedPlan(refused);
+        let calls = PLANNER_CALLS.with(Cell::get);
+        let (again, _) = GetBoundPlan(h, params).unwrap();
+        assert_eq!((again, PLANNER_CALLS.with(Cell::get)), (new, calls), "the same arguments search no more");
+        ReleaseCachedPlan(again);
+        ReleaseCachedPlan(new);
+    });
+    DropCachedPlan(h);
+}
+
+#[test]
 fn a_refused_plan_gives_way_to_the_cheapest_admitted_one() {
     install();
     push_snapshot();
@@ -405,7 +445,7 @@ fn a_refused_plan_gives_way_to_the_cheapest_admitted_one() {
         Ok(false)
     });
     assert!(none.unwrap().is_none());
-    assert_eq!(asked, [5.0, 10.0, 30.0, 40.0, 50.0], "the cheapest first");
+    assert_eq!(asked, [5.0, 10.0, 30.0, 40.0, 50.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0], "the cheapest first");
     assert_eq!(with_source(h, |s| (s.rung, s.gplan)), (None, Some(refused)));
     // the cheapest is refused too: the next one runs, and takes the generic slot
     let new = GetAdmittedPlan(h, ParamListHandle::NULL, QueryEnvHandle::NULL, refused, Search::Write, 0, &mut |p, _| Ok(cost(p) > 5.0)).unwrap().unwrap();
