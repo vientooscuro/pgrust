@@ -1,0 +1,340 @@
+Parsed test spec with 3 sessions
+
+starting permutation: b1 v1 upd c1 see
+step b1: BEGIN;
+step v1: UPDATE rst_t SET v = v + 100 WHERE k <= 4;
+step upd: UPDATE rst_t t SET v = t.v + x.w FROM (SELECT k, max(w) w FROM rst_s GROUP BY k) x WHERE t.k = x.k AND (SELECT n FROM rst_u u WHERE u.g = t.g LIMIT 1) > 1 RETURNING t.k, t.g, t.v; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+k|g|  v
+-+-+---
+1|1|121
+2|2|142
+3|3|163
+6|2|126
+7|3|147
+(5 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g|  v
+-+-+---
+1|1|121
+2|2|142
+3|3|163
+4|0|140
+5|1| 50
+6|2|126
+7|3|147
+8|0| 80
+(8 rows)
+
+
+starting permutation: b1 g1 upd c1 see
+step b1: BEGIN;
+step g1: UPDATE rst_t SET g = g + 1 WHERE k <= 4;
+step upd: UPDATE rst_t t SET v = t.v + x.w FROM (SELECT k, max(w) w FROM rst_s GROUP BY k) x WHERE t.k = x.k AND (SELECT n FROM rst_u u WHERE u.g = t.g LIMIT 1) > 1 RETURNING t.k, t.g, t.v; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+k|g|  v
+-+-+---
+1|2| 21
+2|3| 42
+3|4| 63
+6|2|126
+7|3|147
+(5 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g|  v
+-+-+---
+1|2| 21
+2|3| 42
+3|4| 63
+4|1| 40
+5|1| 50
+6|2|126
+7|3|147
+8|0| 80
+(8 rows)
+
+
+starting permutation: b1 k1 upd c1 see
+step b1: BEGIN;
+step k1: UPDATE rst_t SET k = k + 20 WHERE k = 2;
+step upd: UPDATE rst_t t SET v = t.v + x.w FROM (SELECT k, max(w) w FROM rst_s GROUP BY k) x WHERE t.k = x.k AND (SELECT n FROM rst_u u WHERE u.g = t.g LIMIT 1) > 1 RETURNING t.k, t.g, t.v; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+k|g|  v
+-+-+---
+1|1| 21
+3|3| 63
+6|2|126
+7|3|147
+(4 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+ k|g|  v
+--+-+---
+ 1|1| 21
+ 3|3| 63
+ 4|0| 40
+ 5|1| 50
+ 6|2|126
+ 7|3|147
+ 8|0| 80
+22|2| 20
+(8 rows)
+
+
+starting permutation: b1 d1 upd c1 see
+step b1: BEGIN;
+step d1: DELETE FROM rst_t WHERE k = 2;
+step upd: UPDATE rst_t t SET v = t.v + x.w FROM (SELECT k, max(w) w FROM rst_s GROUP BY k) x WHERE t.k = x.k AND (SELECT n FROM rst_u u WHERE u.g = t.g LIMIT 1) > 1 RETURNING t.k, t.g, t.v; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+k|g|  v
+-+-+---
+1|1| 21
+3|3| 63
+6|2|126
+7|3|147
+(4 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g|  v
+-+-+---
+1|1| 21
+3|3| 63
+4|0| 40
+5|1| 50
+6|2|126
+7|3|147
+8|0| 80
+(7 rows)
+
+
+starting permutation: b1 v1 del c1 see
+step b1: BEGIN;
+step v1: UPDATE rst_t SET v = v + 100 WHERE k <= 4;
+step del: DELETE FROM rst_t t USING (SELECT k, max(w) w FROM rst_s GROUP BY k) x WHERE t.k = x.k AND (SELECT t.g + 100) > 1 RETURNING t.k, t.v, x.w; <waiting ...>
+step c1: COMMIT;
+step del: <... completed>
+k|  v| w
+-+---+--
+1|110|11
+2|120|22
+3|130|33
+4|140|44
+6| 60|66
+7| 70|77
+8| 80|88
+(7 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g| v
+-+-+--
+5|1|50
+(1 row)
+
+
+starting permutation: b1 g1 mrg c1 see
+step b1: BEGIN;
+step g1: UPDATE rst_t SET g = g + 1 WHERE k <= 4;
+step mrg: MERGE INTO rst_t t USING (SELECT k, max(w) w FROM rst_s GROUP BY k) x ON t.k = x.k AND (SELECT n FROM rst_u u WHERE u.g = t.g LIMIT 1) > 1 WHEN MATCHED THEN UPDATE SET v = x.w RETURNING t.k, t.v; <waiting ...>
+step c1: COMMIT;
+step mrg: <... completed>
+k| v
+-+--
+1|11
+2|22
+3|33
+6|66
+7|77
+(5 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g| v
+-+-+--
+1|2|11
+2|3|22
+3|4|33
+4|1|40
+5|1|50
+6|2|66
+7|3|77
+8|0|80
+(8 rows)
+
+
+starting permutation: b1 v1 lck c1
+step b1: BEGIN;
+step v1: UPDATE rst_t SET v = v + 100 WHERE k <= 4;
+step lck: SELECT t.k, t.g, t.v, x.w FROM rst_t t JOIN (SELECT k, max(w) w FROM rst_s GROUP BY k) x ON t.k = x.k WHERE (SELECT n FROM rst_u u WHERE u.g = t.g LIMIT 1) > 1 FOR UPDATE OF t; <waiting ...>
+step c1: COMMIT;
+step lck: <... completed>
+k|g|  v| w
+-+-+---+--
+1|1|110|11
+2|2|120|22
+3|3|130|33
+6|2| 60|66
+7|3| 70|77
+(5 rows)
+
+
+starting permutation: b1 k1 lck c1
+step b1: BEGIN;
+step k1: UPDATE rst_t SET k = k + 20 WHERE k = 2;
+step lck: SELECT t.k, t.g, t.v, x.w FROM rst_t t JOIN (SELECT k, max(w) w FROM rst_s GROUP BY k) x ON t.k = x.k WHERE (SELECT n FROM rst_u u WHERE u.g = t.g LIMIT 1) > 1 FOR UPDATE OF t; <waiting ...>
+step c1: COMMIT;
+step lck: <... completed>
+k|g| v| w
+-+-+--+--
+1|1|10|11
+3|3|30|33
+6|2|60|66
+7|3|70|77
+(4 rows)
+
+
+starting permutation: b1 g1 agg c1 see
+step b1: BEGIN;
+step g1: UPDATE rst_t SET g = g + 1 WHERE k <= 4;
+step agg: UPDATE rst_t t SET v = (SELECT count(*) * 1000 + sum(u.n) FROM rst_u u WHERE u.g <= t.g) WHERE k <= 6 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step agg: <... completed>
+k|g|   v
+-+-+----
+1|2|3009
+2|3|4018
+3|4|5030
+4|1|2003
+5|1|2003
+6|2|3009
+(6 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g|   v
+-+-+----
+1|2|3009
+2|3|4018
+3|4|5030
+4|1|2003
+5|1|2003
+6|2|3009
+7|3|  70
+8|0|  80
+(8 rows)
+
+
+starting permutation: b1 g1 agw c1 see
+step b1: BEGIN;
+step g1: UPDATE rst_t SET g = g + 1 WHERE k <= 4;
+step agw: DELETE FROM rst_t t WHERE (SELECT sum(u.n) FROM rst_u u WHERE u.g <= t.g) > 3 RETURNING *; <waiting ...>
+step c1: COMMIT;
+step agw: <... completed>
+k|g| v
+-+-+--
+2|3|20
+3|4|30
+6|2|60
+7|3|70
+(4 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g| v
+-+-+--
+1|2|10
+4|1|40
+5|1|50
+8|0|80
+(4 rows)
+
+
+starting permutation: b1 g1 cte c1 see
+step b1: BEGIN;
+step g1: UPDATE rst_t SET g = g + 1 WHERE k <= 4;
+step cte: WITH c AS MATERIALIZED (SELECT k, w FROM rst_s) UPDATE rst_t t SET v = (SELECT sum(w) FROM c WHERE c.k <= t.k + t.g) RETURNING *; <waiting ...>
+step c1: COMMIT;
+step cte: <... completed>
+k|g|  v
+-+-+---
+1|2| 66
+2|3|110
+3|4|253
+4|1|110
+5|1|176
+6|2|341
+7|3|550
+8|0|341
+(8 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g|  v
+-+-+---
+1|2| 66
+2|3|110
+3|4|253
+4|1|110
+5|1|176
+6|2|341
+7|3|550
+8|0|341
+(8 rows)
+
+
+starting permutation: b1 k1 cte c1 see
+step b1: BEGIN;
+step k1: UPDATE rst_t SET k = k + 20 WHERE k = 2;
+step cte: WITH c AS MATERIALIZED (SELECT k, w FROM rst_s) UPDATE rst_t t SET v = (SELECT sum(w) FROM c WHERE c.k <= t.k + t.g) RETURNING *; <waiting ...>
+step c1: COMMIT;
+step cte: <... completed>
+ k|g|  v
+--+-+---
+ 1|1| 33
+22|2|671
+ 3|3|176
+ 4|0|110
+ 5|1|176
+ 6|2|341
+ 7|3|550
+ 8|0|341
+(8 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+ k|g|  v
+--+-+---
+ 1|1| 33
+ 3|3|176
+ 4|0|110
+ 5|1|176
+ 6|2|341
+ 7|3|550
+ 8|0|341
+22|2|671
+(8 rows)
+
+
+starting permutation: b1 v1 cti c1 see
+step b1: BEGIN;
+step v1: UPDATE rst_t SET v = v + 100 WHERE k <= 4;
+step cti: WITH c AS MATERIALIZED (SELECT k, w FROM rst_s) DELETE FROM rst_t t USING rst_u u WHERE u.g = t.g AND (SELECT count(*) FROM c WHERE c.k <= t.k) > t.g RETURNING t.*; <waiting ...>
+step c1: COMMIT;
+step cti: <... completed>
+k|g|  v
+-+-+---
+8|0| 80
+4|0|140
+5|1| 50
+6|2| 60
+7|3| 70
+(5 rows)
+
+step see: SELECT * FROM rst_t ORDER BY k;
+k|g|  v
+-+-+---
+1|1|110
+2|2|120
+3|3|130
+(3 rows)
+

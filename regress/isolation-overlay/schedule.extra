@@ -506,3 +506,4 @@ test: lockrows-cte-in-subplan
 test: write-cte-recheck-guards
 test: write-merge-join-recheck
 test: recheck-reads-on-cte
+test: recheck-sorted-target
