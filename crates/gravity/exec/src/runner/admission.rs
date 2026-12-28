@@ -401,6 +401,15 @@ fn seed_pull(a: &Admitted) -> bool {
     loud(&a.program) || a.graph.as_ref().is_some_and(|g| g.arms.iter().any(|x| loud(&x.program)) || g.inits.iter().any(|x| loud(&x.program)))
 }
 
+/// A recursive union this plan reads before a table that may stop its reader (`GEN_ARG_EAGER`). PostgreSQL's own plan of
+/// the statement may find that table empty and never read the union, which may have no end.
+pub(crate) fn eager_union(a: &Admitted) -> bool {
+    use gravity_kernels::ops::setop::entries::GEN_ARG_EAGER;
+    use gravity_program::protos::ProtoKind;
+    let eager = |p: &gravity_program::Program| p.v4.as_ref().is_some_and(|d| d.protos.iter().any(|x| x.kind == ProtoKind::Generation && x.arg & GEN_ARG_EAGER != 0));
+    eager(&a.program) || a.graph.as_ref().is_some_and(|g| g.arms.iter().any(|x| eager(&x.program)) || g.inits.iter().any(|x| eager(&x.program)))
+}
+
 /// D2805: a counted pull of a sorted set operation on the statement's root path whose left input may raise: PG hands on each
 /// left group's rows as it reads them (nodeSetOp.c setop_retrieve_sorted), the lowering reads the left whole at the first pull.
 const LOUD_SET_PULL: &str = "Shape: a sorted set operation whose left input can raise, read on the statement's root path under a pull that may count its rows (a cursor FETCH n or MOVE, an SPI cursor or a PL/pgSQL FOR loop, a SQL function's lazy row, a bounded Execute): PG reads the left row by row and returns the rows it read, the lowering reads the left whole at the first pull (D2805)";

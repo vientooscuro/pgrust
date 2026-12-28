@@ -131,7 +131,10 @@ impl<A: Allocator + Clone> FreeSchedule<A> {
                 }
                 None => program.last_consumer(q),
             };
-            (parts.unwrap_or(0).max(free), free)
+            // a deferred producer's slot opens as the runner steps past it, and it runs beside its probe: a spill-partition
+            // pipe before that probe is not its last reader
+            let end = parts.filter(|&k| k > free).map_or(free, |k| k.max(program.lazy_runner(q)));
+            (end, free)
         };
         let mut at = Vec::with_capacity_in(n + 1, a.clone());
         at.resize(n + 1, 0u32);

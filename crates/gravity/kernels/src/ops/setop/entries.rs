@@ -33,6 +33,10 @@ pub const GEN_ARG_LOUD: u64 = 1 << 63;
 /// only (D439's owed cap), as PG computes no row past the run's count.
 pub const GEN_ARG_THIN: u64 = 1 << 62;
 
+/// `ProtoKind::Generation`'s `arg` bit: this plan reads the union before a table that may stop its reader (decompose
+/// `IterDesc::eager`): no replacement for a refused plan, which may never read it (exec admission `eager_union`).
+pub const GEN_ARG_EAGER: u64 = 1 << 61;
+
 /// D2805: the keyed SetOp proto's `arg` bit lowerv4 ops/setop/lower.rs sets for a sorted set operation on the statement's
 /// root path whose left input streams a raise (decompose `SetDesc::Set::pull_loud`): PG hands on each left group's rows as
 /// it reads them (nodeSetOp.c setop_retrieve_sorted), the grouped form reads the left whole at the first pull. exec

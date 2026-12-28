@@ -664,6 +664,11 @@ impl Program {
         last_consumer_in(&self.pipelines, producer)
     }
 
+    /// The pipeline whose run holds the deferred run of pipeline `i` (`lazy_for`'s chain); `i` itself when it is not lazy.
+    pub fn lazy_runner(&self, i: usize) -> usize {
+        lazy_probe(&self.pipelines, i)
+    }
+
     /// A worker's partial region for the program-constant breakers (the largest of them).
     pub fn worker_partial_bytes(&self) -> u32 {
         self.slots.fixed_max()

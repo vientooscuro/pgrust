@@ -42,7 +42,7 @@ impl<'g> Mechs<'g> {
                 source.fetch_bound(px, k, cut);
             }
         }
-        if px.lazy.iter().any(|l| l.1 == k) {
+        if px.lazy.iter().any(|l| l.1 == k) || px.waits.contains(&k) {
             source.in_order();
         }
         let (site, from) = px.making(src, k, |px| {

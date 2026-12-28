@@ -758,6 +758,12 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
         Ok(l) => l,
         Err(why) => crate::refuse!(node, Reason::Bug { payload: why }),
     };
+    if px.late_union.get() {
+        let eager = gravity_kernels::ops::setop::entries::GEN_ARG_EAGER;
+        let gx = px.gx;
+        let endless = |p: &&mut gravity_program::protos::Proto| p.kind == ProtoKind::Generation && !crate::ops::setop::recursive::counted(gx, gx.pipelines()[p.pipeline as usize].node_id);
+        px.protos.iter_mut().filter(endless).for_each(|p| p.arg |= eager);
+    }
     let mut v4 = V4Descs::new(core::mem::take(&mut px.protos));
     v4.lifetimes = lifetimes;
     v4.rewind_reruns = crate::effects::visible::rewind_visible(px.gx).is_some(); // D2651: the entry routes a SCROLL portal

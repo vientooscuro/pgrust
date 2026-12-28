@@ -343,8 +343,9 @@ fn lazy_build(program: &Program, q: usize, consumed: u8) -> Result<usize> {
     let slot = program.pipelines[q].consumes.get(consumed as usize).copied();
     let b = (0..q).rev().find(|&b| program.pipelines[b].lazy_for as usize == q && program.pipelines[b].produces() == slot && slot.is_some());
     // rowsecurity#343 (lowerv4 rerun/spool/arm_fill.rs): a later reader of a lazy build's slot (a streamed write's later
-    // arm, its nest copy over the same Material) waits on it when no earlier reader ran it
-    let b = b.or_else(|| slot.and_then(|s| program.producer_of_slot(q, s)).filter(|&b| program.pipelines[b].lazy_for >= 0 && (program.pipelines[b].lazy_for as usize) < q));
+    // arm, its nest copy over the same Material) waits on it when no earlier reader ran it. Or an earlier one than the
+    // build names: the probe a join's drain is fused into (lowerv4 hashjoin build_class.rs `tail_reader`)
+    let b = b.or_else(|| slot.and_then(|s| program.producer_of_slot(q, s)).filter(|&b| program.pipelines[b].lazy_for >= 0));
     b.ok_or_else(|| Error::BadReturn(gravity_abi::status::build_wait(consumed)))
 }
 
@@ -954,7 +955,7 @@ impl Entry {
         let q = exec.next_pipeline;
         // the reader the build is lazy for (`lazy_build`: a later reader may wait on it too)
         let q0 = exec.node.program().pipelines[b].lazy_for as usize;
-        debug_assert!(q0 <= q, "a build wait for a later pipeline's lazy build");
+        debug_assert!(b < q, "a build wait for a later pipeline's lazy build");
         let program = exec.node.program().clone();
         let _demand = crate::ahead_trace::demand(crate::ahead_trace::Origin::BuildWait, &program, b);
         let r = self.out_of_order(exec, binding, &mut (0..q).filter(|&p| fed_lazy(&program, p, b, q0)), run);

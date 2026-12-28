@@ -401,7 +401,46 @@ pub(crate) fn lazy<'g>(px: &crate::frame::px::Px<'g, '_>, b: usize, q: usize, j:
         }
         return lazy_group_by(px, b, q, &arms[..], consumed, slot, &[]);
     }
+    if endless(px.gx, b, q) {
+        if let Some(first) = tail_reader(px.gx, q) {
+            let rerun = |x: usize| px.gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(x as u16)));
+            px.late_union.set(true);
+            return match px.lazy.contains(&(b, q)) {
+                true => Some(PgVec::new_in(px.mcx())),
+                false if px.ident(q) != q && !rerun(first) && !rerun(q) => lazy_group_by(px, b, first, &[first, q], consumed, slot, &[]),
+                false => None,
+            };
+        }
+    }
+    // PostgreSQL's Right Semi join never builds under an empty outer: its drain, the build's other reader, then opens over
+    // the pending slot, zeroed, and finds no record
+    if let Some(d) = semi_drain(px.gx, b, q, j).filter(|_| endless(px.gx, b, q) && px.ident(q) == q) {
+        px.late_union.set(true);
+        return lazy_group_by(px, b, q, &[q, d], consumed, slot, &[]);
+    }
     lazy_group(px, b, q, consumed, slot, &[])
+}
+
+/// The drain of probe `j` of pipeline `q`, a RIGHT SEMI one over build `b`, when no rerun set runs either.
+fn semi_drain(gx: &Gx<'_, '_>, b: usize, q: usize, j: usize) -> Option<usize> {
+    let ps = gx.pipelines();
+    if !matches!(ps[q].ops.get(j), Some(Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_RIGHT_SEMI, .. }))) {
+        return None;
+    }
+    let rerun = |x: usize| gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(x as u16)));
+    let drains = |d: usize| matches!(ps[d].source, Source::Breaker { slot } if gx.life_of(d, slot).is_some_and(|l| l.0 as usize == b)) && matches!(ps[d].ops.first(), Some(Op::Join(JoinDesc::Drain { matches, .. })) if gx.life_of(d, *matches).is_some_and(|l| l.0 as usize == q));
+    (q + 1..ps.len()).find(|&d| drains(d)).filter(|&d| !rerun(d) && !rerun(q))
+}
+
+/// A fused join drain `q`'s steps are made more than once: into the probe that hands it its matched rows (drain/lower.rs
+/// `Fused`) and that probe's spill pass, then as `q`'s own. That probe reads a build of `q` first, as PostgreSQL's lower
+/// RIGHT or FULL join hands on its matched rows before its unmatched ones. A lazy build is declared for `q`, the last that
+/// may wait for it, so what it reads and its slots' numbers live to `q`; the group is admitted ahead of that probe, which
+/// waits on the pending slot first (driver entry.rs `lazy_build`). Its pipeline, when it is the drain's one arm.
+pub(crate) fn tail_reader(gx: &Gx<'_, '_>, q: usize) -> Option<usize> {
+    let Some(Op::Join(JoinDesc::Drain { matches, .. })) = gx.pipelines()[q].ops.first() else { return None };
+    let k = gx.life_of(q, *matches).map(|l| l.0 as usize).filter(|&k| k < q)?;
+    (gx.spooled_drain(k).is_none() && gx.run_arms(k).is_empty()).then_some(k)
 }
 
 /// D3379 FAMCLAIM HASH (`lazy`): the pipelines that read build `b`'s product, ascending, when there are two or more, `q`
@@ -505,7 +544,7 @@ fn lazy_group_with<'g>(px: &crate::frame::px::Px<'g, '_>, b: usize, q: usize, re
         && group.last() == Some(&b)
         && group.iter().all(|&x| !px.pass_after.contains(&x))
         && only(b, readers)
-        && !tail_reads(gx, b, q)
+        && !tail_reads(gx, b, q, readers)
         && group[..group.len() - 1].iter().all(|&x| only(x, &all) || inner && only(x, &mcx::concat_in(&[&all[..], readers], gx.mcx)[..]))
         && !px.lazy.iter().any(|&(x, _)| group.contains(&x) || x == q)
         && (group[0] + 1..q).filter(|&c| !all.contains(&c) && !before.contains(&c) && !later.contains(&c)).all(|x| {
@@ -531,12 +570,13 @@ fn lazy_group_with<'g>(px: &crate::frame::px::Px<'g, '_>, b: usize, q: usize, re
 
 /// `q` is a drain that no spool feeds, or its probe pipeline, and the drain's ops past the join read build `b`: both
 /// pipelines run those ops, each in its own call, so a build that waits for one's first row is not there for the other's.
-fn tail_reads(gx: &Gx<'_, '_>, b: usize, q: usize) -> bool {
+/// Not where both are the group's `readers` (`tail_reader`, `semi_drain`): each waits for the build, or finds it done.
+fn tail_reads(gx: &Gx<'_, '_>, b: usize, q: usize, readers: &[usize]) -> bool {
     let ps = gx.pipelines();
     (0..ps.len()).any(|d| {
         let m = ps[d].ops.iter().find_map(|op| if let Op::Join(JoinDesc::Drain { matches, .. }) = op { Some(*matches) } else { None });
         let probe = m.and_then(|m| gx.life_of(d, m)).map(|l| l.0 as usize);
-        probe.is_some_and(|k| d == q || k == q)
+        probe.is_some_and(|k| (d == q || k == q) && !(readers.contains(&d) && readers.contains(&k)))
             && ps[d].desc.consumes.iter().any(|&s| gx.life_of(d, s).is_some_and(|l| l.0 as usize == b))
             && crate::ops::hashjoin::drain::lower::spooled_probe(gx, d).is_none()
     })

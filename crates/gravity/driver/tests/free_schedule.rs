@@ -184,6 +184,24 @@ fn many_arms_free_at_their_consumer() {
     assert_eq!(frees.after(4101), &[(4100, DUE_END | DUE_FREE)][..], "the Sort's slot after the emit");
 }
 
+/// A lazy build (p1) and the sort that feeds it (p0) open as the runner steps past them and run beside a later pipeline
+/// (p3); the spill-partition pipe (p2) before it is not the sort's last reader, so its stream lives until p3 ended.
+#[test]
+fn a_deferred_producers_stream_outlives_an_earlier_partition_pipe() {
+    let lazy = |p: Pipeline| Pipeline { lazy_for: 3, ..p };
+    let pipes = vec![ // alloc: Cold
+        lazy(Pipeline::serial(-1, breaker(BreakerKind::TopK, 0, false), Reason::NoDrivingSite)),
+        lazy(Pipeline::serial(-1, breaker(BreakerKind::HashBuild, 1, false), Reason::NoDrivingSite).consuming_one(0)),
+        Pipeline::serial(-1, breaker(BreakerKind::HashAgg, 2, false), Reason::NoDrivingSite).over_spill_partitions(1),
+        Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[1, 2]),
+    ];
+    let program = build(pipes, vec![]);
+    let frees = FreeSchedule::of(&program, &ArmRuns::of_in(&program, allocator_api2::alloc::Global));
+    assert_eq!(frees.after(1), &[(0, DUE_FREE)][..], "the sort's slot frees once the build read it");
+    assert!(frees.after(2).is_empty(), "nothing ends after the partition pipe");
+    assert!(frees.after(3).contains(&(0, DUE_END)), "the sort's stream ends with the pipeline the build ran beside");
+}
+
 /// `footprint` at floor-carrying and plain grants, W0 / W2 / W8, over the random programs and the 4100-arm shape: the same
 /// bytes as its walk over every earlier producer reserved (the digest was taken with that walk, trunk 583e87bbf1a; re-taken
 /// for D2894, whose hash floors past 8 MiB stop at each breaker's modeled need, the rest of the floor address space: the

@@ -1054,7 +1054,7 @@ fn end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
     // (`pipeline_desc`): each claim's call of an eligible one opens (frame.rs), which would clear the flag mid-run
     let rerun = gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(k as u16)));
     let flag = rerun.then(|| px.frame_word(WordKey::UnionFlag { union: op_node(gx, d, jd) as u32 }) as i32 * 8);
-    let par = !limit && !rerun && matches!(gx.pipelines()[k].desc.parallel, gravity_program::Parallel::Eligible);
+    let par = !limit && !rerun && !px.serial.contains(&ident) && matches!(gx.pipelines()[k].desc.parallel, gravity_program::Parallel::Eligible);
     let form = match arms.is_none() && par && SinkKind::Ordered.on() {
         true => {
             if !px.protos.iter().any(|p| p.kind == ProtoKind::OrderedSink && p.pipeline as usize == ident) {

@@ -130,6 +130,14 @@ pub struct IterDesc {
     /// is an INNER or SEMI probe's empty table only: lowerv4 ops/setop/recursive.rs refuses unless each later arm reading the
     /// union's store closes its call over that table (frame/iface `later_arm_closes`).
     pub arms_later: bool,
+    /// (decompose ops/setop.rs `hash_join`) a RIGHT or FULL hash join's outer reads the union as it goes under a stop that
+    /// is an INNER or SEMI probe's empty table only: lowerv4 ops/setop/recursive.rs refuses where that join spools its rows,
+    /// as the spool's fill reads the union to its end before the probe that may stop it.
+    pub drained: bool,
+    /// (decompose ops/setop.rs `hash_join`) this plan reads the union before the table that may stop its reader, where
+    /// another plan of the statement may never read it: no replacement for a refused one (exec admission `eager_union`),
+    /// as the union may have no end.
+    pub eager: bool,
 }
 
 pub enum SetDesc<'p> {

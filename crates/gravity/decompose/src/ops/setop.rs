@@ -536,7 +536,7 @@ fn hashes(n: Node<'_>) -> bool {
 /// (`IterDesc::window`, D3373); an Append under a stop reads it (`IterDesc::arms`, D3373); `raised`, every reader that
 /// may stop before the union's end stops only by raising (an EXPR, ROWCOMPARE or MULTIEXPR InitPlan reading it whole
 /// otherwise: D2732's seed wall then holds for calls, not for raises); `Err`: the wall.
-fn readers<'p>(b: &Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) -> Result<(bool, bool, Option<i32>, bool, bool, u64, Option<i32>, bool, bool, bool, bool), &'static str> {
+fn readers<'p>(b: &Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) -> Result<(bool, bool, Option<i32>, bool, bool, u64, Option<i32>, bool, bool, bool, bool, bool, bool), &'static str> {
     let stmt = b.stmt;
     let other = "a recursive union read other than by CteScans under a LIMIT, a projection, a Unique, a Sort, an Agg, a ModifyTable, a hash or merge join PG runs as far or a CTE PG runs to its end (a nested loop's inner, a build or a merge PG may skip, a window not over a sort, a Material, an Append PG may stop, a gate, a SubPlan's tree but an InitPlan the root's one row reads, a CTE read under a LIMIT): not built yet (D2223)";
     let at = stmt.subplans.iter().position(|r| r.and_then(|r| r.as_plan()).is_some_and(|p| p.plan_node_id == ru.plan.plan_node_id));
@@ -549,7 +549,7 @@ fn readers<'p>(b: &Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) -> Result<(bool,
     });
     // a CteScan in a SubPlan's tree is never reached from the root (but in an InitPlan `root_reads` names), so a count short
     // of `scans` refuses
-    let mut r = Reach { stmt, facts: b.facts, arena: b.arena, partial: b.graph.partial, plan_id, found: 0, thin: false, through: false, entered: 0, stopped: false, zero: None, early: false, top: false, root: false, seed_pulls: 0, window: None, lazy_inner: false, arms: false, arms_later: false };
+    let mut r = Reach { stmt, facts: b.facts, arena: b.arena, partial: b.graph.partial, plan_id, found: 0, thin: false, through: false, entered: 0, stopped: false, zero: None, early: false, top: false, root: false, seed_pulls: 0, window: None, lazy_inner: false, arms: false, arms_later: false, drained: false, eager: false };
     // D2212: PG runs a data-modifying CTE to its end whether a reader reads it or not (ExecPostprocessPlan), so its plan is
     // walked first, and the statement's tree then passes over its CteScans
     let mut walked = Ok(());
@@ -619,7 +619,7 @@ fn readers<'p>(b: &Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) -> Result<(bool,
         // D3373: no CteScan reads the union at all (a constant-false gate the planner put over the reader: PG's plan holds the
         // CTE's InitPlan and no scan of it), so neither PG nor the lowering ever runs it (a CTE's plan runs only at its
         // readers' pulls, ops/ctescan)
-        Ok(()) if r.found == scans => Ok((r.thin, r.through, r.zero, !r.early, r.top, r.seed_pulls, r.window, r.arms, r.arms_later, r.early && !stops, r.root)),
+        Ok(()) if r.found == scans => Ok((r.thin, r.through, r.zero, !r.early, r.top, r.seed_pulls, r.window, r.arms, r.arms_later, r.drained, r.eager, r.early && !stops, r.root)),
         _ if r.lazy_inner => Err(LAZY_INNER),
         _ if r.stopped => Err("a recursive union read through another CTE's plan PG may stop before its end (a reader under a LIMIT, a probe an empty build may end, a window): the lowering runs that plan's seed and its once-run builds whole where PG streams the seed and skips a build over an empty work table, so a stopping reader of a non-terminating one never returns (D2212)"),
         _ => Err(other),
@@ -738,6 +738,10 @@ struct Reach<'p, 'f> {
     arms: bool,
     /// D3373 (:99): a later arm of such an Append reads it too (`append_stops`, `IterDesc::arms_later`)
     arms_later: bool,
+    /// A RIGHT or FULL hash join's outer under a probe an empty table may end reads the union as it goes (`IterDesc::drained`)
+    drained: bool,
+    /// A RIGHT, FULL or RIGHT SEMI / ANTI hash join under a reader that may stop reads the union first (`IterDesc::eager`)
+    eager: bool,
 }
 
 impl<'p> Reach<'p, '_> {
@@ -1164,14 +1168,25 @@ impl<'p> Reach<'p, '_> {
         let (outer, hash) = (hj.join.plan.lefttree, hj.join.plan.righttree.and_then(|n| n.as_hash()).ok_or(())?);
         self.thin |= !at.whole;
         if self.holds(outer) {
-            if !matches!(hj.join.jointype, JoinType::JOIN_INNER | JoinType::JOIN_SEMI | JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_RIGHT | JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI) {
+            if !matches!(hj.join.jointype, JoinType::JOIN_INNER | JoinType::JOIN_SEMI | JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_RIGHT | JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI | JoinType::JOIN_FULL) {
                 return Err(());
             }
-            // a RIGHT join hands a matched inner row on as its probe meets it, and the rest at the end (a Right Semi /
-            // Right Anti join's drain, D1922): under a LIMIT PG may stop the outer at a row the lowering's drain reads past
-            let right = matches!(hj.join.jointype, JoinType::JOIN_RIGHT | JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI);
-            if right && (at.early || at.stop) {
+            // a RIGHT or FULL join hands a matched inner row on as its probe meets it, and the rest at the end (a Right Semi /
+            // Right Anti join's drain, D1922): under a LIMIT PG may stop the outer at a row the lowering's drain reads past,
+            // unless the outer's first pull reads the union whole (a hashed Agg or a Sort over it): no later stop reads less.
+            // Under an INNER or SEMI probe's stop alone the probe's own steps hold that probe, which ends them at the row
+            // PG's join stops at, where the drain is fused (lowerv4 refuses a spooled one: `IterDesc::drained`)
+            let right = matches!(hj.join.jointype, JoinType::JOIN_RIGHT | JoinType::JOIN_FULL | JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI);
+            if right && at.stop {
                 return Err(());
+            }
+            self.eager |= right && at.early;
+            if right && at.early && !self.first_pull_whole(outer) {
+                let hands = matches!(hj.join.jointype, JoinType::JOIN_RIGHT | JoinType::JOIN_FULL);
+                if !(hands && at.probe && !(self.partial && at.top) && self.streams(outer)) {
+                    return Err(());
+                }
+                self.drained = true;
             }
             // an INNER, SEMI or RIGHT join's empty table ends PG's read of the outer before its end (a RIGHT join fills the
             // inner side only: PG builds first, and an empty table never reads the outer)
@@ -1359,6 +1374,71 @@ fn srf_ends<'p>(n: Node<'p>, lits: &mut dyn FnMut(Node<'p>)) -> bool {
     plan_kids(n).all(|k| srf_ends(k, lits))
 }
 
+/// The step and the bound of a term that counts one column up to a limit: it gives the column its own value plus a constant,
+/// and scans only the rows of this union's working table where that column is below a constant. With a positive step each
+/// generation starts higher, so the last one is reached whatever the tables hold (the WorkTableScan is on no join's
+/// nullable side: the grammar's rule for WITH RECURSIVE). Neither value is read here: the content key holds them as words,
+/// so lowerv4 decides on them by literal guards (`counted`).
+fn counts_up<'p>(ru: &RecursiveUnion<'p>) -> Option<(Node<'p>, Node<'p>)> {
+    let term = ru.plan.righttree?;
+    let lit = |c: Node<'_>| c.as_const().is_some_and(|c| c.constbyval && !c.constisnull);
+    term.as_plan()?.targetlist.iter().filter_map(|t| t.as_target_entry()).find_map(|t| {
+        let (n, e) = handed(term, t.expr)?;
+        let (op, a, b) = binary(e).filter(|o| matches!(o.0, INT4PL | INT8PL))?;
+        let (var, step) = if lit(b) { (a, b) } else { (b, a) };
+        let (ws, v) = handed(n, var).and_then(|(n, e)| n.as_work_table_scan().zip(e.as_var()))?;
+        if !lit(step) || ws.wtParam != ru.wtParam || v.varattno != t.resno {
+            return None;
+        }
+        let own = |x: Node<'_>| x.as_var().is_some_and(|x| x.varattno == t.resno && x.varno == v.varno && x.varlevelsup == 0);
+        let bound = ws.scan.plan.qual.iter().filter_map(binary).find_map(|(cmp, a, b)| match (op, cmp) {
+            (INT4PL, INT4LT | INT4LE) | (INT8PL, INT8LT | INT8LE) if own(a) && lit(b) => Some(b),
+            (INT4PL, INT4GT | INT4GE) | (INT8PL, INT8GT | INT8GE) if lit(a) && own(b) => Some(a),
+            _ => None,
+        })?;
+        Some((step, bound))
+    })
+}
+
+const INT4LT: u32 = 66;
+const INT4GT: u32 = 147;
+const INT4LE: u32 = 149;
+const INT4GE: u32 = 150;
+const INT4PL: u32 = 177;
+const INT8PL: u32 = 463;
+const INT8LT: u32 = 469;
+const INT8GT: u32 = 470;
+const INT8LE: u32 = 471;
+const INT8GE: u32 = 472;
+
+fn binary<'p>(e: Node<'p>) -> Option<(u32, Node<'p>, Node<'p>)> {
+    let o = e.as_op_expr()?;
+    let mut args = o.args.iter();
+    match (args.next(), args.next(), args.next()) {
+        (Some(a), Some(b), None) => Some((o.opfuncid, a, b)),
+        _ => None,
+    }
+}
+
+/// Expression `e` of plan node `n`, followed through the nodes that hand a child's column on: the node it is computed in, or
+/// the scan whose column it is.
+fn handed<'p>(n: Node<'p>, e: Node<'p>) -> Option<(Node<'p>, Node<'p>)> {
+    crate::walk::stack_check(); // D3748
+    let Some(v) = e.as_var().filter(|v| v.varno < 0) else { return Some((n, e)) };
+    let p = n.as_plan()?;
+    use types_nodes::primnodes::{INNER_VAR, OUTER_VAR};
+    let child = match n.node_tag() {
+        NodeTag::T_NestLoop | NodeTag::T_HashJoin | NodeTag::T_MergeJoin | NodeTag::T_Hash | NodeTag::T_Sort | NodeTag::T_IncrementalSort | NodeTag::T_Material | NodeTag::T_Result => match v.varno {
+            OUTER_VAR => p.lefttree?,
+            INNER_VAR => p.righttree?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let t = child.as_plan()?.targetlist.iter().nth((v.varattno as usize).checked_sub(1)?)?.as_target_entry()?;
+    handed(child, t.expr)
+}
+
 #[inline(never)] // D3748: never inlined into `map`, whose frame a set-operation nest keeps live per level
 fn map_recursive_union<'p>(b: &mut Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) -> Result<Open<'p>, Refusal> {
     let (plan, k) = (&ru.plan, Kind::RecursiveUnion);
@@ -1373,13 +1453,16 @@ fn map_recursive_union<'p>(b: &mut Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) 
     let ends = srf_ends(seed, &mut |c| bounds.push(c)) && srf_ends(term, &mut |c| bounds.push(c));
     let (seed_srf, term_srf) = (project_set(seed), project_set(term));
     let srf = (!ends && (seed_srf || term_srf)).then_some(SRF_WALL);
-    let (thin, through, zero, read_whole, top, root, window, arms, arms_later, raised, read_wall) = match readers(b, ru) {
-        Ok((thin, through, zero, whole, top, pulls, window, arms, later, raised, root)) => {
+    let (thin, through, zero, read_whole, top, root, window, arms, arms_later, drained, eager, raised, read_wall) = match readers(b, ru) {
+        Ok((thin, through, zero, whole, top, pulls, window, arms, later, drained, eager, raised, root)) => {
             b.seed_pulls |= pulls;
-            (thin, through, zero, whole, top, root, window, arms, later, raised, None)
+            (thin, through, zero, whole, top, root, window, arms, later, drained, eager, raised, None)
         }
-        Err(why) => (false, false, None, false, false, false, None, false, false, false, Some(why)),
+        Err(why) => (false, false, None, false, false, false, None, false, false, false, false, false, Some(why)),
     };
+    if let Some((step, bound)) = counts_up(ru) {
+        b.graph.counted.push((id, step, bound));
+    }
     // with#114 (append): a UNION ALL seed keeps its union's Materialize form (`sort::spool` settles it: its arms feed the
     // union's own spool, whose one emit fills the working table): no table end continues over a streamed union's arms
     // (lowerv4 ops/append/lower.rs, D393)
@@ -1582,7 +1665,7 @@ fn map_recursive_union<'p>(b: &mut Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) 
         b.graph.stale_reads.extend(outer.iter().map(|&x| (at, x, id)));
     }
     crate::ops::shared::breaker::consume(b, &mut out, next); // the driver swaps each generation's rows into `work`
-    crate::breakers::lease_iter(b, &mut out, IterDesc { body: body_ix, reruns, work, next, until: IterUntil::Empty, dedup, dedup_colls, dedup_rows, wt_param: ru.wtParam, early_quiet, read_whole, term_volatile, hash_loud, thin, through, wall, zero, pull_loud, stream, seed: seed_set, seed_exact, seed_ahead, calm: calm_early, window, seed_row, arms, arms_later });
+    crate::breakers::lease_iter(b, &mut out, IterDesc { body: body_ix, reruns, work, next, until: IterUntil::Empty, dedup, dedup_colls, dedup_rows, wt_param: ru.wtParam, early_quiet, read_whole, term_volatile, hash_loud, thin, through, wall, zero, pull_loud, stream, seed: seed_set, seed_exact, seed_ahead, calm: calm_early, window, seed_row, arms, arms_later, drained, eager });
     ops::project(&mut out, &plan.targetlist);
     b.graph.note(k);
     Ok(out)

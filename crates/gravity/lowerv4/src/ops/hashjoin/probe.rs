@@ -429,6 +429,14 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let epq = (crate::rerun::epq::marks::epq_probe(gx, k) == Some(j)).then(|| px.frame_word(WordKey::Open { face: Face::Join, k, j: crate::frame::px::key_j(j), i: crate::rerun::epq::marks::EPQ_WORD }) as i32 * 8);
     let prefix_safe = prefix_safe_of(gx, k, j, life.0 as usize, lazy);
     if lazy {
+        // a drain's step (`tail_reader`): each pipeline it is made into may wait for the build, so all of them run on the
+        // leader (a wide drain too)
+        let tail = if endless { crate::ops::hashjoin::build_class::tail_reader(gx, k) } else { None };
+        let ident = px.ident(k);
+        if tail.is_some() {
+            px.serial.push(ident); // alloc: Program
+            px.waits.push(ident); // alloc: Program
+        }
         group.into_iter().flatten().for_each(|x| px.lazy.push((x, k))); // alloc: Program
     }
     let held = qual.iter().map(|&q| px.placed(q).held.len()).sum::<usize>() as u8;
