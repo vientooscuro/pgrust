@@ -183,7 +183,7 @@ fn pin_in<'p>(b: &Builder<'p, '_>, child: &Open<'p>, at: usize, c: i16, fixed: b
         return join.and_then(|op| inner_rows(b, op, at)).and_then(|(p, at, fixed_p)| pin_in(b, p, at, v.varattno, fixed && fixed_p, peer));
     }
     let e = relabels(e);
-    let (Some(attno), Some(v)) = (scan_attno(b, child, e), e.as_var()) else { return None };
+    let (Some(attno), Some(v)) = (scan_attno(b, child, e), e.as_var()) else { return pinned_expr(b, child, e, peer?, fixed) };
     let ty = v.vartype;
     let value = |n: Node<'p>| {
         let n = relabels(n);
@@ -221,6 +221,37 @@ fn pin_in<'p>(b: &Builder<'p, '_>, child: &Open<'p>, at: usize, c: i16, fixed: b
         _ => None,
     };
     filter.or(index)
+}
+
+/// `pin_in` of a column the scan computes (`ORDER BY lower(name)` under `lower(name) = 'x'`): the value side of a scan
+/// filter or a recheck qual that is the consumer's own equality `(op, coll)` over the same expression of the scan's columns
+/// alone. Its calls are built in and not VOLATILE, so the two evaluations of a row give one value.
+fn pinned_expr<'p>(b: &Builder<'p, '_>, child: &Open<'p>, e: Node<'p>, (op, coll): (u32, u32), fixed: bool) -> Option<Node<'p>> {
+    let (rti, _, _) = child.source.relation()?;
+    let mut scan = false;
+    let known = crate::expr::walk(e, &mut |n| match n.as_var() {
+        Some(v) => {
+            scan = true;
+            v.varlevelsup == 0 && v.varno == rti as i32
+        }
+        None => n.as_param().is_none(),
+    });
+    let f = crate::rerun::of_expr(b.stmt, b.facts, b.arena, e);
+    if !known || !scan || crate::expr::has_subplan(e) || f.acts || f.may_write || f.user_call || f.volatility == crate::effects::Volatility::Volatile {
+        return None;
+    }
+    let value = |n: Node<'p>| relabels(n).as_const().is_some() || relabels(n).as_param().is_some_and(|p| fixed || p.paramkind == ParamKind::PARAM_EXTERN);
+    let pins = |q: Node<'p>| -> Option<Node<'p>> {
+        let o = q.as_op_expr().filter(|o| o.args.len() == 2 && o.opno == op && o.inputcollid == coll)?;
+        let (l, r) = (o.args.nth(0), o.args.nth(1));
+        let is = |n: Node<'p>| types_nodes::equal(relabels(n), e);
+        if is(l) && value(r) { Some(r) } else if is(r) && value(l) { Some(l) } else { None }
+    };
+    let filter = child.ops.iter().find_map(|op| if let Op::Filter(q) = op { pins(*q) } else { None });
+    filter.or_else(|| match &child.source {
+        Source::Index { recheck, .. } | Source::Bitmap { recheck, .. } => recheck.iter().find_map(pins),
+        _ => None,
+    })
 }
 
 /// The peer and image walks (`pinned_peer_at`, `pinned_word`; D3874) over a union's rows: the value that pins column

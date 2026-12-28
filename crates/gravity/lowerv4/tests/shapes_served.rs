@@ -57,3 +57,9 @@ fn a_raising_build_past_an_earlier_held_one_lowers() {
     let l = lowered("insert-two-raising-builds.plan");
     assert!(l.descs.pipelines.iter().any(|p| p.lazy_for >= 0), "the later build is lazy");
 }
+
+/// The planner drops the pathkey of an expression its WHERE equates to a constant: the window's input comes unsorted.
+#[test]
+fn a_window_ordered_by_an_expression_equal_to_a_constant_lowers() {
+    lowered("window-pinned-expression.plan");
+}
