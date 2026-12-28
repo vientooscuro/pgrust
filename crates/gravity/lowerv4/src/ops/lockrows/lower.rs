@@ -228,6 +228,8 @@ fn at_run_lock<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn Ste
     let alone = ops().filter(|o| matches!(o, Op::Lock(_))).count() == 1 && !ops().any(|o| matches!(o, Op::Write(w) if w.cmd != gravity_program::Cmd::Select));
     let mark = match alone {
         true if gx.cte_write(k) && !Census(gx).cte_whole(k, limit_op) => shape(node, EMIT_ONLY),
+        // rows locked into a Material, a sort or a hash build: more than a LIMIT past it has PostgreSQL lock
+        true if !gx.cte_write(k) && p.desc.breaker().is_some() && ops().any(limit_op) => shape(node, LIMIT_ABOVE),
         true => {
             px.claim_write(node, &d.plan);
             0
