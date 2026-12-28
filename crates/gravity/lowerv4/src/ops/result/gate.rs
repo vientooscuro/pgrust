@@ -242,10 +242,11 @@ const LATE_GATE: &str = "a one-time gate over an outer row's parameter above a p
 
 /// Whether the qual `n` of a gate in pipeline `q` reads a parameter the owner of a rerun set binds per run, `k` outside that
 /// set: `k` runs once, before the first binding, so a check there would read an unset word (and one verdict would stand
-/// for every run). A parameter fixed for the statement (an uncorrelated InitPlan's) is read as ever.
+/// for every run). So does a member PG keeps (`graph.kept`), which runs at the set's first run only. A parameter fixed for the statement (an uncorrelated InitPlan's) is read as ever.
 fn bound_later(px: &Px<'_, '_>, k: usize, q: usize, n: types_nodes::Node<'_>) -> bool {
     let g = px.gx.graph;
-    if !g.reruns.iter().any(|r| r.pipelines.contains(&(q as u16)) && !r.pipelines.contains(&(k as u16))) {
+    let once = g.kept.contains(&(k as u16));
+    if !g.reruns.iter().any(|r| r.pipelines.contains(&(q as u16)) && (once || !r.pipelines.contains(&(k as u16)))) {
         return false;
     }
     let fixed = g.stmt.map(|s| gravity_decompose::rerun::fixed_params(s, px.arena));
