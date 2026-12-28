@@ -36,6 +36,7 @@ postgres_seams = { path = "../postgres_seams" }
 utility_seams = { path = "../utility_seams" }
 execmain_seams = { path = "../../executor/execmain_seams" }
 tuplestore_hold_seams = { path = "../../utils/sort/tuplestore_hold_seams" }
+types_tuple = { path = "../../../_support/types/types_tuple" }
 
 [dev-dependencies]
 aclchk_seams = { path = "../../catalog/aclchk_seams" }
@@ -81,7 +82,6 @@ transam_xlog_seams = { path = "../../access/transam/transam_xlog_seams" }
 tuplestore = { path = "../../utils/sort/tuplestore" }
 types_fmgr = { path = "../../../_support/types/fmgr" }
 types_snapshot = { path = "../../../_support/types/snapshot" }
-types_tuple = { path = "../../../_support/types/types_tuple" }
 utility = { path = "../utility" }
 variable = { path = "../../commands/variable" }
 varsup = { path = "../../access/transam/varsup" }

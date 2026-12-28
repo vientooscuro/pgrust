@@ -426,11 +426,12 @@ impl Inner {
         // PostgreSQL projects and sends row by row: the rows the program completed before the one that failed reach the
         // receiver first, and an error of theirs (an output function's, the client encoding's) is the statement's (ENTRY E3).
         // A recheck's rows before the rechecked one reach the sink before the row the recheck pushes (scan order)
-        if matches!(status, Status::Error | Status::Raised { .. } | Status::Recheck { .. }) && (*this).out.count > 0 && (*this).attached.is_some() {
+        let led = (*this).lead.as_mut().is_some_and(|l| core::mem::take(&mut l.stopped));
+        if (led || matches!(status, Status::Error | Status::Raised { .. } | Status::Recheck { .. })) && (*this).out.count > 0 && (*this).attached.is_some() {
             if let (Some(push), false) = ((*this).block.push.ptr(), (*this).ctx.is_null()) {
                 if push((*this).ctx) < 0 {
                     let failed = (*this).err.take();
-                    if failed.is_some() && matches!(status, Status::Recheck { .. }) {
+                    if failed.is_some() && (led || matches!(status, Status::Recheck { .. })) {
                         status = Status::Error;
                     }
                     stored = failed.or(stored);

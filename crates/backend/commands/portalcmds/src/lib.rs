@@ -302,7 +302,9 @@ pub fn PersistHoldablePortal(portal: &Portal<'static>) -> PgResult<()> {
         // stable queries by snapshot identity). Teardown + repositioning
         // below are shared with the C-shape arms verbatim.
         let hold_store = portal.borrow().holdStore;
-        if portal.borrow().cursorStoreArmed {
+        // One whose rows went by its store runs again whole, as C's does.
+        let unstored = core::mem::replace(&mut portal.borrow_mut().cursorUnstored, false);
+        if portal.borrow().cursorStoreArmed && !unstored {
             debug_assert!(scroll);
             pquery::fill_portal_store_to(portal, 0)?;
             // Auto-held portals (plpgsql pin + intra-procedure COMMIT, the

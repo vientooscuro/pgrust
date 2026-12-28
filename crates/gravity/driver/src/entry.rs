@@ -190,6 +190,15 @@ impl Exec {
         self.next_pipeline
     }
 
+    /// The next pipeline's calls stop before another window of its driving site once `owed` rows are out
+    /// (`Step::Suspended`: the next call goes on there): a window may pass any number of pages with no visible row.
+    /// `None`: they fill their cap.
+    pub(crate) fn set_lead(&mut self, owed: Option<i64>) {
+        let site = self.node.program().pipelines.get(self.next_pipeline).map_or(-1, |p| p.driving_site as i64);
+        let lead = owed.and_then(|owed| Some(crate::node::Lead { site: u32::try_from(site).ok()?, owed, stopped: false }));
+        self.node.set_lead(lead);
+    }
+
     /// D276 (PG's build-first hash join: ExecHashJoin returns at an empty build before its outer child is ever fetched):
     /// the producers in `mask` (bit p = pipeline p) run as if no claim reached them, so their errors and effects never
     /// happen. The runner opens no section and runs no claim for them; the finish, the owner fold and `end_claims` run as

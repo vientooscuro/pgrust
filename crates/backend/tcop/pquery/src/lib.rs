@@ -1039,7 +1039,11 @@ fn PortalRunSelect(
             count = 0;
         }
 
-        if store_armed {
+        let unstored = store_armed
+            && !ScanDirectionIsNoMovement(direction)
+            && runs_unstored(portal, count as u64, dest.mydest());
+
+        if store_armed && !unstored {
             if !ScanDirectionIsNoMovement(direction) {
                 let target = if count == 0 {
                     0
@@ -1049,7 +1053,7 @@ fn PortalRunSelect(
                 fill_portal_store_to(portal, target)?;
             }
             nprocessed =
-                RunFromStore(portal, direction, count as u64, dest, cursor_read_store(portal))?;
+                RunFromStore(portal, direction, count as u64, dest, reader_at_portal(portal)?)?;
         } else if !hold_store.is_null() {
             nprocessed = RunFromStore(portal, direction, count as u64, dest, hold_store)?;
         } else if gravity {
@@ -1072,6 +1076,7 @@ fn PortalRunSelect(
 
         if !ScanDirectionIsNoMovement(direction) {
             let mut p = portal.borrow_mut();
+            p.cursorUnstored |= unstored;
             if nprocessed > 0 {
                 p.atStart = false;
             }
@@ -1097,8 +1102,11 @@ fn PortalRunSelect(
         }
 
         if store_armed {
+            if !ScanDirectionIsNoMovement(direction) {
+                store_read_rows(portal)?;
+            }
             nprocessed =
-                RunFromStore(portal, direction, count as u64, dest, cursor_read_store(portal))?;
+                RunFromStore(portal, direction, count as u64, dest, reader_at_portal(portal)?)?;
         } else if !hold_store.is_null() {
             nprocessed = RunFromStore(portal, direction, count as u64, dest, hold_store)?;
         } else {
@@ -1608,9 +1616,13 @@ fn DoPortalRewind(portal: &Portal<'static>) -> PgResult<()> {
         }
     }
 
+    portal.borrow_mut().cursorReaderLag = 0;
     let query_desc = portal.borrow().queryDesc;
     let mut rewind_executor = !query_desc.is_null();
-    if portal.borrow().cursorStoreArmed && !query_desc.is_null() {
+    if portal.borrow().cursorUnstored {
+        // The run begins again, and gives what a store would have.
+        portal.borrow_mut().cursorUnstored = false;
+    } else if portal.borrow().cursorStoreArmed && !query_desc.is_null() {
         let store = cursor_read_store(portal);
         let sidecar = portal.borrow().cursorTidStore;
         if rewind_replays(portal) {
@@ -1698,10 +1710,118 @@ fn ensure_cursor_store(portal: &Portal<'static>) -> PgResult<()> {
     Ok(())
 }
 
+/// A forward run of a store-armed portal hands its rows on without the store, as C's does, when a rewind gives them again
+/// (`cursor_reruns_same`). Not the MOVE to the end that a FETCH LAST reads back from.
+fn runs_unstored(portal: &Portal<'static>, count: u64, dest: CommandDest) -> bool {
+    let query_desc = {
+        let p = portal.borrow();
+        if p.cursorUnstored {
+            return count != 0 || dest != CommandDest::None;
+        }
+        if count == 0
+            || !p.atStart
+            || (p.cursorOptions & CURSOR_OPT_HOLD) != 0
+            || !p.cursorStore.is_null()
+            || !p.holdStore.is_null()
+        {
+            return false;
+        }
+        p.queryDesc
+    };
+    execmain_seams::cursor_reruns_same::is_installed()
+        && execmain_seams::cursor_reruns_same::call(query_desc)
+}
+
+/// The cursor's store, its reader past the rows handed on as they were stored.
+fn reader_at_portal(portal: &Portal<'static>) -> PgResult<TuplestoreHandle> {
+    let store = cursor_read_store(portal);
+    let lag = core::mem::take(&mut portal.borrow_mut().cursorReaderLag);
+    if lag > 0 {
+        tuplestore_hold_seams::tuplestore_skiptuples::call(store, lag as i64, true)?;
+    }
+    Ok(store)
+}
+
+/// The store of a portal whose rows so far went by it (`cursorUnstored`), read from again, its reader where the portal is.
+fn store_read_rows(portal: &Portal<'static>) -> PgResult<()> {
+    let (query_desc, pos, at_end) = {
+        let mut p = portal.borrow_mut();
+        if !core::mem::replace(&mut p.cursorUnstored, false) {
+            return Ok(());
+        }
+        p.cursorFillExhausted = false;
+        (p.queryDesc, p.portalPos, p.atEnd)
+    };
+    let snap = execmain_seams::query_desc_snapshot::call(query_desc)
+        .expect("queryDesc->snapshot set while executor is active");
+    snapmgr::PushActiveSnapshot(&snap)?;
+    execmain_seams::executor_rewind::call(query_desc)?;
+    snapmgr::PopActiveSnapshot()?;
+    fill_portal_store_to(portal, if at_end { 0 } else { pos })?;
+    let store = cursor_read_store(portal);
+    let have = tuplestore_hold_seams::tuplestore_tuple_count::call(store) as u64;
+    if have != pos {
+        return Err(ereport(ERROR)
+            .errmsg_internal(format!("cursor read {pos} rows and {have} when it was run again"))
+            .into_error()
+            .into());
+    }
+    // One past the last row leaves the reader at the end, as a fetch that found no more does.
+    let _ = tuplestore_hold_seams::tuplestore_skiptuples::call(store, (pos + at_end as u64) as i64, true)?;
+    Ok(())
+}
+
+/// The portal's next row when its executor has already computed it: `PortalRunFetch(FORWARD, 1)` with no run. `take` may
+/// refuse it (false), and the portal stays where it is.
+pub fn PortalTakeAhead(
+    portal: &Portal<'static>,
+    take: &mut dyn FnMut(&std::rc::Rc<types_tuple::TupleDescData<'static>>, &[u64], &[u8]) -> bool,
+) -> PgResult<bool> {
+    let (query_desc, store) = {
+        let p = portal.borrow();
+        if p.status != PORTAL_READY || p.queryDesc.is_null() || p.strategy != PORTAL_ONE_SELECT || p.atEnd {
+            return Ok(false);
+        }
+        let store = if !p.cursorStoreArmed || p.cursorUnstored {
+            TuplestoreHandle::NULL
+        } else if p.cursorStore.is_null()
+            || p.currentOfEligible != Some(false)
+            || tuplestore_hold_seams::tuplestore_tuple_count::call(p.cursorStore) as u64 != p.portalPos
+        {
+            return Ok(false);
+        } else {
+            p.cursorStore
+        };
+        (p.queryDesc, store)
+    };
+    if !execmain_seams::cursor_take_ahead::is_installed() {
+        return Ok(false);
+    }
+    let taken = execmain_seams::cursor_take_ahead::call(query_desc, store, take)
+        .inspect_err(|_| drop(portalmem::MarkPortalFailed(portal)))?;
+    if taken {
+        let mut p = portal.borrow_mut();
+        p.atStart = false;
+        p.portalPos += 1;
+        p.cursorReaderLag += u64::from(!store.is_null());
+    }
+    Ok(taken)
+}
+
+/// Whether the portal's rows may be computed before the fetch that takes them and none raises, so that a batch of them may
+/// be fetched one at a time, at no more cost.
+pub fn PortalReadsAhead(portal: &Portal<'static>) -> bool {
+    let query_desc = portal.borrow().queryDesc;
+    !query_desc.is_null()
+        && execmain_seams::cursor_reads_ahead::is_installed()
+        && execmain_seams::cursor_reads_ahead::call(query_desc)
+}
+
 /// The tuplestore keeps the ACTIVE eof reader at EOF across appends. RunFromStore
 /// can overshoot only when the store is short of the fetch — which fill_to only
 /// permits at fill exhaustion, after which no append ever happens.
 pub fn fill_portal_store_to(portal: &Portal<'static>, target_rows: u64) -> PgResult<()> {
+    store_read_rows(portal)?;
     ensure_cursor_store(portal)?;
     if portal.borrow().cursorFillExhausted {
         return Ok(());

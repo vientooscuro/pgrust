@@ -5,6 +5,7 @@ pub mod current_of;
 mod explain;
 pub mod instrument;
 pub mod keyed;
+pub mod lead;
 mod raw;
 pub mod run;
 mod shelf;
@@ -110,6 +111,9 @@ pub fn init_seams() {
     es::query_desc_foreign_explain::set(instrument::query_desc_foreign_explain);
     es::cursor_capture_current::set(instrument::cursor_capture_current);
     es::with_hook_qd::set(with_hook_qd);
+    es::cursor_reruns_same::set(lead::reruns_same);
+    es::cursor_reads_ahead::set(lead::reads_ahead);
+    es::cursor_take_ahead::set(lead::take_ahead);
     let p = Prev { exec_current_of: es::exec_current_of::wrap(exec_current_of), cursor_plan_rewind_replays: es::cursor_plan_rewind_replays::wrap(cursor_plan_rewind_replays) };
     let _ = PREV.set(p);
 }

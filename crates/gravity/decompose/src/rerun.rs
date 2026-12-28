@@ -689,6 +689,8 @@ impl<'a, 'p> Walk<'a, 'p> {
     fn node(&mut self, n: Node<'p>) -> Children<'p> {
         self.found.may_write |= crate::effects::node_may_write(self.facts, n);
         match n.node_tag() {
+            // cmin, xmax, cmax: a later command of the same transaction moves them in a row the snapshot still sees
+            NodeTag::T_Var if n.as_var().is_some_and(|v| (-5..=-3).contains(&v.varattno)) => self.found.reads_session = true,
             NodeTag::T_FuncExpr => {
                 let f = n.as_func_expr().unwrap();
                 self.call(f.funcid, Some((&f.args, f.inputcollid)))
@@ -777,8 +779,11 @@ impl<'a, 'p> Walk<'a, 'p> {
             // AGC-31: IS JSON by the effects home's rule (`effects::json_is_quiet`)
             NodeTag::T_JsonIsPredicate if crate::effects::json_is_quiet(n.as_json_is_predicate().unwrap()) => {}
             // AGC-03: XMLCONCAT / XMLELEMENT / XMLFOREST by the effects home's rule (`effects::xml_quiet`)
-            NodeTag::T_XmlExpr if crate::effects::xml_quiet(n.as_xml_expr().unwrap()) => {}
-            NodeTag::T_XmlExpr | NodeTag::T_JsonExpr | NodeTag::T_JsonConstructorExpr | NodeTag::T_JsonIsPredicate | NodeTag::T_JsonValueExpr | NodeTag::T_JsonBehavior => self.raises(),
+            NodeTag::T_XmlExpr if crate::effects::xml_quiet(n.as_xml_expr().unwrap()) => self.found.reads_session = true,
+            NodeTag::T_XmlExpr | NodeTag::T_JsonExpr | NodeTag::T_JsonConstructorExpr | NodeTag::T_JsonIsPredicate | NodeTag::T_JsonValueExpr | NodeTag::T_JsonBehavior => {
+                self.found.reads_session = true;
+                self.raises();
+            }
             NodeTag::T_ArrayExpr if n.as_array_expr().unwrap().multidims => self.raises(),
             // CURRENT_DATE, CURRENT_USER, ..: stable (`contain_mutable_functions`); the role ones may raise (D3920:
             // `quiet::svf_raise_free`, the expression reader's answer too)

@@ -31,6 +31,13 @@ gravity_abi::host! {
                 }
                 st.state = site::STATE_OPEN;
             }
+            let n = inner(st.env.ptr());
+            if let Some(lead) = n.lead.as_mut().filter(|l| n.out.count >= l.owed) {
+                if (s as usize - (*n.ctx).sites.ptr() as usize) / gravity_abi::SITE_SIZE == lead.site as usize {
+                    lead.stopped = true;
+                    return gravity_abi::status::SUSPEND;
+                }
+            }
             let mut w = Window::over(st);
             match src.window(&mut w) {
                 Ok(rows) => {

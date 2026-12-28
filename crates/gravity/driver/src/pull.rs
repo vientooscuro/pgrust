@@ -216,6 +216,8 @@ pub struct PullAdapter<'a> {
     /// D588: the caller asks for D439's owed-rows cap on a program without a VOLATILE call (`set_owed_cap`: a root-bound index
     /// walk, whose rows read ahead of the FETCH would be heap visits and SIREAD locks PostgreSQL never takes).
     owed: bool,
+    /// Under the owed-rows cap, the rows a call may compute all the same (`set_lead`).
+    lead: usize,
     /// M8 (L0-k): the caller takes a step before each emit's first call (`set_stepwise`: its late words, an exec pruning over
     /// an InitPlan decided as the Append's first arm starts): `fetch` stops before an emit other than `ready`.
     stepwise: bool,
@@ -242,7 +244,7 @@ impl<'a> PullAdapter<'a> {
 
     /// memsig E-pub: the adapter's row buffer charged to `owner` (`PullBuffer::new_on`).
     pub fn new_on(natts: usize, cap_rows: usize, owner: Option<(memledger::Owner, memledger::Kind)>) -> PullAdapter<'a> {
-        PullAdapter { buf: Box::new(PullBuffer::new_on(natts, cap_rows, owner)), binding: Box::new(None), exec: None, entries: 0, partial: 0, started: false, failed: None, external: false, volatile: false, owed: false, stepwise: false, ready: usize::MAX, locked: Vec::new() } // alloc: Exec
+        PullAdapter { buf: Box::new(PullBuffer::new_on(natts, cap_rows, owner)), binding: Box::new(None), exec: None, entries: 0, partial: 0, started: false, failed: None, external: false, volatile: false, owed: false, lead: 0, stepwise: false, ready: usize::MAX, locked: Vec::new() } // alloc: Exec
     }
 
     pub fn open(&mut self, entry: &mut Entry, key: Option<PlanKey>, program: &Arc<Program>, derive: &mut dyn Derive, parts: BindingParts<'a>, lease: std::rc::Rc<crate::mem::grant::Reservation>) -> Result<()> {
@@ -265,6 +267,7 @@ impl<'a> PullAdapter<'a> {
                 self.stepwise = false;
                 self.ready = usize::MAX;
                 self.failed = None;
+                self.lead = 0;
                 self.volatile = pull_exact(program);
                 Ok(())
             }
@@ -329,12 +332,15 @@ impl<'a> PullAdapter<'a> {
             // D439: a program with a VOLATILE call is asked for the rows this fetch still owes (its sink stops at the cap), so
             // no call runs on a row the cursor may never fetch; any other program fills its block and the rest wait buffered
             let rows = exec.node().program().layout.out_rows;
-            let cap = if self.volatile || self.owed { rows.min(u32::try_from(n - served).unwrap_or(u32::MAX)) } else { rows };
+            let owe = n - served;
+            let lead = if self.owed && !self.volatile && self.lead > owe { self.lead } else { 0 };
+            let cap = if self.volatile || self.owed { rows.min(u32::try_from(owe.max(lead)).unwrap_or(u32::MAX)) } else { rows };
             let call = if self.started { Call::resume(cap) } else { Call::batch(cap) };
             self.started = true;
             // D3388 (D2772 POST): the execution's turn before its first post pipeline, which the adapter pulls after the
             // statement's own emit (entry/post.rs `turn`: a no-op for any other pipeline and once turned)
             crate::entry::post_turn(exec, binding, exec.next_pipeline())?;
+            exec.set_lead((lead > 0).then_some(owe as i64));
             let step = match entry.run_pipeline(exec, binding, call) {
                 Ok(step) => step,
                 Err(e) if buf.count > 0 => {
@@ -385,6 +391,26 @@ impl<'a> PullAdapter<'a> {
     /// a program whose rows must not be computed ahead of the FETCH (a root-bound index walk; a lock program's rows).
     pub fn set_owed_cap(&mut self, on: bool) {
         self.owed = on;
+    }
+
+    /// A call computes up to `rows` rows even when the fetch owes fewer, out of the window that gave the last one owed, for a reader whose rows are
+    /// the same whenever they are computed: the rest wait buffered (`waiting`), and an error of one waits behind them.
+    pub fn set_lead(&mut self, rows: usize) {
+        self.lead = rows;
+    }
+
+    /// The next buffered row, which `pass` drops.
+    #[inline]
+    pub fn waiting(&self) -> Option<(&[Datum], &[u8])> {
+        let (b, k) = (&*self.buf, self.buf.natts);
+        let at = b.cursor * k;
+        (b.cursor < b.count).then(|| (&b.values[at..at + k], &b.isnull[at..at + k]))
+    }
+
+    #[inline]
+    pub fn pass(&mut self) {
+        debug_assert!(self.buf.cursor < self.buf.count);
+        self.buf.cursor += 1;
     }
 
     /// The caller runs the producers (until `close`).

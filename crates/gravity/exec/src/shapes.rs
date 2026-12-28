@@ -94,6 +94,8 @@ pub struct Admitted {
     /// with the query desc that made it and held while the admission lives, so the memo and the shelf keep the copy with
     /// it under the plan's identity key; after `keep`, so it drops last.
     pub ident: Option<std::rc::Rc<gravity_driver::mem::root::Root>>,
+    /// The plan's `lead::Cursor` verdict, found at the first cursor that asks.
+    pub cursor: std::cell::Cell<Option<crate::admit::entry::lead::Cursor>>,
 }
 
 /// The zone walk's plan: the key attno, the LIMIT and whether groups (`ZoneTopK`) or rows (`ZoneWalk`) are counted.

@@ -174,6 +174,13 @@ pub struct PortalData<'mcx> {
     /// §2.2: the executor returned short (or a count-0 drain ran); fill_to
     /// never touches the executor again once set.
     pub cursorFillExhausted: bool,
+    /// The executor handed its first `portalPos` rows to the reader without
+    /// the store: its plan gives them again on a rewind, so they are stored
+    /// only when something other than a forward fetch asks for one.
+    pub cursorUnstored: bool,
+    /// The rows stored as they were handed on, which the store's reader has
+    /// yet to pass.
+    pub cursorReaderLag: u64,
     /// §4 CURRENT-OF eligibility, probed once at first fill (None = not yet
     /// probed; Some(false) = scan-state resolution can never find a row).
     pub currentOfEligible: Option<bool>,

@@ -235,6 +235,8 @@ fn make_portal<'mcx>(mcx: Mcx<'mcx>, formats: &[i16]) -> Portal<'mcx> {
         cursorStoreArmed: false,
         cursorStore: TuplestoreHandle::NULL,
         cursorFillExhausted: false,
+        cursorUnstored: false,
+        cursorReaderLag: 0,
         currentOfEligible: None,
         cursorCaptureBatch: false,
         gravity: 0,

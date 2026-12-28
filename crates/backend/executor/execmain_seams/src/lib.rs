@@ -423,6 +423,29 @@ seam_core::seam!(
 );
 
 seam_core::seam!(
+    // true ⇒ after a rewind this desc's run gives the same rows in the same
+    // order, and computing them again shows nowhere.
+    pub fn cursor_reruns_same(query_desc: QueryDescHandle) -> bool
+);
+
+seam_core::seam!(
+    // true ⇒ rows may be computed before the FETCH that takes them, and none
+    // raises: a batch of them may be taken one by one.
+    pub fn cursor_reads_ahead(query_desc: QueryDescHandle) -> bool
+);
+
+seam_core::seam!(
+    // The next row an earlier run computed ahead of its reader, handed to
+    // `take` (descriptor, datum words, null flags) and passed if it says so,
+    // into `store` too unless that is null. false ⇒ no such row, or not taken.
+    pub fn cursor_take_ahead<'t>(
+        query_desc: QueryDescHandle,
+        store: types_portal::TuplestoreHandle,
+        take: &'t mut dyn FnMut(&Rc<TupleDescData<'static>>, &[u64], &[u8]) -> bool,
+    ) -> PgResult<bool>
+);
+
+seam_core::seam!(
     pub fn cursor_store_fill_enabled() -> bool
 );
 

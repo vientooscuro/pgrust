@@ -1896,7 +1896,7 @@ fn bind(mcx: Mcx<'static>, pstmt: &'static PlannedStmt<'static>, params: ParamLi
     let eval_at_execute = volatile || cmd != gravity_program::Cmd::Select;
     // D4454: written once into the caller's slot (the admission layers and the server read it there; by value, each `?` and
     // closure return above copied it)
-    *out = Some(Admitted { shape: SHAPE, program, registry, key_exprs: exprs, nkparams: nk, keys: [KeySrc::Const(0); SHAPE_PARAMS], cmd, out_natts, eval_at_execute, sort_keys: [0; 4], nsort: 0, walk: None, pstmt: Some(pstmt), graph: Some(words), params: ParamListHandle::NULL, query_env: types_portal::QueryEnvHandle::NULL, timezone: None, memo: Default::default(), keep: None, ident: None, roads: Default::default() });
+    *out = Some(Admitted { shape: SHAPE, program, registry, key_exprs: exprs, nkparams: nk, keys: [KeySrc::Const(0); SHAPE_PARAMS], cmd, out_natts, eval_at_execute, sort_keys: [0; 4], nsort: 0, walk: None, pstmt: Some(pstmt), graph: Some(words), params: ParamListHandle::NULL, query_env: types_portal::QueryEnvHandle::NULL, timezone: None, memo: Default::default(), keep: None, ident: None, roads: Default::default(), cursor: Default::default() });
     Ok(Ok(t))
 }
 

@@ -129,6 +129,8 @@ pub struct Serve {
     /// cursor's, or the protocol's unnamed one), so a run under a row count may be resumed later, and each run computes only
     /// the rows it owes (`bind_runs`' owed cap). Set at every start.
     pub(crate) fetch_portal: bool,
+    /// The rows a FETCH that has to run the program computes at least (`lead::rows`); 0: the ones it owes.
+    pub(super) lead: u64,
     /// D761: the relations the plan's ExecutorStart opens (`hold`), held to the QueryDesc's end; last, so they close last.
     held: crate::runner::held::Held,
     /// D2647: the InitPlan values the last run computed, kept from its close to a rewind's reopen (`keep_inits`).
@@ -209,7 +211,7 @@ impl Serve {
         let bitmap_base = (0..a.program.sites.len()).map(|i| a.registry.bitmap_recipe(i).or_else(|| a.registry.recipe(i)).map_or([0; 5], |r| r.bitmap().load())).collect(); // alloc: Exec
         let nw = crate::runner::key_words(&a);
         let hosted = a.program.owner.is_some() || a.registry.owner_of().is_some() || a.graph.as_ref().is_some_and(|g| g.arms.iter().any(|x| x.program.owner.is_some()) || g.inits.iter().any(|x| x.program.owner.is_some()));
-        Ok(Box::new(Serve { sent: 0, started: false, home: 0, key: None, completion: false, fill_rows: false, nested: None, direct_scalar: false, scalar_site: None, producers: None, pulled: None, serial: None, limited: false, rechecked: 0, via: VIA, hosted, cmd: a.cmd, shape: a.shape, run: PullAdapter::new(natts, cap), a, kparams: vec![0; nw], knulls: vec![0; nw], keys_done: false, arm: 0, snap: core::ptr::null(), cid, tupdesc, ctx, es_processed: 0, rows: 0, entries: 0, done: false, elapsed_ns: 0, site_rows: Vec::new(), site_rels: Vec::new(), site_fetches: Vec::new(), site_skipped: Vec::new(), fetch_base, workers: 0, site_bitmap: Vec::new(), bitmap_base, instr: Vec::new(), bufusage: Default::default(), report: None, ident: false, last_tid: None, fetched: i64::MIN, rearmed: false, run_rows: None, root_bound: false, named_cursor: false, fetch_portal: false, images: Vec::new(), held: Default::default(), inits: Default::default(), soft: false, pin: crate::admit::reentry::Pin::NONE })) // alloc: Exec
+        Ok(Box::new(Serve { sent: 0, started: false, home: 0, key: None, completion: false, fill_rows: false, nested: None, direct_scalar: false, scalar_site: None, producers: None, pulled: None, serial: None, limited: false, rechecked: 0, via: VIA, hosted, cmd: a.cmd, shape: a.shape, run: PullAdapter::new(natts, cap), a, kparams: vec![0; nw], knulls: vec![0; nw], keys_done: false, arm: 0, snap: core::ptr::null(), cid, tupdesc, ctx, es_processed: 0, rows: 0, entries: 0, done: false, elapsed_ns: 0, site_rows: Vec::new(), site_rels: Vec::new(), site_fetches: Vec::new(), site_skipped: Vec::new(), fetch_base, workers: 0, site_bitmap: Vec::new(), bitmap_base, instr: Vec::new(), bufusage: Default::default(), report: None, ident: false, last_tid: None, fetched: i64::MIN, rearmed: false, run_rows: None, root_bound: false, named_cursor: false, fetch_portal: false, lead: 0, images: Vec::new(), held: Default::default(), inits: Default::default(), soft: false, pin: crate::admit::reentry::Pin::NONE })) // alloc: Exec
     }
 
     /// D761: the relations the plan's ExecutorStart opens, held from the served ExecutorStart on (before any key
@@ -292,6 +294,7 @@ impl Serve {
         self.elapsed_ns = 0;
         self.bufusage = Default::default();
         self.fetched = i64::MIN;
+        self.lead = 0;
         self.inits = Default::default();
         self.soft = false;
         // D3865 L5: a revived identity serve is on no row until its first fetch (execCurrentOf's "not positioned")
@@ -729,6 +732,27 @@ impl Serve {
         r
     }
 
+    /// The next row a run computed ahead of its FETCH, to `take`: `step`'s bookkeeping for one row, no program run.
+    pub(super) fn take_ahead(&mut self, take: &mut dyn FnMut(&Rc<TupleDescData<'static>>, &[u64], &[u8]) -> bool) -> bool {
+        if self.lead == 0 || self.done {
+            return false;
+        }
+        let Some(td) = self.tupdesc.as_ref() else { return false };
+        let Some((v, n)) = self.run.waiting() else { return false };
+        let k = td.natts as usize;
+        if !take(td, &v[..k], &n[..k]) {
+            return false;
+        }
+        if self.ident {
+            self.last_tid = Some(crate::admit::entry::current_of::pack(if n[k] != 0 { 0 } else { v[k] }, v[k + 1]));
+        }
+        self.run.pass();
+        self.sent += 1;
+        self.rows += 1;
+        self.es_processed = 1;
+        true
+    }
+
     /// The fetch's error as the statement's: D2044's `PL_LEFT` ends it in the adapter's held error (the program's own).
     /// D3620: out of line, as the fetch loop's other stops (`build_wait`, `recheck_stop`), so that loop's frame (on every
     /// nested statement's stack path) holds none of their conversions.
@@ -764,7 +788,8 @@ impl Serve {
         let mut total = 0usize;
         self.limited = false;
         if cmd == Cmd::Select {
-            self.step_runs(count);
+            self.run.set_lead(self.lead as usize);
+            self.step_runs(if count == 0 { 0 } else { count.max(self.lead) });
         }
         let served = loop {
             let n = if self.fill_rows { 1 } else { want - total };
@@ -1036,6 +1061,10 @@ pub fn executor_run(qd: &mut QueryDesc, direction: ScanDirection, count: u64, de
     if !serve.fill_rows && !serve.run.is_open() && !serve.done && serve.sent == 0 && matches!(dest.mydest(), types_dest::CommandDest::IntoRel | types_dest::CommandDest::TransientRel) && gravity_driver::pull::pull_exact(&serve.a.program) {
         serve.fill_rows = true;
     }
+    if serve.named_cursor && serve.sent > 0 && count > 0 && !serve.done {
+        super::lead::set(qd, count);
+    }
+    let serve = qd.serve.as_mut().expect("serving");
     let send = serve.tupdesc.is_some();
     // v5 errorhold: the plan-order run into a receiver the failed licensed run started skips a second startup
     if let Some(td) = serve.tupdesc.as_deref().filter(|_| !started) {

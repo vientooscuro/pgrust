@@ -972,10 +972,13 @@ pub const CURRENT_SETTING: [u32; 3] = [2077, 3294, 2084];
 /// STABLE builtins whose answer DDL between two calls moves: an object's name, definition, comment, visibility or
 /// privileges read from the catalogs (reg* input and output, to_reg*, format_type, pg_get_*def, obj_description,
 /// has_*_privilege, pg_has_role, ..). Those that print another type's value through its output function (concat,
-/// to_json, array_out) and the enum functions are not listed.
+/// to_json, array_out) and the enum functions are not listed. IMMUTABLE in pg_proc all the same: the text search functions
+/// given a configuration, a dictionary or a parser, pg_partition_root and satisfies_hash_partition.
 pub fn reads_catalog(funcid: u32) -> bool {
     matches!(
         funcid,
+        3424 | 3713 | 3715 | 3723 | 3743..=3747 | 4201 | 4202 | 4205 | 4206 | 4211 | 4212 | 4214 | 4216 | 5006 | 5007 | 5028
+            |
         44 | 45 | 638 | 1079 | 1081 | 1215 | 1216 | 1348 | 1349 | 1387 | 1402 | 1403 | 1573 | 1640..=1643 | 1662 | 1665 | 1716
             | 1922..=1927 | 1993 | 2079..=2083 | 2093 | 2098 | 2162 | 2165 | 2181..=2186 | 2212..=2221 | 2232 | 2250..=2273
             | 2390..=2395 | 2504..=2509 | 2705..=2710 | 2730 | 2999 | 3000..=3029 | 3034 | 3138..=3143 | 3159 | 3298 | 3299
@@ -988,6 +991,15 @@ pub fn reads_catalog(funcid: u32) -> bool {
 /// The settings an IMMUTABLE builtin of PostgreSQL reads all the same: float4out / float8out and the geometric types' output
 /// (extra_float_digits), byteaout, quote_ident (quote_all_identifiers), interval_out, the xml functions.
 pub const IMMUTABLE_READS: [&str; 8] = ["extra_float_digits", "bytea_output", "quote_all_identifiers", "IntervalStyle", "DateStyle", "TimeZone", "xmlbinary", "xmloption"];
+
+/// The IMMUTABLE builtins that read one of `IMMUTABLE_READS` (age(timestamptz, timestamptz) the TimeZone).
+pub fn reads_session(funcid: u32) -> bool {
+    matches!(
+        funcid,
+        31 | 118 | 120 | 122 | 124 | 201 | 215 | 348 | 1161 | 1199 | 1282 | 1451 | 1491 | 2614 | 2894 | 2895 | 2897 | 2900 | 2901 | 2922
+            | 3052 | 3053 | 3813
+    )
+}
 
 /// Not VOLATILE, yet two calls in one transaction may answer differently: an `INSERT_MOVES` builtin, statement_timestamp,
 /// pg_current_xact_id / txid_current (the first call assigns the xid), pg_conf_load_time, pg_cursor,

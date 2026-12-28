@@ -459,6 +459,8 @@ pub fn CreatePortal(name: &str, allowDup: bool, dupSilent: bool) -> PgResult<Por
             cursorStoreArmed: false,
             cursorStore: TuplestoreHandle::NULL,
             cursorFillExhausted: false,
+            cursorUnstored: false,
+            cursorReaderLag: 0,
             currentOfEligible: None,
             cursorCaptureBatch: false,
             gravity: 0,
@@ -821,6 +823,8 @@ pub fn PortalDrop(portal: &Portal<'static>, isTopCommit: bool) -> PgResult<()> {
         let mut p = portal.borrow_mut();
         p.cursorStoreArmed = false;
         p.cursorFillExhausted = false;
+        p.cursorUnstored = false;
+        p.cursorReaderLag = 0;
         p.currentOfEligible = None;
         p.cursorCaptureBatch = false;
         p.gravity = 0;

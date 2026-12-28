@@ -106,6 +106,13 @@ impl Call {
 
 /// D4631: a heap list kept across a worker slot's park (emptied at the statement's end, kept at its capacity) joins
 /// `WorkerSlot::list_bytes`, so a parked set's depot charge (`Parked::held`) counts it.
+pub(crate) struct Lead {
+    /// The emit's driving site: at its window call nothing of a row is under way.
+    pub(crate) site: u32,
+    pub(crate) owed: i64,
+    pub(crate) stopped: bool,
+}
+
 pub(crate) struct Inner {
     pub(crate) ctx: *mut Ctx,
     pub(crate) descs: ArenaVec<SiteDesc>,
@@ -242,6 +249,9 @@ pub(crate) struct Inner {
     /// skewsplit (D3320): the driving site of a running pool claim that entered a cut (`claimcut::enter`, the thread's
     /// current cut), set by the section's `claim_on` for the claim's length; `None` on the leader and between claims.
     pub(crate) claim_cut: Option<u32>,
+    /// A pull whose reader owes fewer rows than its cap (`PullAdapter::set_lead`): its emit asks for no other window once
+    /// the owed rows are out.
+    pub(crate) lead: Option<Lead>,
 }
 
 /// D776: a RowOf mark site: the row its host stored names source site `of`'s own scan position, and a call's settle takes
@@ -453,6 +463,10 @@ pub(crate) struct AttachBack(*mut Node, Option<NonNull<dyn Attached + 'static>>)
 pub const PARK_CHUNKS: usize = 64;
 
 impl Node {
+    pub(crate) fn set_lead(&mut self, lead: Option<Lead>) {
+        self.inner.lead = lead;
+    }
+
     pub fn build(program: Arc<Program>, derive: &mut dyn Derive) -> Node {
         let arena = Arena::new(image_bytes(&program, derive, Role::Leader));
         Node::build_in(arena, program, derive)
