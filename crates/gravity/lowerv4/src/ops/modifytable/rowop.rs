@@ -346,6 +346,24 @@ pub(super) fn apart_order_lost(gx: &crate::graph::Gx<'_, '_>) -> bool {
 /// the CTEs' order is the drain's: kept only while at most one target relation fires statement or AFTER ROW triggers (or
 /// its facts are unknown), or when the two writes are a one-row chain of data-modifying CTEs (`one_row_chain`, D2812).
 fn trigger_order_kept(gx: &crate::graph::Gx<'_, '_>) -> bool {
+    let writes = || -> PgVec<'_, _> { fired(gx).iter().map(|f| f.2).collect_in(gx.mcx) };
+    trigger_order_basic(gx) || super::write_order::ordered(gx, &writes(), &|k, w| one_row(gx, k, w))
+}
+
+/// `trigger_order_kept` by the writes' places alone.
+pub(super) fn trigger_order_basic(gx: &crate::graph::Gx<'_, '_>) -> bool {
+    let fired = fired(gx);
+    if fired.iter().all(|f| f.0 == fired[0].0) {
+        return true;
+    }
+    (main_writes(gx) && fired.iter().all(|f| !f.1)) || one_row_chain(gx)
+}
+
+/// The writes whose targets fire statement or AFTER ROW triggers on their commands: the root written, whether the statement
+/// may read the write (a CTE's RETURNING list), and the write (pipeline, desc).
+type Fired<'a, 'p> = (u32, bool, (usize, &'a gravity_decompose::ops::shared::modifytable::WriteDesc<'p>));
+
+fn fired<'g, 'a, 'p>(gx: &'a crate::graph::Gx<'g, 'p>) -> PgVec<'g, Fired<'a, 'p>> {
     // D2776: the plan's target, every result relation and a route's root (a partitioned root's statement triggers fire on
     // the root, which `plan.target_rel` alone missed: an own UPDATE of a partitioned root beside a CTE it read served its
     // AFTER STATEMENT event ahead of the CTE's), as `apart_order_lost` reads them; a write keyed by its root
@@ -357,22 +375,17 @@ fn trigger_order_kept(gx: &crate::graph::Gx<'_, '_>) -> bool {
         })
     };
     // a writing CTE with RETURNING may be read before the statement's ModifyTable ends (fail closed: read)
-    let mut fired: PgVec<'_, (u32, bool)> = PgVec::new_in(gx.mcx);
-    let mut writes: PgVec<'_, (usize, &gravity_decompose::ops::shared::modifytable::WriteDesc<'_>)> = PgVec::new_in(gx.mcx);
+    let mut out: PgVec<'_, Fired<'_, '_>> = PgVec::new_in(gx.mcx);
     for (k, p) in gx.pipelines().iter().enumerate() {
         for o in p.ops.iter() {
             if let Op::Write(w) = o {
                 if fires(w) {
-                    fired.push_in((root(w), gx.cte_write(k) && w.returning.is_some()));
-                    writes.push_in((k, w));
+                    out.push_in((root(w), gx.cte_write(k) && w.returning.is_some(), (k, w)));
                 }
             }
         }
     }
-    if fired.iter().all(|&(r, _)| r == fired[0].0) {
-        return true;
-    }
-    (main_writes(gx) && fired.iter().all(|&(_, read)| !read)) || one_row_chain(gx) || matches!(writes[..], [a, b] if super::write_order::ordered(gx, a, b, &|k, w| one_row(gx, k, w)))
+    out
 }
 
 /// D2812 ONE-ROW CHAIN (fail closed): the statement's only two writes are data-modifying CTEs, `a` and `b`, where `a`

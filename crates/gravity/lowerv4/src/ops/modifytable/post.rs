@@ -238,7 +238,7 @@ fn relied(gx: &Gx<'_, '_>) -> bool {
 /// (a virtual id past the graph's pipelines), after every other pipeline, both kept in their order. `k` is an item's graph
 /// pipeline or virtual id. Nothing moves when `set` is `None`.
 pub(crate) fn order<T>(gx: &Gx<'_, '_>, items: &mut Vec<T>, k: impl Fn(&T) -> usize) {
-    let Some(groups) = groups(gx) else { return };
+    let Some(groups) = groups(gx) else { return turned(gx, items, k) };
     let n = gx.pipelines().len();
     let rank = |q: usize| groups.iter().position(|gr| gr.contains(&q));
     // a pass (a virtual id) moves with the graph pipeline it follows, in its group
@@ -257,6 +257,77 @@ pub(crate) fn order<T>(gx: &Gx<'_, '_>, items: &mut Vec<T>, k: impl Fn(&T) -> us
     // the groups in the order they run, each group's items kept in their order
     tail.sort_by_key(|&(r, _)| r);
     items.extend(head.into_iter().chain(tail.into_iter().map(|(_, m)| m))); // alloc: Program
+}
+
+/// The groups (`groups`' shape) of the data-modifying CTEs nothing reads, none with a RETURNING list, under a statement that
+/// writes and locks nothing itself, in the order PostgreSQL's ExecPostprocessPlan runs them (the later CTE plan first), where
+/// their row triggers' order shows (rowop.rs `trigger_order_basic`; write_order.rs asks). Each runs one after the other here
+/// too, in the program's place of the first; `None` where that place comes before a CTE's store one of them reads, or a slot
+/// number is made in a group and outside it (the driver frees by index).
+pub(super) fn tails<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
+    let (mcx, ps, g) = (gx.mcx, gx.pipelines(), gx.graph);
+    let n = ps.len();
+    if g.init_plans.len() < 2 || !g.init_plans.iter().all(|i| matches!(i.link, SubLink::Cte)) {
+        return None;
+    }
+    let write = |k: usize| ps[k].ops.iter().find_map(|o| if let Op::Write(w) = o { Some(w) } else { None }).filter(|w| w.cmd != Cmd::Select);
+    let producer = |q: usize, j: usize, s: u8| match ps[q].desc.consumes_from.get(j) {
+        Some(l) => Some(l.0 as usize),
+        None => (0..q).rev().find(|&x| ps[x].desc.produces() == Some(s)),
+    };
+    let reads = |q: usize| ps[q].desc.consumes.iter().enumerate().map(move |(j, &s)| producer(q, j, s));
+    let readers = |q: usize| -> PgVec<'_, usize> { (0..n).filter(|&r| r != q && reads(r).any(|p| p == Some(q))).collect_in(mcx) };
+    let lock = |p: &PipelineNode<'_>| p.ops.iter().any(|o| matches!(o, Op::Lock(_)));
+    if ps.iter().any(|p| lock(p)) || ps.inners().iter().any(|x| lock(x.1)) || (0..n).any(|k| write(k).is_some() && !gx.cte_write(k)) {
+        return None;
+    }
+    let heads: PgVec<'_, usize> = (0..n).filter(|&k| write(k).is_some_and(|w| w.returning.is_none()) && readers(k).is_empty()).collect_in(mcx);
+    // (the trigger facts of every target last: a relcache entry each)
+    if heads.len() < 2 || heads.iter().any(|&k| ps[k].ops.iter().any(crate::graph::is_arm)) || super::rowop::trigger_order_basic(gx) {
+        return None;
+    }
+    let mut groups: PgVec<'_, PgVec<'_, usize>> = heads.iter().map(|&c| mcx::pg_vec![in mcx; c]).collect_in(mcx);
+    loop {
+        let fed = |q: usize, gr: &[usize]| !gx.cte_write(q) && { let r = readers(q); !r.is_empty() && r.iter().all(|x| gr.contains(x)) };
+        let more = (0..n).filter(|q| !groups.iter().any(|gr| gr.contains(q))).find_map(|q| groups.iter().position(|gr| fed(q, gr)).map(|i| (i, q)));
+        let Some((i, q)) = more else { break };
+        groups[i].push_in(q);
+    }
+    let of = |q: usize| groups.iter().position(|gr| gr.contains(&q));
+    let first = (0..n).find(|&q| of(q).is_some())?;
+    // a group reads its own products, or a CTE's store made before the first group
+    let own = (0..n).filter(|&q| of(q).is_some()).all(|q| reads(q).all(|p| p.is_some_and(|p| of(p) == of(q) || of(p).is_none() && gx.cte_write(p) && p < first)));
+    let made = |q: usize| ps[q].desc.produces();
+    let apart = (0..n).filter(|&q| of(q).is_some() && made(q).is_some()).all(|q| (0..n).all(|x| of(x) == of(q) || made(x) != made(q)));
+    let reruns = g.reruns.iter().all(|r| r.pipelines.iter().all(|&q| of(q as usize).is_none()));
+    if !(own && apart && reruns) {
+        return None;
+    }
+    let plan_id = |c: usize| g.init_plans.iter().find(|i| i.pipeline as usize == c).map_or(0, |i| i.plan_id);
+    groups.sort_by_key(|gr| core::cmp::Reverse(plan_id(gr[0])));
+    Some(groups)
+}
+
+/// `order` for `tails`: the groups' items change places among themselves, every other item stays.
+fn turned<T>(gx: &Gx<'_, '_>, items: &mut Vec<T>, k: impl Fn(&T) -> usize) {
+    let Some(groups) = tails(gx) else { return };
+    let n = gx.pipelines().len();
+    let rank = |q: usize| groups.iter().position(|gr| gr.contains(&q));
+    let ranks: PgVec<'_, Option<usize>> = items.iter().scan(None, |at, m| Some(if k(m) < n { *at = rank(k(m)); *at } else { *at })).collect_in(gx.mcx);
+    let mut moved: PgVec<'_, (usize, T)> = PgVec::new_in(gx.mcx);
+    let mut rest: PgVec<'_, Option<T>> = mcx::reserved_in(items.len(), gx.mcx);
+    for (m, r) in items.drain(..).zip(&ranks) {
+        match *r {
+            Some(r) => {
+                moved.push_in((r, m));
+                rest.push_in(None);
+            }
+            None => rest.push_in(Some(m)),
+        }
+    }
+    moved.sort_by_key(|&(r, _)| r);
+    let mut moved = moved.into_iter().map(|(_, m)| m);
+    items.extend(rest.into_iter().filter_map(|m| m.or_else(|| moved.next()))); // alloc: Program
 }
 
 /// The program's post pipelines flagged (frame/program.rs, once the pipelines are assembled in program order): `at(k)`

@@ -15,9 +15,9 @@ use types_nodes::{Node, NodeTag};
 
 use crate::graph::Gx;
 
-/// The two writes that fire row triggers, `a` and `b` (pipeline, desc), queue their events in PostgreSQL's order.
-/// `one_row`: a write of at most one row (rowop.rs).
-pub(super) fn ordered(gx: &Gx<'_, '_>, a: (usize, &WriteDesc<'_>), b: (usize, &WriteDesc<'_>), one_row: &dyn Fn(usize, &WriteDesc<'_>) -> bool) -> bool {
+/// Every two of `writes`, the statement's writes that fire row triggers (pipeline, desc), queue their events in
+/// PostgreSQL's order. `one_row`: a write of at most one row (rowop.rs).
+pub(super) fn ordered(gx: &Gx<'_, '_>, writes: &[(usize, &WriteDesc<'_>)], one_row: &dyn Fn(usize, &WriteDesc<'_>) -> bool) -> bool {
     let quiet = |w: &WriteDesc<'_>| {
         use gravity_decompose::ops::modifytable::trig_facts::TrigExt;
         let still = |t: TrigExt| t.known && (t.statement | t.transition) & super::rowop::write_bits(w) == 0;
@@ -31,7 +31,12 @@ pub(super) fn ordered(gx: &Gx<'_, '_>, a: (usize, &WriteDesc<'_>), b: (usize, &W
             false => reaches(top, id, true) && read_whole(gx, x.0, y.0),
         }
     };
-    quiet(a.1) && quiet(b.1) && (after(a, b) || after(b, a))
+    // two CTEs nothing reads: each runs to its end once the statement's rows are made, the later plan first (post.rs `tails`,
+    // or the drain of their stores: rerun/epq/marks.rs `drained`)
+    let tails = super::post::tails(gx);
+    let drained = crate::rerun::epq::marks::drained(gx);
+    let apart = |a: usize, b: usize| tails.as_ref().is_some_and(|t| [a, b].iter().all(|k| t.iter().any(|g| g[0] == *k))) || drained.contains(&a) && drained.contains(&b);
+    writes.iter().all(|w| quiet(w.1)) && writes.iter().enumerate().all(|(i, &a)| writes[i + 1..].iter().all(|&b| after(a, b) || after(b, a) || apart(a.0, b.0)))
 }
 
 /// The child plan of the ModifyTable of pipeline `k`'s write.
