@@ -1869,6 +1869,11 @@ fn shared_store_keeps_its_budget_and_two_bindings_per_statement() {
     assert!(store.candidates(&probe, "SELECT shared evict 1", &[INT4OID]).is_empty(), "least recently used goes first");
     assert_eq!(store.candidates(&probe, "SELECT shared evict 6", &[INT4OID]).len(), 1);
 
+    store.trim_to(one * 2);
+    assert_eq!(store.len(), 2, "the memory watchdog's trim");
+    assert_eq!(store.candidates(&probe, "SELECT shared evict 6", &[INT4OID]).len(), 1, "the most recent stay");
+    assert_eq!([0, 2 << 30, 64 << 30].map(crate::shared::default_budget), [512 << 20, 256 << 20, 512 << 20]);
+
     let tiny = TestStore::new(one * 2);
     let h = shared_source("SELECT shared evict 7");
     let (plan, _) = bound(h, 1);

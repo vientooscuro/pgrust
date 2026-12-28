@@ -216,8 +216,10 @@ fn register_budget_consumers(shared: u64) {
     fn pool_cap() -> u64 {
         gravity_driver::POOL.capacity()
     }
+    // the ledger's account (the programs with their IR and templates, the modules and their tables), and the shared
+    // statements, which only this rung frees
     fn program_cache_bytes() -> u64 {
-        gravity_backend::cache::stats().bytes as u64
+        memledger::account_row(memledger::Owner::Cache(memledger::Holder::Of(Consumer::ProgramCaches)).acct()).account_bytes.max(0) as u64 + plancache::SharedStatementStored() as u64
     }
     fn kept_bytes() -> u64 {
         gravity_driver::POOL.held().saturating_sub(gravity_driver::POOL.held_by_statements())
@@ -233,13 +235,28 @@ fn register_budget_consumers(shared: u64) {
     register(Consumer::SharedBuffers, Hooks { current: shared_live, floor: shared_bytes, cap: shared_bytes, reclaim: None });
     register(Consumer::WorkPool, Hooks { current: pool_held, floor: pool_floor, cap: pool_cap, reclaim: None });
     register(Consumer::ProgramCaches, Hooks { current: program_cache_bytes, floor: program_cache_bytes, cap: program_cache_bytes, reclaim: None });
-    // D4298 (T4 E2): the memory ladder alone trims the code cache (R2a's tail, after the catalog L2) down to the modules
-    // running code holds; the hook above stays as it was, so the broker and the watchdog's backstop read it as before
+    // D4298 (T4 E2): the memory ladder (R2a's tail, after the catalog L2) and the watchdog's backstop trim the program
+    // tiers, then the code cache down to the modules running code holds
     fn program_cache_in_use() -> u64 {
-        gravity_backend::cache::in_use_bytes() as u64
+        // a held lock reads as all of it in use
+        let idle = gravity_backend::cache::stats().bytes.saturating_sub(gravity_backend::cache::in_use_bytes());
+        program_cache_bytes().saturating_sub((idle + crate::admit::programs_filed() + plancache::SharedStatementStored()) as u64)
     }
     fn program_cache_trim(to: u64) -> u64 {
-        gravity_backend::cache::trim_to(usize::try_from(to).unwrap_or(usize::MAX)) as u64
+        // sessions keep some of what the tiers let go: they shed at their next filing
+        let before = program_cache_bytes();
+        let want = before.saturating_sub(to);
+        if want == 0 {
+            return 0;
+        }
+        crate::admit::trim_programs(usize::try_from(want).unwrap_or(usize::MAX));
+        plancache::TrimSharedStatements(want.saturating_sub(before.saturating_sub(program_cache_bytes())) as usize);
+        let left = want.saturating_sub(before.saturating_sub(program_cache_bytes()));
+        if left != 0 {
+            let code = gravity_backend::cache::stats().bytes as u64;
+            gravity_backend::cache::trim_to(code.saturating_sub(left) as usize);
+        }
+        before.saturating_sub(program_cache_bytes())
     }
     gravity_driver::mem::budget::register_ladder_reclaim(Consumer::ProgramCaches, program_cache_in_use, program_cache_trim);
     register(Consumer::PerBackend, Hooks { current: kept_bytes, floor: kept_bytes, cap: kept_bytes, reclaim: None });

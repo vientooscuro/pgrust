@@ -30,6 +30,8 @@ use mcx::SendRoot;
 use super::*;
 
 const DEFAULT_BUDGET: usize = 512 << 20;
+// The default's share of the memory limit (the program tiers' own share, gravity_program cost runtime.rs).
+const LIMIT_DIV: usize = 8;
 const SHARDS: usize = 16;
 // Changing arguments of one statement must not flood the store.
 const GROUP_MAX: usize = 2;
@@ -237,6 +239,19 @@ pub fn SharedStatementMemory() -> SharedStatementBytes {
     store().map_or(SharedStatementBytes::default(), Store::memory)
 }
 
+/// The store's bytes now, without a lock.
+pub fn SharedStatementStored() -> usize {
+    store().map_or(0, |s| s.bytes.load(Ordering::Relaxed))
+}
+
+/// The memory watchdog's trim: up to `want` bytes of entries no session reads, in `Store::evict`'s order. A shard another
+/// thread holds is passed over.
+pub fn TrimSharedStatements(want: usize) {
+    if let Some(s) = store().filter(|_| want != 0) {
+        s.evict_to(None, s.bytes.load(Ordering::Relaxed).saturating_sub(want), false);
+    }
+}
+
 /// Process-wide counts since the server started, by event name.
 pub fn SharedStatementStats() -> [(&'static str, u64); EVENTS] {
     core::array::from_fn(|i| (EVENT_NAMES[i], COUNTS[i].load(Ordering::Relaxed)))
@@ -278,6 +293,10 @@ pub(super) fn log_at_exit() {
     eprintln!("{line}");
 }
 
+pub(super) fn default_budget(limit: usize) -> usize {
+    if limit == 0 { DEFAULT_BUDGET } else { DEFAULT_BUDGET.min(limit / LIMIT_DIV) }
+}
+
 fn configured_budget() -> usize {
     static BUDGET: OnceLock<usize> = OnceLock::new();
     *BUDGET.get_or_init(|| match std::env::var("PGRUST_SHARED_STATEMENTS") {
@@ -286,10 +305,10 @@ fn configured_budget() -> usize {
             if v.eq_ignore_ascii_case("off") {
                 0
             } else {
-                v.parse::<usize>().map_or(DEFAULT_BUDGET, |mib| mib.saturating_mul(1 << 20))
+                v.parse::<usize>().map_or_else(|_| default_budget(mcx::governor::limit()), |mib| mib.saturating_mul(1 << 20))
             }
         }
-        Err(_) => DEFAULT_BUDGET,
+        Err(_) => default_budget(mcx::governor::limit()),
     })
 }
 
@@ -1301,13 +1320,20 @@ impl Store {
     // Dead entries all go before any, read or not: no lookup finds them again,
     // and what their readers keep is `OUTLIVED`'s to bound.
     fn evict(&self, held: Option<&SharedStatement>) {
+        self.evict_to(held, self.budget, true);
+    }
+
+    fn evict_to(&self, held: Option<&SharedStatement>, keep: usize, wait: bool) {
+        let lock = |s: usize| {
+            if wait { Some(self.shards[s].lock().unwrap_or_else(|e| e.into_inner())) } else { self.shards[s].try_lock().ok() }
+        };
         let read = |e: &SharedStatement| {
             Arc::strong_count(&e.0) > 1 + usize::from(held.is_some_and(|h| Arc::ptr_eq(&h.0, &e.0)))
         };
         let dead = |e: &SharedStatement| matches!(e.0.standing(), Standing::Dead);
         let mut ages: Vec<((bool, (bool, u64)), usize, u64, *const Entry)> = Vec::new();
-        for (s, shard) in self.shards.iter().enumerate() {
-            let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for s in 0..self.shards.len() {
+            let Some(shard) = lock(s) else { continue };
             for (&hash, group) in &shard.groups {
                 for e in group {
                     let dead = dead(e);
@@ -1319,12 +1345,12 @@ impl Store {
         }
         ages.sort_unstable_by_key(|a| a.0);
         for ((alive, _), s, hash, ptr) in ages {
-            if alive && self.bytes.load(Ordering::Relaxed) <= self.budget {
+            if alive && self.bytes.load(Ordering::Relaxed) <= keep {
                 break;
             }
             let gone = {
                 let _home = home().enter();
-                let mut shard = self.shards[s].lock().unwrap_or_else(|e| e.into_inner());
+                let Some(mut shard) = lock(s) else { continue };
                 let Some(group) = shard.groups.get_mut(&hash) else { continue };
                 // Compared by address only: the entry may be gone already.
                 let Some(i) = group.iter().position(|e| Arc::as_ptr(&e.0) == ptr && (!alive || !read(e))) else { continue };
@@ -2682,6 +2708,10 @@ pub(super) mod test_support {
                 Ok(entry) => self.0.insert(entry),
                 Err(why) => why,
             }
+        }
+
+        pub(crate) fn trim_to(&self, keep: usize) {
+            self.0.evict_to(None, keep, false);
         }
 
         pub(crate) fn memory(&self) -> SharedStatementBytes {

@@ -17,9 +17,9 @@ const MIB: u64 = 1 << 20;
 pub const PROTECTED_PCT: u64 = 25;
 /// D4298 (T4, main GO 2026-10-13): the holders R2a takes AFTER every cache of `reclaim::ORDER` reached its protected floor,
 /// in this order, down to their bytes in use: the shared catalog L2 (a re-build from the catalog), then the compiled-code
-/// cache (a re-compile). Outside section 0b's protected split (they had no reclaim when it was ruled). Only the ladder
-/// runs their reclaim (`memledger::register_ladder_reclaim`): the broker, the watchdog's backstop and the snapshot read
-/// their hooks as before, so the ladder off is unchanged.
+/// cache (a re-compile). Outside section 0b's protected split (they had no reclaim when it was ruled). The ladder and,
+/// after every other cache, the watchdog's backstop run their reclaim (`memledger::register_ladder_reclaim`), never the
+/// broker.
 pub const TAIL: [memledger::Consumer; 2] = [memledger::Consumer::CatalogL2, memledger::Consumer::ProgramCaches];
 /// The margin between the ladder's line and the limit: at least this (bytes). CHOSEN; the measured term is
 /// `margin_for` (p99 growth over a cancel's landing and one tick), D4389's `margin`.

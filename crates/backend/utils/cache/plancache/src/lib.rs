@@ -36,7 +36,7 @@ mod unnamed;
 pub use ladder::{replannable, replannable_lock, replannable_write, GetAdmittedPlan, Search};
 pub use shared::{
     AdoptBoundPlan, AdoptCachedPlan, CachedPlanBoundGeneration, CachedPlanLives, CachedPlanNotes, CachedPlanSharedSelect,
-    CachedPlanSlotBound, CachedPlanSlotGeneric, CachedPlanStands, ForgetSharedDatabase, InlinedBodyReadsSession, LinkSharedExpression,
+    CachedPlanSlotBound, CachedPlanSlotGeneric, CachedPlanStands, ForgetSharedDatabase, SharedStatementStored, TrimSharedStatements, InlinedBodyReadsSession, LinkSharedExpression,
     LinkSharedFunction, NoteInlinedFunctionBody, NoteInlinedRowTypes, NoteInlinedSessionLiteral, NoteSharedStatement,
     KeptNote, PlanNote, PlanNotes, QueryHasSessionLiteral, ShareCachedPlan, ShareCachedSource, ShareFunctionPlan,
     ShareFunctionSource, SharedEvent,
