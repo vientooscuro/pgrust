@@ -910,7 +910,28 @@ const HELD: i64 = 2;
 /// plan without a visible effect that calls builtins alone.
 pub(crate) fn runs_on(px: &Px<'_, '_>, k: usize) -> bool {
     let locks = px.gx.graph.stmt.is_some_and(|s| s.commandType != types_nodes::CmdType::CMD_SELECT || s.hasModifyingCTE || !s.rowMarks.is_nil());
-    locks && reads_only(px.gx, k) && crate::effects::cte_runs_on(px.gx, px.arena, k)
+    locks && sub_read(px.gx, k) && reads_only(px.gx, k) && crate::effects::cte_runs_on(px.gx, px.arena, k)
+}
+
+/// A SubPlan reads CTE `k`: a nested one's inner, or a set a step runs again. A recheck takes the rows of the statement's
+/// own joins as stored, so it reads no other CTE's store.
+fn sub_read(gx: &Gx<'_, '_>, k: usize) -> bool {
+    let ps = gx.pipelines();
+    let Some(slot) = ps[k].desc.produces() else { return false };
+    let inners = ps.inners();
+    let read = |x: &gravity_decompose::PipelineNode<'_>| matches!(x.source, Source::Breaker { slot: s } if s == slot) || x.desc.consumes.contains(&slot);
+    let under = |mut i: usize| loop {
+        let (o, j) = inners[i].0;
+        let node = if o < ps.len() { &ps[o] } else { inners[o - ps.len()].1 };
+        if matches!(node.ops[j], Op::SubPlan(_)) {
+            return true;
+        }
+        match o.checked_sub(ps.len()) {
+            Some(up) => i = up,
+            None => return false,
+        }
+    };
+    inners.iter().enumerate().any(|(i, x)| read(x.1) && under(i)) || gx.graph.reruns.iter().flat_map(|r| r.pipelines.iter()).any(|&q| usize::from(q) != k && read(&ps[usize::from(q)]))
 }
 
 /// CTE `k`'s plan has no visible effect (`CTE_READS_ONLY`): no VOLATILE call, no write, no row lock. It may raise: the CTE

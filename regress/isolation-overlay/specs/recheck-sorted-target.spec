@@ -1,7 +1,8 @@
 # A row that waited for another session's change is rechecked over a merge join whose other side is a subquery's stored row
 # and whose target is sorted only once that row asks for it (its filter's SubPlan may raise, so the sort waits). The recheck
 # stopped for the sort goes on with the stored row: the rows that waited are written, deleted, merged and locked too. And an
-# UPDATE or DELETE whose SubPlan holds an aggregate of its own runs it again over the row's newest version.
+# UPDATE or DELETE whose SubPlan holds an aggregate of its own runs it again over the row's newest version. A recursion without an end is read no further than its
+# readers ask, a recheck or not.
 setup
 {
   CREATE TABLE rst_t (k int PRIMARY KEY, g int, v int);
@@ -35,6 +36,8 @@ step agg { UPDATE rst_t t SET v = (SELECT count(*) * 1000 + sum(u.n) FROM rst_u 
 step agw { DELETE FROM rst_t t WHERE (SELECT sum(u.n) FROM rst_u u WHERE u.g <= t.g) > 3 RETURNING *; }
 step cte { WITH c AS MATERIALIZED (SELECT k, w FROM rst_s) UPDATE rst_t t SET v = (SELECT sum(w) FROM c WHERE c.k <= t.k + t.g) RETURNING *; }
 step cti { WITH c AS MATERIALIZED (SELECT k, w FROM rst_s) DELETE FROM rst_t t USING rst_u u WHERE u.g = t.g AND (SELECT count(*) FROM c WHERE c.k <= t.k) > t.g RETURNING t.*; }
+step end { WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r), c AS MATERIALIZED (SELECT n FROM r WHERE n < 4) UPDATE rst_t t SET v = 9 FROM (SELECT n FROM c LIMIT 3) x WHERE t.k = x.n RETURNING t.k, t.v; }
+step nst { UPDATE rst_t t SET v = (SELECT sum(a.w) FROM rst_u u JOIN rst_s a ON a.k <= u.g WHERE u.g <= t.g) FROM rst_s x WHERE x.k = t.k RETURNING t.k, t.v; }
 
 permutation b1 v1 upd c1 see
 permutation b1 g1 upd c1 see
@@ -49,3 +52,5 @@ permutation b1 g1 agw c1 see
 permutation b1 g1 cte c1 see
 permutation b1 k1 cte c1 see
 permutation b1 v1 cti c1 see
+permutation b1 v1 end c1 see
+permutation b1 g1 nst c1 see

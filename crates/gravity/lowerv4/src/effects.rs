@@ -1062,6 +1062,10 @@ pub(crate) fn statement_user_code(gx: &Gx<'_, '_>, arena: gravity_program::Arena
 pub(crate) fn cte_runs_on(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, k: usize) -> bool {
     use gravity_decompose::ops::shared::subplan::SubLink;
     let Some(s) = gx.graph.stmt else { return false };
+    // a recursion may have no end, whatever part of it a reader's LIMIT asks for
+    if s.subplans.iter().flatten().any(|r| r.node_tag() == NodeTag::T_RecursiveUnion) {
+        return false;
+    }
     // a builtin over a user type's value (to_json, an array's comparison) may call that type's functions
     if fed_user_code(gx, k) || gravity_decompose::rerun::of_all_plans_typed(s, gx.facts, arena).1 {
         return false;
