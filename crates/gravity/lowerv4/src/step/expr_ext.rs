@@ -14,7 +14,7 @@ use types_nodes::Node;
 
 use crate::step::expr::Outer;
 use crate::face::kinds::KindId;
-use crate::face::step::{Claim, ExprExtMech, ExtPlan, EXT_AT};
+use crate::face::step::{Claim, ExprExtMech, ExtPlan};
 use crate::frame::env::Env;
 use crate::frame::px::{ExId, Px};
 use crate::frame::row::RowVals;
@@ -68,7 +68,7 @@ pub(crate) fn residual<'p>(px: &mut Px<'_, 'p>, at: (usize, usize), node: Node<'
     let x = claim(px, at, node, c, ex, cl, crate::face::ext::exts_in(&RESIDUAL))?;
     for n in c.prog.nodes.iter_mut() {
         if let ExprNode::Var(v) = n {
-            if (EXT_AT..crate::frame::site::SHRED_AT).contains(&v.attno) {
+            if crate::face::ext::ext_site(v.attno) {
                 v.src = gravity_expr::Source::Outer;
             }
         }
@@ -150,8 +150,8 @@ pub(crate) fn sites<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, node
     let subs = mcx::to_vec_in(&x.subs.borrow()[..], mcx);
     let mut sub = |b: &mut FunctionBuilder<'_>, env: &mut Env, i: u32| emit(b, env, node, row, subs[i as usize]);
     // D3875: a shred lane's column (`SHRED_AT + n`, a char_length lane under a claimed CASE) is the row's, not a site
-    let at = e.c.prog.nodes.iter().filter_map(|n| if let ExprNode::Var(v) = n { crate::face::ext::ext_site(v.attno).then_some(v.attno) } else { None });
-    at.map(|a| (a, x.mech.emit(b, env, row, id, (a - EXT_AT) as u32, &mut sub))).collect_in(mcx)
+    let at = e.c.prog.nodes.iter().filter_map(|n| if let ExprNode::Var(v) = n { crate::face::ext::ext_index(v.attno).map(|i| (v.attno, i)) } else { None });
+    at.map(|(a, i)| (a, x.mech.emit(b, env, row, id, i, &mut sub))).collect_in(mcx)
 }
 
 /// The row's columns `(values, valids)` with each site's value at its placeholder attno.

@@ -151,7 +151,7 @@ pub(crate) fn check(px: &Px<'_, '_>, (k, j): (usize, usize), c: &Compiled<'_>, n
     if bare.is_some_and(|a| super::jsonb_fwd::bare_served(px.gx, k, j, site, a)) {
         return;
     }
-    if !under_lanes(c, &|v| scan(v) && attnos.contains(&v.attno), &|v| scan(v) && v.attno >= SHRED_AT, px.mcx()) {
+    if !under_lanes(c, &|v| scan(v) && attnos.contains(&v.attno), &|v| scan(v) && v.attno >= SHRED_AT && !crate::face::ext::ext_site(v.attno), px.mcx()) {
         crate::refuse!(node, crate::admit::refusal::Reason::Bug { payload: "a read of a late guarded jsonb column outside a path lane's NULL arm" });
     }
 }

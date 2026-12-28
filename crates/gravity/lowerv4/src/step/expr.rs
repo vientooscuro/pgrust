@@ -452,7 +452,7 @@ fn cols_of<'e>(b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, node: i32, ro
         // an extension site's placeholder is its own; a shredded path lane (SHRED_AT + n, M6 R3) is the row's column; a
         // claim's fallback-only column is rendered at its read (D2997, `fallback_cols`)
         let at = (v.src == VarSource::Inner, v.attno);
-        if v.attno <= 0 || (EXT_AT..crate::frame::site::SHRED_AT).contains(&v.attno) || coded || lazy.contains(&at) || cells.iter().any(|&(s, a, _)| (s, a) == at) {
+        if v.attno <= 0 || crate::face::ext::ext_site(v.attno) || coded || lazy.contains(&at) || cells.iter().any(|&(s, a, _)| (s, a) == at) {
             continue;
         }
         let inner = v.src == VarSource::Inner;
@@ -518,7 +518,7 @@ pub(crate) fn fallback_cols<'g>(c: &Compiled<'_>, codes: &[(i16, u8, u8)], mcx: 
     let p = &c.prog;
     let fallback = |i: usize| match &p.nodes[i] {
         ExprNode::Case(k) if k.arg.is_none() && k.whens.len == 2 => match &p.nodes[p.kids[k.whens.start as usize].0 as usize] {
-            ExprNode::Var(v) if (EXT_AT..crate::frame::site::SHRED_AT).contains(&v.attno) && (v.attno - EXT_AT) % 2 == 0 => k.default,
+            ExprNode::Var(v) if crate::face::ext::ext_index(v.attno).is_some_and(|i| i % 2 == 0) => k.default,
             _ => None,
         },
         _ => None,

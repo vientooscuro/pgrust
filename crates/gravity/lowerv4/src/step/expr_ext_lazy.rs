@@ -17,7 +17,7 @@ use gravity_ir::Value;
 use gravity_lower::Place;
 use mcx::{CollectIn, PgVec};
 
-use crate::face::step::{ExtPlan, EXT_AT};
+use crate::face::step::{ExtPlan};
 use crate::frame::env::{AggRow, Env};
 use crate::frame::px::ExId;
 use crate::frame::row::RowVals;
@@ -60,7 +60,7 @@ fn first_volatile(c: &Compiled<'_>) -> Option<usize> {
     if named < (0..p.sites.len() as u32).filter(|&i| vol(SiteId(i))).count() { Some(0) } else { first }
 }
 
-/// `RowRefs::lazy` of `id` over `row`: its extension's site `attno - EXT_AT`, with `env` lent (the aggregate row back in
+/// `RowRefs::lazy` of `id` over `row`: its extension's site at `attno`, with `env` lent (the aggregate row back in
 /// it, the column memo fresh: what the site reads in its block never serves a read outside it).
 struct Lazy<'r, 'g, 'e, 'p> {
     env: RefCell<&'r mut Env<'e, 'p>>,
@@ -160,11 +160,11 @@ impl LazySites for Lazy<'_, '_, '_, '_> {
     fn emit(&self, b: &mut FunctionBuilder<'_>, attno: i16) -> [Value; 3] {
         let (node, row, id) = self.at;
         let env = &mut **self.env.borrow_mut();
-        let Some(x) = ExtPlan::of(env.placed(id)) else { crate::refuse!(node, Reason::Bug { payload: "a lazy site without its claim" }) };
+        let (Some(x), Some(site)) = (ExtPlan::of(env.placed(id)), crate::face::ext::ext_index(attno)) else { crate::refuse!(node, Reason::Bug { payload: "a lazy site without its claim" }) };
         let subs = mcx::to_vec_in(&x.subs.borrow()[..], env.mcx);
         let (memo, aggs) = (env.memo.set_aside(), std::mem::replace(&mut env.aggs, self.aggs.clone()));
         let f = self.emit;
-        let v = x.mech.emit(b, env, row, id, (attno - EXT_AT) as u32, &mut |b: &mut FunctionBuilder<'_>, env: &mut Env, i: u32| f(b, env, node, row, subs[i as usize]));
+        let v = x.mech.emit(b, env, row, id, site, &mut |b: &mut FunctionBuilder<'_>, env: &mut Env, i: u32| f(b, env, node, row, subs[i as usize]));
         env.memo.restore(memo);
         env.aggs = aggs;
         v

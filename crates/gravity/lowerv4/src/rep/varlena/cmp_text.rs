@@ -156,8 +156,8 @@ impl ExprExtMech for Eq {
                 (ExprNode::Bool(_), _) => {}
                 _ => if let Some((s, k, args)) = site_of(&c.prog, id).and_then(|(s, i)| plan_const(n, i).map(|k| { let a = view_args(n, i, &s); (s, k, a) })) {
                     // D3151: a view's substring start / count are operands of their own, after the constant
-                    let Some(args) = args else { continue };
-                    c.prog.nodes[id.0 as usize] = ExprNode::Var(Var { src: VarSource::Scan, attno: EXT_AT + sites.len() as i16, typ: 16, desc: 0 });
+                    let (Some(args), Some(attno)) = (args, crate::face::ext::ext_at(sites.len())) else { continue };
+                    c.prog.nodes[id.0 as usize] = ExprNode::Var(Var { src: VarSource::Scan, attno, typ: 16, desc: 0 });
                     let k = sub(k);
                     let substr = args.map(|(st, n)| (sub(st), n.map(&mut *sub)));
                     if s.view != View::default() {

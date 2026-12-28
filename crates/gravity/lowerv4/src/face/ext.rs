@@ -17,7 +17,7 @@ use crate::frame::row::RowVals;
 use crate::ops as registry;
 
 /// An expression extension (M2's saop / wholerow / text.eq / text.memmem / jsonb.inplace / expr.fusion). `attach` may claim
-/// sub-trees of `c` (compiled from plan node `node`), rewriting each claimed root to a placeholder `Var(Scan, EXT_AT + site)`;
+/// sub-trees of `c` (compiled from plan node `node`), rewriting each claimed root to a placeholder `Var(Scan, ext_at(site))`;
 /// its `Claim` names the plan nodes whose literals `c` no longer reads, and `sub(n)` compiles an operand as an expression of
 /// its own (the index `emit`'s `sub` takes). `None` leaves `c` to gravity_expr. A site is emitted over the row before the
 /// expression, so a claim is a sub-tree PG evaluates wherever the expression is. `at` is `(usize::MAX, _)` outside a step.
@@ -75,13 +75,32 @@ impl ExtPlan {
     }
 }
 
-/// The first placeholder attno (past `CTID_AT`): `Var(Scan, EXT_AT + site)` is an extension's claimed site `site`.
+/// The first placeholder attno (past `CTID_AT`): `Var(Scan, ext_at(site))` is an extension's claimed site `site`.
 pub const EXT_AT: i16 = 1610;
 
-/// D3875: whether `attno` is an extension's claimed site (`EXT_AT + site`): below `SHRED_AT`, whose columns are the site's
-/// shred lanes (a jsonb path's, D3038's octet and char_length lanes), read as the row's other columns are.
+/// The placeholders below `SHRED_AT`; a claim of more sites (an OR of hundreds of comparisons) goes on at `EXT_MORE`, past
+/// every shred lane's column.
+const EXT_LOW: i16 = crate::frame::site::SHRED_AT - EXT_AT;
+const EXT_MORE: i16 = 4096;
+
+/// Claimed site `site`'s placeholder attno; `None` past the last one.
+pub fn ext_at(site: usize) -> Option<i16> {
+    let i = i16::try_from(site).ok()?;
+    if i < EXT_LOW { Some(EXT_AT + i) } else { EXT_MORE.checked_add(i - EXT_LOW) }
+}
+
+/// The claimed site `attno` is the placeholder of. D3875: `None` for `SHRED_AT`'s columns, the site's shred lanes (a jsonb
+/// path's, D3038's octet and char_length lanes), read as the row's other columns are.
+pub fn ext_index(attno: i16) -> Option<u32> {
+    match attno {
+        EXT_MORE.. => Some((attno - EXT_MORE + EXT_LOW) as u32),
+        _ => (EXT_AT..EXT_AT + EXT_LOW).contains(&attno).then(|| (attno - EXT_AT) as u32),
+    }
+}
+
+/// Whether `attno` is an extension's claimed site (`ext_at`).
 pub fn ext_site(attno: i16) -> bool {
-    (EXT_AT..crate::frame::site::SHRED_AT).contains(&attno)
+    ext_index(attno).is_some()
 }
 
 /// Every registered extension in claim order (`ops::ext_rows`: its kind rows, then its road rows whose road is on); a

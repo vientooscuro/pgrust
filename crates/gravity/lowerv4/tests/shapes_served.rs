@@ -38,3 +38,9 @@ fn a_filled_cte_lives_through_the_probes_of_the_sets_over_it() {
     let probe = l.descs.pipelines.len() - 1;
     assert!((0..probe).any(|p| l.descs.pipelines[p].produces().is_some() && freed_after(&l, p) >= probe));
 }
+
+/// One more claimed comparison than the placeholders below the shred lanes' columns hold.
+#[test]
+fn an_or_of_191_text_comparisons_lowers() {
+    lowered("or-text-191.plan");
+}

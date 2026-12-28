@@ -308,6 +308,7 @@ impl ExprExtMech for Saop {
         }
         let (mut sites, mut skip) = (Vec::new(), Vec::new()); // alloc: Program
         for (k, (id, n, mut d, licence)) in claimed.into_iter().enumerate() {
+            let Some(attno) = crate::face::ext::ext_at(k) else { break };
             let s = n.as_scalar_array_op_expr()?;
             // road text.set: a byte set's operand read in line, a view's column its operand (its start / count operands
             // of their own, after it); the keyed count, read before the node is replaced
@@ -328,7 +329,7 @@ impl ExprExtMech for Saop {
                 h.images = true;
                 d = d.sealed();
             }
-            c.prog.nodes[id] = ExprNode::Var(Var { src: VarSource::Scan, attno: EXT_AT + k as i16, typ: 16, desc: 0 });
+            c.prog.nodes[id] = ExprNode::Var(Var { src: VarSource::Scan, attno, typ: 16, desc: 0 });
             let (lhs, desc) = (sub(view.map_or(s.args.nth(0), |v| v.0)), px.owned.len());
             let set = set.then(|| {
                 let substr = view.and_then(|v| v.2).map(|(st, n)| (sub(st), n.map(&mut *sub)));
