@@ -251,11 +251,11 @@ fn ProcessQuery(
     Ok(())
 }
 
-/// ExecutorStart of `plan`; the error of a write or a row-locking SELECT Gravity refused at its admission, whose caller may
-/// run another plan of it.
+/// ExecutorStart of `plan`; the error of a statement Gravity refused at its admission, whose caller may run another plan
+/// of it.
 pub fn start_write(plan: &PlannedStmt<'_>, query_desc: QueryDescHandle, eflags: i32) -> PgResult<Option<Box<types_error::PgError>>> {
     use gravity_entry_seams::{start_bound, BindOutcome};
-    if start_bound::is_installed() && (plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE || !plan.rowMarks.is_nil()) {
+    if start_bound::is_installed() {
         return match start_bound::call(query_desc, eflags)? {
             BindOutcome::Bound(_) => Ok(None),
             BindOutcome::Alternative { error, .. } if plancache::replannable(plan) => Ok(Some(error)),
@@ -282,7 +282,38 @@ pub fn admitted_plan(
     plancache::GetAdmittedPlan(source, params, query_env, refused, cursor, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, nested))
 }
 
-/// A plan found for a refused write: its pin, and the plan source made for the search, released on every road.
+/// The QueryDesc of a utility's query, planned as `plan`, started; under another plan of `query`, a copy made before the
+/// planner took it, where Gravity refuses that one. The caller ends and frees it.
+#[allow(clippy::too_many_arguments)]
+pub fn start_utility_query<'m>(
+    mcx: mcx::Mcx<'m>,
+    plan: &'m PlannedStmt<'m>,
+    query: &Query<'_>,
+    source_text: &str,
+    params: ParamListHandle,
+    query_env: QueryEnvHandle,
+    dest: CommandDest,
+    eflags: i32,
+) -> PgResult<QueryDescHandle> {
+    let make = |plan: &PlannedStmt<'_>| CreateQueryDesc(plan, source_text, Some(snapmgr::GetActiveSnapshot()), None, dest, params, query_env, 0);
+    let mut owner = QueryDescOwner(make(plan)?);
+    let started = start_write(plan, owner.0, eflags)?;
+    if let Some(error) = started {
+        let refused = owner.0;
+        owner.disarm();
+        FreeQueryDesc(refused);
+        let found = plan_run_instead(plan, CachedPlanHandle::NULL, Some(query), source_text, params, query_env, true)?;
+        let Some(stmt) = found.as_ref().and_then(Replanned::stmt) else { return Err(error) };
+        let stmt: &PlannedStmt<'_> = mcx::alloc_leak_in(mcx, copyfuncs::copy_planned_stmt(mcx, stmt)?)?;
+        owner = QueryDescOwner(make(stmt)?);
+        execmain_seams::executor_start::call(owner.0, eflags)?;
+    }
+    let qd = owner.0;
+    owner.disarm();
+    Ok(qd)
+}
+
+/// A plan found for a refused statement: its pin, and the plan source made for the search, released on every road.
 pub struct Replanned(Option<CachedPlanHandle>, Option<plancache::CachedPlanSourceHandle>);
 
 impl Drop for Replanned {
@@ -306,8 +337,8 @@ impl Replanned {
     }
 }
 
-/// EXPLAIN's: the plan the write or row-locking SELECT planned as `plan` (of cached plan `cplan`, or of `query`) runs under when Gravity refuses
-/// that one; `None` when it runs as planned, or, with a WARNING, when no plan of it is admitted or a
+/// EXPLAIN's: the plan the statement planned as `plan` (of cached plan `cplan`, or of `query`) runs under when Gravity refuses
+/// that one; `None` when it runs as planned, or, with a WARNING but for a plain read, when no plan of it is admitted or a
 /// rule made it one of several statements (not `lone`), which `run_replanned` plans no other way.
 pub fn plan_run_instead<'s>(
     plan: &'s PlannedStmt<'s>,
@@ -319,7 +350,7 @@ pub fn plan_run_instead<'s>(
     lone: bool,
 ) -> PgResult<Option<Replanned>> {
     let write = plan.commandType != CmdType::CMD_SELECT || plan.hasModifyingCTE;
-    if plan.utilityStmt.is_some() || !write && plan.rowMarks.is_nil() || !gravity_entry_seams::admit_whole::is_installed() {
+    if plan.utilityStmt.is_some() || !gravity_entry_seams::admit_whole::is_installed() {
         return Ok(None);
     }
     use gravity_entry_seams::BindOutcome;
@@ -330,7 +361,8 @@ pub fn plan_run_instead<'s>(
         Err(e) => return Err(e),
     };
     // the plan shown is one the statement does not run under
-    let warn = || ereport(WARNING).errmsg(format!("the statement will fail: {}", refusal.message())).finish(loc("plan_run_instead"));
+    let read = plancache::plain_read(plan);
+    let warn = || if read { Ok(()) } else { ereport(WARNING).errmsg(format!("the statement will fail: {}", refusal.message())).finish(loc("plan_run_instead")) };
     if !lone || !plancache::replannable(plan) {
         warn()?;
         return Ok(None);
@@ -349,7 +381,7 @@ pub fn plan_run_instead<'s>(
         }
     };
     // (a locking SELECT's as `start_other_plan` asks)
-    held.0 = admitted_plan(source, params, query_env, cplan, !write, false)?;
+    held.0 = admitted_plan(source, params, query_env, cplan, !write && !read, false)?;
     if held.0.is_none() {
         warn()?;
         return Ok(None);
@@ -386,7 +418,7 @@ fn with_snapshot<R>(f: impl FnOnce() -> PgResult<R>) -> PgResult<R> {
     Ok(r)
 }
 
-/// A write refused at its start run under another plan, or its refusal `error`.
+/// A statement refused at its start run under another plan, or its refusal `error`.
 #[cold]
 #[allow(clippy::too_many_arguments)]
 fn run_replanned(
@@ -580,16 +612,15 @@ pub fn PortalStartFrom(
 ) -> PgResult<()> {
     let stmts = portal.borrow().stmts;
     // A cursor's plan is its own (cursor_tuple_fraction), so one Gravity refuses may have an ordinary query's beside it. The
-    // protocol's unnamed portal of a plain read looks for another plan at Bind (tcop `bind_alternative`).
-    let named = !portal.borrow().name.is_empty();
-    let again = !stmts.is_null() && matches!(stmt_list::resolve(stmts), [s] if plancache::replannable_lock(s) || named && plancache::plain_read(s));
+    // protocol's unnamed portal of a plain read comes here refused the plans tcop `bind_alternative` knew to try.
+    let again = !stmts.is_null() && matches!(stmt_list::resolve(stmts), [s] if plancache::replannable_lock(s) || plancache::plain_read(s));
     match portal_start(portal, params, eflags, snapshot.clone(), again)? {
         gravity_entry_seams::BindOutcome::Alternative { error, .. } => start_other_plan(portal, params, eflags, snapshot, statement, error),
         gravity_entry_seams::BindOutcome::Bound(_) => Ok(()),
     }
 }
 
-/// A portal's row-locking SELECT or a cursor's, which Gravity refused at its admission (`error`), started under another plan,
+/// A portal's SELECT, which Gravity refused at its admission (`error`), started under another plan,
 /// which takes the refused one's place in the portal.
 #[cold]
 fn start_other_plan(
@@ -600,7 +631,9 @@ fn start_other_plan(
     statement: Option<StatementSource<'_>>,
     error: Box<types_error::PgError>,
 ) -> PgResult<()> {
-    let read = matches!(stmt_list::resolve(portal.borrow().stmts), [s] if plancache::plain_read(s)).then(|| error.clone());
+    let read = matches!(stmt_list::resolve(portal.borrow().stmts), [s] if plancache::plain_read(s));
+    let named = !portal.borrow().name.is_empty();
+    let cursor = (read && named).then(|| error.clone());
     // a function the planner folds may CLOSE this very cursor, which PostgreSQL has not opened yet when it plans
     portalmem::PinPortal(portal)?;
     let found = run_protected(portal, false, || {
@@ -610,7 +643,8 @@ fn start_other_plan(
                 (p.cplan, p.queryEnv)
             };
             let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
-            let found = admitted_plan(source, params, query_env, cplan, true, read.is_some());
+            // a source made for this search alone keeps no rung: the search is remembered by the text, as a cursor's is
+            let found = admitted_plan(source, params, query_env, cplan, named || !read, read && (named || own));
             // a pinned plan outlives its dropped source (plancache `DropCachedPlan`)
             if own {
                 plancache::DropCachedPlan(source);
@@ -631,7 +665,7 @@ fn start_other_plan(
         plancache::ReleaseCachedPlan(old_plan);
     }
     portal_start(portal, params, eflags, snapshot, false)?;
-    if let Some(refusal) = read {
+    if let Some(refusal) = cursor {
         gravity_entry_seams::cursor_replanned::call(portal.borrow().queryDesc, refusal);
     }
     Ok(())

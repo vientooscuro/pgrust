@@ -9,6 +9,8 @@ name = "copy_cmd"
 path = "src/lib.rs"
 
 [dependencies]
+pquery = { path = "../../tcop/pquery" }
+copyfuncs = { path = "../../nodes/copyfuncs" }
 # permit-s4 row 5: work/done channels on pgsync::mailbox (+ the file's
 # Mutex/OnceLock import-swapped onto pgsync, THE single lock library).
 pgsync = { path = "../../../_support/pgsync" }

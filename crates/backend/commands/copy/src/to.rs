@@ -384,6 +384,8 @@ fn begin_copy_query<'mcx>(
         return Err(feature_not_supported("COPY query must have a RETURNING clause"));
     }
 
+    // the planner consumes the query; one Gravity refuses is planned again
+    let again = copyfuncs::copy_query(mcx, &query)?;
     let plan = postgres::simple_query::pg_plan_query(
         mcx,
         mcx::leak_in(mcx::alloc_in(mcx, query)?),
@@ -410,21 +412,11 @@ fn begin_copy_query<'mcx>(
     snapmgr::PushCopiedSnapshot(&snapmgr::GetActiveSnapshot())?;
     snapmgr::UpdateActiveSnapshotCommandId()?;
 
-    let qd = execmain_seams::create_query_desc::call(
-        plan,
-        query_string,
-        Some(snapmgr::GetActiveSnapshot()),
-        None,
-        CommandDest::CopyOut,
-        ParamListHandle::NULL,
-        QueryEnvHandle::NULL,
-        0,
-    )?;
-    // Own the entry from creation: an ExecutorStart error — or any error
+    let qd = pquery::start_utility_query(mcx, plan, &again, query_string, ParamListHandle::NULL, QueryEnvHandle::NULL, CommandDest::CopyOut, 0)?;
+    // Own the entry from its start: any error
     // between here and EndCopyTo's clean shutdown — must release it, or its
     // EState's relcache pins outlive the statement (see OwnedQueryDesc).
     let owner = OwnedQueryDesc(qd);
-    execmain_seams::executor_start::call(qd, 0)?;
     let tupdesc = execmain_seams::query_desc_result_tupdesc::call(qd)
         .expect("ExecutorStart computed a result tupDesc");
     Ok((owner, tupdesc))

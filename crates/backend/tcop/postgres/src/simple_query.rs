@@ -729,17 +729,19 @@ fn message_source(raw: &RawStmt<'_>, text: &str) -> PgResult<plancache::CachedPl
 }
 
 /// Only an admission refusal is retryable. Try a known alternative
-/// first for a plain, plan-independent SELECT. The broader search over
-/// planner settings remains limited to a single aggregate row.
+/// first for a plain, plan-independent SELECT, then the settings one
+/// after another for a single aggregate row. `None`: the portal's start
+/// refuses it again and looks for the cheapest plan admitted (pquery
+/// `start_other_plan`).
 fn replan_refused<'mcx>(
     mcx: Mcx<'mcx>,
     message: MessageStatement<'_>,
     receiver: &mut tcop_dest::DestReceiver<'_>,
-    first: Box<types_error::PgError>,
+    first: &types_error::PgError,
 ) -> PgResult<Option<QueryCompletion>> {
     use gravity_entry_seams::{Replan, alternative_for};
     let targeted = if alternative_for::is_installed() {
-        match alternative_for::call(&first) {
+        match alternative_for::call(first) {
             Some(Replan::Avoid(methods)) => methods.iter().map(|&name| (name, "off")).collect::<Vec<_>>(), // alloc: Cold
             _ => Vec::new(),
         }
@@ -753,7 +755,7 @@ fn replan_refused<'mcx>(
         let plan = match replan_under(mcx, message, defaults, settings, known) {
             Ok(Some(plan)) => plan,
             // a statement the road does not take (no longer one read-only statement), or a planning error the first
-            // plan did not meet: the first refusal is the statement's
+            // plan did not meet
             Ok(None) | Err(_) => break,
         };
         gravity_entry_seams::replan_arm::call();
@@ -779,8 +781,9 @@ fn replan_refused<'mcx>(
             }
         }
     }
-    gravity_entry_seams::replan_end::call(false);
-    Err(first)
+    // the portal's start has its own refusal line
+    gravity_entry_seams::replan_end::call(true);
+    Ok(None)
 }
 
 /// Re-plan and retry: `message` parsed, analyzed, rewritten and planned under `settings` (after
@@ -1058,7 +1061,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
                 }
                 let served = match gravity_entry_seams::simple::call(&plantree_list[0], &mut greceiver) {
                     Err(e) if replan && gravity_entry_seams::simple_refused_at_admission::call() => {
-                        replan_refused(smcx, message, &mut greceiver, e)
+                        replan_refused(smcx, message, &mut greceiver, &e)
                     }
                     // the portal's start refuses it again and plans it anew (pquery `start_other_plan`, `run_replanned`)
                     Err(_)

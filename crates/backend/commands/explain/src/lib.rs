@@ -182,18 +182,18 @@ pub fn standard_ExplainOneQuery<'mcx>(
     let mem_before = if es.memory { Some(mem_snapshot(mcx)) } else { None };
     let bufusage_start = if es.buffers { Some(instrument::pg_buffer_usage()) } else { None };
     let planstart = Instant::now();
-    // the planner consumes the query; a write or a row-locking SELECT may be planned once more below, unless a function folded by the planner
+    // the planner consumes the query; it may be planned once more below, unless a function folded by the planner
     // moved a setting (the role, search_path) in between
     let settings = guc::store::plan_settings_generation();
     // (GENERIC_PLAN's has no values to run with)
-    let again = match !es.generic && (query.commandType != CmdType::CMD_SELECT || query.hasModifyingCTE || !query.rowMarks.is_nil()) {
+    let again = match !es.generic {
         true => Some(copyfuncs::copy_query(mcx, &query)?),
         false => None,
     };
     let plan = postgres::simple_query::pg_plan_query(mcx, mcx::leak_in(mcx::alloc_in(mcx, query)?), query_string, cursor_options, params)?
         .expect("planner will not cope with utility statements");
     let plan: &'mcx PlannedStmt<'mcx> = mcx::alloc_leak_in(mcx, plan)?;
-    // a write Gravity refuses under this plan runs under another one (pquery `run_replanned`): that is the plan to show
+    // a statement Gravity refuses under this plan runs under another one (pquery `run_replanned`): that is the plan to show
     let instead = match &again {
         Some(query) if settings == guc::store::plan_settings_generation() => pquery::plan_run_instead(plan, CachedPlanHandle::NULL, Some(query), query_string, params, query_env, !es.several)?,
         _ => None,

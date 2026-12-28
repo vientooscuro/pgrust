@@ -675,7 +675,8 @@ fn bind_plan(
 /// A SELECT can have several equivalent physical plans. If Gravity cannot
 /// lower a particular shape, plan the original rewritten query again with
 /// the offending method disabled, or specialize an unknown LIMIT.
-/// No candidate may have started its executor or sent rows.
+/// No candidate may have started its executor or sent rows. `false`: none was admitted, and the portal holds the refused
+/// plan again for its start to look further (pquery `start_other_plan`).
 #[cold]
 fn bind_alternative(
     portal: &Portal<'static>,
@@ -687,8 +688,16 @@ fn bind_alternative(
 ) -> PgResult<bool> {
     use gravity_entry_seams::{BindOutcome, Replan};
     let initial = portal.borrow().cplan;
+    let release = |held: Option<(types_portal::StmtListHandle, types_portal::CachedPlanHandle)>| {
+        if let Some((stmts, plan)) = held {
+            pquery::stmt_list::free(stmts);
+            plancache::ReleaseCachedPlan(plan);
+        }
+    };
     let mut generic = plancache::CachedPlanIsSourceGeneric(initial).then_some(initial);
     let mut disabled = Vec::new();
+    // the refused plan, out of the portal while another is tried there
+    let mut kept = None;
     // One change normally suffices. A different join can itself expose
     // an unsupported shape, but never enumerate method combinations.
     for _ in 0..2 {
@@ -729,9 +738,17 @@ fn bind_alternative(
             (p.stmts, p.cplan) = (stmts, plan);
             old
         };
-        pquery::stmt_list::free(old_stmts);
-        plancache::ReleaseCachedPlan(old_plan);
-        match bind_plan(portal, plan, params, admit_only)? {
+        if old_plan == initial {
+            kept = Some((old_stmts, old_plan));
+        } else {
+            pquery::stmt_list::free(old_stmts);
+            plancache::ReleaseCachedPlan(old_plan);
+        }
+        let bound = bind_plan(portal, plan, params, admit_only);
+        if !matches!(bound, Ok(BindOutcome::Alternative { .. })) {
+            release(kept.take());
+        }
+        match bound? {
             BindOutcome::Bound(served) => {
                 candidate.admitted();
                 backend_status_seams::pgstat_report_plan_id::call(list[0].planId, false);
@@ -744,7 +761,13 @@ fn bind_alternative(
             BindOutcome::Alternative { strategy: next, .. } => strategy = next,
         }
     }
-    Err(original)
+    if let Some((stmts, plan)) = kept {
+        let mut p = portal.borrow_mut();
+        let tried = (std::mem::replace(&mut p.stmts, stmts), std::mem::replace(&mut p.cplan, plan));
+        drop(p);
+        release(Some(tried));
+    }
+    if admit_only { Err(original) } else { Ok(false) }
 }
 
 /// A Bind message's parameter format codes and parameter count.
@@ -1263,7 +1286,7 @@ pub fn exec_bind_message<'mcx>(
                 gravity_entry_seams::BindOutcome::Bound(served) => served,
                 gravity_entry_seams::BindOutcome::Alternative { strategy, error } => match plancache::CachedPlanStmtList(cplan) {
                     [s] if plancache::plain_read(s) => bind_alternative(&portal, psrc, params, strategy, error, false)?,
-                    // the portal refuses it again and plans it anew: a lock at its start, a write at its run (pquery
+                    // the portal refuses it again and plans it anew: a read or a lock at its start, a write at its run (pquery
                     // `start_other_plan`, `run_replanned`)
                     [s] if plancache::replannable(s) => false,
                     _ => return Err(error),

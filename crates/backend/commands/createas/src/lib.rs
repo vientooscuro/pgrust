@@ -155,6 +155,8 @@ pub fn ExecCreateTableAs<'mcx>(
         st.multi_insert_ok = !volatile;
     }
 
+    // the planner consumes the query; one Gravity refuses is planned again
+    let again = copyfuncs::copy_query(mcx, &query)?;
     let plan = postgres::simple_query::pg_plan_query(
         mcx,
         mcx::leak_in(mcx::alloc_in(mcx, query)?),
@@ -163,23 +165,14 @@ pub fn ExecCreateTableAs<'mcx>(
         params,
     )?
     .expect("planner handles CMD_SELECT");
+    let plan = mcx::leak_in(mcx::alloc_in(mcx, plan)?);
 
     snapmgr::PushCopiedSnapshot(&snapmgr::GetActiveSnapshot())?;
     snapmgr::UpdateActiveSnapshotCommandId()?;
 
-    let qd = execmain_seams::create_query_desc::call(
-        &plan,
-        source_text,
-        Some(snapmgr::GetActiveSnapshot()),
-        None,
-        types_dest::CommandDest::IntoRel,
-        params,
-        query_env,
-        0,
-    )?;
+    let qd = pquery::start_utility_query(mcx, plan, &again, source_text, params, query_env, types_dest::CommandDest::IntoRel, GetIntoRelEFlags(into))?;
     let mut qd_owner = QueryDescOwner(qd);
 
-    execmain_seams::executor_start::call(qd, GetIntoRelEFlags(into))?;
     execmain_seams::executor_run::call(
         qd,
         types_scan::sdir::ScanDirection::ForwardScanDirection,

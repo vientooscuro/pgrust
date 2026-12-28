@@ -1,4 +1,4 @@
-//! Another plan for a write, a SELECT that locks rows or a cursor's, Gravity refuses at its admission. The planner's
+//! Another plan for a statement Gravity refuses at its admission. The planner's
 //! switches steer it away from the join and scan methods whose write forms the lowering may not take (`RUNGS`); each
 //! rung's plan is built, and the cheapest one admitted is run. The refusal comes before the executor takes anything
 //! (exec admit/entry), so nothing is undone. The rung is kept on the source: its later plans, generic or custom, are
@@ -14,6 +14,13 @@ const RUNGS: &[&[&str]] = &[
     &["enable_hashjoin", "enable_nestloop"],
     &["enable_hashjoin", "enable_mergejoin", "enable_indexscan", "enable_indexonlyscan", "enable_bitmapscan"],
     &["enable_hashjoin", "enable_mergejoin", "enable_bitmapscan"],
+    &["enable_nestloop"],
+    &["enable_hashjoin"],
+    &["enable_hashjoin", "enable_mergejoin"],
+    &["enable_material", "enable_memoize"],
+    &["enable_hashagg"],
+    &["enable_sort", "enable_incremental_sort"],
+    &["enable_indexscan", "enable_indexonlyscan", "enable_bitmapscan"],
 ];
 
 /// The switches a rung turns on first, the session's own `SET enable_hashjoin = off` among them: they are costs, and the
@@ -35,9 +42,10 @@ const METHODS: &[&str] = &[
     "enable_hashjoin",
 ];
 
-/// A refused `stmt` may run under another plan (`GetAdmittedPlan`).
+/// A refused `stmt` may run under another plan (`GetAdmittedPlan`). A plain read always: the order of its rows, and which
+/// of them a LIMIT keeps, is the plan's wherever no ORDER BY settles it, as in PostgreSQL.
 pub fn replannable(stmt: &PlannedStmt<'_>) -> bool {
-    replannable_write(stmt) || replannable_lock(stmt)
+    plain_read(stmt) || replannable_write(stmt) || replannable_lock(stmt)
 }
 
 /// `stmt` is a SELECT that locks rows, and which rows it returns and locks is no plan's choice: no LIMIT. Their order is
@@ -104,7 +112,7 @@ pub(crate) fn build_instead(
     Ok(None)
 }
 
-/// What the last search for a cursor's statement gave: each DECLARE is a source of its own, and a search builds five plans.
+/// What the last search for a cursor's statement gave: each DECLARE is a source of its own, and a search builds a plan a rung.
 pub(crate) struct Tried {
     query: u64,
     /// The rung taken, tried first the next time (its plan is asked again); none: no plan was, which holds while `at` does.

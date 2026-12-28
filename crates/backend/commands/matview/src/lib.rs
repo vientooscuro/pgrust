@@ -337,6 +337,8 @@ fn refresh_matview_datafill<'mcx>(
         state.multi_insert_ok = !volatile;
     }
 
+    // the planner consumes the query; one Gravity refuses is planned again
+    let again = copyfuncs::copy_query(mcx, &query)?;
     let plan = postgres::simple_query::pg_plan_query(
         mcx,
         mcx::leak_in(mcx::alloc_in(mcx, query)?),
@@ -345,20 +347,12 @@ fn refresh_matview_datafill<'mcx>(
         ParamListHandle::NULL,
     )?
     .expect("planner handles CMD_SELECT");
+    let plan = mcx::leak_in(mcx::alloc_in(mcx, plan)?);
 
     snapmgr::PushCopiedSnapshot(&snapmgr::GetActiveSnapshot())?;
     snapmgr::UpdateActiveSnapshotCommandId()?;
 
-    let qd = execmain_seams::create_query_desc::call(
-        &plan,
-        query_string,
-        Some(snapmgr::GetActiveSnapshot()),
-        None,
-        types_dest::CommandDest::TransientRel,
-        ParamListHandle::NULL,
-        QueryEnvHandle::NULL,
-        0,
-    )?;
+    let qd = pquery::start_utility_query(mcx, plan, &again, query_string, ParamListHandle::NULL, QueryEnvHandle::NULL, types_dest::CommandDest::TransientRel, 0)?;
 
     // Own the registry entry across the run (mirrors pquery::QueryDescOwner;
     // execmain audit E-4): an error anywhere below must release it, or the
@@ -375,7 +369,6 @@ fn refresh_matview_datafill<'mcx>(
     }
     let mut owner = OwnedQueryDesc(qd);
 
-    execmain_seams::executor_start::call(qd, 0)?;
     execmain_seams::executor_run::call(
         qd,
         types_scan::sdir::ScanDirection::ForwardScanDirection,

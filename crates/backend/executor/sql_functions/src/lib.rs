@@ -1239,9 +1239,11 @@ fn postquel_start<'mcx>(
             if let gravity_entry_seams::BindOutcome::Alternative { strategy, error } =
                 gravity_entry_seams::start_bound::call(qd, eflags)?
             {
-                start_alternative(state, eflags, strategy, error)?;
+                if !start_alternative(state, eflags, strategy)? {
+                    start_replanned(state, i, eflags, error)?;
+                }
             }
-        } else if stmt_list.len() == 1 && (stmt.commandType != CmdType::CMD_SELECT || !stmt.rowMarks.is_nil()) && gravity_entry_seams::start_bound::is_installed() {
+        } else if stmt_list.len() == 1 && gravity_entry_seams::start_bound::is_installed() {
             if let gravity_entry_seams::BindOutcome::Alternative { error, .. } = gravity_entry_seams::start_bound::call(qd, eflags)? {
                 if !plancache::replannable(stmt) {
                     return Err(error);
@@ -1256,7 +1258,7 @@ fn postquel_start<'mcx>(
     Ok(())
 }
 
-// A write was refused at admission: the cheapest other plan Gravity admits (plancache GetAdmittedPlan) starts in its place.
+// A statement was refused at admission: the cheapest other plan Gravity admits (plancache GetAdmittedPlan) starts in its place.
 #[cold]
 fn start_replanned(state: &mut SqlFcacheState<'_>, i: usize, eflags: i32, original: Box<PgError>) -> PgResult<()> {
     use gravity_entry_seams::admit_nested;
@@ -1286,17 +1288,17 @@ fn start_replanned(state: &mut SqlFcacheState<'_>, i: usize, eflags: i32, origin
 
 // A single read-only statement was refused at admission. Keep the function's
 // existing receiver, params and snapshot. Never retry after ExecutorRun.
+// False: the plan the refusal names was not to be had, and nothing changed.
 #[cold]
 fn start_alternative(
     state: &mut SqlFcacheState<'_>,
     eflags: i32,
     strategy: gravity_entry_seams::Replan,
-    original: Box<PgError>,
-) -> PgResult<()> {
+) -> PgResult<bool> {
     use gravity_entry_seams::Replan;
     let source = cache::query_plansource(state.entry.as_ref().expect("bound"), 0);
     if !plancache::CachedPlanSourceIsValid(source) {
-        return Err(original);
+        return Ok(false);
     }
     let generic = plancache::CachedPlanIsSourceGeneric(state.cplan).then_some(state.cplan);
     let (replaces, disabled) = match strategy {
@@ -1305,15 +1307,19 @@ fn start_alternative(
             plancache::RefuseGenericPlan(source);
             (None, &[][..])
         }
-        _ => return Err(original),
+        _ => return Ok(false),
     };
     let Some(candidate) = plancache::GetAlternativePlan(source, state.cplan, state.params_h, replaces, disabled)? else {
-        return Err(original);
+        return Ok(false);
     };
     let list = plancache::CachedPlanStmtList(candidate.handle);
-    if !matches!(list, [s] if plancache::plain_read(s)) {
+    let admitted = match list {
+        [s] if plancache::plain_read(s) => !gravity_entry_seams::admit_nested::is_installed() || gravity_entry_seams::admits(candidate.handle, s, state.params_h, true)?,
+        _ => false,
+    };
+    if !admitted {
         plancache::ReleaseCachedPlan(candidate.handle);
-        return Err(original);
+        return Ok(false);
     }
     let es = &mut state.eslist[0];
     execmain_seams::free_query_desc::call(es.qd);
@@ -1327,7 +1333,8 @@ fn start_alternative(
         &list[0], plancache::CachedPlanQueryString(source), es.snapshot.clone(), None,
         es.dest.as_ref().expect("function receiver").mydest(), state.params_h, QueryEnvHandle::NULL, 0,
     )?;
-    candidate.start_executor(|| execmain_seams::executor_start::call(es.qd, eflags))
+    candidate.start_executor(|| execmain_seams::executor_start::call(es.qd, eflags))?;
+    Ok(true)
 }
 
 // postquel_getnext (functions.c:1399).
