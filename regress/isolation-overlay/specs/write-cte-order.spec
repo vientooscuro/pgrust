@@ -32,6 +32,7 @@ step unread { WITH a AS (UPDATE wo SET v = 1000 WHERE id = 1), b AS (UPDATE wo S
 step merge { WITH a AS (UPDATE wo SET v = 100 WHERE id = 1) MERGE INTO wo USING ws ON wo.id = 1 WHEN MATCHED THEN UPDATE SET v = wo.v + (SELECT max(x) FROM ws); }
 step upddel { WITH a AS (UPDATE wo SET v = 1000 WHERE id = 1), b AS (DELETE FROM wo WHERE id = 1) SELECT 1; }
 step delupd { WITH a AS (DELETE FROM wo WHERE id = 1), b AS (UPDATE wo SET v = 5 WHERE id = 1) SELECT 1; }
+step third { WITH a AS (DELETE FROM wo WHERE id = 1 RETURNING id), b AS (INSERT INTO wx SELECT id FROM a) INSERT INTO wo VALUES (1, 9) ON CONFLICT DO NOTHING; }
 step off { SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_hashagg = off; SET enable_sort = off; SET enable_material = off; SET enable_memoize = off; }
 step joined { WITH d AS (DELETE FROM wt t USING wj s WHERE t.id = s.tid AND EXISTS (SELECT 1 FROM wu u WHERE u.k = t.k) RETURNING t.id) INSERT INTO wd SELECT id FROM d ON CONFLICT DO NOTHING; }
 step gone { SELECT count(*), min(g), max(g), (SELECT count(*) FROM wd) FROM generate_series(1, 100) g WHERE NOT EXISTS (SELECT 1 FROM wt WHERE id = g); }
@@ -44,4 +45,5 @@ permutation unread rows
 permutation merge rows
 permutation upddel rows
 permutation delupd rows
+permutation third rows
 permutation off joined gone

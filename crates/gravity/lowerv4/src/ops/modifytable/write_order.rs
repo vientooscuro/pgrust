@@ -250,9 +250,13 @@ fn after(gx: &Gx<'_, '_>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)
 }
 
 /// Write `y`, the statement's own, is of one row made of no input (`INSERT .. VALUES (..)`, its ON CONFLICT arm too), and
-/// CTE `x` is pulled: here as in PostgreSQL `x` runs where that one row's expressions first read it, else once `y` ended.
+/// CTE `x` is pulled and read by nothing else (another CTE that reads it may run first): here as in PostgreSQL `x` runs
+/// where that one row's expressions first read it, else once `y` ended.
 fn lends(gx: &Gx<'_, '_>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)) -> bool {
-    gx.cte_write(x.0) && !gx.cte_write(y.0) && values_row(gx, y.0) && crate::frame::iface::cte_pulled_write(gx, x.0)
+    let ps = gx.pipelines();
+    let feeds = gx.with_producers([y.0]);
+    let alone = || ps[x.0].desc.produces().is_some_and(|s| (0..ps.len()).all(|q| q == x.0 || feeds.contains(&q) || !ps[q].desc.consumes.contains(&s)));
+    gx.cte_write(x.0) && !gx.cte_write(y.0) && values_row(gx, y.0) && crate::frame::iface::cte_pulled_write(gx, x.0) && alone()
 }
 
 /// CTE `x`'s plan id and write `y`'s child plan, `x` with a RETURNING list.
