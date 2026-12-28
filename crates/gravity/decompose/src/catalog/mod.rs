@@ -633,6 +633,12 @@ pub trait Facts {
     fn dropped_layout(&self, _relid: u32, _attno: i16) -> Option<AttLayout> {
         None
     }
+    /// Column `attno`'s stored varlenas have the short header a tuple copy gives (heap_fill_tuple at the write): its storage
+    /// is not PLAIN and no row lacks it (ADD COLUMN .. DEFAULT keeps a value with a 4-byte header). Not in the content
+    /// key: a program that reads it is not filed.
+    fn stored_short(&self, _relid: u32, _attno: i16) -> bool {
+        false
+    }
     /// A column's extrema over the relation's resident zone summary (`shapes.rs::derived_in_range`'s source; never optimistic): none without one. `att_estimate` is its ESTIMATE (`pg_statistic` on heap; M3-L6J): only a per-row guarded consumer (the packed front) may read that one.
     fn att_range(&self, _relid: u32, _attno: i16) -> Option<(i64, i64)> {
         None

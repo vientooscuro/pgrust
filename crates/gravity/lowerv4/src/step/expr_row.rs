@@ -180,7 +180,7 @@ pub(crate) fn stored_image<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer
                     (reads_header_width(funcid) && varlena(px, t)).then_some(STORED_SIZE)
                 }
             });
-            hit = why.filter(|_| !vouched(px, at, outer, returning, a));
+            hit = why.filter(|&w| !vouched(px, at, outer, returning, a) && !(w == STORED_SIZE && !returning && below(px, node, a)));
         }
         hit.is_none()
     });
@@ -276,6 +276,55 @@ fn stored_column(px: &Px<'_, '_>, k: usize, e: Node<'_>) -> bool {
     let Some(v) = e.as_var().filter(|v| v.varlevelsup == 0 && v.varattno > 0) else { return false };
     let Some(p) = px.gx.pipelines().get(k) else { return false };
     p.source.relation().is_some_and(|(scanrelid, relid, _)| scanrelid as i32 == v.varno && px.gx.facts.rel(relid).is_some_and(|r| r.am == Am::Heap))
+}
+
+/// Column read `e` of expression `node` hands on a stored varlena of a heap table as it is, through joins, sorts and the
+/// other nodes that hand a stored row's bytes on (not a group or a Unique, whose key may be laid out anew): a tuple copy
+/// PostgreSQL makes on the way changes nothing in a value that already has its short header (`Facts::stored_short`), so its
+/// size is the one read here. The path is the plan's: the node whose target list or qual holds `node` names whose
+/// `OUTER_VAR` / `INNER_VAR` it is.
+fn below<'p>(px: &Px<'_, 'p>, node: Node<'p>, e: Node<'p>) -> bool {
+    let Some(stmt) = px.gx.graph.stmt else { return false };
+    let mut at = None;
+    gravity_decompose::rerun::each_plan_node(stmt, &mut |n| {
+        if at.is_none() && n.as_plan().is_some_and(|p| p.targetlist.iter().chain(p.qual.iter()).any(|t| t.ptr_eq(node) || t.as_target_entry().is_some_and(|t| t.expr.ptr_eq(node)))) {
+            at = Some(n);
+        }
+    });
+    let ok = at.is_some_and(|n| hands_on(px, stmt, n, e));
+    if ok {
+        px.unfiled.set(true);
+    }
+    ok
+}
+
+/// `below`: expression `e` of plan node `n` is a column of a heap table, passed on by every node between.
+fn hands_on<'p>(px: &Px<'_, 'p>, stmt: &'p types_nodes::plannodes::PlannedStmt<'p>, n: Node<'p>, e: Node<'p>) -> bool {
+    crate::stack_check();
+    if let Some(r) = e.as_relabel_type() {
+        return hands_on(px, stmt, n, r.arg);
+    }
+    let (Some(v), Some(p)) = (e.as_var(), n.as_plan()) else { return false };
+    if v.varlevelsup != 0 || v.varattno <= 0 || v.varreturningtype != VarReturningType::VAR_RETURNING_DEFAULT {
+        return false;
+    }
+    use types_nodes::NodeTag as T;
+    let child = match n.node_tag() {
+        T::T_SeqScan | T::T_IndexScan | T::T_BitmapHeapScan | T::T_TidScan | T::T_TidRangeScan | T::T_SampleScan if v.varno > 0 => {
+            let relid = (v.varno as usize <= stmt.rtable.len()).then(|| stmt.rtable.nth(v.varno as usize - 1)).and_then(|t| t.as_range_tbl_entry()).map(|r| r.relid);
+            return relid.is_some_and(|r| px.gx.facts.rel(r).is_some_and(|f| f.am == Am::Heap) && px.gx.facts.stored_short(r, v.varattno));
+        }
+        T::T_SubqueryScan if v.varno > 0 => n.as_subquery_scan().and_then(|s| s.subplan),
+        T::T_CteScan if v.varno > 0 => n.as_cte_scan().and_then(|c| gravity_decompose::rerun::subplan_root(stmt, c.ctePlanId)),
+        T::T_NestLoop | T::T_HashJoin | T::T_MergeJoin | T::T_Hash | T::T_Sort | T::T_IncrementalSort | T::T_Material | T::T_Memoize | T::T_Limit | T::T_Result => match v.varno {
+            OUTER_VAR => p.lefttree,
+            types_nodes::primnodes::INNER_VAR => p.righttree,
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(c) = child else { return false };
+    c.as_plan().and_then(|p| p.targetlist.iter().nth(v.varattno as usize - 1)).and_then(|t| t.as_target_entry()).is_some_and(|t| t.resno == v.varattno && hands_on(px, stmt, c, t.expr))
 }
 
 /// Relation `relid` has a dropped attribute (a named tuplestore's descriptor is its relation's).

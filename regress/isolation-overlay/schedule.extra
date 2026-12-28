@@ -539,3 +539,4 @@ test: rerun-group-past-sets
 test: initplan-in-rerun
 test: union-arms-insert
 test: cross-join-unread
+test: stored-size-past-join

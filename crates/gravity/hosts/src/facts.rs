@@ -66,6 +66,16 @@ impl Facts for RelcacheFacts<'_> {
         a.and_then(|(t, m, len, byval, notnull)| based(AttFact::plain(t, m, len, byval, notnull)))
     }
 
+    fn stored_short(&self, relid: u32, attno: i16) -> bool {
+        if attno < 1 {
+            return false;
+        }
+        let Ok(r) = table::table_open(self.mcx, relid as Oid, NoLock) else { return false };
+        let short = r.rd_att.attrs.get(attno as usize - 1).is_some_and(|a| !a.attisdropped && !a.atthasmissing && a.attlen == -1 && a.attstorage as u8 != b'p');
+        let _ = r.close(NoLock);
+        short
+    }
+
     fn dropped_layout(&self, relid: u32, attno: i16) -> Option<AttLayout> {
         if attno < 1 {
             return None;

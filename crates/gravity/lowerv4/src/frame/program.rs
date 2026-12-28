@@ -740,7 +740,7 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
     // the reader of an eager Init (step 2, V4R-444: on_demand.rs)
     crate::frame::on_demand::pin(&ir, &fs, &mut pipelines, &mut px.protos);
     let owner = gravity_lower::no_owner();
-    let no_cache = !px.data.is_empty();
+    let no_cache = !px.data.is_empty() || px.unfiled.get();
     let (data, owned) = (core::mem::take(&mut px.data), core::mem::take(&mut px.owned));
     let keep = (!data.is_empty() || !owned.is_empty()).then(|| Box::new((data, owned)) as Box<dyn core::any::Any>);
     // memsig E-prog: the lists root goes with the programs built in it (`hir::finish_keeping`)

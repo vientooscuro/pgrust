@@ -1,0 +1,31 @@
+Parsed test spec with 1 sessions
+
+starting permutation: semi joined sorted
+step semi: SELECT id, pg_column_size(j), pg_column_size(t), pg_column_size(n), pg_column_size(l) FROM ssj_t WHERE k IN (SELECT k FROM ssj_m) ORDER BY id;
+id|pg_column_size|pg_column_size|pg_column_size|pg_column_size
+--+--------------+--------------+--------------+--------------
+ 1|            25|            61|             7|              
+ 3|            25|           184|             7|              
+ 4|            25|           244|             5|             6
+ 6|            25|           364|             7|             6
+(4 rows)
+
+step joined: SELECT t.id, pg_column_size(t.j), pg_column_size(t.t), pg_column_size(t.n), pg_column_size(t.l) FROM ssj_m m LEFT JOIN ssj_t t ON t.k = m.k ORDER BY 1;
+id|pg_column_size|pg_column_size|pg_column_size|pg_column_size
+--+--------------+--------------+--------------+--------------
+ 1|            25|            61|             7|              
+ 1|            25|            61|             7|              
+ 3|            25|           184|             7|              
+ 4|            25|           244|             5|             6
+ 4|            25|           244|             5|             6
+ 6|            25|           364|             7|             6
+(6 rows)
+
+step sorted: SELECT id, pg_column_size(j), pg_column_size(t) FROM (SELECT * FROM ssj_t ORDER BY id DESC LIMIT 3) s;
+id|pg_column_size|pg_column_size
+--+--------------+--------------
+ 6|            25|           364
+ 5|            25|           304
+ 4|            25|           244
+(3 rows)
+
