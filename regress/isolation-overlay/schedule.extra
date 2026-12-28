@@ -518,3 +518,4 @@ test: fix-index-rows
 test: fix-expressions
 test: fix-server-stops
 test: srf-merge-tail
+test: gsets-one-arm

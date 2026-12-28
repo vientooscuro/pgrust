@@ -22,7 +22,7 @@
 //! and orders nothing unless ORDER BY says so; the empty set is a plain aggregate (one row over
 //! an empty input). The arms re-scan the input, so a level whose range table, quals, target
 //! list, HAVING or grouping expressions hold a volatile function is not rewritten (its rows
-//! could differ between walks). Outer references survive the two extra levels
+//! could differ between walks). Outer references survive the extra levels
 //! (`IncrementVarSublevelsUp`, the level's own CTE references bumped by hand); sublinks inside
 //! the level keep their depth relative to the arm. Not rewritten (the standard plan stands): a
 //! level with more than [`MAX_ARMS`] expanded sets, one whose grouping sets the parser did not
@@ -156,13 +156,15 @@ fn rewrite_level<'mcx>(mcx: Mcx<'mcx>, q: &Query<'mcx>) -> PgResult<Option<Query
         coltypes.push((ty, tm, crate::pathkeys::expr_collation(c.src)));
     }
 
+    // One set's arm stands under the outer layer itself; several stand under the union too.
+    let levels = if n == 1 { 1 } else { 2 };
     let mut arm_rtable = NodeList::with_capacity(mcx, n)?;
     let mut arms: Vec<&'mcx Query<'mcx>> = ::mcx::stdvec::try_vec(n, "groupingsets_union")?;
     for (i, set) in sets.iter().enumerate() {
         let members: Vec<i32> = set.iter().copied().collect();
         let arm_node = Node::mk(mcx, copyfuncs::copy_query(mcx, q)?)?;
-        rewrite_manip::IncrementVarSublevelsUp(arm_node, 2, 1)?;
-        bump_own_cte_refs(arm_node)?;
+        rewrite_manip::IncrementVarSublevelsUp(arm_node, levels, 1)?;
+        bump_own_cte_refs(arm_node, levels as u32)?;
         let arm = arm_node.as_query().expect("Query");
         let mut pushed: Vec<Node<'mcx>> = ::mcx::stdvec::try_vec(ncols, "groupingsets_union")?;
         split_tlist(mcx, &arm.targetList, &refs, &mut |src, _, _| {
@@ -514,20 +516,21 @@ fn str_in<'mcx>(mcx: Mcx<'mcx>, s: &str) -> PgResult<&'mcx str> {
     Ok(unsafe { core::str::from_utf8_unchecked(bytes) })
 }
 
-fn bump_own_cte_refs<'mcx>(arm: Node<'mcx>) -> PgResult<()> {
+fn bump_own_cte_refs<'mcx>(arm: Node<'mcx>, levels: u32) -> PgResult<()> {
     struct Bump {
         depth: u32,
+        levels: u32,
     }
     impl<'mcx> nodes_core::NodeWalker<'mcx> for Bump {
         fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
             match node.node_tag() {
                 NodeTag::T_RangeTblEntry => {
-                    let depth = self.depth;
+                    let (depth, levels) = (self.depth, self.levels);
                     // SAFETY: exclusive tree (the arm is a fresh deep copy).
                     unsafe {
                         node.with_mut::<RangeTblEntry, _>(|rte| {
                             if rte.rtekind == RTEKind::RTE_CTE && rte.ctelevelsup == depth {
-                                rte.ctelevelsup += 2;
+                                rte.ctelevelsup += levels;
                             }
                         })
                     }
@@ -545,7 +548,7 @@ fn bump_own_cte_refs<'mcx>(arm: Node<'mcx>) -> PgResult<()> {
             Ok(r)
         }
     }
-    let mut w = Bump { depth: 0 };
+    let mut w = Bump { depth: 0, levels };
     nodes_core::query_tree_walker(arm.as_query().expect("Query"), &mut w, nodes_core::QTW_EXAMINE_RTES_BEFORE)?;
     Ok(())
 }

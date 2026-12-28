@@ -1,0 +1,74 @@
+Parsed test spec with 1 sessions
+
+starting permutation: cte sub deep lateral one two rcte
+step cte: WITH w AS MATERIALIZED (SELECT id x FROM goa_s) SELECT sum(x) FROM w GROUP BY ();
+sum
+---
+ 36
+(1 row)
+
+step sub: WITH w AS MATERIALIZED (SELECT id x FROM goa_s) SELECT sum((SELECT max(x) FROM w)) FROM goa_s GROUP BY ();
+sum
+---
+ 64
+(1 row)
+
+step deep: WITH w AS MATERIALIZED (SELECT id x FROM goa_s) SELECT sum(id) FILTER (WHERE (SELECT max(b) FROM (SELECT x b FROM w OFFSET 0) z) > 0) FROM goa_s GROUP BY ();
+sum
+---
+ 36
+(1 row)
+
+step lateral: SELECT s.id, q.x FROM goa_s s, LATERAL (SELECT sum(t.id) x FROM goa_t t WHERE t.g = s.g GROUP BY () OFFSET 0) q ORDER BY 1;
+id| x
+--+--
+ 1|34
+ 2|38
+ 3|50
+ 4|34
+ 5|38
+ 6|50
+ 7|34
+ 8|38
+(8 rows)
+
+step one: SELECT s.id, q.* FROM goa_s s, LATERAL (SELECT t.g, sum(t.id + s.id) x FROM goa_t t WHERE t.g = s.g GROUP BY GROUPING SETS ((t.g)) OFFSET 0) q ORDER BY 1, 2;
+id|g| x
+--+-+--
+ 1|1|38
+ 2|2|46
+ 3|0|62
+ 4|1|50
+ 5|2|58
+ 6|0|74
+ 7|1|62
+ 8|2|70
+(8 rows)
+
+step two: SELECT s.id, q.* FROM goa_s s, LATERAL (SELECT t.g, sum(t.id + s.id) x FROM goa_t t WHERE t.g = s.g GROUP BY ROLLUP (t.g) OFFSET 0) q ORDER BY 1, 2;
+id|g| x
+--+-+--
+ 1|1|38
+ 1| |38
+ 2|2|46
+ 2| |46
+ 3|0|62
+ 3| |62
+ 4|1|50
+ 4| |50
+ 5|2|58
+ 5| |58
+ 6|0|74
+ 6| |74
+ 7|1|62
+ 7| |62
+ 8|2|70
+ 8| |70
+(16 rows)
+
+step rcte: WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 4) SELECT sum((SELECT count(*) FROM r WHERE i <= s.g)) FROM goa_s s GROUP BY ();
+sum
+---
+  9
+(1 row)
+
