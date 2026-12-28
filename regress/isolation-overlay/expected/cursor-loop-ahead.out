@@ -1,0 +1,298 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1b s1o s1n s2u s2v s1n s1p s1a s1p s1c
+step s1b: BEGIN;
+step s1o: SELECT cla_open();
+cla_open
+--------
+        
+(1 row)
+
+step s1n: SELECT cla_next(12);
+cla_next    
+------------
+12 12 sum 78
+(1 row)
+
+step s2u: UPDATE cla_t SET v = v + 100 WHERE id IN (5, 12, 13, 20); DELETE FROM cla_t WHERE id IN (14, 24); INSERT INTO cla_t VALUES (200, 200);
+step s2v: VACUUM cla_t;
+step s1n: SELECT cla_next(12);
+cla_next     
+-------------
+24 24 sum 222
+(1 row)
+
+step s1p: FETCH BACKWARD 3 FROM c;
+id| v
+--+--
+23|23
+22|22
+21|21
+(3 rows)
+
+step s1a: SELECT cla_next(200);
+cla_next  
+----------
+  sum 4819
+(1 row)
+
+step s1p: FETCH BACKWARD 3 FROM c;
+ id|  v
+---+---
+100|100
+ 99| 99
+ 98| 98
+(3 rows)
+
+step s1c: COMMIT;
+
+starting permutation: s1b s1w s1n s2u s2v s1n s1p s1a s1p s1c
+step s1b: BEGIN;
+step s1w: SELECT cla_walk();
+cla_walk
+--------
+        
+(1 row)
+
+step s1n: SELECT cla_next(12);
+cla_next    
+------------
+12 12 sum 78
+(1 row)
+
+step s2u: UPDATE cla_t SET v = v + 100 WHERE id IN (5, 12, 13, 20); DELETE FROM cla_t WHERE id IN (14, 24); INSERT INTO cla_t VALUES (200, 200);
+step s2v: VACUUM cla_t;
+step s1n: SELECT cla_next(12);
+cla_next     
+-------------
+24 24 sum 222
+(1 row)
+
+step s1p: FETCH BACKWARD 3 FROM c;
+id| v
+--+--
+23|23
+22|22
+21|21
+(3 rows)
+
+step s1a: SELECT cla_next(200);
+cla_next  
+----------
+  sum 4819
+(1 row)
+
+step s1p: FETCH BACKWARD 3 FROM c;
+ id|  v
+---+---
+100|100
+ 99| 99
+ 98| 98
+(3 rows)
+
+step s1c: COMMIT;
+
+starting permutation: s1b s1o s1n s1n s1u s1p s1u s1m s1n s1t s1c
+step s1b: BEGIN;
+step s1o: SELECT cla_open();
+cla_open
+--------
+        
+(1 row)
+
+step s1n: SELECT cla_next(12);
+cla_next    
+------------
+12 12 sum 78
+(1 row)
+
+step s1n: SELECT cla_next(12);
+cla_next     
+-------------
+24 24 sum 222
+(1 row)
+
+step s1u: UPDATE cla_t SET v = v + 1000 WHERE CURRENT OF c RETURNING *;
+id|   v
+--+----
+24|1024
+(1 row)
+
+step s1p: FETCH BACKWARD 3 FROM c;
+id| v
+--+--
+23|23
+22|22
+21|21
+(3 rows)
+
+step s1u: UPDATE cla_t SET v = v + 1000 WHERE CURRENT OF c RETURNING *;
+id|   v
+--+----
+21|1021
+(1 row)
+
+step s1m: MOVE ABSOLUTE 11 FROM c;
+step s1n: SELECT cla_next(12);
+cla_next     
+-------------
+23 23 sum 210
+(1 row)
+
+step s1t: SELECT * FROM cla_t WHERE v > 100 OR id > 100 ORDER BY id;
+id|   v
+--+----
+21|1021
+24|1024
+(2 rows)
+
+step s1c: COMMIT;
+
+starting permutation: s1b s1o s1n s2b s2u s1n s1u s2c s1t s1c
+step s1b: BEGIN;
+step s1o: SELECT cla_open();
+cla_open
+--------
+        
+(1 row)
+
+step s1n: SELECT cla_next(12);
+cla_next    
+------------
+12 12 sum 78
+(1 row)
+
+step s2b: BEGIN;
+step s2u: UPDATE cla_t SET v = v + 100 WHERE id IN (5, 12, 13, 20); DELETE FROM cla_t WHERE id IN (14, 24); INSERT INTO cla_t VALUES (200, 200);
+step s1n: SELECT cla_next(12);
+cla_next     
+-------------
+24 24 sum 222
+(1 row)
+
+step s1u: UPDATE cla_t SET v = v + 1000 WHERE CURRENT OF c RETURNING *; <waiting ...>
+step s2c: COMMIT;
+step s1u: <... completed>
+id|v
+--+-
+(0 rows)
+
+step s1t: SELECT * FROM cla_t WHERE v > 100 OR id > 100 ORDER BY id;
+ id|  v
+---+---
+  5|105
+ 12|112
+ 13|113
+ 20|120
+200|200
+(5 rows)
+
+step s1c: COMMIT;
+
+starting permutation: s1s s1w s1n s1n s2s s2r s2f s1i s1c s2c
+step s1s: BEGIN ISOLATION LEVEL SERIALIZABLE; SET LOCAL enable_seqscan = off;
+step s1w: SELECT cla_walk();
+cla_walk
+--------
+        
+(1 row)
+
+step s1n: SELECT cla_next(12);
+cla_next    
+------------
+12 12 sum 78
+(1 row)
+
+step s1n: SELECT cla_next(12);
+cla_next     
+-------------
+24 24 sum 222
+(1 row)
+
+step s2s: BEGIN ISOLATION LEVEL SERIALIZABLE; SET LOCAL enable_seqscan = off;
+step s2r: SELECT count(*) FROM cla_t WHERE id = 300;
+count
+-----
+    0
+(1 row)
+
+step s2f: UPDATE cla_t SET v = v + 100 WHERE id = 90;
+step s1i: INSERT INTO cla_t VALUES (300, 300);
+step s1c: COMMIT;
+step s2c: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: s1s s1w s1n s1n s2s s2r s2n s1i s1c s2c
+step s1s: BEGIN ISOLATION LEVEL SERIALIZABLE; SET LOCAL enable_seqscan = off;
+step s1w: SELECT cla_walk();
+cla_walk
+--------
+        
+(1 row)
+
+step s1n: SELECT cla_next(12);
+cla_next    
+------------
+12 12 sum 78
+(1 row)
+
+step s1n: SELECT cla_next(12);
+cla_next     
+-------------
+24 24 sum 222
+(1 row)
+
+step s2s: BEGIN ISOLATION LEVEL SERIALIZABLE; SET LOCAL enable_seqscan = off;
+step s2r: SELECT count(*) FROM cla_t WHERE id = 300;
+count
+-----
+    0
+(1 row)
+
+step s2n: UPDATE cla_t SET v = v + 100 WHERE id = 3;
+step s1i: INSERT INTO cla_t VALUES (300, 300);
+step s1c: COMMIT;
+step s2c: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: s2b s2l s1f s2u s2c
+step s2b: BEGIN;
+step s2l: SELECT pg_advisory_xact_lock(7351);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step s1f: SELECT cla_for(40, 7); <waiting ...>
+step s2u: UPDATE cla_t SET v = v + 100 WHERE id IN (5, 12, 13, 20); DELETE FROM cla_t WHERE id IN (14, 24); INSERT INTO cla_t VALUES (200, 200);
+step s2c: COMMIT;
+step s1f: <... completed>
+cla_for        
+---------------
+failed after 10
+(1 row)
+
+
+starting permutation: s2b s2l s1g s2u s2c s1g
+step s2b: BEGIN;
+step s2l: SELECT pg_advisory_xact_lock(7351);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step s1g: SELECT cla_for(200, 7); <waiting ...>
+step s2u: UPDATE cla_t SET v = v + 100 WHERE id IN (5, 12, 13, 20); DELETE FROM cla_t WHERE id IN (14, 24); INSERT INTO cla_t VALUES (200, 200);
+step s2c: COMMIT;
+step s1g: <... completed>
+cla_for
+-------
+all 100
+(1 row)
+
+step s1g: SELECT cla_for(200, 7);
+cla_for        
+---------------
+failed after 60
+(1 row)
+

@@ -511,3 +511,4 @@ test: rerun-join-drain
 test: rerun-sets-over-cte
 test: nest-param-program
 test: nest-param-execute
+test: cursor-loop-ahead

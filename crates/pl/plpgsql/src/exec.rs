@@ -67,6 +67,8 @@ pub const RC_CONTINUE: i32 = 3;
 const BOOLOID: Oid = 16;
 const INT8OID: Oid = 20;
 const INT4OID: Oid = 23;
+const INT2OID: Oid = 21;
+const VARCHAROID: Oid = 1043;
 const TEXTOID: Oid = 25;
 const UNKNOWNOID: Oid = 705;
 const RECORDOID: Oid = 2249;
@@ -152,6 +154,7 @@ pub struct RecDescFields {
     pub typbyvals: Vec<bool>,
     pub colls: Vec<Oid>,
     pub dropped: Vec<bool>,
+    pub all_byval: bool,
 }
 
 impl core::ops::Deref for RecDesc {
@@ -172,6 +175,7 @@ impl RecDesc {
             typbyvals: ::mcx::std_vec_with_capacity("plpgsql", natts)?,
             colls: ::mcx::std_vec_with_capacity("plpgsql", natts)?,
             dropped: ::mcx::std_vec_with_capacity("plpgsql", natts)?,
+            all_byval: td.attrs.iter().all(|a| a.attbyval),
         };
         for a in td.attrs.iter() {
             // attname as stored: expanded_record_lookup_field compares the
@@ -276,6 +280,21 @@ pub fn rec_lookup_field(desc: &RecDesc, fieldname: &str) -> Option<RecFieldRef> 
         }
     }
     catalog_heap::SystemAttributeByName(fieldname).map(RecFieldRef::Sys)
+}
+
+// The casts exec_cast_value makes with no function of the user's and no function state: an integer to a wider one, varchar to
+// text (the same bytes).
+fn widens(from: Oid, to: Oid) -> bool {
+    matches!((from, to), (INT2OID, INT4OID | INT8OID) | (INT4OID, INT8OID) | (VARCHAROID, TEXTOID))
+}
+
+fn widened(v: Datum, from: Oid, to: Oid) -> Datum {
+    match (from, to) {
+        (INT2OID, INT4OID) => Datum::from_i32(i32::from(v.as_i16())),
+        (INT2OID, INT8OID) => Datum::from_i64(i64::from(v.as_i16())),
+        (INT4OID, INT8OID) => Datum::from_i64(i64::from(v.as_i32())),
+        _ => v,
+    }
 }
 
 fn compatible_tupdescs(src: &types_tuple::TupleDescData<'_>, dst: &types_tuple::TupleDescData<'_>) -> bool {
@@ -1486,6 +1505,10 @@ pub struct Estate<'a> {
     cast_cache: FxHashMap<(Oid, i32, Oid, i32), CastEntry>,
     // RECFIELD dno -> (RecDesc id, field index).
     recfield_idx: Vec<(u64, u32)>,
+    // A record whose value is a row of a portal, in its shape: (record, the record's descriptor, the portal's).
+    // Before datum_ctx, which holds the record's.
+    #[allow(clippy::type_complexity)]
+    ahead_rec: Option<(Dno, std::rc::Rc<types_tuple::TupleDescData<'static>>, std::rc::Rc<types_tuple::TupleDescData<'static>>)>,
     // Invocation-lifetime var values (C's "procedure" context).
     datum_ctx: Ctx,
     // Per-evaluation scratch (C's eval_mcontext); reset by exec_eval_cleanup.
@@ -1499,6 +1522,8 @@ pub struct Estate<'a> {
     rec_origins: Vec<(usize, RecOrigin)>,
     bare_rec_wanted: bool,
     bare_rec_hit: Option<(Dno, Oid)>,
+    // rec_swap_values' room.
+    swap_copies: Vec<Datum>,
     pub frame: std::rc::Rc<FrameShared>,
     // Trigger promises (pl_exec.c plpgsql_fulfill_promise): the TG_* values
     // are computed on first read, not at entry, so a body that changes what
@@ -1818,6 +1843,8 @@ impl<'a> Estate<'a> {
             rec_origins: Vec::new(),
             bare_rec_wanted: false,
             bare_rec_hit: None,
+            ahead_rec: None,
+            swap_copies: Vec::new(),
             trigger_promises: None,
             promise_pending: Vec::new(),
             frame: std::rc::Rc::new(FrameShared {
@@ -5234,6 +5261,8 @@ impl<'a> Estate<'a> {
         let mut found = false;
         let mut rc = RC_OK;
         let prefetch_ok = prefetch_ok && self.atomic;
+        // The rows come one at a time; the choice between that and batches was made; so was the last fetch.
+        let (mut single, mut tried, mut fetched_one) = (!prefetch_ok, false, false);
         // C's previous_id / tupdescs_match (pl_exec.c:5844-5845).
         let mut previous: Option<std::rc::Rc<types_tuple::TupleDescData<'static>>> = None;
         let mut tupdescs_match = true;
@@ -5260,6 +5289,9 @@ impl<'a> Estate<'a> {
             for i in 0..n as usize {
                 self.move_loop_row(var, t, i, &mut previous, &mut tupdescs_match)?;
                 self.exec_eval_cleanup();
+                if single {
+                    self.note_ahead_row(var, &cursor.portal);
+                }
                 rc = self.exec_stmts(body)?;
                 match self.loop_rc(label, rc) {
                     None => {}
@@ -5271,7 +5303,31 @@ impl<'a> Estate<'a> {
                 rc = RC_OK;
             }
             let _ = spi::SPI_freetuptable(t);
-            SPI_cursor_fetch(cursor, true, if prefetch_ok { 50 } else { 1 })?;
+            tuptab = None;
+            // A batch whose rows do not raise is as good taken one by one, from the rows the executor has computed beyond
+            // the last fetch, where the variable takes them without a tuple table.
+            if prefetch_ok && !single && !tried {
+                tried = true;
+                self.note_ahead_row(var, &cursor.portal);
+                single = self.takes_ahead(var, &cursor.portal) && pquery::PortalReadsAhead(&cursor.portal);
+            }
+            let mut took = false;
+            while single && self.take_row_ahead(var, &cursor.portal)? {
+                took = true;
+                rc = self.exec_stmts(body)?;
+                match self.loop_rc(label, rc) {
+                    None => {}
+                    Some(r) => {
+                        rc = r;
+                        break 'outer;
+                    }
+                }
+                rc = RC_OK;
+            }
+            // The variable took none: the body gave the record another shape.
+            single &= took || !prefetch_ok || !fetched_one;
+            fetched_one = single;
+            SPI_cursor_fetch(cursor, true, if single || !prefetch_ok { 1 } else { 50 })?;
             tuptab = spi::SPI_tuptable();
             n = spi::SPI_processed();
         }
@@ -5282,6 +5338,192 @@ impl<'a> Estate<'a> {
         self.exec_set_found(found);
         portalmem::UnpinPortal(&cursor.portal)?;
         Ok(rc)
+    }
+
+    // The record `var` holds a row of the portal, field for field: the rows after it only change its values. Not a domain
+    // (its constraint reads each row), nor a record some expression reads a system column of (each row has its own).
+    fn note_ahead_row(&mut self, var: Dno, portal: &types_portal::Portal<'static>) {
+        if !matches!(&self.func.datums[var as usize], PlDatum::Rec(_)) {
+            return;
+        }
+        let rectypeid = self.rec_typeid(var);
+        let DatumVal::Rec(Some(rv)) = &self.datums[var as usize] else { return };
+        let (Some(held), Some(from)) = (rv.src_desc.as_ref(), portal.borrow().tupDesc.clone()) else { return };
+        if self.ahead_rec.as_ref().is_some_and(|(v, h, f)| *v == var && std::rc::Rc::ptr_eq(h, held) && std::rc::Rc::ptr_eq(f, &from)) {
+            return;
+        }
+        let system = |d: &PlDatum| matches!(d, PlDatum::RecField(f) if f.recparentno == var && matches!(rec_lookup_field(&rv.desc, &f.fieldname), Some(RecFieldRef::Sys(_))));
+        if held.attrs.iter().any(|a| a.attisdropped)
+            || !compatible_tupdescs(&from, held)
+            || !matches!(Self::rec_typeid_is_domain(rectypeid), Ok(false))
+            || self.func.datums.iter().any(system)
+        {
+            return;
+        }
+        self.ahead_rec = Some((var, std::rc::Rc::clone(held), from));
+    }
+
+    // Whether `var` can take the portal's rows as they are (`take_row_ahead`), but for a NULL it does not allow.
+    fn takes_ahead(&self, var: Dno, portal: &types_portal::Portal<'static>) -> bool {
+        match &self.func.datums[var as usize] {
+            PlDatum::Row(r) => portal.borrow().tupDesc.as_ref().is_some_and(|td| self.row_fits(&r.varnos, td)),
+            PlDatum::Rec(_) => self.ahead_rec.as_ref().is_some_and(|(v, ..)| *v == var),
+            _ => false,
+        }
+    }
+
+    // Each column goes to a scalar variable of its type, or of one it widens to without a function of the user's.
+    fn row_fits(&self, varnos: &[Dno], td: &types_tuple::TupleDescData<'_>) -> bool {
+        varnos.len() == td.attrs.len()
+            && varnos.iter().zip(td.attrs.iter()).all(|(&dno, a)| match &self.func.datums[dno as usize] {
+                PlDatum::Var(v) => {
+                    let t = &v.datatype;
+                    let same = t.typoid == a.atttypid && (t.atttypmod == a.atttypmod || t.atttypmod == -1);
+                    !a.attisdropped && !t.typisarray && (same || widens(a.atttypid, t.typoid))
+                }
+                _ => false,
+            })
+    }
+
+    // exec_move_row_from_fields for a row whose every column `row_fits`. Ok(false) = one does not, or is a NULL its variable
+    // refuses; nothing is assigned.
+    #[inline]
+    fn assign_fitting_row(
+        &mut self,
+        varnos: &[Dno],
+        td: &types_tuple::TupleDescData<'_>,
+        row: impl Fn(usize) -> (Datum, bool),
+    ) -> PgResult<bool> {
+        let func = self.func;
+        let refused = |(i, &dno): (usize, &Dno)| matches!(&func.datums[dno as usize], PlDatum::Var(v) if v.notnull) && row(i).1;
+        if !self.row_fits(varnos, td) || varnos.iter().enumerate().any(refused) {
+            return Ok(false);
+        }
+        for (i, &dno) in varnos.iter().enumerate() {
+            let (a, (value, isnull)) = (&td.attrs[i], row(i));
+            let value = match &func.datums[dno as usize] {
+                PlDatum::Var(v) if !isnull => widened(value, a.atttypid, v.datatype.typoid),
+                _ => Datum::null(),
+            };
+            let stored = self.assign_copy_to_datum_ctx(value, isnull, a.attlen, a.attbyval)?;
+            self.set_var(dno, stored, isnull, !isnull && !a.attbyval);
+        }
+        Ok(true)
+    }
+
+    // The portal's next row into `var` when its executor has computed it and it fits as it is: what a fetch of one row and
+    // exec_move_row would leave, with no executor run and no tuple formed. Ok(false) = fetch it.
+    fn take_row_ahead(&mut self, var: Dno, portal: &types_portal::Portal<'static>) -> PgResult<bool> {
+        let func = self.func;
+        let mut failed = None;
+        let taken = match &func.datums[var as usize] {
+            PlDatum::Row(r) => pquery::PortalTakeAhead(portal, &mut |td, values, nulls| {
+                self.assign_fitting_row(&r.varnos, td, |i| (Datum::from_u64(values[i]), nulls[i] != 0)).unwrap_or_else(|e| {
+                    failed = Some(e);
+                    true
+                })
+            })?,
+            PlDatum::Rec(_) => {
+                let Some((_, held, from)) = self.ahead_rec.take_if(|(noted, ..)| *noted == var) else { return Ok(false) };
+                let same = matches!(&self.datums[var as usize], DatumVal::Rec(Some(rv)) if rv.src_desc.as_ref().is_some_and(|d| std::rc::Rc::ptr_eq(d, &held)));
+                if !same {
+                    return Ok(false);
+                }
+                let taken = pquery::PortalTakeAhead(portal, &mut |td, values, nulls| {
+                    if !std::rc::Rc::ptr_eq(td, &from) {
+                        return false;
+                    }
+                    let row = |f: usize| match nulls[f] {
+                        0 => (Datum::from_u64(values[f]), false),
+                        _ => (Datum::null(), true),
+                    };
+                    failed = self.rec_swap_values(var, row, None).err();
+                    true
+                });
+                self.ahead_rec = Some((var, held, from));
+                taken?
+            }
+            _ => false,
+        };
+        if taken && !self.atomic {
+            // A stored value was detoasted in the evaluation's memory first.
+            self.exec_eval_cleanup();
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(taken),
+        }
+    }
+
+    // A row of the record's own shape takes the place of its values; the images are copied before the old ones go.
+    fn rec_swap_values(
+        &mut self,
+        recno: Dno,
+        row: impl Fn(usize) -> (Datum, bool),
+        sys: Option<RecSysAttrs>,
+    ) -> PgResult<()> {
+        let mut copies = core::mem::take(&mut self.swap_copies);
+        copies.clear();
+        let copied = self.copy_row_images(recno, &row, &mut copies);
+        let datum_ctx = &self.datum_ctx;
+        let DatumVal::Rec(Some(rv)) = &mut self.datums[recno as usize] else {
+            unreachable!("tuple swap on a valueless record");
+        };
+        let owns = |rv: &RecValue, f: usize, isnull: bool| !isnull && !rv.desc.typbyvals[f] && !rv.desc.dropped[f];
+        if let Err(e) = copied {
+            for (f, &v) in copies.iter().enumerate() {
+                if owns(rv, f, row(f).1) {
+                    // SAFETY: a fresh copy, held by nobody.
+                    unsafe { free_datum_copy(datum_ctx.mcx(), v, rv.desc.typlens[f]) };
+                }
+            }
+            return Err(e);
+        }
+        for f in 0..rv.values.len() {
+            let (v, isnull) = row(f);
+            if rv.owned[f] {
+                // SAFETY: owned marks a copy_to_datum_ctx copy held only
+                // by this record; the new images were copied first.
+                unsafe { free_datum_copy(datum_ctx.mcx(), rv.values[f], rv.desc.typlens[f]) };
+            }
+            rv.values[f] = copies.get(f).copied().unwrap_or(v);
+            rv.nulls[f] = isnull;
+            rv.owned[f] = owns(rv, f, isnull);
+        }
+        match (sys, rv.sys.as_mut().and_then(std::rc::Rc::get_mut)) {
+            (Some(sys), Some(s)) => *s = sys,
+            // None too: the old row's would name another tuple, a trigger's own among them
+            (sys, _) => rv.sys = sys.map(std::rc::Rc::new),
+        }
+        rv.fvalue_valid = true;
+        rv.empty = false;
+        self.swap_copies = copies;
+        Ok(())
+    }
+
+    // Each field's value as the record is to hold it; none for a record with no by-reference field.
+    fn copy_row_images(
+        &self,
+        recno: Dno,
+        row: &impl Fn(usize) -> (Datum, bool),
+        copies: &mut Vec<Datum>,
+    ) -> PgResult<()> {
+        let DatumVal::Rec(Some(rv)) = &self.datums[recno as usize] else {
+            unreachable!("tuple swap on a valueless record");
+        };
+        if rv.desc.all_byval {
+            return Ok(());
+        }
+        ::mcx::std_vec_reserve("plpgsql", copies, rv.values.len())?;
+        for f in 0..rv.values.len() {
+            let (v, isnull) = row(f);
+            copies.push(if rv.desc.dropped[f] {
+                v
+            } else {
+                self.assign_copy_to_datum_ctx(v, isnull, rv.desc.typlens[f], rv.desc.typbyvals[f])?
+            });
+        }
+        Ok(())
     }
 
     // exec_for_query's per-row assignment (pl_exec.c:5905-5945): once the
@@ -5342,6 +5584,12 @@ impl<'a> Estate<'a> {
         tuptab: TuptabHandle,
         i: usize,
     ) -> PgResult<()> {
+        if !Self::rec_typeid_is_domain(self.rec_typeid(recno))? {
+            return spi::tuptable_with(tuptab, |t| {
+                let row = |f: usize| spi::SPI_getbinval(&t.vals[i], &t.tupdesc, (f + 1) as i32);
+                self.rec_swap_values(recno, row, Some(RecSysAttrs::from_tuple(&t.vals[i])))
+            });
+        }
         let natts = match &self.datums[recno as usize] {
             DatumVal::Rec(Some(rv)) => rv.values.len(),
             _ => unreachable!("tuple swap on a valueless record"),
@@ -5513,8 +5761,15 @@ impl<'a> Estate<'a> {
                 self.move_rec_from_values(var, &desc, src_desc, &values, &nulls, Some(sys), true, true)
             }
             PlDatum::Row(r) => {
-                let varnos = r.varnos.clone();
-                self.move_row_into_varnos(&varnos, tuptab, i)
+                let fitted = spi::tuptable_with(tuptab, |t| {
+                    self.assign_fitting_row(&r.varnos, &t.tupdesc, |f| {
+                        spi::SPI_getbinval(&t.vals[i], &t.tupdesc, (f + 1) as i32)
+                    })
+                })?;
+                if fitted {
+                    return Ok(());
+                }
+                self.move_row_into_varnos(&r.varnos, tuptab, i)
             }
             _ => panic!("plpgsql exec_move_row: bad target datum {var}"),
         }
@@ -7085,6 +7340,26 @@ impl<'a> Estate<'a> {
         }
     }
 
+    // The open portal a cursor variable names, its name read in place. None = the general way, or its error.
+    fn named_portal(&mut self, curvar: Dno) -> PgResult<Option<types_portal::Portal<'static>>> {
+        let (value, isnull) = self.get_var(curvar)?;
+        if isnull {
+            return Ok(None);
+        }
+        let p = value.as_usize() as *const u8;
+        // SAFETY: a refcursor variable's non-null value is a varlena readable for its size; the bytes are read before the
+        // variable can change.
+        let name = unsafe {
+            let head = match () {
+                _ if types_tuple::varatt::varatt_is_4b_u(p) => 4,
+                _ if types_tuple::varatt::varatt_is_1b(p) && !types_tuple::varatt::varatt_is_1b_e(p) => 1,
+                _ => return Ok(None),
+            };
+            core::slice::from_raw_parts(p.add(head), types_tuple::varatt::varsize_any(p) - head)
+        };
+        Ok(core::str::from_utf8(name).ok().and_then(spi::SPI_cursor_find_portal))
+    }
+
     fn find_open_portal(&mut self, curname: &str) -> PgResult<types_portal::Portal<'static>> {
         match spi::SPI_cursor_find_portal(curname) {
             Some(p) => Ok(p),
@@ -7227,6 +7502,19 @@ impl<'a> Estate<'a> {
         Ok(cursor.portal)
     }
 
+    // exec_move_row builds a record of a named type from the type as it is now: false where the record's value was not.
+    fn rowtype_stands(&mut self, target: Dno) -> PgResult<bool> {
+        if !matches!(&self.func.datums[target as usize], PlDatum::Rec(_)) || self.rec_typeid(target) == RECORDOID {
+            return Ok(true);
+        }
+        if !self.ahead_rec.as_ref().is_some_and(|(v, ..)| *v == target) {
+            return Ok(false);
+        }
+        self.revalidate_rectypeid(target)?;
+        let now = self.declared_rec_tupdesc(self.rec_typeid(target))?;
+        Ok(self.ahead_rec.as_ref().is_some_and(|(_, held, _)| std::rc::Rc::ptr_eq(held, &now)))
+    }
+
     // exec_stmt_fetch / exec_stmt_move (pl_exec.c:4822).
     fn exec_stmt_fetch(
         &mut self,
@@ -7237,8 +7525,19 @@ impl<'a> Estate<'a> {
         expr: Option<&PlExpr>,
         is_move: bool,
     ) -> PgResult<i32> {
-        let curname = self.cursor_var_name_required(curvar)?;
-        let portal = self.find_open_portal(&curname)?;
+        let portal = match self.named_portal(curvar)? {
+            Some(p) => p,
+            None => {
+                let curname = self.cursor_var_name_required(curvar)?;
+                self.find_open_portal(&curname)?
+            }
+        };
+        let next = !is_move && expr.is_none() && how_many == 1 && direction == FETCH_FORWARD;
+        if next && self.rowtype_stands(target)? && self.take_row_ahead(target, &portal)? {
+            self.eval_processed = 1;
+            self.exec_set_found(true);
+            return Ok(RC_OK);
+        }
 
         let mut how_many = how_many;
         if let Some(e) = expr {
@@ -7263,6 +7562,9 @@ impl<'a> Estate<'a> {
                 self.move_row_null(target, tuptab)?;
             } else {
                 self.move_row_from_tuptable(target, tuptab, 0)?;
+                if next {
+                    self.note_ahead_row(target, &portal);
+                }
             }
             self.exec_eval_cleanup();
             let _ = spi::SPI_freetuptable(tuptab);
