@@ -898,6 +898,7 @@ impl Entry {
         // C5: a revoke asked since the leader's last service cuts the region this claim fills
         exec.node.revoke_home();
         exec.node.later_claim = later;
+        exec.node.masked = claim == MorselRange::SECTION_END && exec.runs_empty(p);
         let (this, xp, bp): (*mut Entry, *mut Exec, *mut Binding<'_>) = (self, exec, binding);
         let called = raw::call_claim_published(this, xp, bp, p, claim, resume);
         let r = called.and_then(|ret| {

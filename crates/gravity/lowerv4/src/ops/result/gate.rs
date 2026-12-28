@@ -45,6 +45,14 @@ pub(crate) struct Gate<'g> {
     /// evaluates only while the word is 0); the gate's own step reads it instead of evaluating and clears it (`false`), so a
     /// call where no feeder ran evaluates here.
     fed: Option<(i32, bool)>,
+    /// The pipeline is claim-driven into a breaker, so an empty build or left may leave it its section end alone
+    /// (`FLAG_MASKED`): PG never reaches the gate then, and the call tests no qual.
+    claimed: bool,
+}
+
+/// Whether pipeline `k` runs by claims into a breaker (`Gate::claimed`).
+fn claimed(gx: &crate::graph::Gx<'_, '_>, k: usize) -> bool {
+    k < gx.pipelines().len() && gx.pipelines()[k].desc.driving_site >= 0 && gx.pipelines()[k].desc.produces().is_some()
 }
 
 fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech + 'g> {
@@ -52,7 +60,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let calling = matches!(px.gx.pipelines()[k].ops[j], Op::Gate(n) if qual_calls(px.gx, n));
     let verdict = calling.then(|| verdict_word(px, k, j));
     let fed = (calling && fed_by(px.gx, k, j)).then(|| fed_word(px, g.node, k, j, false));
-    mcx::pg_box_dyn!(px.mcx(), Gate { above: Above::of(px, k, j), verdict, fed, ..g } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Gate { above: Above::of(px, k, j), verdict, fed, claimed: claimed(px.gx, k), ..g } => dyn StepMech + 'g)
 }
 
 fn verdict_word(px: &mut Px<'_, '_>, q: usize, j: usize) -> i32 {
@@ -87,7 +95,7 @@ fn gate<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> Gate<'g> {
         Some(l) => l.iter().map(|q| crate::step::expr::compile(px, q, None, node)).collect_in(mcx),
         None => mcx::pg_vec![in mcx; crate::step::expr::compile(px, n, None, node)],
     };
-    Gate { quals, above: Above::none(mcx), node, pass: Cell::new(None), verdict: None, fed: None }
+    Gate { quals, above: Above::none(mcx), node, pass: Cell::new(None), verdict: None, fed: None, claimed: false }
 }
 
 impl<'g> StepMech for Gate<'g> {
@@ -130,6 +138,14 @@ impl<'g> StepMech for Gate<'g> {
             (w, off, writes)
         });
         let l_q = if fed.is_some_and(|f| f.2) { b.create_block(&[Type::Bool]) } else { l_done };
+        if self.claimed {
+            let (fl, bit) = (b.load_zext(Type::I32, env.ctx, hdr::FLAGS as i32), b.iconst(Type::I64, gravity_abi::ctx::FLAG_MASKED as i64));
+            let m = b.int_bin(IntBinOp::And, fl, bit);
+            // not by `l_q`: a feeder's verdict word stays unset
+            let (masked, l_test, f) = (b.icmp(IntCond::Ne, m, env.zero), b.create_block(&[]), b.bconst(false));
+            b.cond_br(masked, (l_done, &[f]), (l_test, &[]));
+            b.switch_to(l_test);
+        }
         for &q in self.quals.iter() {
             let p = crate::step::expr::pred(b, env, self.node, &none, q);
             let l_more = b.create_block(&[]);
@@ -427,6 +443,11 @@ fn limit_feeder<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> Option<PgBox<'g, dyn S
                 _ => None,
             };
             checks.extend_in(check);
+        }
+    }
+    for c in checks.iter_mut() {
+        if let Check::Gate(g) = c {
+            g.claimed = claimed(gx, k);
         }
     }
     (!checks.is_empty()).then(|| mcx::pg_box_dyn!(px.mcx(), Feeder { checks, stop: Cell::new(None) } => dyn StepMech + 'g))

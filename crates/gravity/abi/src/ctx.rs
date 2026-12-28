@@ -217,6 +217,9 @@ pub const FLAG_STAGE_OFF: u32 = 1 << 16;
 /// The call runs on an EvalPlanQual recheck's node (`Entry::recheck`): a scan of a ROW_MARK_COPY row that cannot read the
 /// stored copy refuses there (lowerv4 rerun/epq/copy_row.rs `refuse_plain`).
 pub const FLAG_RECHECK: u32 = 1 << 17;
+/// The call is the section end of a producer the runner runs as if no claim reached it (`Exec::runs_empty`): PostgreSQL
+/// never reaches its node, so its one-time gates are not tested. A relation of no rows ends without it.
+pub const FLAG_MASKED: u32 = 1 << 18;
 /// The partition bits of an arm run's phase-1 tables (the W8 floor; a huge keyed union re-splits on refill: D404).
 pub const ARM_RUN_PBITS: u8 = 6;
 pub const RESUME_NONE: i64 = 0;

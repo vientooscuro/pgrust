@@ -155,6 +155,11 @@ pub(super) fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn
     if lg.keys.len() != rg.keys.len() {
         bug(node, "a set operation over sides of different width");
     }
+    // a spool over a DISTINCT is that DISTINCT's own group, which has no slot for the copy count: decompose left spools
+    let counts = lg.layout.record(px.arena);
+    if !lg.keys.is_empty() && (0..counts.nslots()).filter(|&i| counts.slot_kind(i) == gravity_abi::breaker::SlotKind::Count).count() < 2 {
+        shape(node, SORTED_SPOOL);
+    }
     if lg.keys.is_empty() {
         return plain(px, k, j, *cmd, (lg, lp), (rg, rp), (*left, *right), node, ahead);
     }

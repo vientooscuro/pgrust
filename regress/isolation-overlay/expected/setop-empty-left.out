@@ -1,0 +1,40 @@
+Parsed test spec with 1 sessions
+
+starting permutation: gate set lazy join rows distinct distinct2
+step gate: SELECT id FROM sel_s WHERE NULL EXCEPT SELECT id FROM sel_s WHERE 1 / (SELECT id - 1 FROM sel_s WHERE id = 1) = 5;
+id
+--
+(0 rows)
+
+step set: SELECT id FROM sel_s WHERE id > 99 EXCEPT SELECT id FROM sel_s WHERE 1 = ANY (SELECT 1 FROM sel_t);
+id
+--
+(0 rows)
+
+step lazy: SELECT id FROM sel_s WHERE id > 99 INTERSECT SELECT id FROM sel_s WHERE 1 = ANY (SELECT 1 / (id - 1) FROM sel_t);
+id
+--
+(0 rows)
+
+step join: SELECT id FROM sel_s WHERE id > 99 EXCEPT SELECT id FROM sel_s WHERE 1 = ANY (SELECT 1 FROM sel_t JOIN sel_s ON true);
+id
+--
+(0 rows)
+
+step rows: SELECT id FROM sel_s WHERE id > 6 EXCEPT SELECT id FROM sel_s WHERE id = 7 AND 1 = ANY (SELECT 1 FROM sel_t);
+id
+--
+ 8
+(1 row)
+
+step distinct: SELECT DISTINCT g FROM sel_s WHERE id > 99 EXCEPT SELECT DISTINCT o FROM JSON_TABLE(NULL, '$' COLUMNS (v int, o int)) x JOIN generate_series(1, 2) q ON q = x.v;
+g
+-
+(0 rows)
+
+step distinct2: RESET enable_hashagg; SELECT DISTINCT g FROM sel_s WHERE id = 7 EXCEPT SELECT DISTINCT v FROM JSON_TABLE('[1, 2]', '$[*]' COLUMNS (v int PATH '$')) x JOIN generate_series(2, 3) q ON q = x.v;
+g
+-
+1
+(1 row)
+
