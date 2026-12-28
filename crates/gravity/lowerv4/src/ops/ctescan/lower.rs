@@ -965,12 +965,13 @@ fn grows(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, k: usize, i: &InitPl
     let own = Effects::of_init_plan(i);
     let acts = own.acts || drains(gx, k) || feeds(gx, k, |op| matches!(op, Op::Lock(_)));
     let l = licence(Effects { acts, ..own }, Departure::Ahead).ok()?;
-    if read_whole_union(gx, k) && crate::effects::cte_calls_builtins(gx, arena, k) {
+    // the statement's one recursive union's term set (D2212), whichever CTE it is: checking more only fails closed
+    let term = || gx.graph.reruns.iter().filter(|r| r.plan_id == RECURSIVE_SET).flat_map(|r| r.pipelines.iter().map(|&m| m as usize));
+    let locks = |q: usize| gx.pipelines()[q].ops.iter().any(|op| matches!(op, Op::Lock(_)));
+    if read_whole_union(gx, k) && !term().any(locks) && crate::effects::cte_calls_builtins(gx, arena, k) {
         return Some(l);
     }
-    // the statement's one recursive union's term set (D2212), whichever CTE it is: checking more only fails closed
-    let term = gx.graph.reruns.iter().filter(|r| r.plan_id == RECURSIVE_SET).flat_map(|r| r.pipelines.iter().map(|&m| m as usize));
-    let grows = fed(gx, k).into_iter().chain(term).all(|q| {
+    let grows = fed(gx, k).into_iter().chain(term()).all(|q| {
         let p = &gx.pipelines()[q];
         let src = match &p.source {
             Source::Range { .. } | Source::Const | Source::Breaker { .. } => true,

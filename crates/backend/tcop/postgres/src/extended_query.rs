@@ -672,6 +672,16 @@ fn bind_plan(
     }
 }
 
+/// A plan out of its portal, and its statement list there.
+struct HeldPlan(types_portal::StmtListHandle, types_portal::CachedPlanHandle);
+
+impl Drop for HeldPlan {
+    fn drop(&mut self) {
+        pquery::stmt_list::free(self.0);
+        plancache::ReleaseCachedPlan(self.1);
+    }
+}
+
 /// A SELECT can have several equivalent physical plans. If Gravity cannot
 /// lower a particular shape, plan the original rewritten query again with
 /// the offending method disabled, or specialize an unknown LIMIT.
@@ -688,12 +698,6 @@ fn bind_alternative(
 ) -> PgResult<bool> {
     use gravity_entry_seams::{BindOutcome, Replan};
     let initial = portal.borrow().cplan;
-    let release = |held: Option<(types_portal::StmtListHandle, types_portal::CachedPlanHandle)>| {
-        if let Some((stmts, plan)) = held {
-            pquery::stmt_list::free(stmts);
-            plancache::ReleaseCachedPlan(plan);
-        }
-    };
     let mut generic = plancache::CachedPlanIsSourceGeneric(initial).then_some(initial);
     let mut disabled = Vec::new();
     // the refused plan, out of the portal while another is tried there
@@ -739,14 +743,14 @@ fn bind_alternative(
             old
         };
         if old_plan == initial {
-            kept = Some((old_stmts, old_plan));
+            kept = Some(HeldPlan(old_stmts, old_plan));
         } else {
             pquery::stmt_list::free(old_stmts);
             plancache::ReleaseCachedPlan(old_plan);
         }
         let bound = bind_plan(portal, plan, params, admit_only);
         if !matches!(bound, Ok(BindOutcome::Alternative { .. })) {
-            release(kept.take());
+            kept = None;
         }
         match bound? {
             BindOutcome::Bound(served) => {
@@ -761,11 +765,11 @@ fn bind_alternative(
             BindOutcome::Alternative { strategy: next, .. } => strategy = next,
         }
     }
-    if let Some((stmts, plan)) = kept {
+    if let Some(mut refused) = kept {
+        // what was tried last goes with `refused`
         let mut p = portal.borrow_mut();
-        let tried = (std::mem::replace(&mut p.stmts, stmts), std::mem::replace(&mut p.cplan, plan));
-        drop(p);
-        release(Some(tried));
+        std::mem::swap(&mut p.stmts, &mut refused.0);
+        std::mem::swap(&mut p.cplan, &mut refused.1);
     }
     if admit_only { Err(original) } else { Ok(false) }
 }

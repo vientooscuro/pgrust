@@ -1,9 +1,8 @@
 //! Another plan for a statement Gravity refuses at its admission. The planner's
 //! switches steer it away from the join and scan methods whose write forms the lowering may not take (`RUNGS`); each
 //! rung's plan is built, and the cheapest one admitted is run. The refusal comes before the executor takes anything
-//! (exec admit/entry), so nothing is undone. The rung is kept on the source: its later plans, generic or custom, are
-//! built under it, until the statement is analyzed again. A cursor's plain read keeps none: its source's other executions
-//! take every row, under the plan they had.
+//! (exec admit/entry), so nothing is undone. A write's rung is kept on the source: its later plans, generic or
+//! custom, are built under it, until the statement is analyzed again. A plain read keeps none (`Search::Read`).
 use super::*;
 use types_nodes::Node;
 
@@ -112,47 +111,70 @@ pub(crate) fn build_instead(
     Ok(None)
 }
 
-/// What the last search for a cursor's statement gave: each DECLARE is a source of its own, and a search builds a plan a rung.
+/// Whose plan is looked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Search {
+    /// A write's or a locking read's: the source keeps the rung found.
+    Write,
+    /// A plain read's: the rung found is only the first one tried the next time its plan is refused, as other arguments
+    /// may do best with the plan the planner prefers.
+    Read,
+    /// A cursor's plain read: its source's other executions take every row, under the plan they had.
+    Cursor,
+}
+
+/// What the last search for a read gave: a statement without a source of its own (a simple Query, a DECLARE) comes with a
+/// new one each time, and a search builds a plan a rung.
 pub(crate) struct Tried {
+    /// The text, the statement's place in it, who reads its rows.
     query: u64,
-    /// The rung taken, tried first the next time (its plan is asked again); none: no plan was, which holds while `at` does.
+    /// The rung taken, tried first while `at` holds.
     rung: Option<u8>,
+    /// Searches in a row that found none: two, and no other is made while `at` holds.
+    none: u8,
     at: (Oid, u64, u64),
 }
 
-const TRIED: usize = 32;
+const TRIED: usize = 128;
 
 fn tried_now() -> (Oid, u64, u64) {
     (miscinit::GetUserId(), l2cache::view_moves(), guc::store::plan_settings_fingerprint())
 }
 
 /// The cheapest plan of `h`'s one statement, built for `params` as the refused plan was, that `admit` takes; `None` when it
-/// takes none. The caller's pin on it is its own; a refused generic plan gives up its slot to it.
+/// takes none. The caller's pin on it is its own; a refused plan that is the source's own gives up its slot to it.
+/// `reader`: who reads the rows, as `admit` asks it.
 pub fn GetAdmittedPlan(
     h: CachedPlanSourceHandle,
     params: ParamListHandle,
     queryEnv: QueryEnvHandle,
     refused: CachedPlanHandle,
-    cursor: bool,
+    search: Search,
+    reader: u8,
     admit: &mut dyn FnMut(CachedPlanHandle, &'static PlannedStmt<'static>) -> PgResult<bool>,
 ) -> PgResult<Option<CachedPlanHandle>> {
     if !CachedPlanSourceLives(h) {
         return Ok(None);
     }
     let generic = !refused.is_null() && CachedPlanIsSourceGeneric(refused);
+    // the plan kept for these very arguments
+    let own = generic || !refused.is_null() && unnamed::matching_plan(h, params) == Some(refused);
     let bound = if generic { ParamListHandle::NULL } else { params };
     let kept = with_source(h, |src| src.rung);
     let mut plans: Vec<(f64, usize, CachedPlanHandle)> = Vec::with_capacity(RUNGS.len());
     let query = with_source(h, |src| {
         use core::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        src.query_string.hash(&mut hash);
+        (src.query_string, src.raw_parse_tree.map_or(0, |raw| raw.stmt_location), reader).hash(&mut hash);
         hash.finish()
     });
     let at = tried_now();
     let mut cut_short = false;
-    let hint = if cursor { with_cache(|pc| pc.cursor_rungs.iter().find(|t| t.query == query).map(|t| (t.rung, t.at))) } else { None };
-    if matches!(hint, Some((None, then)) if then == at && params.is_null()) {
+    let tried = match search {
+        Search::Write => None,
+        _ => with_cache(|pc| pc.read_rungs.iter().find(|t| t.query == query && t.at == at).map(|t| (t.rung, t.none))),
+    };
+    if matches!(tried, Some((_, 2..))) {
         return Ok(None);
     }
     let mut search_in = |rungs: core::ops::Range<usize>| -> PgResult<Option<usize>> {
@@ -181,33 +203,36 @@ pub fn GetAdmittedPlan(
         }
         Ok(None)
     };
-    let mut search = || {
-        if let Some((Some(rung), _)) = hint {
+    let mut look = || {
+        if let Some((Some(rung), _)) = tried {
             if let Some(i) = search_in(rung as usize..rung as usize + 1)? {
                 return Ok(Some(i));
             }
         }
         search_in(0..RUNGS.len())
     };
-    let found = if cursor { read_whole(search) } else { search() };
+    let found = if search == Search::Cursor { read_whole(look) } else { look() };
     let chosen = found.as_ref().ok().copied().flatten().map(|i| plans.swap_remove(i));
-    with_source(h, |src| src.rung = chosen.filter(|_| !cursor).map_or(kept, |c| Some(c.1 as u8)));
+    with_source(h, |src| src.rung = chosen.filter(|_| search == Search::Write).map_or(kept, |c| Some(c.1 as u8)));
     for (_, _, plan) in plans {
         ReleaseCachedPlan(plan);
     }
     found?;
-    if cursor && (chosen.is_some() || params.is_null() && !cut_short) {
-        let rung = chosen.as_ref().map(|c| c.1 as u8);
+    if search != Search::Write && !cut_short {
+        let (rung, none) = match &chosen {
+            Some(c) => (Some(c.1 as u8), 0),
+            None => (None, tried.map_or(0, |t| t.1) + 1),
+        };
         with_cache(|pc| {
-            pc.cursor_rungs.retain(|t| t.query != query);
-            if pc.cursor_rungs.len() == TRIED {
-                pc.cursor_rungs.remove(0);
+            pc.read_rungs.retain(|t| t.query != query);
+            if pc.read_rungs.len() == TRIED {
+                pc.read_rungs.remove(0);
             }
-            pc.cursor_rungs.push(Tried { query, rung, at }); // alloc: Cold
+            pc.read_rungs.push(Tried { query, rung, none, at }); // alloc: Cold
         });
     }
     let Some((cost, _, plan)) = chosen else { return Ok(None) };
-    if generic && !cursor {
+    if own && search != Search::Cursor {
         let replaced = with_cache(|pc| {
             if !plan_mut(pc, plan).is_valid {
                 return false;
@@ -216,7 +241,10 @@ pub fn GetAdmittedPlan(
             if !src.is_valid || src.gplan != Some(refused) {
                 return false;
             }
-            (src.gplan, src.generic_cost) = (Some(plan), cost);
+            src.gplan = Some(plan);
+            if src.binding.is_none() {
+                src.generic_cost = cost;
+            }
             plan_mut(pc, plan).refcount += 1;
             true
         });

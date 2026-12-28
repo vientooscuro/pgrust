@@ -241,7 +241,7 @@ fn ProcessQuery(
         // refused before the start took anything: the statement is planned again, and this desc goes
         owner.disarm();
         FreeQueryDesc(query_desc);
-        return run_replanned(source_text, params, query_env, cplan, error, dest, qc, statement);
+        return run_replanned(source_text, params, query_env, cplan, search_of(plan), error, dest, qc, statement);
     }
     run_process_query(query_desc, dest, qc)?;
     owner.disarm();
@@ -267,19 +267,19 @@ pub fn start_write(plan: &PlannedStmt<'_>, query_desc: QueryDescHandle, eflags: 
 }
 
 /// The cheapest plan of `source`'s statement Gravity admits, pinned for the caller; `refused` the plan it did not,
-/// `reader`: who reads its rows; `cursor`: a cursor's plain read.
+/// `reader`: who reads its rows; `search`: whose plan it is.
 pub fn admitted_plan(
     source: plancache::CachedPlanSourceHandle,
     params: ParamListHandle,
     query_env: QueryEnvHandle,
     refused: CachedPlanHandle,
     reader: gravity_entry_seams::Reader,
-    cursor: bool,
+    search: plancache::Search,
 ) -> PgResult<Option<CachedPlanHandle>> {
     if !gravity_entry_seams::admit_whole::is_installed() {
         return Ok(None);
     }
-    plancache::GetAdmittedPlan(source, params, query_env, refused, cursor, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, reader))
+    plancache::GetAdmittedPlan(source, params, query_env, refused, search, reader as u8, &mut |plan, stmt| gravity_entry_seams::admits(plan, stmt, params, reader))
 }
 
 /// The QueryDesc of a utility's query, planned as `plan`, started; under another plan of `query`, a copy made before the
@@ -306,7 +306,9 @@ pub fn start_utility_query<'m>(
         let Some(stmt) = found.as_ref().and_then(Replanned::stmt) else { return Err(error) };
         let stmt: &PlannedStmt<'_> = mcx::alloc_leak_in(mcx, copyfuncs::copy_planned_stmt(mcx, stmt)?)?;
         owner = QueryDescOwner(make(stmt)?);
-        execmain_seams::executor_start::call(owner.0, eflags)?;
+        if start_write(stmt, owner.0, eflags)?.is_some() {
+            return Err(error);
+        }
     }
     let qd = owner.0;
     owner.disarm();
@@ -364,7 +366,7 @@ pub fn plan_run_instead<'s>(
     };
     // the plan shown is one the statement does not run under
     let read = plancache::plain_read(plan);
-    let warn = || if read { Ok(()) } else { ereport(WARNING).errmsg(format!("the statement will fail: {}", refusal.message())).finish(loc("plan_run_instead")) };
+    let warn = || if read || utility { Ok(()) } else { ereport(WARNING).errmsg(format!("the statement will fail: {}", refusal.message())).finish(loc("plan_run_instead")) };
     if !lone || !plancache::replannable(plan) {
         warn()?;
         return Ok(None);
@@ -383,12 +385,17 @@ pub fn plan_run_instead<'s>(
         }
     };
     // (a locking SELECT's as `start_other_plan` asks)
-    held.0 = admitted_plan(source, params, query_env, cplan, if write || read { reader } else { Reader::Nested }, false)?;
+    held.0 = admitted_plan(source, params, query_env, cplan, if write || read || utility { reader } else { Reader::Nested }, search_of(plan))?;
     if held.0.is_none() {
         warn()?;
         return Ok(None);
     }
     Ok(Some(held))
+}
+
+/// Whose plan is looked for in place of `plan`, unless it is a cursor's.
+pub fn search_of(plan: &PlannedStmt<'_>) -> plancache::Search {
+    if plancache::plain_read(plan) { plancache::Search::Read } else { plancache::Search::Write }
 }
 
 /// The live source a refused statement is planned again from: its cached plan's, or `statement`'s own (true: the caller
@@ -428,6 +435,7 @@ fn run_replanned(
     params: ParamListHandle,
     query_env: QueryEnvHandle,
     cplan: CachedPlanHandle,
+    search: plancache::Search,
     error: Box<types_error::PgError>,
     dest: &mut DestReceiver<'_>,
     qc: Option<&mut QueryCompletion>,
@@ -436,7 +444,7 @@ fn run_replanned(
     let mut held = Replanned(None, None);
     let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
     held.1 = own.then_some(source);
-    let Some(new) = admitted_plan(source, params, query_env, cplan, gravity_entry_seams::Reader::Whole, false)? else { return Err(error) };
+    let Some(new) = admitted_plan(source, params, query_env, cplan, gravity_entry_seams::Reader::Whole, search)? else { return Err(error) };
     held.0 = Some(new);
     let Some(stmt) = held.stmt() else { return Err(error) };
     if execmain_seams::note_cplan_for_query_desc::is_installed() {
@@ -444,7 +452,9 @@ fn run_replanned(
     }
     let query_desc = CreateQueryDesc(stmt, source_text, Some(snapmgr::GetActiveSnapshot()), None, dest.mydest(), params, query_env, 0)?;
     let mut owner = QueryDescOwner(query_desc);
-    execmain_seams::executor_start::call(query_desc, 0)?;
+    if start_write(stmt, query_desc, 0)?.is_some() {
+        return Err(error);
+    }
     run_process_query(query_desc, dest, qc)?;
     owner.disarm();
     FreeQueryDesc(query_desc);
@@ -635,7 +645,7 @@ fn start_other_plan(
 ) -> PgResult<()> {
     let read = matches!(stmt_list::resolve(portal.borrow().stmts), [s] if plancache::plain_read(s));
     let named = !portal.borrow().name.is_empty();
-    let cursor = (read && named).then(|| error.clone());
+    let first = error.clone();
     // a function the planner folds may CLOSE this very cursor, which PostgreSQL has not opened yet when it plans
     portalmem::PinPortal(portal)?;
     let found = run_protected(portal, false, || {
@@ -646,8 +656,12 @@ fn start_other_plan(
             };
             let Some((source, own)) = source_to_replan(cplan, query_env, statement)? else { return Err(error) };
             let reader = if named || !read { gravity_entry_seams::Reader::Nested } else { gravity_entry_seams::Reader::Whole };
-            // a source made for this search alone keeps no rung: the search is remembered by the text, as a cursor's is
-            let found = admitted_plan(source, params, query_env, cplan, reader, read && (named || own));
+            let search = match read {
+                true if named => plancache::Search::Cursor,
+                true => plancache::Search::Read,
+                false => plancache::Search::Write,
+            };
+            let found = admitted_plan(source, params, query_env, cplan, reader, search);
             // a pinned plan outlives its dropped source (plancache `DropCachedPlan`)
             if own {
                 plancache::DropCachedPlan(source);
@@ -667,9 +681,11 @@ fn start_other_plan(
     if !old_plan.is_null() {
         plancache::ReleaseCachedPlan(old_plan);
     }
-    portal_start(portal, params, eflags, snapshot, false)?;
-    if let Some(refusal) = cursor {
-        gravity_entry_seams::cursor_replanned::call(portal.borrow().queryDesc, refusal);
+    if let gravity_entry_seams::BindOutcome::Alternative { .. } = portal_start(portal, params, eflags, snapshot, true)? {
+        return Err(first);
+    }
+    if read && named {
+        gravity_entry_seams::cursor_replanned::call(portal.borrow().queryDesc, first);
     }
     Ok(())
 }
