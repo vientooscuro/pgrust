@@ -7,11 +7,13 @@
 //! transition-table triggers on its command: those events queue at the ModifyTable's end.
 use gravity_abi::breaker::BreakerKind;
 use gravity_decompose::ops::shared::modifytable::WriteDesc;
-use gravity_decompose::ops::shared::subplan::SubLink;
+use gravity_decompose::ops::shared::subplan::{SubForm, SubLink};
 use gravity_decompose::{Op, Source};
 use gravity_program::Cmd;
 use mcx::{CollectIn, GrowIn, PgVec};
 use types_nodes::jointype::JoinType;
+use types_nodes::plannodes::PlannedStmt;
+use types_nodes::primnodes::BoolExprType;
 use types_nodes::{Node, NodeTag};
 
 use crate::graph::Gx;
@@ -56,11 +58,15 @@ fn values_row(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// gave its end. A row made of no row of the side that holds the scan (an outer or anti join's, an aggregate's over no
 /// input) proves nothing by coming after that side ended, which may be without a look at the CTE: there the side must read
 /// the scan to its end whenever it ends (`drains`).
-fn reaches(n: Node<'_>, id: i32, whole: bool) -> bool {
+fn reaches(s: &PlannedStmt<'_>, n: Node<'_>, id: i32, whole: bool) -> bool {
     use JoinType::*;
     crate::stack_check();
     let Some(p) = n.as_plan() else { return false };
-    let row = |c: Option<Node<'_>>| c.is_some_and(|c| reaches(c, id, whole));
+    // a row passed every qual, a hashed SubPlan's among them, whose set was built first
+    if p.qual.iter().any(|q| set_drains(s, q, id)) {
+        return true;
+    }
+    let row = |c: Option<Node<'_>>| c.is_some_and(|c| reaches(s, c, id, whole));
     let end = |c: Option<Node<'_>>| c.is_some_and(|c| drains(c, id));
     let (outer, inner) = (p.lefttree, p.righttree);
     match n.node_tag() {
@@ -89,6 +95,13 @@ fn reaches(n: Node<'_>, id: i32, whole: bool) -> bool {
         NodeTag::T_MergeJoin => n.as_merge_join().is_some_and(|j| matches!(j.join.jointype, JOIN_INNER)) && (row(outer) || row(inner)),
         _ => false,
     }
+}
+
+/// Conjunct `q` is an uncorrelated hashed `[NOT] IN (SELECT ..)` whose plan reads CTE Scan `id` to its end.
+fn set_drains(s: &PlannedStmt<'_>, q: Node<'_>, id: i32) -> bool {
+    let q = q.as_bool_expr().filter(|b| b.boolop == BoolExprType::NOT_EXPR && b.args.len() == 1).map_or(q, |b| b.args.nth(0));
+    let set = q.as_sub_plan().filter(|p| p.useHashTable && p.parParam.is_nil());
+    set.and_then(|p| usize::try_from(p.plan_id - 1).ok()).filter(|&i| i < s.subplans.len()).and_then(|i| s.subplans.nth(i)).is_some_and(|n| drains(n, id))
 }
 
 /// An Agg that reads its input to the end before its first row.
@@ -161,7 +174,7 @@ pub(super) fn touching(gx: &Gx<'_, '_>) -> bool {
 
 /// Every two writes of the statement that may touch one row run in PostgreSQL's order here (fail closed):
 /// - one reads the other's RETURNING rows, which it has all, or the one, before its first row (`after`), or row by row as
-///   its own pipeline's source, here as in PostgreSQL's plan (`streams`);
+///   its own pipeline's source, here as in PostgreSQL's plan (`streams`), or where its one row reads them (`lends`);
 /// - nothing reads either: the statement's own first, then the CTEs, the later plan first (post.rs `set`, `tails`; the
 ///   drained ones after the emit, rerun/epq/marks.rs `drained`), as ExecPostprocessPlan runs `es_auxmodifytables`;
 /// - the statement reads one to its end and the other is drained after it.
@@ -188,7 +201,7 @@ pub(super) fn data(gx: &Gx<'_, '_>) -> bool {
             (false, true) => own(b.0),
             (false, false) => false,
         };
-        unread || after(gx, a, b) || after(gx, b, a) || streams(gx, a, b) || streams(gx, b, a)
+        unread || after(gx, a, b) || after(gx, b, a) || streams(gx, a, b) || streams(gx, b, a) || lends(gx, a, b) || lends(gx, b, a)
     };
     ws.iter().enumerate().all(|(i, &a)| ws[i + 1..].iter().all(|&b| !touch(gx, a.1, b.1) || ordered(a, b)))
 }
@@ -196,11 +209,17 @@ pub(super) fn data(gx: &Gx<'_, '_>) -> bool {
 /// Write `x`, a CTE's, has written its one row, or all of them, before write `y`, which reads its RETURNING rows, writes
 /// its first.
 fn after(gx: &Gx<'_, '_>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)) -> bool {
-    let Some((id, top)) = read_by(gx, x, y) else { return false };
+    let Some(((id, top), s)) = read_by(gx, x, y).zip(gx.graph.stmt) else { return false };
     match super::rowop::one_row(gx, x.0, x.1) || values_row(gx, x.0) {
-        true => reaches(top, id, false),
-        false => reaches(top, id, true) && read_whole(gx, x.0, y.0),
+        true => reaches(s, top, id, false),
+        false => reaches(s, top, id, true) && read_whole(gx, x.0, y.0),
     }
+}
+
+/// Write `y`, the statement's own, is of one row made of no input (`INSERT .. VALUES (..)`, its ON CONFLICT arm too), and
+/// CTE `x` is pulled: here as in PostgreSQL `x` runs where that one row's expressions first read it, else once `y` ended.
+fn lends(gx: &Gx<'_, '_>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_>)) -> bool {
+    gx.cte_write(x.0) && !gx.cte_write(y.0) && values_row(gx, y.0) && crate::frame::iface::cte_pulled_write(gx, x.0)
 }
 
 /// CTE `x`'s plan id and write `y`'s child plan, `x` with a RETURNING list.
@@ -230,15 +249,16 @@ fn streams(gx: &Gx<'_, '_>, x: (usize, &WriteDesc<'_>), y: (usize, &WriteDesc<'_
     plain(top, id) && source && ops && readers == 1 && crate::frame::iface::cte_pulled_write(gx, x.0)
 }
 
-/// Every read of `x`'s rows that feeds write pipeline `y` is a hash build's, a sort's or an aggregate's, whole: `y` itself
+/// Every read of `x`'s rows that feeds write pipeline `y` is a hash build's, a hashed SubPlan's set's, a sort's or an aggregate's, whole: `y` itself
 /// (its nest inners among it) pulls none of them row by row.
 fn read_whole(gx: &Gx<'_, '_>, x: usize, y: usize) -> bool {
     let ps = gx.pipelines();
     let Some(s) = ps[x].desc.produces() else { return false };
     let feeds = gx.with_producers([y]);
     let whole = |q: usize| {
-        let sink = ps[q].desc.breaker().is_some_and(|b| matches!(b.kind, BreakerKind::HashBuild | BreakerKind::HashAgg | BreakerKind::PlainAgg | BreakerKind::Sort | BreakerKind::Distinct));
-        let plain = ps[q].ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_) | Op::Join(gravity_decompose::join::JoinDesc::Build { .. })));
+        let set = matches!(ps[q].ops.last(), Some(Op::SubPlan(d)) if matches!(d.form, SubForm::Build));
+        let sink = set || ps[q].desc.breaker().is_some_and(|b| matches!(b.kind, BreakerKind::HashBuild | BreakerKind::HashAgg | BreakerKind::PlainAgg | BreakerKind::Sort | BreakerKind::Distinct));
+        let plain = ps[q].ops.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_) | Op::Join(gravity_decompose::join::JoinDesc::Build { .. })) || matches!(o, Op::SubPlan(d) if matches!(d.form, SubForm::Build)));
         sink && plain && matches!(ps[q].source, Source::Breaker { slot } if slot == s)
     };
     !ps[y].desc.consumes.contains(&s) && feeds.iter().filter(|&&q| q != x && ps[q].desc.consumes.contains(&s)).all(|&q| whole(q))
