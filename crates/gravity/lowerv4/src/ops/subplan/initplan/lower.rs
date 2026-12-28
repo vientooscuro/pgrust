@@ -101,13 +101,23 @@ pub(crate) fn member(gx: &Gx<'_, '_>, q: usize) -> bool {
 /// The InitPlan's members: pipeline `k` and, transitively, every producer of a slot one of them reads (the range the
 /// runtime runs on demand), every arm folding into that production included (D393 append.arms, the runtime's `arms_of`).
 fn members<'g>(gx: &Gx<'g, '_>, k: usize) -> PgVec<'g, usize> {
+    members_but(gx, k, &|_| false)
+}
+
+/// `members` the cell's own run runs: a LAZY hashed SubPlan's set and what feeds it alone left out (its SubHash proto is
+/// declared at the set's end, made before any pipeline that probes it).
+fn run_members<'g>(px: &Px<'g, '_>, k: usize) -> PgVec<'g, usize> {
+    members_but(px.gx, k, &|l| px.protos.iter().any(|p| p.kind == ProtoKind::SubHash && p.arg & m8::SUBHASH_LAZY != 0 && p.pipeline as usize == l))
+}
+
+fn members_but<'g>(gx: &Gx<'g, '_>, k: usize, but: &dyn Fn(usize) -> bool) -> PgVec<'g, usize> {
     let mut out = mcx::pg_vec![in gx.mcx; k];
     let mut i = 0;
     while let Some(&q) = out.get(i) {
         i += 1;
         for &s in gx.pipelines()[q].desc.consumes.iter() {
             for l in gx.life_of(q, s).map_or_else(|| mcx::PgVec::new_in(gx.mcx), |l| arms(gx, l.0 as usize, q, s)) {
-                if !out.contains(&l) {
+                if !out.contains(&l) && !but(l) {
                     out.push_in(l);
                 }
             }
@@ -164,9 +174,14 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
     // parameter there (ExecReScanCteScan rewinds the store), and the run keeps it too: its readers pull it, and its
     // store stays for the statement
     let m = members(gx, k);
-    let inside = |r: &gravity_decompose::graph::Rerun| r.pipelines.iter().all(|&p| m.contains(&(p as usize))) && !r.pipelines.contains(&(k as u16));
-    let kept = |r: &gravity_decompose::graph::Rerun, q: usize| crate::frame::iface::in_cte_plan_apart(gx, q, &r.pipelines[..]);
-    if gx.graph.reruns.iter().any(|r| r.pipelines.iter().any(|&p| m.contains(&(p as usize))) && !inside(r) && !m.iter().all(|&q| r.pipelines.contains(&(q as u16)) || kept(r, q))) {
+    // A set whose owner is a member may hold the members of an InitPlan read inside this one too: it re-arms that cell.
+    // A LAZY hashed SubPlan's set is no part of the cell's run: it is built at its first probe, and a set that holds none
+    // of it leaves it built, as PG's ExecHashSubPlan keeps the table where no changed parameter reaches its plan
+    let mine = |i: usize| crate::rerun::sets::set_owner(gx, i).is_some_and(|q| m.contains(&q));
+    let inside = |(i, r): (usize, &gravity_decompose::graph::Rerun)| !r.pipelines.contains(&(k as u16)) && (r.pipelines.iter().all(|&p| m.contains(&(p as usize))) || mine(i) && r.pipelines.iter().all(|&p| m.contains(&(p as usize)) || member(gx, p as usize)));
+    let own = run_members(px, k);
+    let kept = |r: &gravity_decompose::graph::Rerun, q: usize| !own.contains(&q) || crate::frame::iface::in_cte_plan_apart(gx, q, &r.pipelines[..]);
+    if gx.graph.reruns.iter().enumerate().any(|(i, r)| r.pipelines.iter().any(|&p| m.contains(&(p as usize))) && !inside((i, r)) && !m.iter().all(|&q| r.pipelines.contains(&(q as u16)) || kept(r, q))) {
         shape(node, "an InitPlan whose members a rerun set holds only in part (D1262: PG keeps a member no changed parameter reaches)");
     }
     // decompose maps a SubPlan once per arm of the Append above it, its InitPlan with it; every copy shares the param's one

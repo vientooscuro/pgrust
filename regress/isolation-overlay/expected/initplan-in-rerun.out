@@ -1,0 +1,27 @@
+Parsed test spec with 1 sessions
+
+starting permutation: inner beside in_null
+step inner: SELECT (SELECT array_agg(s.n ORDER BY p.id) FROM iir_p p CROSS JOIN LATERAL (SELECT count(*) AS n FROM iir_t a WHERE a.p = p.id AND a.gen = (SELECT max(b.gen) FROM iir_t b WHERE b.p = p.id)) s) AS n;
+n        
+---------
+{2,1,0,0}
+(1 row)
+
+step beside: SELECT p.id, (SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM iir_t t WHERE t.p = p.id AND (t.ok <> 'y' OR NOT EXISTS (SELECT 1 FROM iir_r r WHERE r.gen = t.gen))) THEN sum(e.gen) END FROM iir_t e WHERE e.p = p.id) FROM iir_p p ORDER BY 1;
+id|case
+--+----
+ 1|    
+ 2|    
+ 3|    
+ 4|    
+(4 rows)
+
+step in_null: SELECT p.id, (SELECT CASE WHEN EXISTS (SELECT 1 FROM iir_t t WHERE t.p = p.id AND (t.ok = 'n' OR t.gen NOT IN (SELECT r.gen FROM iir_r r))) THEN count(*) END FROM iir_t e WHERE e.p = p.id) FROM iir_p p ORDER BY 1;
+id|case
+--+----
+ 1|   3
+ 2|    
+ 3|   1
+ 4|    
+(4 rows)
+
