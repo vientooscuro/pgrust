@@ -85,6 +85,11 @@ pub(crate) fn set(reg: &mut HostRegistry, program: &Program, pstmt: &'static Pla
     Ok(())
 }
 
+/// The subcommands of the program's write when it is a writing CTE's MERGE (a SELECT over it).
+pub(crate) fn program_write_merge(program: &Program, pstmt: &'static PlannedStmt<'static>) -> Option<MergeOps> {
+    (program.write.cte && program.write.cmd == Cmd::Merge).then(|| merge_ops(pstmt, rel(&program.write)))
+}
+
 /// The subcommands of the one writing CTE's MERGE into `rel` (its root or a result relation), `statement::subcommands`
 /// of its ModifyTable; none when no such ModifyTable or several.
 fn merge_ops(pstmt: &'static PlannedStmt<'static>, rel: u32) -> MergeOps {
