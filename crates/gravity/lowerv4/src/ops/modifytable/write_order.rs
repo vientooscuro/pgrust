@@ -51,7 +51,7 @@ fn plan_of<'p>(gx: &Gx<'_, 'p>, k: usize) -> Option<Node<'p>> {
 fn values_row(gx: &Gx<'_, '_>, k: usize) -> bool {
     let p = &gx.pipelines()[k];
     let insert = |o: &Op<'_>| matches!(o, Op::Write(w) if w.cmd == Cmd::Insert);
-    matches!(p.source, Source::Const) && p.union.is_none() && p.ops.iter().any(insert) && p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).all(|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_)))
+    matches!(p.source, Source::Const) && p.union.is_none() && p.ops.iter().any(insert) && p.ops.iter().take_while(|o| !matches!(o, Op::Write(_))).all(|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_)))
 }
 
 /// No row leaves plan `n` before a CTE Scan of plan `id` in it gave its first row or its end; `whole`: before that scan
@@ -154,16 +154,22 @@ fn writes<'g, 'a, 'p>(gx: &'a Gx<'g, 'p>) -> PgVec<'g, (usize, &'a WriteDesc<'p>
     out
 }
 
-/// Whether writes `a` and `b` may touch one row, or one's trigger functions see the other's: they name a common relation;
-/// or one goes through a root, whose leaves are not all named; or a target fires a row trigger as its rows go.
+/// Whether writes `a` and `b` may touch one row, or one's trigger functions see the other's: they write a common relation,
+/// a row one routes may land in a leaf the other writes, or a target fires a row trigger as its rows go.
 fn touch(gx: &Gx<'_, '_>, a: &WriteDesc<'_>, b: &WriteDesc<'_>) -> bool {
     let rels = |w: &WriteDesc<'_>| -> PgVec<'_, u32> { core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).chain(w.route.as_ref().map(|r| r.root_relid)).collect_in(gx.mcx) };
+    // a routed INSERT, or a row that may move, lands in any leaf of its partitioned root; every other write in its targets
+    let spreads = |w: &WriteDesc<'_>| w.route.as_ref().is_some_and(|r| (r.cross_partition || matches!(w.cmd, Cmd::Insert | Cmd::Merge)) && gx.facts.rel(r.root_relid).is_none_or(|f| f.relkind == b'p'));
+    let lands = |w: &WriteDesc<'_>, o: &WriteDesc<'_>| spreads(w) && (!w.leaves_known || spreads(o) && !o.leaves_known || {
+        let to = rels(o);
+        w.leaves.iter().any(|l| to.contains(&l.relid) || spreads(o) && o.leaves.iter().any(|x| x.relid == l.relid))
+    });
     let now = |w: &WriteDesc<'_>| rels(w).iter().any(|&r| {
         let t = gx.facts.trig_ext(r);
         !t.known || (t.before_row | t.instead_row) & super::rowop::write_bits(w) != 0
     });
-    let (ra, rb) = (rels(a), rels(b));
-    a.route.is_some() || b.route.is_some() || ra.iter().any(|r| rb.contains(r)) || now(a) || now(b)
+    let rb = rels(b);
+    rels(a).iter().any(|r| rb.contains(r)) || lands(a, b) || lands(b, a) || now(a) || now(b)
 }
 
 /// Two of the statement's writes may touch one row (`touch`).
