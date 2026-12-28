@@ -1229,10 +1229,15 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
     let admit = || crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
         let stack0 = stack_depth_core::exceeded_count();
         let filling = reader == Reader::Filling;
-        let admitted = match keyed::key_of(cplan, pstmt).is_some() && ahead_start(pstmt).is_none() && !filling {
+        let unfiled = |b: &mut _| crate::admit::unfiled(|| crate::runner::admit_unkeyed(b, pstmt, params, filling, false));
+        let mut admitted = match keyed::key_of(cplan, pstmt).is_some() && ahead_start(pstmt).is_none() && !filling {
             true => crate::runner::admit_unkeyed(b, pstmt, params, false, false),
-            false => crate::admit::unfiled(|| crate::runner::admit_unkeyed(b, pstmt, params, filling, false)),
+            false => unfiled(b),
         };
+        // the start's `unserve_unrestartable`
+        if filling && matches!(&admitted, Ok(Some(a)) if crate::runner::rechecks(a, pstmt)) {
+            admitted = crate::runner::plan_order(|| unfiled(b));
+        }
         stack_met(stack0, admitted.as_ref().is_ok_and(|a| a.is_some()))?;
         // no program the cursor's own start would refuse (`portal_refusal`)
         let loud = |a: &crate::Admitted| cursor && (whole_only(a, pstmt) && (traced || raises) || ahead_start(pstmt).is_some() && crate::runner::loud_pull(a).is_some());
@@ -1422,6 +1427,9 @@ fn start_impl(h: QueryDescHandle, eflags: i32, alternative: &mut Option<gravity_
     }
     if r.is_ok() && with_desc(h, unserve_unrestartable) {
         r = crate::runner::plan_order(|| start_ours(h, eflags, &mut None));
+        if r.as_ref().is_err_and(|e| crate::runner::refusal_of(e).is_some()) && with_desc(h, |qd| qd.state == State::Created) {
+            *alternative = Some(gravity_entry_seams::Replan::BindParameters);
+        }
     }
     r
 }
