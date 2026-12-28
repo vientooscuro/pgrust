@@ -941,6 +941,11 @@ fn reads_only(gx: &Gx<'_, '_>, k: usize) -> bool {
     i.is_some_and(|i| !gravity_decompose::effects::Effects::of_init_plan(i).acts) && !feeds(gx, k, |op| matches!(op, Op::Lock(_)))
 }
 
+/// CTE `k` is a recursive union every reader reads to its end, for a client that takes every row.
+fn read_whole_union(gx: &Gx<'_, '_>, k: usize) -> bool {
+    !gx.graph.partial && gx.pipelines()[k].ops.iter().any(|op| matches!(op, Op::SetOp(SetDesc::Iter(d)) if d.read_whole))
+}
+
 /// `Pull::Grow` for CTE `k` (InitPlan `i`), not quiet: the effects licence to run ahead (no VOLATILE call by the InitPlan's
 /// effects, no lock or write; never in the plan-order run), and every pipeline of its pulled set and of the recursive
 /// union's term set (`RECURSIVE_SET`) reads a table, a constant, a VALUES list or a slot through filters, gates, projections, set-operation steps and unpruned union arms whose
@@ -948,7 +953,9 @@ fn reads_only(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// effects home's `user_fn`, which reads decompose's `effects::user_code` as D439's cap does, `user_typed`, `volatile`, `volatile_check`), with no group, ending in a store. Anything
 /// else, fail closed, pulls one row per miss: user code's raise leaves SPI, GUC or snapshot state the statement cannot
 /// hold (D2044), so no row of it may run ahead to be held.
-fn grows(gx: &Gx<'_, '_>, k: usize, i: &InitPlan<'_>) -> Option<gravity_decompose::effects::Licence> {
+/// A recursive union read to its end grows whatever its term joins, as long as the whole plan calls builtins alone: its
+/// driver runs a generation whole under any budget, so a budget past one row only starts the next generation early.
+fn grows(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, k: usize, i: &InitPlan<'_>) -> Option<gravity_decompose::effects::Licence> {
     use crate::graph::EndKind;
     use types_nodes::Node;
     let still = |n: Node<'_>| !crate::effects::user_fn(gx, n) && !crate::effects::user_typed(gx, n) && !crate::effects::volatile(gx, n) && !crate::effects::volatile_check(gx, n);
@@ -958,6 +965,9 @@ fn grows(gx: &Gx<'_, '_>, k: usize, i: &InitPlan<'_>) -> Option<gravity_decompos
     let own = Effects::of_init_plan(i);
     let acts = own.acts || drains(gx, k) || feeds(gx, k, |op| matches!(op, Op::Lock(_)));
     let l = licence(Effects { acts, ..own }, Departure::Ahead).ok()?;
+    if read_whole_union(gx, k) && crate::effects::cte_calls_builtins(gx, arena, k) {
+        return Some(l);
+    }
     // the statement's one recursive union's term set (D2212), whichever CTE it is: checking more only fails closed
     let term = gx.graph.reruns.iter().filter(|r| r.plan_id == RECURSIVE_SET).flat_map(|r| r.pipelines.iter().map(|&m| m as usize));
     let grows = fed(gx, k).into_iter().chain(term).all(|q| {
@@ -1028,7 +1038,7 @@ fn make_source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 
     let pull = match cte_of(px, q, p.node_id) {
         None => Pull::One,
         Some(cte) if crate::effects::visible::ctescan::quiet(gx, q, cte) => Pull::Window,
-        Some(cte) => batches(gx, q, cte).map(Pull::Batch).or_else(|| grows(gx, q, cte).map(Pull::Grow)).unwrap_or(Pull::One),
+        Some(cte) => batches(gx, q, cte).map(Pull::Batch).or_else(|| grows(gx, px.arena, q, cte).map(Pull::Grow)).unwrap_or(Pull::One),
     };
     let node = p.node_ops.first().map_or(p.node_id, |n| n.node_id);
     let bound = match px.request(node).bound {
