@@ -133,7 +133,7 @@ pub(crate) fn kept_emit(px: &crate::frame::px::Px<'_, '_>, (k, j, ik): (usize, u
         && (crate::effects::owner_quiet(gx, k, j) || delayed_fold(px, k, j, ik))
         && crate::rerun::sets::owner_set(gx, ik).is_none()
         && producer.is_some_and(|q| !crate::rerun::sets::in_owner_set(gx, q))
-        && ps.consumed_at(ik, slot).is_some_and(|at| px.consumed(ik, slot) == Some(at))
+        && ps.consumed_at(ik, slot).is_some() && px.consumed(ik, slot).is_some()
 }
 
 /// Construct C2 (b): `kept_run` or `kept_run_lazy` takes inner `ik` (op `j` of pipeline `k`). A run filled ahead of the

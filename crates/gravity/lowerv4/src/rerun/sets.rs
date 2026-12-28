@@ -432,10 +432,9 @@ pub(crate) fn emit_ok(px: &Px<'_, '_>, (k, ik): (usize, usize), kind: KindId) ->
         // never that set's, so the set's next run does not unpin it under the cache word. A sorted group's or Unique's
         // emit (runs.group / runs.unique, form K) is the same keyed emit (ops/group/lower.rs, unique.rs `make_emit`), its
         // gathered array sorted by the group keys in the open (order_slot.rs `run`)
-        // table/emit_group.rs gathers at `run_region`'s index (D3545: a spooled drain's tail at its declared list's); outside
-        // a tail that is `Pipes::consumed_at`'s, never past a LAZY hashed SubPlan's set, whose slot leaves the call's list
-        // after lowering (`Px::consumed` skips it; D2743: it raised XX000 there)
-        KindId::KeyedEmitGroup | KindId::RunsGroup | KindId::RunsUnique => ps.consumed_at(ik, slot).is_some_and(|at| px.consumed(ik, slot) == Some(at)),
+        // table/emit_group.rs gathers at `run_region`'s index: a spooled drain's tail at its declared list's (D3545), past a
+        // LAZY hashed SubPlan's set, whose slot leaves the call's list, one lower (`Px::consumed`)
+        KindId::KeyedEmitGroup | KindId::RunsGroup | KindId::RunsUnique => ps.consumed_at(ik, slot).is_some() && px.consumed(ik, slot).is_some(),
         // a count(DISTINCT) emit (ops/group/distinct_plain.rs): its gather reads consumed[0] with the resume word NONE around
         // the call (fresh at every open), or an inner's later region by index (`at`: two SubPlans in one select list), as
         // row D's plain record
