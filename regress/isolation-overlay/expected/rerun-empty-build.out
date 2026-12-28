@@ -1,0 +1,87 @@
+Parsed test spec with 1 sessions
+
+starting permutation: left qual lim full all union
+step left: SELECT o.id, s.* FROM reb_o o LEFT JOIN LATERAL (SELECT i.id k, j.z FROM reb_b i LEFT JOIN reb_c j ON j.b = i.id WHERE i.a = o.id OFFSET 0) s ON true ORDER BY 1, 2, 3;
+ id| k|z
+---+--+-
+  1| 1|3
+  1|46|2
+  2| 2|6
+  2|47|5
+  3| 3|9
+  3|48|8
+100|  | 
+101|  | 
+(8 rows)
+
+step qual: SELECT o.id, s.* FROM reb_o o LEFT JOIN LATERAL (SELECT i.id k, j.z FROM reb_b i LEFT JOIN reb_c j ON j.b = i.id WHERE i.a = o.id AND i.y > 6 OFFSET 0) s ON true ORDER BY 1, 2, 3;
+ id| k|z
+---+--+-
+  1|46|2
+  2| 2|6
+  3|  | 
+100|  | 
+101|  | 
+(5 rows)
+
+step lim: SELECT o.id, s.* FROM reb_o o LEFT JOIN LATERAL (SELECT i.id k, j.z FROM reb_b i LEFT JOIN reb_c j ON j.b = i.id WHERE i.a = o.id LIMIT 5) s ON true ORDER BY 1, 2, 3;
+ id| k|z
+---+--+-
+  1| 1|3
+  1|46|2
+  2| 2|6
+  2|47|5
+  3| 3|9
+  3|48|8
+100|  | 
+101|  | 
+(8 rows)
+
+step full: SELECT o.id, s.* FROM reb_o o LEFT JOIN LATERAL (SELECT i.id k, j.id j FROM (SELECT * FROM reb_c WHERE id < 3) j FULL JOIN (SELECT * FROM reb_b WHERE a = o.id) i ON j.b = i.id OFFSET 0) s ON true ORDER BY 1, 2, 3;
+ id| k|j
+---+--+-
+  1| 1|1
+  1|46| 
+  1|  |2
+  2| 2|2
+  2|47| 
+  2|  |1
+  3| 3| 
+  3|48| 
+  3|  |1
+  3|  |2
+100|  |1
+100|  |2
+101|  |1
+101|  |2
+(14 rows)
+
+step all: SELECT o.id, 2 > ALL (SELECT j.z FROM reb_c j JOIN reb_b i ON j.b = i.id WHERE i.a = o.id) FROM reb_o o ORDER BY 1;
+ id|?column?
+---+--------
+  1|f       
+  2|f       
+  3|f       
+100|t       
+101|t       
+(5 rows)
+
+step union: SELECT o.id, s.* FROM reb_o o LEFT JOIN LATERAL (SELECT j.z FROM reb_c j JOIN reb_b i ON j.b = i.id WHERE i.a = o.id UNION ALL SELECT j.z + 1 FROM reb_c j JOIN reb_b i ON j.b = i.id WHERE i.a = o.id ORDER BY 1) s ON true ORDER BY 1, 2;
+ id| z
+---+--
+  1| 2
+  1| 3
+  1| 3
+  1| 4
+  2| 5
+  2| 6
+  2| 6
+  2| 7
+  3| 8
+  3| 9
+  3| 9
+  3|10
+100|  
+101|  
+(14 rows)
+

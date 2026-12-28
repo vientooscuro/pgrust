@@ -259,6 +259,9 @@ impl<'g> Px<'g, '_> {
         }
         // D3724: a rerun set's member probe (its drain a member too: spool_admit.rs `set_refused`) empties it at each run
         let member = self.gx.graph.reruns.iter().any(|r| r.pipelines.iter().any(|&p| p as usize == k));
+        if member && !stream && !wide {
+            crate::rerun::sets::reset_fill(self, k, &[rec.words().1, x, x + 3], node);
+        }
         mcx::pg_box_dyn!(mcx, DrainFill { mcx, rec, cols: cols.into_iter().map(|c| c.0).collect_in(mcx), pull: stream.then_some(x), start: (!stream && !wide).then_some((x, x + 3)), rewind: inner || member, wide, sort } => dyn EndMech + 'g)
     }
 

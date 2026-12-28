@@ -164,6 +164,10 @@ fn make_end<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn EndMech + 'g
     let (rec, _) = Rec::declare(px, k, k, p.node_id, cols, 0);
     // D1107's eager refill (rerun/spool/form.rs `refilled`): a rerun set's member runs at every re-open of its owner
     let refill = px.gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(k as u16)));
+    if refill {
+        let node = px.gx.pipelines()[k].node_id;
+        crate::rerun::sets::reset_fill(px, k, &[rec.words().1], node);
+    }
     mcx::pg_box_dyn!(px.mcx(), Fill { rec, refill, fresh: None, ahead } => dyn EndMech + 'g)
 }
 

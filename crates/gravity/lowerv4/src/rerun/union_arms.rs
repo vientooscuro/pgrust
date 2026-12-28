@@ -1469,6 +1469,9 @@ pub(crate) fn end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 
     // the first feed to open does (`fresh`)
     let first = feeds[0] == k && (refill_of(gx, k).is_some() || feed_of(p).is_some_and(|s| held(gx, s, emit, &feeds)));
     let rec = record(px, feeds[0], k);
+    if first {
+        crate::rerun::sets::reset_fill(px, k, &[rec.words().1], p.node_id);
+    }
     if let Some(w) = fresh(px, emit, &feeds) {
         return crate::ops::material::lower::fill_fresh(px.mcx(), rec, w);
     }
