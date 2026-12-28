@@ -182,6 +182,8 @@ pub struct SharedCache<V> {
     clock: std::sync::atomic::AtomicU64,
     max_entries: usize,
     budget_bytes: usize,
+    /// A value's footprint now, where it changes after the filing (a tier-0 program's: its IR, then its code).
+    weigh: Option<fn(&V) -> usize>,
     hits: std::sync::atomic::AtomicU64,
     misses: std::sync::atomic::AtomicU64,
     inserts: std::sync::atomic::AtomicU64,
@@ -212,7 +214,12 @@ impl<V: Clone> SharedCache<V> {
     pub fn new(max_entries: usize, budget_bytes: usize) -> SharedCache<V> {
         use std::sync::atomic::AtomicU64;
         let shards = (0..SHARDS).map(|_| pgsync::RwLock::new(HashMap::new())).collect::<Vec<_>>().into_boxed_slice(); // alloc: Cold
-        SharedCache { shards, clock: AtomicU64::new(0), max_entries: (max_entries / SHARDS).max(1), budget_bytes: budget_bytes / SHARDS, hits: AtomicU64::new(0), misses: AtomicU64::new(0), inserts: AtomicU64::new(0), evictions: AtomicU64::new(0) }
+        SharedCache { shards, clock: AtomicU64::new(0), max_entries: (max_entries / SHARDS).max(1), budget_bytes: budget_bytes / SHARDS, weigh: None, hits: AtomicU64::new(0), misses: AtomicU64::new(0), inserts: AtomicU64::new(0), evictions: AtomicU64::new(0) }
+    }
+
+    /// `new`, whose shard weighs its values again before it evicts for bytes.
+    pub fn new_weighed(max_entries: usize, budget_bytes: usize, weigh: fn(&V) -> usize) -> SharedCache<V> {
+        SharedCache { weigh: Some(weigh), ..SharedCache::new(max_entries, budget_bytes) }
     }
 
     fn shard(&self, key: u128) -> &pgsync::RwLock<HashMap<u128, SharedEntry<V>>> {
@@ -256,24 +263,31 @@ impl<V: Clone> SharedCache<V> {
     /// `insert_filed`, where a value already filed is kept only while `live` holds of it (a stale one is replaced).
     pub fn insert_over(&self, key: u128, value: V, bytes: usize, live: impl Fn(&V) -> bool) -> (V, bool) {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        // declared before the lock: what goes out drops after it is released
+        let mut gone: Vec<V> = Vec::new(); // alloc: Cold
         let mut s = self.shard(key).write().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = s.get(&key) {
             if live(&e.value) {
                 e.last_use.store(self.tick(), Relaxed);
                 return (e.value.clone(), false);
             }
-            s.remove(&key);
+            gone.extend(s.remove(&key).map(|e| e.value)); // alloc: Cold
             self.evictions.fetch_add(1, Relaxed);
         }
         if bytes > self.budget_bytes {
             return (value, false);
         }
         let mut used: usize = s.values().map(|e| e.bytes).sum();
+        if let Some(weigh) = self.weigh.filter(|_| used + bytes > self.budget_bytes) {
+            s.values_mut().for_each(|e| e.bytes = weigh(&e.value));
+            used = s.values().map(|e| e.bytes).sum();
+        }
         // bounded("other: each turn removes one entry of the shard, until none is left")
         while !s.is_empty() && (s.len() >= self.max_entries || used + bytes > self.budget_bytes) {
             let victim = s.iter().min_by_key(|(_, e)| e.last_use.load(Relaxed)).map(|(k, _)| *k).expect("a non-empty shard");
             let e = s.remove(&victim).expect("victim present");
             used -= e.bytes;
+            gone.push(e.value); // alloc: Cold
             self.evictions.fetch_add(1, Relaxed);
         }
         s.insert(key, SharedEntry { value: value.clone(), bytes, last_use: AtomicU64::new(self.tick()) }); // alloc: Program
@@ -352,6 +366,41 @@ impl<V: Clone> SharedCache<V> {
             }
         }
         n
+    }
+
+    /// The memory ladder's and the watchdog's trim: least recently used values out, one of each shard a round, until `want`
+    /// bytes of them went; each drops outside its shard's lock. A shard held by another thread is passed over, never
+    /// waited for. The bytes taken out: a value another holder keeps stays in memory until that one lets it go.
+    pub fn trim(&self, want: usize) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut freed = 0;
+        // bounded("each round takes a value out of some shard, or ends the trim")
+        loop {
+            let before = freed;
+            for s in self.shards.iter() {
+                if freed >= want {
+                    return freed;
+                }
+                let gone = {
+                    let Ok(mut s) = s.try_write() else { continue };
+                    let Some(k) = s.iter().min_by_key(|(_, e)| e.last_use.load(Relaxed)).map(|(k, _)| *k) else { continue };
+                    s.remove(&k)
+                };
+                if let Some(e) = gone {
+                    freed += self.weigh.map_or(e.bytes, |w| w(&e.value)).max(1);
+                    self.evictions.fetch_add(1, Relaxed);
+                }
+            }
+            if freed == before {
+                return freed;
+            }
+        }
+    }
+
+    /// The bytes filed now, without waiting for a shard another thread holds (it counts none).
+    pub fn filed_bytes(&self) -> usize {
+        let of = |e: &SharedEntry<V>| self.weigh.map_or(e.bytes, |w| w(&e.value));
+        self.shards.iter().filter_map(|s| s.try_read().ok()).map(|s| s.values().map(of).sum::<usize>()).sum()
     }
 
     pub fn reset(&self) {

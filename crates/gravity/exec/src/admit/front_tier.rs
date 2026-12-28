@@ -39,7 +39,6 @@ use crate::Backend;
 /// statement's next first execution takes the content-key path. Capacity bounds, not thresholds. A variant's program is
 /// counted here too although the program tier usually holds the same one: the bound then holds however that tier evicts.
 pub const ENTRIES: usize = 4096;
-pub const BYTES: usize = 256 << 20;
 
 /// A published variant: the shape, what its admission read, the program and template it was filed for (the pair the
 /// program tier held under the shape's key then), and its recipes.
@@ -52,7 +51,8 @@ pub(super) struct Wide {
     /// `None`: the shape's key names a refusal (`super::SharedRefusal`).
     pub(super) body: Option<Body>,
     db: types_core::Oid,
-    bytes: usize,
+    /// Its bytes beside the program's.
+    own: usize,
 }
 
 pub(super) struct Body {
@@ -84,7 +84,16 @@ pub(super) struct Tier(SharedCache<Variants>);
 static TIER: pgsync::OnceLock<Tier> = pgsync::OnceLock::new();
 
 fn tier() -> &'static Tier {
-    TIER.get_or_init(|| Tier::new(ENTRIES, BYTES))
+    TIER.get_or_init(|| Tier::new(ENTRIES, super::tier_bytes()))
+}
+
+/// The tier's part of the memory watchdog's trim (`super::trim_programs`).
+pub(super) fn trim(want: usize) -> usize {
+    TIER.get().map_or(0, |t| t.0.trim(want))
+}
+
+pub(super) fn filed_bytes() -> usize {
+    TIER.get().map_or(0, |t| t.0.filed_bytes())
 }
 
 /// `PGRUST_GRAVITY_SHARED_FRONT` as the switch reads it: on unless it says `off`.
@@ -102,14 +111,17 @@ impl Wide {
     fn new(shape: Shape, deps: gravity_deps::Deps, db: types_core::Oid, body: Option<Body>) -> Arc<Wide> {
         use memledger::charge::{release_of, Charge, Door};
         let own = shape.heap_bytes() as u64 + deps.heap_bytes() + memledger::arc_bytes::<Wide>();
-        let held = body.as_ref().map_or(0, |b| b.program.cache_bytes() + b.program.arena_used() + b.program.hosted.as_deref().map_or(0, gravity_lowerv4::hir::template_bytes) + b.recipes.0.len() * core::mem::size_of::<AdmitTpl>());
-        let bytes = own as usize + held;
-        let mut w = Arc::new(Wide { _charge: Charge::NONE, shape, deps, body, db, bytes }); // alloc: Program
+        let recipes = body.as_ref().map_or(0, |b| b.recipes.0.len() * core::mem::size_of::<AdmitTpl>());
+        let mut w = Arc::new(Wide { _charge: Charge::NONE, shape, deps, body, db, own: own as usize + recipes }); // alloc: Program
         // the blocks the allocator just counted on this thread move to the program caches
         if let Some(m) = Arc::get_mut(&mut w) {
             m._charge = Charge::open(PROGRAM_CACHES, release_of(PROGRAM_CACHES), memledger::Kind::Region, Door::Heap, own);
         }
         w
+    }
+
+    fn bytes(&self) -> usize {
+        self.own + self.body.as_ref().map_or(0, |b| super::filed_weight(&b.program))
     }
 
     /// Nothing it was made from can be served again in its database (`Deps::superseded_in`), whatever any thread's view.
@@ -120,7 +132,7 @@ impl Wide {
 
 impl Tier {
     fn new(entries: usize, bytes: usize) -> Tier {
-        Tier(SharedCache::new(entries, bytes))
+        Tier(SharedCache::new_weighed(entries, bytes, |v| v.iter().map(|w| w.bytes()).sum()))
     }
 
     /// Files `w` under front key `main`, ahead of the key's variants that are not `dead`, `FRONT_VARIANTS` in all. A
@@ -135,7 +147,7 @@ impl Tier {
         let mut list: Vec<Arc<Wide>> = Vec::with_capacity(FRONT_VARIANTS); // alloc: Cold
         list.push(w);
         list.extend(old.iter().filter(|o| !dead(o)).take(FRONT_VARIANTS - 1).cloned());
-        let bytes = list.iter().map(|w| w.bytes).sum();
+        let bytes = list.iter().map(|w| w.bytes()).sum();
         self.0.insert_over(main, Arc::from(list), bytes, |_| false).1
     }
 
@@ -160,7 +172,7 @@ impl Tier {
         if keep.is_empty() {
             drop(self.0.remove(main));
         } else {
-            let bytes = keep.iter().map(|w| w.bytes).sum();
+            let bytes = keep.iter().map(|w| w.bytes()).sum();
             self.0.insert_over(main, Arc::from(keep), bytes, |_| false);
         }
     }
@@ -641,7 +653,7 @@ pub(super) mod tests {
         }
         let s = t.0.stats();
         assert!(s.entries <= 2 * SHARDS && s.evictions > 0, "at most two keys a shard: {s:?}");
-        let one = wide(1, 0, none.clone()).bytes;
+        let one = wide(1, 0, none.clone()).bytes();
         let t = Tier::new(1 << 20, 3 * one * SHARDS);
         for main in 0..64 * SHARDS as u128 {
             t.file(main, wide(main, 0, none.clone()), Wide::dead);

@@ -228,6 +228,15 @@ pub const PREWARM_IMAGE_CHUNK: usize = 1 << 20;
 /// evicted module lives on in every caller that holds it).
 pub const CODE_CACHE_RAM_DIV: u64 = 512;
 
+/// The share of the memory limit each process-wide program tier files programs in (exec admit's `SHARED`, `front_tier`):
+/// `program_tier_bytes`. CHOSEN: 256 MiB, the bound both had, at 2 GiB; 1500 statements of 300 KB fit at 4 GiB. The two
+/// tiers hold mostly the same programs, so both together stay between one share and two.
+pub const PROGRAM_TIER_RAM_DIV: u64 = 8;
+
+pub const fn program_tier_bytes(ram: u64) -> u64 {
+    ram / PROGRAM_TIER_RAM_DIV
+}
+
 /// The code cache's budget on a machine of `ram` bytes: its `CODE_CACHE_RAM_DIV` share, never under the reference box's
 /// (`reference_ram`): a smaller machine keeps the reference's budget, so no machine compiles again what the reference keeps.
 pub const fn code_cache_bytes(ram: u64, reference_ram: u64) -> u64 {

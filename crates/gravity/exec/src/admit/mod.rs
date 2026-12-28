@@ -2205,7 +2205,7 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
     if let Some(sk) = shared.filter(|_| shareable(&h) && gravity_hosts::ops::scan::pgrc::residency::shared_tier(true) && h.1.deps.committed_stamp().is_some() && h.1.deps.current()) {
         t.tier = if t.salted { "published:list" } else { "published" };
         sweep_superseded();
-        let bytes = h.0.cache_bytes() + h.0.arena_used() + h.0.hosted.as_deref().map_or(0, gravity_lowerv4::hir::template_bytes);
+        let bytes = filed_weight(&h.0);
         // KEY-PREDICTED-ROWS road (b): a guarded program is published under its variant key (`shared_find`), and under `sk`
         // while that holds none (the guards a later admission decides again; the first filed stays)
         let at = gravity_lower::inputs::key::variant(sk, &h.1.guards, None);
@@ -2274,7 +2274,19 @@ fn file_at(b: &mut Backend, key: ContentKey, h: &Filed) {
     level_file(key, h);
 }
 
+/// REACH: once the reclaimer found memory short, what this level and thread filed goes before the next filing.
+fn shed_when_short(b: &mut Backend) {
+    let short = mcx::memory_short_epoch();
+    if core::mem::replace(&mut b.short, short) != short {
+        b.cache.reset();
+        b.graph_words.clear();
+        b.graph_registry.clear();
+        level_forget();
+    }
+}
+
 fn file_here(b: &mut Backend, key: ContentKey, h: &Filed) {
+    shed_when_short(b);
     adopt_hosted(h);
     b.cache.install(key, h.0.clone());
     if b.graph_words.len() >= MEMO_ENTRIES {
@@ -2324,7 +2336,12 @@ fn adopt_hosted(h: &Filed) {
 struct LevelTier {
     flush: u64,
     filed: std::collections::HashMap<ContentKey, (Arc<Program>, Arc<GraphTpl>, Arc<RecipeSet>)>,
+    /// The programs' `filed_weight` at their filing, at most `LEVEL_BYTES`.
+    bytes: usize,
 }
+
+/// As a level's own program cache (`Backend::sized_as`).
+const LEVEL_BYTES: usize = 64 << 20;
 
 thread_local! {
     // ManuallyDrop: never dropped by the thread's TLS destructor, after the contexts its recipes reach (`level_drop`)
@@ -2346,10 +2363,10 @@ fn level_tier<R>(f: impl FnOnce(&mut LevelTier) -> R) -> R {
     LEVEL_TIER.with(|t| {
         let mut t = t.borrow_mut();
         let flush = crate::admit::reentry::flush_gen();
-        let tier = t.get_or_insert_with(|| LevelTier { flush, filed: std::collections::HashMap::new() });
+        let tier = t.get_or_insert_with(|| LevelTier { flush, filed: std::collections::HashMap::new(), bytes: 0 });
         if tier.flush != flush {
             tier.filed.clear();
-            tier.flush = flush;
+            (tier.flush, tier.bytes) = (flush, 0);
         }
         f(tier)
     })
@@ -2360,9 +2377,12 @@ fn level_file(key: ContentKey, h: &Filed) {
         return;
     }
     level_tier(|t| {
-        if t.filed.len() >= MEMO_ENTRIES {
+        let bytes = filed_weight(&h.0);
+        if t.filed.len() >= MEMO_ENTRIES || t.bytes + bytes > LEVEL_BYTES {
             t.filed.clear();
+            t.bytes = 0;
         }
+        t.bytes += bytes;
         t.filed.insert(key, (h.0.clone(), h.1.clone(), h.2.clone())); // alloc: Program
     });
 }
@@ -2403,6 +2423,7 @@ pub(crate) fn level_forget() {
         if let Ok(mut t) = t.try_borrow_mut() {
             if let Some(t) = t.as_mut() {
                 t.filed.clear();
+                t.bytes = 0;
             }
         }
     });
@@ -2418,7 +2439,7 @@ pub(crate) fn level_drop() {
 }
 
 /// The process-wide program tier (PROGCACHE, V4R-35): programs, templates and recipes by a catalog-stamped
-/// graph key, shared read-only by every backend behind its own cache. `SHARED_ENTRIES` / `SHARED_BYTES` bound it (LRU).
+/// graph key, shared read-only by every backend behind its own cache. `SHARED_ENTRIES` / `tier_bytes` bound it (LRU).
 /// The recipes are not in it: a `SiteRecipe` holds this backend's scan keys and function-manager frames (`fn_extra`).
 pub type SharedProgram = (Arc<Program>, SharedTpl);
 
@@ -2444,14 +2465,35 @@ const _TPL_PARTS: () = {
     ok::<gravity_deps::Deps>();
     ok::<pgsync::Mutex<mcx::SendRoot>>();
 };
-/// The process-wide program tier's bounds (entries and code + arena bytes), split over its shards; past either, the least
+/// The process-wide program tier's bounds (entries and `filed_weight`), split over its shards; past either, the least
 /// recently used entry is evicted and a later admission compiles again. Capacity bounds, not thresholds.
 pub const SHARED_ENTRIES: usize = 4096;
-pub const SHARED_BYTES: usize = 256 << 20;
+pub(crate) fn tier_bytes() -> usize {
+    gravity_program::cost::runtime::program_tier_bytes(gravity_driver::machine::profile().ram_bytes) as usize
+}
 static SHARED: pgsync::OnceLock<gravity_program::cache::SharedCache<SharedProgram>> = pgsync::OnceLock::new();
 
 pub fn shared_cache() -> &'static gravity_program::cache::SharedCache<SharedProgram> {
-    SHARED.get_or_init(|| gravity_program::cache::SharedCache::new(SHARED_ENTRIES, SHARED_BYTES))
+    SHARED.get_or_init(|| gravity_program::cache::SharedCache::new_weighed(SHARED_ENTRIES, tier_bytes(), |v| filed_weight(&v.0)))
+}
+
+/// A filed program's bytes: its code, or the IR it interprets until that is compiled, its arena, its host state's template.
+fn filed_weight(p: &Program) -> usize {
+    p.cache_bytes() + p.arena_used() + p.hosted.as_deref().map_or(0, gravity_lowerv4::hir::template_bytes)
+}
+
+/// The programs the two tiers file, in bytes (one both hold counts once: the larger tier's sum).
+pub(crate) fn programs_filed() -> usize {
+    SHARED.get().map_or(0, |s| s.filed_bytes()).max(front_tier::filed_bytes())
+}
+
+/// The memory ladder's and the watchdog's trim of the program tiers, `want` bytes off each, as they hold mostly the same
+/// programs. A program a session holds stays until that session files or ends (`shed_when_short`).
+pub(crate) fn trim_programs(want: usize) {
+    front_tier::trim(want);
+    if let Some(s) = SHARED.get() {
+        s.trim(want);
+    }
 }
 
 /// D4579: DROP DATABASE (l2cache's forget-database hook, `init_seams`): the tier lets go every program lowered in `db`.

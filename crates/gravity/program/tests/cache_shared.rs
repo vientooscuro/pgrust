@@ -204,3 +204,24 @@ fn a_filed_program_is_on_the_program_caches_account_until_its_last_drop() {
     drop(a);
     assert_eq!(on(), p0, "the last drop takes it back");
 }
+
+/// A tier-0 program weighs its IR at its filing and its smaller code later: a full shard weighs its values again before it
+/// evicts, and evicts by what they weigh now. A trim takes the least recently used out, what a holder keeps alive too.
+#[test]
+fn a_weighed_tier_evicts_by_the_bytes_of_now_and_trims() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let ks: Vec<u128> = same_shard_keys(4);
+    let c: SharedCache<Arc<AtomicUsize>> = SharedCache::new_weighed(SHARDS * 8, SHARDS * 1000, |v| v.load(Relaxed));
+    let put = |i: usize, n: usize| c.insert(ks[i], Arc::new(AtomicUsize::new(n)), n);
+    let (a, b) = (put(0, 500), put(1, 500));
+    a.store(100, Relaxed);
+    put(2, 400);
+    assert_eq!((c.stats().entries, c.stats().evictions), (3, 0), "100 + 500 + 400: all fit");
+    put(3, 400);
+    assert_eq!(c.stats().entries, 2, "the two oldest went");
+    assert!(!c.contains(ks[0]) && !c.contains(ks[1]) && b.load(Relaxed) == 500);
+    assert_eq!(c.filed_bytes(), 800);
+    assert_eq!(c.trim(1), 400);
+    assert!(!c.contains(ks[2]) && c.contains(ks[3]), "the least recently used first");
+    assert_eq!((c.trim(usize::MAX), c.stats().entries, c.trim(1)), (400, 0, 0));
+}
