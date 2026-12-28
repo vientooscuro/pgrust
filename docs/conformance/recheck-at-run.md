@@ -29,22 +29,43 @@ first, as PostgreSQL's does: there is no recheck.
 Not served so: a lock of a partitioned or inheritance parent, of several relations, inside a nested loop's inner or a SubPlan;
 a lock in a CTE the statement reads in part (PostgreSQL locks the rows its reader pulls).
 
-## The order of two writes
+## The order of a statement's writes
 
-A row two writes of one statement both reach is written by the first; the other finds it changed by its own command and
-leaves it (`TM_SelfModified`; `MERGE` and `ON CONFLICT` raise). PostgreSQL's order is its plan's: the statement's own write
-pulls the CTEs it reads, and those nothing reads run after it, the later one first. Two writes that may touch one row (one
-relation, a leaf one of them may route a row to), or one of which fires a trigger as its rows go or as it starts, on any
-relation or leaf it writes (its function may read or write any table), are served only where the order here is proven
-that (lowerv4 `ops/modifytable/write_order.rs` `data`), else refused.
+PostgreSQL runs the main plan first, which pulls a CTE only when and as far as it reads it. Then ExecPostprocessPlan runs
+every ModifyTable not at its end, the later CTE first. BEFORE STATEMENT triggers fire at a ModifyTable's first call, AFTER
+STATEMENT ones queue at its end, AFTER ROW events as its rows go.
 
-NOT a surface: the order of writes that share no relation, unless a sequence or another `VOLATILE` function they both call
-shows it, or both raise: the statement fails either way, by the error of the write that runs first here. CTEs nothing reads run in PostgreSQL's order there too where they can (post.rs `tails`).
+A statement something in which may see that order runs in it (lowerv4 `ops/modifytable/pg_order.rs`), or is refused:
+
+- It may see it: a call of user code or of a builtin that runs a query, reads or sets a sequence's state, in any expression
+  (`SET`, `VALUES`, `WHERE`, `RETURNING`, a default, a policy, a view's check, a `MERGE` action) or in a `CHECK` of a table
+  or leaf written; one sequence two parts of the statement take numbers of,
+  or `pg_notify` or an advisory lock in two parts; and, with two writes or more, a `BEFORE`,
+  `INSTEAD OF` or statement trigger, or a transition table. A single writing CTE under a `SELECT` of builtins alone is not
+  seen: such a `SELECT` reads the statement's snapshot.
+- It runs in it: the statement's own plan, then each CTE nothing reads, each bound at its turn (post.rs `groups`); such CTEs
+  one after the other under a `SELECT` that sees nothing (`tails`); or every writing CTE pulled by its readers a row at a
+  time, bound at its first pull and drained at the end (`pulled`, `in_step`); or in any form where one write's every row needs a
+  row of the other and only row triggers and `CHECK`s see the order (`after`).
+- Refused: a CTE read in part beside one nothing reads, two CTEs writing one relation, an InitPlan, a
+  SubPlan or a union between a CTE and code that may see it; code at or below a join with it (above one it is served, beside
+  one writing CTE and no statement trigger); a join that may end before the CTE beside statement triggers; a `MERGE` pulled.
+- Known deviation: PL/pgSQL's `SELECT .. INTO` of a statement with a writing CTE runs the main plan past its first row, where
+  PostgreSQL stops, so a function in it runs for rows PostgreSQL never makes. The value stored is the same.
+
+Where nothing sees the order, a row two writes both reach still shows it: the first writes it, the other finds it changed by
+its own command and leaves it (`TM_SelfModified`; `MERGE` and `ON CONFLICT` raise). Two writes of one relation, or one of
+which may route a row to a leaf of the other, are served only where the order here is proven PostgreSQL's
+(`write_order.rs` `data`), else refused.
+
+NOT a surface: the order of writes that share nothing and that nothing sees. Where two of them raise, the statement fails by
+the error of the one that runs first here. How often a `VOLATILE` function in a `WHERE` runs, and the row order within one
+write, are the plan's in PostgreSQL too. An index expression's or a generated column's function is taken at its word
+(`IMMUTABLE`).
 
 ## The order of two writes' triggers
 
-PostgreSQL queues the row events of a statement as its rows go and fires a ModifyTable's statement triggers at its own start
-and end. Two writes of one statement that both fire triggers are served where the order here is proven the same (lowerv4
+Two writes of one statement that both queue AFTER ROW events (a foreign key's among them), and nothing more, are served where the order here is proven the same (lowerv4
 `ops/modifytable/write_order.rs`, `post.rs`): one reads the other's `RETURNING` rows, which are at most one or read to the end
 first; or nothing reads either, and the later CTE runs first. Where PostgreSQL may never pull the CTE (a hash or a sorted merge inner beside an empty
 outer) the plan is refused, and another plan of the statement may serve it in the order PostgreSQL gives that plan. Any other pair is refused (D2605), two writes of one table

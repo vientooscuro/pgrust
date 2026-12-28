@@ -2,22 +2,19 @@ Parsed test spec with 1 sessions
 
 starting permutation: initplan rows
 step initplan: WITH a AS (UPDATE wo SET v = 100 WHERE id = 1) UPDATE wo SET v = v + (SELECT max(x) FROM ws) WHERE id = 1;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking write that reads another pipeline's product (D652) (node 1))
 step rows: SELECT * FROM wo;
 id|v
 --+-
- 1|1
+ 1|6
 (1 row)
 
 
 starting permutation: delinit rows
 step delinit: WITH a AS (UPDATE wo SET v = 100 WHERE id = 1) DELETE FROM wo WHERE id = 1 AND v < (SELECT max(x) FROM ws);
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking write that reads another pipeline's product (D652) (node 1))
 step rows: SELECT * FROM wo;
 id|v
 --+-
- 1|1
-(1 row)
+(0 rows)
 
 
 starting permutation: second rows
@@ -46,11 +43,10 @@ id|   v
 
 starting permutation: merge rows
 step merge: WITH a AS (UPDATE wo SET v = 100 WHERE id = 1) MERGE INTO wo USING ws ON wo.id = 1 WHEN MATCHED THEN UPDATE SET v = wo.v + (SELECT max(x) FROM ws);
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking write that reads another pipeline's product (D652) (node 2))
 step rows: SELECT * FROM wo;
 id|v
 --+-
- 1|1
+ 1|6
 (1 row)
 
 

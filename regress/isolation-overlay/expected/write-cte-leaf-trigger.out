@@ -19,20 +19,19 @@ id|v
 
 starting permutation: insinit rows
 step insinit: WITH d AS (DELETE FROM lo WHERE id = 1) INSERT INTO lt SELECT 12 + max(id) * 0, 0 FROM lo;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: two writes of one statement into relations they may share, in an order not proven PostgreSQL's (node 4))
 step rows: SELECT * FROM lt ORDER BY id; SELECT * FROM lo ORDER BY id;
 id|v
 --+-
  1|0
 11|0
-(2 rows)
+12|3
+(3 rows)
 
 id|v
 --+-
- 1|1
  2|2
  3|3
-(3 rows)
+(2 rows)
 
 
 starting permutation: inscte rows

@@ -1,0 +1,290 @@
+Parsed test spec with 1 sessions
+
+starting permutation: stmt1 rows
+step stmt1: WITH c AS (DELETE FROM na WHERE id = 1 RETURNING id) INSERT INTO nt VALUES (1, 10);
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id| v
+--+--
+ 1|20
+(1 row)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+    0|  0
+(1 row)
+
+id|qty
+--+---
+ 1|  5
+ 2|  7
+(2 rows)
+
+
+starting permutation: stmt2 rows
+step stmt2: WITH o AS (INSERT INTO no VALUES (1) RETURNING id), i AS (INSERT INTO ni SELECT id FROM o) SELECT id FROM o;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 2))
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id|v
+--+-
+(0 rows)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+    0|  0
+(1 row)
+
+id|qty
+--+---
+ 1|  5
+ 2|  7
+(2 rows)
+
+
+starting permutation: row stmt3 rows
+step row: INSERT INTO nt VALUES (1, 10);
+step stmt3: WITH c AS (DELETE FROM na WHERE id = 1 RETURNING id), d AS (UPDATE nt SET v = v + 1 RETURNING id) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id| v
+--+--
+ 1|22
+(1 row)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+    0|  0
+(1 row)
+
+id|qty
+--+---
+ 1|  5
+ 2|  7
+(2 rows)
+
+
+starting permutation: fnset rows
+step fnset: WITH c AS (UPDATE ns SET qty = 0) UPDATE nr SET total = n_total(), lim = (SELECT max(x) FROM nc);
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id|v
+--+-
+(0 rows)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+   12|  3
+(1 row)
+
+id|qty
+--+---
+ 1|  0
+ 2|  0
+(2 rows)
+
+
+starting permutation: fnins rows
+step fnins: WITH c AS (UPDATE ns SET qty = 0) INSERT INTO nr SELECT n_total(), (SELECT max(x) FROM nc);
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id|v
+--+-
+(0 rows)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+    0|  0
+   12|  3
+(2 rows)
+
+id|qty
+--+---
+ 1|  0
+ 2|  0
+(2 rows)
+
+
+starting permutation: fnone rows
+step fnone: WITH c AS (UPDATE ns SET qty = 0) INSERT INTO nr SELECT n_total(), 1;
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id|v
+--+-
+(0 rows)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+    0|  0
+   12|  1
+(2 rows)
+
+id|qty
+--+---
+ 1|  0
+ 2|  0
+(2 rows)
+
+
+starting permutation: fntwo rows
+step fntwo: WITH c AS (UPDATE ns SET qty = 1), d AS (INSERT INTO nr VALUES (n_total(), 2)) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id|v
+--+-
+(0 rows)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+    0|  0
+   12|  2
+(2 rows)
+
+id|qty
+--+---
+ 1|  1
+ 2|  1
+(2 rows)
+
+
+starting permutation: fnsel rows
+step fnsel: WITH c AS (UPDATE ns SET qty = 1) SELECT n_total();
+n_total
+-------
+     12
+(1 row)
+
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id|v
+--+-
+(0 rows)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+    0|  0
+(1 row)
+
+id|qty
+--+---
+ 1|  1
+ 2|  1
+(2 rows)
+
+
+starting permutation: fnread rows
+step fnread: WITH c AS (UPDATE ns SET qty = 1 RETURNING id) SELECT id, n_total() FROM c;
+id|n_total
+--+-------
+ 1|      8
+ 2|      2
+(2 rows)
+
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id|v
+--+-
+(0 rows)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+    0|  0
+(1 row)
+
+id|qty
+--+---
+ 1|  1
+ 2|  1
+(2 rows)
+
+
+starting permutation: fncheck rows
+step fncheck: ALTER TABLE nr ADD CHECK (total + n_total() < 13); WITH c AS (UPDATE ns SET qty = 100) INSERT INTO nr VALUES (0, 9);
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id|v
+--+-
+(0 rows)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+    0|  0
+    0|  9
+(2 rows)
+
+id|qty
+--+---
+ 1|100
+ 2|100
+(2 rows)
+
+
+starting permutation: seq rows
+step seq: WITH c AS (INSERT INTO nr VALUES (nextval('nq'), 7)), d AS (INSERT INTO nr VALUES (nextval('nq'), 8)) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step rows: SELECT * FROM nt; SELECT * FROM no; SELECT * FROM nr ORDER BY 2, 1; SELECT * FROM ns;
+id|v
+--+-
+(0 rows)
+
+id|n
+--+-
+(0 rows)
+
+total|lim
+-----+---
+    0|  0
+    2|  7
+    1|  8
+(3 rows)
+
+id|qty
+--+---
+ 1|  5
+ 2|  7
+(2 rows)
+

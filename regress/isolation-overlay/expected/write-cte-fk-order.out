@@ -146,3 +146,24 @@ count|count
     1|    0
 (1 row)
 
+
+starting permutation: init rows
+step init: WITH o AS (INSERT INTO fo SELECT 6, 6 + count(*) FROM fc), p AS (DELETE FROM fl WHERE oid < (SELECT count(*) FROM fc)) INSERT INTO fi VALUES (10, 8);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a writing CTE nothing reads beside the statement's own write, its BEFORE ROW or statement triggers beside the own target's BEFORE ROW triggers, or its AFTER ROW triggers beside the own target's AFTER ROW or statement triggers (PG runs the CTE's ModifyTable after the statement's own, from ExecPostprocessPlan; the served writers bind first: D2750) (node 4))
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: fill initdel rows
+step fill: INSERT INTO fi VALUES (10, 1);
+step initdel: WITH o AS (UPDATE fo SET cust = 7 WHERE id > (SELECT count(*) FROM fc)) UPDATE fi SET cust = 8;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a rechecking UPDATE / DELETE in a data-modifying CTE whose ops below the write read an InitPlan (EvalPlanQual forces a pending one and its first recheck runs it again: D655 Row C) (node 5))
+step rows: SELECT (SELECT count(*) FROM fo), (SELECT count(*) FROM fi);
+count|count
+-----+-----
+    1|    1
+(1 row)
+
