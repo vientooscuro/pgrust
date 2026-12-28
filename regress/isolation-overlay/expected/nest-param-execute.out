@@ -1,0 +1,18 @@
+Parsed test spec with 1 sessions
+
+starting permutation: user run revoke run new reset
+step user: SET ROLE npe_r;
+step run: SELECT o.id, i.v FROM npe_o o JOIN npe_i i ON i.k = npe_f((SELECT max(z.v) FROM npe_s z WHERE z.id = o.id)) ORDER BY 1, 2 LIMIT 3;
+id|  v
+--+---
+ 1|  4
+ 1| 54
+ 1|104
+(3 rows)
+
+step revoke: RESET ROLE; REVOKE EXECUTE ON FUNCTION npe_f(int) FROM public; SET ROLE npe_r;
+step run: SELECT o.id, i.v FROM npe_o o JOIN npe_i i ON i.k = npe_f((SELECT max(z.v) FROM npe_s z WHERE z.id = o.id)) ORDER BY 1, 2 LIMIT 3;
+ERROR:  permission denied for function npe_f
+step new: SELECT o.id, i.v, 1 FROM npe_o o JOIN npe_i i ON i.k = npe_f((SELECT max(z.v) FROM npe_s z WHERE z.id = o.id)) ORDER BY 1, 2 LIMIT 3;
+ERROR:  permission denied for function npe_f
+step reset: RESET ROLE;
