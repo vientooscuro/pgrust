@@ -23,6 +23,7 @@ step err	{ WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r JOIN r
 step stop	{ WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r JOIN ra_one ON true WHERE 10 / (200 - n) IS NOT NULL) SELECT n FROM r WHERE n % 50 = 0 LIMIT 3; }
 step past	{ WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r JOIN ra_one ON true WHERE 10 / (200 - n) IS NOT NULL) SELECT max(n) FROM (SELECT n FROM r LIMIT 200) x; }
 step over	{ WITH RECURSIVE r(n) AS (SELECT 2147483000 UNION ALL SELECT n + 1 FROM r JOIN ra_one ON true) SELECT count(*) FROM r; }
+step endless	{ WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT (n + 1) % 1000 FROM r JOIN ra_one ON true) SELECT sum(n) FROM (SELECT n FROM r LIMIT 5000) x; }
 
 permutation tree dist two
 permutation err stop past over endless
