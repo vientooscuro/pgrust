@@ -195,7 +195,7 @@ pub fn standard_ExplainOneQuery<'mcx>(
     let plan: &'mcx PlannedStmt<'mcx> = mcx::alloc_leak_in(mcx, plan)?;
     // a statement Gravity refuses under this plan runs under another one (pquery `run_replanned`): that is the plan to show
     let instead = match &again {
-        Some(query) if settings == guc::store::plan_settings_generation() => pquery::plan_run_instead(plan, CachedPlanHandle::NULL, Some(query), query_string, params, query_env, !es.several)?,
+        Some(query) if settings == guc::store::plan_settings_generation() => pquery::plan_run_instead(plan, CachedPlanHandle::NULL, Some(query), query_string, params, query_env, !es.several, into.is_some())?,
         _ => None,
     };
     let planduration = planstart.elapsed();

@@ -9,6 +9,7 @@ name = "spi"
 path = "src/lib.rs"
 
 [dependencies]
+gravity_entry_seams = { path = "../../tcop/gravity_entry_seams" }
 queryenvironment = { path = "../../utils/misc/queryenvironment" }
 tuplestore = { path = "../../utils/sort/tuplestore" }
 types_trigger_call = { path = "../../../_support/types/types_trigger_call" }

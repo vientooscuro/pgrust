@@ -64,8 +64,9 @@ pub fn init_seams() {
     es::short_rows_ready::set(short_rows_ready);
     es::short_rows::set(short_rows);
     gravity_entry_seams::start_bound::set(start_bound);
-    gravity_entry_seams::admit_nested::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, true));
-    gravity_entry_seams::admit_whole::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, false));
+    gravity_entry_seams::admit_nested::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, gravity_entry_seams::Reader::Nested));
+    gravity_entry_seams::admit_whole::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, gravity_entry_seams::Reader::Whole));
+    gravity_entry_seams::admit_filling::set(|cplan, pstmt, params| admit_alone(cplan, pstmt, params, gravity_entry_seams::Reader::Filling));
     gravity_entry_seams::cursor_replanned::set(cursor_replanned);
     es::executor_run::set(executor_run);
     es::executor_finish::set(executor_finish);
@@ -1206,9 +1207,10 @@ fn start_bound(h: QueryDescHandle, eflags: i32) -> PgResult<gravity_entry_seams:
 /// The statement replay's admission of a SQL-language body's statement (`gravity_entry_seams::admit_nested`): what
 /// `start_ours` admits for a plain nested start (the nested mark, a level, the plan key's recording rule), dropped
 /// once admitted. No snapshot, serve or grant is taken and nothing is evaluated; the process-wide tiers keep the program.
-/// `nested` false: the client's own statement's (`admit_whole`), without the nested mark, so its reader counts no rows.
-fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamListHandle, nested: bool) -> PgResult<gravity_entry_seams::BindOutcome> {
-    use gravity_entry_seams::BindOutcome;
+/// `Reader::Whole`: the client's own statement's (`admit_whole`), without the nested mark, so its reader counts no rows;
+/// `Reader::Filling`: a utility's query's, filed nowhere.
+fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamListHandle, reader: gravity_entry_seams::Reader) -> PgResult<gravity_entry_seams::BindOutcome> {
+    use gravity_entry_seams::{BindOutcome, Reader};
     if crate::runner::executor_hooks_active() || crate::runner::in_plan_order() {
         return Ok(BindOutcome::Bound(false));
     }
@@ -1223,12 +1225,13 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
     if cursor && plancache::plain_read(pstmt) && !replans(pstmt) {
         return Ok(BindOutcome::Bound(false));
     }
-    let _nested = nested.then(|| Nesting::enter(true));
+    let _nested = (reader == Reader::Nested).then(|| Nesting::enter(true));
     let admit = || crate::admit::reentry::enter(Some(crate::admit::reentry::built), None, false, |b, _| {
         let stack0 = stack_depth_core::exceeded_count();
-        let admitted = match keyed::key_of(cplan, pstmt).is_some() && ahead_start(pstmt).is_none() {
+        let filling = reader == Reader::Filling;
+        let admitted = match keyed::key_of(cplan, pstmt).is_some() && ahead_start(pstmt).is_none() && !filling {
             true => crate::runner::admit_unkeyed(b, pstmt, params, false, false),
-            false => crate::admit::unfiled(|| crate::runner::admit_unkeyed(b, pstmt, params, false, false)),
+            false => crate::admit::unfiled(|| crate::runner::admit_unkeyed(b, pstmt, params, filling, false)),
         };
         stack_met(stack0, admitted.as_ref().is_ok_and(|a| a.is_some()))?;
         // no program the cursor's own start would refuse (`portal_refusal`)

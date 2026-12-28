@@ -20435,6 +20435,7 @@ dependencies = [
  "fd",
  "fmgr_core",
  "freespace_seams",
+ "gravity_entry_seams",
  "guc",
  "guc_tables",
  "heapam_visibility",

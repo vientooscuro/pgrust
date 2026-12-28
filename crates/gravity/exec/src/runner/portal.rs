@@ -351,7 +351,7 @@ pub(crate) fn alternative_for(error: &types_error::PgError) -> Option<gravity_en
     if why.starts_with("decompose: gravity_decompose: MergeJoin ") {
         return Some(Avoid(&["enable_mergejoin"]));
     }
-    let shape = why.strip_prefix("lower: lowerv4: Shape: ")?;
+    let Some(shape) = why.strip_prefix("lower: lowerv4: Shape: ") else { return Some(BindParameters) };
     let diagnostic = |code| shape.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == code);
     if diagnostic("D1904") || diagnostic("D2129") || diagnostic("D1036") {
         Some(Avoid(&["enable_hashjoin"]))

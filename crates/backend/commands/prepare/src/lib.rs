@@ -538,7 +538,7 @@ pub fn ExplainExecuteQuery<'mcx>(
     };
     // a write Gravity refuses under this plan runs under another one (pquery `run_replanned`)
     let list = plancache::CachedPlanStmtList(cplan);
-    let instead = list.iter().try_fold(None, |_, stmt| pquery::plan_run_instead(stmt, cplan, None, query_string, param_li, query_env, list.len() == 1));
+    let instead = list.iter().try_fold(None, |_, stmt| pquery::plan_run_instead(stmt, cplan, None, query_string, param_li, query_env, list.len() == 1, false));
     let instead = match instead {
         Ok(instead) => instead,
         Err(e) => {

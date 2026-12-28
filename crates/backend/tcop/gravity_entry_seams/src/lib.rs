@@ -43,10 +43,35 @@ seam_core::seam!(
     pub fn admit_whole<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<BindOutcome>
 );
 
-/// Whether Gravity admits `pstmt` as it stands, a statement of a function's (`nested`) or the client's own. A refusal is the
-/// answer no, with or without a plan to try instead.
-pub fn admits<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle, nested: bool) -> PgResult<bool> {
-    let answer = if nested { admit_nested::call(cplan, pstmt, params) } else { admit_whole::call(cplan, pstmt, params) };
+seam_core::seam!(
+    /// `admit_whole` of a utility's query, whose rows are nobody's before the last (CREATE TABLE AS, COPY).
+    pub fn admit_filling<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle) -> PgResult<BindOutcome>
+);
+
+/// Who reads a statement's rows: what Gravity admits depends on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// A function's statement, whose reader may count them (`admit_nested`).
+    Nested,
+    /// The client, every row (`admit_whole`).
+    Whole,
+    /// A utility (`admit_filling`).
+    Filling,
+}
+
+/// `pstmt`'s admission for `reader`.
+pub fn admit_for<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle, reader: Reader) -> PgResult<BindOutcome> {
+    match reader {
+        Reader::Nested => admit_nested::call(cplan, pstmt, params),
+        Reader::Whole => admit_whole::call(cplan, pstmt, params),
+        Reader::Filling => admit_filling::call(cplan, pstmt, params),
+    }
+}
+
+/// Whether Gravity admits `pstmt` as it stands for `reader`. A refusal is the answer no, with or without a plan to try
+/// instead.
+pub fn admits<'s>(cplan: CachedPlanHandle, pstmt: &'s PlannedStmt<'s>, params: ParamListHandle, reader: Reader) -> PgResult<bool> {
+    let answer = admit_for(cplan, pstmt, params, reader);
     match answer {
         Ok(BindOutcome::Bound(admitted)) => Ok(admitted),
         Ok(BindOutcome::Alternative { .. }) => Ok(false),
