@@ -50,3 +50,10 @@ fn an_or_of_191_text_comparisons_lowers() {
 fn a_text_sort_key_of_a_wide_row_lowers() {
     lowered("wide-text-sort.plan");
 }
+
+/// A write over two outer-first joins whose fed builds may both raise: the first is held, the second waits for its probe.
+#[test]
+fn a_raising_build_past_an_earlier_held_one_lowers() {
+    let l = lowered("insert-two-raising-builds.plan");
+    assert!(l.descs.pipelines.iter().any(|p| p.lazy_for >= 0), "the later build is lazy");
+}

@@ -515,6 +515,7 @@ fn lazy_group_with<'g>(px: &crate::frame::px::Px<'g, '_>, b: usize, q: usize, re
                     raised.push_in(x);
                     true
                 }
+                || jb.is_some_and(|jb| held_fed_before(gx, x, q, jb)) && (fires::fire("lazy.between.fed"), true).1
         });
     // `raise_only`'s pipelines run ahead of PostgreSQL's order unchecked: emit tags them once the group is declared
     if ok {
@@ -609,6 +610,21 @@ fn held_before(gx: &Gx<'_, '_>, x: usize, q: usize, jb: usize) -> bool {
     let keyed = own_side_by(gx, x, &|n| side_calls(gx, n), None, usize::MAX);
     unfed && keyed == Side::Raises && gx.pipelines()[q].ops[..jb].iter().enumerate().any(|(jx, o)| {
         matches!(o, Op::Join(JoinDesc::Probe { slot, .. }) if gx.life_of(q, *slot).is_some_and(|l| l.0 as usize == x)) && defers(gx, x, q, jx)
+    })
+}
+
+/// `held_before` for a fed build: pipeline `x` is the build of an earlier probe `jx` of `q`, or one of the pipelines that
+/// feed it alone, whose errors op 14 holds with the build's own for `jx`'s first row (`defers` over `held_feeders`). Every
+/// row reaching `jb` passed `jx`, so PostgreSQL's lower join built, or raised, before its parent's Hash runs.
+fn held_fed_before(gx: &Gx<'_, '_>, x: usize, q: usize, jb: usize) -> bool {
+    let ps = gx.pipelines();
+    ps[q].ops[..jb].iter().enumerate().any(|(jx, o)| {
+        let Op::Join(JoinDesc::Probe { slot, .. }) = o else { return false };
+        let Some(b) = gx.life_of(q, *slot).map(|l| l.0 as usize).filter(|&b| b < ps.len()) else { return false };
+        let src = if let Source::Breaker { slot } = ps[b].source { Some(slot) } else { None };
+        let feeds = || x == b || feed(gx, b, ps[b].desc.consumes.iter().copied().chain(src)).contains(&x);
+        let alone = || (0..ps.len()).all(|c| c == q || !ps[c].desc.consumes.iter().any(|&s| gx.life_of(c, s).is_some_and(|l| l.0 as usize == b)));
+        feeds() && alone() && defers(gx, b, q, jx) && crate::ops::hashjoin::strategies::rtfilter::held_feeders(gx, b)
     })
 }
 
