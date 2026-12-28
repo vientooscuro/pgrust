@@ -63,3 +63,9 @@ fn a_raising_build_past_an_earlier_held_one_lowers() {
 fn a_window_ordered_by_an_expression_equal_to_a_constant_lowers() {
     lowered("window-pinned-expression.plan");
 }
+
+/// `clock_timestamp()` before a set-returning function whose open may raise: PostgreSQL's call of it shows nowhere.
+#[test]
+fn a_clock_read_before_a_raising_set_lowers() {
+    lowered("clock-before-raising-set.plan");
+}

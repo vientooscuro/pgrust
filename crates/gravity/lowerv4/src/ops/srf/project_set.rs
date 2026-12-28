@@ -164,7 +164,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     for te in d.tlist.iter().filter_map(|n| n.as_target_entry()) {
         match d.functions.iter().position(|f| f.resno == te.resno) {
             Some(i) => ents.push_in(Ent::Set(i)),
-            None if plain(te.expr) => {}
+            None if plain(te.expr) || !ahead.contains(&te.resno) && reads_clock(te.expr) => {}
             None => {
                 let ex = xm.compile_at(px, (k, j), te.expr, None, node);
                 // D2021: a lazy SubPlan that acts (subplan/per_row.rs `order`) is read here like a VOLATILE call
@@ -211,6 +211,18 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
         }
     }
     mcx::pg_box_dyn!(px.mcx(), PSet { xm, node, offset, held, members, ents, early, cells } => dyn StepMech + 'g)
+}
+
+/// An entry that only reads the clock (`clock_timestamp()`, `clock_timestamp() IS NOT NULL`): VOLATILE, but it raises
+/// nothing and leaves nothing behind, so neither its place among the functions' opens nor PG's one more evaluation in the
+/// ending call shows. The Project after this step reads it per output row.
+fn reads_clock(e: Node<'_>) -> bool {
+    const CLOCK_TIMESTAMP: u32 = 2649;
+    gravity_decompose::expr::walk(e, &mut |n| match n.node_tag() {
+        NodeTag::T_Const | NodeTag::T_NullTest | NodeTag::T_RelabelType => true,
+        NodeTag::T_FuncExpr => n.as_func_expr().is_some_and(|f| f.funcid == CLOCK_TIMESTAMP),
+        _ => false,
+    })
 }
 
 /// An early entry the step cannot hold: a volatile target entry before a set function whose arguments call a VOLATILE
