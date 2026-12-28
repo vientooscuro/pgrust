@@ -544,8 +544,27 @@ impl TableEnd<'_> {
 }
 
 impl EndMech for TableEnd<'_> {
-    /// PG `tuplestore_puttupleslot` into the table; a UNION's row only when new to the union.
     fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, _x: &Exits) -> Carry<'e> {
+        self.put(b, env, row)
+    }
+
+    /// D2034: a pulled seed's end, past a window's rows: the resumable stop at the window's end once `work` holds the
+    /// driver's want (`WantAt::Window`). Only in the row loop's window close: an input end's flush or a recheck's copy row
+    /// has no window (`Env::win` is `None`) and its call ends there anyway.
+    fn window_end(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, c: &Carry) {
+        let Some((w, WantAt::Window)) = self.want else { return };
+        let Some(end) = env.win.as_ref().map(|win| win.end) else { return };
+        self.stop_if_full(b, env, w, c, end);
+    }
+
+    fn pipeline_desc(&self, _px: &Px<'_, '_>, _k: usize, d: Pipeline) -> Pipeline {
+        serial(d, Why::Sink)
+    }
+}
+
+impl TableEnd<'_> {
+    /// PG `tuplestore_puttupleslot` into the table; a UNION's row only when new to the union.
+    fn put<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals) -> Carry<'e> {
         let Some((dedup, g)) = &self.dedup else {
             self.rec.append(b, env, row);
             let out = b.int_bin(IntBinOp::Add, row.carry.out, env.one);
@@ -567,19 +586,6 @@ impl EndMech for TableEnd<'_> {
         self.stop_at_want(b, env, &carry, row);
         carry
     }
-
-    /// D2034: a pulled seed's end, past a window's rows: the resumable stop at the window's end once `work` holds the
-    /// driver's want (`WantAt::Window`). Only in the row loop's window close: an input end's flush or a recheck's copy row
-    /// has no window (`Env::win` is `None`) and its call ends there anyway.
-    fn window_end(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, c: &Carry) {
-        let Some((w, WantAt::Window)) = self.want else { return };
-        let Some(end) = env.win.as_ref().map(|win| win.end) else { return };
-        self.stop_if_full(b, env, w, c, end);
-    }
-
-    fn pipeline_desc(&self, _px: &Px<'_, '_>, _k: usize, d: Pipeline) -> Pipeline {
-        serial(d, Why::Sink)
-    }
 }
 
 // ----- the sources: the WorkTableScan over `work`, the driver over every generation -----
@@ -596,7 +602,82 @@ struct Scan<'g> {
     seed: Option<(Rerun, [i32; 3])>,
     /// D2732 (D3377): the seed is pulled a row at a time (`IterDesc::seed_exact`).
     exact: bool,
+    /// The driver's own copy of a term of filters and projections, run over a generation of one row.
+    single: Option<Single<'g>>,
     win: Once<bool>,
+}
+
+/// The term of a union whose generations may hold one row (a counter, a chain): the body's steps made again in the
+/// driver, over that row, into `next`. The set's run (exec rerun, the driver's nested run) costs several times what one
+/// such row does. PG's next pull computes the same one row, or raises there, so nothing moves.
+struct Single<'g> {
+    steps: PgVec<'g, PgBox<'g, dyn StepMech + 'g>>,
+    end: TableEnd<'g>,
+}
+
+/// `Single` for driver `k` when the term is its body alone, a WorkTableScan under filters and projections that call
+/// nothing volatile and read no executor parameter or SubPlan, over by-value columns (a by-reference one lives in its
+/// table's arena, which the set's run resets). Never under EXPLAIN ANALYZE, whose counters are the body pipeline's.
+fn single<'g>(px: &mut Px<'g, '_>, k: usize, d: &IterDesc, gen: &Gen<'g>) -> Option<Single<'g>> {
+    let gx = px.gx;
+    let body = d.body as usize;
+    let p = &gx.pipelines()[body];
+    let free = |n: types_nodes::Node<'_>| {
+        let mut ok = true;
+        gravity_decompose::expr::walk(n, &mut |x| {
+            ok &= x.as_sub_plan().is_none() && x.as_param().is_none_or(|p| p.paramkind != types_nodes::primnodes::ParamKind::PARAM_EXEC);
+            ok
+        });
+        ok
+    };
+    let table = matches!(p.source, Source::Breaker { slot } if union_of(gx, gx.life_of(body, slot)).is_some_and(|(q, _, r)| q == k && r == Role::Work));
+    let plain = p.ops.iter().all(|op| match op {
+        Op::Filter(n) => free(*n),
+        Op::Project(l) => l.iter().all(free),
+        _ => false,
+    });
+    if !table || !plain || d.stream || d.term_volatile || crate::frame::instr::on() || gx.graph.reruns[set_of(gx, d, gen.node)].pipelines[..] != [d.body] || !gen.next.by_value() {
+        return None;
+    }
+    let mcx = px.mcx();
+    let ident = px.ident(k);
+    let steps = px.making(body, ident, |px| (0..p.ops.len()).map(|j| (crate::frame::iface::kind_impl::<crate::frame::frame::StepMaker>(&p.node_id, gx.step_need(body, j)).0)(px, body, j)).collect_in(mcx));
+    let dedup = dedup_keys(gx, d, gen.node).map(|x| (x, gen.g));
+    let cols = cols(gx, body, gen.node);
+    let next = Rec::by_words(px, gen.next.words().0, gen.node, cols);
+    fires::fire("setop.recursive.single");
+    Some(Single { steps, end: TableEnd { rec: next, dedup, want: None } })
+}
+
+impl Single<'_> {
+    /// The term over record 0 of `work`, its row put in `next`. A term that raises has put nothing: `l_again` runs it
+    /// through the set, whose error the generation object keeps or ends the union at as any other.
+    fn run(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, work: &Rec<'_>, l_again: Block) {
+        let l_err = b.create_block(&[Type::I64]);
+        b.mark_cold(l_err);
+        let raise = (env.l_raise, env.l_raise_row);
+        (env.l_raise, env.l_raise_row) = (l_err, None);
+        let saved = (env.site, env.win, env.pos);
+        (env.site, env.win, env.pos) = (None, None, None);
+        let memo = env.memo.set_aside();
+        env.memo.clear();
+        let row = work.read(b, env, env.zero, Carry::new(env.zero, env.mcx), env.zero);
+        crate::rerun::spool::child::chain(b, env, &self.steps, &row, &mut |b, env, r| {
+            let term = (env.l_raise, env.l_raise_row);
+            (env.l_raise, env.l_raise_row) = raise;
+            let c = self.end.put(b, env, r);
+            (env.l_raise, env.l_raise_row) = term;
+            c
+        });
+        env.memo.restore(memo);
+        (env.site, env.win, env.pos) = saved;
+        (env.l_raise, env.l_raise_row) = raise;
+        let l_on = b.create_block(&[]);
+        b.br(l_on, &[]);
+        b.switch_to(l_err);
+        b.br(l_again, &[]);
+        b.switch_to(l_on);
+    }
 }
 
 pub(super) fn make_source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
@@ -623,7 +704,8 @@ pub(super) fn make_source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn So
         let r = crate::rerun::sets::declare(px, k, owner, RECURSIVE_SEED_SET).unwrap_or_else(|| shape(gen.node, NO_SEED_SET));
         (r, [driver_word(px, k, W_SEED), driver_word(px, k, W_SEED_WANT), driver_word(px, k, W_SEED_ASK)])
     });
-    mcx::pg_box_dyn!(px.mcx(), Scan { node: gen.node, gen, cursor, rerun, stream, seed, exact: d.seed_exact, win: Once::new(false) } => dyn SourceMech + 'g)
+    let single = if q == k { single(px, k, d, &gen) } else { None };
+    mcx::pg_box_dyn!(px.mcx(), Scan { node: gen.node, gen, cursor, rerun, stream, seed, exact: d.seed_exact, single, win: Once::new(false) } => dyn SourceMech + 'g)
 }
 
 /// D2034: whether the term set's run is the body alone (every other member only re-armed: a CTE the set re-arms and its
@@ -648,8 +730,8 @@ impl Scan<'_> {
         b.cond_br(is_held, (l_raise, &[]), (l_run, &[]));
         b.switch_to(l_run);
         let f = host(b, "m9_gen_check", gravity_kernels::contract::entry1::<GenCheck> as *const () as usize);
-        let st = b.call_host(f, &[env.ctx, g], Some(Type::I64)).unwrap_or(env.zero);
-        let (stop, l_now, l_go) = (b.icmp(IntCond::Slt, st, env.zero), b.create_block(&[]), b.create_block(&[]));
+        let checked = b.call_host(f, &[env.ctx, g], Some(Type::I64)).unwrap_or(env.zero);
+        let (stop, l_now, l_go) = (b.icmp(IntCond::Slt, checked, env.zero), b.create_block(&[]), b.create_block(&[]));
         b.mark_cold(l_now);
         b.cond_br(stop, (l_now, &[]), (l_go, &[]));
         b.switch_to(l_now);
@@ -657,8 +739,20 @@ impl Scan<'_> {
         b.switch_to(l_go);
         let (work, next) = (self.gen.work.words(), self.gen.next.words());
         crate::lifetime::setop::next_emptied(b, env, next.1);
+        let l_swap = b.create_block(&[]);
+        if let Some(s) = &self.single {
+            let n = self.gen.work.count(b, env);
+            let (one, l_one, l_many) = (b.icmp(IntCond::Eq, n, env.one), b.create_block(&[]), b.create_block(&[]));
+            let goes_on = b.icmp(IntCond::Eq, checked, env.zero);
+            let one = b.int_bin(IntBinOp::And, one, goes_on);
+            b.cond_br(one, (l_one, &[]), (l_many, &[]));
+            b.switch_to(l_one);
+            s.run(b, env, &self.gen.work, l_many);
+            b.br(l_swap, &[]);
+            b.switch_to(l_many);
+        }
         let st = rerun.status(b, env);
-        let (failed, l_hold, l_swap) = (b.icmp(IntCond::Slt, st, env.zero), b.create_block(&[]), b.create_block(&[]));
+        let (failed, l_hold) = (b.icmp(IntCond::Slt, st, env.zero), b.create_block(&[]));
         b.mark_cold(l_hold);
         b.cond_br(failed, (l_hold, &[]), (l_swap, &[]));
         b.switch_to(l_hold);
@@ -848,7 +942,16 @@ impl Scan<'_> {
 }
 
 impl SourceMech for Scan<'_> {
+    fn declare(&mut self, pb: &mut gravity_ir::builder::ProgramBuilder) {
+        if let Some(s) = self.single.as_mut() {
+            s.steps.iter_mut().for_each(|s| s.declare(pb));
+        }
+    }
+
     fn open_words(&self, w: &mut OpenWords) {
+        if let Some(s) = &self.single {
+            s.steps.iter().for_each(|s| s.open_words(w));
+        }
         w.declare(OpenWord::open("setop.recursive cursor", Base::Words, self.cursor, Type::I64, 0));
         if let Some([phase, want, budget]) = self.stream {
             w.declare(OpenWord::open("setop.recursive streamed phase", Base::Words, phase, Type::I64, PHASE_SEED));

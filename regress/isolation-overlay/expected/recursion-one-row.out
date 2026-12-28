@@ -1,0 +1,97 @@
+Parsed test spec with 1 sessions
+
+starting permutation: count order raise before round seeds null again open two past end
+step count: WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5000) SELECT count(*), sum(n), max(n) FROM r;
+count|     sum| max
+-----+--------+----
+ 5000|12502500|5000
+(1 row)
+
+step order: WITH RECURSIVE r(n, d) AS (SELECT 100, 0 UNION ALL SELECT n - 7, d + 1 FROM r WHERE n > 60) SELECT * FROM r;
+  n|d
+---+-
+100|0
+ 93|1
+ 86|2
+ 79|3
+ 72|4
+ 65|5
+ 58|6
+(7 rows)
+
+step raise: WITH RECURSIVE r(n) AS (SELECT 2147483640 UNION ALL SELECT n + 1 FROM r) SELECT count(*) FROM r;
+ERROR:  integer out of range
+step before: WITH RECURSIVE r(n) AS (SELECT 2147483640 UNION ALL SELECT n + 1 FROM r) SELECT * FROM r LIMIT 8;
+         n
+----------
+2147483640
+2147483641
+2147483642
+2147483643
+2147483644
+2147483645
+2147483646
+2147483647
+(8 rows)
+
+step round: WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT n * 3 % 7 FROM r) SELECT * FROM r;
+n
+-
+1
+3
+2
+6
+4
+5
+(6 rows)
+
+step seeds: WITH RECURSIVE r(n) AS (VALUES (1), (6), (9) UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT * FROM r;
+ n
+--
+ 1
+ 6
+ 9
+ 2
+ 7
+10
+ 3
+ 8
+ 4
+ 9
+ 5
+10
+ 6
+ 7
+ 8
+ 9
+10
+(17 rows)
+
+step null: WITH RECURSIVE r(n) AS (SELECT 3 UNION ALL SELECT nullif(n, 1) - 1 FROM r WHERE n IS NOT NULL) SELECT * FROM r;
+n
+-
+3
+2
+1
+ 
+(4 rows)
+
+step again: SELECT a.id, s.* FROM ror_a a CROSS JOIN LATERAL (WITH RECURSIVE r(n) AS (SELECT a.id UNION ALL SELECT n * 2 FROM r WHERE n < 20) SELECT count(*), sum(n) FROM r) s ORDER BY 1;
+id|count|sum
+--+-----+---
+ 1|    6| 63
+ 2|    5| 62
+ 3|    4| 45
+(3 rows)
+
+step open: BEGIN; DECLARE c CURSOR FOR WITH RECURSIVE r(n) AS (SELECT 2147483645 UNION ALL SELECT n + 1 FROM r) SELECT * FROM r;
+step two: FETCH 2 FROM c;
+         n
+----------
+2147483645
+2147483646
+(2 rows)
+
+step past: FETCH 2 FROM c;
+ERROR:  integer out of range
+step end: ROLLBACK;

@@ -255,7 +255,7 @@ pub(super) fn op(rt: &GenRt, held_word: &super::raw::HeldWord, code: u64, img: O
         // refused draw's place (the caller gives the cursor's refusal for this error)
         abi::OP_GEN_CHECK if rt.ended.get() => {
             gravity_driver::mem::ahead::end_next();
-            0
+            1 // the term set's run ends the union: never the driver's own copy of the term (lowerv4 recursive.rs `Single`)
         }
         abi::OP_GEN_CHECK if gravity_driver::mem::ahead::met() => fail(outgrown()),
         abi::OP_GEN_CHECK => match crate::runner::check_after_teardown() {

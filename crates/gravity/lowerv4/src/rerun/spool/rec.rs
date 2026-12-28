@@ -106,6 +106,11 @@ impl<'g> Rec<'g> {
         self.absent.as_ref().is_some_and(|a| a.contains(&(c as i16 + 1)))
     }
 
+    /// Every column of the record is by value: no datum of it lives in the spool's arena.
+    pub(crate) fn by_value(&self) -> bool {
+        self.tfs.iter().all(|t| t.byval)
+    }
+
     /// The record fill pipeline `fill`'s end declared (`declare`), for its reader.
     pub(crate) fn find(px: &Px<'g, '_>, fill: usize, node: i32, cols: &NodeList<'_>) -> Rec<'g> {
         let tfs = types(px, node, cols);
