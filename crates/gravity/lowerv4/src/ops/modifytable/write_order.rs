@@ -31,7 +31,7 @@ pub(super) fn ordered(gx: &Gx<'_, '_>, writes: &[(usize, &WriteDesc<'_>)]) -> bo
     // two CTEs nothing reads: each runs to its end once the statement's rows are made, the later plan first (post.rs `tails`,
     // or the drain of their stores: rerun/epq/marks.rs `drained`)
     let tails = super::post::tails(gx);
-    let drained = crate::rerun::epq::marks::drained(gx);
+    let drained = drained(gx);
     let apart = |a: usize, b: usize| tails.as_ref().is_some_and(|t| [a, b].iter().all(|k| t.iter().any(|g| g[0] == *k))) || drained.contains(&a) && drained.contains(&b);
     writes.iter().all(|w| quiet(w.1)) && writes.iter().enumerate().all(|(i, &a)| writes[i + 1..].iter().all(|&b| after(gx, a, b) || after(gx, b, a) || apart(a.0, b.0)))
 }
@@ -113,6 +113,18 @@ fn drains(n: Node<'_>, id: i32) -> bool {
 /// the row changed by its own command and leaves it (TM_SelfModified), so the order shows in the data.
 pub(super) const DATA_ORDER: crate::admit::refusal::ShapeWhy = crate::admit::refusal::ShapeWhy("two writes of one statement into relations they may share, in an order not proven PostgreSQL's");
 
+/// The write pipelines of the CTEs whose RETURNING rows nothing reads, which the statement's end drains. (marks.rs `drained`
+/// tells a producer's readers by their slot, which another life may take again: it names a CTE with no RETURNING list too.)
+fn drained<'g>(gx: &Gx<'g, '_>) -> PgVec<'g, usize> {
+    let ps = gx.pipelines();
+    let returns = |k: usize| gx.cte_write(k) && ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if w.returning.is_some()));
+    let unread = |k: usize| !(0..ps.len()).any(|q| ps[q].desc.consumes.iter().enumerate().any(|(j, &s)| match ps[q].desc.consumes_from.get(j) {
+        Some(l) => l.0 as usize == k,
+        None => (0..q).rev().find(|&x| ps[x].desc.produces() == Some(s)) == Some(k),
+    }));
+    crate::rerun::epq::marks::drained(gx).into_iter().filter(|&k| returns(k) && unread(k)).collect_in(gx.mcx)
+}
+
 /// The statement's writes, a ModifyTable's arms as its first pipeline: (pipeline, desc).
 fn writes<'g, 'a, 'p>(gx: &'a Gx<'g, 'p>) -> PgVec<'g, (usize, &'a WriteDesc<'p>)> {
     let ps = gx.pipelines();
@@ -158,7 +170,7 @@ pub(super) fn data(gx: &Gx<'_, '_>) -> bool {
     let plan_id = |k: usize| gx.graph.init_plans.iter().find(|i| i.pipeline as usize == k && matches!(i.link, SubLink::Cte)).map_or(0, |i| i.plan_id);
     let post = super::post::set(gx);
     let tails = super::post::tails(gx);
-    let drained = crate::rerun::epq::marks::drained(gx);
+    let drained = drained(gx);
     let last = |k: usize| post.as_ref().is_some_and(|s| s.contains(&k));
     let tail = |k: usize| tails.as_ref().is_some_and(|t| t.iter().any(|g| g[0] == k));
     let main = gx.graph.stmt.and_then(|s| s.planTree);
