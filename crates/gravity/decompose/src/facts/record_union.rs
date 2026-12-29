@@ -18,7 +18,7 @@ use types_nodes::plannodes::{PlannedStmt, RecursiveUnion};
 use types_nodes::primnodes::{INNER_VAR, OUTER_VAR};
 use types_nodes::{Node, NodeTag};
 
-use super::record::{agree, col, is_row, relabels, row_args, step, NODES};
+use super::record::{agree, col, is_row, relabels, row_args, step, budget};
 use crate::catalog::arrays::{array_build, record_array};
 use crate::catalog::{anonymous_record, Facts};
 use crate::ops::shared::sort::EqKey;
@@ -42,7 +42,7 @@ struct Walk<'p, 'f> {
     f: &'f dyn Facts,
     wt: i32,
     col: i16,
-    /// The plan nodes the whole question may still visit (facts::record `NODES`), a nested union's walk included.
+    /// The plan nodes the whole question may still visit (facts::record `budget`), a nested union's walk included.
     left: &'f Cell<u32>,
 }
 
@@ -52,7 +52,7 @@ struct Walk<'p, 'f> {
 /// from the record cache, on the server).
 pub fn dedup_rows<'p>(b: &Builder<'p, '_>, ru: &'p RecursiveUnion<'p>, keys: &[EqKey]) -> ArenaVec<ArenaVec<(u32, u32)>> {
     let mut out = ArenaVec::with_capacity_in(keys.len(), b.arena);
-    let left = &Cell::new(NODES);
+    let left = &budget(b.stmt);
     for k in keys {
         let mut cols = ArenaVec::new_in(b.arena);
         let elems = record_array(k.typid);
@@ -78,7 +78,7 @@ pub(super) fn union_row<'p>(b: &Builder<'p, '_>, ru: &'p RecursiveUnion<'p>, col
 /// facts::record `key_row` for a `record[]` key `e` of group node `node`: the ROW() every element of the key's values
 /// agrees with.
 pub(super) fn array_row<'p>(b: &Builder<'p, '_>, node: Node<'p>, resno: i16, e: Node<'p>, agg: bool) -> Option<Node<'p>> {
-    let w = Walk { stmt: b.stmt, f: b.facts, wt: -1, col: 0, left: &Cell::new(NODES) };
+    let w = Walk { stmt: b.stmt, f: b.facts, wt: -1, col: 0, left: &budget(b.stmt) };
     let p = node.as_plan()?;
     let prod = match node.node_tag() {
         NodeTag::T_SetOp => fold(w.f, [p.lefttree, p.righttree].into_iter().map(|c| column(&w, c?, resno, true, DEPTH))),
@@ -226,10 +226,22 @@ mod tests {
             (1..=levels).for_each(|k| plans.push(Some(union(read(k), read(k))))); // alloc: Cold
             let top = plans[levels as usize].unwrap();
             let stmt = PlannedStmt { subplans: OptNodeList::from_slice(m, &plans).unwrap(), ..Default::default() };
-            let left = Cell::new(NODES);
+            let left = budget(&stmt);
             let w = Walk { stmt: &stmt, f: &crate::catalog::NoFacts, wt: -1, col: 0, left: &left };
             assert_eq!(column(&w, top, 1, false, DEPTH).is_some(), known, "{levels} levels");
             assert_eq!(left.get() == 0, !known, "{levels} levels: {} of the budget left", left.get());
         }
+    }
+
+    /// An Append's arms are each visited once: thousands of them leave budget over.
+    #[test]
+    fn an_append_of_any_length_is_within_the_budget() {
+        let ctx = mcx::MemoryContext::new("record-append-long");
+        let m = ctx.mcx();
+        let leaf = Node::mk(m, ResultPlan::default()).unwrap();
+        let arms: Vec<_> = (0..3 * super::super::record::NODES).map(|_| leaf).collect(); // alloc: Cold
+        let append = types_nodes::plannodes::Append { appendplans: NodeList::from_slice(m, &arms).unwrap(), ..Default::default() };
+        let stmt = PlannedStmt { planTree: Some(Node::mk(m, append).unwrap()), ..Default::default() };
+        assert!(budget(&stmt).get() as usize > 4 * arms.len());
     }
 }

@@ -17,9 +17,16 @@ use crate::walk::Builder;
 
 /// How deep the walk follows pass-through columns before it gives up (a plan deeper than this keeps the refusal).
 const DEPTH: u8 = 32;
-/// The plan nodes one question may visit, however its walk branches (an Append's arms, a recursive union's two terms, a CTE
-/// read more than once): past them the columns are not known, as past `DEPTH`.
+/// The plan nodes one question may visit, however its walk branches (a recursive union's two terms, a CTE read more than
+/// once), over the few times each node of the plan takes (`budget`): past them the columns are not known, as past `DEPTH`.
 pub(super) const NODES: u32 = 4096;
+
+/// A question's budget: an Append of any number of arms is walked whole, a walk that doubles at every level is not.
+pub(super) fn budget<'p>(stmt: &'p types_nodes::plannodes::PlannedStmt<'p>) -> Cell<u32> {
+    let mut nodes = 0u32;
+    crate::rerun::each_plan_node(stmt, &mut |_| nodes += 1);
+    Cell::new(NODES.saturating_add(nodes.saturating_mul(4)))
+}
 
 /// One node of a walk's budget `left`; `None` once it is spent.
 pub(super) fn step(left: &Cell<u32>) -> Option<()> {
@@ -41,7 +48,7 @@ pub fn key_row<'p>(b: &Builder<'p, '_>, id: i32, resno: i16, e: Node<'p>, agg: b
         return Some(r);
     }
     let node = plan_node(b, id)?;
-    let nodes = &Cell::new(NODES);
+    let nodes = &budget(b.stmt);
     let col = match () {
         _ if resno > 0 => resno,
         _ if agg => e.as_var().filter(|v| v.varno == OUTER_VAR && v.varlevelsup == 0)?.varattno,
@@ -78,7 +85,7 @@ pub fn per_row<'p>(b: &Builder<'p, '_>, id: i32, resno: i16, e: Node<'p>, agg: b
 /// anonymous records of more than one column layout: no ROW() every arm agrees on (`column`'s walk), and no whole-row
 /// reference to a scanned relation.
 pub fn node_per_row(b: &Builder<'_, '_>, id: i32, col: i16) -> bool {
-    plan_node(b, id).is_none_or(|n| column(b, n, col, DEPTH, &Cell::new(NODES)).is_none() && !whole_col(b, n, col, DEPTH))
+    plan_node(b, id).is_none_or(|n| column(b, n, col, DEPTH, &budget(b.stmt)).is_none() && !whole_col(b, n, col, DEPTH))
 }
 
 /// `e` (through relabels) is a whole-row Var of a scanned relation (`varattno` 0).
