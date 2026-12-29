@@ -102,7 +102,8 @@ fn counted_records_bound_the_floor_of_unknown_groups() {
     let d = OwnerDesc::generic(layout, ORDER_NONE, 0);
     let regions = partials(&layout, 5, 4);
     assert_eq!(pooled(&d, &regions, 512 << 10), None, "not counted: 32 partitions of 512 KiB");
-    assert_eq!(pooled_over(&d, &regions, 40 << 10, 64 << 10), Some(5), "40 KiB of records over four run halves of 24 KiB");
+    assert_eq!(pooled_over(&d, &regions, 40 << 10, 64 << 10), Some(5), "40 KiB of records, twice, over four run halves of 24 KiB");
+    assert_eq!(pooled_over(&d, &regions, 80 << 10, 64 << 10), None, "80 KiB of records have no slack in them");
     assert_eq!(pooled_over(&d, &regions, 400 << 10, 64 << 10), None, "400 KiB of records do not fit them");
     assert_eq!(pooled_over(&d, &regions, 0, 16 << 10), None, "a region under the layout's own floor");
 }

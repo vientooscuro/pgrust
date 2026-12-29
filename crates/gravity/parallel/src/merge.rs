@@ -438,8 +438,9 @@ impl Merge for HashAggPartial {
     /// by partition, so it runs when the owners' run halves together hold the floor (`owner_open` halves a
     /// region; an owner that still overflows is redone by `own_single`) — the count-ordered and two-round forms' floors are per
     /// owner, a two-round form's for one of these owners (its second round splits the groups among them, KEYED-28).
-    /// A floor an estimate gives is at most the counted records' bytes (`held`; twice them where one owner's run half
-    /// holds them all): 385 groups over 32 partitions asked for 16 MiB of runs. An owner's region holds its layout at least.
+    /// A floor an estimate gives is at most twice the counted records' bytes (`held`): 385 groups over 32 partitions asked for
+    /// 16 MiB of runs. Twice: the owners claim partitions one at a time, so an owner that runs ahead folds past its even
+    /// share, and one overflow folds every partition again on one thread. An owner's region holds its layout at least.
     fn owned_partitions(&self, partials: &[Partial<'_>], held: u64, owner_bytes: u32) -> Option<u8> {
         let fns = self.fns()?;
         let owners = partials.len().max(1) as u32;
@@ -451,7 +452,7 @@ impl Merge for HashAggPartial {
         }
         let runs = |bytes: u64| bytes.saturating_sub(OWNER_RUN_OFF as u64);
         let pooled = fns.rounds == 1 && fns.order_slot == ORDER_NONE && bytes >= least(owners, 0);
-        (pooled && runs(bytes) * owners as u64 >= 2 * runs(least(1, held))).then_some(pbits)
+        (pooled && runs(bytes) * owners as u64 >= 2 * runs(least(1, held.saturating_mul(2)))).then_some(pbits)
     }
 
     fn owner_floor(&self, held: u64) -> Option<u64> {

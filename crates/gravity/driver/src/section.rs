@@ -232,9 +232,14 @@ impl Open<'_> {
         let n = self.partials(&mut partials[..self.width.min(SLOTS as u16) as usize]);
         let Some(pbits) = self.spill_bits().or_else(|| merge.partition_bits(&partials[..n])) else { return Ok(None) };
         let (held, rec) = self.held_records(&partials[..n], pbits);
-        let held = held.saturating_mul(scale.max(1));
+        let (real, held) = (held, held.saturating_mul(scale.max(1)));
         let two_round = merge.owned_rounds() == 2;
-        let fits = |b: usize| merge.owned_partitions(&partials[..n], held as u64, b as u32).is_some();
+        // the owners' slack (`owned_partitions`), given up where the pool has no room for it: an overflow costs a rerun, one
+        // owner's region more than theirs
+        let sized = |slack: bool| {
+            let counted = if slack || scale > 1 { real } else { real / 2 };
+            owner_share_bytes(held, rec, self.width, pbits, two_round, |b| merge.owned_partitions(&partials[..n], counted as u64, b as u32).is_some())
+        };
         let ctx = self.exec.node().ctx();
         let none = |what: &str, chunk: usize| {
             if crate::env::set("PGRUST_GRAVITY_PHASES") {
@@ -242,21 +247,27 @@ impl Open<'_> {
             }
             Ok(None)
         };
-        let Some(bytes) = owner_share_bytes(held, rec, self.width, pbits, two_round, fits) else { return none("no owner size", 0) };
-        let Some(chunk) = bytes.checked_mul(self.width as usize) else { return none("overflow", 0) };
+        let Some(mut bytes) = sized(true) else { return none("no owner size", 0) };
+        let Some(mut chunk) = bytes.checked_mul(self.width as usize) else { return none("overflow", 0) };
         // the gate (`Node::owner_refuses`): the owners' chunk the produced slot's fault refuses is not pinned; the one owner
         // on this thread then maps its region (`own_all`)
         if self.exec.node().owner_refuses(self.produced_slot()) {
             return none("gated", chunk);
         }
-        let zeroed = cut_zeroed(bytes, two_round);
         // D4280: the leader runs here between kernel calls, where no abort byte is lent, so a two-round chunk's zero
         // fill ticked none: near the cgroup's limit each fresh page is reclaimed first, and a W8 cb09's leader zeroed for
         // 1.4 s with its cancel unanswered while the cgroup grew. The statement's byte is lent across the pin; a stop is
         // the cancel.
-        let (base, stopped) = raw::lend_cancel_seen(ctx, || raw::pin_zeroed_now(ctx, chunk, if two_round { chunk } else { zeroed }));
-        if stopped {
-            return Err(Error::Cancelled);
+        let pin = |bytes: usize, chunk: usize| {
+            let (base, stopped) = raw::lend_cancel_seen(ctx, || raw::pin_zeroed_now(ctx, chunk, if two_round { chunk } else { cut_zeroed(bytes, false) }));
+            if stopped { Err(Error::Cancelled) } else { Ok(base) }
+        };
+        let mut base = pin(bytes, chunk)?;
+        if base.is_null() && !two_round {
+            if let Some(tight) = sized(false).filter(|&b| b < bytes) {
+                (bytes, chunk) = (tight, tight * self.width as usize);
+                base = pin(bytes, chunk)?;
+            }
         }
         if base.is_null() {
             return none("no pool room", chunk);
@@ -264,7 +275,7 @@ impl Open<'_> {
         // D3236 (B): the produced slot's owners' chunk, given back when the slot frees
         raw::file_slot_pin(ctx, self.produced_slot(), base);
         if !two_round {
-            raw::zero_owners(base, self.width as usize, bytes, zeroed);
+            raw::zero_owners(base, self.width as usize, bytes, cut_zeroed(bytes, false));
         }
         OWN_PAST_GRANT.fetch_add(1, Ordering::Relaxed);
         fires::fire_shared("owner.past_grant"); // shapecheck D3212: the owners pinned past G in one chunk, each owner's prefix zeroed here
