@@ -375,7 +375,11 @@ pub(super) fn map<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>, s0: &Sets<'_, 'p>
             None => &a.plan.targetlist,
         };
         check_grouping(&[tl, &a.plan.qual], k, id)?;
-        let (tl, qual) = (spool.rewrite(b, tl, k, id)?, spool.rewrite(b, &a.plan.qual, k, id)?);
+        let (tl, qual) = match at.empty {
+            Some(_) => super::gsets::first_row(b, a, [tl, &a.plan.qual], s.all, k, id)?,
+            None => (tl, &a.plan.qual),
+        };
+        let (tl, qual) = (spool.rewrite(b, tl, k, id)?, spool.rewrite(b, qual, k, id)?);
         let facts = b.facts;
         let mut f = |x: Node<'p>| tag_node(mcx, facts, x, &s.grouped[i], s.all, &at.key, live, i > 0);
         let tl = match nodes_core::mutate_list_dyn(mcx, tl, &mut f).map_err(oom)? {
@@ -490,7 +494,7 @@ fn int4<'p>(mcx: mcx::Mcx<'p>, v: i32) -> types_error::PgResult<Node<'p>> {
 }
 
 /// A typed NULL of `e`'s type.
-fn null_of<'p>(b: &Builder<'p, '_>, e: Node<'p>) -> types_error::PgResult<Node<'p>> {
+pub(super) fn null_of<'p>(b: &Builder<'p, '_>, e: Node<'p>) -> types_error::PgResult<Node<'p>> {
     let mcx = b.alloc.expect("checked by `decline`");
     let (typ, typmod, coll) = (nodes_core::expr_type(e), nodes_core::expr_typmod(e), nodes_core::expr_collation(e));
     let (len, byval) = b.facts.type_row(typ).map_or((-1, false), |t| (t.typlen as i32, t.byval));

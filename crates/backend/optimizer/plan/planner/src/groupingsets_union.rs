@@ -26,8 +26,9 @@
 //! (`IncrementVarSublevelsUp`, the level's own CTE references bumped by hand); sublinks inside
 //! the level keep their depth relative to the arm. Not rewritten (the standard plan stands): a
 //! level with more than [`MAX_ARMS`] expanded sets, one whose grouping sets the parser did not
-//! pair with a GROUP RTE, or one grouping by a set-returning expression (its ProjectSet feeds
-//! every set's input; an arm outside the set would aggregate the unexpanded rows).
+//! pair with a GROUP RTE, one reading a grouping expression without Vars twice (`second_copy`), or one grouping by a
+//! set-returning expression (its ProjectSet feeds every set's input; an arm outside the set would
+//! aggregate the unexpanded rows).
 
 use mcx::Mcx;
 use types_error::PgResult;
@@ -133,6 +134,9 @@ fn rewrite_level<'mcx>(mcx: Mcx<'mcx>, q: &Query<'mcx>) -> PgResult<Option<Query
             return Ok(None);
         }
         if group.groupexprs.iter().any(coerce::expression_returns_set) {
+            return Ok(None);
+        }
+        if second_copy(q, group_rti, group, &refs)? {
             return Ok(None);
         }
     }
@@ -334,6 +338,52 @@ fn rewrite_level<'mcx>(mcx: Mcx<'mcx>, q: &Query<'mcx>) -> PgResult<Option<Query
     outer.hasTargetSRFs = false;
     outer.hasSubLinks = rewrite_manip::checkExprHasSubLink_opt(q.limitOffset)? || rewrite_manip::checkExprHasSubLink_opt(q.limitCount)?;
     Ok(Some(outer))
+}
+
+/// Whether the level reads a grouping expression without Vars of its own outside that expression's target entry: such a
+/// copy keeps the item's value in the sets that leave the item out (its column is no grouping column of the Agg), where
+/// an arm would null it with the item.
+fn second_copy<'mcx>(q: &Query<'mcx>, group_rti: i32, group: &RangeTblEntry<'mcx>, refs: &[u32]) -> PgResult<bool> {
+    struct Copies<'a, 'x> {
+        rti: i32,
+        free: &'a [Option<Node<'x>>],
+        depth: u32,
+    }
+    impl<'mcx> nodes_core::NodeWalker<'mcx> for Copies<'_, 'mcx> {
+        fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
+            if let Some(v) = node.as_var() {
+                if v.varlevelsup == self.depth && v.varno == self.rti {
+                    return Ok(self.free[v.varattno as usize - 1].is_some());
+                }
+                // with nothing but Vars to group by, the parser leaves an outer query's Var as it is
+                return Ok(self.free.iter().flatten().filter_map(|e| e.as_var()).any(|o| (o.varno, o.varattno, o.varlevelsup + self.depth) == (v.varno, v.varattno, v.varlevelsup)));
+            }
+            if let Some(q) = node.as_query() {
+                return self.visit_query_ref(q);
+            }
+            nodes_core::expression_tree_walker(node, self)
+        }
+        fn visit_query_ref(&mut self, q: &'mcx Query<'mcx>) -> PgResult<bool> {
+            self.depth += 1;
+            let r = nodes_core::query_tree_walker(q, self, 0);
+            self.depth -= 1;
+            r
+        }
+    }
+    let mut free: Vec<Option<Node<'mcx>>> = ::mcx::stdvec::try_vec(refs.len(), "groupingsets_union")?;
+    for e in group.groupexprs.iter() {
+        free.push((!vars::contain_vars_of_level(e, 0)?).then_some(e));
+    }
+    if free.iter().all(Option::is_none) {
+        return Ok(false);
+    }
+    let mut w = Copies { rti: group_rti, free: &free, depth: 0 };
+    for te in q.targetList.iter().filter_map(|n| n.as_target_entry()) {
+        if !refs.contains(&te.ressortgroupref) && nodes_core::NodeWalker::visit(&mut w, te.expr)? {
+            return Ok(true);
+        }
+    }
+    q.havingQual.map_or(Ok(false), |h| nodes_core::NodeWalker::visit(&mut w, h))
 }
 
 fn split_tlist<'mcx>(

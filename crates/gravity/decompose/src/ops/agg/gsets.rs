@@ -73,6 +73,7 @@ pub(super) fn map_sets<'p>(b: &mut Builder<'p, '_>, a: &'p Agg<'p>) -> Result<Op
             None => &a.plan.targetlist,
         };
         let (tlist, qual) = arm_lists(b, a, tl, &grouped[i], &all, i > 0, k, id)?;
+        let (tlist, qual) = if grouped[i].is_empty() { first_row(b, a, [tlist, qual], &all, k, id)? } else { (tlist, qual) };
         let (tlist, qual, mut child) = match spool.as_mut() {
             Some(s) => (s.rewrite(b, tlist, k, id)?, s.rewrite(b, qual, k, id)?, s.arm(b, phase_of[i], k, id)?),
             None if streams && i == 0 => (tlist, qual, b.child(&a.plan, k)?),
@@ -1184,6 +1185,85 @@ pub(super) fn arm_lists<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>, tl: &'p NodeLis
     }
     Ok((out[0], out[1]))
 }
+
+/// Lists of the empty set with every column no set groups (`all`) read as nodeAgg reads it, from the group's first row: a
+/// second copy of a GROUP BY item without Vars (`SELECT 5 AS a, 5 .. GROUP BY ROLLUP (1)`: a PlaceHolderVar of its own),
+/// one value in every row and NULL over an empty input. That is `CASE WHEN count(*) > 0 THEN` the copy's expression `END`:
+/// the set keeps no input row, and as a key the column would part the tagged form's sentinel from the rows.
+pub(super) fn first_row<'p>(b: &Builder<'p, '_>, a: &'p Agg<'p>, lists: [&'p NodeList<'p>; 2], all: &[i16], k: Kind, id: i32) -> Result<(&'p NodeList<'p>, &'p NodeList<'p>), Refusal> {
+    let mut aggno = -1;
+    let mut copies = false;
+    for e in lists.iter().flat_map(|l| l.iter()) {
+        expr::run_aggrefs(e, &mut |r| aggno = aggno.max(r.as_aggref().map_or(-1, |ag| ag.aggno)));
+        expr::walk(e, &mut |x| {
+            copies |= x.as_var().is_some_and(|v| v.varno == OUTER_VAR && !all.contains(&v.varattno) && input_value(a, v.varattno).is_some());
+            x.as_aggref().is_none()
+        });
+    }
+    if !copies {
+        return Ok((lists[0], lists[1]));
+    }
+    let mcx = b.alloc.ok_or(Refusal::shape(k, id, "grouping sets: no node allocator (decompose_in)"))?;
+    let oom = |_| Refusal::shape(k, id, "grouping sets: out of memory reading an ungrouped copy of a key");
+    let cx = crate::effects::Cx::new(b.stmt, b.facts, b.arena);
+    let mut subplan = false;
+    let mut m = |x: Node<'p>| copy_node(b, &cx, mcx, x, a, all, aggno + 1, &mut subplan);
+    let mut out = lists;
+    for (i, l) in lists.iter().enumerate() {
+        if let Some(new) = nodes_core::mutate_list_dyn(mcx, l, &mut m).map_err(oom)? {
+            out[i] = Node::mk_list(mcx, new).map_err(oom)?.as_list().expect("a list node");
+        }
+    }
+    if subplan {
+        return Err(Refusal::shape(k, id, "grouping sets: an ungrouped copy of a key that calls a SubPlan"));
+    }
+    Ok((out[0], out[1]))
+}
+
+/// Input column `c` of Agg `a` as the expression that computes it, when it reads no column (`first_row`).
+fn input_value<'p>(a: &'p Agg<'p>, c: i16) -> Option<Node<'p>> {
+    let (mut n, mut c) = (a.plan.lefttree?, c);
+    loop {
+        let e = n.as_plan()?.targetlist.iter().filter_map(|x| x.as_target_entry()).find(|te| te.resno == c)?.expr;
+        if expr::walk(e, &mut |x| x.as_var().is_none()) {
+            return Some(e);
+        }
+        c = e.as_var().filter(|v| v.varno == OUTER_VAR && v.varlevelsup == 0)?.varattno;
+        n = match n.as_append().map(|p| &p.appendplans).or(n.as_merge_append().map(|p| &p.mergeplans)) {
+            Some(arms) => arms.iter().next()?,
+            None => n.as_plan()?.lefttree?,
+        };
+    }
+}
+
+/// `first_row`'s mutator, `count(*)` numbered `aggno`.
+#[allow(clippy::too_many_arguments)]
+fn copy_node<'p>(b: &Builder<'p, '_>, cx: &crate::effects::Cx<'_, 'p>, mcx: mcx::Mcx<'p>, x: Node<'p>, a: &'p Agg<'p>, all: &[i16], aggno: i32, subplan: &mut bool) -> types_error::PgResult<Option<Node<'p>>> {
+    use types_nodes::primnodes::{CaseExpr, CaseWhen, OpExpr};
+    crate::walk::stack_check(); // D3748
+    if x.as_aggref().is_some() {
+        return Ok(None);
+    }
+    let Some(v) = x.as_var() else { return nodes_core::expression_tree_mutator_dyn(mcx, x, &mut |y| copy_node(b, cx, mcx, y, a, all, aggno, subplan)) };
+    let Some(e) = Some(v).filter(|v| v.varno == OUTER_VAR && !all.contains(&v.varattno)).and_then(|v| input_value(a, v.varattno)) else { return Ok(None) };
+    *subplan |= expr::has_subplan(e);
+    if crate::effects::of_expr(cx, e, &crate::effects::PLAIN).acts {
+        return Ok(None);
+    }
+    let value = arm_node(mcx, b.facts, e, &[], &[], true)?.unwrap_or(e);
+    let count = Aggref { aggfnoid: crate::normalize::F_COUNT_STAR, aggtype: INT8OID, aggtranstype: INT8OID, aggstar: true, aggkind: b'n' as i8, aggno, aggtransno: aggno, location: -1, ..Default::default() };
+    let zero = Node::mk_const(mcx, INT8OID, -1, 0, 8, datum::Datum::from_i64(0), false, true)?;
+    crate::bake::derived_note(zero.as_raw().as_ptr() as usize, crate::bake::Derived::Fixed);
+    let any = Node::mk(mcx, OpExpr { opno: INT8GT_OP, opfuncid: INT8GT_FN, opresulttype: types_core::BOOLOID, opretset: false, opcollid: 0, inputcollid: 0, args: NodeList::make2(mcx, Node::mk(mcx, count)?, zero)?, location: -1 })?;
+    let when = Node::mk(mcx, CaseWhen { expr: Some(any), result: Some(value), location: -1 })?;
+    let null = super::gsets_tag::null_of(b, x)?;
+    Node::mk(mcx, CaseExpr { casetype: v.vartype, casecollid: v.varcollid, arg: None, args: NodeList::make1(mcx, when)?, defresult: Some(null), location: -1 }).map(Some)
+}
+
+const INT8OID: u32 = 20;
+/// `int8 > int8` and its function.
+const INT8GT_OP: u32 = 413;
+const INT8GT_FN: u32 = 470;
 
 /// The `GROUPING()` forms no set's projection folds: one inside an aggregate's arguments, one of an outer query level.
 pub(super) fn check_grouping(lists: &[&NodeList<'_>], k: Kind, id: i32) -> Result<(), Refusal> {

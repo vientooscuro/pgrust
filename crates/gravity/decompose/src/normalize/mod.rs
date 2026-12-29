@@ -1506,5 +1506,5 @@ pub fn count_star(fnoid: u32, distinct: bool, never_null: bool) -> Option<u32> {
 }
 
 pub(crate) const F_COUNT_ANY: u32 = 2147;
-const F_COUNT_STAR: u32 = 2803;
+pub(crate) const F_COUNT_STAR: u32 = 2803;
 
