@@ -1310,11 +1310,11 @@ fn an_owner_floor_past_the_grants_room_is_pinned_past_it_not_refused_as_kind_2()
             Ok(())
         }
 
-        fn owned_partitions(&self, _partials: &[Partial<'_>], owner_bytes: u32) -> Option<u8> {
+        fn owned_partitions(&self, _partials: &[Partial<'_>], _held: u64, owner_bytes: u32) -> Option<u8> {
             (owner_bytes as u64 >= self.floor).then_some(3)
         }
 
-        fn owner_floor(&self) -> Option<u64> {
+        fn owner_floor(&self, _held: u64) -> Option<u64> {
             Some(self.floor)
         }
 
