@@ -8,7 +8,7 @@
 //! the first probe after a rescan that changed its parameters): the next probe runs the members again, each kept slot
 //! reset in place first (`rerun_members`), as a re-armed InitPlan runs (initplan/init.rs).
 //! Created by M8-RUNTIME.
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use gravity_program::Program;
@@ -30,6 +30,8 @@ pub(crate) struct Lazy {
     pub(crate) members: Arc<[u16]>,
     pub(crate) frame: Cell<Option<Frame>>,
     pub(super) run: Cell<u8>,
+    /// The error of a failed build a reader held back: a later probe of the same run raises it.
+    pub(super) failed: RefCell<Option<Box<types_error::PgError>>>,
 }
 
 impl Lazy {
@@ -38,7 +40,7 @@ impl Lazy {
     }
 
     fn with_members(members: Arc<[u16]>) -> Lazy {
-        Lazy { members, frame: Cell::new(None), run: Cell::new(NOT_RUN) }
+        Lazy { members, frame: Cell::new(None), run: Cell::new(NOT_RUN), failed: RefCell::new(None) }
     }
 
     /// Build pipeline `pipeline`'s LAZY road in `program`: the members and the exclusive-slot wall (m8_init.rs). Every
@@ -70,11 +72,11 @@ impl Lazy {
         !matches!(self.run.get(), NOT_RUN | STALE)
     }
 
-    /// A rerun set's re-open (exec subplan/raw.rs `rearm_sets`): a build that ran goes STALE, so the next probe runs it again; one
-    /// that never ran, is stale or failed stays so; one running is a Bug by name.
+    /// A rerun set's re-open (exec subplan/raw.rs `rearm_sets`): a build that ran or failed goes STALE, so the next probe runs it
+    /// again (an error no row raised was that outer row's); one that never ran or is stale stays so; one running is a Bug.
     pub(crate) fn rearm(&self) -> PgResult<()> {
         match self.run.get() {
-            DONE => self.run.set(STALE),
+            DONE | FAILED => self.run.set(STALE),
             RUNNING => return Err(bad("m8_rerun: a LAZY hashed set re-armed inside its own build")),
             _ => {}
         }

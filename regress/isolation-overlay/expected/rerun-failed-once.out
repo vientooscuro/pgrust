@@ -1,0 +1,21 @@
+Parsed test spec with 1 sessions
+
+starting permutation: init hashed raised
+step init: SELECT x, (SELECT count(*) FROM rfo_p p JOIN rfo_b b USING (k) WHERE p.x = o.x AND b.v > (SELECT 10 / (o.x - 1))) FROM rfo_o o;
+x|count
+-+-----
+1|    0
+2|    1
+3|    1
+(3 rows)
+
+step hashed: SELECT x, (SELECT count(*) FROM rfo_p p JOIN rfo_b b USING (k) WHERE p.x = o.x AND b.v NOT IN (SELECT 10 / (o.x - 1) FROM rfo_b)) FROM rfo_o o;
+x|count
+-+-----
+1|    0
+2|    1
+3|    1
+(3 rows)
+
+step raised: SELECT x, (SELECT count(*) FROM rfo_b b WHERE b.v > (SELECT 10 / (o.x - 2))) FROM rfo_o o;
+ERROR:  division by zero

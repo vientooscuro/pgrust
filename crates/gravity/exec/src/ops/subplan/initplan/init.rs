@@ -378,11 +378,12 @@ fn shared_slot<'a>(n: usize, members: &[u16], produces: impl Fn(usize) -> Option
 }
 
 /// D1262 (PG's ExecReScanSetParamPlan): a rerun set holding the members of the Init whose cell state is `state` runs again,
-/// so the members run again at the next read of a param, never now: a cell that ran goes STALE; one that never ran, is stale
-/// or failed stays so; one running is a Bug by name. The caller (exec rerun.rs `decide`) clears the params' frame pairs.
+/// so the members run again at the next read of a param, never now: a cell that ran goes STALE, one whose run failed too
+/// (the error was that outer row's, dropped with its call when no row raised it); one that never ran or is stale stays so;
+/// one running is a Bug by name. The caller (exec rerun.rs `decide`) clears the params' frame pairs.
 pub(crate) fn rearm(state: &AtomicU32) -> PgResult<()> {
     match state.load(Ordering::Acquire) {
-        DONE => state.store(STALE, Ordering::Release),
+        DONE | FAILED => state.store(STALE, Ordering::Release),
         RUNNING => return Err(bad("m8_rerun: an InitPlan re-armed inside its own run")),
         _ => {}
     }
@@ -724,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn d1262_a_failed_cell_stays_failed_when_rearmed() {
+    fn a_failed_cell_runs_again_once_rearmed() {
         let l = live(1, &[0]);
         let mut r = Rec::new(Some(gravity_driver::Error::Cancelled));
         l.frame(Some(frame(&mut r)));
@@ -732,9 +733,9 @@ mod tests {
         assert_eq!(unsafe { abi::m8_init_run(ctx, h(&l), 1) }, ERROR);
         let _ = message();
         rearm(cell_state(&l)).expect("a failed cell");
-        assert_eq!(state(&l), FAILED);
-        assert_eq!(unsafe { abi::m8_init_run(ctx, h(&l), 1) }, ERROR);
-        assert_eq!((r.runs.len(), r.reruns.len()), (1, 0));
+        assert_eq!(state(&l), STALE);
+        assert_ne!(unsafe { abi::m8_init_run(ctx, h(&l), 1) }, ERROR);
+        assert_eq!((r.runs.len(), r.reruns.len()), (1, 1));
     }
 
     #[test]

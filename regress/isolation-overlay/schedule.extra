@@ -547,3 +547,4 @@ test: recursion-one-row
 test: scan-key-subplan
 test: record-array-group
 test: recursion-calendar
+test: rerun-failed-once

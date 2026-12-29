@@ -458,6 +458,10 @@ mod tests {
             Ok(())
         }
 
+        fn rerun_members(&mut self, members: &[u16]) -> gravity_driver::Result<()> {
+            self.run_members(members)
+        }
+
         fn prerun_members(&mut self, _reader: usize, members: &[u16]) -> gravity_driver::Result<bool> {
             if !self.wide {
                 return Ok(false);
@@ -568,8 +572,10 @@ mod tests {
         assert_eq!(unsafe { abi::m8_subhash_run(ctx, h(&l.obj.head)) }, ERROR);
         assert_eq!(message(), "gravity: the build's error", "the build's error raises at the probe");
         assert_eq!(unsafe { abi::m8_subhash_run(ctx, h(&l.obj.head)) }, ERROR);
-        assert_eq!(message(), "gravity: m8_subhash_run: the set's build failed earlier in this execution");
+        assert_eq!(message(), "gravity: the build's error", "a later probe of that run too");
         assert_eq!(b.runs.len(), 1);
+        l.obj.rearm().expect("a failed set");
+        assert!(unsafe { abi::m8_subhash_run(ctx, h(&l.obj.head)) } > 0, "the next outer row's run builds again: {}", message());
         l.frame(None);
     }
 

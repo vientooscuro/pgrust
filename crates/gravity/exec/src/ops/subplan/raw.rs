@@ -239,7 +239,7 @@ impl Lazy {
             (t, _) if t != 0 => return Ok(t as i64),
             _ if self.members.is_empty() => return Err(bad("m8_subhash_run: a set built in program order (not LAZY) probed before its seal")),
             (_, RUNNING) => return Err(bad("m8_subhash_run: a LAZY set probed inside its own build")),
-            (_, FAILED) => return Err(bad("m8_subhash_run: the set's build failed earlier in this execution")),
+            (_, FAILED) => return Err(self.failed.borrow().clone().unwrap_or_else(|| bad("m8_subhash_run: the set's build failed earlier in this execution"))),
             (_, DONE) => return Err(bad("m8_subhash_run: a LAZY set reset after its build but not re-armed")),
             _ => {}
         }
@@ -256,7 +256,11 @@ impl Lazy {
         match r {
             Ok(()) if t != 0 => Ok(t as i64),
             Ok(()) => Err(bad("m8_subhash_run: the LAZY set's build ran without sealing it")),
-            Err(e) => Err(glue::pg_error(e)),
+            Err(e) => {
+                let e = glue::pg_error(e);
+                *self.failed.borrow_mut() = Some(e.clone()); // alloc: Cold
+                Err(e)
+            }
         }
     }
 }

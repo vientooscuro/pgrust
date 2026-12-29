@@ -527,7 +527,8 @@ fn run(rt: &RerunRt, ctx: *mut Ctx) -> PgResult<()> {
         (false, true) => refill_set(f, &rt.running, members),
     };
     rt.filled.set(rt.filled.get() || r.is_ok());
-    rt.stale.set(refill && r.is_err());
+    // a run that failed before it filled the kept members leaves some of them run: the next one resets every member
+    rt.stale.set(first && r.is_err());
     rt.runs.set(rt.runs.get() + 1);
     if !held && r.is_ok() && !rt.stores.is_empty() {
         raw::refilled(rt, ctx)?;
@@ -878,6 +879,7 @@ mod tests {
         }
         ls.iter().for_each(|l| l.frame(None));
         assert_eq!(r.runs, [vec![1u16, 2], vec![1, 2], vec![4], vec![2], vec![2]], "a failed run fills nothing; then each set's kept members ran once"); // alloc: Cold
+        assert_eq!(r.refilled, [1], "the run after the failed one resets the kept member too: it may have run before the other failed"); // alloc: Cold
     }
 
     #[test]
