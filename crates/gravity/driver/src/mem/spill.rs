@@ -987,6 +987,11 @@ impl SpillTable {
         Some(h.err.clone()) // alloc: Cold
     }
 
+    /// An error is held for pipeline `region`'s region, in any layer.
+    pub(crate) fn holds_for(&self, region: usize) -> bool {
+        self.nerrs.load(Ordering::Acquire) != 0 && self.held.lock().unwrap_or_else(|p| p.into_inner()).errs.iter().any(|x| x.1 == region)
+    }
+
     /// The held error, without a raise (diagnostics and tests).
     pub fn held(&self) -> Option<Error> {
         self.held.lock().unwrap_or_else(|p| p.into_inner()).errs.last().map(|h| h.0.err.clone())

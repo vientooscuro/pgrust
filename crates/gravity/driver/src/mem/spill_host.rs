@@ -316,11 +316,9 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
             crate::mem::grow::note_spillable(n);
             Ok(r as i64)
         }
-        // op 14: the held (deferred) error raised on this thread, its host payload stashed again; 0 when nothing is held
-        SPILL_RAISE_HELD => match n.spill_table().raise_held() {
-            Some(e) => Err(e),
-            None => Ok(0),
-        },
+        // op 14: the held (deferred) error raised on this thread, its host payload stashed again. Asked only over a region
+        // whose fill failed, so with nothing held its error was dropped (a layer keeps its first): refused, never read as empty
+        SPILL_RAISE_HELD => Err(n.spill_table().raise_held().unwrap_or_else(|| Error::Refused("graph: a region whose fill failed read after its held error was dropped".into()))),
         _ => Err(Error::host(format!("gravity: spill: unknown op {op}"))), // alloc: Cold
     }
 }

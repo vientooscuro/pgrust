@@ -460,7 +460,7 @@ pub unsafe extern "C" fn out_grow(ctx: *mut Ctx, bytes: u64) -> i64 {
     spill(ctx, SPILL_OUT_GROW, bytes)
 }
 
-/// The held build error raised (`SPILL_RAISE_HELD`): the error status for the IR's raise exit, or 0 when nothing is held.
+/// The held build error raised (`SPILL_RAISE_HELD`): the error status for the IR's raise exit (a refusal when nothing is held).
 /// # Safety — `ctx` is bound.
 #[inline(never)]
 pub unsafe fn raise_held(ctx: *mut Ctx) -> i64 {

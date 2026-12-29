@@ -61,7 +61,7 @@ pub(crate) fn image_bytes(program: &Program, derive: &dyn Derive, role: Role) ->
         // `producers` (an `opened`-wide bit set per slot; D3933: unreserved, it ran an 80-way join's arena out) and the
         // schedule
         let pw = gravity_program::laneset::words_for(np);
-        bytes += round8(nslots * size_of::<SlotRegion>()) + gravity_program::laneset::words_for(nslots) * 8 + pw * 8 + nslots * pw * 8 + crate::lives::Schedule::<ArenaRef>::arena_bytes(program);
+        bytes += round8(nslots * size_of::<SlotRegion>()) + gravity_program::laneset::words_for(nslots) * 8 + 2 * pw * 8 + nslots * pw * 8 + crate::lives::Schedule::<ArenaRef>::arena_bytes(program);
     }
     bytes + round8(nregions(nsites) * size_of::<(usize, usize)>()) + round8(l.exec_bytes as usize) + CONTROL_SLACK
 }

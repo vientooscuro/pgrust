@@ -291,6 +291,16 @@ impl Node {
     }
 
     /// M8 (RT-2f): 0 fresh / parked, 1 done, 2 failed.
+    /// Pipeline `p` is the last member of a pulled set a pull has reached, or one of its producers already run.
+    pub(crate) fn has_pulled(&self, p: usize) -> bool {
+        self.pulls.iter().any(|x| x.last as usize == p || x.ran.contains(&(p as u16)))
+    }
+
+    /// Pipeline `p` is a pulled set's last member, stopped by its budget: the next pull resumes it.
+    pub(crate) fn is_parked(&self, p: usize) -> bool {
+        self.pulls.iter().any(|x| x.last as usize == p && matches!(x.phase, PullPhase::Parked { .. }))
+    }
+
     pub(crate) fn pull_phase(&mut self, last: u16) -> u8 {
         match self.pull_of(last).phase {
             PullPhase::Done => 1,

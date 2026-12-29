@@ -146,3 +146,95 @@ fn an_init_sets_lazy_build_runs_once_at_its_probes_first_row() {
     assert_eq!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Done);
     entry.end(exec, true);
 }
+
+/// The feeder (0) of lazy build 1, both lazy for probe 2, and the owner (3) of the set {1, 2}.
+static FED: AtomicU32 = AtomicU32::new(0);
+unsafe extern "C-unwind" fn k_feed(ctx: *mut Ctx) -> i64 {
+    FED.fetch_add(1, Relaxed);
+    k_range_count(ctx)
+}
+unsafe extern "C-unwind" fn k_fed_build(ctx: *mut Ctx) -> i64 {
+    BUILDS.fetch_add(1, Relaxed);
+    let n = count_sum(consumed(ctx, 0)).count(0);
+    PROBE_READ.store(n, Relaxed);
+    DONE
+}
+unsafe extern "C-unwind" fn k_waits(ctx: *mut Ctx) -> i64 {
+    if (*ctx).flags & 1 << FLAG_PENDING_SHIFT != 0 { build_wait(0) } else { DONE }
+}
+
+fn fed_program() -> Program {
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2])];
+    let breaker = |slot| End::Breaker(Breaker::sized(BreakerKind::PlainAgg, COUNT_SUM_BYTES).in_slot(slot));
+    let mut feed = Pipeline::serial(0, breaker(0), Reason::Host);
+    // kept past its last reader's first run, as the lowering declares it (lowerv4 frame.rs, D1005)
+    (feed.lazy_for, feed.live_through) = (2, 3);
+    let mut build = Pipeline::serial(-1, breaker(1), Reason::NoDrivingSite).consuming(&[0]);
+    build.lazy_for = 2;
+    let probe = Pipeline::serial(-1, breaker(2), Reason::NoDrivingSite).consuming(&[1]);
+    let owner = Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[2]);
+    let pipes = [(feed, Code::hand(k_feed)), (build, Code::hand(k_fed_build)), (probe, Code::hand(k_waits)), (owner, Code::hand(k_noop))];
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    rerun_set(Program::with_pipelines(Layout { nsites: 1, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 }, &sites, &cols, WritePlan::SELECT, pipes), &[1, 2])
+}
+
+/// The lazy build's feeder is no member of the set (PG keeps the Sort or Hash it fills across the rescans): each wait runs
+/// the build again and the feeder at the first one only.
+#[test]
+fn a_rerun_sets_lazy_build_leaves_a_feeder_outside_the_set_as_it_ran() {
+    let _g = serial();
+    FED.store(0, Relaxed);
+    let program = Arc::new(fed_program());
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(8 << 20))).unwrap();
+    assert!(entry.skip_lazy(&mut exec).unwrap() && entry.skip_lazy(&mut exec).unwrap(), "the build and its feeder step past in order");
+    entry.skip_rerun(&mut exec, 3).unwrap();
+    let mut once = -1;
+    for i in 1..=4 {
+        let builds = BUILDS.load(Relaxed);
+        entry.rerun_nested(&mut exec, &mut b, &[1, 2], &mut run_member).unwrap();
+        assert_eq!((BUILDS.load(Relaxed) - builds, FED.load(Relaxed)), (1, 1), "rerun {i}: the build runs again, its feeder does not");
+        let read = PROBE_READ.load(Relaxed);
+        once = if once < 0 { read } else { once };
+        assert!(read > 0 && read == once, "rerun {i}: the build reads the rows the feeder left ({read})");
+    }
+    assert_eq!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Done);
+    entry.end(exec, true);
+}
+
+/// The same feeder failing in the set's first run: opened is not filled, so the next run's wait runs it from its start, and the
+/// build reads all its rows, neither the first run's part of them nor both.
+#[test]
+fn a_feeder_that_failed_runs_from_its_start_at_the_next_wait() {
+    let _g = serial();
+    let program = Arc::new(fed_program());
+    let read = |fails: bool| {
+        FED.store(0, Relaxed);
+        let table = RangeTable::new(24, 10);
+        let mut derive = FakeDerive::ranges(table.clone());
+        let mut entry = Entry::new(2);
+        let flag = AtomicU8::new(0);
+        let mut sink = LegSink::new();
+        let mut b = binding(&THR, &[0], &mut sink, &flag);
+        let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(8 << 20))).unwrap();
+        assert!(entry.skip_lazy(&mut exec).unwrap() && entry.skip_lazy(&mut exec).unwrap());
+        entry.skip_rerun(&mut exec, 3).unwrap();
+        if fails {
+            table.fail_block.store(5, Relaxed);
+            entry.rerun_nested(&mut exec, &mut b, &[1, 2], &mut run_member).unwrap_err();
+            table.fail_block.store(u64::MAX, Relaxed);
+        }
+        PROBE_READ.store(-1, Relaxed);
+        entry.rerun_nested(&mut exec, &mut b, &[1, 2], &mut run_member).unwrap();
+        entry.end(exec, true);
+        (FED.load(Relaxed), PROBE_READ.load(Relaxed))
+    };
+    let (once, rows) = read(false);
+    assert!(once == 1 && rows > 0);
+    assert_eq!(read(true), (2, rows), "the failed run's rows are dropped, all are read again");
+}

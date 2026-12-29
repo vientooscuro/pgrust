@@ -387,6 +387,8 @@ pub struct Node {
     slot_life: slotlife::SlotLives,
     /// Bit per pipeline: its slot opened this execution (a resumed call does not reopen).
     opened: ArenaVec<u64>,
+    /// Bit per pipeline: its production ended (`end_production`) since it last opened; one that failed stays opened only.
+    ended: ArenaVec<u64>,
     /// rearm E3: per slot, its producers' bits (as `opened`'s words, `opened.len()` words a slot): what `reset_in_place`
     /// unsets at each rerun, with no walk of the program's pipelines.
     producers: ArenaVec<u64>,
@@ -495,6 +497,8 @@ impl Node {
         let mut opened: ArenaVec<u64> = ArenaVec::with_capacity_in(gravity_program::laneset::words_for(program.pipelines.len()), a);
         opened.resize(gravity_program::laneset::words_for(program.pipelines.len()), 0);
         let pw = opened.len();
+        let mut ended: ArenaVec<u64> = ArenaVec::with_capacity_in(pw, a);
+        ended.resize(pw, 0);
         let mut producers: ArenaVec<u64> = ArenaVec::with_capacity_in(nslots * pw, a);
         producers.resize(nslots * pw, 0);
         for (m, pipe) in program.pipelines.iter().enumerate() {
@@ -505,7 +509,7 @@ impl Node {
         let sched = crate::lives::Schedule::of_in(&program, a);
         let exec_mark = a.mark();
         let rels = inner.rels_read();
-        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, producers, later_claim: false, masked: false, rechecks: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
+        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, ended, producers, later_claim: false, masked: false, rechecks: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
         node.inner.spill = &mut *node.spill as *mut SpillTable;
         node.inner.spill_index = 0;
         node
@@ -790,10 +794,12 @@ impl Node {
 
     pub(crate) fn mark_opened(&mut self, pipeline: usize) {
         gravity_program::laneset::set(&mut self.opened, pipeline);
+        gravity_program::laneset::unset(&mut self.ended, pipeline);
     }
 
     pub(crate) fn clear_opened(&mut self) {
         self.opened.fill(0);
+        self.ended.fill(0);
     }
 
     /// D824 (V4R-298): lazy build `b`'s slot opened zeroed at `share` before `b` runs (its outer-first probe's pipeline opens
@@ -871,8 +877,9 @@ impl Node {
         }
         // its members open again (their sites' per-open words, their partials; `open_slot` adopts the region)
         let pw = self.opened.len();
-        for (o, p) in self.opened.iter_mut().zip(&self.producers[slot as usize * pw..(slot as usize + 1) * pw]) {
+        for ((o, e), p) in self.opened.iter_mut().zip(self.ended.iter_mut()).zip(&self.producers[slot as usize * pw..(slot as usize + 1) * pw]) {
             *o &= !p;
+            *e &= !p;
         }
         self.spill.begin_life(slot);
         self.settle_handed();
@@ -889,6 +896,7 @@ impl Node {
     /// re-opens a slot's producers so).
     pub(crate) fn reopen(&mut self, p: usize) {
         gravity_program::laneset::unset(&mut self.opened, p);
+        gravity_program::laneset::unset(&mut self.ended, p);
     }
 
     /// D2701: every slot pipeline `p` consumes is kept for the statement (`free_after` leaves it, `settle_regions` frees it).
@@ -1927,7 +1935,39 @@ impl Node {
     /// the region its first arm opened) and the run's last arm owns. A section's partials still go to the files
     /// (close_section: a record table has no serial fold), which spills the stream, so the leader's remainder follows them.
     pub(crate) fn end_production(&mut self, p: usize) -> Result<()> {
-        self.seal_spill(p)
+        self.seal_spill(p)?;
+        self.mark_ended(p);
+        Ok(())
+    }
+
+    pub(crate) fn mark_ended(&mut self, p: usize) {
+        gravity_program::laneset::set(&mut self.ended, p);
+    }
+
+    /// Pipeline `p`'s finish failed after its last call ended.
+    pub fn mark_unended(&mut self, p: usize) {
+        gravity_program::laneset::unset(&mut self.ended, p);
+    }
+
+    /// Pipeline `p` ran to its production's end and its slot still holds what it made (or its arms' run ended before it,
+    /// `arm_ended`).
+    pub(crate) fn stands(&self, p: usize) -> bool {
+        let live = || self.program.pipelines[p].produces().is_none_or(|s| self.slot_live(s));
+        self.arm_ended(p) || self.is_opened(p) && gravity_program::laneset::has(&self.ended, p) && live()
+    }
+
+    /// Pipeline `p` runs at a reader's pulls, which have begun, or at its rerun set's owner's calls.
+    pub(crate) fn on_demand(&self, p: usize) -> bool {
+        self.has_pulled(p) || self.program.v4.as_deref().is_some_and(|d| d.lifetimes.member(p as u16).is_some())
+    }
+
+    /// Pipeline `p`, opened by a run that failed, starts over at its next one: what its slot holds is dropped.
+    pub(crate) fn restart(&mut self, p: usize) {
+        if let Some(slot) = self.program.pipelines[p].produces().filter(|&s| self.slot_live(s)) {
+            self.keep_member(slot);
+            self.reset_in_place(slot);
+        }
+        self.reopen(p);
     }
 
     /// What the parked Node keeps open for the sources (addition i of §1.10).
@@ -2062,7 +2102,7 @@ impl Node {
     pub(crate) fn reset_timed(&mut self, t: &mut Option<u64>) {
         assert_eq!(self.state, NodeState::Built, "reset on a {:?} node", self.state);
         self.slot_life.clear();
-        self.opened.fill(0);
+        self.clear_opened();
         self.pulls.clear();
         self.held_sites.clear();
         self.late_rows.clear();

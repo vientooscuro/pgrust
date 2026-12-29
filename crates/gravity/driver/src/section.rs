@@ -1895,11 +1895,15 @@ impl Entry {
         match (&r, ok) {
             (Ok(()), true) => {
                 node.free_after(pipeline);
-                exec.mark_opened(pipeline);
+                node.mark_opened(pipeline);
+                node.mark_ended(pipeline);
                 exec.advance_pipeline();
                 exec.set_state(if last { ExecState::Done } else { ExecState::Running });
             }
-            _ => exec.set_state(ExecState::Failed),
+            _ => {
+                node.mark_unended(pipeline);
+                exec.set_state(ExecState::Failed);
+            }
         }
         r
     }

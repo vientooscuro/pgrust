@@ -358,7 +358,50 @@ fn lazy_build(program: &Program, q: usize, consumed: u8) -> Result<usize> {
 /// D2652 (material): so is a settled union's earlier feed (`feed_mate`), whose slot names no reader at all.
 fn fed_lazy(program: &Program, p: usize, b: usize, q: usize) -> bool {
     stack_depth_core::check_stack_depth_or_panic();
-    p == b || program.pipelines[p].lazy_for as usize == q && (p + 1..=b).any(|m| (program.producers_of(m).any(|x| x == p) || run_mate(program, p, m) || feed_mate(program, p, m)) && fed_lazy(program, m, b, q))
+    p == b || program.pipelines[p].lazy_for as usize == q && (p + 1..=b).any(|m| feeds(program, p, m) && fed_lazy(program, m, b, q))
+}
+
+/// The pipelines lazy build `b`'s wait runs, ascending, `b` last: those fed into it (`fed_lazy`), but for one that is left as
+/// it is, and what feeds that one alone. Left are: a producer that stands (`Node::stands`: one outside the set running again,
+/// its product kept, D1430), a pulled set's parked plan (the next pull resumes it) and a build whose own error is still
+/// held (its reader raises it). Any other that ran already failed, or a hold passed it: it starts over where nothing but its
+/// own slot has to (`starts_over`), else the statement is refused, never built over what a failed run left.
+fn wait_runs(node: &Node, program: &Program, b: usize, q0: usize) -> Result<Vec<usize>> {
+    let slot = |p: usize| program.pipelines[p].produces();
+    let mut runs = vec![b]; // alloc: Exec
+    for p in (0..b).rev().filter(|&p| fed_lazy(program, p, b, q0)) {
+        if !runs.iter().any(|&m| feeds(program, p, m)) {
+            continue;
+        }
+        // an arm of a run that starts over starts over with it: they share the slot
+        let shared = slot(p).is_some() && runs.iter().any(|&m| slot(m) == slot(p));
+        if !shared && (node.stands(p) || node.is_parked(p) || node.spill.holds_for(p)) {
+            continue;
+        }
+        if node.is_opened(p) && !starts_over(node, program, p) {
+            return Err(Error::Refused(format!("graph: pipeline {p} failed under a lazy build that runs again, over a pulled plan, a rerun set's member or a slot no longer live").into())); // alloc: Cold
+        }
+        runs.push(p); // alloc: Exec
+    }
+    runs.reverse();
+    Ok(runs)
+}
+
+/// Pipeline `p`'s product reaches pipeline `m`: `m` reads it, or both are arms of one production.
+fn feeds(program: &Program, p: usize, m: usize) -> bool {
+    program.producers_of(m).any(|x| x == p) || run_mate(program, p, m) || feed_mate(program, p, m)
+}
+
+/// Pipeline `p`, opened before, may run from its start by itself (`Node::restart`): its slot is live, and neither it nor
+/// anything below it is run on demand, whose own state would have to start over with it.
+fn starts_over(node: &Node, program: &Program, p: usize) -> bool {
+    let mut below = vec![p]; // alloc: Exec
+    for x in (0..p).rev() {
+        if below.iter().any(|&m| feeds(program, x, m)) {
+            below.push(x); // alloc: Exec
+        }
+    }
+    program.pipelines[p].produces().is_none_or(|s| node.slot_live(s)) && !below.iter().any(|&x| node.on_demand(x))
 }
 
 /// D2652: pipeline `p` is a deferred producer whose production no pipeline reads (`last_consumer`): a settled union's feed
@@ -958,7 +1001,14 @@ impl Entry {
         debug_assert!(b < q, "a build wait for a later pipeline's lazy build");
         let program = exec.node.program().clone();
         let _demand = crate::ahead_trace::demand(crate::ahead_trace::Origin::BuildWait, &program, b);
-        let r = self.out_of_order(exec, binding, &mut (0..q).filter(|&p| fed_lazy(&program, p, b, q0)), run);
+        let r = wait_runs(&exec.node, &program, b, q0).and_then(|runs| {
+            for &p in runs.iter().filter(|&&p| p != b) {
+                if exec.node.is_opened(p) {
+                    exec.node.restart(p);
+                }
+            }
+            self.out_of_order(exec, binding, &mut runs.iter().copied(), run)
+        });
         match r {
             Ok(()) => {
                 exec.node.built_pending(b);

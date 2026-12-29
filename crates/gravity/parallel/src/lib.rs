@@ -1380,13 +1380,20 @@ unsafe fn run_arm_now<D: AsDerive + ?Sized>(entry: &mut Entry, exec: &mut Exec, 
             };
             if let Some(slot) = pipe.produces().filter(|_| !held && !exec.node().arm_continues(p)) { // finishes like the serial arm; a keyed site-less producer owns by index first (D109); an arm that continues its run folds only (D393b)
                 let merge = plan.merge_for(p);
-                if let Some(pbits) = entry.owner_bits_of(exec, p, merge) {
-                    // SAFETY: this call's contract; the borrow ends with the owners (no nested run)
-                    if !own_run_end(entry, exec, binding, unsafe { (*derive).as_derive() }, pool, plan, (p, legs), merge)? {
-                        entry.own_single_of(exec, p, merge, pbits)?;
+                // `run_pipeline` ended it at its last call: not when its finish fails
+                let done: Result<()> = (|| {
+                    if let Some(pbits) = entry.owner_bits_of(exec, p, merge) {
+                        // SAFETY: this call's contract; the borrow ends with the owners (no nested run)
+                        if !own_run_end(entry, exec, binding, unsafe { (*derive).as_derive() }, pool, plan, (p, legs), merge)? {
+                            entry.own_single_of(exec, p, merge, pbits)?;
+                        }
                     }
+                    merge.finish(&mut exec.node_mut().leader_state(slot, binding.sink))
+                })();
+                if done.is_err() {
+                    exec.node_mut().mark_unended(p);
                 }
-                merge.finish(&mut exec.node_mut().leader_state(slot, binding.sink))?;
+                done?;
             }
         }
     }

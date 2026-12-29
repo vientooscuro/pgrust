@@ -612,6 +612,15 @@ fn rerun_producer_now(entry: &mut gravity_driver::Entry, exec: &mut Exec, bindin
 /// The one partial a width-1 producer leaves: owned when the merge partitions (`own_single`), then the merge's finish (a partitioned
 /// breaker whose finish has no room spills the partial instead).
 fn finish_single(entry: &mut gravity_driver::Entry, exec: &mut Exec, binding: &mut Binding<'_>, merge: &dyn Merge, p: usize, slot: u8) -> gravity_driver::Result<()> {
+    // a producer with no driving site is ended by its last call (`run_pipeline`): not when its finish fails
+    let r = finish_single_now(entry, exec, binding, merge, p, slot);
+    if r.is_err() {
+        exec.node_mut().mark_unended(p);
+    }
+    r
+}
+
+fn finish_single_now(entry: &mut gravity_driver::Entry, exec: &mut Exec, binding: &mut Binding<'_>, merge: &dyn Merge, p: usize, slot: u8) -> gravity_driver::Result<()> {
     let pipe = exec.node().program().pipelines[p];
     // D292: a slot no claim reached is opened before the merge touches it
     entry.open_unclaimed_of(exec, p)?;
