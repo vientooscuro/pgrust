@@ -7,7 +7,7 @@
 #![allow(unsafe_code)]
 
 use gravity_abi::PtrWord;
-use gravity_abi::breaker::{num_add, FloatOverflow, HashAgg, KeyKind, OwnerFns, OwnerTop, Rec, RecordLayout, SlotKind, DENSE_TABLE_FLOOR, HASHAGG_HDR, KEY_CHECK_KEYS, LAYOUT_IMPLICIT_COUNT, MOVING, ORDER_KEY, ORDER_NONE, OWNERTOP_HDR, OWNER_PARAMS, REDUCE_FLUSH, T1, T1_MAX_PARTS};
+use gravity_abi::breaker::{num_add, FloatOverflow, HashAgg, KeyKind, OwnerFns, OwnerTop, Rec, RecordLayout, SlotKind, DENSE_TABLE_FLOOR, HASHAGG_HDR, KEY_CHECK_KEYS, LAYOUT_IMPLICIT_COUNT, MOVING, ORDER_KEY, ORDER_NONE, OWNERTOP_HDR, OWNER_PARAMS, REDUCE_FLUSH, T1, T1_HDR, T1_MAX_PARTS, T1_SIDE_BYTES};
 use gravity_abi::hash::KeyHash;
 use gravity_abi::status::{raise, raised, unsupported, UNSUPPORTED_DOMAIN, UNSUPPORTED_SCRATCH};
 use gravity_abi::Site;
@@ -362,6 +362,7 @@ pub fn distinct_fns_dense(d: &OwnerDesc, spill_bits: u8, dense: Option<(i64, i64
 /// and W8, arms interleaved): every statement within 0.98..1.02 of 256 KiB, rows identical, so the value is not tuned
 /// to a benchmark. Swept on the exec owner's copy (owner.rs `distinct_open`); the hand arm t3.rs mirrors it.
 const ROUND2_T1_BYTES: u64 = 256 << 10;
+const ROUND2_BITS_MIN: u8 = 3;
 /// `OwnerTop.resume` after the round's end: the empty accumulator of `count(DISTINCT x)` alone was written.
 const ZERO_WRITTEN: u32 = u32::MAX;
 
@@ -541,14 +542,27 @@ fn distinct_geometry(p: &Params, bytes: usize) -> Option<Geometry> {
         let r2_bytes = (rest / 4) & !7;
         let dense_off = r2_off + r2_bytes;
         let table_off = dense_off + dense_bytes(span, pair_slots(&p.layout), p.acc.size() as usize) + MARKER;
-        if r2_bytes >= 4096 && table_off + DENSE_TABLE_FLOOR <= bytes {
+        if r2_bytes >= round2_least(p) && table_off + DENSE_TABLE_FLOOR <= bytes {
             return Some(Geometry { r2_off, r2_end: dense_off, dense_off, table_off });
         }
     }
     let marker = if p.dense.is_some() { MARKER } else { 0 };
     let r2_bytes = (rest / 2) & !7;
     let table_off = r2_off + r2_bytes;
-    (r2_bytes >= 4096 + marker && table_off + HASHAGG_HDR + 2 * p.rec <= bytes).then_some(Geometry { r2_off, r2_end: table_off - marker, dense_off: table_off, table_off })
+    (r2_bytes >= round2_least(p) + marker && table_off + HASHAGG_HDR + 2 * p.rec <= bytes).then_some(Geometry { r2_off, r2_end: table_off - marker, dense_off: table_off, table_off })
+}
+
+/// The round-2 region a phase-1 table of `ROUND2_BITS_MIN` partitions can be laid in.
+fn round2_least(p: &Params) -> usize {
+    (T1_HDR + (12 << ROUND2_BITS_MIN) + T1_SIDE_BYTES + 64 + 8 * p.acc.size() as usize).max(4096)
+}
+
+/// The round-2 partitions: the planned groups', bounded to what `r2_bytes` holds a chain head and two records of each
+/// for. A region sized by the counted records can be far smaller than the plan's. The owners of one phase agree, their regions
+/// being equal.
+fn round2_bits(p: &Params, r2_bytes: usize) -> u8 {
+    let fit = (r2_bytes / 2 / (16 + 2 * p.acc.size() as usize)).max(1).ilog2() as u8;
+    gravity_kernels::table::params::spill_bits(p.groups.max(1) as u64, p.acc.size()).min(fit).max(ROUND2_BITS_MIN)
 }
 
 /// The dense round 1's area (lower.md §6.12.4): the group's accumulator at `key - lo`, opened on first sight,
@@ -813,7 +827,7 @@ unsafe fn distinct_open(params: *const u64, owner: *mut u8, bytes: usize) -> i64
     let Some(Geometry { r2_off, r2_end, dense_off, table_off }) = distinct_geometry(&p, bytes) else { return unsupported(UNSUPPORTED_SCRATCH) };
     let acc = p.acc;
     let groups = p.groups.max(1) as u64;
-    let pbits2 = gravity_kernels::table::params::spill_bits(groups, acc.size()).max(3);
+    let pbits2 = round2_bits(&p, r2_end - r2_off);
     let r2 = owner.add(r2_off);
     core::ptr::write_bytes(r2, 0, 64);
     let r2_bytes = (r2_end - r2_off) as u32;
