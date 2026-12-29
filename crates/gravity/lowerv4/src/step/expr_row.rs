@@ -183,7 +183,7 @@ pub(crate) fn stored_image<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer
                     (reads_header_width(funcid) && varlena(px, t) && px.gx.facts.packable(t)).then_some(STORED_SIZE)
                 }
             });
-            hit = why.filter(|&w| !kept(px, a, &|v| vouched(px, at, outer, returning, node, v) || w == STORED_SIZE && !returning && below(px, node, v)));
+            hit = why.filter(|&w| !kept(px, a, &|v, made| vouched(px, at, outer, returning, node, v, made) || w == STORED_SIZE && !returning && below(px, node, v)));
         }
         hit.is_none()
     });
@@ -224,32 +224,30 @@ fn composite(catalog: &dyn gravity_expr::Catalog<'_>, t: u32) -> bool {
     t == RECORDOID || catalog.support(Support::Natts(t)).is_ok_and(|n| n > 0)
 }
 
-/// Every column whose own datum `e` may hand on satisfies `f`. A value made in the expression has PostgreSQL's bytes, but
-/// beside a column read past a copy (`Px::copied`) the size reader could not tell its 4-byte header from a lost short one.
-fn kept<'p>(px: &Px<'_, 'p>, e: Node<'p>, f: &dyn Fn(Node<'p>) -> bool) -> bool {
-    fn each<'p>(e: Node<'p>, made: &mut bool, f: &dyn Fn(Node<'p>) -> bool) -> bool {
+/// Every column whose own datum `e` may hand on satisfies `f`, told whether `e` may hand on a value made in the expression
+/// too. That one has PostgreSQL's bytes, but beside a column read past a copy (`Px::copied`) the size reader could not
+/// tell its 4-byte header from a lost short one.
+fn kept<'p>(px: &Px<'_, 'p>, e: Node<'p>, f: &dyn Fn(Node<'p>, bool) -> bool) -> bool {
+    fn each<'p>(e: Node<'p>, f: &mut dyn FnMut(Node<'p>) -> bool) -> bool {
         crate::stack_check();
-        if e.as_var().is_some() {
-            return f(e);
-        }
         if let Some(a) = e.as_relabel_type().map(|r| r.arg).or_else(|| e.as_coerce_to_domain().map(|c| c.arg)) {
-            return each(a, made, f);
+            return each(a, f);
         }
         if let Some(c) = e.as_case_expr() {
-            return c.args.iter().filter_map(|w| w.as_case_when()?.result).chain(c.defresult).all(|r| each(r, made, f));
+            return c.args.iter().filter_map(|w| w.as_case_when()?.result).chain(c.defresult).all(|r| each(r, f));
         }
         if let Some(n) = e.as_null_if_expr() {
-            return n.args.iter().next().is_none_or(|a| each(a, made, f));
+            return n.args.iter().next().is_none_or(|a| each(a, f));
         }
-        let Some(args) = e.as_coalesce_expr().map(|c| &c.args).or_else(|| e.as_min_max_expr().map(|m| &m.args)) else {
-            // a NULL has no header
-            *made |= e.as_const().is_none_or(|c| !c.constisnull);
-            return true;
-        };
-        args.iter().all(|a| each(a, made, f))
+        match e.as_coalesce_expr().map(|c| &c.args).or_else(|| e.as_min_max_expr().map(|m| &m.args)) {
+            Some(args) => args.iter().all(|a| each(a, f)),
+            None => f(e),
+        }
     }
-    let (before, mut made) = (px.copied.replace(false), false);
-    let ok = each(e, &mut made, f);
+    // a NULL has no header
+    let made = !each(e, &mut |x| x.as_var().is_some() || x.as_const().is_some_and(|c| c.constisnull));
+    let before = px.copied.replace(false);
+    let ok = each(e, &mut |x| x.as_var().is_none() || f(x, made));
     let crossed = px.copied.get();
     px.copied.set(before || crossed);
     ok && !(crossed && made)
@@ -259,7 +257,7 @@ fn kept<'p>(px: &Px<'_, 'p>, e: Node<'p>, f: &dyn Fn(Node<'p>) -> bool) -> bool 
 /// `node`, which reads it through one projection: `None` when none does, else whether the copy can change nothing in it.
 /// An Agg copies its groups' first rows, but a hashed one reads its input's own slot, as a Result does; and a copy of the
 /// slot of a scan that does not project is the stored tuple's bytes.
-fn copy_keeps<'p>(px: &Px<'_, 'p>, k: usize, node: Node<'p>, v: &types_nodes::primnodes::Var<'p>) -> Option<bool> {
+fn copy_keeps<'p>(px: &Px<'_, 'p>, k: usize, node: Node<'p>, v: &types_nodes::primnodes::Var<'p>, made: bool) -> Option<bool> {
     const AGG_PLAIN: u32 = 0;
     const AGG_HASHED: u32 = 2;
     let facts = px.gx.facts;
@@ -274,23 +272,23 @@ fn copy_keeps<'p>(px: &Px<'_, 'p>, k: usize, node: Node<'p>, v: &types_nodes::pr
         matches!(n.node_tag(), T::T_SeqScan | T::T_IndexScan | T::T_BitmapHeapScan | T::T_TidScan | T::T_TidRangeScan | T::T_SampleScan)
     };
     let direct = child.is_some_and(|c| heap(c) || c.as_append().is_some_and(|a| a.appendplans.iter().all(heap)));
-    if facts.stored_short(relid, v.varattno) {
-        let own_slot = direct && reader.is_some_and(|n| n.as_agg().is_some_and(|a| a.aggstrategy == AGG_HASHED) || n.as_result().is_some());
-        return (!own_slot).then_some(true);
-    }
-    // a value with a 4-byte header: PostgreSQL may sort where this plan hashes, so only an ungrouped Agg has one answer
-    px.unfiled.set(true);
     let natts = facts.rel(relid).map_or(0, |r| r.natts) as usize;
     let whole = |c: Node<'p>| {
         let list = &c.as_plan()?.targetlist;
         let own = |(i, t): (usize, Node<'_>)| t.as_target_entry().and_then(|t| t.expr.as_var()).is_some_and(|x| x.varlevelsup == 0 && x.varno == v.varno && x.varattno as usize == i + 1);
         Some(list.len() == natts && list.iter().enumerate().all(own))
     };
-    let ungrouped = reader.is_some_and(|n| n.as_agg().is_some_and(|a| a.aggstrategy == AGG_PLAIN));
-    if ungrouped && child.is_some_and(|c| heap(c) && whole(c) == Some(true)) && !facts.always_projects(relid) {
-        return None;
+    // PostgreSQL may sort where this plan hashes, so only an ungrouped Agg reads such a slot in every plan
+    let stored_tuple = || {
+        px.unfiled.set(true);
+        let ungrouped = reader.is_some_and(|n| n.as_agg().is_some_and(|a| a.aggstrategy == AGG_PLAIN));
+        ungrouped && child.is_some_and(|c| heap(c) && whole(c) == Some(true)) && !facts.always_projects(relid)
+    };
+    if facts.stored_short(relid, v.varattno) {
+        let own_slot = direct && reader.is_some_and(|n| n.as_agg().is_some_and(|a| a.aggstrategy == AGG_HASHED) || n.as_result().is_some());
+        return (!own_slot && !(made && stored_tuple())).then_some(true);
     }
-    Some(false)
+    (!stored_tuple()).then_some(false)
 }
 
 /// The plan node that evaluates expression `node` over its input's rows: in its target list or qual, an Agg's only as an
@@ -327,7 +325,7 @@ fn reader<'p>(stmt: &'p types_nodes::plannodes::PlannedStmt<'p>, node: Node<'p>)
 /// through `outer`'s entry or the last projection before step `at.1`. Any other column read (a whole row through
 /// `OUTER_VAR` or past the scan's lists, an `INNER_VAR`, a breaker's or another scan's column) may hold PostgreSQL's
 /// packed copy.
-fn vouched<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer<'_, 'p>, returning: bool, node: Node<'p>, e: Node<'p>) -> bool {
+fn vouched<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer<'_, 'p>, returning: bool, node: Node<'p>, e: Node<'p>, made: bool) -> bool {
     let entry = |t: Node<'p>| t.as_target_entry().map_or(t, |t| t.expr);
     let Some(v) = e.as_var() else { return true };
     if v.varlevelsup != 0 || returning || v.varreturningtype != VarReturningType::VAR_RETURNING_DEFAULT {
@@ -335,7 +333,7 @@ fn vouched<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer<'_, 'p>, return
     }
     let read = |t: Node<'p>| {
         let Some(v) = entry(t).as_var().filter(|_| stored_column(px, at.0, entry(t))) else { return false };
-        let keeps = copy_keeps(px, at.0, node, v);
+        let keeps = copy_keeps(px, at.0, node, v, made);
         if keeps == Some(true) {
             px.copied.set(true);
         }
