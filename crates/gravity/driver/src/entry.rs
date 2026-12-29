@@ -1250,7 +1250,9 @@ impl Entry {
         }
         match exec.node.pull_phase(last) {
             1 => return Ok(Pulled::Done),
-            2 => return Err(Error::Refused(format!("gravity: a pulled set (pipeline {last}) read again after its error (M8 RT-2f)").into())), // alloc: Cold
+            // its error is held for a build whose probe met no row, or was the reader's: another reader, or the statement's end,
+            // pulls the plan that raised (PG's ExecPostprocessPlan runs the CTE an empty join never read)
+            2 => return Err(exec.node.spill.raise_only_held().unwrap_or_else(|| Error::Refused(format!("gravity: a pulled set (pipeline {last}) read again after its error (M8 RT-2f)").into()))), // alloc: Cold
             _ => {}
         }
         // D2605: a data-modifying CTE's writer binds at its set's first pull (PG's fireBSTriggers at its ModifyTable's first

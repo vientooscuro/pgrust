@@ -11,6 +11,10 @@ id|marked
 step cellread: WITH c AS (UPDATE ot SET v = v + 1 RETURNING id) SELECT ot.id, ot.xmax <> 0 AS marked FROM ot JOIN c USING (id) ORDER BY 1;
 ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
 
+starting permutation: unread
+step unread: WITH w AS (INSERT INTO of SELECT g FROM generate_series(1, 9) g RETURNING a) SELECT * FROM oe JOIN w ON oe.x = w.a;
+ERROR:  new row for relation "of" violates check constraint "of_a_check"
+
 starting permutation: set
 step set: WITH c AS (INSERT INTO os SELECT set_config('my.v', '2', false)::int) SELECT current_setting('my.v');
 current_setting

@@ -915,7 +915,17 @@ impl SpillTable {
     /// this thread for the raise (`HELD_HOOKS.restash`); `None` when none is. It stays for the next raiser.
     pub fn raise_held(&self, slot: u8) -> Option<Error> {
         let h = self.held_lock();
-        let h = &h.iter().find(|x| x.slot == Some(slot))?.e;
+        self.raise(&h.iter().find(|x| x.slot == Some(slot))?.e)
+    }
+
+    /// `raise_held` of the one error held, whatever its slot; `None` when several are.
+    pub fn raise_only_held(&self) -> Option<Error> {
+        let h = self.held_lock();
+        let [one] = &h[..] else { return None };
+        self.raise(&one.e)
+    }
+
+    fn raise(&self, h: &HeldError) -> Option<Error> {
         if let (Some(p), Some(hooks)) = (h.payload.as_deref(), HELD_HOOKS.get()) {
             (hooks.restash)(p);
         }
