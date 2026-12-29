@@ -403,8 +403,40 @@ fn rerun_set_in(b: &Builder<'_, '_>, p0: usize, params: &[i32], k: Kind, owner: 
             kept.push(KeptRec { node_id, plan_id, pipeline: i as u16, by }); // alloc: Cold
         }
     }
+    joined_probes(b, p0, &mut set, &mut slots);
     regather(b, p0, &mut set, &mut slots).map_err(|why| Refusal::shape(k, node_id, why))?;
     Ok((set, slots))
+}
+
+/// A RIGHT / FULL join's probe (each of its arms) runs wherever its drain does, though the join reads no changed param: the
+/// lowering may hand the joined rows on from the probe itself, and PG's ExecReScanHashJoin rescans the outer either way. A
+/// RIGHT SEMI / RIGHT ANTI probe hands no row on: its marks stay kept.
+fn joined_probes(b: &Builder<'_, '_>, p0: usize, set: &mut ArenaVec<u16>, slots: &mut SlotSet) {
+    use crate::graph::Op;
+    use crate::join::JoinDesc;
+    use types_nodes::jointype::JoinType::{JOIN_FULL, JOIN_RIGHT};
+    let ps = &b.graph.pipelines;
+    let had = set.len();
+    // the last drain first: a probe added here may drain a join below it
+    for d in (p0..ps.len()).rev().filter(|&d| ps[d].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Drain { .. })))) {
+        if !set.contains(&(d as u16)) {
+            continue;
+        }
+        for op in ps[d].ops.iter() {
+            let Op::Join(JoinDesc::Drain { matches, jointype: JOIN_RIGHT | JOIN_FULL }) = op else { continue };
+            for q in (p0..d).rev().take_while(|&q| !ps[q].desc.consumes.contains(matches)) {
+                if ps[q].desc.produces() == Some(*matches) && !set.contains(&(q as u16)) {
+                    set.push(q as u16); // alloc: Cold
+                    for s in ps[q].desc.consumes.iter() {
+                        slot_set(slots, *s);
+                    }
+                }
+            }
+        }
+    }
+    if set.len() > had {
+        set.sort_unstable();
+    }
 }
 
 /// A correlated subplan sometimes has just a hash build and a
