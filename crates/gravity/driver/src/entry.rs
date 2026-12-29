@@ -1124,11 +1124,19 @@ impl Entry {
         exec.state = ExecState::Running;
         let _ahead = crate::ahead_trace::scope(crate::ahead_trace::Origin::Ahead);
         let mut r = Ok(());
+        let mut passed = 0;
         for &m in members {
+            // a build passed by the hold of its feeder's error, as `out_of_order` steps past it (D4101)
+            if (m as usize) < passed {
+                continue;
+            }
             exec.next_pipeline = m as usize;
             r = run(self, exec, binding, m as usize).and_then(|()| if gravity_abi::ctx::abort_set(binding.abort_flag) { Err(Error::Cancelled) } else { Ok(()) });
             if r.is_err() {
                 break;
+            }
+            if exec.next_pipeline > m as usize + 1 {
+                passed = exec.next_pipeline;
             }
         }
         exec.next_pipeline = q;
@@ -1244,8 +1252,14 @@ impl Entry {
                 let program = exec.node.program().clone();
                 let lazy = |m: u16| u16::try_from(program.pipelines[m as usize].lazy_for).is_ok_and(|q| members.contains(&q));
                 let mut r: Result<Pulled> = 'pull: {
+                    let mut passed = 0;
                     for &m in producers {
                         if exec.node.pull_ran(last, m) {
+                            continue;
+                        }
+                        // a build passed by the hold of its feeder's error, as `out_of_order` steps past it (D4101)
+                        if (m as usize) < passed {
+                            exec.node.mark_pull_ran(last, m);
                             continue;
                         }
                         // D824 in a pulled set (a CTE's): a member that is the lazy build of a member probe, or a producer fed
@@ -1270,6 +1284,9 @@ impl Entry {
                         }
                         if gravity_abi::ctx::abort_set(binding.abort_flag) {
                             break 'pull Err(Error::Cancelled);
+                        }
+                        if exec.next_pipeline > m as usize + 1 {
+                            passed = exec.next_pipeline;
                         }
                         exec.node.mark_pull_ran(last, m);
                         exec.state = ExecState::Running;

@@ -1,0 +1,17 @@
+Parsed test spec with 1 sessions
+
+starting permutation: fails norow fine
+step fails: WITH z AS MATERIALIZED (SELECT a.id FROM phb_a a JOIN (SELECT id FROM phb_a ORDER BY g, t LIMIT (SELECT -1)) b ON a.id = b.id) SELECT count(*) FROM (SELECT 1 FROM z LIMIT 1) y;
+ERROR:  LIMIT must not be negative
+step norow: WITH z AS MATERIALIZED (SELECT a.id FROM (SELECT * FROM phb_a WHERE id > 999) a JOIN (SELECT id FROM phb_a ORDER BY g, t LIMIT (SELECT -1)) b ON a.id = b.id) SELECT count(*) FROM (SELECT 1 FROM z LIMIT 1) y;
+count
+-----
+    0
+(1 row)
+
+step fine: WITH z AS MATERIALIZED (SELECT a.id FROM phb_a a JOIN (SELECT id FROM phb_a ORDER BY g, t LIMIT (SELECT 3)) b ON a.id = b.id) SELECT count(*) FROM (SELECT 1 FROM z LIMIT 2) y;
+count
+-----
+    2
+(1 row)
+

@@ -255,3 +255,187 @@ fn a_lazy_held_runs_fill_still_holds_its_error_for_its_readers_record() {
     assert_eq!(held, Some(Error::host("range read failed")), "held for the reader, which raises it at its record");
     assert_eq!(taken, 1, "the held run's merge took it once");
 }
+
+/// An Init's members run ahead of its reader: the feeder's error is held for the build it feeds, which that hold passes, so
+/// the build's own turn is stepped past, as in a nested run, never run over the slot the hold freed.
+#[test]
+fn members_run_ahead_step_past_the_build_a_held_feeder_passed() {
+    static BUILT: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C-unwind" fn k_built(_ctx: *mut Ctx) -> i64 {
+        BUILT.fetch_add(1, Relaxed);
+        DONE
+    }
+    unsafe extern "C-unwind" fn k_done(_ctx: *mut Ctx) -> i64 {
+        DONE
+    }
+    let _g = serial();
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2])];
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    let layout = Layout { nsites: 1, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 };
+    let agg = |slot: u8| End::Breaker(Breaker::sized(BreakerKind::PlainAgg, COUNT_SUM_BYTES).in_slot(slot));
+    let feeder = Pipeline::serial(0, agg(0), Reason::Host);
+    let build = Pipeline::serial(-1, agg(1), Reason::NoDrivingSite).consuming(&[0]);
+    let probe = Pipeline::serial(-1, agg(2), Reason::NoDrivingSite).consuming(&[1]);
+    let reader = Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[2]);
+    let pipes = [(feeder, Code::hand(k_range_count)), (build, Code::hand(k_built)), (probe, Code::hand(k_done)), (reader, Code::hand(k_done))];
+    let program = Arc::new(Program::with_pipelines(layout, &sites, &cols, WritePlan::SELECT, pipes));
+    for (i, fails) in [false, true].into_iter().enumerate() {
+        let table = RangeTable::new(24, 10);
+        table.fail_block.store(if fails { 5 } else { u64::MAX }, Relaxed);
+        let mut derive = FakeDerive::ranges(table.clone());
+        let mut entry = Entry::new(2);
+        let flag = AtomicU8::new(0);
+        let mut sink = LegSink::new();
+        let mut b = binding(&THR, &[0], &mut sink, &flag);
+        let key = PlanKey { handle: Handle(4890 + i as u64), generation: Generation(1) };
+        let mut exec = entry.start(Some(key), &program, &mut derive, &mut b, lease(Grant::of(8 << 20))).unwrap();
+        for _ in 0..3 {
+            entry.skip_deferred(&mut exec);
+        }
+        let (built, taken) = (BUILT.load(Relaxed), takes());
+        entry.run_ahead(&mut exec, &mut b, &[0, 1, 2], &mut |e, x, b, p| run_producer(Shape::Fed, e, x, b, p)).unwrap();
+        assert_eq!((BUILT.load(Relaxed) - built, takes() - taken), if fails { (0, 1) } else { (1, 0) }, "fails {fails}: a held feeder's build never runs");
+        assert_eq!(exec.held_error().is_some(), fails);
+        assert_eq!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Done);
+        entry.end(exec, true);
+    }
+}
+
+unsafe extern "C-unwind" fn k_waits(ctx: *mut Ctx) -> i64 {
+    if (*ctx).flags & 1 << FLAG_PENDING_SHIFT != 0 { build_wait(0) } else { DONE }
+}
+
+/// `waits` waits of a rerun set {build, probe} whose lazy build `chain` feeds, pipeline by pipeline, the first one (over the
+/// range) failing: per wait its error, else whether an error is held at its end, and the runs of the chain's others. `other`:
+/// the failing pipeline is a member of a rerun set of its own. `again`: on the Node of an execution that ended well before.
+fn waits(handle: u64, chain: usize, waits: usize, (other, again): (bool, bool)) -> Vec<Result<(bool, usize)>> {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    static SLOTS: [[u8; 1]; 5] = [[0], [1], [2], [3], [4]];
+    unsafe extern "C-unwind" fn k_link(_ctx: *mut Ctx) -> i64 {
+        RUNS.fetch_add(1, Relaxed);
+        DONE
+    }
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2])];
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    let layout = Layout { nsites: 1, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 };
+    let agg = |slot: usize| End::Breaker(Breaker::sized(BreakerKind::PlainAgg, COUNT_SUM_BYTES).in_slot(slot as u8));
+    let (build, probe) = (chain, chain + 1);
+    let mut pipes = vec![(Pipeline::serial(0, agg(0), Reason::Host), Code::hand(k_range_count))];
+    for p in 1..=build {
+        pipes.push((Pipeline::serial(-1, agg(p), Reason::NoDrivingSite).consuming(&SLOTS[p - 1]), Code::hand(k_link)));
+    }
+    // as the lowering declares them: deferred to the probe, those outside the set kept to the owner
+    for (p, x) in pipes.iter_mut().enumerate() {
+        x.0.lazy_for = probe as i16;
+        x.0.live_through = if p < build { probe as i16 + 1 } else { -1 };
+    }
+    pipes.push((Pipeline::serial(-1, agg(probe), Reason::NoDrivingSite).consuming(&SLOTS[build]), Code::hand(k_waits)));
+    pipes.push((Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&SLOTS[probe]), Code::hand(k_link)));
+    let mut program = rerun_set(Program::with_pipelines(layout, &sites, &cols, WritePlan::SELECT, pipes), &[build as u16, probe as u16]);
+    if other {
+        use gravity_program::lifetime::{Lifetimes, RunLife, RunMember, Runner, NO_PROBE};
+        let member = |pipeline: usize, set: u16, lazy_probe: u16| RunMember { pipeline: pipeline as u16, runner: Runner::Set(set), life: RunLife::EveryRun, lazy_probe };
+        let mut d = program.v4.as_deref().map(|d| d.thaw()).unwrap_or_default();
+        d.lifetimes = Lifetimes::new(vec![member(0, 1, NO_PROBE), member(build, 0, probe as u16), member(probe, 0, NO_PROBE)]).expect("one runner per member");
+        program.set_v4(&d);
+    }
+    let program = Arc::new(program);
+    let table = RangeTable::new(24, 10);
+    let mut derive = FakeDerive::ranges(table.clone());
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let key = PlanKey { handle: Handle(handle), generation: Generation(1) };
+    // pipeline 1's merge defers (`Shape::Fed`): the failing feeder's error is held for it
+    let member = &mut |e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, _p: usize| run_probe(Shape::Fed, e, x, b);
+    let mut start = |entry: &mut Entry, b: &mut Binding<'_>| {
+        let mut exec = entry.start(Some(key), &program, &mut derive, b, lease(Grant::of(8 << 20))).unwrap();
+        for _ in 0..=build {
+            assert!(entry.skip_lazy(&mut exec).unwrap());
+        }
+        entry.skip_rerun(&mut exec, probe + 1).unwrap();
+        exec
+    };
+    let mut first = None;
+    if again {
+        table.fail_block.store(u64::MAX, Relaxed);
+        let mut exec = start(&mut entry, &mut b);
+        entry.rerun_nested(&mut exec, &mut b, &[build as u16, probe as u16], member).unwrap();
+        first = Some(exec.node() as *const _ as usize);
+        entry.end(exec, true);
+    }
+    table.fail_block.store(5, Relaxed);
+    let mut exec = start(&mut entry, &mut b);
+    assert!(first.is_none_or(|n| n == exec.node() as *const _ as usize), "the second execution runs on the first one's Node");
+    let mut out = Vec::new();
+    for _ in 0..waits {
+        let runs = RUNS.load(Relaxed);
+        let r = entry.rerun_nested(&mut exec, &mut b, &[build as u16, probe as u16], member);
+        out.push(r.map(|()| (exec.held_error().is_some(), RUNS.load(Relaxed) - runs)));
+    }
+    let ok = out.iter().all(|r| r.is_ok());
+    entry.end(exec, ok);
+    out
+}
+
+/// A feeder's error held for a build under a producer that ran to its end (a join whose outer has no row reads no build):
+/// the next waits run the set's build over what that producer made, never the passed feeder and build below it.
+#[test]
+fn a_held_feeder_below_a_producer_that_stands_is_left_at_later_waits() {
+    let _g = serial();
+    // 0 fails, held for 1; 2 runs, then the set's build 3
+    assert_eq!(waits(4895, 3, 3, (false, false)).into_iter().map(|w| w.unwrap().1).collect::<Vec<_>>(), [2, 1, 1]);
+}
+
+/// The same error held for the set's own build: the build is new at each run, so each wait runs the feeder again and holds
+/// its error again.
+#[test]
+fn a_feeder_held_for_the_sets_own_build_fails_again_at_each_wait() {
+    let _g = serial();
+    assert_eq!(waits(4896, 1, 3, (false, false)).into_iter().map(|w| w.unwrap()).collect::<Vec<_>>(), [(true, 0); 3]);
+}
+
+/// The failed feeder is a rerun set's member, whose set has a state of its own: it cannot start over by itself, so the next
+/// wait is refused by name, never built over the rows the failed run left with its error gone.
+#[test]
+fn a_failed_feeder_that_cannot_start_over_refuses_the_next_wait() {
+    let _g = serial();
+    // a prepared statement's next execution too, on the Node whose feeder ran to its end the time before
+    for again in [false, true] {
+        let mut w = waits(4897 + 10 * again as u64, 1, 2, (true, again)).into_iter();
+        assert_eq!(w.next().unwrap().unwrap(), (true, 0), "again {again}: the first wait holds the error for the set's build");
+        match w.next().unwrap() {
+            Err(Error::Refused(why)) => assert!(why.contains("pipeline 0 failed under a lazy build"), "{why}"),
+            r => panic!("again {again}: the second wait: {r:?}"),
+        }
+    }
+}
+
+/// A reader asks for the held error only over a region whose fill failed: with the error dropped since, the statement is
+/// refused, never answered over an empty region.
+#[test]
+fn a_failed_region_without_its_error_is_refused_at_its_reader() {
+    unsafe extern "C-unwind" fn k_reads_failed(ctx: *mut Ctx) -> i64 {
+        gravity_abi::program::raise_held(ctx)
+    }
+    let _g = serial();
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    let layout = Layout { nsites: 0, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 };
+    let pipes = [(Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite), Code::hand(k_reads_failed))];
+    let program = Arc::new(Program::with_pipelines(layout, &[], &cols, WritePlan::SELECT, pipes));
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let key = PlanKey { handle: Handle(4898), generation: Generation(1) };
+    let mut exec = entry.start(Some(key), &program, &mut derive, &mut b, lease(Grant::of(8 << 20))).unwrap();
+    match entry.run_pipeline(&mut exec, &mut b, Call::batch(4)) {
+        Err(Error::Refused(why)) => assert!(why.contains("after its held error was dropped"), "{why}"),
+        r => panic!("the read of a failed region: {r:?}"),
+    }
+    entry.end(exec, false);
+}
