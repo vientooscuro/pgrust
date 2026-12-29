@@ -590,3 +590,5 @@ test: write-cte-leaf-trigger
 test: write-current-of-recheck
 
 test: write-cte-noticed
+
+test: write-conflict-serializable

@@ -1,0 +1,104 @@
+Parsed test spec with 2 sessions
+
+starting permutation: n1 n2 u1 u2 c1 c2 rows
+step n1: INSERT INTO cs VALUES (1, 5) ON CONFLICT (id) DO NOTHING;
+step n2: INSERT INTO cs VALUES (2, 5) ON CONFLICT (id) DO NOTHING;
+step u1: UPDATE cs SET v = 1 WHERE id = 2;
+step u2: UPDATE cs SET v = 1 WHERE id = 1;
+step c1: COMMIT;
+step c2: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step rows: SELECT * FROM cs ORDER BY id;
+id|v
+--+-
+ 1|0
+ 2|1
+(2 rows)
+
+
+starting permutation: n2 w1 u1 c1 u2 c2 rows
+step n2: INSERT INTO cs VALUES (2, 5) ON CONFLICT (id) DO NOTHING;
+step w1: INSERT INTO cs VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = 7 WHERE cs.v > 0;
+step u1: UPDATE cs SET v = 1 WHERE id = 2;
+step c1: COMMIT;
+step u2: UPDATE cs SET v = 1 WHERE id = 1;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step c2: COMMIT;
+step rows: SELECT * FROM cs ORDER BY id;
+id|v
+--+-
+ 1|0
+ 2|1
+(2 rows)
+
+
+starting permutation: r2 w1 u1 c1 u2 c2 rows
+step r2: SELECT * FROM cs WHERE id = 2;
+id|v
+--+-
+ 2|0
+(1 row)
+
+step w1: INSERT INTO cs VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = 7 WHERE cs.v > 0;
+step u1: UPDATE cs SET v = 1 WHERE id = 2;
+step c1: COMMIT;
+step u2: UPDATE cs SET v = 1 WHERE id = 1;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step c2: COMMIT;
+step rows: SELECT * FROM cs ORDER BY id;
+id|v
+--+-
+ 1|0
+ 2|1
+(2 rows)
+
+
+starting permutation: r2 n1 u1 c1 u2 c2 rows
+step r2: SELECT * FROM cs WHERE id = 2;
+id|v
+--+-
+ 2|0
+(1 row)
+
+step n1: INSERT INTO cs VALUES (1, 5) ON CONFLICT (id) DO NOTHING;
+step u1: UPDATE cs SET v = 1 WHERE id = 2;
+step c1: COMMIT;
+step u2: UPDATE cs SET v = 1 WHERE id = 1;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step c2: COMMIT;
+step rows: SELECT * FROM cs ORDER BY id;
+id|v
+--+-
+ 1|0
+ 2|1
+(2 rows)
+
+
+starting permutation: n1 u1 c1 n2 u2 c2 rows
+step n1: INSERT INTO cs VALUES (1, 5) ON CONFLICT (id) DO NOTHING;
+step u1: UPDATE cs SET v = 1 WHERE id = 2;
+step c1: COMMIT;
+step n2: INSERT INTO cs VALUES (2, 5) ON CONFLICT (id) DO NOTHING;
+step u2: UPDATE cs SET v = 1 WHERE id = 1;
+step c2: COMMIT;
+step rows: SELECT * FROM cs ORDER BY id;
+id|v
+--+-
+ 1|1
+ 2|1
+(2 rows)
+
+
+starting permutation: n1 n2 u1 c1 c2 rows
+step n1: INSERT INTO cs VALUES (1, 5) ON CONFLICT (id) DO NOTHING;
+step n2: INSERT INTO cs VALUES (2, 5) ON CONFLICT (id) DO NOTHING;
+step u1: UPDATE cs SET v = 1 WHERE id = 2;
+step c1: COMMIT;
+step c2: COMMIT;
+step rows: SELECT * FROM cs ORDER BY id;
+id|v
+--+-
+ 1|0
+ 2|1
+(2 rows)
+
