@@ -3,8 +3,9 @@
 //! CTE plan first (`es_auxmodifytables`, built with `lcons`). A ModifyTable fires its BEFORE STATEMENT triggers at its first
 //! call and its AFTER STATEMENT ones at its end.
 //!
-//! `noticed`: something in the statement may see that order: a trigger function, user code or a builtin that runs a query in
-//! any expression or CHECK, a sequence two parts take numbers of. Such a statement serves only in a form that is that order:
+//! `noticed`: something in the statement may see that order: code that may read or write a table (a trigger function, a
+//! function in any expression or CHECK, unless its body proves it blind: `Facts::order_sight`), a setting or a row's xmax
+//! another part may change, a sequence two parts take numbers of. Such a statement serves only in a form that is that order:
 //! - post.rs `groups`: the statement's own plan, then each CTE nothing reads, each writer bound at its turn;
 //! - post.rs `tails`: those CTEs one after the other under a SELECT that notices nothing;
 //! - `pulled`: every writing CTE pulled by its readers a row per miss, bound at its first pull, the rest drained at the end,
@@ -14,6 +15,7 @@
 //! else it is refused (`ORDER`). Where nothing notices, the other order rules (write_order.rs, rowop.rs) license any order that
 //! leaves the same rows and the same queue of AFTER ROW events.
 use gravity_abi::breaker::BreakerKind;
+use gravity_decompose::effects::sight::Sight;
 use gravity_decompose::join::JoinDesc;
 use gravity_decompose::ops::shared::modifytable::WriteDesc;
 use gravity_decompose::ops::shared::subplan::{SubForm, SubLink};
@@ -29,29 +31,47 @@ use crate::graph::Gx;
 
 pub(super) const ORDER: ShapeWhy = ShapeWhy("a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order");
 
-/// The code of the statement's parts (decompose rerun.rs `each_part`) that may see or change what another part writes.
+/// What the statement's parts (decompose rerun.rs `each_part`) may see or change of what another part writes.
 struct Code<'g> {
-    /// The plan ids (0: the statement's own tree) with such code.
+    /// The plan ids (0: the statement's own tree) whose code may do anything (`Sight::Open`).
     parts: PgVec<'g, i32>,
+    /// The plan ids that read a setting by name, and those that read the session's state by a builtin.
+    asks: PgVec<'g, i32>,
+    formats: PgVec<'g, i32>,
+    /// A part calls set_config.
+    sets: bool,
+    /// The rows' cmin, xmax or cmax a part reads: the relation (0: unnamed) and the plan id.
+    cells: PgVec<'g, (u32, i32)>,
     /// Two parts take numbers of one sequence, or one names none.
     shared: bool,
     /// The plan ids that take numbers: code elsewhere (a trigger's too) may take one of the same sequence.
     counts: PgVec<'g, i32>,
+    /// The plan ids that may raise.
+    raises: PgVec<'g, i32>,
 }
 
 fn code<'g>(gx: &Gx<'g, '_>) -> Option<Code<'g>> {
     let s = gx.graph.stmt?;
-    let (mut c, mut seqs) = (Code { parts: PgVec::new_in(gx.mcx), shared: false, counts: PgVec::new_in(gx.mcx) }, PgVec::<(u32, i32)>::new_in(gx.mcx));
-    gravity_decompose::rerun::each_part(s, gx.facts, *gx.graph.pipelines.allocator(), &mut |id, acts, numbers| {
-        if acts {
-            c.parts.push_in(id);
+    let v = || PgVec::<i32>::new_in(gx.mcx);
+    let (mut c, mut seqs) = (Code { parts: v(), asks: v(), formats: v(), sets: false, cells: PgVec::new_in(gx.mcx), shared: false, counts: v(), raises: v() }, PgVec::<(u32, i32)>::new_in(gx.mcx));
+    gravity_decompose::rerun::each_part(s, gx.facts, *gx.graph.pipelines.allocator(), &mut |p| {
+        match p.sight {
+            Sight::Open => c.parts.push_in(p.id),
+            Sight::Setting => c.asks.push_in(p.id),
+            Sight::Stable => c.formats.push_in(p.id),
+            Sight::Blind => {}
         }
-        if !numbers.is_empty() {
-            c.counts.push_in(id);
+        c.sets |= p.sets;
+        c.cells.extend_in(p.cells.iter().map(|&r| (r, p.id)));
+        if p.raises {
+            c.raises.push_in(p.id);
         }
-        for &q in numbers {
-            c.shared |= seqs.iter().any(|&(o, p)| p != id && (o == q || o == 0 || q == 0));
-            seqs.push_in((q, id));
+        if !p.numbers.is_empty() {
+            c.counts.push_in(p.id);
+        }
+        for &q in p.numbers {
+            c.shared |= seqs.iter().any(|&(o, i)| i != p.id && (o == q || o == 0 || q == 0));
+            seqs.push_in((q, p.id));
         }
     });
     Some(c)
@@ -75,8 +95,28 @@ fn writers<'g, 'a, 'p>(gx: &'a Gx<'g, 'p>) -> (PgVec<'g, (usize, &'a WriteDesc<'
     (ws, ids)
 }
 
-/// Something in the statement may see the order its writing CTEs run in (module doc).
+/// Whether something in the statement sees the order its writing CTEs run in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Notice {
+    None,
+    /// Only in what an error leaves behind (the numbers a CTE took before the main plan raised), or in how a value prints
+    /// under a setting some code changes: PostgreSQL's order where a form has it, else any.
+    Wish,
+    /// In its rows, its values or its triggers: PostgreSQL's order or a refusal.
+    Must,
+}
+
+/// The statement serves in PostgreSQL's order alone (module doc).
 pub(crate) fn noticed(gx: &Gx<'_, '_>) -> bool {
+    notice(gx) == Notice::Must
+}
+
+/// PostgreSQL's order is worth a form of its own (post.rs).
+pub(crate) fn wanted(gx: &Gx<'_, '_>) -> bool {
+    notice(gx) != Notice::None
+}
+
+fn notice(gx: &Gx<'_, '_>) -> Notice {
     let (key, facts) = (crate::memo::key_of(&gx.graph.pipelines), gx.facts as *const _ as *const () as usize);
     if let Some(Some((f, n))) = crate::memo::read(key, |m| m.noticed) {
         if f == facts {
@@ -88,35 +128,50 @@ pub(crate) fn noticed(gx: &Gx<'_, '_>) -> bool {
     n
 }
 
-fn seen(gx: &Gx<'_, '_>) -> bool {
+fn seen(gx: &Gx<'_, '_>) -> Notice {
     let (ws, ids) = writers(gx);
     if ids.is_empty() {
-        return false;
+        return Notice::None;
     }
-    let Some(c) = code(gx) else { return true };
-    if c.shared || c.parts.iter().any(|p| !ids.contains(p)) {
-        return true;
+    let Some(c) = code(gx) else { return Notice::Must };
+    if c.shared || c.sets || c.parts.iter().any(|p| !ids.contains(p)) {
+        return Notice::Must;
+    }
+    let id = |k: usize| if gx.cte_write(k) { plan_id(gx, k) } else { 0 };
+    // the writes whose rows run code that may do anything (a trigger at its start or with its rows, a CHECK, a WHEN)
+    let runs = |w: &WriteDesc<'_>| super::write_order::fires(gx, w, &|t| t.before_row | t.instead_row | t.statement | t.transition) || super::write_order::checked(gx, w);
+    let acts: PgVec<'_, i32> = c.parts.iter().copied().chain(ws.iter().filter(|w| runs(w.1)).map(|w| id(w.0))).collect_in(gx.mcx);
+    let beside = |p: &i32| acts.iter().any(|a| a != p);
+    // another part's write puts its command in the rows whose cmin, xmax or cmax this part reads
+    let marked = |&(r, p): &(u32, i32)| beside(&p) || ws.iter().any(|w| id(w.0) != p && (r == 0 || super::write_order::may_write(gx, w.1, r)));
+    if c.asks.iter().any(beside) || c.cells.iter().any(marked) {
+        return Notice::Must;
     }
     // one write under a plan of builtins alone, which read the statement's snapshot (a sequence has none)
-    if ids.len() == 1 && ws.iter().all(|w| gx.cte_write(w.0)) && c.counts.iter().all(|p| ids.contains(p)) {
-        return false;
+    let one = ids.len() == 1 && ws.iter().all(|w| gx.cte_write(w.0)) && c.counts.iter().all(|p| ids.contains(p));
+    if !one && !acts.is_empty() {
+        return Notice::Must;
     }
-    !c.parts.is_empty() || ws.iter().any(|w| super::write_order::fires(gx, w.1, &|t| t.before_row | t.instead_row | t.statement | t.transition) || super::write_order::checked(gx, w.1))
+    let left = c.counts.iter().any(|q| c.raises.iter().any(|p| p != q && !ids.contains(p)));
+    if left || c.formats.iter().any(beside) { Notice::Wish } else { Notice::None }
 }
 
 /// The statement runs its writes in PostgreSQL's order (module doc).
 pub(super) fn exact(gx: &Gx<'_, '_>) -> bool {
     let Some(c) = code(gx) else { return false };
     let (ws, ids) = writers(gx);
+    let reads = !c.asks.is_empty() || !c.cells.is_empty() || c.sets;
     // every writing CTE unread, one after the other under a plan that notices nothing, their writers bound at the start
-    let tails = || super::post::tails(gx).is_some_and(|t| t.len() == ids.len()) && c.parts.iter().chain(&c.counts).all(|p| ids.contains(p)) && !ws.iter().any(|w| super::write_order::fires(gx, w.1, &|t| t.statement | t.transition));
+    let tails = || super::post::tails(gx).is_some_and(|t| t.len() == ids.len()) && !reads && c.parts.iter().chain(&c.counts).all(|p| ids.contains(p)) && !ws.iter().any(|w| super::write_order::fires(gx, w.1, &|t| t.statement | t.transition));
     // each two writes in order whoever pulls them, and only what runs with their rows notices (row triggers, CHECKs)
-    let chained = || c.parts.is_empty() && c.counts.is_empty() && !ws.iter().any(|w| super::write_order::fires(gx, w.1, &|t| t.statement | t.transition)) && ws.iter().enumerate().all(|(i, &a)| ws[i + 1..].iter().all(|&b| super::write_order::after(gx, a, b) || super::write_order::after(gx, b, a)));
+    let chained = || c.parts.is_empty() && c.counts.is_empty() && !reads && !ws.iter().any(|w| super::write_order::fires(gx, w.1, &|t| t.statement | t.transition)) && ws.iter().enumerate().all(|(i, &a)| ws[i + 1..].iter().all(|&b| super::write_order::after(gx, a, b) || super::write_order::after(gx, b, a)));
     if chained() {
         return true;
     }
+    // (a scan takes a page's xmax and cmax before its first row goes on)
     // an InitPlan, a SubPlan or a CTE that only reads runs here when its value or store is made, there at its first read
-    c.parts.iter().all(|p| *p == 0 || ids.contains(p)) && (super::post::set(gx).is_some() || tails() || pulled(gx) && in_step(gx, !c.parts.is_empty() || !c.counts.is_empty()))
+    let placed = |p: &i32| *p == 0 || ids.contains(p);
+    c.parts.iter().chain(&c.asks).all(placed) && c.cells.iter().all(|x| placed(&x.1)) && (super::post::set(gx).is_some() || tails() || c.cells.is_empty() && pulled(gx) && in_step(gx, reads || !c.parts.is_empty() || !c.counts.is_empty()))
 }
 
 /// Every writing CTE is pulled by its readers and drained at the end (D2605 PULLED, rowop.rs `pulled_ends`).

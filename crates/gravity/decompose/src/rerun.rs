@@ -17,6 +17,7 @@ use types_nodes::{Node, NodeTag};
 use crate::admit::Refusal;
 use crate::catalog::typefacts::FIRST_NORMAL_OID;
 use crate::catalog::Facts;
+use crate::effects::sight::Sight;
 use crate::effects::Parallel;
 pub use crate::effects::found::{dump_f5, Found};
 use crate::graph::{slot_has, slot_set, Bound, Rerun, SlotSet};
@@ -40,8 +41,7 @@ const NEXTVAL: u32 = 1574;
 /// pg_proc: pg_notify; pg_advisory_lock(bigint), for every advisory lock function; uuidv7() and uuidv7(interval).
 const PG_NOTIFY: u32 = 3036;
 const ADVISORY: u32 = 2880;
-const UUIDV7: u32 = 6429;
-const UUIDV7_SHIFT: u32 = 6430;
+const SET_CONFIG: u32 = 2078;
 
 struct Walk<'a, 'p> {
     /// None: a reader with no statement (lowering's): every SubPlan and scanned relation is then unknown.
@@ -89,8 +89,15 @@ struct Walk<'a, 'p> {
     user_type: Option<bool>,
     /// `each_part`: the sequences its nextval calls take a number of (0: one the call does not name).
     numbers: ArenaVec<u32>,
-    /// `each_part`: a node calls user code no function of it names, or a builtin that runs a query of its own.
-    unseen: bool,
+    /// `each_part`: what the walked nodes may show of the order the writes run in; none: not asked.
+    order: Option<Order>,
+}
+
+/// `each_part`'s marks (`Part`).
+struct Order {
+    sight: Sight,
+    sets: bool,
+    cells: ArenaVec<u32>,
 }
 
 /// What a walk leaves out of the subtree it reads.
@@ -250,26 +257,53 @@ fn asks(e: Node<'_>, id: i32, holds: bool) -> bool {
 /// sets a sequence's state or acts otherwise) and the sequences it takes numbers of. A CTE Scan or a SubPlan's call reads another part. A ModifyTable
 /// is read by its child and its own expressions (SET, VALUES, RETURNING, ON CONFLICT, MERGE actions, check options), its
 /// write apart.
-pub fn each_part<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, f: &mut dyn FnMut(i32, bool, &[u32])) {
+pub fn each_part<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, f: &mut dyn FnMut(Part<'_>)) {
     let n = stmt.subplans.len() as i32;
     for id in 0..=n {
         let Some(root) = (if id == 0 { stmt.planTree } else { subplan_root(stmt, id) }) else { continue };
-        let mut w = Walk::new(Some(stmt), facts, arena);
-        w.identity = true;
+        let mut w = Walk::ordered(Some(stmt), facts, arena);
         w.seen.extend(1..=n); // alloc: Cold
         match root.as_modify_table() {
             Some(m) => w.written(m),
             None => w.plan(root),
         }
-        f(id, w.acts_outside(), &w.numbers);
+        let (raises, Some(o)) = (!w.found.raise_free, w.order) else { continue };
+        f(Part { id, sight: o.sight, sets: o.sets, raises, cells: &o.cells, numbers: &w.numbers });
     }
+}
+
+/// What part `id` of a statement (0: its own tree, else that subplan's) may show of the order the others run in.
+pub struct Part<'a> {
+    pub id: i32,
+    pub sight: Sight,
+    /// It calls set_config.
+    pub sets: bool,
+    pub raises: bool,
+    /// The relations whose rows' cmin, xmax or cmax it reads (0: one it does not name).
+    pub cells: &'a [u32],
+    /// The sequences it takes numbers of (0: one it does not name; `PG_NOTIFY`, `ADVISORY`).
+    pub numbers: &'a [u32],
+}
+
+/// The sight of a call of `oid`: a builtin's by its pg_proc row, a user function's by the proof of its body.
+fn sight(facts: &dyn Facts, arena: ArenaRef, oid: u32) -> Sight {
+    if oid >= FIRST_NORMAL_OID {
+        return facts.order_sight(oid, &|e| expr_sight(e, facts, arena));
+    }
+    facts.func(oid).map_or(Sight::Open, |p| crate::effects::sight::builtin(oid, p.volatility))
+}
+
+/// The sight of expression `e` of no statement (a CHECK, a trigger's WHEN).
+pub fn expr_sight<'p>(e: Node<'p>, facts: &dyn Facts, arena: ArenaRef) -> Sight {
+    let mut w = Walk::ordered(None, facts, arena);
+    w.expr(e);
+    w.alone()
 }
 
 /// Join `root` hands on its rows without code that may read or write outside the statement's snapshot, or a number of a
 /// sequence (`each_part`): its inputs, clauses and join quals. Its target list and filter run on the rows it hands on.
 pub fn quiet_join<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, root: Node<'p>) -> bool {
-    let mut w = Walk::new(Some(stmt), facts, arena);
-    w.identity = true;
+    let mut w = Walk::ordered(Some(stmt), facts, arena);
     w.seen.extend(1..=stmt.subplans.len() as i32); // alloc: Cold
     let (Some(p), Some(kids)) = (root.as_plan(), root.as_plan().and_then(|p| p.lefttree.zip(p.righttree))) else { return false };
     if !p.initPlan.is_nil() {
@@ -292,7 +326,7 @@ pub fn quiet_join<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: Arena
     }
     w.plan(kids.0);
     w.plan(kids.1);
-    !w.acts_outside() && w.numbers.is_empty()
+    w.alone() <= Sight::Stable
 }
 
 /// The facts of the whole statement in one walk: its tree, then each subplan the tree did not reach. A SubPlan's or a
@@ -672,7 +706,7 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, fixed: ArenaVec::new_in(arena), through: false, arm: false, inits: ArenaVec::new_in(arena), poll: None, ctes_asked: ArenaVec::new_in(arena), asked: ArenaVec::new_in(arena), shows: false, union: None, verdicts: ArenaVec::new_in(arena), user_type: None, numbers: ArenaVec::new_in(arena), unseen: false } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, fixed: ArenaVec::new_in(arena), inits: ArenaVec::new_in(arena), poll: None, ctes_asked: ArenaVec::new_in(arena), asked: ArenaVec::new_in(arena), shows: false, union: None, through: false, arm: false, verdicts: ArenaVec::new_in(arena), user_type: None, numbers: ArenaVec::new_in(arena), order: None } // alloc: Cold
     }
 
     fn of_source(stmt: &'p PlannedStmt<'p>, facts: &'a dyn Facts, arena: ArenaRef, poll: &'a dyn Fn()) -> Walk<'a, 'p> {
@@ -777,8 +811,49 @@ impl<'a, 'p> Walk<'a, 'p> {
         sees
     }
 
-    fn acts_outside(&self) -> bool {
-        self.unseen || self.found.user_call || self.found.local_state || self.found.insert_moves
+    /// The marks of a walk whose numbers and row marks count as state.
+    fn alone(&self) -> Sight {
+        match &self.order {
+            Some(o) if self.numbers.is_empty() && o.cells.is_empty() => o.sight,
+            _ => Sight::Open,
+        }
+    }
+
+    /// `new`, asked for the order's marks.
+    fn ordered(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
+        let order = Some(Order { sight: Sight::Blind, sets: false, cells: ArenaVec::new_in(arena) }); // alloc: Cold
+        Walk { identity: true, order, ..Walk::new(stmt, facts, arena) }
+    }
+
+    /// Something of sight `s` runs here.
+    fn sees(&mut self, s: Sight) {
+        if let Some(o) = self.order.as_mut() {
+            o.sight = o.sight.max(s);
+        }
+    }
+
+    /// `each_part`: a call of `oid`. A builtin that acts on nothing a table holds shows its place beside another of its kind
+    /// alone, as a sequence's numbers do (pg_notify; the advisory locks).
+    fn ordered_call(&mut self, oid: u32, args: Option<(&NodeList<'_>, u32)>) {
+        use types_core::quiet::{call_local_act, NEXTVAL};
+        match oid {
+            PG_NOTIFY => self.numbers.push(PG_NOTIFY), // alloc: Cold
+            2880..=2892 | 3089..=3096 => self.numbers.push(ADVISORY), // alloc: Cold
+            NEXTVAL => {
+                if let Some((l, _)) = args {
+                    let seq = if l.len() == 1 { l.nth(0).as_const().filter(|c| !c.constisnull) } else { None };
+                    self.numbers.push(seq.map_or(0, |c| c.constvalue.as_u32())); // alloc: Cold
+                }
+            }
+            _ if call_local_act(oid) => {}
+            _ => {
+                if let Some(o) = self.order.as_mut() {
+                    o.sets |= oid == SET_CONFIG;
+                }
+                let s = sight(self.facts, self.arena, oid);
+                self.sees(s);
+            }
+        }
     }
 
     /// `each_part`, `source_moves`: a ModifyTable's child and expressions.
@@ -879,6 +954,7 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     fn unknown(&mut self) {
         self.shows = true;
+        self.sees(Sight::Open);
         self.found.add(Found::UNKNOWN);
     }
 
@@ -905,17 +981,8 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// A call of `oid`, over `args` and the node's input collation where the node has them (a FuncExpr's, an OpExpr's).
     fn call(&mut self, oid: u32, args: Option<(&NodeList<'_>, u32)>) {
-        // `each_part`: a builtin that acts on nothing a table holds shows its place beside another of its kind alone, as a
-        // sequence's numbers do (pg_notify; the advisory locks); any other VOLATILE one past a draw or a clock is code
-        match oid {
-            PG_NOTIFY => self.numbers.push(PG_NOTIFY), // alloc: Cold
-            2880..=2892 | 3089..=3096 => self.numbers.push(ADVISORY), // alloc: Cold
-            UUIDV7 | UUIDV7_SHIFT => {}
-            _ => self.unseen |= !types_core::quiet::call_local_act(oid) && self.facts.func(oid).is_none_or(|p| p.volatility == crate::effects::Volatility::Volatile),
-        }
-        if let Some((l, _)) = args.filter(|_| oid == types_core::quiet::NEXTVAL) {
-            let seq = if l.len() == 1 { l.nth(0).as_const().filter(|c| !c.constisnull) } else { None };
-            self.numbers.push(seq.map_or(0, |c| c.constvalue.as_u32())); // alloc: Cold
+        if self.order.is_some() {
+            self.ordered_call(oid, args);
         }
         self.call_in(oid, args, false);
     }
@@ -977,21 +1044,25 @@ impl<'a, 'p> Walk<'a, 'p> {
         let (facts, arena) = (self.facts, self.arena);
         if self.domains.contains(&typid) || self.domains.len() >= DOMAIN_DEPTH {
             self.shows = true;
+            self.sees(Sight::Open);
             return self.found.add(Found::DOMAIN_CHECK);
         }
         let mut inside: ArenaVec<u32> = ArenaVec::new_in(arena); // alloc: Cold
         inside.extend(self.domains.iter().copied().chain([typid]));
         let mut found = Found::CLEAN;
+        let (ordered, mut below) = (self.order.is_some(), Sight::Blind);
         let read = facts.domain_checks(typid, &mut |c| {
             found.raise_free = false;
             if let Some(e) = c {
-                let mut w = Walk::new(None, facts, arena);
+                let mut w = if ordered { Walk::ordered(None, facts, arena) } else { Walk::new(None, facts, arena) };
                 w.domains = &inside;
                 w.expr(e);
                 found.add(w.found);
+                below = below.max(w.alone());
             }
         });
         self.shows |= !read || found.user_call || found.insert_moves || found.volatility == crate::effects::Volatility::Volatile;
+        self.sees(if read { below } else { Sight::Open });
         self.found.add(if read { found } else { Found::DOMAIN_CHECK });
     }
 
@@ -1014,6 +1085,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             Some((ENUM_IN, _)) => self.func(ENUM_IN),
             _ => {
                 self.shows = true;
+                self.sees(Sight::Open);
                 self.found.add(Found::DOMAIN_CHECK)
             }
         }
@@ -1121,12 +1193,19 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         self.found.may_write |= crate::effects::node_may_write(self.facts, n);
         let user = |o: u32| o >= FIRST_NORMAL_OID;
-        self.unseen |= n.as_func_expr().is_some_and(|x| crate::effects::runs_own_query(x.funcid))
-            || n.as_row_compare_expr().is_some_and(|r| r.opnos.iter().any(user))
-            || n.as_min_max_expr().is_some_and(|m| user(m.minmaxtype) && self.facts.type_io(m.minmaxtype).is_none_or(|t| t.0 != ENUM_IN));
+        if self.order.is_some() && (n.as_row_compare_expr().is_some_and(|r| r.opnos.iter().any(user)) || n.as_min_max_expr().is_some_and(|m| user(m.minmaxtype) && self.facts.type_io(m.minmaxtype).is_none_or(|t| t.0 != ENUM_IN))) {
+            self.sees(Sight::Open);
+        }
         match n.node_tag() {
             // cmin, xmax, cmax: a later command of the same transaction moves them in a row the snapshot still sees
-            NodeTag::T_Var if n.as_var().is_some_and(|v| (-5..=-3).contains(&v.varattno)) => self.found.reads_session = true,
+            NodeTag::T_Var if n.as_var().is_some_and(|v| (-5..=-3).contains(&v.varattno)) => {
+                self.found.reads_session = true;
+                let at = n.as_var().and_then(|v| usize::try_from(v.varno).ok()?.checked_sub(1));
+                let rel = self.stmt.zip(at).filter(|(s, i)| *i < s.rtable.len()).and_then(|(s, i)| s.rtable.nth(i).as_range_tbl_entry());
+                if let Some(o) = self.order.as_mut() {
+                    o.cells.push(rel.map_or(0, |r| r.relid)); // alloc: Cold
+                }
+            }
             NodeTag::T_FuncExpr => {
                 let f = n.as_func_expr().unwrap();
                 self.call(f.funcid, Some((&f.args, f.inputcollid)))
@@ -1149,7 +1228,12 @@ impl<'a, 'p> Walk<'a, 'p> {
                 // D3788: over its arguments, so a pattern match over a constant list of good patterns reads raise-free
                 // (`effects::quiet_pattern_list`), as the effects home's `quiet_node` reads it
                 match if o.opfuncid != 0 { Some(o.opfuncid) } else { self.facts.oper(o.opno).map(|x| x.code).filter(|&c| c != 0) } {
-                    Some(f) => self.call_in(f, Some((&o.args, o.inputcollid)), true),
+                    Some(f) => {
+                        if self.order.is_some() {
+                            self.ordered_call(f, None);
+                        }
+                        self.call_in(f, Some((&o.args, o.inputcollid)), true)
+                    }
                     None => self.op_alone(o.opno),
                 }
                 for f in [o.hashfuncid, o.negfuncid].into_iter().filter(|&f| f != 0) {
@@ -1222,6 +1306,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             NodeTag::T_XmlExpr if crate::effects::xml_quiet(n.as_xml_expr().unwrap()) => self.found.reads_session = true,
             NodeTag::T_XmlExpr | NodeTag::T_JsonExpr | NodeTag::T_JsonConstructorExpr | NodeTag::T_JsonIsPredicate | NodeTag::T_JsonValueExpr | NodeTag::T_JsonBehavior => {
                 self.found.reads_session = true;
+                self.sees(Sight::Stable);
                 self.raises();
             }
             NodeTag::T_ArrayExpr if n.as_array_expr().unwrap().multidims => self.raises(),
@@ -1229,6 +1314,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             // `quiet::svf_raise_free`, the expression reader's answer too)
             NodeTag::T_SQLValueFunction => {
                 self.found.stable_node();
+                self.sees(crate::effects::sight::value_function(n.as_sql_value_function().unwrap().op as u32));
                 if !types_core::quiet::svf_raise_free(n.as_sql_value_function().unwrap().op as u32) {
                     self.raises();
                 }
@@ -1297,7 +1383,11 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.found.parallel = self.found.parallel.max(hazard);
         // a sequence's row is the state nextval moves (SELECT last_value FROM s): a statement that reads one holds no
         // call-local proof; a relation the facts cannot name fails closed
-        self.found.local_state |= relid.and_then(|r| self.facts.rel(r)).is_none_or(|r| r.relkind == b'S');
+        let state = relid.and_then(|r| self.facts.rel(r)).is_none_or(|r| r.relkind == b'S');
+        self.found.local_state |= state;
+        if state {
+            self.sees(Sight::Open);
+        }
     }
 
     /// Range-table entry `scanrelid` is a heap relation by the facts.

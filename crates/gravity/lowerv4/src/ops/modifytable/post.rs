@@ -136,7 +136,7 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     let locks = own.is_empty() && (0..n).any(|k| !gx.cte_write(k) && lock(k)) && !(0..n).any(|k| gx.cte_write(k) && lock(k)) && crels.iter().all(quiet);
     match own.first() {
         // a SELECT of its own, its rows made first where the order may show (pg_order.rs)
-        None if !locks && ((0..n).any(lock) || !super::pg_order::noticed(gx)) => return None,
+        None if !locks && ((0..n).any(lock) || !super::pg_order::wanted(gx)) => return None,
         None => {}
         Some(first) => {
             let same = |w: &WriteDesc<'_>| w.cmd == first.cmd && w.targets.iter().map(|t| t.relid).eq(first.targets.iter().map(|t| t.relid));
@@ -228,7 +228,7 @@ pub(crate) fn apart(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// it), or trigger events the D1687 order would move (rowop.rs APART_ORDER).
 fn relied(gx: &Gx<'_, '_>) -> bool {
     let ps = gx.pipelines();
-    super::pg_order::noticed(gx) || super::rowop::apart_order_lost(gx) || super::write_order::touching(gx) || (0..ps.len()).any(|k| !gx.cte_write(k) && ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if matches!(w.cmd, Cmd::Update | Cmd::Delete))))
+    super::pg_order::wanted(gx) || super::rowop::apart_order_lost(gx) || super::write_order::touching(gx) || (0..ps.len()).any(|k| !gx.cte_write(k) && ps[k].ops.iter().any(|o| matches!(o, Op::Write(w) if matches!(w.cmd, Cmd::Update | Cmd::Delete))))
 }
 
 /// The post pipelines moved to the program's end (frame/program.rs `emit`, before the pipelines' functions are made;

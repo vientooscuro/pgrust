@@ -1,4 +1,5 @@
 #![allow(unsafe_code)]
+use crate::effects::sight::Sight;
 use core::hash::{Hash, Hasher};
 use std::hash::DefaultHasher;
 
@@ -854,10 +855,19 @@ pub trait Facts {
     fn trig_ext(&self, _relid: u32) -> crate::ops::modifytable::trig_facts::TrigExt {
         crate::ops::modifytable::trig_facts::TrigExt::UNKNOWN
     }
-    /// A row written to the relation may run code that another write, or a function reading one, shows the place of: a CHECK
-    /// constraint, or a trigger's WHEN, calling anything but quiet builtins. True when the source cannot say.
-    fn check_acts(&self, _relid: u32) -> bool {
-        true
+    /// What a call of user function `funcid` may show of the order a statement's writes run in, proven of its body; `judge`
+    /// reads an expression the proof meets (a domain's CHECK). `Open` when the source cannot say.
+    fn order_sight(&self, _funcid: u32, _judge: &dyn Fn(Node<'_>) -> Sight) -> Sight {
+        Sight::Open
+    }
+    /// The most the expressions a row written to the relation runs may show, by `judge`: its CHECKs, its generated columns,
+    /// its row triggers' WHEN. (An index's functions are IMMUTABLE.) `Open` when the source cannot say.
+    fn check_sight(&self, _relid: u32, _judge: &dyn Fn(Node<'_>) -> Sight) -> Sight {
+        Sight::Open
+    }
+    /// `trig_ext` without the triggers whose functions touch no table or sequence (`order_sight` under `Open`).
+    fn trig_shown(&self, relid: u32, _judge: &dyn Fn(Node<'_>) -> Sight) -> crate::ops::modifytable::trig_facts::TrigExt {
+        self.trig_ext(relid)
     }
     /// The fingerprint of the expression an index's key column `col` (0-based position, `keys[col] == 0`)
     /// computes (`pg_index.indexprs`, its `Var`s over the indexed relation as range-table index 1): none for a

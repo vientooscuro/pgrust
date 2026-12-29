@@ -76,6 +76,11 @@ nodenamedtuplestorescan = { path = "../../backend/executor/nodenamedtuplestoresc
 queryenvironment = { path = "../../backend/utils/misc/queryenvironment" }
 types_portal = { path = "../../_support/types/portal" }
 nodemodifytable = { path = "../../backend/executor/nodemodifytable" }
+parser_analyze = { path = "../../backend/parser/parser_analyze" }
+parser_small1 = { path = "../../backend/parser/parser_small1" }
+nodes_core = { path = "../../backend/nodes/nodes_core" }
+parser_seams = { path = "../../backend/parser/parser_seams" }
+parse_utilcmd = { path = "../../backend/parser/parse_utilcmd" }
 rewrite_manip = { path = "../../backend/rewrite/rewrite_manip" }
 execpartition = { path = "../../backend/executor/execpartition" }
 partdesc = { path = "../../backend/partitioning/partdesc" }

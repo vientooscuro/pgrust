@@ -19,9 +19,17 @@ use crate::ops::modifytable::trigger_stmt::{MergeOps, StmtTriggers};
 use crate::ops::modifytable::write_constraints::ModifiedCols;
 
 pub fn trig_ext(d: &TriggerDesc<'_>) -> TrigExt {
+    trig_ext_where(d, &mut |_| true)
+}
+
+/// `trig_ext` of the triggers `take` takes.
+pub(crate) fn trig_ext_where(d: &TriggerDesc<'_>, take: &mut dyn FnMut(&types_trigger::Trigger<'_>) -> bool) -> TrigExt {
     let mut e = TrigExt::NONE;
     // bounded("catalog-sized: one per trigger of the relation (its pg_trigger rows), a few flag tests each")
     for t in d.triggers.iter() {
+        if !take(t) {
+            continue;
+        }
         let ty = t.tgtype;
         let c = if TRIGGER_FOR_INSERT(ty) { TRIG_INSERT } else { 0 } | if TRIGGER_FOR_UPDATE(ty) { TRIG_UPDATE } else { 0 } | if TRIGGER_FOR_DELETE(ty) { TRIG_DELETE } else { 0 };
         if !TRIGGER_FOR_ROW(ty) {

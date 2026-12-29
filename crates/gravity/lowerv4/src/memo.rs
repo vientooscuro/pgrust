@@ -66,7 +66,10 @@ pub(crate) struct Memo {
     /// effects/visible/union.rs `reads_moves`, under the facts at the address `.0`.
     pub(crate) source_moves: Option<(usize, bool)>,
     /// ops/modifytable/pg_order.rs `noticed`, under the facts at the address `.0`.
-    pub(crate) noticed: Option<(usize, bool)>,
+    pub(crate) noticed: Option<(usize, crate::ops::modifytable::pg_order::Notice)>,
+    /// write_order.rs `shown` and `checked`, by relation.
+    pub(crate) shown_trigs: Vec<(u32, gravity_decompose::ops::modifytable::trig_facts::TrigExt)>,
+    pub(crate) open_checks: Vec<(u32, bool)>,
     /// D3681: `Gx::reads_product`: how many graph pipelines produce a slot or hold no Append arm.
     pub(crate) products: Option<usize>,
     /// pg_order.rs `sorted_drain`: per graph pipeline, its build and its order's index in `graph.drain_orders` (outer `None`:

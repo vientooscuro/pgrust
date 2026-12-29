@@ -18,6 +18,7 @@ mod read;
 /// The scan family's sibling file of the home (construct bundle scan-01).
 pub(crate) mod scan;
 pub mod setop;
+pub mod sight;
 mod sort;
 mod user;
 

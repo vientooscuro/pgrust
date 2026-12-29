@@ -156,8 +156,8 @@ impl Facts for FixtureFacts {
         self.trig_exts.iter().find(|(r, _)| *r == relid).map_or(TrigExt::UNKNOWN, |(_, t)| *t)
     }
 
-    fn check_acts(&self, relid: u32) -> bool {
-        self.trig_ext(relid) == TrigExt::UNKNOWN
+    fn check_sight(&self, relid: u32, _judge: &dyn Fn(types_nodes::Node<'_>) -> crate::effects::sight::Sight) -> crate::effects::sight::Sight {
+        if self.trig_ext(relid) == TrigExt::UNKNOWN { crate::effects::sight::Sight::Open } else { crate::effects::sight::Sight::Blind }
     }
 
     /// The tree walk of `hosts/src/facts.rs::leaves_under` over the `-- part` lines (none under the root = unknown).

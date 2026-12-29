@@ -139,6 +139,8 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
     if noticed && !super::pg_order::exact(px.gx) {
         crate::refuse!(node, Reason::Shape { why: super::pg_order::ORDER });
     }
+    // the rules below prove an order; a statement in PostgreSQL's own needs none
+    let noticed = noticed || super::pg_order::wanted(px.gx) && super::post::set(px.gx).is_some();
     let beside = px.write_plan().is_some() || plan.cte && (main_writes(px.gx) && two_plans_served(px.gx) || px.gx.lock_beside_drained());
     if beside {
         let shared = px.ext::<Arms>(Face::RowOp).filter(|c| arm && c.write_node == write_node && px.write_plan().is_some_and(|s| shares(s, &plan, several)));

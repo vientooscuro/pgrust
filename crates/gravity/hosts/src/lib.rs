@@ -45,6 +45,7 @@ use types_error::{PgError, PgResult, ERRCODE_T_R_SERIALIZATION_FAILURE};
 use types_slot::SlotData;
 pub mod dict;
 pub mod instr;
+mod order_sight;
 pub mod ops;
 
 /// A scan filter (the plan's `qual` on the heap tuple), compiled by the

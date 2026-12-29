@@ -3,6 +3,7 @@
 //! context. Every fact the capture script's fixture header carries is answered here — the two are held equal by `scripts/gravity-facts-check.sh` (`facts::render` on both).
 
 use gravity_decompose::catalog::{expr_fp, nth_index_expr, AttLayout, IndexExt, IndexOpc, KeyBind, LeafFact, RelExt};
+use gravity_decompose::effects::sight::Sight;
 use gravity_decompose::effects::Parallel;
 use gravity_decompose::ops::modifytable::trig_facts::TrigExt;
 use gravity_decompose::catalog::typefacts::KeyColl;
@@ -679,13 +680,34 @@ impl Facts for RelcacheFacts<'_> {
         crate::ops::modifytable::trigger::trig_ext_of(relid as Oid)
     }
 
-    fn check_acts(&self, relid: u32) -> bool {
-        let Ok(r) = table::table_open(self.mcx, relid as Oid, NoLock) else { return true };
-        let acts = r.rd_att.constr.as_ref().is_some_and(|c| c.relchecks as usize != c.check.len() || c.check.iter().any(|k| k.ccbin.as_ref().is_none_or(|b| node_string_acts(b.as_str()))));
+    fn order_sight(&self, funcid: u32, judge: &dyn Fn(types_nodes::Node<'_>) -> Sight) -> Sight {
+        crate::order_sight::of_function(self, funcid as Oid, None, judge)
+    }
+
+    fn check_sight(&self, relid: u32, judge: &dyn Fn(types_nodes::Node<'_>) -> Sight) -> Sight {
+        let Ok(r) = table::table_open(self.mcx, relid as Oid, NoLock) else { return Sight::Open };
+        let mut s = Sight::Blind;
+        let read = nodemodifytable::row_expressions(self.mcx, &r, &mut |n| s = s.max(judge(n))).is_ok();
         // an AFTER ROW trigger's WHEN runs as its row goes (TriggerEnabled), its function at the statement's end
-        let when = r.rd_hastriggers && relcache_seams::relation_get_trigger_desc::call(relid as Oid).map_or(true, |d| d.is_some_and(|d| d.triggers.iter().any(|t| t.tgqual.as_ref().is_some_and(|q| node_string_acts(q.as_str())))));
+        let when = !r.rd_hastriggers || relcache_seams::relation_get_trigger_desc::call(relid as Oid).is_ok_and(|d| {
+            d.iter().flat_map(|d| d.triggers.iter()).filter_map(|t| t.tgqual.as_ref()).all(|q| nodemodifytable::planned_expression(self.mcx, q.as_str()).is_ok_and(|n| {
+                s = s.max(judge(n));
+                true
+            }))
+        });
         let _ = r.close(NoLock);
-        acts || when
+        if read && when { s } else { Sight::Open }
+    }
+
+    fn trig_shown(&self, relid: u32, judge: &dyn Fn(types_nodes::Node<'_>) -> Sight) -> TrigExt {
+        let whole = self.trig_ext(relid);
+        if !whole.known || whole == TrigExt::NONE {
+            return whole;
+        }
+        let (Ok(r), Ok(Some(d))) = (table::table_open(self.mcx, relid as Oid, NoLock), relcache_seams::relation_get_trigger_desc::call(relid as Oid)) else { return whole };
+        let shown = crate::ops::modifytable::trigger::trig_ext_where(&d, &mut |t| t.tgisinternal || crate::order_sight::of_function(self, t.tgfoid, Some(&r), judge) == Sight::Open);
+        let _ = r.close(NoLock);
+        shown
     }
 
     /// The routed INSERT's leaves (`route_leaves.rs`): the partition tree walked as tuple routing walks it
@@ -948,28 +970,6 @@ fn write_form(r: &types_rel::Relation<'_>) -> Option<WriteForm> {
     Some(WriteForm { rowsecurity: r.rd_rel.relrowsecurity, relchecks, checks, defaults })
 }
 
-/// Whether a stored expression (`pg_node_tree` text) may call user code (a function, an operator or a coercion's type past
-/// the built-in OIDs, a domain) or a builtin that runs a query of its own, moves a sequence or reads its state. Read off
-/// the text: a check asks this per lowering, and only a wrong `false` would do harm.
-fn node_string_acts(text: &str) -> bool {
-    use gravity_decompose::catalog::typefacts::FIRST_NORMAL_OID;
-    let mut words = text.split_ascii_whitespace().map(|w| w.trim_end_matches(['}', ')']));
-    while let Some(w) = words.next() {
-        match w {
-            "{COERCETODOMAIN" | "{SUBPLAN" | "{SUBLINK" | "{NEXTVALUEEXPR" => return true,
-            ":funcid" | ":opno" | ":opfuncid" | ":hashfuncid" | ":negfuncid" | ":resulttype" | ":minmaxtype" => {
-                let Some(o) = words.next().and_then(|o| o.parse::<u32>().ok()) else { return true };
-                let call = w == ":funcid" && (gravity_decompose::effects::runs_own_query(o) || types_core::quiet::call_local_state(o) || o == types_core::quiet::NEXTVAL);
-                if o >= FIRST_NORMAL_OID || call {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 /// D3681: one index as `write_twin` compares it: access method; (natts, key natts, unique, nulls not distinct, primary,
 /// exclusion, immediate, valid, ready); columns; operator families; collations; options; expressions and predicate text.
 #[derive(PartialEq)]
@@ -1046,15 +1046,20 @@ thread_local! {
     static FUNCS: std::cell::RefCell<[(u32, Option<gravity_decompose::effects::FuncProps>, Option<gravity_deps::Held>); 4]> = const { std::cell::RefCell::new([const { (0, None, None) }; 4]) };
 }
 
-/// `Facts::func` read from pg_proc.
-fn func_props(funcid: u32) -> Option<gravity_decompose::effects::FuncProps> {
-    use gravity_decompose::effects::{FuncProps, Volatility};
-    let p = syscache_seams::lookup_pg_proc_shape::call(funcid as Oid).ok().flatten()?;
-    let volatility = match p.provolatile as u8 {
+pub(crate) fn volatility_of(c: i8) -> gravity_decompose::effects::Volatility {
+    use gravity_decompose::effects::Volatility;
+    match c as u8 {
         b'i' => Volatility::Immutable,
         b's' => Volatility::Stable,
         _ => Volatility::Volatile,
-    };
+    }
+}
+
+/// `Facts::func` read from pg_proc.
+fn func_props(funcid: u32) -> Option<gravity_decompose::effects::FuncProps> {
+    use gravity_decompose::effects::FuncProps;
+    let p = syscache_seams::lookup_pg_proc_shape::call(funcid as Oid).ok().flatten()?;
+    let volatility = volatility_of(p.provolatile);
     // D1035: proparallel as stored; effects (`FuncProps::pool`) takes a user function's call as Unsafe
     let parallel = parallel_of(p.proparallel);
     Some(FuncProps { volatility, strict: p.proisstrict, leakproof: p.proleakproof, parallel })

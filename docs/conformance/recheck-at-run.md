@@ -37,12 +37,19 @@ STATEMENT ones queue at its end, AFTER ROW events as its rows go.
 
 A statement something in which may see that order runs in it (lowerv4 `ops/modifytable/pg_order.rs`), or is refused:
 
-- It may see it: a call of user code or of a builtin that runs a query, reads or sets a sequence's state, in any expression
-  (`SET`, `VALUES`, `WHERE`, `RETURNING`, a default, a policy, a view's check, a `MERGE` action) or in a `CHECK` of a table
-  or leaf written; one sequence two parts of the statement take numbers of,
-  or `pg_notify` or an advisory lock in two parts; and, with two writes or more, a `BEFORE`,
+- It may see it: a call of code that may read or write a table, or of a builtin that runs a query, reads or sets a
+  sequence's state, in any expression (`SET`, `VALUES`, `WHERE`, `RETURNING`, a default, a policy, a view's check, a `MERGE`
+  action) or in a `CHECK` or a domain of a table or leaf written; one sequence two parts of the statement take numbers of, or
+  `pg_notify` or an advisory lock in two parts; `set_config` anywhere, or a setting read beside code that may set it; the
+  `cmin`, `xmax` or `cmax` of a relation another part writes; and, with two writes or more, a `BEFORE`,
   `INSTEAD OF` or statement trigger, or a transition table. A single writing CTE under a `SELECT` of builtins alone is not
   seen: such a `SELECT` reads the statement's snapshot.
+- A user function, a trigger's too, sees nothing when its body proves it (hosts `order_sight.rs`): a `LANGUAGE sql` `SELECT`
+  of expressions, or a PL/pgSQL body that only assigns variables and `NEW` fields, branches, returns and raises errors. Its
+  expressions go through parse analysis and are judged as the statement's own. The proof is read again when a function, a
+  cast, an operator or a type it looked up changes. A body it does not follow counts as code that sees.
+- Where only an error shows the order (the numbers a CTE took before the main plan raised), PostgreSQL's order is taken when
+  a form has it, and the statement is served without it otherwise.
 - It runs in it: the statement's own plan, then each CTE nothing reads, each bound at its turn (post.rs `groups`); such CTEs
   one after the other under a `SELECT` that sees nothing (`tails`); or every writing CTE pulled by its readers a row at a
   time, bound at its first pull and drained at the end (`pulled`, `in_step`); or in any form where one write's every row needs a

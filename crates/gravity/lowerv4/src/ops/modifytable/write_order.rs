@@ -6,6 +6,7 @@
 //! Hash, Sort or Agg above that scan has read `x` to its end by then. Neither target fires statement or
 //! transition-table triggers on its command: those events queue at the ModifyTable's end.
 use gravity_abi::breaker::BreakerKind;
+use gravity_decompose::effects::sight::Sight;
 use gravity_decompose::ops::modifytable::trig_facts::TrigExt;
 use gravity_decompose::join::JoinDesc;
 use gravity_decompose::ops::shared::modifytable::WriteDesc;
@@ -29,7 +30,7 @@ pub(super) fn ordered(gx: &Gx<'_, '_>, writes: &[(usize, &WriteDesc<'_>)]) -> bo
     let once = writes.iter().all(|w| plain(w.1) && w.1.cmd == writes[0].1.cmd && w.1.plan.target_rel == writes[0].1.plan.target_rel);
     let quiet = |w: &WriteDesc<'_>| {
         let still = |t: TrigExt| t.known && (t.transition | if once { 0 } else { t.statement }) & super::rowop::write_bits(w) == 0;
-        w.route.is_none() && w.targets.len() <= 1 && core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).all(|r| still(gx.facts.trig_ext(r)))
+        w.route.is_none() && w.targets.len() <= 1 && core::iter::once(w.plan.target_rel).chain(w.targets.iter().map(|t| t.relid)).all(|r| still(gx.facts.trig_ext(r)) || still(shown(gx, r)))
     };
     // two CTEs nothing reads: each runs to its end once the statement's rows are made, the later plan first (post.rs `tails`,
     // or the drain of their stores: rerun/epq/marks.rs `drained`)
@@ -170,17 +171,52 @@ fn spreads(gx: &Gx<'_, '_>, w: &WriteDesc<'_>) -> bool {
 /// Whether write `w` fires a trigger of the kinds `f` reads off a relation's facts: on a relation it names, or on any leaf
 /// its rows may land in (a trigger or a foreign key may sit on one leaf alone); a moved row fires a DELETE's and an
 /// INSERT's too (ExecCrossPartitionUpdate). Unknown facts or leaves fire.
+///
+/// A trigger whose function shows nothing of that order (`Facts::trig_shown`: the usual `NEW.updated_at := now()`) counts for
+/// none.
 pub(super) fn fires(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, f: &dyn Fn(TrigExt) -> u8) -> bool {
     use gravity_decompose::ops::modifytable::trig_facts::{TRIG_DELETE, TRIG_INSERT};
     let moves = w.route.as_ref().is_some_and(|r| r.cross_partition);
     let bits = super::rowop::write_bits(w) | if moves { TRIG_INSERT | TRIG_DELETE } else { 0 };
-    let hit = |t: TrigExt| !t.known || f(t) & bits != 0;
-    named(gx, w).iter().any(|&r| hit(gx.facts.trig_ext(r))) || spreads(gx, w) && (!w.leaves_known || w.leaves.iter().any(|l| l.has_triggers && hit(l.trig)))
+    let hit = |r: u32, t: TrigExt| !t.known || f(t) & bits != 0 && {
+        let t = shown(gx, r);
+        !t.known || f(t) & bits != 0
+    };
+    named(gx, w).iter().any(|&r| hit(r, gx.facts.trig_ext(r))) || spreads(gx, w) && (!w.leaves_known || w.leaves.iter().any(|l| l.has_triggers && hit(l.relid, l.trig)))
 }
 
-/// A CHECK constraint, or a trigger's WHEN, of a relation write `w` reaches runs code (`Facts::check_acts`).
+/// `Facts::trig_shown` of relation `r`, asked once a lowering.
+fn shown(gx: &Gx<'_, '_>, r: u32) -> TrigExt {
+    let key = crate::memo::key_of(&gx.graph.pipelines);
+    if let Some(Some(t)) = crate::memo::read(key, |m| m.shown_trigs.iter().find(|x| x.0 == r).map(|x| x.1)) {
+        return t;
+    }
+    let t = gx.facts.trig_shown(r, &|e| judge(gx, e));
+    crate::memo::write(key, |m| m.shown_trigs.push((r, t))); // alloc: Program
+    t
+}
+
+fn judge(gx: &Gx<'_, '_>, e: Node<'_>) -> Sight {
+    gravity_decompose::rerun::expr_sight(e, gx.facts, *gx.graph.pipelines.allocator())
+}
+
+/// A CHECK constraint, or a trigger's WHEN, of a relation write `w` reaches may see or change another table.
 pub(super) fn checked(gx: &Gx<'_, '_>, w: &WriteDesc<'_>) -> bool {
-    named(gx, w).iter().any(|&r| gx.facts.check_acts(r)) || spreads(gx, w) && (!w.leaves_known || w.leaves.iter().any(|l| gx.facts.check_acts(l.relid)))
+    let key = crate::memo::key_of(&gx.graph.pipelines);
+    let open = |r: u32| {
+        if let Some(Some(o)) = crate::memo::read(key, |m| m.open_checks.iter().find(|x| x.0 == r).map(|x| x.1)) {
+            return o;
+        }
+        let o = gx.facts.check_sight(r, &|e| judge(gx, e)) == Sight::Open;
+        crate::memo::write(key, |m| m.open_checks.push((r, o))); // alloc: Program
+        o
+    };
+    named(gx, w).iter().any(|&r| open(r)) || spreads(gx, w) && (!w.leaves_known || w.leaves.iter().any(|l| open(l.relid)))
+}
+
+/// Write `w` may put its command in rows of relation `r`.
+pub(super) fn may_write(gx: &Gx<'_, '_>, w: &WriteDesc<'_>, r: u32) -> bool {
+    named(gx, w).contains(&r) || spreads(gx, w) && (!w.leaves_known || w.leaves.iter().any(|l| l.relid == r))
 }
 
 /// Whether writes `a` and `b` may touch one row, or a trigger function of one see or change the other's: they write a
