@@ -650,9 +650,10 @@ fn single<'g>(px: &mut Px<'g, '_>, k: usize, d: &IterDesc, gen: &Gen<'g>) -> Opt
 }
 
 impl Single<'_> {
-    /// The term over record 0 of `work`, its row put in `next`. A term that raises has put nothing: `l_again` runs it
-    /// through the set, whose error the generation object keeps or ends the union at as any other.
-    fn run(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, work: &Rec<'_>, l_again: Block) {
+    /// The term over record 0 of `work`, its row put in `next`. A term that raises has put nothing. A host's error is
+    /// stashed: `l_hold` keeps it or raises it at once as one of the set's run, never runs the term again (a cancel's flag
+    /// is gone once it raised). Any other has no error made yet: `l_again` runs the term through the set, which makes it.
+    fn run(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, work: &Rec<'_>, l_again: Block, l_hold: Block) {
         let l_err = b.create_block(&[Type::I64]);
         b.mark_cold(l_err);
         let raise = (env.l_raise, env.l_raise_row);
@@ -675,7 +676,11 @@ impl Single<'_> {
         let l_on = b.create_block(&[]);
         b.br(l_on, &[]);
         b.switch_to(l_err);
-        b.br(l_again, &[]);
+        let raised = b.block_params(l_err)[0];
+        let bit = b.iconst(Type::I64, raise::bit(raise::HOST) as i64);
+        let host = b.int_bin(IntBinOp::And, raised, bit);
+        let host = b.icmp(IntCond::Ne, host, env.zero);
+        b.cond_br(host, (l_hold, &[]), (l_again, &[]));
         b.switch_to(l_on);
     }
 }
@@ -739,7 +744,8 @@ impl Scan<'_> {
         b.switch_to(l_go);
         let (work, next) = (self.gen.work.words(), self.gen.next.words());
         crate::lifetime::setop::next_emptied(b, env, next.1);
-        let l_swap = b.create_block(&[]);
+        let (l_swap, l_hold) = (b.create_block(&[]), b.create_block(&[]));
+        b.mark_cold(l_hold);
         if let Some(s) = &self.single {
             let n = self.gen.work.count(b, env);
             let (one, l_one, l_many) = (b.icmp(IntCond::Eq, n, env.one), b.create_block(&[]), b.create_block(&[]));
@@ -747,13 +753,12 @@ impl Scan<'_> {
             let one = b.int_bin(IntBinOp::And, one, goes_on);
             b.cond_br(one, (l_one, &[]), (l_many, &[]));
             b.switch_to(l_one);
-            s.run(b, env, &self.gen.work, l_many);
+            s.run(b, env, &self.gen.work, l_many, l_hold);
             b.br(l_swap, &[]);
             b.switch_to(l_many);
         }
         let st = rerun.status(b, env);
-        let (failed, l_hold) = (b.icmp(IntCond::Slt, st, env.zero), b.create_block(&[]));
-        b.mark_cold(l_hold);
+        let failed = b.icmp(IntCond::Slt, st, env.zero);
         b.cond_br(failed, (l_hold, &[]), (l_swap, &[]));
         b.switch_to(l_hold);
         let f = host(b, "m9_gen_hold", gravity_abi::host_words!(m9::m9_gen_hold(ctx, h)));
