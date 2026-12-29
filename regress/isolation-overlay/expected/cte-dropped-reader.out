@@ -1,0 +1,20 @@
+Parsed test spec with 1 sessions
+
+starting permutation: sorted dropped limited window
+step sorted: SET enable_hashagg = off;
+step dropped: WITH w AS (SELECT DISTINCT b FROM cdr_a) SELECT count(*) FROM cdr_a c JOIN w ON (SELECT c.id FROM w) <= 1 WHERE NULL;
+count
+-----
+    0
+(1 row)
+
+step limited: WITH w AS (SELECT DISTINCT b FROM cdr_a) SELECT 1 FROM cdr_a c JOIN w ON (SELECT c.id FROM w LIMIT 1) = 1 WHERE false LIMIT 3;
+?column?
+--------
+(0 rows)
+
+step window: WITH w AS (SELECT DISTINCT b FROM cdr_a) SELECT * FROM (SELECT sum(c.id) OVER (PARTITION BY c.id % 3) s, c.id FROM cdr_a c JOIN w ON (SELECT c.id FROM w) <= 1 WHERE NULL) q ORDER BY 1, 2 LIMIT 3;
+s|id
+-+--
+(0 rows)
+

@@ -75,9 +75,43 @@ pub fn unread_ctes(stmt: &types_nodes::plannodes::PlannedStmt<'_>) -> bool {
         crate::rerun::each_node(n, &mut |x| read |= x.node_tag() == NodeTag::T_CteScan);
         read
     };
-    !reads(root) && !stmt.subplans.iter().enumerate().any(|(i, n)| {
+    !reads(root) && (calls_none(root) || !stmt.subplans.iter().enumerate().any(|(i, n)| {
         n.is_some_and(|n| !ctes().any(|s| s.plan_id == i as i32 + 1) && reads(n))
-    })
+    }))
+}
+
+/// The tree under `root` runs no subplan but its CTEs' (one left in the statement by a join the planner dropped with a
+/// false qual reads nothing). Asked of the nodes such a tree is made of; any other node: false.
+fn calls_none(root: Node<'_>) -> bool {
+    let mut none = true;
+    crate::rerun::each_node(root, &mut |n| {
+        let own: [Option<Node<'_>>; 2] = match n.node_tag() {
+            NodeTag::T_Result => [n.as_result().and_then(|r| r.resconstantqual), None],
+            NodeTag::T_Limit => n.as_limit().map_or([None; 2], |l| [l.limitOffset, l.limitCount]),
+            NodeTag::T_WindowAgg => n.as_window_agg().map_or([None; 2], |w| [w.startOffset, w.endOffset]),
+            NodeTag::T_Agg | NodeTag::T_Sort | NodeTag::T_IncrementalSort | NodeTag::T_Unique | NodeTag::T_SubqueryScan => [None; 2],
+            _ => {
+                none = false;
+                return;
+            }
+        };
+        let Some(p) = n.as_plan() else { return };
+        none &= p.initPlan.iter().filter_map(|x| x.as_sub_plan()).all(|s| s.subLinkType == SubLinkType::CTE_SUBLINK);
+        none &= p.targetlist.iter().chain(p.qual.iter()).chain(own.into_iter().flatten()).all(subless);
+        none &= n.as_window_agg().is_none_or(|w| w.runCondition.iter().all(subless));
+    });
+    none
+}
+
+/// Expression tree `n` holds no SubPlan, every node of it known.
+fn subless(n: Node<'_>) -> bool {
+    crate::walk::stack_check();
+    if matches!(n.node_tag(), NodeTag::T_SubPlan | NodeTag::T_AlternativeSubPlan) {
+        return false;
+    }
+    let mut ok = true;
+    let known = expr::kids(n, &mut |c| ok = ok && subless(c));
+    known && ok
 }
 
 /// `Plan.initPlan`: a CTE's tree is mapped and spooled into a slot every `CteScan` reads; any other
