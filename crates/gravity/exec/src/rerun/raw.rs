@@ -252,17 +252,21 @@ impl Drop for Hold {
 }
 
 /// The members run nested, in program order, through the runner's frame (`OnDemand::rerun_members`, RT-2e; `run_set`).
-pub(super) fn rerun_members(mut frame: Frame, members: &[u16]) -> gravity_driver::Result<()> {
+pub(super) fn rerun_members(mut frame: Frame, set: u16, members: &[u16]) -> gravity_driver::Result<()> {
     // SAFETY: the frame is the runner's, published on this thread while it runs the program (gravity_parallel `publish`,
     // whose guard takes it back on every exit, an unwind included); this call is inside one of that runner's calls, and
     // nothing else uses the frame while the members run.
-    unsafe { frame.as_mut() }.rerun_members(members)
+    let f = unsafe { frame.as_mut() };
+    f.set_run(set);
+    f.rerun_members(members)
 }
 
 /// D4120: `rerun_members` of a stale set, its kept members filled again (`OnDemand::refill_members`).
-pub(super) fn refill_members(mut frame: Frame, members: &[u16]) -> gravity_driver::Result<()> {
+pub(super) fn refill_members(mut frame: Frame, set: u16, members: &[u16]) -> gravity_driver::Result<()> {
     // SAFETY: as `rerun_members`'s: the runner's frame, published on this thread for its run, used by nothing else meanwhile.
-    unsafe { frame.as_mut() }.refill_members(members)
+    let f = unsafe { frame.as_mut() };
+    f.set_run(set);
+    f.refill_members(members)
 }
 
 /// D4120 (`run`): each nested set `words` names (its handle word) whose kept members a run filled is marked stale, so its

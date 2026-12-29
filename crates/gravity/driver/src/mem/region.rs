@@ -1751,14 +1751,16 @@ pub(crate) const TRACE: u8 = 2;
 
 /// `arena`: one line per statement end, the arena chunks the leader and each worker hold against G (the S4 census).
 pub(crate) const ARENA: u8 = 4;
+/// Checks that every pinned chunk has one owner (`Node::pin_owner`), as a build with debug assertions does.
+pub(crate) const PINS: u8 = 8;
 
 /// `PGRUST_GRAVITY_REGION_DEBUG` (unset in every server of record): `poison` fills fresh regions with 0xA5 (stale
-/// reads made deterministic, D103), `trace` logs slot opens and depot takes/puts to stderr; read once per process.
+/// reads made deterministic, D103), `trace` logs slot opens and depot takes/puts to stderr, `pins` checks each pinned chunk's one owner; read once per process.
 pub(crate) fn region_debug() -> u8 {
     static ON: pgsync::OnceLock<u8> = pgsync::OnceLock::new();
     *ON.get_or_init(|| {
         let v = crate::env::text("PGRUST_GRAVITY_REGION_DEBUG").unwrap_or_default(); // alloc: Cold
-        v.split(',').fold(0, |m, w| m | match w.trim() { "poison" => POISON, "trace" => TRACE, "arena" => ARENA, _ => 0 })
+        v.split(',').fold(0, |m, w| m | match w.trim() { "poison" => POISON, "trace" => TRACE, "arena" => ARENA, "pins" => PINS, _ => 0 })
     })
 }
 

@@ -267,6 +267,10 @@ impl gravity_driver::OnDemand for Leader<'_, '_> {
         self.members(members, Nested::Rerun)
     }
 
+    fn set_run(&mut self, set: u16) {
+        self.at().1.next_set(set);
+    }
+
     fn refill_members(&mut self, members: &[u16]) -> gravity_driver::Result<()> {
         self.members(members, Nested::Refill)
     }

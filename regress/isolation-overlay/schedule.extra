@@ -565,3 +565,4 @@ test: write-cte-partition-move
 test: merge-rescan-kept-sort
 test: rescan-kept-aggregate
 test: kept-marks-skipped-probes
+test: subquery-cte-part

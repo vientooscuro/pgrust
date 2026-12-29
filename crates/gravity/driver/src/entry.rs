@@ -255,6 +255,11 @@ impl Exec {
         self.next_pipeline += 1;
     }
 
+    /// The next `Entry::rerun_nested` over this execution runs rerun set `set` (`OnDemand::set_run`).
+    pub fn next_set(&mut self, set: u16) {
+        self.node.next_set = Some(set);
+    }
+
     pub fn node_mut(&mut self) -> &mut Node {
         &mut self.node
     }
@@ -441,6 +446,9 @@ pub trait OnDemand {
     fn rerun_members(&mut self, _members: &[u16]) -> Result<()> {
         Err(Error::Refused("gravity: Bug: a rerun through a frame that runs none (M8 RT-2e)".into()))
     }
+    /// The next `rerun_members` / `refill_members` is rerun set `set`'s run: a member declared for the runner around the set
+    /// lives as the set says (gravity_program `SetRearms::nested`).
+    fn set_run(&mut self, _set: u16) {}
     /// A CTE's fills among a rerun set's `members` (program order), left out of a recheck's run over the store as the
     /// statement filled it: their slots count as run for the set's other members (`Entry::pass_rerun`).
     fn pass_members(&mut self, _members: &[u16]) -> Result<()> {
@@ -1171,7 +1179,8 @@ impl Entry {
             None => return Err(Error::Refused(format!("gravity: Bug: a run again of pipelines {members:?} the program's lifetimes do not declare as one runner's (gravity_program lifetime)").into())), // alloc: Cold
         };
         // D1339 row C (ported, proto4): the set's last pins unpinned, this run's kept past the owner's reattach (`Node::rerun_keep_begin`)
-        let keep = exec.node.rerun_keep_begin(members.first().copied().unwrap_or(u16::MAX));
+        let runner = exec.node.runner_of(members).unwrap_or(gravity_program::lifetime::Runner::Set(u16::MAX));
+        let keep = exec.node.rerun_keep_begin(runner);
         for &m in members {
             let kept = |p: &Program| p.v4.as_deref().and_then(|d| d.lifetimes.member(m)).is_some_and(|x| x.life == gravity_program::lifetime::RunLife::FirstRun);
             let (product, kept) = (exec.node.program().pipelines.get(m as usize).map(|x| x.produces()), needs.kept && kept(exec.node.program()));
@@ -1250,6 +1259,7 @@ impl Entry {
             Err(e) => Err(e),
             Ok(outer) => {
                 let h = exec.node.is_opened(q).then(|| exec.node.hold(q));
+                exec.node.pulling.push(last); // alloc: Exec
                 exec.state = ExecState::Running;
                 let program = exec.node.program().clone();
                 let lazy = |m: u16| u16::try_from(program.pipelines[m as usize].lazy_for).is_ok_and(|q| members.contains(&q));
@@ -1328,6 +1338,7 @@ impl Entry {
                         }
                     }
                 };
+                exec.node.pulling.pop();
                 match &r {
                     Ok(Pulled::Done) => exec.node.pull_over(last, true),
                     Ok(Pulled::Stopped) => {}

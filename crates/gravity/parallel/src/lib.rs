@@ -952,6 +952,12 @@ impl<D: AsDerive + ?Sized> gravity_driver::OnDemand for Leader<'_, '_, D> {
         self.members(members, true, false)
     }
 
+    fn set_run(&mut self, set: u16) {
+        // SAFETY: as `pull_members`: `run_body` owns the entry and execution for its whole run; this thread only.
+        let (_, x, _) = unsafe { self.at() };
+        unsafe { &mut *x }.next_set(set);
+    }
+
     fn refill_members(&mut self, members: &[u16]) -> Result<()> {
         self.members(members, true, true)
     }

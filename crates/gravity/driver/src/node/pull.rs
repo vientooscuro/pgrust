@@ -12,13 +12,16 @@ pub(crate) struct Nest {
 /// D824: what `Node::hold` keeps of a pipeline stopped on `BuildWait` (`Node::reattach` puts it back).
 /// M8 (RT-2f): a pulled member set (`Entry::pull_nested`), keyed by its last member.
 pub(crate) struct Pull {
-    last: u16,
+    pub(super) last: u16,
     /// The set's producers (every member but the last) already run whole this execution: never run again.
     ran: Vec<u16>,
     phase: PullPhase,
     /// setop_rec-0043: the bases of the chunks this set's pulls kept pinned past their reader that no set's run files
     /// (`reattach_pull`), unpinned when a rerun set re-arms the pull (`pull_rearm`).
-    pins: Vec<usize>,
+    pub(super) pins: Vec<usize>,
+    /// The chunks pinned inside its pulls that a set or a pull inside it owns: a set around it leaves them as it leaves `pins`
+    /// (`Node::outlives_set`).
+    pub(super) held: Vec<usize>,
     /// D3244: the arena window its parked member left inside a chunk filed in `pins` (`reattach_pull`); its next resume
     /// bumps on in it (`unpark_pull` takes it), else each resume's first scratch draw took a fresh chunk kept to the
     /// statement's end. `resumed_in`: the end of the window that resume started in.
@@ -99,7 +102,7 @@ pub(crate) fn trade_stale<T>(chunks: &mut Vec<T>, base: impl Fn(&T) -> usize, st
 /// filed by the set's run inside the pull) stays the set's, so the set's next run unpins it or trades it from under its
 /// floor (`trade_stale`, D2641); taken as the pull's, it stayed pinned to the statement's end: one chunk per generation.
 /// Nor those a pipeline run inside the pull keeps past it (`kept`: `Node::kept_pins`): the pull's re-arm would unpin them.
-pub(crate) fn unheld(bases: Vec<usize>, sets: &[(u16, Vec<usize>)], kept: &[(u16, usize)]) -> Vec<usize> {
+pub(crate) fn unheld(bases: Vec<usize>, sets: &[(Runner, Vec<usize>)], kept: &[(u16, usize)]) -> Vec<usize> {
     bases.into_iter().filter(|b| !sets.iter().any(|(_, l)| l.contains(b)) && !kept.iter().any(|(_, k)| k == b)).collect() // alloc: Exec
 }
 
@@ -227,7 +230,7 @@ pub(crate) mod d2751_pull_keeps_set_pins {
 
     #[test]
     fn a_pull_takes_only_the_chunks_no_set_holds() {
-        let sets = [(1u16, vec![7, 9]), (2, vec![])]; // alloc: Cold
+        let sets = [(crate::node::Runner::Set(1), vec![7, 9]), (crate::node::Runner::Set(2), vec![])]; // alloc: Cold
         assert_eq!(unheld(vec![5, 7, 8, 9], &sets, &[]), [5, 8]); // alloc: Cold
         assert_eq!(unheld(vec![5, 7, 8, 9], &sets, &[(0, 8)]), [5]); // alloc: Cold
         assert_eq!(unheld(vec![7], &sets, &[]), Vec::<usize>::new()); // alloc: Cold
@@ -267,7 +270,7 @@ pub(crate) mod d2751_pull_keeps_set_pins {
             // the pull's filing: what it kept past the reader
             let kept = pinned.saturating_sub(held_pull.1);
             let bases: Vec<usize> = c[held_pull.1..held_pull.1 + kept].to_vec();
-            let took = if steal { bases } else { unheld(bases, &[(1, filed.clone())], &[]) };
+            let took = if steal { bases } else { unheld(bases, &[(crate::node::Runner::Set(1), filed.clone())], &[]) };
             filed.retain(|p| !took.contains(p));
             pull_pins.extend(took);
         }
@@ -315,7 +318,7 @@ impl Node {
         let i = match self.pulls.iter().position(|p| p.last == last) {
             Some(i) => i,
             None => {
-                self.pulls.push(Pull { last, ran: Vec::new(), phase: PullPhase::Fresh, pins: Vec::new(), win: None, resumed_in: None }); // alloc: Exec
+                self.pulls.push(Pull { last, ran: Vec::new(), phase: PullPhase::Fresh, pins: Vec::new(), held: Vec::new(), win: None, resumed_in: None }); // alloc: Exec
                 self.pulls.len() - 1
             }
         };
@@ -386,41 +389,57 @@ impl Node {
     /// dropped (its sites leave the parked list, so the next open's sweep closes them), and the chunks its pulls kept pinned
     /// past the reader (`reattach_pull`) unpinned, as a set's next run unpins its last run's (`rerun_keep_begin`): nothing
     /// reads them past the re-arm (the store is reset, the parked call gone). One under the running call's floor stays
-    /// pinned (the held calls count the chunks below their floor).
+    /// pinned and the pull's (the held calls count the chunks below their floor).
     /// with#170 / #171: only `members` run again; a pulled member the re-arm leaves out stays run (its product kept).
     pub(crate) fn pull_rearm(&mut self, last: u16, members: &[u16]) {
         let p = self.pull_of(last);
         p.phase = PullPhase::Fresh;
         p.ran.retain(|m| !members.contains(m));
         (p.win, p.resumed_in) = (None, None);
+        p.held.clear();
         let pins = core::mem::take(&mut p.pins);
-        debug_assert!(!pins.iter().any(|b| self.kept_pins.iter().any(|(_, k)| k == b)), "a re-armed pull unpins a chunk kept past it");
-        self.unpin(&pins);
+        let stale = self.unpin(&pins);
+        self.pull_of(last).pins = stale;
     }
 
     /// `reattach` after a pull of set `last` read by pipeline `q`. D2344: when its last member parked (`parked`:
     /// `Pulled::Stopped`), its call's scratch (agg_gather's record pointer array, a final's rendered images) is what its
     /// resume reads, so the window it used is kept: the chunks it grew stay pinned with its pins, and the held call's cursor
     /// goes on past it (to its window's end when the member grew past it). setop_rec-0043: the chunks it kept past the
-    /// reader (`keep_nested`) that no set's run at this depth files (`rerun_keep`: a pull inside a set's run is the set's,
-    /// unpinned at its next run) are filed as the pull's. A re-armed pull is read again in the same reader call at every
+    /// reader (`keep_nested`) are filed as the pull's, unless a set's run at this depth that re-arms the pull files them
+    /// (`rerun_keep`), to unpin them at its next run. A re-armed pull is read again in the same reader call at every
     /// owner run: unfiled, each pull's by-reference images would stay pinned for the whole call.
     /// D3244: a parked member whose window ends in a chunk filed here (one it grew now, or the one its resume started in)
     /// keeps that window for its next resume.
     pub(crate) fn reattach_pull(&mut self, q: usize, h: Hold, parked: bool, last: u16) -> Result<()> {
-        let (from, filed) = (h.chunks.1, self.rerun_keep.is_some_and(|(_, d)| d == h.sites));
+        let from = h.chunks.1;
+        let at_depth = self.rerun_keep.filter(|&(_, d)| d == h.sites);
+        let filed = at_depth.is_some_and(|(s, _)| self.reruns(s, last));
         let (win, held_end) = (raw::arena_window(self.inner.ctx), h.arena.1);
+        let keep = self.rerun_keep;
+        if at_depth.is_some() && !filed {
+            self.rerun_keep = None;
+        }
         let pointed = self.reattach_keeping(q, h, parked);
+        self.rerun_keep = keep;
         let kept = self.inner.pinned.saturating_sub(from);
         let mut grown_in = false;
         if kept > 0 && !filed {
             // D2751: a chunk a rerun set's run inside the pull filed stays the set's (`unheld`)
             let bases: Vec<usize> = self.inner.chunks[from..from + kept].iter().map(|c| c.as_ptr() as usize).collect(); // alloc: Exec
-            let bases = unheld(bases, &self.rerun_pins, &self.kept_pins);
+            let owned = |b: &usize| self.pin_owner(*b);
+            let others: Vec<usize> = bases.iter().copied().filter(|b| matches!(owned(b), Some(PinOwner::Run(_) | PinOwner::Pull(_)))).collect(); // alloc: Exec
+            let mut bases = unheld(bases, &self.rerun_pins, &self.kept_pins);
+            bases.retain(|b| owned(b).is_none());
             let end = win.1 as usize;
             grown_in = self.inner.chunks[from..from + kept].iter().any(|c| c.as_ptr() as usize + c.len() == end && bases.contains(&(c.as_ptr() as usize)));
-            self.unfile_pulls(&bases);
-            self.pull_of(last).pins.extend(bases); // alloc: Exec
+            let inside = self.rerun_keep.is_some();
+            let p = self.pull_of(last);
+            p.pins.extend(&bases); // alloc: Exec
+            if inside {
+                p.held.extend(others); // alloc: Exec
+            }
+            self.check_owned(&bases, PinOwner::Pull(last));
         }
         let p = self.pull_of(last);
         let own = parked && !filed && win.1 != held_end && (grown_in || p.resumed_in.take() == Some(win.1));
