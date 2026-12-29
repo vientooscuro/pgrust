@@ -453,9 +453,9 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     // D2717: over a lazy build (it runs whole at the first row) and op 14's deferred one (its error raises at the first row,
     // before the kept exit) too
     let kept = spills.then(|| crate::ops::hashjoin::spill::pair::pair(px, k, j, life.0 as usize, *slot, consumed, fill.is_some(), drain)).flatten();
-    // D2592 (probe_marks.rs): a member's marking probe over a table kept across the set's re-runs clears its marks at each
-    // open, as PG's rescan resets the kept table's match flags; one that may spill refuses by name
-    let reset = if *marks && !*catalog { crate::ops::hashjoin::probe_marks::of(px, life.0 as usize, node, false) } else { None };
+    // D2592 (probe_marks.rs): a member's marking probe over a table kept across the set's re-runs clears its marks once per
+    // run, as PG's rescan resets the kept table's match flags; one that may spill refuses by name
+    let reset = if *marks && !*catalog { crate::ops::hashjoin::probe_marks::of(px, life.0 as usize, node, None) } else { None };
     if reset.is_some() && kept.is_some() {
         crate::refuse!(node, Reason::Shape { why: ShapeWhy(crate::ops::hashjoin::probe_marks::KEPT_SPILL) });
     }
@@ -857,7 +857,7 @@ impl StepMech for Probe<'_> {
         let r = region(b, env, Some(self.consumed));
         let form = b.load_zext(Type::I8, r, FORM as i32);
         debug_assert_eq!(EMPTY, 0);
-        let mode = self.calls.as_ref().map(|c| c.at_window(b, env, r));
+        let mode = self.calls.as_ref().map(|c| c.at_window(b, env));
         self.cm.set(mode);
         if let Some(o) = &self.order {
             o.at_window(b, env, form, x.l_done);

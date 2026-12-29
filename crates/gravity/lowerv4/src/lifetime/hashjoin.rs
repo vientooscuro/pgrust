@@ -3,7 +3,7 @@
 //! The marks are one byte per build record (keyed and kept NULL-key alike, ops/hashjoin build.rs `MARKS`), set by a RIGHT /
 //! FULL / RIGHT SEMI / RIGHT ANTI probe's matches and read by the drain. They start clear at each build (`built`, as PG's
 //! ExecHashTableInsert stores a tuple with its match bit clear), and a table kept across calls starts each call with them
-//! clear again (`reset_at_first_window`, `reset_at_reopen`, as PG's ExecReScanHashJoin calls
+//! clear again (ops/hashjoin/probe_marks.rs `Reset` once per run of a rerun set, `reset_at_reopen`, as PG's ExecReScanHashJoin calls
 //! ExecHashTableResetMatchFlags). They are not yet an owner-run object (`Place::Object` at `Scope::OwnerRun`, reset by the
 //! owner at the start of each run, the D2625 class's end state); until then the two call points are named here, and a
 //! new reset point joins this file (rule RL).
@@ -30,12 +30,6 @@ use crate::ops::hashjoin::{probe, probe_calls, probe_kept};
 /// start unmatched.
 pub(crate) fn built(marks: &mut [u8]) {
     marks.fill(0);
-}
-
-/// A kept table's marks cleared at the first window of a call (probe_calls.rs `Calls::at_window`, a kept
-/// RIGHT SEMI / ANTI build whose probe's call runs again; `r` its region).
-pub(crate) fn reset_at_first_window(b: &mut FunctionBuilder<'_>, env: &mut Env, r: Value) {
-    clear(b, env, r);
 }
 
 /// D2625: a kept RIGHT SEMI / ANTI table's marks cleared at the nest inner's re-open (drain/source.rs `reopen`; `r` its

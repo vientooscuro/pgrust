@@ -30,6 +30,10 @@ pub(crate) const KEPT_SPILL: &str = "a rerun set's RIGHT / FULL / RIGHT SEMI / R
 /// those that do not run.
 pub(crate) const KEPT_SPLIT: &str = "a hash table kept across re-runs whose RIGHT / FULL / RIGHT SEMI / RIGHT ANTI probes a rerun set runs again only in part (the match marks of the rest would be lost)";
 
+/// The Shape of a drain a rerun set runs again over marking probes it keeps, where another set's run fills those again: the
+/// drain cannot tell a run whose fill cleared the marks from one that left them.
+pub(crate) const KEPT_REFILLED: &str = "a hash join's unmatched rows read again at every run of a rerun set over RIGHT / FULL / RIGHT SEMI / RIGHT ANTI probes kept across the runs and filled again when an outer parameter changes (D4120)";
+
 /// A kept table's marks zeroed once per run of the set that marks them again.
 #[derive(Clone, Copy)]
 pub(crate) struct Reset {
@@ -38,9 +42,9 @@ pub(crate) struct Reset {
 }
 
 /// The reset of build pipeline `b`'s marks when a rerun set that does not hold `b` runs the probes marking it: a marking
-/// probe's (`drain` false), or their drain's, which has none over probes PG keeps (`graph.kept`: run once, their marks read
-/// again at every later run).
-pub(crate) fn of(px: &mut Px<'_, '_>, b: usize, node: i32, drain: bool) -> Option<Reset> {
+/// probe's (`drain` `None`), or that of their drain, pipeline `drain`. Over probes PG keeps (`graph.kept`: run once, their
+/// marks read again at every later run) a drain kept with them runs at a fill alone and clears as they do; any other has none.
+pub(crate) fn of(px: &mut Px<'_, '_>, b: usize, node: i32, drain: Option<usize>) -> Option<Reset> {
     let gx = px.gx;
     let ps = gx.pipelines();
     let marks = |p: usize| ps[p].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Probe { slot, marks: true, catalog: false, .. }) if gx.life_of(p, *slot).is_some_and(|l| l.0 as usize == b)));
@@ -53,7 +57,10 @@ pub(crate) fn of(px: &mut Px<'_, '_>, b: usize, node: i32, drain: bool) -> Optio
     if probes().any(|p| !runs(set, p) || kept(p) != first) {
         crate::refuse!(node, Reason::Shape { why: ShapeWhy(KEPT_SPLIT) });
     }
-    if drain && first {
+    if first && drain.is_some_and(|d| !kept(d)) {
+        if gx.graph.refills.iter().any(|&(_, s)| s as usize == set) {
+            crate::refuse!(node, Reason::Shape { why: ShapeWhy(KEPT_REFILLED) });
+        }
         return None;
     }
     let cleared = px.frame_word(WordKey::Marks { build: b as u32 }) as i32 * 8;

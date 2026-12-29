@@ -121,7 +121,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     let probe = gx.life_of(k, *matches).map(|l| l.0 as usize);
     let spill = probe.filter(|&q| px.pass_after.contains(&q)).map(|_| crate::ops::hashjoin::drain::part::words(px, k, consumed));
     let reset = matches!(jointype, JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI) && !gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(life.0 as u16)));
-    let unmark = crate::ops::hashjoin::probe_marks::of(px, life.0 as usize, node, true);
+    let unmark = crate::ops::hashjoin::probe_marks::of(px, life.0 as usize, node, Some(k));
     let site = if inner { None } else { wide_site(px, k, *jointype, probe) };
     // words 0-2 are phase 2's (part.rs `words`)
     let mut w = |i: u8| px.frame_word(WordKey::Open { face: Face::Join, k, j: u64::MAX, i }) as i32 * 8;
@@ -316,9 +316,8 @@ impl<'g> SourceMech for Drain<'g> {
         w.declare(OpenWord::open("drain run end", Base::Words, self.run[1], Type::I64, 0));
     }
 
-    /// D2625: PG's ExecReScanHashJoin resets a kept table's match flags at every rescan, whatever the outer then does; the
-    /// probe's first window (probe_calls.rs `Calls::at_window`) never comes when a false one-time gate or a zero LIMIT closes
-    /// its pipeline, so the nest inner's re-open clears them first. A slot not yet built (null, or EMPTY) has none.
+    /// D2625: PG's ExecReScanHashJoin resets a kept table's match flags at every rescan, whatever the outer then does; no
+    /// probe opens in a run whose gate or zero LIMIT closes its pipeline, so the nest inner's re-open clears them first. A slot not yet built (null, or EMPTY) has none.
     fn reopen(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) {
         if !self.reset {
             return;

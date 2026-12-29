@@ -394,7 +394,7 @@ impl Gx<'_, '_> {
     /// lock in the statement (no recheck re-runs the set's spool under its own words: exec rerun/epq.rs). The fill's open
     /// then empties the spool at every run (spool.rs `DrainFill::rewind`, as INNER-SPOOL's), and the reader's open re-reads
     /// it from its first record and re-opens the drain over the build's unmarked records, which the run laid out again (a
-    /// member build) or the marking probe cleared (a build kept outside the set: D2592, probe_marks.rs). PostgreSQL 18.6's
+    /// member build) or whose marks the run cleared (a build kept outside the set: D2592, probe_marks.rs). PostgreSQL 18.6's
     /// ExecReScanHashJoin does the same: the outer scanned again over a table rebuilt, or kept with its match flags reset.
     /// The monitoring join of pg_stat_user_tables with pg_statio_user_tables plans such a Hash Right Join (pg_index probing
     /// pg_class) under the views' GROUP BY, which an unparameterised nest loop re-runs (D3724).

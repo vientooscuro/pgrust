@@ -205,7 +205,7 @@ pub(crate) fn holds_init(gx: &crate::graph::Gx<'_, '_>, set: usize) -> bool {
 /// B: a member's, an ordered aggregate's feed re-run with the set, or `k`'s own inner's, `emit_ok`; never a grouping sort's
 /// emit: groups), the emits nest/inner.rs re-opens under a rerun, or, for a hash build, a set member probing it (a join
 /// probe op) or a member drain of its unmarked records (the build its source, the probe's spool its `matches`; over a build
-/// kept outside the set, the marking probe clears its marks at each open: D2592, ops/hashjoin/probe_marks.rs). The runtime
+/// kept outside the set, each run clears its marks once: D2592, ops/hashjoin/probe_marks.rs). The runtime
 /// resets the build's region (its marks with it) at every run and lays the table out again, and the probe member re-opens
 /// after it, then the drain, whose cursor opens at record 0 (ops/hashjoin/drain/source.rs). The owner
 /// `k`, which lists its embedded inner's slots, is not a reader here; the embedded inners are (`Pipes::end`): D1337(H), the
@@ -273,7 +273,7 @@ pub(crate) fn members_close(gx: &crate::graph::Gx<'_, '_>, k: usize, set: &[u16]
         let mut readers = (0..ps.end()).filter(|&q| q != k && !embeds(gx, q, k) && ps.get(q).is_some_and(|p| p.desc.consumes.contains(&s)) && gx.life_of(q, s).is_none_or(|l| l.0 == m || arm(l.0 as usize))).peekable();
         // D3734: a member, or a nest's inner a member embeds (a Hash Right Join's drain as a Nested Loop's inner inside the
         // SubPlan's plan: drain/lower.rs `inner_spooled`, re-read at every re-open of the nest, the kept table's marks
-        // cleared by the marking probe at each open, D2592)
+        // cleared once per run, D2592)
         let tail = |q: usize| set.contains(&(q as u16)) || q >= ps.len() && in_member(q);
         // D4105 (S3 rkeep ra-hx8/m1-nl-left-exists: an EXISTS over a Hash Right Anti Join): or the SubPlan's own inner, as
         // D1337(H)'s probe arm reads it (`sub_set`), the drain straight under the SubPlan; never the inner of a join's drain
@@ -302,7 +302,7 @@ pub(crate) fn members_close(gx: &crate::graph::Gx<'_, '_>, k: usize, set: &[u16]
                     // and its build never spills: spill/build.rs)
                     || (tail(q) || own_inner(q)) && matches!(ps[q].source, Source::Breaker { slot } if slot == s) && matches!(ps[q].ops.first(), Some(Op::Join(JoinDesc::Drain { .. }))),
                 // the probe's spool read by a member drain: the probe member runs the drain's ops into the drain's end. Over a
-                // build kept outside the set too: the marking probe clears the kept table's marks at each open (D2592,
+                // build kept outside the set too: each run clears the kept table's marks once (D2592,
                 // ops/hashjoin/probe_marks.rs), as PG's rescan resets its match flags (ExecHashTableResetMatchFlags)
                 false if (tail(q) || own_inner(q)) && ps[q].ops.iter().any(|op| matches!(op, Op::Join(JoinDesc::Drain { matches, .. }) if *matches == s)) => true,
                 // a hashed SubPlan's set probed by a member's step or the owner's own inner's: an eager set empties at its

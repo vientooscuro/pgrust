@@ -38,16 +38,14 @@ pub(crate) struct Calls {
     mode: i32,
     seen: i32,
     outer_first: bool,
-    /// join#212/213: a RIGHT SEMI / RIGHT ANTI probe marks the kept table's records: each call clears them first
-    marks: bool,
     /// D1016 row 2 (`seek_keyed`): a build-first probe of a walk that evaluates its keys at its seek closes PG's build call
     /// over an EMPTY table at the open (`prologue`, `closes`); `shut` that call's verdict, computed at the prologue.
     close: bool,
     shut: core::cell::Cell<Option<Value>>,
 }
 
-/// join#212 / join#213: a RIGHT SEMI or RIGHT ANTI probe too; it marks the kept table's records, so each call clears them
-/// at its first window (`Calls::at_window`), as PG's rescan resets the match flags of a table it keeps.
+/// join#212 / join#213: a RIGHT SEMI or RIGHT ANTI probe too; the marks it leaves in the kept table are cleared once per run
+/// (probe_marks.rs `Reset`), as PG's rescan resets the match flags of a table it keeps.
 /// D1904 (served): probe `j` of pipeline `q` over build `b` takes `Calls`: an INNER or SEMI probe (not psql's catalog
 /// form) of a rerun set's member over a build in no rerun set, whose outer side (`side_by` with its keys) is not quiet
 /// while its source and feeders are (`side_by` through no op: they run at every call, the build-first call's too; an
@@ -140,9 +138,8 @@ impl Calls {
     pub(crate) fn make(px: &mut Px<'_, '_>, k: usize, j: usize, outer_first: bool) -> Calls {
         let mut word = |i: u8| px.frame_word(WordKey::Open { face: Face::Join, k, j: crate::frame::px::key_j(j), i }) as i32 * 8;
         let (mode, seen) = (word(2), word(3));
-        let marks = matches!(px.gx.pipelines()[k].ops.get(j), Some(Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI, .. })));
         let close = !outer_first && px.seek_keyed.contains(&k);
-        Calls { mode, seen, outer_first, marks, close, shut: core::cell::Cell::new(None) }
+        Calls { mode, seen, outer_first, close, shut: core::cell::Cell::new(None) }
     }
 
     /// D1016 row 2 (`seek_keyed`, build-first): at the prologue, before the source opens, a call that runs PG's build
@@ -175,7 +172,7 @@ impl Calls {
 
     /// At every window: the call's `mode` (`I64`), read from `seen` at its first window (a build-first call runs PG's
     /// build: it sets `seen` there).
-    pub(crate) fn at_window(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, r: Value) -> Value {
+    pub(crate) fn at_window(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) -> Value {
         let m = env.load_word(b, self.mode);
         let unset = b.icmp(IntCond::Eq, m, env.zero);
         let (l_set, l_on) = (b.create_block(&[]), b.create_block(&[Type::I64]));
@@ -186,9 +183,6 @@ impl Calls {
         let (later, first) = (b.iconst(Type::I64, LATER), b.iconst(Type::I64, FIRST));
         let v = b.select(ran, later, first);
         env.store_word(b, self.mode, v);
-        if self.marks {
-            crate::lifetime::hashjoin::reset_at_first_window(b, env, r);
-        }
         if !self.outer_first {
             let one = b.iconst(Type::I64, 1);
             env.store_word(b, self.seen, one);
