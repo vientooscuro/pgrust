@@ -486,7 +486,8 @@ pub(crate) fn hosted_slot(l: &RecordLayout, g: &GroupDecl<'_>, d: &AggDecl<'_>) 
 /// plain group whose aggpresorted DISTINCTs fold per row (fold/plain.rs `fed`; exec v4/m6.rs reads it), bit 61
 /// (kernels `AGG_ORDERED_FED`) a group whose aggpresorted ORDER BY aggregates fold per row (effects `ordered_fed`,
 /// `ordered_fed_acting`), bit 60
-/// (`AGG_STREAMED`) a streamed sorted group's (ops/group/stream.rs: one open group, its context reset at the next group).
+/// (`AGG_STREAMED`) a streamed sorted group's (ops/group/stream.rs: one open group, its context reset at the next group),
+/// bit 63 (`AGG_KEYED`) a group with keys.
 pub(crate) fn arena_word(px: &mut Px<'_, '_>, k: usize, g: &GroupDecl<'_>) -> u16 {
     let fed = u64::from(crate::ops::agg::trans::plain::fed(px, g)) * gravity_kernels::ops::agg::trans::hosted::AGG_PRESORTED_FED; // D1596
     let gx = px.gx;
@@ -503,7 +504,8 @@ pub(crate) fn arena_word(px: &mut Px<'_, '_>, k: usize, g: &GroupDecl<'_>) -> u1
     } else {
         0
     };
-    let arg = g.node_id as u32 as u64 | g.set.map_or(0, |s| (s.arm as u64 + 1) << 32) | fed | native;
+    let keyed = u64::from(!g.keys.is_empty()) * gravity_kernels::ops::agg::trans::hosted::AGG_KEYED;
+    let arg = g.node_id as u32 as u64 | g.set.map_or(0, |s| (s.arm as u64 + 1) << 32) | fed | native | keyed;
     let base = match px.protos.iter().find(|p| p.kind == ProtoKind::AggArena && p.arg == arg) {
         Some(p) => p.words.base,
         None => {

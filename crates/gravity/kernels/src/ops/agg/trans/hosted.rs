@@ -31,6 +31,9 @@ pub const AGG_PRESORTED_FED: u64 = 1 << 62;
 /// resets the aggregate context, as nodeAgg.c agg_retrieve_direct's ReScanExprContext of each aggcontext at a new group
 /// (each state's shutdown callbacks run: an ordered-set aggregate's tuplesort_end, ordered_set_shutdown).
 pub const AGG_STREAMED: u64 = 1 << 60;
+/// The agg.arena Proto argument's bit for a group with keys: a plain breaker its pipeline consumes is a correlated
+/// SubPlan's, never its own end (exec arena.rs `plain_ends`). The plan node cannot say it of a grouping set.
+pub const AGG_KEYED: u64 = 1 << 63;
 
 /// The node and optional (u16 arm + 1) occupy bits 0..49. Bits 49..60
 /// identify simple aggregates folded in ABI slots, by planner aggno.

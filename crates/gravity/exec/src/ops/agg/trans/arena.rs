@@ -8,7 +8,7 @@
 use gravity_abi::breaker::{Breaker, BreakerKind, SlotKind};
 use gravity_driver::{Merge, Partial, Result, State};
 use gravity_hosts::v4::m6::AggArena;
-use gravity_kernels::ops::agg::trans::hosted::{AGG_NATIVE_MASK, AGG_ORDERED_FED, AGG_PRESORTED_FED, AGG_STREAMED, AGG_WORDS, AGG_W_HEAD};
+use gravity_kernels::ops::agg::trans::hosted::{AGG_KEYED, AGG_NATIVE_MASK, AGG_ORDERED_FED, AGG_PRESORTED_FED, AGG_STREAMED, AGG_WORDS, AGG_W_HEAD};
 use gravity_program::protos::{Proto, ProtoKind};
 use gravity_program::{End, Program};
 use types_error::PgResult;
@@ -82,7 +82,7 @@ impl Protocol for Arena {
         if plain_fed {
             arena.plain_fed(); // D2332: one group per open, each final's image in its aggregate's own buffer
         }
-        let plain = agg.as_agg().is_some_and(|a| a.aggstrategy == AGG_PLAIN || !a.groupingSets.is_nil());
+        let plain = p.arg & AGG_KEYED == 0 && agg.as_agg().is_some_and(|a| a.aggstrategy == AGG_PLAIN || !a.groupingSets.is_nil());
         let pipelines = plain_ends(cx.program, p.pipeline as usize, plain, cx.owner);
         // Reachability can only clamp widths to one. A nested, leader-only
         // program needs neither the walk nor its two per-pipeline buffers.
