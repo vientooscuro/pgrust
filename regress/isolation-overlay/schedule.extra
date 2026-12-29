@@ -552,3 +552,4 @@ test: masked-limit
 test: union-arm-sites
 test: gate-shared-cte
 test: gate-any-subplan
+test: nest-distinct-on

@@ -155,6 +155,8 @@ pub(crate) fn reopens(gx: &crate::graph::Gx<'_, '_>, arena: ArenaRef, (k, j): (u
         _ if Some(i) == form.through => true,
         None if i == 0 && matches!(op, Op::Join(JoinDesc::Drain { .. })) => true,
         _ if crate::frame::iface::limit_bounds(op).is_some() => m.is_none_or(|m| i < m),
+        // a DISTINCT ON keeps its last passed row as a LIMIT keeps its count: words of the open, stored by `carry::through`
+        _ if matches!(op, Op::FirstOfRun(_)) => m.is_none_or(|m| i < m),
         _ if matches!(op, Op::Append(gravity_decompose::ops::shared::append::AppendDesc::Merge { .. })) => i == 0 && form.merge,
         // under a Memoize too: a miss streams the arms into the fill as PG's ExecMemoize pulls its Append, a hit opens none
         _ if matches!(op, Op::Append(_)) => i == 0 && form.arms,

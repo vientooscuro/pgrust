@@ -416,7 +416,8 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     // material W-INNER: a WindowAgg's run condition ends its reader as a LIMIT met (ops/window/lower.rs, PG's WINDOWAGG_DONE)
     // psql#479: and a merge join's DONE (`Env::full` once a side is spent, ops/mergejoin/fill_inner.rs `tails`), as PG's
     // ExecMergeJoin returns no tuple there: that re-open's walk ends, never the outer pipeline
-    let stops = |op: &Op<'_>| iface::limit_bounds(op).is_some() || matches!(op, Op::Window(d) if !d.run_condition.is_nil()) || matches!(op, Op::Join(JoinDesc::Merge { .. }));
+    // nor does a DISTINCT ON end it, but its last row is stored by a stop's cursor as a LIMIT's count is (`carry::through`)
+    let stops = |op: &Op<'_>| iface::limit_bounds(op).is_some() || matches!(op, Op::FirstOfRun(_)) || matches!(op, Op::Window(d) if !d.run_condition.is_nil()) || matches!(op, Op::Join(JoinDesc::Merge { .. }));
     // D1909 / D2820: a probe that ends at its first row over an empty table takes the same ends (rerun/inner_probe.rs
     // `needs_end`); the steps are made, so `Px::lazy` names a build of this inner that waits for its first row
     let lazy = px.lazy.iter().any(|&(_, q)| q == ik);
