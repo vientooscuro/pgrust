@@ -183,7 +183,7 @@ pub(crate) fn stored_image<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer
                     (reads_header_width(funcid) && varlena(px, t) && px.gx.facts.packable(t)).then_some(STORED_SIZE)
                 }
             });
-            hit = why.filter(|&w| !kept(a, &|v, alone| vouched(px, at, outer, returning, node, v, alone) || w == STORED_SIZE && !returning && below(px, node, v)));
+            hit = why.filter(|&w| !kept(px, a, &|v| vouched(px, at, outer, returning, node, v) || w == STORED_SIZE && !returning && below(px, node, v)));
         }
         hit.is_none()
     });
@@ -224,27 +224,35 @@ fn composite(catalog: &dyn gravity_expr::Catalog<'_>, t: u32) -> bool {
     t == RECORDOID || catalog.support(Support::Natts(t)).is_ok_and(|n| n > 0)
 }
 
-/// Every column whose own datum `e` may hand on satisfies `f`, told whether `e` is that column alone. A value made in the
-/// expression has PostgreSQL's bytes.
-fn kept<'p>(e: Node<'p>, f: &dyn Fn(Node<'p>, bool) -> bool) -> bool {
-    fn each<'p>(e: Node<'p>, alone: bool, f: &dyn Fn(Node<'p>, bool) -> bool) -> bool {
+/// Every column whose own datum `e` may hand on satisfies `f`. A value made in the expression has PostgreSQL's bytes, but
+/// beside a column read past a copy (`Px::copied`) the size reader could not tell its 4-byte header from a lost short one.
+fn kept<'p>(px: &Px<'_, 'p>, e: Node<'p>, f: &dyn Fn(Node<'p>) -> bool) -> bool {
+    fn each<'p>(e: Node<'p>, made: &mut bool, f: &dyn Fn(Node<'p>) -> bool) -> bool {
         crate::stack_check();
         if e.as_var().is_some() {
-            return f(e, alone);
+            return f(e);
         }
         if let Some(a) = e.as_relabel_type().map(|r| r.arg).or_else(|| e.as_coerce_to_domain().map(|c| c.arg)) {
-            return each(a, alone, f);
+            return each(a, made, f);
         }
         if let Some(c) = e.as_case_expr() {
-            return c.args.iter().filter_map(|w| w.as_case_when()?.result).chain(c.defresult).all(|r| each(r, false, f));
+            return c.args.iter().filter_map(|w| w.as_case_when()?.result).chain(c.defresult).all(|r| each(r, made, f));
         }
         if let Some(n) = e.as_null_if_expr() {
-            return n.args.iter().next().is_none_or(|a| each(a, false, f));
+            return n.args.iter().next().is_none_or(|a| each(a, made, f));
         }
-        let args = e.as_coalesce_expr().map(|c| &c.args).or_else(|| e.as_min_max_expr().map(|m| &m.args));
-        args.is_none_or(|l| l.iter().all(|a| each(a, false, f)))
+        let Some(args) = e.as_coalesce_expr().map(|c| &c.args).or_else(|| e.as_min_max_expr().map(|m| &m.args)) else {
+            // a NULL has no header
+            *made |= e.as_const().is_none_or(|c| !c.constisnull);
+            return true;
+        };
+        args.iter().all(|a| each(a, made, f))
     }
-    each(e, true, f)
+    let (before, mut made) = (px.copied.replace(false), false);
+    let ok = each(e, &mut made, f);
+    let crossed = px.copied.get();
+    px.copied.set(before || crossed);
+    ok && !(crossed && made)
 }
 
 /// Whether a tuple copy that may pack a short value lies between the scan of column `v` of pipeline `at.0` and expression
@@ -285,18 +293,26 @@ fn copy_keeps<'p>(px: &Px<'_, 'p>, k: usize, node: Node<'p>, v: &types_nodes::pr
     Some(false)
 }
 
-/// The plan node whose target list or qual holds expression `node`, itself or as an aggregate's argument.
+/// The plan node that evaluates expression `node` over its input's rows: in its target list or qual, an Agg's only as an
+/// aggregate's argument or FILTER (its other expressions read a group's kept row).
 fn reader<'p>(stmt: &'p types_nodes::plannodes::PlannedStmt<'p>, node: Node<'p>) -> Option<Node<'p>> {
+    fn holds<'p>(t: Node<'p>, node: Node<'p>, agg: bool) -> bool {
+        let mut found = false;
+        gravity_decompose::expr::walk(t, &mut |x| {
+            found |= if agg {
+                x.as_aggref().is_some_and(|a| a.args.iter().chain(a.aggfilter).any(|a| holds(a, node, false)))
+            } else {
+                x.ptr_eq(node) || x.as_target_entry().is_some_and(|t| t.expr.ptr_eq(node))
+            };
+            !found
+        });
+        found
+    }
     let mut at = None;
     gravity_decompose::rerun::each_plan_node(stmt, &mut |n| {
-        let lists = n.as_plan().filter(|_| at.is_none()).into_iter().flat_map(|p| p.targetlist.iter().chain(p.qual.iter()));
-        for t in lists {
-            gravity_decompose::expr::walk(t, &mut |x| {
-                if x.ptr_eq(node) || x.as_target_entry().is_some_and(|t| t.expr.ptr_eq(node)) {
-                    at = Some(n);
-                }
-                at.is_none()
-            });
+        let agg = n.as_agg().is_some();
+        if at.is_none() && n.as_plan().is_some_and(|p| p.targetlist.iter().chain(p.qual.iter()).any(|t| holds(t, node, agg))) {
+            at = Some(n);
         }
     });
     at
@@ -311,7 +327,7 @@ fn reader<'p>(stmt: &'p types_nodes::plannodes::PlannedStmt<'p>, node: Node<'p>)
 /// through `outer`'s entry or the last projection before step `at.1`. Any other column read (a whole row through
 /// `OUTER_VAR` or past the scan's lists, an `INNER_VAR`, a breaker's or another scan's column) may hold PostgreSQL's
 /// packed copy.
-fn vouched<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer<'_, 'p>, returning: bool, node: Node<'p>, e: Node<'p>, alone: bool) -> bool {
+fn vouched<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer<'_, 'p>, returning: bool, node: Node<'p>, e: Node<'p>) -> bool {
     let entry = |t: Node<'p>| t.as_target_entry().map_or(t, |t| t.expr);
     let Some(v) = e.as_var() else { return true };
     if v.varlevelsup != 0 || returning || v.varreturningtype != VarReturningType::VAR_RETURNING_DEFAULT {
@@ -322,7 +338,6 @@ fn vouched<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer<'_, 'p>, return
         let keeps = copy_keeps(px, at.0, node, v);
         if keeps == Some(true) {
             px.copied.set(true);
-            px.unfiled.set(px.unfiled.get() || !alone);
         }
         keeps != Some(false)
     };
@@ -371,13 +386,11 @@ fn stored_column(px: &Px<'_, '_>, k: usize, e: Node<'_>) -> bool {
 /// `OUTER_VAR` / `INNER_VAR` it is.
 fn below<'p>(px: &Px<'_, 'p>, node: Node<'p>, e: Node<'p>) -> bool {
     let Some(stmt) = px.gx.graph.stmt else { return false };
-    let mut at = None;
-    gravity_decompose::rerun::each_plan_node(stmt, &mut |n| {
-        if at.is_none() && n.as_plan().is_some_and(|p| p.targetlist.iter().chain(p.qual.iter()).any(|t| t.ptr_eq(node) || t.as_target_entry().is_some_and(|t| t.expr.ptr_eq(node)))) {
-            at = Some(n);
-        }
-    });
-    let ok = at.is_some_and(|n| hands_on(px, stmt, n, e));
+    let from = |n: Node<'p>| match n.as_agg() {
+        Some(a) => input(a.plan.lefttree, e).is_some_and(|(c, x)| hands_on(px, stmt, c, x)),
+        None => hands_on(px, stmt, n, e),
+    };
+    let ok = reader(stmt, node).is_some_and(from);
     if ok {
         px.unfiled.set(true);
         px.copied.set(true);
@@ -410,8 +423,14 @@ fn hands_on<'p>(px: &Px<'_, 'p>, stmt: &'p types_nodes::plannodes::PlannedStmt<'
         },
         _ => None,
     };
-    let Some(c) = child else { return false };
-    c.as_plan().and_then(|p| p.targetlist.iter().nth(v.varattno as usize - 1)).and_then(|t| t.as_target_entry()).is_some_and(|t| t.resno == v.varattno && hands_on(px, stmt, c, t.expr))
+    input(child, e).is_some_and(|(c, x)| hands_on(px, stmt, c, x))
+}
+
+/// The entry of `child`'s target list that column read `e` names.
+fn input<'p>(child: Option<Node<'p>>, e: Node<'p>) -> Option<(Node<'p>, Node<'p>)> {
+    let (c, v) = (child?, e.as_var().filter(|v| v.varlevelsup == 0 && v.varattno > 0)?);
+    let t = c.as_plan()?.targetlist.iter().nth(v.varattno as usize - 1)?.as_target_entry()?;
+    (t.resno == v.varattno).then_some((c, t.expr))
 }
 
 /// Relation `relid` has a dropped attribute (a named tuplestore's descriptor is its relation's).

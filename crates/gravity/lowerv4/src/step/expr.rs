@@ -367,14 +367,7 @@ fn compile_parts<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, root: Node<'p>, ou
         }
         if px.copied.get() {
             // only a column's value can have crossed the copy: one made in the expression has PostgreSQL's header
-            let column = |mut n: gravity_expr::nodes::NodeId| loop {
-                match &c.prog.nodes[n.0 as usize] {
-                    ExprNode::Relabel(r) => n = r.arg,
-                    ExprNode::Var(v) => break gx.facts.packable(v.typ),
-                    _ => break false,
-                }
-            };
-            let read: Vec<bool> = c.prog.sites.iter().map(|s| gravity_fn::typesem::image::reads_header_width(s.funcid) && s.args.len > 0 && column(c.prog.kids[s.args.start as usize])).collect(); // alloc: Program
+            let read: Vec<bool> = c.prog.sites.iter().map(|s| gravity_fn::typesem::image::reads_header_width(s.funcid) && s.args.len > 0 && hands_column(&c.prog, gx.facts, c.prog.kids[s.args.start as usize])).collect(); // alloc: Program
             for (s, _) in c.prog.sites.iter_mut().zip(read).filter(|r| r.1) {
                 s.collation = types_core::COPIED_VARLENA;
                 if let gravity_expr::nodes::func::How::Fmgr(ix) = s.how {
@@ -398,6 +391,24 @@ fn compile_parts<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, root: Node<'p>, ou
     let mcx = px.mcx();
     let (places, needs) = crate::step::consts::place(px, &c, node, root, outer, id, &mcx::concat_in(&[&hoisted[..], &cl.skip[..]], mcx)[..]);
     (c, places, needs, pre, hoisted, held)
+}
+
+/// Node `n` may hand on a column's own datum, of a type a tuple copy packs (expr_row.rs `kept`, on the compiled nodes).
+fn hands_column(p: &gravity_expr::nodes::Program<'_>, facts: &dyn gravity_decompose::catalog::Facts, n: gravity_expr::nodes::NodeId) -> bool {
+    crate::stack_check();
+    let hands = |n| hands_column(p, facts, n);
+    let kids = |k: gravity_expr::nodes::Kids| &p.kids[k.start as usize..][..k.len as usize];
+    match &p.nodes[n.0 as usize] {
+        ExprNode::Var(v) => facts.packable(v.typ),
+        ExprNode::Relabel(r) => hands(r.arg),
+        ExprNode::Collate(c) => hands(c.arg),
+        ExprNode::CoerceToDomain(d) => hands(d.arg),
+        ExprNode::Case(c) => c.default.is_some_and(hands) || kids(c.whens).iter().skip(1).step_by(2).any(|&r| hands(r)),
+        ExprNode::Coalesce(c) => kids(c.args).iter().any(|&a| hands(a)),
+        ExprNode::MinMax(m) => kids(m.args).iter().any(|&a| hands(a)),
+        ExprNode::NullIf(f) => kids(p.sites[f.site.0 as usize].args).first().is_some_and(|&a| hands(a)),
+        _ => false,
+    }
 }
 
 /// The step face's compile-time state (`Px::ext_mut(Face::Step)`): each filter op's quals, compiled once per pipeline
