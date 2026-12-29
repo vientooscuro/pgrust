@@ -554,3 +554,4 @@ test: gate-shared-cte
 test: gate-any-subplan
 test: nest-distinct-on
 test: dummy-record-row
+test: raising-sorted-groups

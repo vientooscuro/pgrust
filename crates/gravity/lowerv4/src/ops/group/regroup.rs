@@ -168,7 +168,8 @@ pub fn call_order(px: &mut Px<'_, '_>, g: &GroupDecl<'_>, (k, nops): (usize, usi
     let hs: PgVec<'_, &AggDecl<'_>> = g.aggs.iter().filter(|d| sorted(d)).collect_in(px.mcx());
     let cmp = |d: &AggDecl<'_>| !crate::effects::resorts_presorted(gx, g, d);
     let (p, acts) = (&gx.pipelines()[k], hs.iter().any(|d| trans_acts(gx.facts, gx.catalog, d, cmp(d)) || fin_acts(gx, d)));
-    if acts && g.set.is_some() { return Err("D1371: a host-sorted aggregate that may raise or act in a grouping set (the emit runs its groups in another order than PG's)") }
+    let raises = acts && raises_only(px, g, k);
+    if acts && g.set.is_some() && !raises { return Err("D1371: a host-sorted aggregate that may raise or act in a grouping set (the emit runs its groups in another order than PG's)") }
     let keyed = acts && g.form != GroupForm::Plain && !matches!(p.ops.get(nops), Some(Op::GroupRun(_)));
     let user = g.aggs.iter().any(|d| sort_cols(d) && d.class == Class::User) && hs.iter().any(|d| presorted_call(d));
     let own = |d: &AggDecl<'_>| (sorted(d) || !trans_acts(gx.facts, gx.catalog, d, true)) && d.node.as_aggref().is_some_and(|r| r.args.iter().all(quiet) && r.aggfilter.is_none_or(quiet));
@@ -194,6 +195,12 @@ pub fn call_order(px: &mut Px<'_, '_>, g: &GroupDecl<'_>, (k, nops): (usize, usi
     let inc = crate::effects::incremental_feed(gx, k); // its ops, scan and Sort are the batch's feed
     let feeds: PgVec<'_, (usize, usize)> = core::iter::once((k, nops)).chain(inc.map(|q| (q, gx.pipelines()[q].ops.len()))).collect_in(px.mcx());
     let licence = ((keyed || user) && (rows || scan || sorted_groups || inc.is_some()) && !(still && (!user || hs.len() == 1))).then(|| crate::effects::fold_ahead(px, &g.aggs[..], &feeds)).flatten();
+    // error versus error, keyed: a later group's per-row work, or in a grouping set another group's final, may raise
+    // before the group PostgreSQL finalizes first (`accepted`: no act moves, and rows never differ)
+    let licence = match licence {
+        None if keyed && !still && raises => px.accept(k, Effects { may_raise: true, ..Effects::NONE }),
+        l => l,
+    };
     let licensed = licence.is_some();
     if user && !(hs.len() == 1 && still) && !licensed { return Err("D1371: an ordered user-defined aggregate PG presorted beside other per-row work (PG calls its transfn per input row)") }
     // D2824 (after D1371's own refusals, which keep their names): a plain group folds its host-sorted aggregates at its final beside riders that read no row order
@@ -231,6 +238,14 @@ pub fn call_order(px: &mut Px<'_, '_>, g: &GroupDecl<'_>, (k, nops): (usize, usi
         px.hold(k, l);
     }
     Ok(l)
+}
+
+/// Whether nothing of group `g` and of what feeds it (pipeline `k`) acts: the aggregates by `visible::group::acts`, the
+/// feed as `Px::run_ahead` asks it.
+fn raises_only(px: &Px<'_, '_>, g: &GroupDecl<'_>, k: usize) -> bool {
+    use crate::effects::{hides_user_code, statement_user_code, visible};
+    let gx = px.gx;
+    !visible::group::acts(gx, g) && !visible::hashjoin::acting_user_fn(gx, k) && !(hides_user_code(gx, k) && statement_user_code(gx, px.arena))
 }
 
 /// Why group `g` cannot fold its DISTINCT aggregates host-sorted, `None` when it can. D1596: a rider reading the row order
