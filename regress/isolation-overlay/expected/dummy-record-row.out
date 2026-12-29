@@ -1,0 +1,43 @@
+Parsed test spec with 1 sessions
+
+starting permutation: json sub agg join left row some
+step json: SELECT v::text, v.o FROM json_table('[1,2]'::jsonb, '$[*]' COLUMNS (o FOR ORDINALITY)) v WHERE 1 = 2;
+v|o
+-+-
+(0 rows)
+
+step sub: SELECT v::text FROM (SELECT id, g FROM drr_a OFFSET 0) v WHERE 1 = 2;
+v
+-
+(0 rows)
+
+step agg: SELECT max(v::text), count(*) FROM (SELECT id, g FROM drr_a OFFSET 0) v WHERE NULL;
+max|count
+---+-----
+   |    0
+(1 row)
+
+step join: SELECT v::text, a.id FROM json_table('[1,2]'::jsonb, '$[*]' COLUMNS (o FOR ORDINALITY)) v JOIN drr_a a ON true WHERE false;
+v|id
+-+--
+(0 rows)
+
+step left: SELECT a.id, w.x FROM drr_a a LEFT JOIN (SELECT v::text x FROM (SELECT id, g FROM drr_a OFFSET 0) v WHERE 1 = 2) w ON true WHERE a.id < 3 ORDER BY 1;
+id|x
+--+-
+ 1| 
+ 2| 
+(2 rows)
+
+step row: SELECT v FROM (SELECT id, g FROM drr_a OFFSET 0) v WHERE 1 = 2;
+v
+-
+(0 rows)
+
+step some: SELECT v::text FROM (SELECT id, g FROM drr_a ORDER BY id OFFSET 0) v WHERE id < 3;
+v    
+-----
+(1,1)
+(2,2)
+(2 rows)
+

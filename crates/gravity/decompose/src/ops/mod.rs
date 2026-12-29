@@ -558,21 +558,26 @@ pub fn empty_page(stmt: &types_nodes::plannodes::PlannedStmt<'_>) -> bool {
 pub(crate) fn empty_result<'p>(
     b: &Builder<'p, '_>, mcx: mcx::Mcx<'p>, plan: &'p types_nodes::plannodes::Plan<'p>,
 ) -> types_error::PgResult<Node<'p>> {
-    use types_nodes::primnodes::TargetEntry;
-    let mut targetlist = NodeList::with_capacity(mcx, plan.targetlist.len())?;
-    for n in plan.targetlist.iter() {
-        let t = n.as_target_entry().expect("plan target entry");
-        let typ = nodes_core::expr_type(t.expr);
-        let (len, byval) = b.facts.type_row(typ).map_or((-1, false), |t| (t.typlen as i32, t.byval));
-        let expr = Node::mk_const(mcx, typ, nodes_core::expr_typmod(t.expr), nodes_core::expr_collation(t.expr),
-            len, datum::Datum::from_i64(0), true, byval)?;
-        targetlist.lappend(mcx, Node::mk(mcx, TargetEntry { expr, ..*t })?)?;
-    }
+    let targetlist = null_entries(b, mcx, &plan.targetlist)?;
     let no = Node::mk_const(mcx, types_core::BOOLOID, -1, 0, 1, datum::Datum::from_bool(false), false, true)?;
     Node::mk(mcx, ResultPlan {
         plan: types_nodes::plannodes::Plan { plan_node_id: plan.plan_node_id, targetlist, ..Default::default() },
         resconstantqual: Some(Node::mk_list(mcx, NodeList::make1(mcx, no)?)?),
     })
+}
+
+fn null_entries<'p>(b: &Builder<'p, '_>, mcx: mcx::Mcx<'p>, tlist: &NodeList<'p>) -> types_error::PgResult<NodeList<'p>> {
+    use types_nodes::primnodes::TargetEntry;
+    let mut nulls = NodeList::with_capacity(mcx, tlist.len())?;
+    for n in tlist.iter() {
+        let t = n.as_target_entry().expect("plan target entry");
+        let typ = nodes_core::expr_type(t.expr);
+        let (len, byval) = b.facts.type_row(typ).map_or((-1, false), |t| (t.typlen as i32, t.byval));
+        let expr = Node::mk_const(mcx, typ, nodes_core::expr_typmod(t.expr), nodes_core::expr_collation(t.expr),
+            len, datum::Datum::from_i64(0), true, byval)?;
+        nulls.lappend(mcx, Node::mk(mcx, TargetEntry { expr, ..*t })?)?;
+    }
+    Ok(nulls)
 }
 
 pub fn map_limit<'p>(b: &mut Builder<'p, '_>, l: &'p Limit<'p>) -> Result<Open<'p>, Refusal> {
@@ -618,7 +623,26 @@ pub fn map_result<'p>(b: &mut Builder<'p, '_>, r: &'p ResultPlan<'p>) -> Result<
         open.push(Op::Gate(g));
     }
     filters(&mut open, &r.plan.qual);
-    project(&mut open, &r.plan.targetlist);
+    let tlist = match unformed(b, r) {
+        true => unread(b, &r.plan.targetlist).ok_or(Refusal::shape(k, id, "a dummy relation's target list without its node allocator"))?,
+        false => &r.plan.targetlist,
+    };
+    project(&mut open, tlist);
     b.graph.note(k);
     Ok(open)
+}
+
+/// A relation the planner proved empty (no child, a one-time qual of constant false or NULL) whose list still names the
+/// relation's `record` row: no scan is there to describe that row, and none is ever formed.
+fn unformed(b: &Builder<'_, '_>, r: &ResultPlan<'_>) -> bool {
+    let never = |q: Node<'_>| q.as_const().is_some_and(|c| c.constisnull || !c.constvalue.as_bool());
+    let shut = r.resconstantqual.is_some_and(|q| q.as_list().map_or_else(|| never(q), |l| l.iter().any(never)));
+    b.alloc.is_some() && r.plan.lefttree.is_none() && shut && shared::record_row::reads_any_record_row(&r.plan.targetlist)
+}
+
+/// `tlist` with each expression a NULL of its type.
+fn unread<'p>(b: &Builder<'p, '_>, tlist: &'p NodeList<'p>) -> Option<&'p NodeList<'p>> {
+    let mcx = b.alloc?;
+    let list = null_entries(b, mcx, tlist).and_then(|l| Node::mk_list(mcx, l)).ok()?;
+    list.as_list()
 }

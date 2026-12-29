@@ -60,6 +60,18 @@ fn reads_row<'p>(lists: [&'p NodeList<'p>; 2], scanrelid: u32, view: bool) -> bo
     hit
 }
 
+/// `tlist` reads some relation's row whole as a `record`.
+pub(crate) fn reads_any_record_row(tlist: &NodeList<'_>) -> bool {
+    let mut hit = false;
+    for n in tlist.iter() {
+        expr::walk(n, &mut |x| {
+            hit |= x.as_var().is_some_and(|v| v.varattno == 0 && v.varlevelsup == 0 && v.vartype == RECORDOID);
+            !hit
+        });
+    }
+    hit
+}
+
 /// A2 (EXPR-ODDS): a CteScan's the same way, over its CTE's plan tree: C `ExecInitWholeRowVar` puts the junk filter over a
 /// `CteScanState`'s `cteplanstate` as over a subquery's, and nest.cte's source hands the CTE's stored row as scan columns
 /// 1..n in its last Project's order (nest/cte.rs `CteRows::row`), the non-junk entries' resnos.
