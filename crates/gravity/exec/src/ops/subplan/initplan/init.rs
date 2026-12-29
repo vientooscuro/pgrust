@@ -68,6 +68,8 @@ pub(super) struct InitRt {
     pub(super) epq: Cell<bool>,
     /// D2998: an EXISTS InitPlan (`INIT_EXISTS`): each run starts with its cell false (raw.rs `ensure`); a row stores true.
     pub(super) exists: bool,
+    /// The error of a run a reader held back (a build's, until its probe's first row): a later reader of the param raises it.
+    pub(super) failed: RefCell<Option<Box<types_error::PgError>>>,
 }
 
 // Only EvalPlanQual needs the two recheck stacks and the saved
@@ -93,6 +95,7 @@ impl InitRt {
             copies: RefCell::new(Copies::new(owner)),
             epq: Cell::new(false),
             rechecks: OnceCell::new(),
+            failed: RefCell::new(None),
         }
     }
 
@@ -741,9 +744,9 @@ mod tests {
         l.frame(Some(frame(&mut r)));
         let ctx: *mut Ctx = core::ptr::null_mut();
         assert_eq!(unsafe { abi::m8_init_run(ctx, h(&l), 1) }, ERROR);
-        let _ = message();
+        let first = message();
         assert_eq!(unsafe { abi::m8_init_run(ctx, h(&l), 1) }, ERROR);
-        assert_eq!(message(), "gravity: m8_init_run: the InitPlan failed earlier in this execution");
+        assert_eq!(message(), first, "a later reader raises the run's own error");
         assert_eq!(r.runs.len(), 1);
     }
 
