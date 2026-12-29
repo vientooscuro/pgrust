@@ -460,10 +460,14 @@ fn lazy_group_with<'g>(px: &crate::frame::px::Px<'g, '_>, b: usize, q: usize, re
     // past (driver `Entry::pull_nested`'s lazy members; exec ops/ctescan/proto.rs `members` for a term's probe) and the
     // probe's wait runs
     let pulled = (0..gx.pipelines().len()).filter(|&c| gx.cte_write(c)).flat_map(|c| {
-        let cp = &gx.pipelines()[c];
-        let csrc = if let Source::Breaker { slot } = cp.source { Some(slot) } else { None };
-        let mut v = feed(gx, c, cp.desc.consumes.iter().copied().chain(csrc));
-        v.push_in(c);
+        // a CTE whose plan ends in a union's own table (a UNION, a DISTINCT over UNION ALL) is the run's last arm: each arm
+        let mut v = PgVec::new_in(gx.mcx);
+        for x in core::iter::once(c).chain(gx.run_arms(c)) {
+            let cp = &gx.pipelines()[x];
+            let csrc = if let Source::Breaker { slot } = cp.source { Some(slot) } else { None };
+            v.extend_in(feed(gx, x, cp.desc.consumes.iter().copied().chain(csrc)));
+            v.push_in(x);
+        }
         if v.contains(&q) { PgVec::new_in(gx.mcx) } else { v }
     }).collect_in(gx.mcx);
     all.retain(|x| !pulled.contains(x));
