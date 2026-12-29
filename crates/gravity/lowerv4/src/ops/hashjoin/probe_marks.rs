@@ -28,10 +28,15 @@ pub(crate) const KEPT_SPILL: &str = "a rerun set's RIGHT / FULL / RIGHT SEMI / R
 /// A member's marking probe over a kept table: it zeroes the table's marks at each open.
 pub(crate) struct Reset;
 
-/// Whether probe `j` of pipeline `q` over build pipeline `b` marks a table kept across the re-runs of a set holding it.
+/// Whether probe `j` of pipeline `q` over build pipeline `b` marks a table kept across the re-runs of a set holding it, and
+/// is the first of the set to: a union's arms probe one table a pipeline each, and a later arm keeps the earlier ones' marks.
 pub(crate) fn over_kept(gx: &Gx<'_, '_>, q: usize, j: usize, b: usize) -> bool {
     let Some(Op::Join(JoinDesc::Probe { marks: true, catalog: false, .. })) = gx.pipelines()[q].ops.get(j) else { return false };
-    gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(q as u16)) && !r.pipelines.contains(&(b as u16)))
+    let marks = |p: usize| gx.pipelines()[p].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Probe { slot, marks: true, .. }) if gx.life_of(p, *slot).is_some_and(|l| l.0 as usize == b)));
+    gx.graph.reruns.iter().any(|r| {
+        let holds = |p: usize| r.pipelines.contains(&(p as u16));
+        holds(q) && !holds(b) && !(0..q).any(|p| holds(p) && marks(p))
+    })
 }
 
 impl Reset {
