@@ -82,6 +82,8 @@ pub enum WordKey {
     Union { union: u32, after: u64, i: u8 },
     /// The union's written flag: set by the first arm to open.
     UnionFlag { union: u32 },
+    /// Whether this run of a rerun set cleared the match marks of the hash table build pipeline `build` keeps across its runs.
+    Marks { build: u32 },
     /// A resume word (`stop.rs`).
     Resume(ResumeWord),
     /// M8 L0-c: executor parameter `id`'s word `i` (0 its value, 1 its flags: params.rs SET / NULL), numbered first (params.rs `reserve`).

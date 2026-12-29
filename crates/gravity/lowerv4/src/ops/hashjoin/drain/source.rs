@@ -73,6 +73,8 @@ struct Drain<'g> {
     /// D2625: a RIGHT SEMI / RIGHT ANTI drain over a table kept across a rerun set's calls (its build in no set): the
     /// marks are cleared at the nest inner's re-open (`reopen`), before the set's probe runs.
     reset: bool,
+    /// A run whose probes the runner all skipped (probe_marks.rs) leaves the last run's marks to clear here.
+    unmark: Option<crate::ops::hashjoin::probe_marks::Reset>,
     /// The last run of wanted records `next_window` found, `[start, end)` (frame words, byte offsets; both 0 at an open):
     /// a reader that takes one record per window (the spooled form's fill, a stop) resumes inside it without scanning its
     /// marks again (held-out mj-0147 / mj-0149: a Hash Full Join's drain rescanned up to `span()` marks per record).
@@ -119,11 +121,12 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 'g> {
     let probe = gx.life_of(k, *matches).map(|l| l.0 as usize);
     let spill = probe.filter(|&q| px.pass_after.contains(&q)).map(|_| crate::ops::hashjoin::drain::part::words(px, k, consumed));
     let reset = matches!(jointype, JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI) && !gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(life.0 as u16)));
+    let unmark = crate::ops::hashjoin::probe_marks::of(px, life.0 as usize, node, true);
     let site = if inner { None } else { wide_site(px, k, *jointype, probe) };
     // words 0-2 are phase 2's (part.rs `words`)
     let mut w = |i: u8| px.frame_word(WordKey::Open { face: Face::Join, k, j: u64::MAX, i }) as i32 * 8;
     let run = [w(3), w(4)];
-    mcx::pg_box_dyn!(px.mcx(), Drain { sh, life, consumed, marked, drop, outer, hv: VCell::new(None), spill, reset, run, slot, site, wide: VCell::new(None) } => dyn SourceMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), Drain { sh, life, consumed, marked, drop, outer, hv: VCell::new(None), spill, reset, unmark, run, slot, site, wide: VCell::new(None) } => dyn SourceMech + 'g)
 }
 
 /// D3024 (b): the nominal driving site of drain pipeline `k` when it may run wide over slices of its build's records: its
@@ -345,6 +348,9 @@ impl<'g> SourceMech for Drain<'g> {
         // so it keeps the drain serial: a later descriptor then cuts no claims this walk would read past
         if self.wide.get().is_none() {
             self.wide.set(Some(false));
+        }
+        if let Some(u) = &self.unmark {
+            u.once(b, env, self.consumed);
         }
         let r = region(b, env, Some(self.consumed));
         let claim = (self.wide.get() == Some(true)).then(|| claim_slices(b, env));

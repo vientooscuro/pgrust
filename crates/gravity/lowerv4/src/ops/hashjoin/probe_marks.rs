@@ -2,53 +2,78 @@
 //! over a table kept across the set's re-runs (its build in no set holding the probe). PG 18.6's ExecReScanHashJoin
 //! reuses the one-batch table and resets its match flags at every rescan (ExecHashTableResetMatchFlags). v4 keeps the
 //! marks in the build's region (L0-d, build.rs `MARKS`: one byte per record, the keyed ones then the NULL-key ones), laid
-//! out once, so the probe zeroes them at the call that opens (the call's resume header still RESUME_NONE: frame.rs's
-//! `stop::dispatch` reads the same word, after the prologue), in its prologue: before its first row can mark a record,
-//! whatever rows the outer then has (an outer with no rows runs the prologue too). Not an open word: the frame writes those
-//! after the prologue, so a resumed call (a probe of many windows) would read the open's fresh value and zero the marks
-//! the first call set. The set's run re-opens its members and runs them on the leader, never as a section (parallel's
-//! `members`: the lazy arm), and the probe's pipeline is serial (`StepMech::serial`: one call per run, where an eligible
-//! one runs claim by claim and each claim's call opens, so a later claim would zero the marks the earlier ones set), so
-//! the open call zeroes them once per run. A region not laid out yet (a lazy build still pending) holds no marks. A kept
-//! table that may spill (a spill pair) keeps marks this does not reach: refused by name (`KEPT_SPILL`).
-use gravity_abi::ctx::{hdr, RESUME_NONE};
+//! out once, so each run of the set zeroes them before anything of the run marks or reads one: a frame word per table,
+//! stored 0 by the set's owner just before every run (`Scope::OwnerRun`), is set by whichever opens first, a marking probe
+//! (in its prologue: before its first row, whatever rows the outer then has) or the drain (its first window). No one
+//! opener can be named: a union's arms probe one table a pipeline each, and the runner never calls a probe an empty build
+//! below it masks (driver `runs_empty`) or an arm its pruning skips (exec rerun/mod.rs `pruned_whole`). A resumed call
+//! finds the word set. The set's run re-opens its members and runs them on the leader, never as a section (parallel's
+//! `members`: the lazy arm), and the probe's pipeline is serial (`StepMech::serial`). A region not laid out yet (a lazy
+//! build still pending) holds no marks. A kept table that may spill (a spill pair) keeps marks this does not reach:
+//! refused by name (`KEPT_SPILL`).
 use gravity_decompose::join::JoinDesc;
 use gravity_decompose::Op;
 use gravity_ir::builder::FunctionBuilder;
 use gravity_ir::{IntBinOp, IntCond, Type, Value};
 use mcx::GrowIn;
 
+use crate::admit::refusal::{Reason, ShapeWhy};
 use crate::frame::env::Env;
-use crate::graph::Gx;
+use crate::frame::px::{Px, WordKey};
+use crate::lifetime::{Declared, Place, Scope};
 use crate::ops::hashjoin::build::{region, ALLOW, A_MARKS, KEPT, MARKS, N, PHASE};
 
 /// The Shape of a member's marking probe over a kept table that may spill.
 pub(crate) const KEPT_SPILL: &str = "a rerun set's RIGHT / FULL / RIGHT SEMI / RIGHT ANTI hash probe over a table kept across re-runs that may spill (its spilled partitions' match marks outlive a run, where PG's rescan resets them: ExecHashTableResetMatchFlags; D2592)";
 
-/// A member's marking probe over a kept table: it zeroes the table's marks at each open.
-pub(crate) struct Reset;
+/// The Shape of a kept table some of whose marking probes a set runs again and some not: clearing would lose the marks of
+/// those that do not run.
+pub(crate) const KEPT_SPLIT: &str = "a hash table kept across re-runs whose RIGHT / FULL / RIGHT SEMI / RIGHT ANTI probes a rerun set runs again only in part (the match marks of the rest would be lost)";
 
-/// Whether probe `j` of pipeline `q` over build pipeline `b` marks a table kept across the re-runs of a set holding it, and
-/// is the first of the set to: a union's arms probe one table a pipeline each, and a later arm keeps the earlier ones' marks.
-pub(crate) fn over_kept(gx: &Gx<'_, '_>, q: usize, j: usize, b: usize) -> bool {
-    let Some(Op::Join(JoinDesc::Probe { marks: true, catalog: false, .. })) = gx.pipelines()[q].ops.get(j) else { return false };
-    let marks = |p: usize| gx.pipelines()[p].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Probe { slot, marks: true, .. }) if gx.life_of(p, *slot).is_some_and(|l| l.0 as usize == b)));
-    gx.graph.reruns.iter().any(|r| {
-        let holds = |p: usize| r.pipelines.contains(&(p as u16));
-        holds(q) && !holds(b) && !(0..q).any(|p| holds(p) && marks(p))
-    })
+/// A kept table's marks zeroed once per run of the set that marks them again.
+#[derive(Clone, Copy)]
+pub(crate) struct Reset {
+    /// The frame word (byte offset) set once this run's marks are clear.
+    cleared: i32,
+}
+
+/// The reset of build pipeline `b`'s marks when a rerun set that does not hold `b` runs the probes marking it: a marking
+/// probe's (`drain` false), or their drain's, which has none over probes PG keeps (`graph.kept`: run once, their marks read
+/// again at every later run).
+pub(crate) fn of(px: &mut Px<'_, '_>, b: usize, node: i32, drain: bool) -> Option<Reset> {
+    let gx = px.gx;
+    let ps = gx.pipelines();
+    let marks = |p: usize| ps[p].ops.iter().any(|o| matches!(o, Op::Join(JoinDesc::Probe { slot, marks: true, catalog: false, .. }) if gx.life_of(p, *slot).is_some_and(|l| l.0 as usize == b)));
+    let probes = || (0..ps.len()).filter(|&p| marks(p));
+    let holds = |s: usize, p: usize| gx.graph.reruns[s].pipelines.contains(&(p as u16));
+    let runs = |s: usize, p: usize| holds(s, p) && !crate::rerun::sets::nested_away(gx, s, p as u16);
+    let set = (0..gx.graph.reruns.len()).find(|&s| !holds(s, b) && probes().any(|p| runs(s, p)))?;
+    let kept = |p: usize| gx.graph.kept.contains(&(p as u16));
+    let first = probes().next().is_some_and(kept);
+    if probes().any(|p| !runs(set, p) || kept(p) != first) {
+        crate::refuse!(node, Reason::Shape { why: ShapeWhy(KEPT_SPLIT) });
+    }
+    if drain && first {
+        return None;
+    }
+    let cleared = px.frame_word(WordKey::Marks { build: b as u32 }) as i32 * 8;
+    let word = Declared { what: "a kept hash table's marks cleared this run", scope: Scope::OwnerRun { set: set as u16 }, place: Place::Word { off: cleared, ty: Type::I64, init: 0 } };
+    if px.lifetimes.declare(word).is_err() {
+        crate::refuse!(node, Reason::Bug { payload: "a kept hash table's marks reset after its rerun set's owner captured the words each run starts with" });
+    }
+    Some(Reset { cleared })
 }
 
 impl Reset {
-    /// At every call: the call that opens zeroes the marks of the build `consumed` reads, when its region is laid out
+    /// While this run has not cleared them: the marks of the build `consumed` reads zeroed, when its region is laid out
     /// (PHASE 2) with marks (ALLOW's A_MARKS) at a MARKS offset: N + KEPT bytes, words first, then the bytes past them.
-    pub(crate) fn prologue(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, consumed: usize) {
-        let w = b.load(Type::I64, env.ctx, hdr::RESUME as i32);
-        let none = b.iconst(Type::I64, RESUME_NONE);
-        let fresh = b.icmp(IntCond::Eq, w, none);
+    pub(crate) fn once(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, consumed: usize) {
+        let w = env.load_word(b, self.cleared);
+        let fresh = b.icmp(IntCond::Eq, w, env.zero);
         let (l_reset, l_on) = (b.create_block(&[]), b.create_block(&[]));
         b.cond_br(fresh, (l_reset, &[]), (l_on, &[]));
         b.switch_to(l_reset);
+        env.store_word(b, self.cleared, env.one);
         let r = region(b, env, Some(consumed));
         let phase = b.load_zext(Type::I8, r, PHASE as i32);
         let two = b.iconst(Type::I64, 2);

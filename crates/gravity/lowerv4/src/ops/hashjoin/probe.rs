@@ -195,7 +195,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let gx = px.gx;
     let p = &gx.pipelines()[k];
     let node = p.node_ops.iter().rev().find(|n| n.first_op as usize <= j).map_or(p.node_id, |n| n.node_id);
-    let Op::Join(JoinDesc::Probe { slot, clauses, keys, qual, unique, decls, outer_first, catalog, jointype, .. }) = &p.ops[j] else {
+    let Op::Join(JoinDesc::Probe { slot, clauses, keys, qual, unique, decls, outer_first, catalog, jointype, marks, .. }) = &p.ops[j] else {
         return mcx::pg_box_dyn!(px.mcx(), Pass => dyn StepMech + 'g);
     };
     let jt = match *jointype {
@@ -442,10 +442,10 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     let kept = spills.then(|| crate::ops::hashjoin::spill::pair::pair(px, k, j, life.0 as usize, *slot, consumed, fill.is_some(), drain)).flatten();
     // D2592 (probe_marks.rs): a member's marking probe over a table kept across the set's re-runs clears its marks at each
     // open, as PG's rescan resets the kept table's match flags; one that may spill refuses by name
-    let reset = crate::ops::hashjoin::probe_marks::over_kept(gx, k, j, life.0 as usize).then(|| match kept {
-        Some(_) => crate::refuse!(node, Reason::Shape { why: ShapeWhy(crate::ops::hashjoin::probe_marks::KEPT_SPILL) }),
-        None => crate::ops::hashjoin::probe_marks::Reset,
-    });
+    let reset = if *marks && !*catalog { crate::ops::hashjoin::probe_marks::of(px, life.0 as usize, node, false) } else { None };
+    if reset.is_some() && kept.is_some() {
+        crate::refuse!(node, Reason::Shape { why: ShapeWhy(crate::ops::hashjoin::probe_marks::KEPT_SPILL) });
+    }
     let semi_hands = jt == JoinType::JOIN_RIGHT_SEMI && gx.spooled_drain(k).is_some_and(|(d, _)| gx.semi_hands(d));
     let share = fill.is_some_and(|f| f.left) && gx.fills_share(k);
     let quiet = !lazy && !defer && calls.is_none() && order.is_none() && epq.is_none() && reset.is_none() && fill.is_none() && !semi_hands && !*catalog;
@@ -814,10 +814,10 @@ impl StepMech for Probe<'_> {
         }
     }
 
-    /// D2592: the call that opens clears a kept table's marks, before any window (an outer with no rows included).
+    /// D2592: the run's first opener clears a kept table's marks, before any window (an outer with no rows included).
     fn prologue(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, _x: &Exits) {
         if let Some(r) = &self.reset {
-            r.prologue(b, env, self.consumed);
+            r.once(b, env, self.consumed);
         }
         if let Some(c) = &self.calls {
             c.prologue(b, env, self.consumed);
