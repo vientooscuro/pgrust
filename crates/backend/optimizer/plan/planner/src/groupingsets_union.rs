@@ -212,9 +212,10 @@ fn rewrite_level<'mcx>(mcx: Mcx<'mcx>, q: &Query<'mcx>) -> PgResult<Option<Query
             let expr = if col.groupref != 0 && !members.contains(&(col.groupref as i32)) {
                 null_const(mcx, coltypes[k].0, coltypes[k].1, coltypes[k].2)?
             } else if let Some((i, v)) = refs.iter().position(|&r| r == col.groupref && r != 0).zip(src.as_var().filter(|v| v.varlevelsup == 0 && v.varno == group_rti)) {
-                // the parser binds the second of two equal items to the first one's column, so PostgreSQL's DISTINCT and
-                // windows above the grouping take both for one key; over the union they are two
-                if v.varattno as usize != i + 1 && (!q.distinctClause.is_nil() || q.hasWindowFuncs) {
+                // the parser binds the second of two equal items to the first one's column, so PostgreSQL's DISTINCT, windows
+                // and ORDER BY above the grouping take both for one key, the first; over the union they are two
+                let sorts = || q.sortClause.iter().filter_map(|n| n.as_sort_group_clause()).any(|s| s.tleSortGroupRef == col.groupref);
+                if v.varattno as usize != i + 1 && (!q.distinctClause.is_nil() || q.hasWindowFuncs || sorts()) {
                     return Ok(None);
                 }
                 Node::mk(mcx, Var { varattno: newattno[i], varattnosyn: newattno[i], varnullingrels: types_nodes::Bitmapset::empty(), ..*v })?
@@ -709,6 +710,9 @@ mod tests {
             assert_eq!(tl.nth(own).as_target_entry().unwrap().expr.as_var().map(|v| v.varattno), Some(1), "arm {arm}: its own item");
             assert!(tl.nth(1 - own).as_target_entry().unwrap().expr.as_const().is_some_and(|c| c.constisnull), "arm {arm}: the other one");
         }
+        q.sortClause = NodeList::make1(mcx, sgc(mcx, 2)).unwrap();
+        assert!(alternative(mcx, &q).unwrap().is_none(), "ORDER BY 2 sorts by the first item in PostgreSQL");
+        q.sortClause = NodeList::nil();
         q.distinctClause = NodeList::make2(mcx, sgc(mcx, 1), sgc(mcx, 2)).unwrap();
         assert!(alternative(mcx, &q).unwrap().is_none(), "one key to PostgreSQL's DISTINCT");
     }
