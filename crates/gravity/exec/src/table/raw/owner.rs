@@ -353,7 +353,7 @@ pub fn distinct_fns_dense(d: &OwnerDesc, spill_bits: u8, dense: Option<(i64, i64
     // the order word as the count form's; round 2 gates candidates by a count reaching the threshold for the count descending alone
     p[P_CHECK] = (d.order as u64) << ORDER_WORD_SHIFT;
     let order_slot2 = if count && d.order == 0 { d.order_slot } else { ORDER_NONE };
-    OwnerFns { params: p, rounds: 2, order_slot: ORDER_NONE, order_slot2, min_bytes: distinct_min, open: distinct_open, reduce: distinct_reduce, end_round: distinct_end, reduce2: distinct_reduce2, fold: Some(if dw != 0 { distinct_fold } else { owner_fold }) }
+    OwnerFns { runs_end: None, params: p, rounds: 2, order_slot: ORDER_NONE, order_slot2, min_bytes: distinct_min, open: distinct_open, reduce: distinct_reduce, end_round: distinct_end, reduce2: distinct_reduce2, fold: Some(if dw != 0 { distinct_fold } else { owner_fold }) }
 }
 
 /// The round-2 hot table's floor (two slots per estimated group, clamped to [floor, ROUND2_T1_MAX]). SWEPT FLAT
@@ -1104,7 +1104,8 @@ fn owner_fns_at(d: &OwnerDesc, spill_bits: u8, dense: Option<(i64, i64)>, parall
     // record of a folded partition (`ORDER_NONE`), its final settled only there
     let order_slot = if count && d.order == 0 { d.order_slot } else { ORDER_NONE };
     let reduce = if p[P_ORDER] >> OBSERVE_KEY_BIT & 1 != 0 { owner_reduce_observe } else { owner_reduce };
-    OwnerFns { params: p, rounds: 1, order_slot, order_slot2: order_slot, min_bytes: owner_min, open: owner_open, reduce, end_round: owner_end, reduce2: reduce, fold: Some(gravity_kernels::table::owner_fold::owner_fold) }
+    let runs_end = (!count && d.topk == 0).then_some(runs_end as unsafe fn(*const u8) -> usize);
+    OwnerFns { runs_end, params: p, rounds: 1, order_slot, order_slot2: order_slot, min_bytes: owner_min, open: owner_open, reduce, end_round: owner_end, reduce2: reduce, fold: Some(gravity_kernels::table::owner_fold::owner_fold) }
 }
 
 struct Params {
@@ -1525,6 +1526,12 @@ unsafe fn owner_reduce_at<const OBS: bool>(params: *const u64, owner: *mut u8, t
 
 /// D485: the runs form's table space at most (half the region below it); a test lowers it so a partition's table fills and splits.
 pub static OWNER_TABLE_CAP: AtomicUsize = AtomicUsize::new(64 << 20);
+
+/// `OwnerFns::runs_end` of the runs form: every kept record is a copy laid before this end (`owner_reduce_at`), out of a
+/// table laid anew for each partition, so none can point into its region.
+unsafe fn runs_end(owner: *const u8) -> usize {
+    RUN_OFF + OwnerTop::view(owner).total as usize
+}
 
 unsafe fn owner_end(params: *const u64, owner: *mut u8) -> i64 {
     let p = params_of(params);

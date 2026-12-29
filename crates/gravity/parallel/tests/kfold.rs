@@ -100,7 +100,7 @@ fn fns(fold: Option<FoldFn>, thr: i64, order: bool) -> OwnerFns {
     let mut params = [0u64; OWNER_PARAMS];
     params[0] = thr as u64;
     let order_slot = if order { 0 } else { ORDER_NONE };
-    OwnerFns { params, rounds: 1, order_slot, order_slot2: order_slot, min_bytes: t_min, open: t_open, reduce: t_reduce, end_round: t_noop, reduce2: t_reduce, fold }
+    OwnerFns { runs_end: None, params, rounds: 1, order_slot, order_slot2: order_slot, min_bytes: t_min, open: t_open, reduce: t_reduce, end_round: t_noop, reduce2: t_reduce, fold }
 }
 
 struct Sources {

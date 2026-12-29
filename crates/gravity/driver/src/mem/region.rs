@@ -661,14 +661,7 @@ impl RegionBuf {
         // pppress card 13 (3): a pool region's charge moves by what the pool's in-use count moved (`pool_dead_off`,
         // `pool_live_on`: whole runs), not by the length
         if len < self.len && whole - len > len / 8 {
-            if self.pool {
-                self.pool_dead_off(len, self.len - len);
-            } else {
-                dontneed(self.ptr.as_ptr().wrapping_add(len), self.len - len);
-                self.charge.give((self.len - len) as u64);
-            }
-            self.given += self.len - len;
-            self.listed();
+            self.give_tail(len);
         } else if len > self.len && self.given != 0 {
             // G1-A: a growth back into given-back pages takes them again (at most what was given)
             let back = self.given.min(len - self.len);
@@ -683,6 +676,37 @@ impl RegionBuf {
         self.len = len;
         self.slack = whole - len;
         true
+    }
+
+    /// A region in use whose bytes past `keep` are dead cut to them (whole pages), the rest back to its holder and the kernel
+    /// (`fit_to`'s tail). The bytes given back.
+    pub(crate) fn shrink_to(&mut self, keep: usize) -> usize {
+        let (had, len) = (self.len, keep.next_multiple_of(page_sizes().0));
+        if len >= had || !self.shrinks() {
+            return 0;
+        }
+        self.held.shrink(len as u64);
+        self.give_tail(len);
+        self.slack += had - len;
+        self.len = len;
+        had - len
+    }
+
+    /// Whether `shrink_to` can give anything back.
+    pub(crate) fn shrinks(&self) -> bool {
+        !self.is_reserved() && self.held.shrinks(self.len as u64)
+    }
+
+    /// The pages of `[len, self.len)` given back to the pool or the kernel, off the region's charge.
+    fn give_tail(&mut self, len: usize) {
+        if self.pool {
+            self.pool_dead_off(len, self.len - len);
+        } else {
+            dontneed(self.ptr.as_ptr().wrapping_add(len), self.len - len);
+            self.charge.give((self.len - len) as u64);
+        }
+        self.given += self.len - len;
+        self.listed();
     }
 
     /// The bytes the pool holds for this region (its settled hold).

@@ -41,7 +41,7 @@ fn t_min(_params: *const u64, _owners: u32, _held: u64) -> u64 {
 }
 
 fn fns() -> OwnerFns {
-    OwnerFns { params: [0; OWNER_PARAMS], rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: t_min, open: t_open, reduce: t_reduce, end_round: t_noop, reduce2: t_reduce, fold: None }
+    OwnerFns { runs_end: None, params: [0; OWNER_PARAMS], rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: t_min, open: t_open, reduce: t_reduce, end_round: t_noop, reduce2: t_reduce, fold: None }
 }
 
 fn layout() -> RecordLayout {

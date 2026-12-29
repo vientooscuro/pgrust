@@ -393,7 +393,7 @@ pub(crate) unsafe fn group<K: Cell, V: Cell>(s: &mut Site, lk: &Lane, lv: &Lane,
 pub fn owner_fns(params: &[u64]) -> OwnerFns {
     let mut p = [0u64; OWNER_PARAMS];
     p[..NPARAMS].copy_from_slice(&params[..NPARAMS]);
-    OwnerFns { params: p, rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: owner_min, open: owner_open, reduce: owner_reduce, end_round: owner_end, reduce2: owner_reduce, fold: Some(crate::table::owner_fold::owner_fold) }
+    OwnerFns { runs_end: None, params: p, rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: owner_min, open: owner_open, reduce: owner_reduce, end_round: owner_end, reduce2: owner_reduce, fold: Some(crate::table::owner_fold::owner_fold) }
 }
 
 /// The region of a full-emit owner: `OwnerTop` (`worst` = the runs, `total` = the run bytes, `len` =

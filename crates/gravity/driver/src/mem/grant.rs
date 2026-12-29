@@ -1577,6 +1577,41 @@ impl Held {
         self.charged.is_some()
     }
 
+    /// Whether one holder has the whole draw of `bytes`, so `shrink` can give a part back to it: G, a section's purse or the
+    /// pool. Never a `keep`, nor a draw of the small lane.
+    pub(crate) fn shrinks(&self, bytes: u64) -> bool {
+        !self.kept
+            && self.small == 0
+            && match (&self.charged, &self.purse) {
+                (Some((_, _, n)), _) => *n == bytes && self.pool == 0,
+                (None, Some((_, m))) => *m == bytes && self.pool == bytes,
+                (None, None) => self.pool == bytes,
+            }
+    }
+
+    /// A live draw (`shrinks`) cut to `to` bytes, the rest back where it came from, on the statement's leader.
+    pub(crate) fn shrink(&mut self, to: u64) {
+        if let Some((_, ctx, _)) = self.charged.as_ref() {
+            let ctx = ctx.clone();
+            self.unback_g();
+            self.charged = None;
+            self.charged = ctx.charge_fit(to);
+            debug_assert!(self.charged.as_ref().is_some_and(|c| c.2 == to), "G holds what it held a part of");
+            self.back_g();
+            return;
+        }
+        let less = self.pool - to;
+        match self.purse.as_mut() {
+            Some((p, m)) => {
+                p.put(less);
+                *m -= less;
+            }
+            None => POOL.release(less as usize),
+        }
+        self.pool = to;
+        self.uncount(to);
+    }
+
     /// C8 move 3c: the bytes this hold charges to G back G's promised room on the ledger (`StmtCtx::charge`): what it holds
     /// is pages on the doors (a region's allocation, its share mapped writable, a node's or a top-k copy's draw), so the
     /// account counts them once. A purse's part (D4043, carved from G for a section's workers) stays unbacked.

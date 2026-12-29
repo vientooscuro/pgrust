@@ -4585,6 +4585,9 @@ pub const OWNED_BATCHED: u64 = u64::from_le_bytes(*b"batched\0");
 /// C10 2b (D3582): the emit state a batched slot's refill files at its owner's table space (kernels `EmitState`: the
 /// pointer array's address, its length and the kept count), the pointer array right behind it.
 pub const OWNED_EMIT_BYTES: usize = 24;
+/// The most a reader of a finished region writes at owner 0's `table_off`: a gather's emit state, the leader merge's header.
+pub const OWNED_READER_BYTES: usize = 64;
+const _: () = assert!(OWNED_EMIT_BYTES <= OWNED_READER_BYTES);
 const _: () = assert!(core::mem::offset_of!(Owned, kind) == 15 && core::mem::offset_of!(Owned, base) == 16 && core::mem::offset_of!(Owned, pad1) == 24);
 /// D15: the most owners a leader region carries = the driver's partial-slot capacity (`driver::SLOTS`, a fixed array
 /// bound, not a machine fact). A statement's owner count is its width, which `exec::inputs::knobs::room::clamp_width`
@@ -4757,6 +4760,11 @@ pub struct OwnerFns {
     pub reduce2: ReduceFn,
     /// The owner fold (breakers.md "the owner fold per layout"); `None`: the generic `HashAgg::fold_run`.
     pub fold: Option<FoldFn>,
+    /// The end of a finished owner's kept bytes, for a form whose readers take its header, its run directory (`worst` pairs of
+    /// an offset from the region's base and a count, at `OWNERTOP_HDR`) and the records the runs name (`total` bytes from
+    /// `OWNER_RUN_OFF` on, up to that end), and past `table_off` only their own state (`OWNED_READER_BYTES`): the driver may
+    /// join the owners into one and give the rest back (section.rs `give_tables`). `None`: the region stays as the fold left it.
+    pub runs_end: Option<unsafe fn(owner: *const u8) -> usize>,
 }
 
 pub type ReduceFn = unsafe fn(params: *const u64, owner: *mut u8, table: *const HashAgg, site: *mut crate::Site, cand: *const u32, ncand: i64) -> i64;

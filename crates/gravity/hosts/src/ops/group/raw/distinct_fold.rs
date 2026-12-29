@@ -143,7 +143,7 @@ pub fn distinct_fold_fns(f: &DistinctFold, spill_bits: u8) -> OwnerFns {
     p[P_LAYOUT..P_LAYOUT + LAYOUT_WORDS].copy_from_slice(&words);
     // the plain form reads `len` only: its pair table holds identities (kernel-floors.md §2.1) when the identity fold lays it
     let fold = if plain && gravity_kernels::table::owner_fold::ident_folds(&f.pair) { gravity_kernels::table::owner_fold::owner_fold_ident } else { gravity_kernels::table::owner_fold::owner_fold };
-    OwnerFns { params: p, rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: fold_min, open: fold_open, reduce: fold_reduce, end_round: fold_end, reduce2: fold_reduce, fold: Some(fold) }
+    OwnerFns { runs_end: None, params: p, rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: fold_min, open: fold_open, reduce: fold_reduce, end_round: fold_end, reduce2: fold_reduce, fold: Some(fold) }
 }
 
 /// The plain form's answer: the owners' totals summed (the leader's, over the finished owned region).

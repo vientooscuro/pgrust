@@ -229,7 +229,7 @@ unsafe fn dw_compact<const W: usize, const SEL: bool, const VALID: bool, const E
 /// the partition's distinct count, summed into `OwnerTop.total` (what `pairs_total` reads), as the generic plain form's.
 pub fn distinct_count_fns() -> gravity_abi::breaker::OwnerFns {
     use gravity_abi::breaker::{OwnerFns, ORDER_NONE, OWNER_PARAMS};
-    OwnerFns { params: [0; OWNER_PARAMS], rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: dc_min, open: dc_open, reduce: dc_reduce, end_round: dc_end, reduce2: dc_reduce, fold: Some(dc_fold) }
+    OwnerFns { runs_end: None, params: [0; OWNER_PARAMS], rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: dc_min, open: dc_open, reduce: dc_reduce, end_round: dc_end, reduce2: dc_reduce, fold: Some(dc_fold) }
 }
 
 /// `HashAgg.flags`: the partition's key 0 was counted.

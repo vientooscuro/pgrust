@@ -1554,6 +1554,7 @@ impl Entry {
         }
         let gate = || exec.node.owner_refuses(Some(slot));
         let region = crate::section::own_all(merge, ctx, &exec.node.spill, Some(slot), &[partial], &files[..nf], site, pbits, &mut [], &gate, exec.node.owner_give_floor())?;
+        let region = crate::section::give_tables(&exec.node, p, merge, region);
         let dst = exec.node.slot_region(slot);
         crate::section::owned_header(dst, region)
     }

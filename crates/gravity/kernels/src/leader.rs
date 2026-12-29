@@ -55,6 +55,7 @@ struct Header {
 
 pub const LEADER_MAGIC: u64 = 0x4C45_4144_4552_5231;
 pub const HEADER_BYTES: usize = size_of::<Header>();
+const _: () = assert!(HEADER_BYTES <= gravity_abi::breaker::OWNED_READER_BYTES);
 
 struct Merge<'a> {
     spec: &'a LeaderSpec,

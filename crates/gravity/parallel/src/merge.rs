@@ -455,6 +455,11 @@ impl Merge for HashAggPartial {
         (pooled && runs(bytes) * owners as u64 >= 2 * runs(least(1, held.saturating_mul(2)))).then_some(pbits)
     }
 
+    fn runs_end(&self, owner: Region) -> Option<usize> {
+        // SAFETY: a finished owner's region of this form.
+        self.fns()?.runs_end.map(|f| unsafe { f(owner.ptr) })
+    }
+
     fn owner_floor(&self, held: u64) -> Option<u64> {
         let fns = self.fns()?;
         Some((fns.min_bytes)(fns.params.as_ptr(), 1, held))

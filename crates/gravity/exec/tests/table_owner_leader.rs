@@ -657,3 +657,77 @@ fn d446_a_one_round_owner_over_the_same_keys_folds_them() {
     }
     assert!(outcomes.iter().all(|o| o.4), "{outcomes:?}");
 }
+
+/// `n` groupings of the same rows (slots 0 to `n - 1`), one emit over `read`'s first slot, the others read by it too.
+fn groupings(n: u8, rows: u64, d: OwnerDesc, read: &'static [u8]) -> Program {
+    let st = gravity_program::Arena::new(1 << 12);
+    let sites = [SiteDesc::range_source(st.handle(), T_KV, &[1, 2])];
+    let out = [OutCol::new("k", programs::INT4, -1, 4, true).origin(T_KV, 1), OutCol::new("sum", programs::INT8, -1, 8, true), OutCol::new("count", programs::INT8, -1, 8, true)];
+    let mut pipes: Vec<_> = (0..n).map(|slot| (Pipeline::eligible(0, End::Breaker(par_hashagg::breaker(0).in_slot(slot)), rows).owner(d), Code::hand(par_hashagg::par_hashagg))).collect();
+    pipes.push((Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(read), Code::hand(par_hashagg::par_hashagg_emit)));
+    Program::with_pipelines(gravity_program::Layout { nsites: 1, out_natts: 3, out_rows: 16, scratch_bytes: 0, exec_bytes: 0 }, &sites, &out, WritePlan::SELECT, pipes)
+}
+
+/// 200,000 groups after a hundredth's estimate, over a pool with `headroom` bytes past the reservation: every group is
+/// right. Returns the owner regions the pool refused (mapped from a temp file).
+fn wide_groups(program: &Arc<Program>, d: OwnerDesc, w: u16, headroom: u64) -> u64 {
+    let table = FixtureTable::new(T_KV, 2000, 100, gen_wide);
+    let mut derive = FixtureDerive::new(&[&table]);
+    let pool = FixturePool::new(4);
+    let mut entry = Entry::new(2);
+    let params = DEFAULT_PARAMS;
+    let mapped = gravity_driver::OWN_SPILLED.load(Ordering::Relaxed);
+    let mut sink = LegSink::new(true);
+    admitted_with(program, Grant::of(1 << 20), w, headroom, |lease| {
+        let plan = Keyed { inner: FixturePlan::new(program, &derive, w, 33), merge: HashAggPartial::new(0, Some(gravity_exec::table::owner::bind(&d, &mut params.clone(), 3, None))) };
+        run_planned_in(&mut entry, program, &mut derive, &pool, &plan, lease, &params, &NO_ABORT, &mut sink)
+    })
+    .unwrap_or_else(|e| panic!("width {w} headroom {headroom}: {e:?}"));
+    let mut expect: Vec<Vec<u64>> = table.rows().map(|[k, v]| vec![k as u64, v as u64, 1]).collect();
+    expect.sort();
+    assert!(sink.sorted() == expect, "width {w} headroom {headroom}: a group lost or changed");
+    gravity_driver::OWN_SPILLED.load(Ordering::Relaxed) - mapped
+}
+
+/// The least pool room past the reservation, in MiB, `program` runs in without the temp file.
+fn least_room(program: &Arc<Program>, d: OwnerDesc, w: u16) -> u64 {
+    let (mut lo, mut hi) = (0u64, 256);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if wide_groups(program, d, w, mid << 20) == 0 { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+/// A finished grouping holds its groups, not the table they were folded in: with every region whole, four groupings took 2.4
+/// (width 4) and 2.9 times (width 1) the room of two.
+#[test]
+fn a_finished_groupings_table_makes_room_for_the_next_one() {
+    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    install_mem_spill();
+    let d = OwnerDesc { groups: 2000, ..OwnerDesc::generic(par_hashagg::LAYOUT, ORDER_NONE, 0) };
+    for w in [1u16, 4] {
+        let two = least_room(&Arc::new(groupings(2, 2_000, d, &[0, 1])), d, w);
+        // the emit reads an early (packed), a middle and the last (whole) grouping
+        for read in [&[0u8, 1, 2, 3], &[1u8, 0, 2, 3], &[3u8, 0, 1, 2]] {
+            let four = least_room(&Arc::new(groupings(4, 2_000, d, read)), d, w);
+            assert!(5 * four <= 11 * two, "width {w} read {read:?}: two groupings take {two} MiB, four {four}");
+        }
+    }
+}
+
+#[test]
+fn only_a_grouping_with_another_to_come_gives_its_table_back() {
+    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    install_mem_spill();
+    let given = || gravity_driver::OWN_TABLES_GIVEN.load(Ordering::Relaxed);
+    let d = OwnerDesc { groups: 2000, ..OwnerDesc::generic(par_hashagg::LAYOUT, ORDER_NONE, 0) };
+    for w in [1u16, 4] {
+        let before = given();
+        wide_groups(&Arc::new(declared(2_000, d)), d, w, 256 << 20);
+        assert_eq!(given(), before, "width {w}: a lone grouping keeps its chunk whole");
+        // three: at width 1 the first is the reservation's own, which never shrinks
+        wide_groups(&Arc::new(groupings(3, 2_000, d, &[1, 0, 2])), d, w, 256 << 20);
+        assert!(given() > before, "width {w}: no grouping gave its table back");
+    }
+}

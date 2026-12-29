@@ -404,6 +404,65 @@ pub(super) fn give_owner_pin(ctx: *mut gravity_abi::Ctx, slot: Option<u8>, p: *m
     unsafe { crate::hostimpl::arena::give_owner_pin(ctx, slot, p, floor) }
 }
 
+/// `arena::pin_shrinks`.
+pub(super) fn pin_shrinks(ctx: *mut gravity_abi::Ctx, p: *const u8) -> bool {
+    // SAFETY: as `pin_zeroed`.
+    unsafe { crate::hostimpl::arena::pin_shrinks(ctx, p) }
+}
+
+/// `arena::shrink_pin` of the finished owners' chunk at `p`, joined in its first `keep` bytes (`join_owners`).
+pub(super) fn shrink_pin(ctx: *mut gravity_abi::Ctx, p: *const u8, keep: usize) -> u64 {
+    // SAFETY: as `pin_zeroed`; every reader goes by the header `give_tables`' caller writes next, within `keep`.
+    unsafe { crate::hostimpl::arena::shrink_pin(ctx, p, keep) }
+}
+
+/// Finished owner `o` of `r`.
+pub(super) fn owner_of(r: &Owners, o: usize) -> crate::sink::Region {
+    crate::sink::Region { ptr: r.base.wrapping_add(o * r.bytes), len: r.bytes }
+}
+
+/// The finished owners of `r` (`OwnerFns::runs_end`'s form) made one: every owner's records laid behind the first one's and
+/// their runs behind its own in its directory. The joined owner's end; `None` (nothing moved) when the runs or the bytes
+/// pass what one owner names.
+pub(super) fn join_owners(r: &Owners) -> Option<usize> {
+    use gravity_abi::breaker::{OWNERTOP_HDR, OWNER_MAX_RUNS, OWNER_RUN_OFF};
+    let k = r.k as usize;
+    let top = |o: usize| owner_top(owner_of(r, o));
+    let (runs, bytes) = (0..k).fold((0usize, 0u64), |(n, b), o| (n + top(o).worst as usize, b + top(o).total));
+    if runs > OWNER_MAX_RUNS || OWNER_RUN_OFF as u64 + bytes > (r.bytes * k) as u64 || bytes > u32::MAX as u64 / 2 {
+        return None;
+    }
+    // SAFETY: the owners' chunk is this thread's alone since the owner phase ended. An owner's records end before its table
+    // space, so what owners `0..o` keep ends before owner `o`: moved down in order, no copy lands on an owner still to move,
+    // and an owner's own header and directory are read before its records can cover them.
+    unsafe {
+        let first = r.base as *mut OwnerTop;
+        let dir = r.base.add(OWNERTOP_HDR) as *mut u32;
+        for o in 1..k {
+            let base = r.base.add(o * r.bytes);
+            let t = (base as *const OwnerTop).read();
+            let from = base.add(OWNERTOP_HDR) as *const u32;
+            let at = OWNER_RUN_OFF + (*first).total as usize;
+            for g in 0..t.worst as usize {
+                let to = (*first).worst as usize + g;
+                *dir.add(2 * to) = (*from.add(2 * g) as usize - OWNER_RUN_OFF + at) as u32;
+                *dir.add(2 * to + 1) = *from.add(2 * g + 1);
+            }
+            core::ptr::copy(base.add(OWNER_RUN_OFF) as *const u8, r.base.add(at), t.total as usize);
+            (*first).worst += t.worst;
+            (*first).total += t.total;
+            (*first).len += t.len;
+            (*first).groups += t.groups;
+            (*first).records += t.records;
+            (*first).key_lo = (*first).key_lo.min(t.key_lo);
+            (*first).key_hi = (*first).key_hi.max(t.key_hi);
+        }
+        let end = OWNER_RUN_OFF + (*first).total as usize;
+        (*first).table_off = end as u32;
+        Some(end)
+    }
+}
+
 /// D491: a temp file mapped shared for the serial owners past the pool (`arena::map_owners`; null: no file road).
 pub(super) fn map_owners(ctx: *mut gravity_abi::Ctx, bytes: usize) -> crate::Result<*mut u8> {
     // SAFETY: as `pin_zeroed`.
@@ -608,5 +667,74 @@ pub(super) fn bind_ctx(inner: &crate::node::Inner, b: &WorkerBinding<'static>, i
         h.width = width;
         h.flags = (h.flags & !gravity_abi::ctx::FLAG_ARM_RUN) | arm;
         h.budget_bytes = budget;
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+    use gravity_abi::breaker::{OwnerTop, OWNERTOP_HDR, OWNER_MAX_RUNS, OWNER_RUN_OFF};
+
+    const REC: usize = 24;
+
+    /// Owners of `bytes` each whose runs hold `runs[o]` records of `REC` bytes, record `i` of all the words `3 i ..`.
+    fn owners(runs: &[&[usize]], bytes: usize) -> (Vec<u64>, usize) {
+        let mut chunk = vec![u64::MAX; bytes / 8 * runs.len()];
+        let mut i = 0usize;
+        for (o, rs) in runs.iter().enumerate() {
+            let base = &mut chunk[bytes / 8 * o..][..bytes / 8];
+            let n: usize = rs.iter().sum();
+            assert!(OWNER_RUN_OFF + n * REC <= bytes / 2);
+            let top = OwnerTop { len: n as u32, n: 0, table_off: bytes as u32 / 2, worst: rs.len() as u32, round2_off: 0, resume: 0, total: (n * REC) as u64, groups: n as u64, records: 2 * n as u64, thr: 0, key_lo: i as i64, key_hi: (i + n) as i64, cell: core::cell::UnsafeCell::new([]) };
+            // SAFETY: the owner's region begins with its header.
+            unsafe { (base.as_mut_ptr() as *mut OwnerTop).write(top) };
+            let (mut off, mut w) = (OWNER_RUN_OFF, OWNER_RUN_OFF / 8);
+            for (g, &m) in rs.iter().enumerate() {
+                base[OWNERTOP_HDR / 8 + g] = off as u64 | (m as u64) << 32;
+                off += m * REC;
+                for _ in 0..3 * m {
+                    base[w] = i as u64;
+                    (w, i) = (w + 1, i + 1);
+                }
+            }
+        }
+        (chunk, i)
+    }
+
+    #[test]
+    fn joined_owners_keep_every_run_in_order() {
+        for runs in [&[&[3usize, 0, 5][..], &[], &[40], &[1, 1, 1, 90]][..], &[&[7]], &[&[], &[2]]] {
+            let bytes = 2 * (OWNER_RUN_OFF + 100 * REC);
+            let (mut chunk, words) = owners(runs, bytes);
+            let r = Owners { base: chunk.as_mut_ptr() as *mut u8, k: runs.len() as u32, bytes };
+            let seen = (0..runs.len()).map(|o| owner_top(owner_of(&r, o))).fold((i64::MAX, i64::MIN), |(lo, hi), t| (lo.min(t.key_lo), hi.max(t.key_hi)));
+            let end = join_owners(&r).expect("few runs");
+            assert_eq!(end, OWNER_RUN_OFF + 8 * words);
+            let t = owner_top(owner_of(&r, 0));
+            let recs = words / 3;
+            assert_eq!((t.len as usize, t.total as usize, t.groups as usize, t.records as usize, t.table_off as usize), (recs, 8 * words, recs, 2 * recs, end));
+            assert_eq!((t.key_lo, t.key_hi), seen);
+            let all: Vec<usize> = runs.concat();
+            assert_eq!(t.worst as usize, all.len());
+            let mut i = 0u64;
+            for (g, &m) in all.iter().enumerate() {
+                let (off, n) = (chunk[OWNERTOP_HDR / 8 + g] as u32 as usize, (chunk[OWNERTOP_HDR / 8 + g] >> 32) as usize);
+                assert_eq!(n, m, "run {g}");
+                for w in 0..3 * m {
+                    assert_eq!(chunk[off / 8 + w], i, "run {g} word {w}");
+                    i += 1;
+                }
+            }
+            assert_eq!(i as usize, words);
+        }
+    }
+
+    #[test]
+    fn owners_with_more_runs_than_one_names_stay_as_they_are() {
+        let many = vec![0usize; OWNER_MAX_RUNS];
+        let (mut chunk, _) = owners(&[&many, &[1]], 2 * (OWNER_RUN_OFF + 8 * REC));
+        let was = chunk.clone();
+        assert_eq!(join_owners(&Owners { base: chunk.as_mut_ptr() as *mut u8, k: 2, bytes: 2 * (OWNER_RUN_OFF + 8 * REC) }), None);
+        assert!(chunk == was);
     }
 }

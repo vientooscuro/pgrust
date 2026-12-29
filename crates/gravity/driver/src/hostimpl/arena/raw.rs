@@ -356,6 +356,24 @@ pub(crate) unsafe fn give_owner_pin(ctx: *mut Ctx, slot: Option<u8>, p: *mut u8,
     len
 }
 
+/// Whether the chunk pinned at `p` can shrink in place (`RegionBuf::shrinks`). # Safety — `ctx` is bound.
+pub(crate) unsafe fn pin_shrinks(ctx: *mut Ctx, p: *const u8) -> bool {
+    let n = inner_of(ctx);
+    n.chunks[..n.pinned].iter().any(|c| c.as_ptr() == p && c.shrinks())
+}
+
+/// The chunk pinned at `p` shrunk to its first `keep` bytes, the rest back to the pool and the kernel; the pin, its base and
+/// its place among the pins stay. The bytes given back.
+/// # Safety — `ctx` is bound; nothing reads or writes the chunk past `keep` again.
+pub(crate) unsafe fn shrink_pin(ctx: *mut Ctx, p: *const u8, keep: usize) -> u64 {
+    let n = inner_of(ctx);
+    let pinned = n.pinned;
+    let Some(c) = n.chunks[..pinned].iter_mut().find(|c| c.as_ptr() == p) else { return 0 };
+    let given = c.shrink_to(keep) as u64;
+    n.unmapped(given);
+    given
+}
+
 #[inline(always)]
 unsafe fn pin_road(ctx: *mut Ctx, bytes: usize, zeroed: usize, now: bool, road: Option<gravity_program::spill::NoSpill>) -> *mut u8 {
     let n = inner_of(ctx);

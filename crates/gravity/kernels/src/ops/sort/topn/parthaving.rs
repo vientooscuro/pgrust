@@ -46,7 +46,7 @@ pub fn owner_fns(spec: &PartHavingSpec) -> OwnerFns {
     p[P_FLOOR] = spec.floor as u64;
     let words: [u64; LAYOUT_WORDS] = spec.layout.words();
     p[P_LAYOUT..P_LAYOUT + LAYOUT_WORDS].copy_from_slice(&words);
-    OwnerFns { params: p, rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: owner_min, open: owner_open, reduce: owner_reduce, end_round: owner_end, reduce2: owner_reduce, fold: Some(crate::table::owner_fold::owner_fold) }
+    OwnerFns { runs_end: None, params: p, rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: owner_min, open: owner_open, reduce: owner_reduce, end_round: owner_end, reduce2: owner_reduce, fold: Some(crate::table::owner_fold::owner_fold) }
 }
 
 /// The kept records' area of an owner region of `bytes` (`owner_open`'s split; the admission's bound, `exec/src/admit.rs`).

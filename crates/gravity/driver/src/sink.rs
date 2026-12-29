@@ -296,6 +296,11 @@ pub trait Merge: Sync {
         None
     }
 
+    /// The end of the finished owner `owner`'s kept bytes (`OwnerFns::runs_end`); `None`: its region stays whole.
+    fn runs_end(&self, _owner: Region) -> Option<usize> {
+        None
+    }
+
     fn owned_rounds(&self) -> u8 {
         1
     }

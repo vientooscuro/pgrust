@@ -506,11 +506,11 @@ pub fn owner_fns_pass1(params: &[u64]) -> OwnerFns {
     let mut p = [0u64; OWNER_PARAMS];
     p[..NPARAMS].copy_from_slice(&params[..NPARAMS]);
     if Plan::from_words(&params[..NPARAMS]).is_some_and(|pl| bare_dups(&pl)) {
-        return OwnerFns { params: p, rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: export_min, open: export_open, reduce: bare_reduce, end_round: owner_noop, reduce2: bare_reduce, fold: Some(bare_fold) };
+        return OwnerFns { runs_end: None, params: p, rounds: 1, order_slot: ORDER_NONE, order_slot2: ORDER_NONE, min_bytes: export_min, open: export_open, reduce: bare_reduce, end_round: owner_noop, reduce2: bare_reduce, fold: Some(bare_fold) };
     }
     let dups = rule == EXPORT_DUPS;
     let order_slot = if dups { 0 } else { ORDER_NONE };
-    OwnerFns { params: p, rounds: 1, order_slot, order_slot2: order_slot, min_bytes: export_min, open: export_open, reduce: export_reduce, end_round: owner_noop, reduce2: export_reduce, fold: Some(crate::table::owner_fold::owner_fold) }
+    OwnerFns { runs_end: None, params: p, rounds: 1, order_slot, order_slot2: order_slot, min_bytes: export_min, open: export_open, reduce: export_reduce, end_round: owner_noop, reduce2: export_reduce, fold: Some(crate::table::owner_fold::owner_fold) }
 }
 
 /// The list's offset, and its bytes for a region of `bytes`.
@@ -527,7 +527,7 @@ pub fn owner_fns_distinct(params: &[u64]) -> OwnerFns {
         Some(pl) if pl.order == ORDER_COUNT_DESC => pl.order_slot as u8,
         _ => ORDER_NONE,
     };
-    OwnerFns { params: p, rounds: 2, order_slot: ORDER_NONE, order_slot2, min_bytes: distinct_min, open: distinct_open, reduce: distinct_reduce, end_round: distinct_end_round, reduce2: distinct_reduce2, fold: Some(crate::table::owner_fold::owner_fold_dense) }
+    OwnerFns { runs_end: None, params: p, rounds: 2, order_slot: ORDER_NONE, order_slot2, min_bytes: distinct_min, open: distinct_open, reduce: distinct_reduce, end_round: distinct_end_round, reduce2: distinct_reduce2, fold: Some(crate::table::owner_fold::owner_fold_dense) }
 }
 
 /// The distinct owner's region: `[OwnerTop][results][mark list][round-2 region][table space]` — the
