@@ -1,0 +1,17 @@
+Parsed test spec with 1 sessions
+
+starting permutation: shut open fine
+step shut: WITH w AS MATERIALIZED (SELECT id, 'abd' || id AS t FROM gsc_a) SELECT max(x) FROM (SELECT t::int x FROM w ORDER BY t::int LIMIT 3) z WHERE (SELECT max(id) FROM w) < 0;
+max
+---
+   
+(1 row)
+
+step open: WITH w AS MATERIALIZED (SELECT id, 'abd' || id AS t FROM gsc_a) SELECT max(x) FROM (SELECT t::int x FROM w ORDER BY t::int LIMIT 3) z WHERE (SELECT max(id) FROM w) > 0;
+ERROR:  invalid input syntax for type integer: "abd1"
+step fine: WITH w AS MATERIALIZED (SELECT id, id::text AS t FROM gsc_a) SELECT max(x) FROM (SELECT t::int x FROM w ORDER BY t::int LIMIT 3) z WHERE (SELECT max(id) FROM w) > 0;
+max
+---
+  3
+(1 row)
+

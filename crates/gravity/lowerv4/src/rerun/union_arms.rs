@@ -1057,7 +1057,7 @@ pub(crate) fn with_stream_arms(gx: &Gx<'_, '_>, q: usize, group: &mut PgVec<'_, 
 
 /// Whether graph pipeline `k` feeds pipeline `q`'s input below op `j` alone: through `q`'s breaker source or a join of
 /// `q`'s before `j` (another op's slot is not counted), transitively, every pipeline on the way read by no pipeline outside
-/// them and `q`. D1921: a Drain's `matches` (the probe pipeline's spool) is the join's too: the build is read by the probe
+/// them and `q`, or `k`'s own rows by none (`hands_to`). D1921: a Drain's `matches` (the probe pipeline's spool) is the join's too: the build is read by the probe
 /// and the drain, both below the node, so both are fed alone. `arms` (a Limit's check, D1486): every arm of a settled union
 /// on the way too, as PG's Limit at a zero count pulls no arm of a union below it; and when op `j` is past `q`'s `Arm`
 /// marker (the
@@ -1077,7 +1077,8 @@ pub(crate) fn feeds_alone(gx: &Gx<'_, '_>, k: usize, q: usize, j: usize, arms: b
         with_arms(gx, &mut group);
     }
     let reads = |c: usize, x: usize| gx.pipelines()[c].desc.consumes.iter().any(|&s| gx.life_of(c, s).is_some_and(|l| l.0 as usize == x));
-    let alone = |group: &[usize]| group.contains(&k) && group.iter().all(|&x| (0..n).all(|c| c == q || group.contains(&c) || !reads(c, x)));
+    let whole = |group: &[usize]| group.iter().all(|&x| (0..n).all(|c| c == q || group.contains(&c) || !reads(c, x)));
+    let alone = |group: &[usize]| group.contains(&k) && (whole(group) || hands_to(gx, k, q, group, &reads));
     let first = alone(&group);
     if first || !arms || !qp.ops[..j].iter().any(crate::graph::is_arm) {
         return first;
@@ -1086,6 +1087,32 @@ pub(crate) fn feeds_alone(gx: &Gx<'_, '_>, k: usize, q: usize, j: usize, arms: b
     // not stand alone, so a feeder another arm shares with a pipeline outside the union keeps the verdict it had
     with_stream_arms(gx, q, &mut group);
     alone(&group)
+}
+
+/// Whether every row `k` makes ends in `q` by the pipelines of `group` alone. What `k` itself reads may have other readers (a
+/// WITH query the node's own condition reads too): stopping `k` takes nothing from them. A pipeline on the way that the
+/// graph names no reader of (an earlier arm of a union: its slot's life is the last arm's): not known.
+fn hands_to(gx: &Gx<'_, '_>, k: usize, q: usize, group: &[usize], reads: &dyn Fn(usize, usize) -> bool) -> bool {
+    let n = gx.pipelines().len();
+    let mut on = mcx::pg_vec![in gx.mcx; k];
+    let mut i = 0;
+    while let Some(&x) = on.get(i) {
+        i += 1;
+        let mut read = false;
+        for c in (0..n).filter(|&c| reads(c, x)) {
+            read = true;
+            if c != q && !group.contains(&c) {
+                return false;
+            }
+            if c != q && !on.contains(&c) {
+                on.push_in(c);
+            }
+        }
+        if !read || !gx.run_arms(x).is_empty() || !gx.stream_arms(x).is_empty() {
+            return false;
+        }
+    }
+    true
 }
 
 /// D1753 / D1752: the check result/gate.rs's `Check::Full` makes (`full_feed`): the union's plan node, the LIMIT op's
