@@ -18,6 +18,17 @@ pub struct TrigExt {
     pub known: bool,
 }
 
+/// What a relation's AFTER ROW triggers do at a statement's end, as command bits. `acts`: they write or read tables (a
+/// user's, a foreign key's CASCADE or SET NULL on DELETE); `checks`: they raise or pass (a foreign key's checks, a deferred
+/// unique key's). The `_key` ones are queued only by an UPDATE of a referenced key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct AfterRow {
+    pub acts: u8,
+    pub checks: u8,
+    pub acts_key: bool,
+    pub checks_key: bool,
+}
+
 pub fn cmd_bits(cmd: Cmd) -> u8 {
     match cmd {
         Cmd::Insert => TRIG_INSERT,

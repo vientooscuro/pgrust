@@ -11,6 +11,22 @@ id|marked
 step cellread: WITH c AS (UPDATE ot SET v = v + 1 RETURNING id) SELECT ot.id, ot.xmax <> 0 AS marked FROM ot JOIN c USING (id) ORDER BY 1;
 ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
 
+starting permutation: array
+step array: WITH c AS (INSERT INTO os SELECT ((chr(123) || '8' || chr(125))::od[])[1] RETURNING v), d AS (INSERT INTO oz VALUES (1) RETURNING x) SELECT current_setting('my.v') FROM d;
+current_setting
+---------------
+              1
+(1 row)
+
+
+starting permutation: json
+step json: WITH a AS (INSERT INTO oa(v) VALUES (1) RETURNING id), b AS (INSERT INTO os VALUES (2) RETURNING v) SELECT to_json('ok'::om), v FROM b;
+to_json|v
+-------+-
+      0|2
+(1 row)
+
+
 starting permutation: unread
 step unread: WITH w AS (INSERT INTO of SELECT g FROM generate_series(1, 9) g RETURNING a) SELECT * FROM oe JOIN w ON oe.x = w.a;
 ERROR:  new row for relation "of" violates check constraint "of_a_check"

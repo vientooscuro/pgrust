@@ -46,6 +46,8 @@ const TEXTARRAYOID: Oid = 1009;
 const RECORDOID: Oid = 2249;
 const VOIDOID: Oid = 2278;
 const TRIGGEROID: Oid = 2279;
+const JSONOID: Oid = 114;
+const JSONBOID: Oid = 3802;
 
 /// A trigger function's TG_ variables (pl_comp.c), and FOUND.
 const TG: [(&str, Oid); 11] = [
@@ -55,10 +57,17 @@ const TG: [(&str, Oid); 11] = [
 
 leader_tls::leader_tls! {
     thread_local! {
-        /// The functions whose proofs are under way: one met again is recursive.
-        static UNDER: RefCell<Vec<Oid>> = const { RefCell::new(Vec::new()) };
+        /// The functions whose proofs are under way, one met again being recursive, and whether each runs under pg_catalog
+        /// names alone (`Proof::catalog_only`), which the functions it calls do too.
+        static UNDER: RefCell<Vec<(Oid, bool)>> = const { RefCell::new(Vec::new()) };
+        /// A proof under way met `DEPTH` or a function above it: what it answers is no answer of the function's own.
+        static CUT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 }
+
+/// A proof's outcome: the function, the relation of the row it is a trigger of (0: none), whether under pg_catalog names
+/// alone; its sight and the columns it sets, or not proven.
+pub(crate) type Proven = ((Oid, Oid, bool), Option<(Sight, Vec<i16>)>);
 
 type Judge<'a> = &'a dyn Fn(Node<'_>) -> Sight;
 
@@ -67,16 +76,26 @@ pub(crate) fn of_function(facts: &RelcacheFacts<'_>, funcid: Oid, row: Option<&R
     if funcid < FirstNormalObjectId {
         return if ROW_TRIGGERS.contains(&(funcid as u32)) && row.is_some() { Sight::Blind } else { Sight::Open };
     }
-    let entered = UNDER.with(|u| {
-        let mut u = u.borrow_mut();
-        let ok = u.len() < DEPTH && !u.contains(&funcid);
-        if ok {
-            u.push(funcid); // alloc: Cold
-        }
-        ok
-    });
-    if !entered {
-        return Sight::Open;
+    proven(facts, funcid, row, judge).map_or(Sight::Open, |p| p.0)
+}
+
+/// The columns trigger function `funcid` of relation `row` may set in the row it returns; `None`: not proven.
+pub(crate) fn assigned(facts: &RelcacheFacts<'_>, funcid: Oid, row: &Relation<'_>, judge: Judge<'_>) -> Option<Vec<i16>> {
+    if funcid < FirstNormalObjectId {
+        return (funcid as u32 == ROW_TRIGGERS[0]).then(Vec::new); // alloc: Cold
+    }
+    proven(facts, funcid, Some(row), judge).map(|p| p.1)
+}
+
+fn proven(facts: &RelcacheFacts<'_>, funcid: Oid, row: Option<&Relation<'_>>, judge: Judge<'_>) -> Option<(Sight, Vec<i16>)> {
+    let above = UNDER.with(|u| u.borrow().last().is_some_and(|x| x.1));
+    let key = (funcid, row.map_or(0, |r| r.rd_id), above);
+    if let Some(p) = facts.proofs.borrow().iter().find(|p| p.0 == key) {
+        return p.1.clone();
+    }
+    if facts.ask(cancelpoll::interrupts::check()).is_none() || UNDER.with(|u| u.borrow().len() >= DEPTH || u.borrow().iter().any(|x| x.0 == funcid)) {
+        CUT.set(true);
+        return None;
     }
     struct Leave;
     impl Drop for Leave {
@@ -84,11 +103,48 @@ pub(crate) fn of_function(facts: &RelcacheFacts<'_>, funcid: Oid, row: Option<&R
             UNDER.with(|u| u.borrow_mut().pop());
         }
     }
-    let _leave = Leave;
-    let mut p = Proof { facts, judge, row, vars: Vec::new(), args: Vec::new(), ret: 0, catalog_only: false, within: 0, sight: Sight::Blind }; // alloc: Cold
-    match p.function(funcid) {
-        Some(()) => p.sight,
-        None => Sight::Open,
+    let first = UNDER.with(|u| {
+        u.borrow_mut().push((funcid, above)); // alloc: Cold
+        u.borrow().len() == 1
+    });
+    let leave = Leave;
+    let outer = CUT.replace(false);
+    let mut p = Proof { facts, judge, row, vars: Vec::new(), args: Vec::new(), ret: 0, catalog_only: above, within: 0, sight: Sight::Blind, sets: Vec::new() }; // alloc: Cold
+    let r = p.function(funcid).map(|()| (p.sight, p.sets));
+    drop(leave);
+    let cut = CUT.replace(false);
+    if r.is_some() || !cut || first {
+        facts.proofs.borrow_mut().push((key, r.clone())); // alloc: Cold
+    }
+    CUT.set(outer || cut && r.is_none() && !first);
+    r
+}
+
+/// `Facts::type_sight`: what a builtin that dispatches to type `t`'s functions runs. An enum's, an array's and a row's own I/O
+/// is a builtin's; a base type's is a C function's, taken as blind; a cast to json may be anyone's.
+pub(crate) fn of_type(facts: &RelcacheFacts<'_>, t: Oid, judge: Judge<'_>, depth: usize) -> Sight {
+    if t < FirstNormalObjectId {
+        return Sight::Blind;
+    }
+    if depth >= TYPES || [JSONOID, JSONBOID].iter().any(|&j| facts.ask(syscache_seams::lookup_pg_cast_shape::call(t, j)).is_none_or(|c| c.is_some())) {
+        return Sight::Open;
+    }
+    let below = |t: Oid| of_type(facts, t, judge, depth + 1);
+    match facts.ask(lsyscache::typ::get_typtype(t)).map(|k| k as u8) {
+        Some(b'e') => Sight::Blind,
+        Some(b'b') => match facts.ask(lsyscache::typ::get_element_type(t)) {
+            Some(0) => Sight::Blind,
+            Some(e) => below(e),
+            None => Sight::Open,
+        },
+        Some(b'd') => {
+            let Some(base) = facts.ask(lsyscache::typ::getBaseType(t)).filter(|&b| b != t) else { return Sight::Open };
+            let mut s = below(base);
+            let read = facts.domain_checks(t as u32, &mut |c| s = s.max(c.map_or(Sight::Blind, judge)));
+            if read { s } else { Sight::Open }
+        }
+        Some(b'c') => facts.ask(typcache::lookup_rowtype_tupdesc_copy(facts.mcx, t, -1)).map_or(Sight::Open, |d| d.attrs.iter().filter(|a| !a.attisdropped).fold(Sight::Blind, |s, a| s.max(below(a.atttypid)))),
+        _ => Sight::Open,
     }
 }
 
@@ -112,24 +168,29 @@ struct Proof<'a, 'm, 'r> {
     /// The types `plain` is inside.
     within: usize,
     sight: Sight,
+    /// The columns of NEW it assigns.
+    sets: Vec<i16>,
 }
 
 /// `None`: not proven.
 impl<'m> Proof<'_, 'm, '_> {
     fn function(&mut self, funcid: Oid) -> Option<()> {
         let mcx = self.facts.mcx;
-        let p = syscache_seams::lookup_pg_proc_shape::call(funcid).ok()??;
+        let p = self.ask(syscache_seams::lookup_pg_proc_shape::call(funcid))??;
         if p.prokind as u8 != b'f' || p.proretset || p.provariadic != 0 {
             return None;
         }
-        let (ret, args) = syscache_seams::lookup_pg_proc_signature::call(mcx, funcid).ok()??;
-        let named = syscache_seams::pg_proc_result_arrays::call(mcx, funcid).ok()??;
+        let (ret, args) = self.ask(syscache_seams::lookup_pg_proc_signature::call(mcx, funcid))??;
+        let named = self.ask(syscache_seams::pg_proc_result_arrays::call(mcx, funcid))??;
         // OUT and TABLE arguments
         if named.proallargtypes.is_some() || self.row.is_some() != (ret == TRIGGEROID) || self.row.is_none() && !self.plain(ret) {
             return None;
         }
+        // it runs as its owner, or under a path of its own: a bare name must be one no user function or operator has
+        self.catalog_only |= p.prosecdef;
         if !p.proconfig_isnull {
-            let set = syscache_seams::lookup_pg_proc_secdef::call(funcid).ok()??.proconfig?;
+            let set = self.ask(syscache_seams::lookup_pg_proc_secdef::call(funcid))??.proconfig?;
+            self.catalog_only |= set.iter().any(|s| s.starts_with("role=") || s.starts_with("session_authorization="));
             for path in set.iter().filter_map(|s| s.strip_prefix("search_path=")) {
                 self.catalog_only = true;
                 if !path.split(',').all(|p| matches!(p.trim_matches([' ', '"']), "" | "pg_catalog" | "pg_temp")) {
@@ -137,22 +198,23 @@ impl<'m> Proof<'_, 'm, '_> {
                 }
             }
         }
+        // the functions it calls run under what it runs under
+        UNDER.with(|u| u.borrow_mut().last_mut().expect("under way").1 = self.catalog_only);
         self.ret = ret;
         let name = |i: usize| named.proargnames.as_ref().and_then(|n| n.get(i)).map_or("", |n| n.as_str());
-        let src = syscache_seams::lookup_pg_proc_prosrc::call(mcx, funcid).ok()??;
+        let src = self.ask(syscache_seams::lookup_pg_proc_prosrc::call(mcx, funcid))??;
         let src = src.as_str();
-        // a backslash may escape a quote (standard_conforming_strings): `lex` reads none
-        if src.contains('\\') || !args.iter().all(|&t| self.plain(t)) {
+        if !args.iter().all(|&t| self.plain(t)) {
             return None;
         }
         if p.prolang as u32 == types_core::quiet::SQL_LANGUAGE {
-            let own = syscache_seams::pg_proc_proname::call(funcid).ok()??;
+            let own = self.ask(syscache_seams::pg_proc_proname::call(funcid))??;
             let own = core::str::from_utf8(own.name_str()).ok()?;
             let names: Vec<&str> = (0..args.len()).map(name).collect(); // alloc: Cold
             let hooks = ParseRefHookState::SqlFnParams(SqlFnParamState { fname: own, argtypes: &args, argnames: &names, input_collation: 0 });
             return self.analysed(src, RawParseMode::RAW_PARSE_DEFAULT, hooks, Some((ret, -1)));
         }
-        let lang = syscache_seams::lookup_pg_language_name::call(p.prolang).ok()??;
+        let lang = self.ask(syscache_seams::lookup_pg_language_name::call(p.prolang))??;
         (lang.name_str() == b"plpgsql").then_some(())?;
         for (i, &t) in args.iter().enumerate() {
             self.args.push(self.vars.len() as i32); // alloc: Cold
@@ -177,8 +239,12 @@ impl<'m> Proof<'_, 'm, '_> {
         Body { toks: lex(src)?, src, at: 0, within: 0, proof: self }.function()
     }
 
+    fn ask<T>(&self, r: PgResult<T>) -> Option<T> {
+        self.facts.ask(r)
+    }
+
     fn declare(&mut self, name: String, t: Oid, typmod: i32) -> Option<()> {
-        let coll = lsyscache::typ::get_typcollation(t).ok()?;
+        let coll = self.ask(lsyscache::typ::get_typcollation(t))?;
         self.plain(t).then_some(())?;
         self.var(name, (t, typmod, coll))
     }
@@ -239,6 +305,7 @@ impl<'m> Proof<'_, 'm, '_> {
         if whole {
             for a in self.row?.rd_att.attrs.iter().filter(|a| !a.attisdropped) {
                 self.plain(a.atttypid).then_some(())?;
+                self.sees(of_type(self.facts, a.atttypid, self.judge, 0))?;
             }
         }
         Some(())
@@ -247,13 +314,13 @@ impl<'m> Proof<'_, 'm, '_> {
     /// `src`, one SELECT of one expression and nothing else, through parse analysis; its value cast to `to`.
     fn analysed(&mut self, src: &str, mode: RawParseMode, hooks: ParseRefHookState<'_>, to: Option<(Oid, i32)>) -> Option<()> {
         let mcx = self.facts.mcx;
-        let list = parser_seams::raw_parser::call(mcx, src, mode).ok()?;
+        let list = self.ask(parser_seams::raw_parser::call(mcx, src, mode))?;
         let [one] = &list[..] else { return None };
-        bare(one)?;
+        bare(one, &mut |name, op| !self.catalog_only || self.ours(name, op).is_some())?;
         let mut pstate = parser_small1::make_parsestate(mcx, None);
         pstate.p_sourcetext = Some(src.as_bytes());
         pstate.p_ref_hook_state = hooks;
-        let q = parser_analyze::transformTopLevelStmt(mcx, &mut pstate, one).ok()?;
+        let q = self.ask(parser_analyze::transformTopLevelStmt(mcx, &mut pstate, one))?;
         if q.hasAggs || q.hasWindowFuncs || q.hasTargetSRFs || q.hasSubLinks || !q.rtable.is_nil() || q.targetList.len() != 1 {
             return None;
         }
@@ -264,7 +331,7 @@ impl<'m> Proof<'_, 'm, '_> {
                 // exec_cast_value (pl_exec.c get_cast_hashentry): the cast, or the types' own output and input functions
                 let ctx = if self.ret == to && matches!(mode, RawParseMode::RAW_PARSE_DEFAULT) { CoercionContext::COERCION_ASSIGNMENT } else { CoercionContext::COERCION_PLPGSQL };
                 (from != RECORDOID).then_some(())?;
-                match coerce::coerce_to_target_type(mcx, &pstate, e, from, to, typmod, ctx, CoercionForm::COERCE_IMPLICIT_CAST, -1).ok()? {
+                match self.ask(coerce::coerce_to_target_type(mcx, &pstate, e, from, to, typmod, ctx, CoercionForm::COERCE_IMPLICIT_CAST, -1))? {
                     Some(e) => e,
                     None => {
                         let (out, input) = (self.facts.type_io(from as u32)?.1, self.facts.type_io(to as u32)?.0);
@@ -283,7 +350,7 @@ impl<'m> Proof<'_, 'm, '_> {
 
     fn call(&mut self, oid: Oid) -> Option<()> {
         (oid < FirstNormalObjectId).then_some(())?;
-        let p = syscache_seams::lookup_pg_proc_shape::call(oid).ok()??;
+        let p = self.ask(syscache_seams::lookup_pg_proc_shape::call(oid))??;
         self.sees(builtin(oid as u32, crate::facts::volatility_of(p.provolatile)))
     }
 
@@ -295,21 +362,29 @@ impl<'m> Proof<'_, 'm, '_> {
         }
         if let Some(f) = n.as_func_expr() {
             // the planner adds the defaults of a call that leaves arguments out
-            let p = syscache_seams::lookup_pg_proc_shape::call(f.funcid).ok()??;
+            let p = self.ask(syscache_seams::lookup_pg_proc_shape::call(f.funcid))??;
             (!f.funcretset && p.pronargs as usize == f.args.len() && p.provariadic == 0 || f.funcid < FirstNormalObjectId).then_some(())?;
             if self.catalog_only && f.funcid < FirstNormalObjectId {
-                let name = syscache_seams::pg_proc_proname::call(f.funcid).ok()??;
-                let all = syscache_seams::lookup_pg_proc_name_candidates::call(self.facts.mcx, core::str::from_utf8(name.name_str()).ok()?).ok()?;
-                all.iter().all(|c| c.oid < FirstNormalObjectId).then_some(())?;
+                let name = self.ask(syscache_seams::pg_proc_proname::call(f.funcid))??;
+                self.ours(core::str::from_utf8(name.name_str()).ok()?, false)?;
             }
         }
         let op = n.as_op_expr().map(|o| o.opno).or_else(|| n.as_distinct_expr().map(|o| o.opno)).or_else(|| n.as_null_if_expr().map(|o| o.opno)).or_else(|| n.as_scalar_array_op_expr().map(|o| o.opno));
         if let Some(o) = op.filter(|&o| self.catalog_only && o < FirstNormalObjectId) {
-            let name = syscache_seams::pg_operator_oprname::call(o).ok()??;
-            let all = syscache_seams::lookup_pg_operator_name_candidates::call(self.facts.mcx, core::str::from_utf8(name.name_str()).ok()?).ok()?;
-            all.iter().all(|c| c.oid < FirstNormalObjectId).then_some(())?;
+            let name = self.ask(syscache_seams::pg_operator_oprname::call(o))??;
+            self.ours(core::str::from_utf8(name.name_str()).ok()?, true)?;
         }
         Some(())
+    }
+
+    /// Every function (`op`: operator) named `name`, of any schema, is a builtin.
+    fn ours(&self, name: &str, op: bool) -> Option<()> {
+        let mcx = self.facts.mcx;
+        let all = match op {
+            true => self.ask(syscache_seams::lookup_pg_operator_name_candidates::call(mcx, name))?.iter().all(|c| c.oid < FirstNormalObjectId),
+            false => self.ask(syscache_seams::lookup_pg_proc_name_candidates::call(mcx, name))?.iter().all(|c| c.oid < FirstNormalObjectId),
+        };
+        all.then_some(())
     }
 }
 
@@ -330,10 +405,16 @@ impl<'m> NodeWalker<'m> for Nodes<'_, '_, 'm, '_> {
 }
 
 /// `raw` is a SELECT of one expression with no other clause and no subquery: its analysis opens and locks no relation.
-fn bare(raw: &RawStmt<'_>) -> Option<()> {
-    struct Flat;
-    impl<'m> NodeWalker<'m> for Flat {
+/// `name`: takes each function or operator (`true`) it names without a schema.
+fn bare(raw: &RawStmt<'_>, name: &mut dyn FnMut(&str, bool) -> bool) -> Option<()> {
+    struct Flat<'f>(&'f mut dyn FnMut(&str, bool) -> bool);
+    impl<'m> NodeWalker<'m> for Flat<'_> {
         fn visit(&mut self, n: Node<'m>) -> PgResult<bool> {
+            let named = n.as_func_call().map(|f| (&f.funcname, false)).or_else(|| n.as_a_expr().map(|e| (&e.name, true))).filter(|(l, _)| l.len() == 1);
+            // (BETWEEN's name is no operator's)
+            if named.and_then(|(l, op)| l.nth(0).as_string().map(|s| (s.sval, op))).is_some_and(|(s, op)| !s.contains("BETWEEN") && !(self.0)(s, op)) {
+                return Err(unproven());
+            }
             stack_depth_core::check_stack_depth()?;
             if matches!(n.node_tag(), NodeTag::T_SubLink | NodeTag::T_SelectStmt) {
                 return Err(unproven());
@@ -349,7 +430,7 @@ fn bare(raw: &RawStmt<'_>) -> Option<()> {
     }
     let t = s.targetList.nth(0).as_res_target()?;
     t.indirection.is_nil().then_some(())?;
-    Flat.visit(t.val?).ok().map(|_| ())
+    Flat(name).visit(t.val?).ok().map(|_| ())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -402,6 +483,10 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
             b'\'' | b'"' => {
                 i += 1;
                 loop {
+                    // a backslash before a quote may escape it (E'', standard_conforming_strings off)
+                    if b.get(i) == Some(&b'\\') && b.get(i + 1) == Some(&b'\'') {
+                        return None;
+                    }
                     match (b.get(i)?, b.get(i + 1)) {
                         (&q, Some(&r)) if q == c && r == c => i += 2,
                         (&q, _) if q == c => break,
@@ -542,10 +627,16 @@ impl Body<'_, '_, '_, '_, '_> {
         self.take("constant");
         let t = self.upto(&["collate", "not", "default", ":=", "=", ";"])?;
         let mcx = self.proof.facts.mcx;
-        let t = parse_utilcmd::typeStringToTypeName(mcx, &t).ok()?;
-        // under a path of its own a bare name must be pg_catalog's
-        let (oid, typmod) = parse_utilcmd::typenameTypeIdAndMod(mcx, None, t).ok()?;
-        (!t.setof && (!self.proof.catalog_only || t.names.len() > 1 || oid < FirstNormalObjectId)).then_some(())?;
+        let (oid, typmod) = match t.trim_end().to_ascii_lowercase().strip_suffix("%type") {
+            Some(of) => self.type_of(of.trim_end())?,
+            None => {
+                let t = self.proof.ask(parse_utilcmd::typeStringToTypeName(mcx, &t))?;
+                // under a path of its own a bare name must be pg_catalog's
+                let (oid, typmod) = self.proof.ask(parse_utilcmd::typenameTypeIdAndMod(mcx, None, t))?;
+                (!t.setof && (!self.proof.catalog_only || t.names.len() > 1 || oid < FirstNormalObjectId)).then_some(())?;
+                (oid, typmod)
+            }
+        };
         if self.take("not") {
             self.need("null")?;
         }
@@ -556,10 +647,49 @@ impl Body<'_, '_, '_, '_, '_> {
         self.proof.declare(name, oid, typmod)
     }
 
+    /// `variable%TYPE`, `[schema.]relation.column%TYPE`, its names folded (a quoted one is not followed).
+    fn type_of(&mut self, of: &str) -> Option<(Oid, i32)> {
+        let names: Vec<&str> = of.split('.').map(str::trim).collect(); // alloc: Cold
+        (!of.contains('"')).then_some(())?;
+        let rel = match names[..] {
+            [v] => return self.proof.vars.iter().find(|x| x.key == v && x.ty.0 != RECORDOID).map(|x| (x.ty.0, x.ty.1)),
+            [r, _] if !self.proof.catalog_only => self.proof.ask(catalog_namespace::RelnameGetRelid(r))?,
+            [s, r, _] => {
+                let nsp = self.proof.ask(syscache_seams::lookup_pg_namespace_oid_by_name::call(s))?;
+                self.proof.ask(lsyscache::relation::get_relname_relid(r, nsp))?
+            }
+            _ => return None,
+        };
+        (rel != 0).then_some(())?;
+        let att = self.proof.ask(lsyscache::attribute::get_attnum(rel, names[names.len() - 1])).filter(|&a| a > 0)?;
+        self.proof.ask(lsyscache::attribute::get_atttypetypmodcoll(rel, att)).map(|t| (t.0, t.1))
+    }
+
+    /// CASE [selector] WHEN test [, ..] THEN .. [ELSE ..] END CASE; pl_gram.y tests a selector by `selector IN (..)`.
+    fn case(&mut self) -> Option<()> {
+        let of = if self.is(self.at, "when") { None } else { Some(self.upto(&["when"])?) };
+        self.need("when")?;
+        loop {
+            let t = self.upto(&["then"])?;
+            let t = of.as_ref().map_or(t.clone(), |of| format!("({of}) IN ({t})")); // alloc: Cold
+            self.proof.expr(&t, Some((BOOLOID, -1)))?;
+            self.need("then")?;
+            self.stmts()?;
+            if !self.take("when") {
+                break;
+            }
+        }
+        if self.take("else") {
+            self.stmts()?;
+        }
+        self.need("end")?;
+        self.need("case")
+    }
+
     fn stmts(&mut self) -> Option<()> {
         (self.within < BLOCKS).then_some(())?;
         self.within += 1;
-        while !["end", "elsif", "elseif", "else"].iter().any(|e| self.is(self.at, e)) {
+        while !["end", "elsif", "elseif", "else", "when"].iter().any(|e| self.is(self.at, e)) {
             self.stmt()?;
         }
         self.within -= 1;
@@ -583,6 +713,8 @@ impl Body<'_, '_, '_, '_, '_> {
             }
             self.need("end")?;
             self.need("if")?;
+        } else if self.take("case") {
+            self.case()?;
         } else if self.is(self.at, "null") && self.is(self.at + 1, ";") {
             self.at += 1;
         } else if self.take("return") {
@@ -644,6 +776,10 @@ impl Body<'_, '_, '_, '_, '_> {
         // a TG_ variable or a record takes no assignment the proof follows
         let (to, typmod, _) = self.proof.vars.iter().find(|v| v.key == key && v.ty.0 != RECORDOID)?.ty;
         self.proof.plain(to).then_some(())?;
+        if let (Some(r), Some(col)) = (self.proof.row, key.strip_prefix("new\0")) {
+            let at = r.rd_att.attrs.iter().find(|a| !a.attisdropped && a.attname.name_str() == col.as_bytes())?;
+            self.proof.sets.push(at.attnum); // alloc: Cold
+        }
         self.expr(&[";"], Some((to, typmod)))
     }
 }
@@ -658,6 +794,11 @@ mod tests {
         assert_eq!(cut("begin new.a:=b--x;\n+1; /* ; /* */ */ end").as_deref(), Some("begin|new|.|a|:=|b|+|1|;|end"));
         assert_eq!(cut("x = 'a;''b' || \"C;\"").as_deref(), Some("x|=|'a;''b'||||\"C;\""));
         assert_eq!(cut("$1::int<=1.5e3").as_deref(), Some("$1|::|int|<=|1.5e3"));
+        // a backslash counts only where it may escape the closing quote
+        assert_eq!(cut(r"x = '\D' || 'a\nb';").as_deref(), Some(r"x|=|'\D'||||'a\nb'|;"));
+        for escaped in [r"E'a\'b'", r"'a\\'"] {
+            assert_eq!(cut(escaped), None, "{escaped}");
+        }
         for open in ["'a", "\"a", "/* a", "$$ a $$", "#option dump\nbegin"] {
             assert_eq!(cut(open), None, "{open}");
         }

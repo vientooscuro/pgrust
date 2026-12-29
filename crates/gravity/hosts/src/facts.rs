@@ -24,6 +24,30 @@ pub struct RelcacheFacts<'m> {
     pub mcx: Mcx<'m>,
     /// D4854: the resident parts of each pgrc relation this lowering read ([`Self::resident`]).
     pinned: std::cell::RefCell<[Option<(Oid, std::sync::Arc<PartList>)>; PINNED]>,
+    /// The functions this lowering proved, or did not (order_sight.rs).
+    pub(crate) proofs: std::cell::RefCell<Vec<crate::order_sight::Proven>>,
+    /// An interrupt a proof's catalog read or parse raised: the statement's error (`interrupt`), no answer to a proof.
+    raised: std::cell::RefCell<Option<Box<types_error::PgError>>>,
+}
+
+impl RelcacheFacts<'_> {
+    /// What a proof asked, an error of it as "not proven"; an interrupt is kept for the statement.
+    pub(crate) fn ask<T>(&self, r: PgResult<T>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if types_error::errcode_to_category(e.sqlstate()) == types_error::ERRCODE_OPERATOR_INTERVENTION || e.level() >= types_error::FATAL {
+                    self.raised.borrow_mut().get_or_insert(e);
+                }
+                None
+            }
+        }
+    }
+
+    /// The interrupt a proof met, for the lowering's caller to raise.
+    pub fn interrupt(&self) -> Option<Box<types_error::PgError>> {
+        self.raised.borrow_mut().take()
+    }
 }
 
 /// D4854: the pgrc relations one lowering pins; a lowering that reads more reads the rest unpinned.
@@ -684,6 +708,10 @@ impl Facts for RelcacheFacts<'_> {
         crate::order_sight::of_function(self, funcid as Oid, None, judge)
     }
 
+    fn type_sight(&self, typid: u32, judge: &dyn Fn(types_nodes::Node<'_>) -> Sight) -> Sight {
+        crate::order_sight::of_type(self, typid as Oid, judge, 0)
+    }
+
     fn check_sight(&self, relid: u32, judge: &dyn Fn(types_nodes::Node<'_>) -> Sight) -> Sight {
         let Ok(r) = table::table_open(self.mcx, relid as Oid, NoLock) else { return Sight::Open };
         let mut s = Sight::Blind;
@@ -708,6 +736,55 @@ impl Facts for RelcacheFacts<'_> {
         let shown = crate::ops::modifytable::trigger::trig_ext_where(&d, &mut |t| t.tgisinternal || crate::order_sight::of_function(self, t.tgfoid, Some(&r), judge) == Sight::Open);
         let _ = r.close(NoLock);
         shown
+    }
+
+    fn after_row(&self, relid: u32, judge: &dyn Fn(types_nodes::Node<'_>) -> Sight) -> gravity_decompose::ops::modifytable::trig_facts::AfterRow {
+        use gravity_decompose::ops::modifytable::trig_facts::{AfterRow, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE};
+        const ALL: AfterRow = AfterRow { acts: TRIG_INSERT | TRIG_UPDATE | TRIG_DELETE, checks: 0, acts_key: false, checks_key: false };
+        let shown = self.trig_shown(relid, judge);
+        if !shown.known || shown.after_row == 0 {
+            return if shown.known { AfterRow::default() } else { ALL };
+        }
+        let (Ok(r), Ok(Some(d))) = (table::table_open(self.mcx, relid as Oid, NoLock), relcache_seams::relation_get_trigger_desc::call(relid as Oid)) else { return ALL };
+        let mut out = AfterRow::default();
+        // bounded("catalog-sized: one per trigger of the relation (its pg_trigger rows), a few flag tests each")
+        for t in d.triggers.iter() {
+            let c = crate::ops::modifytable::trigger::trig_ext_where(&d, &mut |x| x.tgoid == t.tgoid).after_row;
+            if c == 0 {
+                continue;
+            }
+            match t.tgfoid {
+                // RI_FKey_check_ins, RI_FKey_check_upd; unique_key_recheck
+                1644 | 1645 | 1250 if t.tgisinternal => out.checks |= c,
+                // cascade, set null, set default: on DELETE, on UPDATE of the key
+                1646 | 1650 | 1652 if t.tgisinternal => out.acts |= c,
+                1647 | 1651 | 1653 if t.tgisinternal => out.acts_key = true,
+                // restrict, no action
+                1648 | 1654 if t.tgisinternal => out.checks |= c,
+                1649 | 1655 if t.tgisinternal => out.checks_key = true,
+                _ if t.tgisinternal || crate::order_sight::of_function(self, t.tgfoid, Some(&r), judge) == Sight::Open => out.acts |= c,
+                _ => {}
+            }
+        }
+        let _ = r.close(NoLock);
+        out
+    }
+
+    fn trig_sets(&self, relid: u32, judge: &dyn Fn(types_nodes::Node<'_>) -> Sight) -> Option<Vec<i16>> {
+        let (Ok(r), Ok(d)) = (table::table_open(self.mcx, relid as Oid, NoLock), relcache_seams::relation_get_trigger_desc::call(relid as Oid)) else { return None };
+        let mut out = Some(Vec::new()); // alloc: Cold
+        for t in d.iter().flat_map(|d| d.triggers.iter()) {
+            let ty = t.tgtype;
+            if types_trigger::TRIGGER_FOR_ROW(ty) && types_trigger::TRIGGER_FOR_BEFORE(ty) && types_trigger::TRIGGER_FOR_UPDATE(ty) {
+                let s = crate::order_sight::assigned(self, t.tgfoid, &r, judge);
+                out = out.zip(s).map(|(mut a, s)| {
+                    a.extend(s); // alloc: Cold
+                    a
+                });
+            }
+        }
+        let _ = r.close(NoLock);
+        out
     }
 
     /// The routed INSERT's leaves (`route_leaves.rs`): the partition tree walked as tuple routing walks it
@@ -1263,7 +1340,7 @@ fn layout_read(relid: u32) -> bool {
 
 impl<'m> RelcacheFacts<'m> {
     pub fn new(mcx: Mcx<'m>) -> Self {
-        RelcacheFacts { mcx, pinned: std::cell::RefCell::new([const { None }; PINNED]) }
+        RelcacheFacts { mcx, pinned: std::cell::RefCell::new([const { None }; PINNED]), proofs: Default::default(), raised: Default::default() }
     }
 
     /// D4854: pgrc relation `r`'s resident parts as this lowering first read them (no snapshot: the latest generation then),

@@ -8320,6 +8320,7 @@ dependencies = [
  "bufmgr_seams",
  "cancelpoll",
  "catalog_heap",
+ "catalog_namespace",
  "catalog_seams",
  "coerce",
  "combocid_seams",

@@ -79,6 +79,7 @@ nodemodifytable = { path = "../../backend/executor/nodemodifytable" }
 parser_analyze = { path = "../../backend/parser/parser_analyze" }
 parser_small1 = { path = "../../backend/parser/parser_small1" }
 nodes_core = { path = "../../backend/nodes/nodes_core" }
+catalog_namespace = { path = "../../backend/catalog/catalog_namespace" }
 parser_seams = { path = "../../backend/parser/parser_seams" }
 parse_utilcmd = { path = "../../backend/parser/parse_utilcmd" }
 rewrite_manip = { path = "../../backend/rewrite/rewrite_manip" }

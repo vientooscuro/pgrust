@@ -1,6 +1,6 @@
 //! What a call may show of the order a statement's writes run in, or move for another part of the statement: the vocabulary
 //! of lowerv4's pg_order.rs. A builtin's is told here; a user function's is proven of its body (hosts order_sight.rs).
-use types_core::quiet::{call_local_state, insert_moves, moves_in_transaction, runs_own_query, CURRENT_SETTING, NEXTVAL};
+use types_core::quiet::{call_local_state, dispatch, insert_moves, moves_in_transaction, runs_own_query, CURRENT_SETTING, NEXTVAL};
 
 use super::Volatility;
 
@@ -26,12 +26,13 @@ const FRESH: [u32; 6] = [274, 2649, 3432, 6428, 6429, 6430];
 /// pg_input_is_valid, pg_input_error_info.
 const BY_TYPE: [u32; 4] = [2597, 2598, 6210, 6211];
 
-/// The sight of builtin `oid`.
+/// The sight of builtin `oid` itself: one that dispatches to its arguments' types (`quiet::dispatch`) sees what their
+/// functions see too (rerun.rs `sees_value`).
 pub fn builtin(oid: u32, v: Volatility) -> Sight {
     if CLOCK.contains(&oid) || FRESH.contains(&oid) {
         return Sight::Blind;
     }
-    if oid == NEXTVAL || BY_TYPE.contains(&oid) || runs_own_query(oid) || call_local_state(oid) || insert_moves(oid) || moves_in_transaction(oid) {
+    if oid == NEXTVAL || BY_TYPE.contains(&oid) || runs_own_query(oid) || call_local_state(oid) || insert_moves(oid) || moves_in_transaction(oid) || matches!(dispatch(oid), Some(types_core::quiet::Reach::Named)) {
         return Sight::Open;
     }
     match v {

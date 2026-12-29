@@ -42,6 +42,11 @@ const NEXTVAL: u32 = 1574;
 const PG_NOTIFY: u32 = 3036;
 const ADVISORY: u32 = 2880;
 const SET_CONFIG: u32 = 2078;
+const RECORD: u32 = 2249;
+/// `Part::numbers`: random() and its relatives draw from one generator.
+const DRAW: u32 = 1598;
+/// gen_random_uuid, uuidv4: from the system's.
+const FRESH_DRAWS: [u32; 2] = [3432, 6428];
 
 struct Walk<'a, 'p> {
     /// None: a reader with no statement (lowering's): every SubPlan and scanned relation is then unknown.
@@ -95,6 +100,8 @@ struct Walk<'a, 'p> {
 
 /// `each_part`'s marks (`Part`).
 struct Order {
+    /// A user function declared IMMUTABLE is taken at its word (a CHECK's, `expr_sight`).
+    word: bool,
     sight: Sight,
     sets: bool,
     cells: ArenaVec<u32>,
@@ -293,9 +300,20 @@ fn sight(facts: &dyn Facts, arena: ArenaRef, oid: u32) -> Sight {
     facts.func(oid).map_or(Sight::Open, |p| crate::effects::sight::builtin(oid, p.volatility))
 }
 
-/// The sight of expression `e` of no statement (a CHECK, a trigger's WHEN).
+/// The sight of expression `e` of no statement (a domain's CHECK, an expression of a function's body).
 pub fn expr_sight<'p>(e: Node<'p>, facts: &dyn Facts, arena: ArenaRef) -> Sight {
     let mut w = Walk::ordered(None, facts, arena);
+    w.expr(e);
+    w.alone()
+}
+
+/// `expr_sight` of a table's CHECK, generated column or trigger WHEN, whose functions declared IMMUTABLE are taken at their
+/// word, as an index's are (PostgreSQL asks that of a CHECK's functions, and requires it of the others').
+pub fn check_sight<'p>(e: Node<'p>, facts: &dyn Facts, arena: ArenaRef) -> Sight {
+    let mut w = Walk::ordered(None, facts, arena);
+    if let Some(o) = w.order.as_mut() {
+        o.word = true;
+    }
     w.expr(e);
     w.alone()
 }
@@ -706,7 +724,7 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, fixed: ArenaVec::new_in(arena), inits: ArenaVec::new_in(arena), poll: None, ctes_asked: ArenaVec::new_in(arena), asked: ArenaVec::new_in(arena), shows: false, union: None, through: false, arm: false, verdicts: ArenaVec::new_in(arena), user_type: None, numbers: ArenaVec::new_in(arena), order: None } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, fixed: ArenaVec::new_in(arena), through: false, arm: false, inits: ArenaVec::new_in(arena), poll: None, ctes_asked: ArenaVec::new_in(arena), asked: ArenaVec::new_in(arena), shows: false, union: None, verdicts: ArenaVec::new_in(arena), user_type: None, numbers: ArenaVec::new_in(arena), order: None } // alloc: Cold
     }
 
     fn of_source(stmt: &'p PlannedStmt<'p>, facts: &'a dyn Facts, arena: ArenaRef, poll: &'a dyn Fn()) -> Walk<'a, 'p> {
@@ -821,7 +839,7 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// `new`, asked for the order's marks.
     fn ordered(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        let order = Some(Order { sight: Sight::Blind, sets: false, cells: ArenaVec::new_in(arena) }); // alloc: Cold
+        let order = Some(Order { word: false, sight: Sight::Blind, sets: false, cells: ArenaVec::new_in(arena) }); // alloc: Cold
         Walk { identity: true, order, ..Walk::new(stmt, facts, arena) }
     }
 
@@ -835,7 +853,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// `each_part`: a call of `oid`. A builtin that acts on nothing a table holds shows its place beside another of its kind
     /// alone, as a sequence's numbers do (pg_notify; the advisory locks).
     fn ordered_call(&mut self, oid: u32, args: Option<(&NodeList<'_>, u32)>) {
-        use types_core::quiet::{call_local_act, NEXTVAL};
+        use types_core::quiet::{call_local_draw, NEXTVAL};
         match oid {
             PG_NOTIFY => self.numbers.push(PG_NOTIFY), // alloc: Cold
             2880..=2892 | 3089..=3096 => self.numbers.push(ADVISORY), // alloc: Cold
@@ -845,18 +863,66 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.numbers.push(seq.map_or(0, |c| c.constvalue.as_u32())); // alloc: Cold
                 }
             }
-            _ if call_local_act(oid) => {}
+            // the session's generator: a setseed makes its draws a sequence
+            _ if call_local_draw(oid) && !FRESH_DRAWS.contains(&oid) => self.numbers.push(DRAW), // alloc: Cold
             _ => {
+                let word = self.order.as_ref().is_some_and(|o| o.word);
                 if let Some(o) = self.order.as_mut() {
                     o.sets |= oid == SET_CONFIG;
                 }
-                let s = sight(self.facts, self.arena, oid);
+                let s = if word && oid >= FIRST_NORMAL_OID && self.facts.func(oid).is_some_and(|p| p.volatility == crate::effects::Volatility::Immutable) { Sight::Blind } else { sight(self.facts, self.arena, oid) };
                 self.sees(s);
+                // a builtin that runs its arguments' types' own functions (their I/O, a cast to json, a domain's CHECK)
+                if let Some((l, _)) = args.filter(|_| types_core::quiet::dispatch(oid).is_some()) {
+                    l.iter().for_each(|n| self.sees_value(n));
+                }
             }
         }
     }
 
-    /// `each_part`, `source_moves`: a ModifyTable's child and expressions.
+    /// `each_part`: the functions of expression `n`'s type run over its value.
+    fn sees_value(&mut self, n: Node<'_>) {
+        if self.order.is_none() {
+            return;
+        }
+        let n = n.as_target_entry().map_or(n, |t| t.expr);
+        match crate::catalog::expr_type::type_of(n) {
+            Some(RECORD) => self.sees_record(n),
+            Some(t) => self.sees_type(t),
+            None => self.sees(Sight::Open),
+        }
+    }
+
+    fn sees_type(&mut self, t: u32) {
+        if self.order.is_some() && t >= FIRST_NORMAL_OID {
+            let (facts, arena) = (self.facts, self.arena);
+            self.sees(facts.type_sight(t, &|e| expr_sight(e, facts, arena)));
+        }
+    }
+
+    /// A row of no named type: a ROW()'s own columns, a trigger's row (the proof reads its columns itself), else any column
+    /// some node of the statement makes.
+    fn sees_record(&mut self, n: Node<'_>) {
+        if let Some(r) = n.as_row_expr() {
+            return r.args.iter().for_each(|a| self.sees_value(a));
+        }
+        if n.as_param().is_some_and(|p| p.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXTERN) {
+            return;
+        }
+        let Some(stmt) = self.stmt else { return self.sees(Sight::Open) };
+        let mut types: ArenaVec<u32> = ArenaVec::new_in(self.arena); // alloc: Cold
+        each_plan_node(stmt, &mut |p| {
+            for e in p.as_plan().into_iter().flat_map(|p| p.targetlist.iter()).filter_map(|t| t.as_target_entry()) {
+                let t = crate::catalog::expr_type::type_of(e.expr).unwrap_or(FIRST_NORMAL_OID);
+                if t >= FIRST_NORMAL_OID && !types.contains(&t) {
+                    types.push(t);
+                }
+            }
+        });
+        types.iter().for_each(|&t| self.sees_type(t));
+    }
+
+    /// `each_part`: a ModifyTable's child and expressions.
     fn written(&mut self, m: &'p types_nodes::plannodes::ModifyTable<'p>) {
         match m.plan.lefttree {
             Some(c) => self.plan(c),
@@ -1257,6 +1323,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             // walked as before
             NodeTag::T_Aggref => {
                 let a = n.as_aggref().unwrap();
+                a.args.iter().for_each(|x| self.sees_value(x));
                 let before = self.found.raise_free;
                 self.agg(a.aggfnoid, true);
                 if a.aggsplit == types_nodes::primnodes::AGGSPLIT_SIMPLE && crate::effects::agg_quiet(a) {
@@ -1268,6 +1335,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             // its arguments and FILTER are walked as before
             NodeTag::T_WindowFunc => {
                 let w = n.as_window_func().unwrap();
+                w.args.iter().for_each(|x| self.sees_value(x));
                 let before = self.found.raise_free;
                 self.agg(w.winfnoid, false);
                 if types_core::quiet::window_quiet(w.winfnoid, w.args.len()) {
@@ -1279,6 +1347,8 @@ impl<'a, 'p> Walk<'a, 'p> {
             // source's `Facts::type_io`, unknown without one); an input function raises on text it cannot read
             NodeTag::T_CoerceViaIO => {
                 let c = n.as_coerce_via_io().unwrap();
+                self.sees_value(c.arg);
+                self.sees_type(c.resulttype);
                 let out = crate::catalog::expr_type::type_of(c.arg).and_then(|t| self.facts.type_io(t)).map(|t| t.1);
                 let input = self.facts.type_io(c.resulttype).map(|t| t.0);
                 let before = self.found.raise_free;
@@ -1307,6 +1377,10 @@ impl<'a, 'p> Walk<'a, 'p> {
             NodeTag::T_XmlExpr | NodeTag::T_JsonExpr | NodeTag::T_JsonConstructorExpr | NodeTag::T_JsonIsPredicate | NodeTag::T_JsonValueExpr | NodeTag::T_JsonBehavior => {
                 self.found.reads_session = true;
                 self.sees(Sight::Stable);
+                if self.order.is_some() {
+                    crate::expr::kids(n, &mut |k| if crate::catalog::expr_type::type_of(k).is_some() { self.sees_value(k) });
+                    self.sees_type(crate::catalog::expr_type::type_of(n).unwrap_or(0));
+                }
                 self.raises();
             }
             NodeTag::T_ArrayExpr if n.as_array_expr().unwrap().multidims => self.raises(),

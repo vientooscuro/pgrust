@@ -2015,6 +2015,10 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
             c => break (plan, (c, guards)),
         }
     };
+    // an interrupt a proof of the lowering met (hosts order_sight.rs) is the statement's error
+    if let Some(e) = facts.interrupt() {
+        return Err(e);
+    }
     t.plan = pcx.stats();
     let (composed, mut guards) = composed;
     // the literals the lowering decided on, by their key-walk positions (a hit's statement decides on its own there)

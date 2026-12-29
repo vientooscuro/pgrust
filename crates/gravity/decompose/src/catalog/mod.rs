@@ -860,10 +860,24 @@ pub trait Facts {
     fn order_sight(&self, _funcid: u32, _judge: &dyn Fn(Node<'_>) -> Sight) -> Sight {
         Sight::Open
     }
+    /// The most the functions a builtin runs for a value of user type `typid` may show: its input and output functions, a cast
+    /// to json, a domain's CHECKs, its elements' or columns' (`quiet::dispatch`). `Open` when the source cannot say.
+    fn type_sight(&self, _typid: u32, _judge: &dyn Fn(Node<'_>) -> Sight) -> Sight {
+        Sight::Open
+    }
     /// The most the expressions a row written to the relation runs may show, by `judge`: its CHECKs, its generated columns,
     /// its row triggers' WHEN. (An index's functions are IMMUTABLE.) `Open` when the source cannot say.
     fn check_sight(&self, _relid: u32, _judge: &dyn Fn(Node<'_>) -> Sight) -> Sight {
         Sight::Open
+    }
+    /// `AfterRow` of the relation (`trig_shown`'s blind ones left out); every kind it fires acts when the source cannot say.
+    fn after_row(&self, relid: u32, judge: &dyn Fn(Node<'_>) -> Sight) -> crate::ops::modifytable::trig_facts::AfterRow {
+        let t = self.trig_shown(relid, judge);
+        crate::ops::modifytable::trig_facts::AfterRow { acts: if t.known { t.after_row } else { 7 }, ..Default::default() }
+    }
+    /// The columns the relation's BEFORE ROW UPDATE triggers may set, by the proof of their bodies; `None`: not proven.
+    fn trig_sets(&self, _relid: u32, _judge: &dyn Fn(Node<'_>) -> Sight) -> Option<Vec<i16>> {
+        None
     }
     /// `trig_ext` without the triggers whose functions touch no table or sequence (`order_sight` under `Open`).
     fn trig_shown(&self, relid: u32, _judge: &dyn Fn(Node<'_>) -> Sight) -> crate::ops::modifytable::trig_facts::TrigExt {
