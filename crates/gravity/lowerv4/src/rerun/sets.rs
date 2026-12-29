@@ -741,18 +741,20 @@ fn nested(gx: &crate::graph::Gx<'_, '_>, t: usize, s: usize, q: u16) -> bool {
 }
 
 /// Params words `ws` that member fill `k` empties at its open, zeroed by the owner of the set that runs `k` before every run
-/// too: a fill an empty build skips (D276) never opens, and its reader would hand on the last run's rows.
+/// too: a fill an empty build skips (D276) never opens, and its reader would hand on the last run's rows. A kept fill runs
+/// again only once an enclosing set's run made its set stale (`graph.refills`), so that owner zeroes them.
 pub(crate) fn reset_fill(px: &mut Px<'_, '_>, k: usize, ws: &[u16], node: i32) {
     let (gx, m) = (px.gx, k as u16);
-    if gx.graph.kept.contains(&m) {
-        return;
-    }
-    let Some(set) = (0..gx.graph.reruns.len()).find(|&s| gx.graph.reruns[s].pipelines.contains(&m) && !nested_away(gx, s, m)) else { return };
-    for &w in ws {
-        let place = crate::lifetime::Place::Param { off: w as i32 * 8, ty: Type::I64, init: 0 };
-        let d = crate::lifetime::Declared { what: "a member fill's record count", scope: crate::lifetime::Scope::OwnerRun { set: set as u16 }, place };
-        if px.lifetimes.declare(d).is_err() {
-            crate::refuse!(node, Reason::Shape { why: ShapeWhy("a rerun set's fill made after its owner captured the words each run starts with") });
+    let Some(own) = (0..gx.graph.reruns.len()).find(|&s| gx.graph.reruns[s].pipelines.contains(&m) && !nested_away(gx, s, m)) else { return };
+    let kept = gx.graph.kept.contains(&m);
+    let by = gx.graph.refills.iter().filter(|r| kept && r.1 as usize == own).map(|r| r.0).chain((!kept).then_some(own as u16));
+    for set in by {
+        for &w in ws {
+            let place = crate::lifetime::Place::Param { off: w as i32 * 8, ty: Type::I64, init: 0 };
+            let d = crate::lifetime::Declared { what: "a member fill's record count", scope: crate::lifetime::Scope::OwnerRun { set }, place };
+            if px.lifetimes.declare(d).is_err() {
+                crate::refuse!(node, Reason::Shape { why: ShapeWhy("a rerun set's fill made after its owner captured the words each run starts with") });
+            }
         }
     }
 }
