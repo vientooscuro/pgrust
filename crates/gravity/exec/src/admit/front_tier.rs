@@ -34,8 +34,8 @@ use crate::inputs::front::{self, Front, Shape, FRONT_VARIANTS};
 use crate::shapes::KeyExprs;
 use crate::Backend;
 
-/// The tier's bounds (front keys, and the bytes of what their variants hold: shape, recipes, program and template),
-/// split over its shards as the program tier's are; past either, the least recently used key is evicted and its
+/// The tier's bounds (front keys, split over its shards, and the bytes of what their variants hold: shape, recipes,
+/// program and template, `super::tier_bytes`); past either, the least recently used key is evicted and its
 /// statement's next first execution takes the content-key path. Capacity bounds, not thresholds. A variant's program is
 /// counted here too although the program tier usually holds the same one: the bound then holds however that tier evicts.
 pub const ENTRIES: usize = 4096;
@@ -665,9 +665,11 @@ pub(super) mod tests {
             t.file(main, wide(main, 0, none.clone()), Wide::dead);
         }
         let s = t.0.stats();
-        assert!(s.bytes <= 3 * one * SHARDS && s.entries <= 3 * SHARDS && s.evictions > 0, "at most three variants' bytes a shard: {s:?}");
-        let big = Tier::new(64, one * SHARDS / 2);
-        assert!(!big.file(1, wide(1, 0, none), Wide::dead), "a variant over a shard's whole budget is not filed");
+        assert!(s.bytes <= 3 * one * SHARDS && s.entries <= 3 * SHARDS && s.evictions > 0, "the bytes of three variants a shard, wherever they are: {s:?}");
+        let small = Tier::new(64, one * SHARDS / 2);
+        assert!(small.file(1, wide(1, 0, none.clone()), Wide::dead), "a variant over a shard's part is filed");
+        let small = Tier::new(64, 3 * one);
+        assert!(!small.file(1, wide(1, 0, none), Wide::dead), "one over a quarter of the tier is not");
     }
 
     /// A variant whose recorded reads moved is let go: at a filing beside it, at a read (`retire`) and at the sweep;
