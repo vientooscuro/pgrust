@@ -546,3 +546,4 @@ test: recursion-under-joins
 test: recursion-one-row
 test: scan-key-subplan
 test: record-array-group
+test: recursion-calendar

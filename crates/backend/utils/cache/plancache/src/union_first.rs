@@ -1,7 +1,7 @@
 //! Which of two plans of a statement reads a recursion without an end first. PostgreSQL's own plan may find a joined table
 //! empty before it reads such a recursion, or stop at its rows; a plan taken in its place (ladder.rs) that reads the
-//! recursion whole first never comes back. Only a recursion whose term reads no table is weighed (`open`): one that walks
-//! a table's rows ends with them, but where the rows form a cycle, and a statement over it is worth more than its refusal.
+//! recursion whole first never comes back. Only a recursion that surely never ends counts (`never`): a statement over any
+//! other is worth more than its refusal.
 use core::cell::{Cell, RefCell};
 
 use types_error::{PgError, PgResult};
@@ -11,22 +11,29 @@ use types_nodes::{JoinType, Node, NodeTag, PlannedStmt};
 
 const AGG_SORTED: u32 = 1;
 
-/// `stmt` reads an `open` recursion before a table that may end the read.
+/// `stmt` reads an endless recursion before a table that may end the read.
 pub(crate) fn reads_first(stmt: &PlannedStmt<'_>) -> PgResult<bool> {
-    any_open(stmt, |w, top| w.first(top, false))
+    any_endless(stmt, |w, top| w.first(top, false))
 }
 
-/// `stmt` reads an `open` recursion to its end whatever its tables hold: no other plan of it waits longer.
+/// `stmt` reads an endless recursion whatever its tables hold: no other plan of it waits longer.
 pub(crate) fn never_ends(stmt: &PlannedStmt<'_>) -> PgResult<bool> {
-    any_open(stmt, |w, top| w.drained(top, true))
+    any_endless(stmt, |w, top| w.drained(top, true))
 }
 
-fn any_open<'p>(stmt: &PlannedStmt<'p>, ask: impl Fn(&Walk<'_, 'p>, Node<'p>) -> bool) -> PgResult<bool> {
+fn any_endless<'p>(stmt: &PlannedStmt<'p>, ask: impl Fn(&Walk<'_, 'p>, Node<'p>) -> bool) -> PgResult<bool> {
     let mut read = None;
     for (i, u) in stmt.subplans.iter().enumerate().filter_map(|(i, r)| Some((i, r?.as_recursive_union()?))) {
+        if !never(u) {
+            continue;
+        }
         let read: &Vec<bool> = read.get_or_insert_with(|| scanned(stmt));
+        // a plan with a SubPlan or an InitPlan is not judged
+        if read.iter().enumerate().any(|(k, &r)| !r && k != i) {
+            continue;
+        }
         let w = Walk { stmt, id: i as i32 + 1, seen: read.iter().map(|_| Default::default()).collect(), broke: Default::default() };
-        let yes = w.open(u, read) && stmt.planTree.is_some_and(|t| ask(&w, t));
+        let yes = stmt.planTree.is_some_and(|t| ask(&w, t));
         w.broke.into_inner().map_or(Ok(()), Err)?;
         if yes {
             return Ok(true);
@@ -52,7 +59,6 @@ fn scanned(stmt: &PlannedStmt<'_>) -> Vec<bool> {
 #[derive(Clone, Copy)]
 enum Ask {
     Holds,
-    Table,
     Whole,
     First,
     FirstStopped,
@@ -65,7 +71,7 @@ struct Walk<'a, 'p> {
     /// The recursion's place among the statement's subplans, from 1 (`CteScan.ctePlanId`).
     id: i32,
     /// Each subplan's answer by `Ask`, found once: CTEs that read each other twice would double the walk at each.
-    seen: Vec<[Cell<Option<bool>>; 7]>,
+    seen: Vec<[Cell<Option<bool>>; 6]>,
     /// A cancel or a stack too deep, met inside a walk: every question answers no from there on.
     broke: RefCell<Option<Box<PgError>>>,
 }
@@ -117,31 +123,6 @@ impl<'p> Walk<'_, 'p> {
         n.as_cte_scan().is_some_and(|c| c.ctePlanId == self.id) || kids(n).any(|k| self.holds(k)) || self.of_cte(n, Ask::Holds, |r| self.holds(r))
     }
 
-    /// Nothing in `u` bounds its rows: its term reads no table, itself or in a SubPlan, and does not count up to a limit.
-    fn open(&self, u: &RecursiveUnion<'p>, read: &[bool]) -> bool {
-        let per_row = read.iter().enumerate().any(|(i, &r)| !r && i as i32 + 1 != self.id);
-        !per_row && !counts_up(u) && u.plan.righttree.is_some_and(|t| !self.reads_table(t))
-    }
-
-    fn reads_table(&self, n: Node<'p>) -> bool {
-        if self.stopped() {
-            return false;
-        }
-        let table = matches!(
-            n.node_tag(),
-            NodeTag::T_SeqScan
-                | NodeTag::T_SampleScan
-                | NodeTag::T_IndexScan
-                | NodeTag::T_IndexOnlyScan
-                | NodeTag::T_BitmapHeapScan
-                | NodeTag::T_TidScan
-                | NodeTag::T_TidRangeScan
-                | NodeTag::T_ForeignScan
-                | NodeTag::T_NamedTuplestoreScan
-        );
-        table || kids(n).any(|k| self.reads_table(k)) || self.of_cte(n, Ask::Table, |r| self.reads_table(r))
-    }
-
     /// The first pull of `n` reads its input whole.
     fn whole(&self, n: Node<'p>) -> bool {
         if self.stopped() {
@@ -186,13 +167,17 @@ impl<'p> Walk<'_, 'p> {
             return one(p.lefttree, all && fills_outer);
         }
         match n.node_tag() {
+            NodeTag::T_ModifyTable => one(p.lefttree, true),
             NodeTag::T_NestLoop | NodeTag::T_SetOp => one(p.lefttree, all),
             NodeTag::T_Sort | NodeTag::T_Hash => one(p.lefttree, true),
             NodeTag::T_Agg if n.as_agg().is_some_and(|a| a.aggstrategy != AGG_SORTED) => one(p.lefttree, true),
             // a LIMIT may ask for no row, and a gate or a run condition may end the read
-            NodeTag::T_Limit | NodeTag::T_BitmapAnd | NodeTag::T_BitmapOr => false,
+            NodeTag::T_Limit => {
+                let some = |c: Option<Node<'p>>| c.is_none_or(|c| c.as_const().is_some_and(|c| c.constisnull || c.constvalue.as_i64() > 0));
+                n.as_limit().is_some_and(|l| some(l.limitCount)) && one(p.lefttree, false)
+            }
             NodeTag::T_Result if n.as_result().is_some_and(|r| r.resconstantqual.is_some()) => false,
-            NodeTag::T_WindowAgg => one(p.lefttree, false),
+            NodeTag::T_WindowAgg => one(p.lefttree, all && n.as_window_agg().is_some_and(|w| w.runCondition.is_nil())),
             NodeTag::T_Agg
             | NodeTag::T_Group
             | NodeTag::T_Unique
@@ -239,7 +224,8 @@ impl<'p> Walk<'_, 'p> {
     }
 }
 
-/// ExecHashJoin fetches the outer's first row before it builds.
+/// ExecHashJoin fetches the outer's first row before it builds. Gravity may build a RIGHT SEMI join's table first, so there
+/// the plan it would run counts as building (`first`), and PostgreSQL's as fetching (`drained`).
 fn outer_first(jt: JoinType, p: &Plan<'_>) -> bool {
     jt != JoinType::JOIN_RIGHT_SEMI && startup(p.lefttree) < total(p.righttree)
 }
@@ -252,39 +238,113 @@ fn total(n: Option<Node<'_>>) -> f64 {
     n.and_then(|n| n.as_plan()).map_or(0.0, |p| p.total_cost)
 }
 
-/// The seed is one row that gives some column a constant; the term, a scan of the work table alone, gives the column its
-/// own value plus a positive constant where it is below another. One row a generation, and few of them.
-fn counts_up(u: &RecursiveUnion<'_>) -> bool {
-    const INT4: [u32; 5] = [177, 66, 149, 147, 150]; // int4pl, int4lt, int4le, int4gt, int4ge
-    const INT8: [u32; 5] = [463, 469, 471, 470, 472];
-    const FAR: i64 = 1 << 20;
-    let ws = u.plan.righttree.and_then(|t| t.as_work_table_scan()).filter(|ws| ws.wtParam == u.wtParam);
-    let seed = u.plan.lefttree.and_then(|s| s.as_result()).filter(|r| r.plan.lefttree.is_none());
-    let (Some(ws), Some(seed)) = (ws, seed) else { return false };
-    fn args(e: Node<'_>) -> Option<(u32, Node<'_>, Node<'_>)> {
-        let o = e.as_op_expr()?;
-        (o.args.len() == 2).then(|| (o.opfuncid, o.args.nth(0), o.args.nth(1)))
+/// `u` surely never ends: its seed is one row and its term a scan of the work table alone, whose every condition holds
+/// for all the rows to come. Under UNION some column must move too, so that no row repeats.
+fn never(u: &RecursiveUnion<'_>) -> bool {
+    let Some(ws) = u.plan.righttree.and_then(|t| t.as_work_table_scan()).filter(|ws| ws.wtParam == u.wtParam) else { return false };
+    let Some(seed) = u.plan.lefttree.and_then(|s| s.as_result()).filter(|r| r.plan.lefttree.is_none() && r.resconstantqual.is_none()) else { return false };
+    let next = &ws.scan.plan.targetlist;
+    let start = |col| entry(&seed.plan.targetlist, col);
+    let holds = |q| {
+        let Some(c) = Compared::of(q) else { return false };
+        let (Some(from), Some(by)) = (start(c.col).and_then(literal), entry(next, c.col).and_then(|e| step(e, c.col))) else { return false };
+        c.met_by(from) && (by == 0 || (by < 0) == c.below)
+    };
+    let moves = |t: &types_nodes::primnodes::TargetEntry<'_>| {
+        let from = start(t.resno).is_some_and(|e| e.as_const().is_some_and(|c| !c.constisnull));
+        from && (step(t.expr, t.resno).is_some_and(|by| by != 0) || numeric_step(t.expr, t.resno))
+    };
+    ws.scan.plan.qual.iter().all(holds) && (u.numCols == 0 || next.iter().filter_map(|t| t.as_target_entry()).any(moves))
+}
+
+fn entry<'p>(list: &types_nodes::NodeList<'p>, col: i16) -> Option<Node<'p>> {
+    list.iter().filter_map(|t| t.as_target_entry()).find(|t| t.resno == col).map(|t| t.expr)
+}
+
+fn args(e: Node<'_>) -> Option<(u32, Node<'_>, Node<'_>)> {
+    let o = e.as_op_expr()?;
+    (o.args.len() == 2).then(|| (o.opfuncid, o.args.nth(0), o.args.nth(1)))
+}
+
+fn own(e: Node<'_>) -> Option<i16> {
+    e.as_var().filter(|v| v.varattno > 0 && v.varlevelsup == 0 && v.varno != OUTER_VAR && v.varno != INNER_VAR).map(|v| v.varattno)
+}
+
+fn literal(e: Node<'_>) -> Option<i64> {
+    let c = e.as_const().filter(|c| c.constbyval && !c.constisnull)?;
+    match c.constlen {
+        4 => Some(c.constvalue.as_i32() as i64),
+        8 => Some(c.constvalue.as_i64()),
+        _ => None,
     }
-    let lit = |e: Node<'_>| {
-        let c = e.as_const().filter(|c| c.constbyval && !c.constisnull)?;
-        match c.constlen {
-            4 => Some(c.constvalue.as_i32() as i64),
-            8 => Some(c.constvalue.as_i64()),
+}
+
+/// A condition that column `col` lies `below` a literal, or above it, or at it where `or_at`.
+struct Compared {
+    col: i16,
+    below: bool,
+    or_at: bool,
+    bound: i64,
+}
+
+impl Compared {
+    fn of(e: Node<'_>) -> Option<Compared> {
+        // int4, int8, int84, int48, date
+        const LT: [u32; 5] = [66, 469, 476, 854, 1087];
+        const LE: [u32; 5] = [149, 471, 478, 856, 1088];
+        const GT: [u32; 5] = [147, 470, 477, 855, 1089];
+        const GE: [u32; 5] = [150, 472, 479, 857, 1090];
+        let (f, a, b) = args(e)?;
+        let or_at = LE.contains(&f) || GE.contains(&f);
+        let less = LT.contains(&f) || LE.contains(&f);
+        if !less && !GT.contains(&f) && !GE.contains(&f) {
+            return None;
+        }
+        match (own(a), own(b)) {
+            (Some(col), None) => Some(Compared { col, below: less, or_at, bound: literal(b)? }),
+            (None, Some(col)) => Some(Compared { col, below: !less, or_at, bound: literal(a)? }),
             _ => None,
         }
+    }
+
+    fn met_by(&self, x: i64) -> bool {
+        self.or_at && x == self.bound || if self.below { x < self.bound } else { x > self.bound }
+    }
+}
+
+/// What the term adds to column `col` a generation, `e` giving its next value: a literal.
+fn step(e: Node<'_>, col: i16) -> Option<i64> {
+    // int4, int8, int84, int48, date: pl; mi
+    const PLUS: [u32; 5] = [177, 463, 1274, 1278, 1141];
+    const MINUS: [u32; 4] = [181, 464, 1275, 1142];
+    if own(e) == Some(col) {
+        return Some(0);
+    }
+    let (f, a, b) = args(e)?;
+    match (own(a) == Some(col), own(b) == Some(col)) {
+        (true, _) if PLUS.contains(&f) => literal(b),
+        (true, _) if MINUS.contains(&f) => literal(b).and_then(i64::checked_neg),
+        (_, true) if PLUS.contains(&f) => literal(a),
+        _ => None,
+    }
+}
+
+/// `step` of a numeric column, where it is not zero: a numeric of a digit or more is longer than its 2-byte header.
+fn numeric_step(e: Node<'_>, col: i16) -> bool {
+    const NUMERIC: u32 = 1700;
+    const PLUS: u32 = 1724;
+    const MINUS: u32 = 1725;
+    let Some((f, a, b)) = args(e) else { return false };
+    let by = match (own(a) == Some(col), own(b) == Some(col)) {
+        (true, _) if f == PLUS || f == MINUS => b,
+        (_, true) if f == PLUS => a,
+        _ => return false,
     };
-    ws.scan.plan.targetlist.iter().filter_map(|t| t.as_target_entry()).any(|t| {
-        let own = |e: Node<'_>| e.as_var().is_some_and(|v| v.varattno == t.resno && v.varlevelsup == 0 && v.varno != OUTER_VAR && v.varno != INNER_VAR);
-        let Some((f, a, b)) = args(t.expr) else { return false };
-        let Some([_, lt, le, gt, ge]) = [INT4, INT8].into_iter().find(|ops| ops[0] == f) else { return false };
-        let step = if own(a) { lit(b) } else if own(b) { lit(a) } else { None };
-        let start = seed.plan.targetlist.iter().filter_map(|x| x.as_target_entry()).find(|x| x.resno == t.resno).and_then(|x| lit(x.expr));
-        let bound = ws.scan.plan.qual.iter().filter_map(args).find_map(|(f, a, b)| match f {
-            f if f == lt || f == le => own(a).then(|| lit(b)).flatten(),
-            f if f == gt || f == ge => own(b).then(|| lit(a)).flatten(),
-            _ => None,
-        });
-        step.is_some_and(|s| s > 0) && [start, bound].into_iter().all(|x| x.is_some_and(|x| x.abs() <= FAR))
+    by.as_const().filter(|c| c.consttype == NUMERIC && !c.constisnull).is_some_and(|c| {
+        let p = c.constvalue.as_usize() as *const u8;
+        // SAFETY: a plan's non-NULL numeric constant points at its whole image, inline and not compressed.
+        let (size, short) = unsafe { (types_tuple::varatt::varsize_any(p), *p & 1 == 1) };
+        size > 2 + if short { 1 } else { 4 }
     })
 }
 
@@ -305,6 +365,10 @@ mod tests {
         Node::mk(m, SeqScan::default()).unwrap()
     }
 
+    fn one_row(m: Mcx<'_>) -> Node<'_> {
+        Node::mk(m, types_nodes::plannodes::Result { plan: Plan::default(), resconstantqual: None }).unwrap()
+    }
+
     fn nest<'p>(m: Mcx<'p>, outer: Node<'p>, inner: Node<'p>) -> Node<'p> {
         let plan = Plan { lefttree: Some(outer), righttree: Some(inner), ..Plan::default() };
         Node::mk(m, NestLoop { join: Join { plan, ..Join::default() }, ..NestLoop::default() }).unwrap()
@@ -312,7 +376,7 @@ mod tests {
 
     /// Subplan 1 is a recursion over `term`; subplans 2 to `levels` + 1 each join the one before it to itself.
     fn stmt<'p>(m: Mcx<'p>, term: Node<'p>, levels: i32, top: impl Fn(Node<'p>) -> Node<'p>) -> PlannedStmt<'p> {
-        let plan = Plan { lefttree: Some(table(m)), righttree: Some(term), ..Plan::default() };
+        let plan = Plan { lefttree: Some(one_row(m)), righttree: Some(term), ..Plan::default() };
         let mut subplans = OptNodeList::make1(m, Some(Node::mk(m, RecursiveUnion { plan, ..RecursiveUnion::default() }).unwrap())).unwrap();
         for id in 1..=levels {
             subplans.lappend(m, Some(nest(m, cte(m, id), cte(m, id)))).unwrap();
@@ -359,7 +423,7 @@ mod tests {
             let read = scanned(s);
             let w = Walk { stmt: s, id: 9999, seen: read.iter().map(|_| Default::default()).collect(), broke: Default::default() };
             let top = s.planTree.unwrap();
-            assert!(!w.drained(top, true) && !w.holds(top) && !w.reads_table(top) && !w.whole(top) && !w.first(top, true));
+            assert!(!w.drained(top, true) && !w.holds(top) && !w.whole(top) && !w.first(top, true));
         };
         w(&stmt(m, work(), 100, |r| r));
     }
@@ -380,5 +444,89 @@ mod tests {
             let limited = Node::mk(m, types_nodes::plannodes::Limit { plan: Plan { lefttree: chain.planTree, ..Plan::default() }, ..Default::default() }).unwrap();
             assert!(!never_ends(&PlannedStmt { planTree: Some(limited), subplans: stmt(m, work, 0, |r| r).subplans, ..PlannedStmt::default() }).unwrap());
         }
+    }
+
+    /// `with recursive r as (select <start> x union [all] select <next> from r where <cond>)`
+    #[test]
+    fn a_recursion_never_ends_only_where_every_row_to_come_passes() {
+        use types_nodes::primnodes::{OpExpr, TargetEntry, Var};
+        use types_nodes::NodeList;
+        let ctx = MemoryContext::new("union first");
+        let m = ctx.mcx();
+        let lit = |v: i32| Node::mk_const(m, 23, -1, 0, 4, datum::Datum::from_i32(v), false, true).unwrap();
+        let null = || Node::mk_const(m, 23, -1, 0, 4, datum::Datum::from_i32(0), true, true).unwrap();
+        let big = |v: i64| Node::mk_const(m, 20, -1, 0, 8, datum::Datum::from_i64(v), false, true).unwrap();
+        let x = || Node::mk(m, Var { varno: 1, varattno: 1, ..Var::default() }).unwrap();
+        let op = |f, a, b| {
+            let mut args = NodeList::make1(m, a).unwrap();
+            args.lappend(m, b).unwrap();
+            Node::mk(m, OpExpr { opfuncid: f, args, ..OpExpr::default() }).unwrap()
+        };
+        let list = |e| {
+            let t = TargetEntry { expr: e, resno: 1, resname: None, ressortgroupref: 0, resorigtbl: 0, resorigcol: 0, resjunk: false };
+            NodeList::make1(m, Node::mk(m, t).unwrap()).unwrap()
+        };
+        let endless = |start, next, cond, distinct: bool| {
+            let mut ws = WorkTableScan::default();
+            ws.scan.plan.targetlist = list(next);
+            if let Some(q) = cond {
+                ws.scan.plan.qual = NodeList::make1(m, q).unwrap();
+            }
+            let seed = types_nodes::plannodes::Result { plan: Plan { targetlist: list(start), ..Plan::default() }, resconstantqual: None };
+            let plan = Plan { lefttree: Some(Node::mk(m, seed).unwrap()), righttree: Some(Node::mk(m, ws).unwrap()), ..Plan::default() };
+            never(&RecursiveUnion { plan, numCols: distinct as i32, ..RecursiveUnion::default() })
+        };
+        let (up, down) = (|| op(177, x(), lit(1)), || op(181, x(), lit(1)));
+        let (lt, gt) = (|a, b| Some(op(66, a, b)), |a, b| Some(op(147, a, b)));
+        for distinct in [false, true] {
+            assert!(endless(lit(1), up(), None, distinct), "nothing stops x + 1");
+            assert!(endless(lit(1), down(), None, distinct), "nor x - 1");
+            assert!(endless(lit(1), op(1141, x(), lit(1)), None, distinct), "nor a date");
+            assert!(endless(lit(1), up(), gt(x(), lit(0)), distinct), "x > 0, rising");
+            assert!(endless(lit(1), down(), lt(x(), lit(60)), distinct), "x < 60, falling");
+            assert!(endless(lit(1), down(), gt(lit(60), x()), distinct), "60 > x, falling");
+            assert!(!endless(lit(1), up(), lt(x(), lit(60)), distinct), "x < 60, rising");
+            assert!(!endless(lit(1), up(), lt(x(), lit(i32::MAX)), distinct), "far, but an end");
+            assert!(!endless(lit(1), op(999, x(), lit(3)), lt(x(), lit(60)), distinct), "another function's step");
+            assert!(!endless(lit(1), up(), Some(op(999, x(), lit(60))), distinct), "another condition");
+            assert!(!endless(lit(0), up(), gt(x(), lit(0)), distinct), "the seed fails it");
+            assert!(!endless(null(), up(), gt(x(), lit(0)), distinct), "as a NULL does");
+            assert!(!endless(big(1), op(464, x(), big(i64::MIN)), Some(op(469, x(), big(60))), distinct), "a step with no opposite");
+        }
+        assert!(endless(lit(1), x(), None, false) && !endless(lit(1), x(), None, true), "UNION drops a row seen before");
+        assert!(endless(lit(1), x(), lt(x(), lit(60)), false), "a column that stays below");
+        assert!(endless(lit(1), op(177, x(), lit(0)), lt(x(), lit(60)), false), "x + 0");
+        assert!(endless(null(), up(), None, false) && !endless(null(), up(), None, true), "NULL + 1 repeats");
+    }
+
+    #[test]
+    fn a_numeric_step_is_told_from_zero() {
+        use types_nodes::primnodes::{OpExpr, Var};
+        let ctx = MemoryContext::new("union first");
+        let m = ctx.mcx();
+        let x = Node::mk(m, Var { varno: 1, varattno: 1, ..Var::default() }).unwrap();
+        // the short images of 0 (a header, no digit) and of 1 (a header and a digit)
+        for (image, moves) in [(&[0x07u8, 0x00, 0x80][..], false), (&[0x0b, 0x00, 0x80, 0x01, 0x00][..], true)] {
+            let by = Node::mk_const(m, 1700, -1, 0, -1, datum::Datum::from_usize(image.as_ptr() as usize), false, false).unwrap();
+            let mut args = types_nodes::NodeList::make1(m, x).unwrap();
+            args.lappend(m, by).unwrap();
+            let e = Node::mk(m, OpExpr { opfuncid: 1724, args, ..OpExpr::default() }).unwrap();
+            assert_eq!(numeric_step(e, 1), moves);
+        }
+    }
+
+    #[test]
+    fn a_write_a_limit_over_a_sort_and_a_window_read_it_to_its_end() {
+        use types_nodes::plannodes::{Limit, ModifyTable, Sort, WindowAgg};
+        let ctx = MemoryContext::new("union first");
+        let m = ctx.mcx();
+        let work = || Node::mk(m, WorkTableScan::default()).unwrap();
+        let over = |n| Plan { lefttree: Some(n), ..Plan::default() };
+        let sort = |n| Node::mk(m, Sort { plan: over(n), ..Default::default() }).unwrap();
+        let limit = |n| Node::mk(m, Limit { plan: over(n), ..Default::default() }).unwrap();
+        assert!(never_ends(&stmt(m, work(), 0, |r| Node::mk(m, ModifyTable { plan: over(r), ..Default::default() }).unwrap())).unwrap());
+        assert!(never_ends(&stmt(m, work(), 0, |r| limit(sort(r)))).unwrap());
+        assert!(!never_ends(&stmt(m, work(), 0, limit)).unwrap());
+        assert!(never_ends(&stmt(m, work(), 0, |r| Node::mk(m, WindowAgg { plan: over(r), ..Default::default() }).unwrap())).unwrap());
     }
 }
