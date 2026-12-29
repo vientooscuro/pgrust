@@ -1,0 +1,13 @@
+Parsed test spec with 1 sessions
+
+starting permutation: lazy
+step lazy: SELECT o.id, (SELECT count(*) FROM (SELECT g FROM mls_i WHERE o.id > 2 EXCEPT SELECT b.g FROM mls_i b WHERE b.g + o.id - o.id IN (SELECT c.id FROM mls_i c WHERE c.id < 4) OR b.g = o.id) z) FROM mls_o o ORDER BY 1;
+id|count
+--+-----
+ 1|    0
+ 2|    0
+ 3|    5
+ 4|    4
+ 5|    4
+(5 rows)
+

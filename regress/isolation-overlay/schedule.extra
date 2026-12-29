@@ -528,3 +528,4 @@ test: setop-empty-left
 test: lazy-build-drain
 test: gsets-arg-subplan
 test: rerun-kept-probe
+test: masked-lazy-set

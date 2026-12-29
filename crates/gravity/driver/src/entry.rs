@@ -1021,6 +1021,8 @@ impl Entry {
     /// and frees touch nothing `q` reads.
     pub fn run_nested(&mut self, exec: &mut Exec, binding: &mut Binding<'_>, members: &[u16], run: &mut dyn FnMut(&mut Entry, &mut Exec, &mut Binding<'_>, usize) -> Result<()>) -> Result<()> {
         // an Init's members run once per execution: a lazy build of a member probe (its `lazy_for`) opens pending before it
+        // a reader asks for them now: a mask an earlier outer row's empty side laid over them is that row's
+        members.iter().for_each(|&m| exec.unmask(m as usize));
         let _demand = crate::ahead_trace::demand(crate::ahead_trace::Origin::Nested, exec.node.program(), members.last().map_or(usize::MAX, |&m| m as usize));
         self.run_nested_with(exec, binding, members, Some(&|p: &Program, m: u16| u16::try_from(p.pipelines[m as usize].lazy_for).ok().filter(|q| members.contains(q))), run)
     }
