@@ -1,0 +1,28 @@
+Parsed test spec with 1 sessions
+
+starting permutation: corr self null
+step corr: SELECT o.id, f.v FROM ssq_o o, unnest(o.ta) f(v) WHERE f.v NOT IN (SELECT i.t FROM ssq_i i WHERE i.id = o.id) ORDER BY 1, 2;
+id|v
+--+-
+ 1|b
+ 2|b
+ 4|c
+(3 rows)
+
+step self: SELECT o.id, f.v FROM ssq_o o, unnest(o.ta) f(v) WHERE f.v IN (SELECT f.v FROM ssq_i i WHERE i.id = o.id) ORDER BY 1, 2;
+id|v
+--+-
+ 1|a
+ 1|b
+ 2|b
+ 4|c
+ 4|x
+ 4|x
+(6 rows)
+
+step null: SELECT count(*) FROM ssq_o o, unnest(o.ta) f(v) WHERE (f.v, o.id) NOT IN (SELECT o.ta[1], 1 WHERE NULL);
+count
+-----
+    7
+(1 row)
+

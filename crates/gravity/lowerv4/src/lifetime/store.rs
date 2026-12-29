@@ -16,7 +16,7 @@ use crate::face::kinds::{Face, KindId};
 use crate::frame::px::Px;
 use crate::graph::Gx;
 use crate::ops::srf::face::RowType;
-use crate::rerun::store_read::{calls, shape, SrfExt};
+use crate::rerun::store_read::{shape, SrfExt};
 
 /// The ScanStore's executor state shares no PARAM_EXEC (hosts v4/m5.rs), so a call reading an InitPlan's or a re-run's
 /// parameter stays the nest's (M8, store_reopen): the graph's own names, which it refuses first today (props.rs). Only
@@ -25,7 +25,7 @@ use crate::rerun::store_read::{calls, shape, SrfExt};
 /// at the first open that needs it). `store_calls`: the calls whose parameters are the store's to pass.
 pub(crate) fn reopened<'p>(px: &mut Px<'_, 'p>, rt: &RowType, store_calls: &[Node<'p>]) -> (Vec<(i32, Option<u16>)>, i64) {
     match crate::rerun::params::outside(px.gx, rt.k, store_calls) {
-        Some(KindId::NestInitplan | KindId::NestRerun) => reopen(px, rt),
+        Some(KindId::NestInitplan | KindId::NestRerun) => reopen(px, rt, store_calls),
         Some(nest) => crate::not_built!(rt.node, Variant::Kind(nest)),
         None => (Vec::new(), 0),
     }
@@ -33,8 +33,8 @@ pub(crate) fn reopened<'p>(px: &mut Px<'_, 'p>, rt: &RowType, store_calls: &[Nod
 
 /// M8 store_reopen (V4R-439): a rerun-set store's calls' exec params (an InitPlan's: D1034 first), passed at each open
 /// (`StoreRead::pass`): their ids, each producer built (params.rs `need`), and its seen bit, one of 61 above `SET`/`NULL`.
-fn reopen(px: &mut Px<'_, '_>, rt: &RowType) -> (Vec<(i32, Option<u16>)>, i64) {
-    let ids = gravity_decompose::params::read(calls(px.gx, rt));
+fn reopen<'p>(px: &mut Px<'_, 'p>, rt: &RowType, store_calls: &[Node<'p>]) -> (Vec<(i32, Option<u16>)>, i64) {
+    let ids = gravity_decompose::params::read(store_calls.iter().copied());
     ids.iter().for_each(|&id| crate::rerun::params::need(px.gx, rt.node, id));
     // D1034: an InitPlan's parameter carries its Init's handle word (params.rs `init_handle`), which its load runs
     let pars = ids.iter().map(|&id| (id, (crate::rerun::params::producer(px.gx, id) == Some(KindId::NestInitplan)).then(|| crate::rerun::params::init_handle(px, id)))).collect();
