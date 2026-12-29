@@ -15922,6 +15922,7 @@ dependencies = [
  "pquery_seams",
  "rewrite_handler_seams",
  "snapmgr",
+ "stack_depth_core",
  "syscache_seams",
  "tupdesc",
  "types_core",

@@ -2,9 +2,9 @@
 //! empty before it reads such a recursion, or stop at its rows; a plan taken in its place (ladder.rs) that reads the
 //! recursion whole first never comes back. Only a recursion whose term reads no table is weighed (`open`): one that walks
 //! a table's rows ends with them, but where the rows form a cycle, and a statement over it is worth more than its refusal.
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 
-use types_error::PgResult;
+use types_error::{PgError, PgResult};
 use types_nodes::plannodes::{Plan, RecursiveUnion};
 use types_nodes::primnodes::{INNER_VAR, OUTER_VAR};
 use types_nodes::{JoinType, Node, NodeTag, PlannedStmt};
@@ -24,12 +24,11 @@ pub(crate) fn never_ends(stmt: &PlannedStmt<'_>) -> PgResult<bool> {
 fn any_open<'p>(stmt: &PlannedStmt<'p>, ask: impl Fn(&Walk<'_, 'p>, Node<'p>) -> bool) -> PgResult<bool> {
     let mut read = None;
     for (i, u) in stmt.subplans.iter().enumerate().filter_map(|(i, r)| Some((i, r?.as_recursive_union()?))) {
-        if init_small::globals::InterruptPending() {
-            postgres_seams::check_for_interrupts::call()?;
-        }
         let read: &Vec<bool> = read.get_or_insert_with(|| scanned(stmt));
-        let w = Walk { stmt, id: i as i32 + 1, seen: read.iter().map(|_| Default::default()).collect() };
-        if w.open(u, read) && stmt.planTree.is_some_and(|t| ask(&w, t)) {
+        let w = Walk { stmt, id: i as i32 + 1, seen: read.iter().map(|_| Default::default()).collect(), broke: Default::default() };
+        let yes = w.open(u, read) && stmt.planTree.is_some_and(|t| ask(&w, t));
+        w.broke.into_inner().map_or(Ok(()), Err)?;
+        if yes {
             return Ok(true);
         }
     }
@@ -38,14 +37,14 @@ fn any_open<'p>(stmt: &PlannedStmt<'p>, ask: impl Fn(&Walk<'_, 'p>, Node<'p>) ->
 
 /// Which subplans are CTEs some CteScan of the statement reads.
 fn scanned(stmt: &PlannedStmt<'_>) -> Vec<bool> {
-    fn mark(n: Node<'_>, read: &mut [bool]) {
+    let mut read = vec![false; stmt.subplans.iter().count()];
+    let mut left: Vec<Node<'_>> = stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).collect();
+    while let Some(n) = left.pop() {
         if let Some(r) = n.as_cte_scan().and_then(|c| read.get_mut((c.ctePlanId as usize).wrapping_sub(1))) {
             *r = true;
         }
-        kids(n).for_each(|k| mark(k, read));
+        left.extend(kids(n));
     }
-    let mut read = vec![false; stmt.subplans.iter().count()];
-    stmt.planTree.into_iter().chain(stmt.subplans.iter().flatten()).for_each(|r| mark(r, &mut read));
     read
 }
 
@@ -67,6 +66,8 @@ struct Walk<'a, 'p> {
     id: i32,
     /// Each subplan's answer by `Ask`, found once: CTEs that read each other twice would double the walk at each.
     seen: Vec<[Cell<Option<bool>>; 7]>,
+    /// A cancel or a stack too deep, met inside a walk: every question answers no from there on.
+    broke: RefCell<Option<Box<PgError>>>,
 }
 
 fn kids<'p>(n: Node<'p>) -> impl Iterator<Item = Node<'p>> {
@@ -97,7 +98,22 @@ impl<'p> Walk<'_, 'p> {
         })
     }
 
+    /// Asked at every step of a walk.
+    fn stopped(&self) -> bool {
+        if self.broke.borrow().is_some() {
+            return true;
+        }
+        let interrupts = || if init_small::globals::InterruptPending() { postgres_seams::check_for_interrupts::call() } else { Ok(()) };
+        let met = stack_depth_core::check_stack_depth().and_then(|_| interrupts()).err();
+        let stopped = met.is_some();
+        *self.broke.borrow_mut() = met;
+        stopped
+    }
+
     fn holds(&self, n: Node<'p>) -> bool {
+        if self.stopped() {
+            return false;
+        }
         n.as_cte_scan().is_some_and(|c| c.ctePlanId == self.id) || kids(n).any(|k| self.holds(k)) || self.of_cte(n, Ask::Holds, |r| self.holds(r))
     }
 
@@ -108,6 +124,9 @@ impl<'p> Walk<'_, 'p> {
     }
 
     fn reads_table(&self, n: Node<'p>) -> bool {
+        if self.stopped() {
+            return false;
+        }
         let table = matches!(
             n.node_tag(),
             NodeTag::T_SeqScan
@@ -125,6 +144,9 @@ impl<'p> Walk<'_, 'p> {
 
     /// The first pull of `n` reads its input whole.
     fn whole(&self, n: Node<'p>) -> bool {
+        if self.stopped() {
+            return false;
+        }
         match n.node_tag() {
             NodeTag::T_Sort => true,
             NodeTag::T_Agg if n.as_agg().is_some_and(|a| a.aggstrategy != AGG_SORTED) => true,
@@ -155,7 +177,9 @@ impl<'p> Walk<'_, 'p> {
             let fills_outer = matches!(jt, JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_FULL);
             // the build comes first, or after one row of the outer, which may hold none
             let outer_row = !fills_inner && (fills_outer || startup(p.lefttree) < total(p.righttree));
-            return outer_row && one(p.lefttree, false) || fills_outer && one(p.lefttree, all) || !outer_row && one(p.righttree, true);
+            // one question of the outer: a chain of joins would double two (what a row drains, every row does)
+            let outer = if fills_outer { one(p.lefttree, all) } else { outer_row && one(p.lefttree, false) };
+            return outer || !outer_row && one(p.righttree, true);
         }
         if let Some(j) = n.as_merge_join() {
             let fills_outer = matches!(j.join.jointype, JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_FULL);
@@ -333,10 +357,28 @@ mod tests {
         // each question answered no: 2^100 visits when a CTE is walked at every reference
         let w = |s: &PlannedStmt<'_>| {
             let read = scanned(s);
-            let w = Walk { stmt: s, id: 9999, seen: read.iter().map(|_| Default::default()).collect() };
+            let w = Walk { stmt: s, id: 9999, seen: read.iter().map(|_| Default::default()).collect(), broke: Default::default() };
             let top = s.planTree.unwrap();
             assert!(!w.drained(top, true) && !w.holds(top) && !w.reads_table(top) && !w.whole(top) && !w.first(top, true));
         };
         w(&stmt(m, work(), 100, |r| r));
+    }
+
+    #[test]
+    fn a_chain_of_outer_joins_is_walked_once() {
+        let ctx = MemoryContext::new("union first");
+        let m = ctx.mcx();
+        let work = Node::mk(m, WorkTableScan::default()).unwrap();
+        for jointype in [JoinType::JOIN_LEFT, JoinType::JOIN_FULL, JoinType::JOIN_INNER] {
+            let left = |outer| {
+                let plan = Plan { lefttree: Some(outer), righttree: Some(table(m)), ..Plan::default() };
+                Node::mk(m, HashJoin { join: Join { plan, jointype, ..Join::default() }, ..HashJoin::default() }).unwrap()
+            };
+            let chain = stmt(m, work, 0, |r| (0..100).fold(r, |n, _| left(n)));
+            assert_eq!(never_ends(&chain).unwrap(), jointype != JoinType::JOIN_INNER, "{jointype:?}");
+            assert!(!reads_first(&chain).unwrap(), "{jointype:?}");
+            let limited = Node::mk(m, types_nodes::plannodes::Limit { plan: Plan { lefttree: chain.planTree, ..Plan::default() }, ..Default::default() }).unwrap();
+            assert!(!never_ends(&PlannedStmt { planTree: Some(limited), subplans: stmt(m, work, 0, |r| r).subplans, ..PlannedStmt::default() }).unwrap());
+        }
     }
 }
