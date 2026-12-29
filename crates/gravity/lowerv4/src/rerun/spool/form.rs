@@ -55,6 +55,7 @@ pub(crate) const PGRC_CHILD: &str = "a pulled Material child over a pgrcolumnar 
 /// re-runs an Append's arms at every rescan, volatile calls included, so a spool filled once is not its form.
 pub(crate) const KEPT_UNION: &str = "a union kept in its Materialize form (PostgreSQL re-runs its arms per rescan: M8-NEST S2) (D1483)";
 
+pub(crate) const MOVED_UNION: &str = "a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned)";
 /// D1486 (M8-NEST S2a): a settled union filled up front is PostgreSQL's Append only when no arm can show it ran (nest/union_arms.rs).
 pub(crate) const LOUD_UNION: &str = "a union kept in its Materialize form over an arm that can raise or call a user or VOLATILE function, or an exec-pruned one (PostgreSQL may skip it) (D1486)";
 

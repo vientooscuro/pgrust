@@ -47,7 +47,7 @@ use crate::effects::visible::material::quiet_nest;
 use crate::effects::visible::nestloop::acts;
 // moved to the effects home; the union strategies' callers keep their `rerun::union_arms` path
 pub(crate) use crate::effects::visible::nestloop::{quiet_arm, quiet_arm_in, quiet_build, quiet_in, quiet_prune};
-use crate::rerun::spool::form::{KEPT_UNION, LOUD_UNION};
+use crate::rerun::spool::form::{KEPT_UNION, LOUD_UNION, MOVED_UNION};
 use crate::admit::refusal::{Reason, ShapeWhy};
 
 fn shape(node: i32, why: &'static str) -> ! {
@@ -555,6 +555,10 @@ fn admit(gx: &Gx<'_, '_>, arena: ArenaRef, k: usize, slot: Option<u8>, node: i32
     if feeds.is_empty() {
         shape(node, KEPT_UNION);
     }
+    // whatever rule fills them, arms run ahead of the write their rows go to
+    if crate::effects::visible::union::reads_moves(gx, arena) {
+        shape(node, MOVED_UNION);
+    }
     // a union a rerun set re-runs (`holders`): S2q refills it at every run (`refills_whole`, `end`), else PG re-runs arms we
     // would not
     if held(gx, slot, emit, &feeds) {
@@ -584,9 +588,9 @@ fn admit(gx: &Gx<'_, '_>, arena: ArenaRef, k: usize, slot: Option<u8>, node: i32
     }
     let any = any || crate::rerun::spool::arm_fill::whole_union(gx, emit); // rowsecurity#343: run whole at the first arm's nest
     let any = any || crate::rerun::union_reads::every_read(gx, emit); // D3261: every CTE reader reads it whole
-    let any = any || crate::rerun::union_reads::drained_write(gx, emit, &feeds); // D3499: a data-modifying CTE drains it
-    let any = any || crate::rerun::union_reads::root_write(gx, emit, &feeds); // the statement's own INSERT reads it whole
-    let any = any || crate::rerun::union_reads::written_arms(gx, &feeds); // D4202: every arm reads a data-modifying CTE's store
+    let any = any || crate::rerun::union_reads::drained_write(gx, arena, emit, &feeds); // D3499: a data-modifying CTE drains it
+    let any = any || crate::rerun::union_reads::root_write(gx, arena, emit, &feeds); // the statement's own INSERT reads it whole
+    let any = any || crate::rerun::union_reads::written_arms(gx, arena, &feeds); // D4202: every arm reads a data-modifying CTE's store
     let any = any || sorted_input(gx, crate::rerun::inner::op_node(&ps[emit], 0), NodeTag::T_Append);
     let full = !any && (capped(gx, emit, &feeds) || crate::rerun::union_reads::full_read(gx, emit) || crate::rerun::union_reads::sink_read(gx, emit));
     // `DECISIONS.md` 4 (D) b: no rule admits arms that may raise; where none acts or calls user code, they fill the union

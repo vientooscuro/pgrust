@@ -878,6 +878,11 @@ pub trait Facts {
     fn row_exprs(&self, _relid: u32, _f: &mut dyn for<'n> FnMut(Node<'n>, bool)) -> bool {
         false
     }
+    /// The WHEN of each AFTER ROW trigger of relation `relid` for the commands `bits` (trig_facts `cmd_bits`), planned.
+    /// False when the facts cannot read them all (the default).
+    fn when_exprs(&self, _relid: u32, _bits: u8, _f: &mut dyn for<'n> FnMut(Node<'n>)) -> bool {
+        false
+    }
     /// The operator classes of relation `relid`'s indexes compare in compiled code (internal or C, an extension's too), over
     /// types that lead to no user type's comparison. False when one is SQL or PL code, or unread (the default).
     fn keys_compiled(&self, _relid: u32) -> bool {

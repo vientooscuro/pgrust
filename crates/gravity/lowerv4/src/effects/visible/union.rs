@@ -131,8 +131,10 @@ pub(crate) fn steps_calm(gx: &Gx<'_, '_>, p: &PipelineNode<'_>) -> bool {
 
 /// D3499's write: a plain INSERT, UPDATE or DELETE with no ON CONFLICT, MERGE, WITH CHECK OPTION or policy check and no
 /// row moved to another partition, a calm RETURNING, and no BEFORE ROW, INSTEAD OF or statement trigger of the command
-/// on a relation it writes (`written`): between two of its rows PostgreSQL runs no user code.
-pub(crate) fn calm_write(gx: &Gx<'_, '_>, w: &WriteDesc<'_>) -> bool {
+/// on a relation it writes (`written`), nor an expression of the relation's own (a CHECK, a generated column, an index's, a
+/// trigger's WHEN) that is VOLATILE, calls user code or reads what the write moves (`own_calm`): between two of its rows
+/// PostgreSQL runs no user code and nothing an arm could see.
+pub(crate) fn calm_write(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, w: &WriteDesc<'_>) -> bool {
     use gravity_decompose::ops::modifytable::trig_facts::cmd_bits;
     let bits = cmd_bits(w.cmd);
     let quiet = |relid: u32| {
@@ -144,7 +146,35 @@ pub(crate) fn calm_write(gx: &Gx<'_, '_>, w: &WriteDesc<'_>) -> bool {
     let stays = w.route.as_ref().is_none_or(|r| !r.cross_partition && w.cmd != Cmd::Insert);
     plain && w.on_conflict.is_none() && w.merge.is_none() && stays && w.checks.is_empty()
         && w.returning.is_none_or(|l| l.iter().all(|x| calm_in(gx, x)))
-        && written(w, &mut |r| quiet(r))
+        && written(w, &mut |r| quiet(r) && own_calm(gx, arena, w.cmd, r))
+}
+
+fn own_calm(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, cmd: Cmd, relid: u32) -> bool {
+    let mut calm = true;
+    let mut see = |n: Node<'_>| {
+        let f = gravity_decompose::rerun::of_expr_alone(gx.facts, arena, n);
+        calm &= !f.user_call && !f.insert_moves && f.volatility < gravity_decompose::effects::Volatility::Volatile;
+    };
+    // a DELETE makes no row; `row_exprs` reads the WHEN of an INSERT's triggers
+    let row = cmd == Cmd::Delete || gx.facts.row_exprs(relid, &mut |n, _| see(n)) && gx.facts.keys_compiled(relid);
+    let when = cmd == Cmd::Insert || gx.facts.when_exprs(relid, gravity_decompose::ops::modifytable::trig_facts::cmd_bits(cmd), &mut |n| see(n));
+    row && when && calm
+}
+
+/// A write's source calls a function whose answer the rows a write puts in move (`types_core::quiet::INSERT_MOVES`: the
+/// transaction's id once assigned): filled ahead of the write it would answer as before it.
+pub(crate) fn reads_moves(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef) -> bool {
+    if !gx.pipelines().iter().any(|p| p.ops.iter().any(|op| matches!(op, Op::Write(w) if w.cmd != Cmd::Select))) {
+        return false;
+    }
+    let Some(s) = gx.graph.stmt else { return true };
+    let mut moves = false;
+    gravity_decompose::rerun::each_plan_node(s, &mut |n| {
+        if let Some(src) = n.as_modify_table().and_then(|m| m.plan.lefttree) {
+            moves |= gravity_decompose::rerun::of_source(s, gx.facts, arena, src).insert_moves;
+        }
+    });
+    moves
 }
 
 /// `f` holds for every relation write `w` writes: its target, its partitions' targets and a routed root.

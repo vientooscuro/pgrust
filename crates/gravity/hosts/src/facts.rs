@@ -125,6 +125,23 @@ impl Facts for RelcacheFacts<'_> {
         true
     }
 
+    fn when_exprs(&self, relid: u32, bits: u8, f: &mut dyn for<'n> FnMut(types_nodes::Node<'n>)) -> bool {
+        use gravity_decompose::ops::modifytable::trig_facts::cmd_bits;
+        use gravity_program::Cmd;
+        let Ok(r) = table::table_open(self.mcx, relid as Oid, NoLock) else { return false };
+        let read = !r.rd_hastriggers || relcache_seams::relation_get_trigger_desc::call(r.rd_id).is_ok_and(|desc| {
+            let on = |t: i16| {
+                let of = |yes: bool, c: Cmd| yes && cmd_bits(c) & bits != 0;
+                types_trigger::TRIGGER_FOR_ROW(t) && types_trigger::TRIGGER_FOR_AFTER(t)
+                    && (of(types_trigger::TRIGGER_FOR_INSERT(t), Cmd::Insert) || of(types_trigger::TRIGGER_FOR_UPDATE(t), Cmd::Update) || of(types_trigger::TRIGGER_FOR_DELETE(t), Cmd::Delete))
+            };
+            desc.iter().flat_map(|d| d.triggers.iter()).filter(|t| on(t.tgtype)).filter_map(|t| t.tgqual.as_ref())
+                .all(|q| nodemodifytable::planned_expression(self.mcx, q.as_str()).map(|n| f(n)).is_ok())
+        });
+        let _ = r.close(NoLock);
+        read
+    }
+
     /// `Facts::row_exprs`: the relcache's expressions as the executor compiles them; an index another session holds locked
     /// now answers false.
     fn row_exprs(&self, relid: u32, f: &mut dyn for<'n> FnMut(types_nodes::Node<'n>, bool)) -> bool {

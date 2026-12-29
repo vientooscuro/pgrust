@@ -334,10 +334,10 @@ pub(crate) fn every_read(gx: &Gx<'_, '_>, emit: usize) -> bool {
 /// on when it runs. Between two arms' rows PostgreSQL runs the emit's calm filters and projections and that row's write,
 /// which runs no user code before the next row: no BEFORE ROW, INSTEAD OF or statement trigger of the command on any
 /// written relation (an AFTER ROW one waits for the query's end, after every arm), no WITH CHECK OPTION or policy
-/// check, no ON CONFLICT, no MERGE, no row moved to another partition; the generation expressions and CHECK constraints
-/// it computes PostgreSQL takes as immutable. Run before the writes instead, an arm raises where PostgreSQL does and
+/// check, no ON CONFLICT, no MERGE, no row moved to another partition, and none of the relation's own expressions acts
+/// (`calm_write`). Run before the writes instead, an arm raises where PostgreSQL does and
 /// changes only which of two errors comes first (D3261's reading; isolation eval-plan-qual's complexpartupdate).
-pub(crate) fn drained_write(gx: &Gx<'_, '_>, emit: usize, feeds: &[usize]) -> bool {
+pub(crate) fn drained_write(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, emit: usize, feeds: &[usize]) -> bool {
     let ps = gx.pipelines();
     let calm = |x: Node<'_>| calm_in(gx, x);
     let writes = ps[emit].ops.iter().any(|op| matches!(op, Op::Write(w) if w.cmd != Cmd::Select));
@@ -347,7 +347,7 @@ pub(crate) fn drained_write(gx: &Gx<'_, '_>, emit: usize, feeds: &[usize]) -> bo
             Op::Append(AppendDesc::Union { prune: None, .. }) => true,
             Op::Filter(x) => calm(*x),
             Op::Project(l) => l.iter().all(calm),
-            Op::Write(w) => calm_write(gx, w),
+            Op::Write(w) => calm_write(gx, arena, w),
             _ => false,
         })
 }
@@ -357,7 +357,7 @@ pub(crate) fn drained_write(gx: &Gx<'_, '_>, emit: usize, feeds: &[usize]) -> bo
 /// write and the emit's steps are `drained_write`'s; an arm may be any plan that calls no user or VOLATILE function and
 /// locks no row, over no data-modifying CTE: it reads under the statement's snapshot, so filled ahead of the writes it
 /// hands on the same rows, and an error it raises aborts the statement either way.
-pub(crate) fn root_write(gx: &Gx<'_, '_>, emit: usize, feeds: &[usize]) -> bool {
+pub(crate) fn root_write(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, emit: usize, feeds: &[usize]) -> bool {
     use crate::effects::visible::hashjoin::{groups_side, side};
     use crate::ops::hashjoin::build_class::Side;
     let ps = gx.pipelines();
@@ -372,7 +372,7 @@ pub(crate) fn root_write(gx: &Gx<'_, '_>, emit: usize, feeds: &[usize]) -> bool 
             Op::Append(AppendDesc::Union { prune: None, .. }) => true,
             Op::Filter(x) => calm(*x),
             Op::Project(l) => l.iter().all(calm),
-            Op::Write(w) => calm_write(gx, w),
+            Op::Write(w) => calm_write(gx, arena, w),
             _ => false,
         })
 }
@@ -387,7 +387,7 @@ pub(crate) fn root_write(gx: &Gx<'_, '_>, emit: usize, feeds: &[usize]) -> bool 
 /// write of the statement writes a relation it writes (two writes of one row: PostgreSQL keeps the first, which the
 /// order decides). Every read is under the statement's snapshot, so no arm or reader sees a write's rows. A raise in
 /// a write changes only which of two errors comes first.
-pub(crate) fn written_arms(gx: &Gx<'_, '_>, feeds: &[usize]) -> bool {
+pub(crate) fn written_arms(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, feeds: &[usize]) -> bool {
     let ps = gx.pipelines();
     let calm = |x: Node<'_>| calm_in(gx, x);
     let alone = |w: &WriteDesc<'_>| written(w, &mut |r| ps.iter().all(|p| p.ops.iter().all(|op| match op {
@@ -401,7 +401,7 @@ pub(crate) fn written_arms(gx: &Gx<'_, '_>, feeds: &[usize]) -> bool {
             Op::Filter(x) | Op::Gate(x) => calm(*x),
             Op::Project(l) => l.iter().all(calm),
             Op::Srf(d) => d.functions.iter().all(|f| calm(f.node)) && d.tlist.iter().all(calm),
-            Op::Write(w) => w.cmd != Cmd::Select && calm_write(gx, w) && alone(w),
+            Op::Write(w) => w.cmd != Cmd::Select && calm_write(gx, arena, w) && alone(w),
             _ => false,
         });
         let slot = if let Source::Breaker { slot } = p.source { Some(slot) } else { None };
