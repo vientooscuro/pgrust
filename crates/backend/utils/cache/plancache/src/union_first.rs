@@ -13,6 +13,15 @@ const AGG_SORTED: u32 = 1;
 
 /// `stmt` reads an `open` recursion before a table that may end the read.
 pub(crate) fn reads_first(stmt: &PlannedStmt<'_>) -> PgResult<bool> {
+    any_open(stmt, |w, top| w.first(top, false))
+}
+
+/// `stmt` reads an `open` recursion to its end whatever its tables hold: no other plan of it waits longer.
+pub(crate) fn never_ends(stmt: &PlannedStmt<'_>) -> PgResult<bool> {
+    any_open(stmt, |w, top| w.drained(top, true))
+}
+
+fn any_open<'p>(stmt: &PlannedStmt<'p>, ask: impl Fn(&Walk<'_, 'p>, Node<'p>) -> bool) -> PgResult<bool> {
     let mut read = None;
     for (i, u) in stmt.subplans.iter().enumerate().filter_map(|(i, r)| Some((i, r?.as_recursive_union()?))) {
         if init_small::globals::InterruptPending() {
@@ -20,7 +29,7 @@ pub(crate) fn reads_first(stmt: &PlannedStmt<'_>) -> PgResult<bool> {
         }
         let read: &Vec<bool> = read.get_or_insert_with(|| scanned(stmt));
         let w = Walk { stmt, id: i as i32 + 1, seen: read.iter().map(|_| Default::default()).collect() };
-        if w.open(u, read) && stmt.planTree.is_some_and(|t| w.first(t, false)) {
+        if w.open(u, read) && stmt.planTree.is_some_and(|t| ask(&w, t)) {
             return Ok(true);
         }
     }
@@ -48,6 +57,8 @@ enum Ask {
     Whole,
     First,
     FirstStopped,
+    Drained,
+    DrainedWhole,
 }
 
 struct Walk<'a, 'p> {
@@ -55,7 +66,7 @@ struct Walk<'a, 'p> {
     /// The recursion's place among the statement's subplans, from 1 (`CteScan.ctePlanId`).
     id: i32,
     /// Each subplan's answer by `Ask`, found once: CTEs that read each other twice would double the walk at each.
-    seen: Vec<[Cell<Option<bool>>; 5]>,
+    seen: Vec<[Cell<Option<bool>>; 7]>,
 }
 
 fn kids<'p>(n: Node<'p>) -> impl Iterator<Item = Node<'p>> {
@@ -131,6 +142,52 @@ impl<'p> Walk<'_, 'p> {
         }
     }
 
+    /// `n` surely reads the recursion to its end once a row of it is asked for; `all`: every row will be.
+    fn drained(&self, n: Node<'p>, all: bool) -> bool {
+        if n.as_cte_scan().is_some_and(|c| c.ctePlanId == self.id) {
+            return all;
+        }
+        let Some(p) = n.as_plan().filter(|_| self.holds(n)) else { return false };
+        let one = |c: Option<Node<'p>>, all| c.is_some_and(|c| self.drained(c, all));
+        if let Some(j) = n.as_hash_join() {
+            let jt = j.join.jointype;
+            let fills_inner = matches!(jt, JoinType::JOIN_RIGHT | JoinType::JOIN_FULL | JoinType::JOIN_RIGHT_ANTI);
+            let fills_outer = matches!(jt, JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_FULL);
+            // the build comes first, or after one row of the outer, which may hold none
+            let outer_row = !fills_inner && (fills_outer || startup(p.lefttree) < total(p.righttree));
+            return outer_row && one(p.lefttree, false) || fills_outer && one(p.lefttree, all) || !outer_row && one(p.righttree, true);
+        }
+        if let Some(j) = n.as_merge_join() {
+            let fills_outer = matches!(j.join.jointype, JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_FULL);
+            return one(p.lefttree, all && fills_outer);
+        }
+        match n.node_tag() {
+            NodeTag::T_NestLoop | NodeTag::T_SetOp => one(p.lefttree, all),
+            NodeTag::T_Sort | NodeTag::T_Hash => one(p.lefttree, true),
+            NodeTag::T_Agg if n.as_agg().is_some_and(|a| a.aggstrategy != AGG_SORTED) => one(p.lefttree, true),
+            // a LIMIT may ask for no row, and a gate or a run condition may end the read
+            NodeTag::T_Limit | NodeTag::T_BitmapAnd | NodeTag::T_BitmapOr => false,
+            NodeTag::T_Result if n.as_result().is_some_and(|r| r.resconstantqual.is_some()) => false,
+            NodeTag::T_WindowAgg => one(p.lefttree, false),
+            NodeTag::T_Agg
+            | NodeTag::T_Group
+            | NodeTag::T_Unique
+            | NodeTag::T_Result
+            | NodeTag::T_Material
+            | NodeTag::T_IncrementalSort
+            | NodeTag::T_ProjectSet
+            | NodeTag::T_LockRows
+            | NodeTag::T_SubqueryScan
+            | NodeTag::T_CteScan => {
+                let ask = if all { Ask::DrainedWhole } else { Ask::Drained };
+                kids(n).any(|k| self.drained(k, all)) || self.of_cte(n, ask, |r| self.drained(r, all))
+            }
+            NodeTag::T_Append => kids(n).any(|k| all && self.drained(k, true)),
+            NodeTag::T_MergeAppend => kids(n).any(|k| self.drained(k, all)),
+            _ => false,
+        }
+    }
+
     /// `n` reads the recursion before a join input whose rows, or lack of them, may end the read; `stop`: a join above may.
     fn first(&self, n: Node<'p>, stop: bool) -> bool {
         let Some(p) = n.as_plan().filter(|_| self.holds(n)) else { return false };
@@ -160,8 +217,15 @@ impl<'p> Walk<'_, 'p> {
 
 /// ExecHashJoin fetches the outer's first row before it builds.
 fn outer_first(jt: JoinType, p: &Plan<'_>) -> bool {
-    let cost = |c: Option<Node<'_>>, f: fn(&Plan<'_>) -> f64| c.and_then(|c| c.as_plan()).map_or(0.0, f);
-    jt != JoinType::JOIN_RIGHT_SEMI && cost(p.lefttree, |o| o.startup_cost) < cost(p.righttree, |h| h.total_cost)
+    jt != JoinType::JOIN_RIGHT_SEMI && startup(p.lefttree) < total(p.righttree)
+}
+
+fn startup(n: Option<Node<'_>>) -> f64 {
+    n.and_then(|n| n.as_plan()).map_or(0.0, |p| p.startup_cost)
+}
+
+fn total(n: Option<Node<'_>>) -> f64 {
+    n.and_then(|n| n.as_plan()).map_or(0.0, |p| p.total_cost)
 }
 
 /// The seed is one row that gives some column a constant; the term, a scan of the work table alone, gives the column its
@@ -250,6 +314,13 @@ mod tests {
         assert!(!reads_first(&stmt(m, work(), 0, hashed)).unwrap(), "the build comes after one row");
         let sorted = |r| hashed(Node::mk(m, types_nodes::plannodes::Sort { plan: Plan { lefttree: Some(r), ..Plan::default() }, ..Default::default() }).unwrap());
         assert!(reads_first(&stmt(m, work(), 0, sorted)).unwrap(), "a sort reads it whole, under no other join");
+        // the plan it replaces excuses it only where that one has no end either
+        assert!(never_ends(&stmt(m, work(), 0, before)).unwrap(), "every row of an outer is asked for");
+        assert!(!never_ends(&stmt(m, work(), 0, after)).unwrap(), "the table may be empty");
+        assert!(!never_ends(&stmt(m, work(), 0, |r| nest(m, table(m), sorted(r)))).unwrap(), "the same, over a sort");
+        assert!(!never_ends(&stmt(m, work(), 0, hashed)).unwrap(), "an empty build ends the join after one row");
+        let limited = |r| Node::mk(m, types_nodes::plannodes::Limit { plan: Plan { lefttree: Some(before(r)), ..Plan::default() }, ..Default::default() }).unwrap();
+        assert!(!never_ends(&stmt(m, work(), 0, limited)).unwrap(), "a LIMIT may stop the stream");
     }
 
     #[test]
@@ -257,13 +328,14 @@ mod tests {
         let ctx = MemoryContext::new("union first");
         let m = ctx.mcx();
         let work = || Node::mk(m, WorkTableScan::default()).unwrap();
-        assert!(reads_first(&stmt(m, work(), 100, |r| nest(m, r, table(m)))).unwrap());
+        let deep = || stmt(m, work(), 100, |r| nest(m, r, table(m)));
+        assert!(reads_first(&deep()).unwrap() && never_ends(&deep()).unwrap());
         // each question answered no: 2^100 visits when a CTE is walked at every reference
         let w = |s: &PlannedStmt<'_>| {
             let read = scanned(s);
             let w = Walk { stmt: s, id: 9999, seen: read.iter().map(|_| Default::default()).collect() };
             let top = s.planTree.unwrap();
-            assert!(!w.holds(top) && !w.reads_table(top) && !w.whole(top) && !w.first(top, true));
+            assert!(!w.drained(top, true) && !w.holds(top) && !w.reads_table(top) && !w.whole(top) && !w.first(top, true));
         };
         w(&stmt(m, work(), 100, |r| r));
     }

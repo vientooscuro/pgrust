@@ -112,23 +112,23 @@ pub(crate) fn build_instead(
 }
 
 /// A plan of `h`'s statement that reads a recursion without an end before a table that may spare it (union_first.rs) adds
-/// that wait: the plan it stands in for, `refused` or without its handle the planner's own, does not read it first.
+/// that wait, unless the plan it stands in for, `refused` or without its handle the planner's own, has no end itself.
 pub(crate) fn adds_wait(h: CachedPlanSourceHandle, refused: CachedPlanHandle, params: ParamListHandle, queryEnv: QueryEnvHandle) -> PgResult<bool> {
-    let waits = |plan: CachedPlanHandle| match CachedPlanStmtList(plan) {
-        [own] => union_first::reads_first(own),
+    let endless = |plan: CachedPlanHandle| match CachedPlanStmtList(plan) {
+        [own] => union_first::never_ends(own),
         _ => Ok(false),
     };
     if !refused.is_null() {
-        return Ok(!waits(refused)?);
+        return Ok(!endless(refused)?);
     }
     let rung = with_source(h, |src| src.rung.take());
     let own = build_instead(h, refused, params, queryEnv);
     with_source(h, |src| src.rung = rung);
     let Some(own) = own? else { return Ok(true) };
     with_cache(|pc| plan_mut(pc, own).refcount += 1);
-    let first = waits(own);
+    let ends = endless(own).map(|e| !e);
     ReleaseCachedPlan(own);
-    Ok(!first?)
+    ends
 }
 
 /// Whose plan is looked for.
