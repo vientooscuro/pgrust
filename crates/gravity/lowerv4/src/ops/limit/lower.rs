@@ -69,6 +69,8 @@ pub(crate) struct Limit<'g> {
     /// which the runner's count reads, and of what the recheck node adds to its rows skipped (`OFFSET_PASSED`: every row
     /// passes, the runner counts it).
     rechecked: Option<[i32; 2]>,
+    /// The pipeline runs by claims into a breaker: masked, no bound is read (ops/result/gate.rs `masked`).
+    claimed: bool,
     mcx: Mcx<'g>,
 }
 
@@ -168,7 +170,7 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
         Some((union, _)) => crate::lifetime::OpenAt::Union { flag: px.frame_word(WordKey::UnionFlag { union }) },
         None => crate::lifetime::OpenAt::Open,
     };
-    mcx::pg_box_dyn!(mcx, Limit { count, offset, shared, skipped, emitted, tied, ties, scope, node, reopen, bounds: Cell::new(None), above, rechecked, mcx } => dyn StepMech + 'g)
+    mcx::pg_box_dyn!(mcx, Limit { count, offset, shared, skipped, emitted, tied, ties, scope, node, reopen, bounds: Cell::new(None), above, rechecked, claimed: crate::ops::result::gate::claimed(px.gx, k), mcx } => dyn StepMech + 'g)
 }
 
 impl<'g> Limit<'g> {
@@ -236,7 +238,20 @@ impl<'g> Limit<'g> {
     /// The bounds read at the call's prologue (`bounds`).
     fn bounds_at_open(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) {
         let raises = [self.offset, self.count].iter().any(|l| matches!(l, Lim::Word(_)) || matches!(l, Lim::Const(n) if *n < 0));
-        let Some(stop) = raises.then(|| self.above.stop(b, env)).flatten() else {
+        // a masked producer's section end reads none either (`FLAG_MASKED`): PG never reaches this Limit then
+        let stop = match (raises && self.claimed).then(|| crate::ops::result::gate::masked(b, env)) {
+            None => raises.then(|| self.above.stop(b, env)).flatten(),
+            Some(m) => Some({
+                let (l_above, l_at, t) = (b.create_block(&[]), b.create_block(&[Type::Bool]), b.bconst(true));
+                b.cond_br(m, (l_at, &[t]), (l_above, &[]));
+                b.switch_to(l_above);
+                let s = self.above.stop(b, env).unwrap_or_else(|| b.bconst(false));
+                b.br(l_at, &[s]);
+                b.switch_to(l_at);
+                b.block_params(l_at)[0]
+            }),
+        };
+        let Some(stop) = stop else {
             let offset = Self::bound(b, env, self.offset, 0);
             let count = Self::bound(b, env, self.count, 1);
             self.bounds.set(Some((count, offset)));
@@ -325,6 +340,11 @@ impl<'g> StepMech for Limit<'g> {
 
     /// A window past the count (or past the ties) is done at once.
     fn window(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, x: &Exits) {
+        if self.claimed && self.is_late() {
+            let (m, l_on) = (crate::ops::result::gate::masked(b, env), b.create_block(&[]));
+            b.cond_br(m, (x.l_done, &[]), (l_on, &[]));
+            b.switch_to(l_on);
+        }
         let Some((Some(c), _)) = self.bounds.get().or_else(|| self.late(b, env)) else { return };
         let st = self.words(env);
         let em = b.load(Type::I64, st, self.emitted);

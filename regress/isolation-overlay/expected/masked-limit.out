@@ -1,0 +1,26 @@
+Parsed test spec with 1 sessions
+
+starting permutation: off lim prep join reached
+step off: SELECT id FROM mkl_s WHERE id > 99 EXCEPT (SELECT id FROM mkl_s OFFSET -1);
+id
+--
+(0 rows)
+
+step lim: SELECT id FROM mkl_s WHERE id > 99 EXCEPT (SELECT id FROM mkl_s LIMIT -1);
+id
+--
+(0 rows)
+
+step prep: PREPARE q(int) AS SELECT id FROM mkl_s WHERE id > 99 EXCEPT (SELECT id FROM mkl_s ORDER BY g OFFSET $1); EXECUTE q(-1);
+id
+--
+(0 rows)
+
+step join: SELECT count(*) FROM (SELECT * FROM mkl_s WHERE id > 99) a JOIN (SELECT id FROM mkl_s ORDER BY g OFFSET -1) b ON a.id = b.id;
+count
+-----
+    0
+(1 row)
+
+step reached: SELECT id FROM mkl_s WHERE id > 39 EXCEPT (SELECT id FROM mkl_s OFFSET -1);
+ERROR:  OFFSET must not be negative

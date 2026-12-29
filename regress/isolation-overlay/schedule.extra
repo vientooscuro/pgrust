@@ -548,3 +548,4 @@ test: scan-key-subplan
 test: record-array-group
 test: recursion-calendar
 test: rerun-failed-once
+test: masked-limit

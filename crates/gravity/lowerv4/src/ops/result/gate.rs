@@ -51,8 +51,15 @@ pub(crate) struct Gate<'g> {
 }
 
 /// Whether pipeline `k` runs by claims into a breaker (`Gate::claimed`).
-fn claimed(gx: &crate::graph::Gx<'_, '_>, k: usize) -> bool {
+pub(crate) fn claimed(gx: &crate::graph::Gx<'_, '_>, k: usize) -> bool {
     k < gx.pipelines().len() && gx.pipelines()[k].desc.driving_site >= 0 && gx.pipelines()[k].desc.produces().is_some()
+}
+
+/// Whether the call is a masked producer's section end (`FLAG_MASKED`).
+pub(crate) fn masked(b: &mut FunctionBuilder<'_>, env: &Env) -> Value {
+    let (fl, bit) = (b.load_zext(Type::I32, env.ctx, hdr::FLAGS as i32), b.iconst(Type::I64, gravity_abi::ctx::FLAG_MASKED as i64));
+    let m = b.int_bin(IntBinOp::And, fl, bit);
+    b.icmp(IntCond::Ne, m, env.zero)
 }
 
 fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech + 'g> {
@@ -102,9 +109,14 @@ impl<'g> StepMech for Gate<'g> {
     /// The gate's verdict, once per open (a resumed call reads the stored one): each qual evaluated only while every earlier
     /// one was true.
     fn prologue(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, _x: &Exits) {
+        let l_done = b.create_block(&[Type::Bool]);
+        if self.claimed {
+            let (m, l_test, f) = (masked(b, env), b.create_block(&[]), b.bconst(false));
+            b.cond_br(m, (l_done, &[f]), (l_test, &[]));
+            b.switch_to(l_test);
+        }
         let stop = self.above.stop(b, env);
         let none = RowVals { row: crate::cell::Row::new_in(env.mcx), vals: PgVec::new_in(env.mcx), cols: PgVec::new_in(env.mcx), carry: Carry::new(env.zero, env.mcx), next: env.zero, at: env.zero };
-        let l_done = b.create_block(&[Type::Bool]);
         // D2056 / D1914 / D1755: under an outer check that stopped (the feeder's, a node's above in this pipeline), the
         // quals are never evaluated
         if let Some(stop) = stop {
@@ -138,14 +150,6 @@ impl<'g> StepMech for Gate<'g> {
             (w, off, writes)
         });
         let l_q = if fed.is_some_and(|f| f.2) { b.create_block(&[Type::Bool]) } else { l_done };
-        if self.claimed {
-            let (fl, bit) = (b.load_zext(Type::I32, env.ctx, hdr::FLAGS as i32), b.iconst(Type::I64, gravity_abi::ctx::FLAG_MASKED as i64));
-            let m = b.int_bin(IntBinOp::And, fl, bit);
-            // not by `l_q`: a feeder's verdict word stays unset
-            let (masked, l_test, f) = (b.icmp(IntCond::Ne, m, env.zero), b.create_block(&[]), b.bconst(false));
-            b.cond_br(masked, (l_done, &[f]), (l_test, &[]));
-            b.switch_to(l_test);
-        }
         for &q in self.quals.iter() {
             let p = crate::step::expr::pred(b, env, self.node, &none, q);
             let l_more = b.create_block(&[]);
@@ -214,6 +218,8 @@ impl<'g> StepMech for Gate<'g> {
 /// step (read after these pipelines run); the checks below it are still made here.
 struct Feeder<'g> {
     checks: PgVec<'g, Check<'g>>,
+    /// `Gate::claimed` for the feeder's own pipeline: masked, it makes no check at all (a negative bound raises none).
+    claimed: bool,
     stop: Cell<Option<Value>>,
 }
 
@@ -450,12 +456,7 @@ fn limit_feeder<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> Option<PgBox<'g, dyn S
             checks.extend_in(check);
         }
     }
-    for c in checks.iter_mut() {
-        if let Check::Gate(g) = c {
-            g.claimed = claimed(gx, k);
-        }
-    }
-    (!checks.is_empty()).then(|| mcx::pg_box_dyn!(px.mcx(), Feeder { checks, stop: Cell::new(None) } => dyn StepMech + 'g))
+    (!checks.is_empty()).then(|| mcx::pg_box_dyn!(px.mcx(), Feeder { checks, claimed: claimed(gx, k), stop: Cell::new(None) } => dyn StepMech + 'g))
 }
 
 /// The later pipelines whose checks the feeder of graph pipeline `k` makes (`limit_feeder`): inside every data-modifying
@@ -568,6 +569,11 @@ pub(crate) fn feeder_checks_gate(px: &mut Px<'_, '_>, k: usize, q: usize, j: usi
 impl<'g> StepMech for Feeder<'g> {
     fn prologue(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, x: &Exits) {
         let l_stop = b.create_block(&[Type::Bool]);
+        if self.claimed {
+            let (m, l_on, t) = (masked(b, env), b.create_block(&[]), b.bconst(true));
+            b.cond_br(m, (l_stop, &[t]), (l_on, &[]));
+            b.switch_to(l_on);
+        }
         for c in self.checks.iter() {
             // the check's verdict and whether it stops when true (a zero count) or when false (a false or NULL gate)
             let (v, on) = match c {
