@@ -1,6 +1,6 @@
 Parsed test spec with 1 sessions
 
-starting permutation: left qual lim full all union
+starting permutation: left qual lim full all union above grouped
 step left: SELECT o.id, s.* FROM reb_o o LEFT JOIN LATERAL (SELECT i.id k, j.z FROM reb_b i LEFT JOIN reb_c j ON j.b = i.id WHERE i.a = o.id OFFSET 0) s ON true ORDER BY 1, 2, 3;
  id| k|z
 ---+--+-
@@ -84,4 +84,21 @@ step union: SELECT o.id, s.* FROM reb_o o LEFT JOIN LATERAL (SELECT j.z FROM reb
 100|  
 101|  
 (14 rows)
+
+step above: SELECT o.id, s.* FROM reb_o o JOIN LATERAL (SELECT i.id k, j.z FROM reb_b i LEFT JOIN reb_c j ON j.b = i.id WHERE i.a = o.id AND i.y > 6 OFFSET 0) s ON s.k % 2 = 0 ORDER BY 1, 2, 3;
+id| k|z
+--+--+-
+ 1|46|2
+ 2| 2|6
+(2 rows)
+
+step grouped: SELECT o.id, count(*), count(DISTINCT s.z), sum(s.k) FROM reb_o o JOIN LATERAL (SELECT i.id k FROM reb_b i WHERE i.a = o.id OR o.id > 99 ORDER BY 1 LIMIT 3) r ON true LEFT JOIN LATERAL (SELECT i.id k, j.z FROM reb_b i LEFT JOIN reb_c j ON j.b = i.id WHERE i.a = o.id AND i.y > 3 OFFSET 0) s ON true GROUP BY 1 ORDER BY 1;
+ id|count|count|sum
+---+-----+-----+---
+  1|    4|    2| 94
+  2|    2|    1|  4
+  3|    2|    1| 96
+100|    3|    0|   
+101|    3|    0|   
+(5 rows)
 

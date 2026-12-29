@@ -22,5 +22,7 @@ step lim	{ SELECT o.id, s.* FROM reb_o o LEFT JOIN LATERAL (SELECT i.id k, j.z F
 step full	{ SELECT o.id, s.* FROM reb_o o LEFT JOIN LATERAL (SELECT i.id k, j.id j FROM (SELECT * FROM reb_c WHERE id < 3) j FULL JOIN (SELECT * FROM reb_b WHERE a = o.id) i ON j.b = i.id OFFSET 0) s ON true ORDER BY 1, 2, 3; }
 step all	{ SELECT o.id, 2 > ALL (SELECT j.z FROM reb_c j JOIN reb_b i ON j.b = i.id WHERE i.a = o.id) FROM reb_o o ORDER BY 1; }
 step union	{ SELECT o.id, s.* FROM reb_o o LEFT JOIN LATERAL (SELECT j.z FROM reb_c j JOIN reb_b i ON j.b = i.id WHERE i.a = o.id UNION ALL SELECT j.z + 1 FROM reb_c j JOIN reb_b i ON j.b = i.id WHERE i.a = o.id ORDER BY 1) s ON true ORDER BY 1, 2; }
+step above	{ SELECT o.id, s.* FROM reb_o o JOIN LATERAL (SELECT i.id k, j.z FROM reb_b i LEFT JOIN reb_c j ON j.b = i.id WHERE i.a = o.id AND i.y > 6 OFFSET 0) s ON s.k % 2 = 0 ORDER BY 1, 2, 3; }
+step grouped	{ SELECT o.id, count(*), count(DISTINCT s.z), sum(s.k) FROM reb_o o JOIN LATERAL (SELECT i.id k FROM reb_b i WHERE i.a = o.id OR o.id > 99 ORDER BY 1 LIMIT 3) r ON true LEFT JOIN LATERAL (SELECT i.id k, j.z FROM reb_b i LEFT JOIN reb_c j ON j.b = i.id WHERE i.a = o.id AND i.y > 3 OFFSET 0) s ON true GROUP BY 1 ORDER BY 1; }
 
-permutation left qual lim full all union
+permutation left qual lim full all union above grouped
