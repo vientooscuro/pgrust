@@ -1,0 +1,53 @@
+Parsed test spec with 1 sessions
+
+starting permutation: all any in pages
+step all: SELECT a.id, 1 >= ALL (SELECT (SELECT 1 FROM generate_series(1, 2) b(v) WHERE a.g = ANY (SELECT a.g FROM gsa_c) LIMIT 1) FROM gsa_c e) FROM gsa_a a ORDER BY id;
+id|?column?
+--+--------
+ 1|t       
+ 2|        
+ 3|t       
+ 4|t       
+ 5|        
+ 6|t       
+ 7|t       
+ 8|        
+ 9|t       
+(9 rows)
+
+step any: SELECT a.id FROM gsa_a a WHERE a.id > ANY (SELECT (SELECT v FROM generate_series(a.id - 1, 20) b(v) WHERE a.g = ANY (SELECT a.g FROM gsa_c) LIMIT 1) FROM gsa_c e) ORDER BY id;
+id
+--
+ 1
+ 3
+ 4
+ 6
+ 7
+ 9
+(6 rows)
+
+step in: SELECT a.id FROM gsa_a a WHERE a.id IN (SELECT (SELECT v FROM unnest(ARRAY[a.id, 0]) b(v) WHERE a.g = ANY (SELECT a.g FROM gsa_c) LIMIT 1) FROM gsa_c e) ORDER BY id;
+id
+--
+ 1
+ 3
+ 4
+ 6
+ 7
+ 9
+(6 rows)
+
+step pages: SELECT a.id, 1 >= ALL (SELECT (SELECT v FROM generate_series(1, 5) b(v) WHERE a.g = ANY (SELECT a.g FROM gsa_c) OFFSET 1 LIMIT 1) FROM gsa_c e) FROM gsa_a a ORDER BY id;
+id|?column?
+--+--------
+ 1|f       
+ 2|        
+ 3|f       
+ 4|f       
+ 5|        
+ 6|f       
+ 7|f       
+ 8|        
+ 9|f       
+(9 rows)
+

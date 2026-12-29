@@ -558,3 +558,4 @@ test: raising-sorted-groups
 test: grouping-sets-over-right-join
 test: rerun-lazy-feeder
 test: union-arms-lazy-build
+test: gate-subplan-again
