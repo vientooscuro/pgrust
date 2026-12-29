@@ -1872,7 +1872,7 @@ fn shared_store_keeps_its_budget_and_two_bindings_per_statement() {
     store.trim_to(one * 2);
     assert_eq!(store.len(), 2, "the memory watchdog's trim");
     assert_eq!(store.candidates(&probe, "SELECT shared evict 6", &[INT4OID]).len(), 1, "the most recent stay");
-    assert_eq!([0, 2 << 30, 64 << 30].map(crate::shared::default_budget), [512 << 20, 256 << 20, 512 << 20]);
+    assert_eq!([0, 512 << 20, 2 << 30, 64 << 30].map(crate::shared::default_budget), [512 << 20, 32 << 20, 224 << 20, 512 << 20]);
 
     let tiny = TestStore::new(one * 2);
     let h = shared_source("SELECT shared evict 7");

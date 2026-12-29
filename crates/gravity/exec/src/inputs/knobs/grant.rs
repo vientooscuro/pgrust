@@ -194,6 +194,10 @@ pub(crate) fn arm_grant_pool() {
 /// budget's readers, on any thread, never read a GUC store).
 static SHARED_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+pub(crate) fn shared_buffers_bytes() -> u64 {
+    SHARED_BYTES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Memory step 5: the budget's consumers exec owns (shared_buffers: its live size, never below the configured bytes, which
 /// are its floor and cap (D4064); the grant pool; the program cache; the backends' kept holds). Registration stores fn
 /// pointers only (nothing is read under off); the first registration wins.

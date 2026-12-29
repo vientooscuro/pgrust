@@ -30,8 +30,9 @@ use mcx::SendRoot;
 use super::*;
 
 const DEFAULT_BUDGET: usize = 512 << 20;
-// The default's share of the memory limit (the program tiers' own share, gravity_program cost runtime.rs).
+// The default's share of the memory limit past a server's own (as the program tiers', gravity_program cost runtime.rs).
 const LIMIT_DIV: usize = 8;
+const SERVER_BASE: usize = 256 << 20;
 const SHARDS: usize = 16;
 // Changing arguments of one statement must not flood the store.
 const GROUP_MAX: usize = 2;
@@ -294,7 +295,7 @@ pub(super) fn log_at_exit() {
 }
 
 pub(super) fn default_budget(limit: usize) -> usize {
-    if limit == 0 { DEFAULT_BUDGET } else { DEFAULT_BUDGET.min(limit / LIMIT_DIV) }
+    if limit == 0 { DEFAULT_BUDGET } else { (limit.saturating_sub(SERVER_BASE) / LIMIT_DIV).clamp(8 << 20, DEFAULT_BUDGET) }
 }
 
 fn configured_budget() -> usize {

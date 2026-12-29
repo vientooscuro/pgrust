@@ -2514,7 +2514,7 @@ const _TPL_PARTS: () = {
 /// recently used entry is evicted and a later admission compiles again. Capacity bounds, not thresholds.
 pub const SHARED_ENTRIES: usize = 4096;
 pub(crate) fn tier_bytes() -> usize {
-    gravity_program::cost::runtime::program_tier_bytes(gravity_driver::machine::profile().ram_bytes) as usize
+    gravity_program::cost::runtime::program_tier_bytes(gravity_driver::machine::profile().ram_bytes, crate::inputs::knobs::grant::shared_buffers_bytes()) as usize
 }
 static SHARED: pgsync::OnceLock<gravity_program::cache::SharedCache<SharedProgram>> = pgsync::OnceLock::new();
 

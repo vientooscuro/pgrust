@@ -228,19 +228,27 @@ pub const PREWARM_IMAGE_CHUNK: usize = 1 << 20;
 /// evicted module lives on in every caller that holds it).
 pub const CODE_CACHE_RAM_DIV: u64 = 512;
 
-/// The share of the memory limit each process-wide program tier files programs in (exec admit's `SHARED`, `front_tier`):
-/// `program_tier_bytes`. CHOSEN: 256 MiB, the bound both had, at 2 GiB; 1500 statements of 300 KB fit at 4 GiB. The two
-/// tiers hold mostly the same programs, so both together stay between one share and two.
+/// The share each process-wide program tier files programs in (exec admit's `SHARED`, `front_tier`), of the memory limit
+/// less what a server holds before its first statement (`shared` buffers, `SERVER_BASE`): `program_tier_bytes`. CHOSEN:
+/// about the 256 MiB both had at 2 GiB; 1500 statements of 300 KB fit at 4 GiB. The two tiers hold mostly the same
+/// programs, so both together stay between one share and two. A share of the whole limit left a 512 MiB server, half of it
+/// taken from the start, no room to run a statement in.
 pub const PROGRAM_TIER_RAM_DIV: u64 = 8;
+pub const SERVER_BASE: u64 = 128 << 20;
+/// The least a tier has, for a server whose limit is all spoken for: some hundred small programs.
+pub const PROGRAM_TIER_MIN: u64 = 8 << 20;
 
-pub const fn program_tier_bytes(ram: u64) -> u64 {
-    ram / PROGRAM_TIER_RAM_DIV
+pub const fn program_tier_bytes(ram: u64, shared: u64) -> u64 {
+    let b = ram.saturating_sub(shared).saturating_sub(SERVER_BASE) / PROGRAM_TIER_RAM_DIV;
+    if b > PROGRAM_TIER_MIN { b } else { PROGRAM_TIER_MIN }
 }
 
 /// The code cache's budget on a machine of `ram` bytes: its `CODE_CACHE_RAM_DIV` share, never under the reference box's
-/// (`reference_ram`): a smaller machine keeps the reference's budget, so no machine compiles again what the reference keeps.
+/// (`reference_ram`): a smaller machine keeps the reference's budget, so no machine compiles again what the reference keeps,
+/// but for one under 1 GiB, where that budget is more than a sixteenth of all it has.
 pub const fn code_cache_bytes(ram: u64, reference_ram: u64) -> u64 {
-    (if ram > reference_ram { ram } else { reference_ram }) / CODE_CACHE_RAM_DIV
+    let b = (if ram > reference_ram { ram } else { reference_ram }) / CODE_CACHE_RAM_DIV;
+    if b < ram / 16 { b } else { ram / 16 }
 }
 
 /// D3203: the spilled bytes from which a statement's end deletes its spill files across the pool's idle workers
@@ -275,6 +283,18 @@ mod tests {
         assert_eq!(code_cache_bytes(REF, REF), 64 << 20, "the reference box keeps the 64 MiB it had");
         assert_eq!(code_cache_bytes(128 << 30, REF), 256 << 20);
         assert_eq!(code_cache_bytes(4 << 30, REF), 64 << 20, "a smaller machine keeps the reference's budget");
+        assert_eq!((code_cache_bytes(1 << 30, REF), code_cache_bytes(512 << 20, REF)), (64 << 20, 32 << 20));
+    }
+
+    /// Both tiers, the code cache and what a server holds from the start leave a 512 MiB server 160 MiB.
+    #[test]
+    fn the_program_tiers_leave_a_small_server_room() {
+        use super::{program_tier_bytes, SERVER_BASE};
+        const MIB: u64 = 1 << 20;
+        let tier = |mib: u64| program_tier_bytes(mib * MIB, 128 * MIB) / MIB;
+        assert_eq!([256, 512, 2560, 4096].map(tier), [8, 32, 288, 480]);
+        let held = 128 * MIB + SERVER_BASE + 2 * program_tier_bytes(512 * MIB, 128 * MIB) + code_cache_bytes(512 * MIB, 32 << 30);
+        assert_eq!(held / MIB, 352);
     }
 
     #[test]
