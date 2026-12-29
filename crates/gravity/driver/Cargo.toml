@@ -50,6 +50,10 @@ name = "gravity_driver_suite"
 path = "tests/gravity_driver_suite.rs"
 
 [[test]]
+name = "kept_run_pins"
+path = "tests/kept_run_pins.rs"
+
+[[test]]
 name = "arena_reserve"
 path = "tests/arena_reserve.rs"
 

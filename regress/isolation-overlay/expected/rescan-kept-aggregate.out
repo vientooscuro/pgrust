@@ -1,0 +1,42 @@
+Parsed test spec with 1 sessions
+
+starting permutation: rollup sets text
+step rollup: SELECT o.v, count(*), sum(s.z), sum(s.n) FROM generate_series(1, 8) o(v) CROSS JOIN LATERAL (SELECT u.a AS z, sum(u.b) + o.v AS n FROM (SELECT q2 AS a, count(*) AS b FROM rka_t GROUP BY 1) u, (SELECT q2 AS a, count(*) AS b FROM rka_t GROUP BY 1) w WHERE w.a = 3 GROUP BY ROLLUP (1)) s GROUP BY 1 ORDER BY 1;
+v|count|sum| sum
+-+-----+---+----
+1|   41|780|4041
+2|   41|780|4082
+3|   41|780|4123
+4|   41|780|4164
+5|   41|780|4205
+6|   41|780|4246
+7|   41|780|4287
+8|   41|780|4328
+(8 rows)
+
+step sets: SELECT o.v, count(*), sum(s.z), sum(s.n) FROM generate_series(1, 8) o(v) CROSS JOIN LATERAL (SELECT u.a AS z, sum(u.b) + o.v AS n FROM (SELECT q2 AS a, count(*) AS b FROM rka_t GROUP BY 1) u, (SELECT q2 AS a, count(*) AS b FROM rka_t GROUP BY 1) w WHERE w.a = 3 GROUP BY GROUPING SETS ((u.a), (u.b))) s GROUP BY 1 ORDER BY 1;
+v|count|sum| sum
+-+-----+---+----
+1|   41|780|4041
+2|   41|780|4082
+3|   41|780|4123
+4|   41|780|4164
+5|   41|780|4205
+6|   41|780|4246
+7|   41|780|4287
+8|   41|780|4328
+(8 rows)
+
+step text: SELECT o.v, count(*), min(s.z), max(s.z), sum(s.n) FROM generate_series(1, 8) o(v) CROSS JOIN LATERAL (SELECT u.a AS z, count(*) + o.v AS n FROM (SELECT 'k' || q2 AS a, count(*) AS b FROM rka_t GROUP BY 1) u, (SELECT q2 AS a, count(*) AS b FROM rka_t GROUP BY 1) w WHERE w.a = 3 GROUP BY ROLLUP (1)) s GROUP BY 1 ORDER BY 1;
+v|count|min|max|sum
+-+-----+---+---+---
+1|   41|k0 |k9 |121
+2|   41|k0 |k9 |162
+3|   41|k0 |k9 |203
+4|   41|k0 |k9 |244
+5|   41|k0 |k9 |285
+6|   41|k0 |k9 |326
+7|   41|k0 |k9 |367
+8|   41|k0 |k9 |408
+(8 rows)
+

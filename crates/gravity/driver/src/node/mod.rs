@@ -411,6 +411,10 @@ pub struct Node {
     /// rescanned set files and unfiles its pins once per rescan, without a list allocated and freed each time.
     pins_spare: Vec<usize>,
     rerun_keep: Option<(u16, usize)>,
+    /// `(pipeline, chunk base)`: the pins of a pipeline run inside a rerun set's run whose product outlives that run
+    /// (`outlives_run`): never the set's, whose next run would unpin them under their readers. A pinned chunk has one owner:
+    /// a base here is in no set's `rerun_pins` and no pull's pins, and leaves with its chunk (`unpin`).
+    kept_pins: Vec<(u16, usize)>,
     /// D1339 row C (DEV; review r2 F1): the running call's first pinned chunk (`hold` sets it to the held call's cursor, the
     /// nested run's pinned prefix; `reattach` puts the held call's back): a set's filed pins at or above it move at its next
     /// run, those under it trade places at its `reattach` (D2641).
@@ -509,7 +513,7 @@ impl Node {
         let sched = crate::lives::Schedule::of_in(&program, a);
         let exec_mark = a.mark();
         let rels = inner.rels_read();
-        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, ended, producers, later_claim: false, masked: false, rechecks: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
+        let mut node = Node { builder: derive.identity(), cells: derive.cells(), inner, widest_arena: 0, exec_regions: regions, program, owner, state: NodeState::Built, image_bytes, exec_mark, arena, workers: Vec::new(), rels, depot_key: None, depot_seen: 0, slots, slot_life, opened, ended, producers, later_claim: false, masked: false, rechecks: false, sorts_revoked: (0, 0), rerun_pins: Vec::new(), pins_spare: Vec::new(), rerun_keep: None, kept_pins: Vec::new(), pin_floor: 0, pulls: Vec::new(), held_sites: Vec::new(), swept: core::cell::Cell::new(false), locks: 0, nested: 0, lane_depth: 0, handed: Vec::new(), late_rows: Vec::new(), counters: Counters::default(), spill, sched }; // alloc: Node
         node.inner.spill = &mut *node.spill as *mut SpillTable;
         node.inner.spill_index = 0;
         node
@@ -933,6 +937,7 @@ impl Node {
         for &p in bases {
             match n.chunks[..n.pinned].iter().position(|c| c.as_ptr() as usize == p) {
                 Some(j) if j >= self.pin_floor => {
+                    self.kept_pins.retain(|&(_, k)| k != p);
                     let c = n.chunks.remove(j);
                     (n.pinned, n.chunk_next) = (n.pinned - 1, n.chunk_next - 1);
                     let at = n.chunk_next;
@@ -943,6 +948,34 @@ impl Node {
             }
         }
         stale
+    }
+
+    /// Whether pipeline `p`, run inside a rerun set's run, leaves a product the set's next run still reads: it is no member
+    /// (a lazy build's kept feed, an InitPlan or hashed SubPlan set read first there), a kept one, or another runner's.
+    fn outlives_run(&self, p: u16) -> bool {
+        use gravity_program::lifetime::{RunLife, Runner};
+        self.program.v4.as_deref().and_then(|d| d.lifetimes.member(p)).is_none_or(|m| m.life == RunLife::FirstRun || !matches!(m.runner, Runner::Set(_)))
+    }
+
+    pub(crate) fn pins(&self) -> usize {
+        self.inner.pinned
+    }
+
+    /// Pipeline `p` ran inside a rerun set's run and pinned chunks `[from, pinned)`: when its product outlives the run they
+    /// are filed as its own. The pins of `p`'s run before (a re-armed cell, a refilled table) trade places with them, as
+    /// `file_pins` trades a set's under the floor, and are left to the running set, whose next run unpins them.
+    pub(crate) fn keep_run_pins(&mut self, p: usize, from: usize) {
+        let p = p as u16;
+        if self.rerun_keep.is_none() || self.inner.pinned <= from || !self.outlives_run(p) {
+            return;
+        }
+        let mut old = Vec::new(); // alloc: Exec
+        self.kept_pins.retain(|&(k, b)| k != p || { old.push(b); false }); // alloc: Exec
+        let new: Vec<usize> = self.inner.chunks[from..self.inner.pinned].iter().map(|c| c.as_ptr() as usize).collect(); // alloc: Exec
+        let mut new = pull::unheld(new, &self.rerun_pins, &self.kept_pins);
+        new.retain(|&b| !self.pull_pinned(b) && !self.inner.stmt_pins.contains(&b));
+        pull::trade_kept(&mut self.inner.chunks[..], |c| c.as_ptr() as usize, from, &new, &mut old);
+        self.kept_pins.extend(new.into_iter().chain(old).map(|b| (p, b))); // alloc: Exec
     }
 
     pub(crate) fn rerun_keep_end(&mut self, prev: Option<(u16, usize)>) {
@@ -957,7 +990,7 @@ impl Node {
     pub(crate) fn file_pins(&mut self, set: u16, from: usize, kept: usize) {
         let mut bases = self.unfile(from, kept);
         // a statement pin (a keyed emit's kept array, `PIN_STATEMENT`) is no set's: its cache word outlives the set's runs
-        bases.retain(|b| !self.inner.stmt_pins.contains(b));
+        bases.retain(|b| !self.inner.stmt_pins.contains(b) && !self.kept_pins.iter().any(|(_, k)| k == b));
         if let Some(i) = self.rerun_pins.iter().position(|(s, _)| *s == set) {
             let stale = self.rerun_pins.swap_remove(i).1;
             let n = &mut self.inner;
@@ -1588,6 +1621,7 @@ impl Node {
         self.inner.stmt_pins.clear();
         self.inner.slot_pins.clear();
         self.rerun_pins.clear();
+        self.kept_pins.clear();
         self.pin_floor = 0;
         crate::entry::end_lap(t, 1);
         self.workers.iter_mut().for_each(WorkerSlot::settle_regions);
@@ -1818,7 +1852,7 @@ impl Node {
                 continue;
             }
             self.inner.slot_pins.swap_remove(i);
-            if !free || self.inner.stmt_pins.contains(&base) || self.rerun_pins.iter().any(|(_, l)| l.contains(&base)) || self.pull_pinned(base) {
+            if !free || self.inner.stmt_pins.contains(&base) || self.rerun_pins.iter().any(|(_, l)| l.contains(&base)) || self.kept_pins.iter().any(|&(_, k)| k == base) || self.pull_pinned(base) {
                 SLOT_PINS_KEPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 continue;
             }
@@ -2137,6 +2171,7 @@ impl Node {
         self.inner.stmt_pins.clear();
         self.inner.slot_pins.clear();
         self.rerun_pins.clear();
+        self.kept_pins.clear();
         self.pin_floor = 0;
         self.inner.out.count = 0;
         self.inner.out.region_len = 0;

@@ -1,0 +1,158 @@
+//! A producer that runs once inside a rerun set's run (a lazy build waited for by a pulled pipeline the set's member
+//! reads) keeps its pinned chunks for the statement: neither the set's next run nor the pull's re-arm unpins them, and
+//! each of those unpins its own. Pipelines: 0 the lazy build of 1 (pins one chunk, once), 1 the pulled pipeline (pins one
+//! at each pull after a re-arm), 2 the set's member (reads 1's store: it is open, stopped, across the pull), 3 the owner.
+use gravity_driver_rig as common;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+use common::*;
+use gravity_abi::breaker::{Breaker, BreakerKind};
+use gravity_abi::ctx::{resume, FLAG_PENDING_SHIFT, RESUME_NONE};
+use gravity_abi::status::{build_wait, suspend, DONE};
+use gravity_abi::Ctx;
+use gravity_driver::{Binding, Call, Entry, Exec, Grant, Pulled, Step};
+use gravity_program::{Arena, Code, End, Generation, Handle, Layout, OutCol, Pipeline, PlanKey, Program, Reason, SiteDesc, WritePlan};
+
+const KEY: PlanKey = PlanKey { handle: Handle(61), generation: Generation(1) };
+const THR: [u64; 1] = [7];
+const PIN_BYTES: usize = 40 << 10;
+const GROW_BYTES: u64 = 64 << 10;
+const RUNS: u64 = 30;
+const BUILD_STAMP: u8 = 0xB5;
+
+static RUN: AtomicU64 = AtomicU64::new(0);
+static BUILDS: AtomicU64 = AtomicU64::new(0);
+/// The live pins: chunk and stamp; the build's first.
+static PINS: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
+static EVER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Whether the member stopped in this run.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+static BAD: AtomicU64 = AtomicU64::new(0);
+
+fn stamp(run: u64) -> u8 {
+    (run % 100) as u8 + 3
+}
+
+unsafe fn pin_stamped(ctx: *mut Ctx, s: u8) {
+    let p = ((*(*ctx).program).pin.expect("the pin host"))(ctx, PIN_BYTES as u64);
+    assert!(!p.is_null(), "a pin under the grant");
+    core::ptr::write_bytes(p, s, PIN_BYTES);
+    PINS.lock().unwrap().push((p as usize, s));
+    let mut e = EVER.lock().unwrap();
+    if !e.contains(&(p as usize)) {
+        e.push(p as usize);
+    }
+}
+
+unsafe fn overwrite_free(ctx: *mut Ctx) {
+    let grow = (*(*ctx).program).arena_grow.expect("the grow host");
+    for _ in 0..3 {
+        let n = grow(ctx, GROW_BYTES);
+        assert!(n > 0, "an arena grow under the grant");
+        core::ptr::write_bytes((*ctx).arena_cur, 0xEE, n as usize);
+    }
+    for &(p, s) in PINS.lock().unwrap().iter() {
+        if core::slice::from_raw_parts(p as *const u8, PIN_BYTES).iter().any(|&b| b != s) {
+            BAD.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn k_build(ctx: *mut Ctx) -> i64 {
+    BUILDS.fetch_add(1, Relaxed);
+    let r = k_range_count(ctx);
+    pin_stamped(ctx, BUILD_STAMP);
+    r
+}
+
+unsafe extern "C-unwind" fn k_pulled(ctx: *mut Ctx) -> i64 {
+    if (*ctx).flags & 1 << FLAG_PENDING_SHIFT != 0 {
+        return build_wait(0);
+    }
+    pin_stamped(ctx, stamp(RUN.load(Relaxed)));
+    DONE
+}
+
+/// Stops before the pull, then reads every live pin over its own grows.
+unsafe extern "C-unwind" fn k_member(ctx: *mut Ctx) -> i64 {
+    if !STOPPED.swap(true, Relaxed) {
+        (*ctx).resume = resume::word(resume::EMIT, 0);
+        return suspend(false);
+    }
+    overwrite_free(ctx);
+    STOPPED.store(false, Relaxed);
+    (*ctx).resume = RESUME_NONE;
+    DONE
+}
+
+unsafe extern "C-unwind" fn k_owner(ctx: *mut Ctx) -> i64 {
+    overwrite_free(ctx);
+    if RUN.load(Relaxed) < RUNS {
+        (*ctx).resume = resume::word(resume::EMIT, 0);
+        return suspend(false);
+    }
+    (*ctx).resume = RESUME_NONE;
+    DONE
+}
+
+fn program() -> Program {
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2])];
+    let end = |slot| End::Breaker(Breaker::sized(BreakerKind::PlainAgg, COUNT_SUM_BYTES).in_slot(slot));
+    let mut build = Pipeline::serial(0, end(0), Reason::Host);
+    (build.lazy_for, build.live_through) = (1, 3);
+    let pulled = Pipeline::serial(-1, end(1), Reason::NoDrivingSite).consuming(&[0]);
+    let member = Pipeline::serial(-1, end(2), Reason::NoDrivingSite).consuming(&[1]);
+    let owner = Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[2]);
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    let pipes = [(build, Code::hand(k_build)), (pulled, Code::hand(k_pulled)), (member, Code::hand(k_member)), (owner, Code::hand(k_owner))];
+    rerun_set(Program::with_pipelines(Layout { nsites: 1, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 }, &sites, &cols, WritePlan::SELECT, pipes), &[2])
+}
+
+fn run_whole(e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, p: usize) -> gravity_driver::Result<()> {
+    match e.run_pipeline(x, b, Call::batch(4))? {
+        Step::Done => Ok(()),
+        s => panic!("pipeline {p} stopped with {s:?}"),
+    }
+}
+
+/// The member's run: stopped once, the pull made while it is held, re-armed (by a set nested in the member, before this
+/// set's reattach files the run's pins) and made again, then the member run to its end.
+fn run_member(e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, _p: usize) -> gravity_driver::Result<()> {
+    assert!(matches!(e.run_pipeline(x, b, Call::batch(4))?, Step::Suspended { .. }));
+    assert_eq!(e.pull_nested(x, b, &[0, 1], &mut run_whole)?, Pulled::Done);
+    PINS.lock().unwrap().truncate(1); // the build's; the pull's are dead at its re-arm
+    e.rearm_pulled(x, &[1])?;
+    assert_eq!(e.pull_nested(x, b, &[0, 1], &mut run_whole)?, Pulled::Done);
+    assert_eq!(e.run_pipeline(x, b, Call::resume(4))?, Step::Done);
+    Ok(())
+}
+
+#[test]
+fn a_build_waited_for_in_a_pull_inside_a_sets_run_keeps_its_pins_past_the_next_run_and_re_arm() {
+    let program = Arc::new(program());
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(64 << 20))).unwrap();
+    assert!(entry.skip_lazy(&mut exec).unwrap());
+    entry.skip_pulled(&mut exec, &[2]).unwrap();
+    entry.skip_rerun(&mut exec, 3).unwrap();
+    assert!(matches!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Suspended { .. }));
+    for run in 1..=RUNS {
+        RUN.store(run, Relaxed);
+        PINS.lock().unwrap().truncate(1); // the build's; the pull's are dead at its re-arm
+        entry.rearm_pulled(&mut exec, &[1]).unwrap();
+        entry.rerun_nested(&mut exec, &mut b, &[2], &mut run_member).unwrap();
+        assert_eq!((BUILDS.load(Relaxed), PINS.lock().unwrap().len()), (1, 2), "run {run}: the build ran once, the pulled pipeline again");
+        entry.run_pipeline(&mut exec, &mut b, Call::resume(4)).unwrap();
+        assert_eq!(BAD.load(Relaxed), 0, "run {run}: a live pin was handed out again");
+    }
+    let ever = EVER.lock().unwrap().len();
+    assert!(ever <= 5, "one run's pins held beside the build's: {ever} chunks pinned over {RUNS} runs");
+    entry.end(exec, true);
+}

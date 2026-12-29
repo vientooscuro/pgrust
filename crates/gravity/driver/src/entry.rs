@@ -1045,10 +1045,12 @@ impl Entry {
                 continue;
             }
             exec.next_pipeline = p;
+            let pins = exec.node.pins();
             r = run(self, exec, binding, p).and_then(|()| if gravity_abi::ctx::abort_set(binding.abort_flag) { Err(Error::Cancelled) } else { Ok(()) });
             if r.is_err() {
                 break;
             }
+            exec.node.keep_run_pins(p, pins);
             if exec.next_pipeline > p + 1 {
                 passed = exec.next_pipeline;
             }

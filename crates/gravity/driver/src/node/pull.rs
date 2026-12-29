@@ -98,8 +98,24 @@ pub(crate) fn trade_stale<T>(chunks: &mut Vec<T>, base: impl Fn(&T) -> usize, st
 /// filed (`sets`: `Node::rerun_pins`); only these become the pull's. A set's filed pin (a recursive term's owner region,
 /// filed by the set's run inside the pull) stays the set's, so the set's next run unpins it or trades it from under its
 /// floor (`trade_stale`, D2641); taken as the pull's, it stayed pinned to the statement's end: one chunk per generation.
-pub(crate) fn unheld(bases: Vec<usize>, sets: &[(u16, Vec<usize>)]) -> Vec<usize> {
-    bases.into_iter().filter(|b| !sets.iter().any(|(_, l)| l.contains(b))).collect() // alloc: Exec
+/// Nor those a pipeline run inside the pull keeps past it (`kept`: `Node::kept_pins`): the pull's re-arm would unpin them.
+pub(crate) fn unheld(bases: Vec<usize>, sets: &[(u16, Vec<usize>)], kept: &[(u16, usize)]) -> Vec<usize> {
+    bases.into_iter().filter(|b| !sets.iter().any(|(_, l)| l.contains(b)) && !kept.iter().any(|(_, k)| k == b)).collect() // alloc: Exec
+}
+
+/// A pipeline's pins `new` of this run (at or past `from`) take the places of its pins `old` of the run before, which lie
+/// under `from` where a held call counts the chunks: no count changes, and the dead ones lie past `from`, the running
+/// call's to file. `old` is left with those no new pin traded for; one that is no chunk under `from` is dropped.
+pub(crate) fn trade_kept<T>(chunks: &mut [T], base: impl Fn(&T) -> usize, from: usize, new: &[usize], old: &mut Vec<usize>) {
+    let at = |chunks: &[T], b: usize| chunks.iter().position(|c| base(c) == b);
+    old.retain(|&b| at(&chunks[..from], b).is_some());
+    for &n in new {
+        let Some(&o) = old.last() else { return };
+        if let (Some(i), Some(j)) = (at(chunks, o), at(chunks, n)) {
+            chunks.swap(i, j);
+            old.pop();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +142,21 @@ pub(crate) mod d2641_trade_stale {
         assert_eq!((next, pinned), (6, 4));
         assert_eq!(c, [1, 7, 3, 4, 5, 6, 2, 8]);
         assert!(c[..pinned].contains(&7) && !c[..next].contains(&2));
+    }
+
+    #[test]
+    fn a_kept_pipelines_new_pins_take_its_old_places_and_another_base_is_never_traded() {
+        // 1 the reader's pin, 2 3 the pipeline's pins of its run before, 4 the held window; 5 6 the run's new pins
+        let mut c = [1, 2, 3, 4, 5, 6];
+        let mut old = vec![2, 3]; // alloc: Cold
+        super::trade_kept(&mut c, id, 4, &[5, 6], &mut old);
+        assert!(old.is_empty());
+        assert_eq!((c[0], c[3]), (1, 4), "no other chunk moves");
+        assert!(c[1..3].contains(&5) && c[1..3].contains(&6) && c[4..].contains(&2) && c[4..].contains(&3), "{c:?}");
+        // a base that left the prefix, handed out again past it (7), is dropped, never traded; the one left stays the pipeline's
+        let (mut c, mut old) = ([1, 2, 3, 7, 8], vec![2, 3, 7]); // alloc: Cold
+        super::trade_kept(&mut c, id, 3, &[8], &mut old);
+        assert_eq!((c, old), ([1, 2, 8, 7, 3], vec![2]));
     }
 
     #[test]
@@ -197,9 +228,10 @@ pub(crate) mod d2751_pull_keeps_set_pins {
     #[test]
     fn a_pull_takes_only_the_chunks_no_set_holds() {
         let sets = [(1u16, vec![7, 9]), (2, vec![])]; // alloc: Cold
-        assert_eq!(unheld(vec![5, 7, 8, 9], &sets), [5, 8]); // alloc: Cold
-        assert_eq!(unheld(vec![7], &sets), Vec::<usize>::new()); // alloc: Cold
-        assert_eq!(unheld(vec![3], &[]), [3]); // alloc: Cold
+        assert_eq!(unheld(vec![5, 7, 8, 9], &sets, &[]), [5, 8]); // alloc: Cold
+        assert_eq!(unheld(vec![5, 7, 8, 9], &sets, &[(0, 8)]), [5]); // alloc: Cold
+        assert_eq!(unheld(vec![7], &sets, &[]), Vec::<usize>::new()); // alloc: Cold
+        assert_eq!(unheld(vec![3], &[], &[]), [3]); // alloc: Cold
     }
 
     /// d2641_trade_stale's generations with the pull's filing (`reattach_pull`, setop_rec-0043) after each parked reattach:
@@ -235,7 +267,7 @@ pub(crate) mod d2751_pull_keeps_set_pins {
             // the pull's filing: what it kept past the reader
             let kept = pinned.saturating_sub(held_pull.1);
             let bases: Vec<usize> = c[held_pull.1..held_pull.1 + kept].to_vec();
-            let took = if steal { bases } else { unheld(bases, &[(1, filed.clone())]) };
+            let took = if steal { bases } else { unheld(bases, &[(1, filed.clone())], &[]) };
             filed.retain(|p| !took.contains(p));
             pull_pins.extend(took);
         }
@@ -362,6 +394,7 @@ impl Node {
         p.ran.retain(|m| !members.contains(m));
         (p.win, p.resumed_in) = (None, None);
         let pins = core::mem::take(&mut p.pins);
+        debug_assert!(!pins.iter().any(|b| self.kept_pins.iter().any(|(_, k)| k == b)), "a re-armed pull unpins a chunk kept past it");
         self.unpin(&pins);
     }
 
@@ -383,7 +416,7 @@ impl Node {
         if kept > 0 && !filed {
             // D2751: a chunk a rerun set's run inside the pull filed stays the set's (`unheld`)
             let bases: Vec<usize> = self.inner.chunks[from..from + kept].iter().map(|c| c.as_ptr() as usize).collect(); // alloc: Exec
-            let bases = unheld(bases, &self.rerun_pins);
+            let bases = unheld(bases, &self.rerun_pins, &self.kept_pins);
             let end = win.1 as usize;
             grown_in = self.inner.chunks[from..from + kept].iter().any(|c| c.as_ptr() as usize + c.len() == end && bases.contains(&(c.as_ptr() as usize)));
             self.unfile_pulls(&bases);
