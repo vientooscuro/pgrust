@@ -252,7 +252,8 @@ fn vouched<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer<'_, 'p>, return
         return list.iter().nth(v.varattno as usize - 1).is_some_and(|t| stored_column(px, at.0, entry(t)) && copied());
     }
     if v.varno == OUTER_VAR && v.varattno > 0 {
-        let ops = &px.gx.pipelines()[at.0].ops;
+        // an expression of no pipeline (a hashed group's key: `at` past them all) reads no step's projection
+        let Some(ops) = px.gx.pipelines().get(at.0).map(|p| &p.ops) else { return false };
         for j in (0..at.1.min(ops.len())).rev() {
             match &ops[j] {
                 Op::Filter(_) | Op::Gate(_) | Op::SubPlan(_) => {}
@@ -271,7 +272,7 @@ fn vouched<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer<'_, 'p>, return
     // the whole row is formed here only in the scan's own lists (a filter, gate, SubPlan step or projection with only such
     // steps before it); past them (an aggregate's argument at the pipeline's end, which PostgreSQL evaluates over the
     // Agg's copy of the row) the decomposer reads it through the child's projection
-    let p = &px.gx.pipelines()[at.0];
+    let Some(p) = px.gx.pipelines().get(at.0) else { return false };
     let scan_op = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_));
     let own = p.ops.get(at.1).is_some_and(scan_op) && p.ops[..at.1].iter().all(scan_op);
     let dropped = dropped_in(px.gx.catalog, v.vartype) || matches!(p.source, gravity_decompose::Source::Named { relid, .. } if relid_dropped(px, relid));
