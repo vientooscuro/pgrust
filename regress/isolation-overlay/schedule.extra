@@ -533,3 +533,4 @@ test: srf-subplan-qual
 test: cte-dropped-reader
 test: merge-fill-inner
 test: cte-union-self-join
+test: planner-missing-rel

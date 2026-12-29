@@ -596,16 +596,21 @@ pub fn relids_subset_compare(a: &Relids<'_>, b: &Relids<'_>) -> SubsetCmp {
 
 // find_base_rel (relnode.c).
 pub fn find_base_rel(root: &PlannerInfo<'_>, relid: i32) -> RelId {
-    // C elog text plus the site/level: the message never reaches conforming
-    // output, and the two find_base_rel homes are otherwise identical.
-    assert!(
-        relid > 0 && relid < root.simple_rel_array_size,
-        "no relation entry for relid {relid} (find_base_rel, level {})",
-        root.query_level
-    );
-    root.simple_rel_array[relid as usize].unwrap_or_else(|| {
-        panic!("no relation entry for relid {relid} (find_base_rel, level {})", root.query_level)
-    })
+    if relid <= 0 || relid >= root.simple_rel_array_size {
+        no_relation_entry(relid);
+    }
+    root.simple_rel_array[relid as usize].unwrap_or_else(|| no_relation_entry(relid))
+}
+
+// find_base_rel's elog(ERROR): a query C fails on too (an aggregate dropped from a subquery's
+// target list whose argument holds a sublink) is its statement's error, not the server's end.
+#[cold]
+#[inline(never)]
+fn no_relation_entry(relid: i32) -> ! {
+    extern crate std;
+    std::panic::panic_any(alloc::boxed::Box::new(types_error::PgError::error(alloc::format!(
+        "no relation entry for relid {relid}"
+    ))))
 }
 
 // find_childrel_parents (relnode.c): relids of all appendrel ancestors of a

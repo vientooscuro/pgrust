@@ -1,0 +1,11 @@
+Parsed test spec with 1 sessions
+
+starting permutation: fail live
+step fail: WITH w AS (SELECT min(a.id) c0, bool_and(EXISTS (SELECT 1 FROM pmr_b b WHERE b.g NOT IN (SELECT 1 FROM pmr_b d WHERE d.id = d.g))) c3 FROM pmr_a a) SELECT c0 FROM w WHERE c0 >= ANY (ARRAY[1, 2] || (c0 % 50));
+ERROR:  no relation entry for relid 1
+step live: SELECT count(*) FROM pmr_a;
+count
+-----
+    1
+(1 row)
+
