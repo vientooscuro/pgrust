@@ -390,7 +390,7 @@ pub fn SPI_cursor_find_portal(name: &str) -> Option<Portal<'static>> {
 
 // SPI_cursor_close by portal (PortalDrop frees the portal-held stmts handle).
 pub fn SPI_cursor_close_portal(portal: &Portal<'static>) -> PgResult<()> {
-    portalmem::PortalDrop(portal, false)
+    portalmem::PortalClose(portal)
 }
 
 fn cursor_operation(

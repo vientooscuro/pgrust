@@ -763,9 +763,6 @@ pub fn PortalDrop(portal: &Portal<'static>, isTopCommit: bool) -> PgResult<()> {
     // One borrow for the checks + one extraction borrow + one field-clear
     // borrow on the happy path (was ~18 borrow round trips per drop —
     // select1-gate prepared attribution). Seam callouts stay borrow-free.
-    // A served portal frees its Gravity exec slot before anything else (the
-    // snapshot it holds must be unregistered before resource-owner release).
-    end_served(portal);
     let park_candidate = {
         let p = portal.borrow();
         if p.portalPinned {
@@ -784,6 +781,9 @@ pub fn PortalDrop(portal: &Portal<'static>, isTopCommit: bool) -> PgResult<()> {
         }
         !p.plansource.is_null()
     };
+    // A served portal frees its Gravity exec slot before anything else (the
+    // snapshot it holds must be unregistered before resource-owner release).
+    end_served(portal);
     // declared before every local that holds the portal's memory, so it drops (ends the owner) after them all
     let _owner_end = EndMemoryOwner(portal);
 
@@ -1255,11 +1255,28 @@ pub fn PortalAttachPlanContext(portal: &Portal<'static>, ctx: Box<MemoryContext>
     p.planContext = Box::into_raw(ctx);
 }
 
+/// A CLOSE of one portal: PortalDrop, but for one still being set up, whose creator reads it yet (a function its planning
+/// evaluates closes it).
+pub fn PortalClose(portal: &Portal<'static>) -> PgResult<()> {
+    if in_setup(portal) {
+        return Err(ereport(ERROR)
+            .errcode(ERRCODE_INVALID_CURSOR_STATE)
+            .errmsg(format!("cannot drop portal \"{}\" while it is being set up", portal.borrow().name.as_str()))
+            .into_error()
+            .into());
+    }
+    PortalDrop(portal, false)
+}
+
+fn in_setup(portal: &Portal<'static>) -> bool {
+    matches!(portal.borrow().status, PORTAL_NEW | PORTAL_DEFINED)
+}
+
 pub fn PortalHashTableDeleteAll() -> PgResult<()> {
     loop {
         let next = with_mgr(|m| {
             m.scan_order()
-                .find(|p| p.borrow().status != PORTAL_ACTIVE)
+                .find(|p| p.borrow().status != PORTAL_ACTIVE && !in_setup(p))
                 .cloned()
         });
         match next {

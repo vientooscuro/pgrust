@@ -232,7 +232,7 @@ pub fn PerformPortalClose(name: Option<&str>) -> PgResult<()> {
     };
 
     // PortalDrop runs PortalCleanup and releases the stmts registry handle.
-    portalmem::PortalDrop(&portal, false)
+    portalmem::PortalClose(&portal)
 }
 
 pub fn PortalCleanup(portal: &Portal<'static>) -> PgResult<()> {

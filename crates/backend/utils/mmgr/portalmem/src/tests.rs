@@ -113,6 +113,30 @@ fn define_simple(portal: &Portal<'static>, source: &str) {
 }
 
 #[test]
+fn a_portal_being_set_up_or_run_is_not_closed() {
+    setup();
+    let portal = CreatePortal("c", false, false).unwrap();
+    for define in [false, true] {
+        if define {
+            define_simple(&portal, "q");
+        }
+        let err = PortalClose(&portal).unwrap_err();
+        assert_eq!(err.sqlstate(), ERRCODE_INVALID_CURSOR_STATE);
+        assert_eq!(err.message(), "cannot drop portal \"c\" while it is being set up");
+        PortalHashTableDeleteAll().unwrap();
+        assert!(in_table(&portal));
+    }
+    portal.borrow_mut().status = PORTAL_READY;
+    MarkPortalActive(&portal).unwrap();
+    assert_eq!(PortalClose(&portal).unwrap_err().message(), "cannot drop active portal \"c\"");
+    PortalHashTableDeleteAll().unwrap();
+    assert!(in_table(&portal));
+    portal.borrow_mut().status = PORTAL_READY;
+    PortalClose(&portal).unwrap();
+    assert!(GetPortalByName(Some("c")).is_none());
+}
+
+#[test]
 fn create_lookup_drop() {
     setup();
     let portal = CreatePortal("c1", false, false).unwrap();
@@ -694,6 +718,7 @@ fn delete_all_skips_active() {
     active.borrow_mut().status = PORTAL_READY;
     MarkPortalActive(&active).unwrap();
     let other = CreatePortal("oth", false, false).unwrap();
+    other.borrow_mut().status = PORTAL_READY;
 
     PortalHashTableDeleteAll().unwrap();
     assert!(GetPortalByName(Some("act")).is_some());
