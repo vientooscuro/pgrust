@@ -740,7 +740,7 @@ struct Reach<'p, 'f> {
     arms_later: bool,
     /// A RIGHT or FULL hash join's outer under a probe an empty table may end reads the union as it goes (`IterDesc::drained`)
     drained: bool,
-    /// A RIGHT, FULL or RIGHT SEMI / ANTI hash join under a reader that may stop reads the union first (`IterDesc::eager`)
+    /// A join reads the union before a table that may stop its reader (`IterDesc::eager`)
     eager: bool,
 }
 
@@ -1110,7 +1110,11 @@ impl<'p> Reach<'p, '_> {
             NodeTag::T_HashJoin => return self.hash_join(node, at),
             // a nested loop (nodeNestloop.c) reads its outer row by row as its parent pulls, whatever its inner holds; the
             // union on its outer side only (an inner over it is rescanned per outer row)
-            NodeTag::T_NestLoop if !self.holds(p.righttree) => p.lefttree,
+            NodeTag::T_NestLoop if !self.holds(p.righttree) => {
+                // an INNER or SEMI join's inner may hold no row, which another plan finds first
+                self.eager |= node.as_nest_loop().is_some_and(|j| matches!(j.join.jointype, JoinType::JOIN_INNER | JoinType::JOIN_SEMI));
+                p.lefttree
+            }
             // subselect#208/209: the union in a nested loop's inner, rescanned at each outer row (ExecReScan): PG re-runs a
             // union the nest's parameters reach at each rescan (ExecReScanCteScan's tuplestore_clear) and reads it lazily as
             // far as the join reads its inner (to its end for an inner or left join, to a first match for a semi or anti
@@ -1167,6 +1171,13 @@ impl<'p> Reach<'p, '_> {
         let hj = node.as_hash_join().ok_or(())?;
         let (outer, hash) = (hj.join.plan.lefttree, hj.join.plan.righttree.and_then(|n| n.as_hash()).ok_or(())?);
         self.thin |= !at.whole;
+        // the union read whole under a reader an empty table may stop first, or built before the outer's first row where an
+        // empty outer would end the join
+        let (jt, built) = (hj.join.jointype, self.holds(hash.plan.lefttree));
+        let drains = matches!(jt, JoinType::JOIN_RIGHT | JoinType::JOIN_FULL | JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI);
+        let first = || matches!(jt, JoinType::JOIN_INNER | JoinType::JOIN_SEMI | JoinType::JOIN_RIGHT_SEMI)
+            && !crate::join::outer_first(jt, hj.join.plan.parallel_aware, outer.and_then(|o| o.as_plan()).map_or(0.0, |o| o.startup_cost), hash.plan.total_cost);
+        self.eager |= at.early && (built || drains || self.first_pull_whole(outer)) || built && first();
         if self.holds(outer) {
             if !matches!(hj.join.jointype, JoinType::JOIN_INNER | JoinType::JOIN_SEMI | JoinType::JOIN_LEFT | JoinType::JOIN_ANTI | JoinType::JOIN_RIGHT | JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI | JoinType::JOIN_FULL) {
                 return Err(());
@@ -1180,7 +1191,6 @@ impl<'p> Reach<'p, '_> {
             if right && at.stop {
                 return Err(());
             }
-            self.eager |= right && at.early;
             if right && at.early && !self.first_pull_whole(outer) {
                 let hands = matches!(hj.join.jointype, JoinType::JOIN_RIGHT | JoinType::JOIN_FULL);
                 if !(hands && at.probe && !(self.partial && at.top) && self.streams(outer)) {
@@ -1231,6 +1241,8 @@ impl<'p> Reach<'p, '_> {
         if at.stop || !self.sorts(p.lefttree) {
             return Err(());
         }
+        // the outer's sort reads the union before the inner's first row
+        self.eager |= node.as_merge_join().is_some_and(|m| m.join.jointype != JoinType::JOIN_FULL);
         self.thin |= !at.whole;
         let whole = At { whole: true, ..At::default() };
         self.walk(p.lefttree, whole)?;
