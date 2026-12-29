@@ -377,7 +377,7 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
     px.place_late_sites();
     // D2147: a lazy build's probe pipeline stops inside a claim and resumes in a new call (D824): its end's state in frame words
     for m in mechs.iter_mut() {
-        if m.end.state_bytes() > 0 && px.lazy.iter().any(|&(_, q)| q == m.k) {
+        if m.end.state_bytes() > 0 && px.may_wait(m.k) {
             let k = m.k;
             m.state_word = (0..m.end.state_bytes().div_ceil(8) as u16).map(|i| stop::resume_word(px, stop::ResumeWord::EndState { k, i })).min();
         }
@@ -655,9 +655,10 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
     }
     // a pull-form merge's Sort arm hands its run's slot to the merge reader, which reads the run (ops/append/merge_pull_runs.rs)
     crate::ops::append::merge_pull_runs::rehome(gx, arena, &|k| mechs.iter().position(|m| m.k == k), &mut pipelines, node);
-    frame::renumber_deferred(arena, &deferred, &mut pipelines, &mut px.protos, node, plan_mcx);
+    let waits: PgVec<'_, usize> = px.waits.iter().filter_map(|&w| mechs.iter().position(|m| m.k == w)).collect_in(plan_mcx);
+    frame::renumber_deferred(arena, (&deferred, &waits), &mut pipelines, &mut px.protos, node, plan_mcx);
     crate::frame::tail::renumber_seeded(arena, &mut pipelines, &mut px.protos, node); // D1188: a seeded drain's arms slot its probe reads
-    frame::hold_for_late_readers(&deferred, &mut pipelines, &px.protos, plan_mcx);
+    frame::hold_for_late_readers((&deferred, &waits), &mut pipelines, &px.protos, plan_mcx);
     // D1036: a run nested inside an outer row (an Init's members, a lazy build, a pulled set) takes a hosted lane of its own; the program's
     // on-demand groups bound how deep they nest, refused by name past the lanes (never a runtime error where PG answers)
     if gravity_program::protos::on_demand_groups(&pipelines, &px.protos) > gravity_driver::NESTED_LANES as usize {

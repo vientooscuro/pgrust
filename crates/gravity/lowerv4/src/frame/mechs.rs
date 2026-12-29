@@ -42,7 +42,7 @@ impl<'g> Mechs<'g> {
                 source.fetch_bound(px, k, cut);
             }
         }
-        if px.lazy.iter().any(|l| l.1 == k) || px.waits.contains(&k) {
+        if px.may_wait(k) {
             source.in_order();
         }
         let (site, from) = px.making(src, k, |px| {
@@ -77,7 +77,7 @@ impl<'g> Mechs<'g> {
         px.set_nominal_site(k, usize::try_from(desc.driving_site).ok().filter(|_| site.is_none()));
         // D824 / D1005: a lazy build's probe pipeline runs on the leader, as a pool-unsafe host site's does: the build runs
         // once, when the first row of the whole outer reaches the probe; M8: so does a step that drives an embedded inner
-        let lazy = px.lazy.iter().any(|&(_, q)| q == k) && gravity_program::step_serial(&gravity_program::StepShape::HashProbe { lazy: true, clears_marks: false, ordered: false }).is_some();
+        let lazy = px.may_wait(k) && gravity_program::step_serial(&gravity_program::StepShape::HashProbe { lazy: true, clears_marks: false, ordered: false }).is_some();
         if desc.is_eligible() && (lazy || px.serial.contains(&k) || steps.iter().any(|s| s.serial())) {
             desc.parallel = gravity_program::Parallel::Ineligible { site: desc.driving_site, reason: gravity_program::Reason::Host };
         }

@@ -272,7 +272,8 @@ pub struct Px<'g, 'p> {
     /// build and reader waits past only because `x` raises and acts nowhere, recorded when `lazy_group_by` admits the
     /// group (it reads `Px` shared); emit tags each `x` of a group declared lazy (`lazy`) as `ahead_unchecked` tags.
     pub(crate) lazy_raises: core::cell::RefCell<Vec<(usize, usize, usize)>>,
-    /// Pipelines that may wait for a lazy build declared for a later one (hashjoin build_class.rs `tail_reader`).
+    /// Pipelines that may wait for a lazy build `lazy` names another reader of: declared for a later one (hashjoin
+    /// build_class.rs `tail_reader`), or for a union's first arm (`probe_arms`), when no row of an earlier arm reached it.
     pub(crate) waits: Vec<usize>,
     /// The lowering read a fact the content key does not hold (`Facts::stored_short`): the program is run, never filed.
     pub(crate) unfiled: core::cell::Cell<bool>,
@@ -554,6 +555,11 @@ impl<'g, 'p> Px<'g, 'p> {
         }
         self.hold(k, &l);
         Some(l)
+    }
+
+    /// Whether graph pipeline `k` may stop inside a claim for a lazy build (D824).
+    pub(crate) fn may_wait(&self, k: usize) -> bool {
+        self.lazy.iter().any(|l| l.1 == k) || self.waits.contains(&k)
     }
 
     /// v5 errorhold: the effects a departure asks its licence with: its own, and when it may raise (its licence then

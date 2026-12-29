@@ -73,7 +73,7 @@ pub(crate) fn declare(px: &mut Px<'_, '_>, k: usize, producer: usize, outer: &Sh
     let in_rerun = |q: usize| gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(q as u16)));
     // the merge's rows reach the end through filters, gates and projections only (no step that holds state across claims)
     let after = p.ops[m + 1..].iter().all(|op| matches!(op, Op::Filter(_) | Op::Gate(_) | Op::Project(_)));
-    let plain = after && !in_rerun(k) && !in_rerun(inner) && !in_rerun(producer) && !px.lazy.iter().any(|l| l.1 == k || l.0 == k) && !px.serial.contains(&k);
+    let plain = after && !in_rerun(k) && !in_rerun(inner) && !in_rerun(producer) && !px.may_wait(k) && !px.lazy.iter().any(|l| l.0 == k) && !px.serial.contains(&k);
     let fillers = crate::ops::mergejoin::lazy_outer::fillers(gx, k, *slot);
     let quiet = fillers == [inner] && !crate::effects::visible::merge::inner_may_act(gx, inner, usize::MAX, None) && !crate::ops::mergejoin::exact_inner::pulled(px, inner);
     let sorted = |q: usize| crate::frame::iface::end_breaker(gx, q) == Some(BreakerKind::Sort) && crate::frame::iface::run_holds_rows(gx, q) && crate::ops::sort::lower::union_arm(&gx.pipelines()[q]).is_none();

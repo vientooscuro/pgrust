@@ -437,7 +437,12 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
             px.serial.push(ident); // alloc: Program
             px.waits.push(ident); // alloc: Program
         }
-        group.into_iter().flatten().for_each(|x| px.lazy.push((x, k))); // alloc: Program
+        let group = group.unwrap_or_else(|| PgVec::new_in(px.mcx()));
+        // a union's later arm: the first one declared the group
+        if group.is_empty() && !px.may_wait(k) {
+            px.waits.push(ident); // alloc: Program
+        }
+        group.into_iter().for_each(|x| px.lazy.push((x, k))); // alloc: Program
     }
     let held = qual.iter().map(|&q| px.placed(q).held.len()).sum::<usize>() as u8;
     let (fill, prefix_safe) = crate::ops::hashjoin::probe_fill::Fill::of(*catalog, *jointype, prefix_safe, held, crate::ops::hashjoin::keys::keys_quiet(gx, &p.ops[j]));

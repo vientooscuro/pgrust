@@ -151,7 +151,7 @@ pub(crate) fn rows_form(px: &mut Px<'_, '_>, k: usize, producer: usize, shape: &
         return None;
     }
     let rerun = |q: usize| gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(q as u16)));
-    if rerun(k) || rerun(producer) || px.lazy.iter().any(|l| l.0 == k || l.1 == k) || px.serial.contains(&k) {
+    if rerun(k) || rerun(producer) || px.may_wait(k) || px.lazy.iter().any(|l| l.0 == k) || px.serial.contains(&k) {
         return None;
     }
     let node = w.plan.plan.plan_node_id;

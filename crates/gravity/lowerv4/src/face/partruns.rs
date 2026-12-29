@@ -134,7 +134,7 @@ pub(crate) fn decide<'p>(px: &Px<'_, 'p>, d: &WindowDesc<'p>, node: i32, fill: u
     let build = end == Some(B::HashBuild);
     let visible = if build { crate::effects::visible::wide_build_visible(gx, reader) } else { crate::effects::visible::wide_visible(gx, reader) };
     let order_free = r.desc.produces().is_some() && (visible.is_none() || matches!(visible, Some(crate::effects::visible::Why::Rows)) && sort_into_windows(px, reader));
-    let alone = [fill, reader].into_iter().all(|q| !rerun(q) && !px.serial.contains(&q) && !px.lazy.iter().any(|l| l.0 == q || l.1 == q));
+    let alone = [fill, reader].into_iter().all(|q| !rerun(q) && !px.serial.contains(&q) && !px.may_wait(q) && !px.lazy.iter().any(|l| l.0 == q));
     if !quiet || !first || !cells || !ends || !order_free || recheck || !alone {
         return None;
     }
