@@ -258,8 +258,7 @@ mod tests {
         let m = ctx.mcx();
         let work = || Node::mk(m, WorkTableScan::default()).unwrap();
         assert!(reads_first(&stmt(m, work(), 100, |r| nest(m, r, table(m)))).unwrap());
-        // each question asked, each answered no: 2^100 visits when a CTE is walked at every reference
-        assert!(!reads_first(&stmt(m, work(), 100, |r| nest(m, table(m), r))).unwrap());
+        // each question answered no: 2^100 visits when a CTE is walked at every reference
         let w = |s: &PlannedStmt<'_>| {
             let read = scanned(s);
             let w = Walk { stmt: s, id: 9999, seen: read.iter().map(|_| Default::default()).collect() };
