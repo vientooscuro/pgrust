@@ -540,6 +540,8 @@ test: initplan-in-rerun
 test: union-arms-insert
 test: cross-join-unread
 test: stored-size-past-join
+test: recursion-walk-joins
+test: stored-size-uncopied
 test: recursion-under-joins
 test: recursion-one-row
 test: scan-key-subplan

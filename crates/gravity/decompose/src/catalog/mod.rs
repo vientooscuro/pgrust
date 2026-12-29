@@ -639,6 +639,15 @@ pub trait Facts {
     fn stored_short(&self, _relid: u32, _attno: i16) -> bool {
         false
     }
+    /// A tuple copy may give a value of type `typid` a short header (attispackable: its storage is not PLAIN).
+    fn packable(&self, _typid: u32) -> bool {
+        true
+    }
+    /// Relation `relid` has a dropped column or one its older rows lack: a scan of it always projects
+    /// (execUtils.c tlist_matches_tupdesc). Not in the content key either.
+    fn always_projects(&self, _relid: u32) -> bool {
+        true
+    }
     /// A column's extrema over the relation's resident zone summary (`shapes.rs::derived_in_range`'s source; never optimistic): none without one. `att_estimate` is its ESTIMATE (`pg_statistic` on heap; M3-L6J): only a per-row guarded consumer (the packed front) may read that one.
     fn att_range(&self, _relid: u32, _attno: i16) -> Option<(i64, i64)> {
         None

@@ -366,7 +366,16 @@ fn compile_parts<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, root: Node<'p>, ou
             shape(id, why);
         }
         if px.copied.get() {
-            for s in c.prog.sites.iter_mut().filter(|s| gravity_fn::typesem::image::reads_header_width(s.funcid)) {
+            // only a column's value can have crossed the copy: one made in the expression has PostgreSQL's header
+            let column = |mut n: gravity_expr::nodes::NodeId| loop {
+                match &c.prog.nodes[n.0 as usize] {
+                    ExprNode::Relabel(r) => n = r.arg,
+                    ExprNode::Var(v) => break gx.facts.packable(v.typ),
+                    _ => break false,
+                }
+            };
+            let read: Vec<bool> = c.prog.sites.iter().map(|s| gravity_fn::typesem::image::reads_header_width(s.funcid) && s.args.len > 0 && column(c.prog.kids[s.args.start as usize])).collect(); // alloc: Program
+            for (s, _) in c.prog.sites.iter_mut().zip(read).filter(|r| r.1) {
                 s.collation = types_core::COPIED_VARLENA;
                 if let gravity_expr::nodes::func::How::Fmgr(ix) = s.how {
                     c.state.calls[ix as usize].set_collation(types_core::COPIED_VARLENA);

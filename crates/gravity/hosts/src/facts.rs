@@ -76,6 +76,17 @@ impl Facts for RelcacheFacts<'_> {
         short
     }
 
+    fn packable(&self, typid: u32) -> bool {
+        !lsyscache::typ::get_typstorage(typid as Oid).is_ok_and(|s| s as u8 == b'p')
+    }
+
+    fn always_projects(&self, relid: u32) -> bool {
+        let Ok(r) = table::table_open(self.mcx, relid as Oid, NoLock) else { return true };
+        let odd = r.rd_att.attrs.iter().any(|a| a.attisdropped || a.atthasmissing);
+        let _ = r.close(NoLock);
+        odd
+    }
+
     fn dropped_layout(&self, relid: u32, attno: i16) -> Option<AttLayout> {
         if attno < 1 {
             return None;
