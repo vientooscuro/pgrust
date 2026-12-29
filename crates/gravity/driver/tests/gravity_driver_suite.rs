@@ -79,6 +79,8 @@ mod t_partition_cap;
 mod t_pull;
 #[path = "pull_width.rs"]
 mod t_pull_width;
+#[path = "pulled_fed_hold.rs"]
+mod t_pulled_fed_hold;
 #[path = "recheck.rs"]
 mod t_recheck;
 #[path = "registered.rs"]

@@ -132,6 +132,9 @@ pub struct Exec {
     /// the members running), `NO_OWNER` outside one. `defer_fed` passes it by: it keeps its members' slots for the
     /// statement (D3515) and reads none of their rows.
     nest_owner: usize,
+    /// The last member of the pulled set whose producers run now (`pull_nested`), `usize::MAX` outside one: an error of theirs is
+    /// held for a build of the set alone (`defer_fed`).
+    pull_end: usize,
     /// A recheck's: the CTEs whose one store it reads as the statement left it (`skip_shared`), by pulled pipeline.
     shared: Vec<u16>,
 }
@@ -803,7 +806,7 @@ impl Entry {
             return Err(e);
         }
         let empty_past = past_words(program.pipelines.len());
-        Ok(Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id: binding as *const Binding<'_> as *const (), slot_salt: None, lease, empty: 0, empty_past, resume_next: false, nest_owner: NO_OWNER, shared: Vec::new() }) // alloc: Exec
+        Ok(Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id: binding as *const Binding<'_> as *const (), slot_salt: None, lease, empty: 0, empty_past, resume_next: false, nest_owner: NO_OWNER, pull_end: usize::MAX, shared: Vec::new() }) // alloc: Exec
     }
 
     pub fn run(&mut self, exec: &mut Exec, binding: &mut Binding<'_>, call: Call) -> Result<Step> {
@@ -1266,6 +1269,7 @@ impl Entry {
                 exec.state = ExecState::Running;
                 let program = exec.node.program().clone();
                 let lazy = |m: u16| u16::try_from(program.pipelines[m as usize].lazy_for).is_ok_and(|q| members.contains(&q));
+                let end = core::mem::replace(&mut exec.pull_end, last as usize);
                 let mut r: Result<Pulled> = 'pull: {
                     let mut passed = 0;
                     for &m in producers {
@@ -1302,7 +1306,7 @@ impl Entry {
                             break 'pull Err(Error::Cancelled);
                         }
                         if exec.next_pipeline > m as usize + 1 {
-                            passed = exec.next_pipeline;
+                            passed = exec.next_pipeline.min(last as usize);
                         }
                         // one the pull's re-arm leaves out, or a set around the pull, reads on past the pull's own pins
                         exec.node.keep_run_pins(m as usize, pins);
@@ -1345,6 +1349,7 @@ impl Entry {
                     }
                 };
                 exec.node.pulling.pop();
+                exec.pull_end = end;
                 match &r {
                     Ok(Pulled::Done) => exec.node.pull_over(last, true),
                     Ok(Pulled::Stopped) => {}
@@ -1649,6 +1654,9 @@ impl Entry {
     /// D4101 (k2): inside an out-of-order run (a nest's rerun set run per outer row) the run's owner (`Exec::nest_owner`)
     /// lists its members' slots among those it consumes, kept for the statement (D3515), and reads none of their rows: the
     /// walk and the read-by-nothing-past-`b` test pass it by. A top-level run has no owner, and the walk is as before.
+    /// Nor inside a pull a build past the pulled set (`Exec::pull_end`): the walk went from the set's store on to its reader's
+    /// build, passing the pulled pipeline itself as done, and the pull called it over a build no producer had opened. The
+    /// error is the pull's, raised by the reader, whose own build may hold it.
     /// D4800: never a lazy build `b` (`waited`): its feeders' error is the wait's, `Err(e)`.
     pub fn defer_fed<'m>(&mut self, exec: &mut Exec, binding: &mut Binding<'_>, merge_for: &dyn Fn(usize) -> &'m dyn Merge, p: usize, e: Error) -> Result<()> {
         crate::note_ahead(exec.node.program(), p, &e);
@@ -1678,7 +1686,7 @@ impl Entry {
             x = c;
         };
         // a pipeline from `p` to `b` that runs now, `p`'s pull (a CTE's, a window's) inside its call: the error is that call's
-        if (p..b).any(|y| last(y) > b) || (p + 1..=b).any(|y| exec.node.is_running(y)) {
+        if b >= exec.pull_end || (p..b).any(|y| last(y) > b) || (p + 1..=b).any(|y| exec.node.is_running(y)) {
             return Err(e);
         }
         let Some(slot) = exec.node.program().pipelines[b].produces() else { return Err(e) };
@@ -1966,7 +1974,7 @@ impl Entry {
         // D732: a COPY mark's scan emits the stopped row's stored datum alone
         node.set_copies(Some(r.positions));
         let empty_past = past_words(node.program().pipelines.len());
-        let mut exec = Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id, slot_salt: None, lease: r.lease, empty: 0, empty_past, resume_next: false, nest_owner: NO_OWNER, shared: Vec::new() }; // alloc: Exec
+        let mut exec = Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id, slot_salt: None, lease: r.lease, empty: 0, empty_past, resume_next: false, nest_owner: NO_OWNER, pull_end: usize::MAX, shared: Vec::new() }; // alloc: Exec
         let mut ran = Ok(());
         while exec.next_pipeline < stopped && ran.is_ok() {
             let q = exec.next_pipeline;
