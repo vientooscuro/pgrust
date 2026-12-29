@@ -892,6 +892,12 @@ fn registry(program: &Program, graph: &PipelineGraph<'static>, pstmt: &'static P
         used[i] = true;
         pinned[si as usize] = Some(i);
     }
+    // a recipe is found by its site's number: a number held and never placed (lowerv4 pipes.rs `reserve_site`) before a
+    // source site would hand each later site its neighbour's
+    let gap = program.sites.iter().position(|s| s.kind == gravity_program::SiteKind::None);
+    if gap.is_some_and(|g| program.sites[g..].iter().any(|s| s.is_source())) {
+        return Ok(refuse("hosts", "a source site numbered after one held and never placed"));
+    }
     // declared before the list made in it, so an early return drops the list first
     let owner = memledger::charge::statement_owner();
     let mut root = mcx::SendRoot::new_owned_small(RECIPE_ROOT, owner);
