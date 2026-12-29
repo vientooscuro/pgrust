@@ -144,3 +144,49 @@ fn four_owners_the_pools_room_cannot_hold_leave_the_one_owner_fold_with_no_wait(
     assert_eq!(sink.sorted(), expect);
     assert_eq!((OWN_PAST_GRANT.load(Ordering::Relaxed), POOL.stats().waits, POOL.stats().refusals), before, "no pool room for four owners: none pinned, no wait, no refusal");
 }
+
+/// Where the pool has no room for owners with slack, the phase still runs on the pool's threads over regions that take the
+/// counted records: in the cut the statement holds already, else in a tight chunk. The planner's groups are four times the
+/// real ones, so the slack is asked for; every size of grant and room gives every group.
+#[test]
+fn owners_without_room_for_slack_fold_at_the_tight_size() {
+    let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    install_mem_spill();
+    let table = FixtureTable::new(T_KV, 400, 500, gen_100k);
+    let mut derive = FixtureDerive::new(&[&table]);
+    let pool = FixturePool::new(4);
+    let mut entry = Entry::new(2);
+    let mut groups: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+    for [k, v] in table.rows() {
+        let g = groups.entry(k).or_insert((0, 0));
+        g.0 += v;
+        g.1 += 1;
+    }
+    let mut expect: Vec<Vec<u64>> = groups.iter().map(|(k, (s, c))| vec![*k as u64, *s as u64, *c as u64]).collect();
+    expect.sort();
+    let d = OwnerDesc { groups: 4 * groups.len() as u32, ..OwnerDesc::generic(par_hashagg::LAYOUT, ORDER_NONE, 0) };
+    let program = Arc::new(declared(20_000, d));
+    let params = DEFAULT_PARAMS;
+    let tight = || (gravity_driver::OWN_TIGHT_CUT.load(Ordering::Relaxed), gravity_driver::OWN_TIGHT_PIN.load(Ordering::Relaxed));
+    let before = tight();
+    let mut seen = Vec::new();
+    for grant in [1u64, 2, 4, 8, 12, 16, 24, 32] {
+        for room in (0..36u64).step_by(3) {
+            table.fresh();
+            let at = tight();
+            let mut sink = LegSink::new(true);
+            admitted(&program, Grant::of(grant << 20), 4, room << 20, |lease| {
+                let plan = Keyed { inner: FixturePlan::new(&program, &derive, 4, 33), merge: HashAggPartial::new(0, Some(gravity_exec::table::owner::bind(&d, &mut params.clone(), 3, None))) };
+                run_planned_in(&mut entry, &program, &mut derive, &pool, &plan, lease, &params, &NO_ABORT, &mut sink)
+            })
+            .unwrap_or_else(|e| panic!("grant {grant} MiB, room {room} MiB: {e:?}"));
+            assert!(sink.sorted() == expect, "grant {grant} MiB, room {room} MiB: a group lost or changed");
+            let now = tight();
+            if now != at {
+                seen.push((grant, room, now.0 - at.0, now.1 - at.1));
+            }
+        }
+    }
+    let now = tight();
+    assert!(now.0 > before.0 && now.1 > before.1, "both tight roads taken (cuts, pins): {before:?} -> {now:?}, at (grant, room, cuts, pins) {seen:?}");
+}

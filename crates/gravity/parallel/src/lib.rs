@@ -381,6 +381,14 @@ pub fn run_section(entry: &mut Entry, exec: &mut Exec, binding: &mut Binding<'_>
         },
         o => o,
     };
+    // the pool had no room for owners with slack: the cut held already, at the size of the counted records
+    let (owned, cut_owners) = match owned {
+        None if ran.is_ok() && !cancelled && !cont && !batched && section.width >= 2 && !few => {
+            let o = open.owned_tight(merge);
+            (o, o.is_some())
+        }
+        o => (o, cut_owners),
+    };
     if cont {
         // D393b: an arm that continues its run folds only: no owner phase, no partition merge (close_section scatters its partials)
     } else if batched {

@@ -245,44 +245,62 @@ fn a_partition_past_the_estimates_table_is_refolded_at_the_records_size() {
 }
 
 /// A two-round owner opens in the region its counted records give, whatever the planned groups: the round-2 partitions of
-/// 20 M planned groups did not fit the region of an empty input, and the statement failed.
+/// 20 M planned groups did not fit the region of an empty input, and the statement failed. In every form: the runs, the
+/// count-ordered top, several DISTINCTs behind a tag, and each with a dense domain.
 #[test]
 fn a_distinct_owner_opens_at_the_floor_of_its_counted_records() {
+    use gravity_abi::breaker::{ACC_PAIRS, ACC_SLOT_BASE};
+    let reps = [(REP_NONE, 0); MAX_REPS];
     let layouts = [
         RecordLayout::new_nn(&[KeyKind::I64, KeyKind::I64], &[]),
         RecordLayout::new(&[KeyKind::I32, KeyKind::I32], &[SlotKind::Count, SlotKind::SumI64]),
         RecordLayout::new_nn(&[KeyKind::I64; 6], &[SlotKind::Count, SlotKind::SumI128, SlotKind::AvgI128, SlotKind::SumNumWide, SlotKind::AvgNumWide]),
     ];
-    for pair in layouts {
-        let acc = OwnerDesc::accumulator_of(&pair, 1);
-        for groups in [1u32, 200_000, 20_000_000, u32::MAX] {
-            let d = OwnerDesc::distinct(pair, acc, 1, groups, ORDER_NONE, 0, [(REP_NONE, 0); MAX_REPS]);
-            let fns = owner_fns(&d, 0);
-            let params = fns.params.as_ptr();
-            let planned = par_hashagg::spill_bits(groups as u64, acc.size()).max(3);
-            let open = |bytes: u64| {
-                let mut region = vec![0u64; bytes as usize / 8];
-                let owner = region.as_mut_ptr() as *mut u8;
-                // SAFETY: the region is `bytes` long.
-                let off = unsafe { (fns.open)(params, owner, bytes as usize) };
-                (off > 0).then(|| {
-                    // SAFETY: the owner just opened names its round-2 table.
-                    let t = unsafe { T1::view(owner.add(gravity_abi::breaker::OwnerTop::view(owner).round2_off as usize)) };
-                    (t.pbits, t.nblocks)
-                })
-            };
-            for owners in [1u32, 4] {
-                for recs in [0u64, 1, 10, 70, 5_000] {
-                    let bytes = (fns.min_bytes)(params, owners, recs * pair.size() as u64);
-                    let (pbits, nblocks) = open(bytes).unwrap_or_else(|| panic!("{groups} groups, {recs} records, {owners} owners: {bytes} bytes refused"));
-                    assert!(pbits <= planned && nblocks >= 1 << pbits, "{groups} groups, {recs} records: {nblocks} blocks for {pbits} bits");
+    let tagged = RecordLayout::new_nn(&[KeyKind::I64, KeyKind::I64, KeyKind::I64], &[SlotKind::Count]);
+    for groups in [1u32, 200_000, 20_000_000, u32::MAX] {
+        let mut forms: Vec<(&str, OwnerDesc)> = Vec::new();
+        for pair in layouts {
+            let acc = OwnerDesc::accumulator_of(&pair, 1);
+            forms.push(("runs", OwnerDesc::distinct(pair, acc, 1, groups, ORDER_NONE, 0, reps)));
+            forms.push(("top 10", OwnerDesc::distinct(pair, acc, 1, groups, ACC_PAIRS, 10, reps)));
+            forms.push(("top 20,000", OwnerDesc::distinct(pair, acc, 1, groups, ACC_PAIRS, 20_000, reps)));
+        }
+        forms.push(("tagged", OwnerDesc::distinct(tagged, OwnerDesc::accumulator_of(&tagged, 2), 2, groups, ORDER_NONE, 0, reps).tagged(ACC_SLOT_BASE)));
+        for (form, d) in &forms {
+            for dense in [None, Some((0, 500)), Some((-1, 60_000))] {
+                // the dense form is one integer group key's
+                if dense.is_some() && d.acc.nkeys() != 1 {
+                    continue;
                 }
-                let (pbits, _) = open((fns.min_bytes)(params, owners, u64::MAX)).expect("the planned region");
-                assert_eq!(pbits, planned, "{groups} groups, {owners} owners: the planned region keeps the plan's partitions");
-            }
-            // a region of any size opens or is refused as too small, never a raised limit
-            for bytes in (64..200_000u64).step_by(488) {
-                open(bytes & !7);
+                let what = format!("{form} dense {dense:?} {groups} groups");
+                let fns = gravity_exec::table::owner::distinct_fns_dense(d, 0, dense);
+                assert_eq!(fns.rounds, 2, "{what}");
+                let params = fns.params.as_ptr();
+                let planned = par_hashagg::spill_bits(groups as u64, d.acc.size()).max(3);
+                let open = |bytes: u64| {
+                    let mut region = vec![0u64; bytes as usize / 8];
+                    let owner = region.as_mut_ptr() as *mut u8;
+                    // SAFETY: the region is `bytes` long.
+                    let off = unsafe { (fns.open)(params, owner, bytes as usize) };
+                    (off > 0).then(|| {
+                        // SAFETY: the owner just opened names its round-2 table.
+                        let t = unsafe { T1::view(owner.add(gravity_abi::breaker::OwnerTop::view(owner).round2_off as usize)) };
+                        (t.pbits, t.nblocks)
+                    })
+                };
+                for owners in [1u32, 4] {
+                    for recs in [0u64, 1, 10, 70, 5_000] {
+                        let bytes = (fns.min_bytes)(params, owners, recs * d.layout.size() as u64);
+                        let (pbits, nblocks) = open(bytes).unwrap_or_else(|| panic!("{what}, {recs} records, {owners} owners: {bytes} bytes refused"));
+                        assert!(pbits <= planned && nblocks >= 1 << pbits, "{what}, {recs} records: {nblocks} blocks for {pbits} bits");
+                    }
+                    let (pbits, _) = open((fns.min_bytes)(params, owners, u64::MAX)).expect("the planned region");
+                    assert_eq!(pbits, planned, "{what}, {owners} owners: the planned region keeps the plan's partitions");
+                }
+                // a region of any size opens or is refused as too small, never a raised limit
+                for bytes in (64..200_000u64).step_by(1864) {
+                    open(bytes & !7);
+                }
             }
         }
     }

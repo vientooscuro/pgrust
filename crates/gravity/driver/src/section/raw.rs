@@ -404,6 +404,15 @@ pub(super) fn give_owner_pin(ctx: *mut gravity_abi::Ctx, slot: Option<u8>, p: *m
     unsafe { crate::hostimpl::arena::give_owner_pin(ctx, slot, p, floor) }
 }
 
+/// The bytes a draw gets with no wait: the grant's room and the pool's past it as it is now (an unarmed pool refuses none).
+pub(super) fn room_now(ctx: *mut gravity_abi::Ctx) -> u64 {
+    let pool = &crate::mem::grant::POOL;
+    if pool.capacity() == 0 {
+        return u64::MAX;
+    }
+    pin_room(ctx).unwrap_or(0).saturating_add(pool.capacity().saturating_sub(pool.held()))
+}
+
 /// `arena::pin_shrinks`.
 pub(super) fn pin_shrinks(ctx: *mut gravity_abi::Ctx, p: *const u8) -> bool {
     // SAFETY: as `pin_zeroed`.

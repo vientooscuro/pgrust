@@ -208,6 +208,18 @@ impl Open<'_> {
         merge.owned_partitions(&partials[..n], held as u64, self.owner_bytes())
     }
 
+    /// `owned_partitions` of the cut the statement already holds without the owners' slack (`tight`): where the pool has no
+    /// room for owners with it, regions that take the counted records in the pool of threads beat one owner on this one.
+    pub fn owned_tight(&self, merge: &dyn Merge) -> Option<u8> {
+        let mut partials: [Partial<'_>; SLOTS] = [EMPTY; SLOTS];
+        let n = self.partials(&mut partials[..self.width.min(SLOTS as u16) as usize]);
+        let pbits = self.spill_bits().or_else(|| merge.partition_bits(&partials[..n]))?;
+        let (held, _) = self.held_records(&partials[..n], pbits);
+        let owned = merge.owned_partitions(&partials[..n], tight(merge, held), self.owner_bytes()).map(|_| pbits)?;
+        OWN_TIGHT_CUT.fetch_add(1, Ordering::Relaxed);
+        Some(owned)
+    }
+
     pub fn owner_bytes(&self) -> u32 {
         self.owner.get()
     }
@@ -234,12 +246,8 @@ impl Open<'_> {
         let (held, rec) = self.held_records(&partials[..n], pbits);
         let (real, held) = (held, held.saturating_mul(scale.max(1)));
         let two_round = merge.owned_rounds() == 2;
-        // the owners' slack (`owned_partitions`), given up where the pool has no room for it: an overflow costs a rerun, one
-        // owner's region more than theirs
-        let sized = |slack: bool| {
-            let counted = if slack || scale > 1 { real } else { real / 2 };
-            owner_share_bytes(held, rec, self.width, pbits, two_round, |b| merge.owned_partitions(&partials[..n], counted as u64, b as u32).is_some())
-        };
+        let fits = |counted: u64, b: usize| merge.owned_partitions(&partials[..n], counted, b as u32).is_some();
+        let sized = |counted: u64| owner_share_bytes(held, rec, self.width, pbits, two_round, |b| fits(counted, b));
         let ctx = self.exec.node().ctx();
         let none = |what: &str, chunk: usize| {
             if crate::env::set("PGRUST_GRAVITY_PHASES") {
@@ -247,7 +255,7 @@ impl Open<'_> {
             }
             Ok(None)
         };
-        let Some(mut bytes) = sized(true) else { return none("no owner size", 0) };
+        let Some(mut bytes) = sized(real as u64) else { return none("no owner size", 0) };
         let Some(mut chunk) = bytes.checked_mul(self.width as usize) else { return none("overflow", 0) };
         // the gate (`Node::owner_refuses`): the owners' chunk the produced slot's fault refuses is not pinned; the one owner
         // on this thread then maps its region (`own_all`)
@@ -262,9 +270,17 @@ impl Open<'_> {
             let (base, stopped) = raw::lend_cancel_seen(ctx, || raw::pin_zeroed_now(ctx, chunk, if two_round { chunk } else { cut_zeroed(bytes, false) }));
             if stopped { Err(Error::Cancelled) } else { Ok(base) }
         };
+        // with the owners' slack first, past the grant too: at the tight size (a quarter over the even share) 8 to 10 of 10 owner
+        // phases over 200,000 and 1 M groups overflowed at width 4 and folded again on one thread. Then the tight size, unless
+        // the cut already held takes it (`owned_tight`)
         let mut base = pin(bytes, chunk)?;
-        if base.is_null() && !two_round {
-            if let Some(tight) = sized(false).filter(|&b| b < bytes) {
+        if base.is_null() && !two_round && scale <= 1 {
+            let counted = tight(merge, real);
+            if fits(counted, self.owner_bytes() as usize) {
+                return none("the cut holds them", chunk);
+            }
+            if let Some(tight) = sized(counted).filter(|&b| b < bytes) {
+                OWN_TIGHT_PIN.fetch_add(1, Ordering::Relaxed);
                 (bytes, chunk) = (tight, tight * self.width as usize);
                 base = pin(bytes, chunk)?;
             }
@@ -299,14 +315,27 @@ impl Open<'_> {
             let Some(pbits) = self.spill_bits().or_else(|| merge.partition_bits(&partials[..n])) else { return };
             let (held, rec) = self.held_records(&partials[..n], pbits);
             let two_round = merge.owned_rounds() == 2;
-            let fits = |b: usize| merge.owned_partitions(&partials[..n], held as u64, b as u32).is_some();
-            let Some(bytes) = owner_share_bytes(held, rec, self.width, pbits, two_round, fits) else { return };
-            let want = bytes.saturating_mul(self.width as usize).saturating_add(gravity_abi::breaker::OWNED_HDR + 4096);
-            let cut = crate::mem::grant::owner_cut(crate::mem::grant::Share { bytes: want.min(top) as u32 }, self.width).bytes;
-            if !fits(cut as usize) {
-                return;
+            // what the owners take over `counted` records' floor, and whether the reservation holds it
+            let sized = |counted: u64| {
+                let fits = |b: usize| merge.owned_partitions(&partials[..n], counted, b as u32).is_some();
+                let bytes = owner_share_bytes(held, rec, self.width, pbits, two_round, fits)?;
+                let want = bytes.saturating_mul(self.width as usize).saturating_add(gravity_abi::breaker::OWNED_HDR + 4096);
+                let cut = crate::mem::grant::owner_cut(crate::mem::grant::Share { bytes: want.min(top) as u32 }, self.width).bytes;
+                Some((want, fits(cut as usize)))
+            };
+            let Some((want, held_by)) = sized(held as u64) else { return };
+            // the draw below may wait for the pool: only for the records' own bytes, never for the owners' slack
+            if (if held_by { want.saturating_sub(len) } else { want }) as u64 <= raw::room_now(self.exec.node().ctx()) {
+                if !held_by {
+                    return;
+                }
+                want
+            } else {
+                match sized(tight(merge, held)) {
+                    Some((want, true)) => want,
+                    _ => return,
+                }
             }
-            want
         };
         if want <= len {
             return;
@@ -1148,6 +1177,16 @@ impl Owners {
         Owners { base: r.ptr, k: 1, bytes: r.len }
     }
 }
+
+/// The counted records an owner size without slack is asked for (`Merge::owned_partitions` takes twice what it is given): a
+/// two-round form keeps its count, which bounds its groups.
+fn tight(merge: &dyn Merge, held: usize) -> u64 {
+    if merge.owned_rounds() == 2 { held as u64 } else { held as u64 / 2 }
+}
+
+/// Owner phases the pool's room left without the owners' slack: in the cut already held, and in a pinned chunk.
+pub static OWN_TIGHT_CUT: AtomicU64 = AtomicU64::new(0);
+pub static OWN_TIGHT_PIN: AtomicU64 = AtomicU64::new(0);
 
 /// The least the finished owners give back (`give_tables`): under it the pages' way out and back costs more than they serve.
 const TABLES_GIVE_MIN: usize = 1 << 20;
