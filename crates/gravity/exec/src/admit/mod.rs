@@ -1491,7 +1491,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
             // a licensed form of this very shape that a lowering refused: `or_plan_order` asks for the plan-order one
             // now, which has a front variant of its own. Its key is no program's, so a statement whose literals pass the
             // refusal's guards takes the content-key path to its program
-            if let Some(r) = (!plan_order).then(|| refused_front(key, &nodes, front.as_ref()?)).flatten() {
+            if let Some(r) = (!plan_order).then(|| refused_front(key, &nodes, front.as_ref()?)).flatten().filter(|r| !r.unmoved || !last_resort::may_move(pstmt)) {
                 if crate::inputs::front::check_on() {
                     let synth = front.as_ref().map(crate::inputs::front::filed_synth).unwrap_or_default();
                     let derived = front.as_ref().map(crate::inputs::front::filed_derived).unwrap_or_default();
@@ -1620,7 +1620,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
     }
     // another backend's lowering of this graph refused it by Shape: its refusal, as that lowering left it, without one here
     if hit.is_none() && shared.is_some() && !plan_order {
-        let rk = refusal_key(key, &graph);
+        let rk = refusal_key(key, &graph, last_resort::may_move(pstmt));
         if let Some(r) = refused_find(rk, &graph, &facts) {
             if let Some(f) = front.as_ref() {
                 file_refused(f, &r, &nodes, &graph, pstmt, &facts, reads);
@@ -1635,7 +1635,7 @@ fn admit_in(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, mcx: Mc
             Ok(h) => h,
             Err(r) => {
                 if let Some(f) = front.as_ref().filter(|_| shared.is_some() && !plan_order) {
-                    let rk = refusal_key(key, &graph);
+                    let rk = refusal_key(key, &graph, last_resort::may_move(pstmt));
                     if let Some(r) = refused_find(rk, &graph, &facts) {
                         file_refused(f, &r, &nodes, &graph, pstmt, &facts, reads);
                     }
@@ -2037,10 +2037,10 @@ fn install(b: &mut Backend, pcx: &plan::PlanScope<'_>, arena: ArenaRef, graph: &
                 gravity_hosts::ops::scan::am_rows::shape_rows(r.native_rel);
             }
             let why = r.to_string(); // alloc: Cold
-            // (not one another plan of the search may lift by moving its recheck)
-            if r.native_rel == 0 && shared.is_some() && (may_move || !gravity_lowerv4::rerun::epq::at_run::movable(graph)) {
+            if r.native_rel == 0 && shared.is_some() {
                 let granted = gravity_decompose::effects::grants() != grants0;
-                share_refusal(refusal_key(key, graph), &why, &guards, recording, plan_deps, granted);
+                let unmoved = !may_move && gravity_lowerv4::rerun::epq::at_run::movable(graph);
+                share_refusal(unmoved, refusal_key(key, graph, may_move), &why, &guards, recording, plan_deps, granted);
             }
             return Ok(refuse("lower", why));
         }
@@ -2697,6 +2697,8 @@ fn drop_shared_where(doomed: impl Fn(&SharedProgram) -> bool) -> usize {
 struct SharedRefusal {
     /// The key it was filed under (`refusal_key`).
     key: u128,
+    /// The lowering might not move a recheck to run time (`last_resort::may_move`): where one may, it says nothing.
+    unmoved: bool,
     why: Box<str>,
     guards: Box<[gravity_lower::inputs::key::EstGuard]>,
     deps: gravity_deps::Deps,
@@ -2737,10 +2739,14 @@ impl SharedRefusal {
     }
 }
 
-/// A lowering may refuse on a class-keyed list's image: its refusal is that list's (`list_salted`).
-fn refusal_key(key: ContentKey, graph: &PipelineGraph<'_>) -> u128 {
-    list_salted(key, graph).unwrap_or(key).0
+/// A lowering may refuse on a class-keyed list's image: its refusal is that list's (`list_salted`). One that might not move
+/// a recheck the graph holds has a key of its own (`SharedRefusal::unmoved`).
+fn refusal_key(key: ContentKey, graph: &PipelineGraph<'_>, may_move: bool) -> u128 {
+    let k = list_salted(key, graph).unwrap_or(key).0;
+    if may_move || !gravity_lowerv4::rerun::epq::at_run::movable(graph) { k } else { k ^ UNMOVED }
 }
+
+const UNMOVED: u128 = 0x554e_4d4f_5645_4400_9e37_79b9_7f4a_7c15;
 
 fn refused_find(rk: u128, graph: &PipelineGraph<'_>, facts: &RelcacheFacts) -> Option<Arc<SharedRefusal>> {
     let r = refusals().get(rk)?;
@@ -2796,7 +2802,8 @@ fn file_refused(f: &crate::inputs::front::Front<'_>, r: &Arc<SharedRefusal>, nod
 
 /// Files a licensed lowering's Shape refusal (`why`) for the other backends, under the program tier's rule: outside the
 /// plan-order run, every recorded read committed and current.
-fn share_refusal(rk: u128, why: &str, guards: &[gravity_lower::inputs::key::EstGuard], recording: gravity_deps::Recording, plan_deps: Option<&gravity_deps::Deps>, granted: bool) {
+#[allow(clippy::too_many_arguments)]
+fn share_refusal(unmoved: bool, rk: u128, why: &str, guards: &[gravity_lower::inputs::key::EstGuard], recording: gravity_deps::Recording, plan_deps: Option<&gravity_deps::Deps>, granted: bool) {
     if gravity_decompose::effects::denying() || !why.split_once(": ").is_some_and(|(_, w)| w.starts_with("Shape: ")) {
         return;
     }
@@ -2807,7 +2814,7 @@ fn share_refusal(rk: u128, why: &str, guards: &[gravity_lower::inputs::key::EstG
     if !gravity_hosts::ops::scan::pgrc::residency::shared_tier(true) || deps.committed_stamp().is_none() || !deps.current() {
         return;
     }
-    let r = SharedRefusal { key: rk, why: why.into(), guards: guards.into(), deps, granted, acted: gravity_decompose::effects::acted() };
+    let r = SharedRefusal { key: rk, unmoved, why: why.into(), guards: guards.into(), deps, granted, acted: gravity_decompose::effects::acted() };
     let bytes = r.bytes();
     refusals().insert_over(rk, Arc::new(r), bytes, |v| v.deps.current());
 }
@@ -3457,7 +3464,7 @@ mod tests {
         let at = f.nodes.iter().zip(small.nodes.iter()).find(|(a, b)| word(a) != word(b)).expect("the flipped literal").0;
         let lit = nodes.iter().position(|n| n.ptr_eq(*at)).expect("a key-walk node") as u32;
         let guard = |want| EstGuard { pipeline: 0, est: Est::Rows, lit, at: 0, decide: is, args: [word(at).unwrap(), 0, 0, 0], want };
-        let refusal = |g: Vec<EstGuard>| Arc::new(SharedRefusal { key: key.0, why: "m: Shape: s".into(), guards: g.into(), deps: gravity_deps::Deps::default(), granted: true, acted: false }); // alloc: Cold
+        let refusal = |g: Vec<EstGuard>| Arc::new(SharedRefusal { key: key.0, unmoved: false, why: "m: Shape: s".into(), guards: g.into(), deps: gravity_deps::Deps::default(), granted: true, acted: false }); // alloc: Cold
 
         let mut b = Backend::new_for_test();
         file_at(&mut b, key, &front_tier::tests::filing());

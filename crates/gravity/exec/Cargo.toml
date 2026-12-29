@@ -108,6 +108,7 @@ spi = { path = "../../backend/executor/spi" }
 stack_depth_core = { path = "../../backend/utils/misc/stack_depth_core" }
 # D421 (V4R-82): the identity plan copy, the tid sidecar
 copyfuncs = { path = "../../backend/nodes/copyfuncs" }
+outfuncs = { path = "../../backend/nodes/outfuncs" }
 nodes_core = { path = "../../backend/nodes/nodes_core" }
 # M12 Row D (D1717): pgBufferUsage around a served EXPLAIN ANALYZE run
 instrument = { path = "../../backend/executor/instrument" }
