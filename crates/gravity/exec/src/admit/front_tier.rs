@@ -97,9 +97,11 @@ pub(super) fn each(mut f: impl FnMut(u128, &Arc<Program>, u64, bool)) {
     });
 }
 
-/// Lets go front key `main` whole, unless its shard is held now.
-pub(super) fn take(main: u128) {
-    drop(TIER.get().and_then(|t| t.0.take(main)));
+/// Lets go front key `main` whole, its programs shown to `f` first; false: its shard is held now, or it went already.
+pub(super) fn take(main: u128, f: impl FnMut(&Program)) -> bool {
+    let Some(v) = TIER.get().and_then(|t| t.0.take(main)) else { return false };
+    v.iter().filter_map(|w| w.body.as_ref()).map(|b| &*b.program).for_each(f);
+    true
 }
 
 /// `PGRUST_GRAVITY_SHARED_FRONT` as the switch reads it: on unless it says `off`.
@@ -669,7 +671,12 @@ pub(super) mod tests {
         let small = Tier::new(64, one * SHARDS / 2);
         assert!(small.file(1, wide(1, 0, none.clone()), Wide::dead), "a variant over a shard's part is filed");
         let small = Tier::new(64, 3 * one);
-        assert!(!small.file(1, wide(1, 0, none), Wide::dead), "one over a quarter of the tier is not");
+        assert!(!small.file(1, wide(1, 0, none.clone()), Wide::dead), "one over a quarter of the tier is not");
+        // room for one variant a key, not for two: the second is refused and the first stays
+        let small = Tier::new(64, 6 * one);
+        assert!(small.file(1, wide(1, 0, none.clone()), Wide::dead));
+        assert!(!small.file(1, wide(2, 1, none), Wide::dead));
+        assert_eq!(keys(&small, 1).iter().map(|k| k.0).collect::<Vec<_>>(), [1]);
     }
 
     /// A variant whose recorded reads moved is let go: at a filing beside it, at a read (`retire`) and at the sweep;

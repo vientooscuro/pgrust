@@ -215,17 +215,36 @@ fn a_weighed_tier_evicts_by_the_bytes_of_now() {
     let first = put(0, 4000).0;
     (1..=3).for_each(|k| assert!(put(k, 4000).1, "a quarter of the tier each"));
     first.store(100, Relaxed);
-    assert!(put(4, 3900).1);
-    assert_eq!((c.stats().entries, c.stats().evictions, c.stats().bytes), (5, 0, 16_000), "the first weighs its code now");
-    assert!(put(5, 1000).1);
+    assert!(put(4, 2900).1);
+    assert_eq!((c.stats().entries, c.stats().evictions, c.stats().bytes), (5, 0, 15_000), "the first weighs its code now");
+    assert!(put(5, 1001).1);
     assert!(!c.contains(0) && !c.contains(1) && c.contains(2), "the two least recently used went, whatever their shards");
     assert!(!put(6, 4001).1 && !c.contains(6), "past a quarter of the tier");
     let mut seen = 0;
     c.each(|_, v, _| seen += v.load(Relaxed));
-    assert_eq!((seen, c.stats().bytes), (12_900, 12_900));
+    assert_eq!((seen, c.stats().bytes), (11_901, 11_901));
+    let over = c.insert_over(2, Arc::new(AtomicUsize::new(4001)), 4001, |_| false);
+    assert!(!over.1 && c.peek(2).is_some_and(|v| v.load(Relaxed) == 4000), "a refused replacement leaves what stood there");
     assert!(c.take(5).is_some() && c.take(5).is_none());
     c.reset();
     assert!(put(7, 4000).1 && c.stats().bytes == 4000, "a reset gives every byte back");
+}
+
+/// A tier whose values shrink a little after their filing comes back under its budget by weighing alone: it still makes a
+/// sixteenth free, or it weighed every value at every filing from then on.
+#[test]
+fn a_tier_near_its_budget_is_not_weighed_at_each_filing() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static WEIGHED: AtomicUsize = AtomicUsize::new(0);
+    let c: SharedCache<Arc<AtomicUsize>> = SharedCache::new_weighed(SHARDS * 256, SHARDS * 1000, |v| {
+        WEIGHED.fetch_add(1, Relaxed);
+        v.load(Relaxed)
+    });
+    for k in 0..1000 {
+        c.insert(k, Arc::new(AtomicUsize::new(100)), 100).store(97, Relaxed);
+    }
+    let scans = WEIGHED.load(Relaxed) / c.stats().entries;
+    assert!(scans < 200, "{scans} scans for 1000 filings");
 }
 
 /// The tiers of a 512 MB server (64 MB each) under many distinct large programs whose compiles land late or never, from

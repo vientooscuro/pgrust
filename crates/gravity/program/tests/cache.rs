@@ -209,3 +209,21 @@ fn d3615_the_shared_tier_still_refuses_a_large_program() {
     tier.insert(2, large.clone(), large.code_bytes());
     assert!(!tier.contains(2), "1200 bytes of code over a 1000-byte share is not filed");
 }
+
+/// A program under several keys weighs once, whichever way it was filed, and its weight goes with the last of them.
+#[test]
+fn a_program_weighs_under_the_key_that_stays() {
+    let mut c = ProgramCache::new(250, 8);
+    let (p, q, r) = (program(1, 100), program(2, 100), program(3, 100));
+    let (a, b) = (ContentKey(0xa), ContentKey(0xb));
+    c.install(a, p.clone());
+    c.install(b, p.clone());
+    c.insert(None, p.clone());
+    c.install(a, p.clone());
+    assert_eq!((c.l2_len(), c.l2_bytes()), (3, 100));
+    c.install(q.key, q.clone());
+    assert!(c.l2(b).is_some());
+    c.install(r.key, r.clone());
+    assert!(c.l2(b).is_some() && c.l2(a).is_none() && c.l2(q.key).is_none(), "the least recently used went");
+    assert_eq!((c.l2_len(), c.l2_bytes()), (2, 200), "the key left weighs the program");
+}

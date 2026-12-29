@@ -101,15 +101,21 @@ pub fn backstop(resident: u64, limit: u64, pct: i32, top_pct: u64, reclaimable: 
 /// compile each, seconds of work in all, so once a minute at most.
 pub const PROGRAMS_COOLDOWN_MS: u64 = 60_000;
 
-/// Whether the backstop may free compiled programs at this sample, past what its other rungs can (`others` < the excess):
-/// once an episode (`spent`; one ends with a sample under the line) and a cool-down, as what a pass leaves past the line
-/// is no program's, and never where the sample the cancel would wait for (`grown` since the last) is past the top tier.
+/// The bytes over the cancel line.
+pub fn over_line(resident: u64, limit: u64, pct: i32) -> u64 {
+    cancel_at(resident, limit, pct).map_or(0, |(p, _)| resident - (limit / 100).saturating_mul(p as u64) + 1)
+}
+
+/// Whether the backstop may look at the compiled programs at this sample: `others`, what its other rungs can free and what
+/// lands already, leaves the read past the line; once an episode (`spent`; one ends with a sample under the line) and a
+/// cool-down, as what a pass leaves past the line is no program's; and never where the sample the cancel would wait for
+/// (`grown` since the last) is past the top tier.
 #[allow(clippy::too_many_arguments)]
 pub fn programs_due(resident: u64, grown: u64, limit: u64, pct: i32, top_pct: u64, others: u64, spent: bool, since_ms: u64) -> bool {
     !spent
         && since_ms >= PROGRAMS_COOLDOWN_MS
         && resident.saturating_add(grown) < (limit / 100).saturating_mul(top_pct)
-        && backstop(resident, limit, pct, top_pct, u64::MAX, false).is_some_and(|s| s.trim > others)
+        && over_line(resident, limit, pct) > others
 }
 
 /// Whether this backstop sample cancels. D4314 (a) (memlead's ruling, approved): the bytes asked of running statements
@@ -382,7 +388,9 @@ mod programs_tests {
         assert!(!due(0, 0, true, u64::MAX), "spent this episode");
         assert!(!due(0, 0, false, PROGRAMS_COOLDOWN_MS - 1), "cooling down");
         assert!(!due(at(5), 0, false, u64::MAX), "the next sample would be past the top tier: cancel now");
-        assert!(!due(0, limit, false, u64::MAX), "the cheaper rungs suffice");
+        let over = over_line(at(91), limit, 90);
+        assert!(over > 0 && over_line(at(91) - over, limit, 90) == 0, "the bytes that bring the read under the line");
+        assert!(due(0, over - 1, false, u64::MAX) && !due(0, over, false, u64::MAX), "the cheaper rungs suffice");
         assert!(!programs_due(at(89), 0, limit, 90, 95, 0, false, u64::MAX), "under the line");
     }
 }

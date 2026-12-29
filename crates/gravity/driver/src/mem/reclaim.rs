@@ -547,7 +547,16 @@ pub fn program_bytes() -> u64 {
     PROGRAMS.get().map_or(0, |(bytes, _)| bytes())
 }
 
+/// The passes made over the programs: what a session filed goes at its next filing or idle release after one (exec admit
+/// `shed_when_short`). Not `mcx::memory_short_epoch`, which moves every tick memory stays short.
+static PROGRAM_PASSES: AtomicU64 = AtomicU64::new(0);
+
+pub fn program_passes() -> u64 {
+    PROGRAM_PASSES.load(Ordering::Relaxed)
+}
+
 pub fn reclaim_programs(want: u64) -> u64 {
+    PROGRAM_PASSES.fetch_add(1, Ordering::Relaxed);
     settle(PROGRAMS.get().map_or(0, |(_, reclaim)| reclaim(want)))
 }
 

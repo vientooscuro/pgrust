@@ -109,22 +109,17 @@ impl ProgramCache {
             e.last_use = self.clock;
             return;
         }
-        let bytes = program.cache_bytes();
-        // bounded("other: each turn evicts one entry (`evict_one`), until none is left")
-        while !self.l2.is_empty() && (self.l2.len() >= self.max_entries || self.l2_bytes + bytes > self.budget_bytes) {
-            self.evict_one();
-        }
-        self.clock += 1;
-        self.l2_bytes += bytes;
-        self.l2.insert(content, L2Entry { program, last_use: self.clock, bytes });
+        self.file(content, program);
     }
 
     /// File `program` under a front key (`Program::front_key`): a later `l2(front)` returns it. The
     /// entry is an L2 entry like any other (budget, eviction, `reset`).
     pub fn install(&mut self, front: ContentKey, program: Arc<Program>) {
-        if let Some(old) = self.l2.remove(&front) {
-            self.l2_bytes -= old.bytes;
-        }
+        self.take_out(front);
+        self.file(front, program);
+    }
+
+    fn file(&mut self, key: ContentKey, program: Arc<Program>) {
         // a program filed under its other key already weighs there
         let bytes = if self.l2.values().any(|e| Arc::ptr_eq(&e.program, &program)) { 0 } else { program.cache_bytes() };
         if self.l2_bytes + bytes > self.budget_bytes {
@@ -135,8 +130,17 @@ impl ProgramCache {
             self.evict_one();
         }
         self.clock += 1;
-        self.l2.insert(front, L2Entry { program, last_use: self.clock, bytes });
+        self.l2.insert(key, L2Entry { program, last_use: self.clock, bytes });
         self.l2_bytes += bytes;
+    }
+
+    /// Entry `k` out; where its program stays under another key, that one weighs it from here.
+    fn take_out(&mut self, k: ContentKey) {
+        let Some(e) = self.l2.remove(&k) else { return };
+        match self.l2.values_mut().find(|o| e.bytes != 0 && Arc::ptr_eq(&o.program, &e.program)) {
+            Some(o) => o.bytes += e.bytes,
+            None => self.l2_bytes -= e.bytes,
+        }
     }
 
     /// Every program at what it weighs now (a compiled one lost its IR), once whatever its keys.
@@ -151,8 +155,7 @@ impl ProgramCache {
     fn evict_one(&mut self) {
         let victim = self.l2.iter().min_by_key(|(_, e)| e.last_use).map(|(k, _)| *k);
         if let Some(k) = victim {
-            let e = self.l2.remove(&k).expect("victim present");
-            self.l2_bytes -= e.bytes;
+            self.take_out(k);
             self.stats.evictions += 1;
         }
     }
@@ -306,23 +309,18 @@ impl<V: Clone> SharedCache<V> {
 
     /// `insert_filed`, where a value already filed is kept only while `live` holds of it (a stale one is replaced). In a
     /// weighed tier `bytes` count in full from before the filing: a value over a quarter of the tier, or one no eviction
-    /// makes room for, is not filed.
+    /// makes room for, is not filed, and what stood under `key` stays.
     pub fn insert_over(&self, key: u128, value: V, bytes: usize, live: impl Fn(&V) -> bool) -> (V, bool) {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         // declared before the lock: what goes out drops after it is released
         let mut gone: Vec<V> = Vec::new(); // alloc: Cold
-        let standing = |s: &mut HashMap<u128, SharedEntry<V>>, gone: &mut Vec<V>| {
-            let e = s.get(&key)?;
-            if live(&e.value) {
-                e.last_use.store(self.tick(), Relaxed);
-                return Some(e.value.clone());
-            }
-            gone.extend(s.remove(&key).map(|e| e.value)); // alloc: Cold
-            self.evictions.fetch_add(1, Relaxed);
-            None
+        let standing = |s: &HashMap<u128, SharedEntry<V>>| {
+            let e = s.get(&key).filter(|e| live(&e.value))?;
+            e.last_use.store(self.tick(), Relaxed);
+            Some(e.value.clone())
         };
         if self.weigh.is_some() {
-            if let Some(v) = standing(&mut self.shard(key).write().unwrap_or_else(|e| e.into_inner()), &mut gone) {
+            if let Some(v) = standing(&self.shard(key).read().unwrap_or_else(|e| e.into_inner())) {
                 return (v, false);
             }
         }
@@ -330,12 +328,16 @@ impl<V: Clone> SharedCache<V> {
             return (value, false);
         }
         let weight = Weight::new(bytes, &self.total);
-        if self.weigh.is_some_and(|w| !self.make_room(w, &mut gone)) {
+        if self.weigh.is_some_and(|w| !self.make_room(w, key, &mut gone)) {
             return (value, false);
         }
         let mut s = self.shard(key).write().unwrap_or_else(|e| e.into_inner());
-        if let Some(v) = standing(&mut s, &mut gone) {
+        if let Some(v) = standing(&s) {
             return (v, false);
+        }
+        if let Some(old) = s.remove(&key) {
+            gone.push(old.value); // alloc: Cold
+            self.evictions.fetch_add(1, Relaxed);
         }
         let mut used: usize = if self.weigh.is_some() { 0 } else { bytes + s.values().map(|e| e.weight.bytes).sum::<usize>() };
         // bounded("other: each turn removes one entry of the shard, until none is left")
@@ -351,15 +353,19 @@ impl<V: Clone> SharedCache<V> {
         (value, true)
     }
 
-    /// Whether `total` is within the tier's budget, once every value is weighed again and, still over it, the least
-    /// recently used of all shards went (a sixteenth more than needed, so a full tier is not weighed at each filing).
-    fn make_room(&self, weigh: fn(&V) -> usize, gone: &mut Vec<V>) -> bool {
+    /// Whether `total` is within the tier's budget, once every value is weighed again and the least recently used of all
+    /// shards went, never `keep`'s, until a sixteenth of the budget is free: a full tier is not weighed at each filing.
+    fn make_room(&self, weigh: fn(&V) -> usize, keep: u128, gone: &mut Vec<V>) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let budget = self.budget_bytes * SHARDS;
         if self.total.load(Relaxed) <= budget {
             return true;
         }
         let _one = pgsync::lock(&self.room);
+        // the filing waited for made room for this one too
+        if self.total.load(Relaxed) <= budget {
+            return true;
+        }
         let mut by_use: Vec<(u64, usize, u128)> = Vec::new(); // alloc: Cold
         for (i, s) in self.shards.iter().enumerate() {
             let mut s = s.write().unwrap_or_else(|e| e.into_inner());
@@ -368,11 +374,8 @@ impl<V: Clone> SharedCache<V> {
                 by_use.push((e.last_use.load(Relaxed), i, *k)); // alloc: Cold
             }
         }
-        if self.total.load(Relaxed) <= budget {
-            return true;
-        }
         by_use.sort_unstable();
-        for (_, i, k) in by_use {
+        for (_, i, k) in by_use.into_iter().filter(|x| x.2 != keep) {
             if self.total.load(Relaxed) <= budget - budget / 16 {
                 break;
             }

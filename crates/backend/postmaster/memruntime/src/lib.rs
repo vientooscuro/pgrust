@@ -2149,7 +2149,8 @@ pub fn set_backstop_programs(bytes: fn() -> u64, reclaim: fn(u64) -> u64) {
     let _ = PROGRAMS.set((bytes, reclaim));
 }
 
-/// The bytes of programs this sample may free beside `others`, the other rungs' (0: not due).
+/// The bytes of programs this sample may free beside `others`, the other rungs' and the landing ones; 0: not due, or both
+/// together leave the read past the line, so a pass would cost its compiles and the cancel come all the same.
 fn programs_now(resident: u64, before: u64, limit: u64, pct: i32, top: u64, others: u64) -> u64 {
     let Some((bytes, _)) = PROGRAMS.get() else { return 0 };
     let since = match PROGRAMS_AT_MS.load(Ordering::Relaxed) {
@@ -2159,11 +2160,12 @@ fn programs_now(resident: u64, before: u64, limit: u64, pct: i32, top: u64, othe
     if !mempolicy::watchdog::programs_due(resident, resident.saturating_sub(before), limit, pct, top, others, PROGRAMS_SPENT.load(Ordering::Relaxed), since) {
         return 0;
     }
-    bytes()
+    PROGRAMS_SPENT.store(true, Ordering::Relaxed);
+    let can = bytes();
+    if others.saturating_add(can) >= mempolicy::watchdog::over_line(resident, limit, pct) { can } else { 0 }
 }
 
 fn free_programs(want: u64) -> u64 {
-    PROGRAMS_SPENT.store(true, Ordering::Relaxed);
     PROGRAMS_AT_MS.store(WATCH_MS.load(Ordering::Relaxed), Ordering::Relaxed);
     // the sessions' holds on them go at their next filing or idle release
     mcx::memory_short_now();
@@ -2324,14 +2326,18 @@ fn backstop_sample(resident: u64, limit: u64, pct: i32, top: u64) -> Option<bool
     let trimmed = BACKSTOP_TRIMMED.load(Ordering::Relaxed);
     mempolicy::watchdog::cancel_at(resident, limit, pct)?;
     let others = backstop_bytes();
-    let programs = programs_now(resident, LAST_SAMPLE.load(Ordering::Relaxed), limit, pct, top, others);
-    let step = mempolicy::watchdog::backstop(resident, limit, pct, top, others.saturating_add(programs), trimmed)?;
-    // R1 before the cache rungs, in the same pass (memlead section 11: the asks go out, the ladder moves on)
+    // R1 before the cache rungs, in the same pass (memlead section 11: the asks go out, the ladder moves on), and before
+    // the programs are looked at: what it asked back lands by itself
     rung_return_allocator_memory(resident);
+    let landing = mcx::governor::decide_inputs().pending.saturating_add(pool_r1_landing());
+    let programs = programs_now(resident, LAST_SAMPLE.load(Ordering::Relaxed), limit, pct, top, others.saturating_add(landing));
+    let mut step = mempolicy::watchdog::backstop(resident, limit, pct, top, others.saturating_add(programs), trimmed)?;
     if step.trim != 0 {
         let mut freed = backstop_reclaim(step.trim);
         if programs != 0 && freed < step.trim {
             freed = freed.saturating_add(free_programs(step.trim - freed));
+            // a pass that left the read past the line holds no cancel
+            step.cancel |= mempolicy::watchdog::over_line(resident, limit, pct) > freed.saturating_add(landing);
         }
         if freed != 0 {
             log_line(&format!(
@@ -3114,10 +3120,20 @@ mod tests {
         // the compiled programs: one pass while the read stays past the line, whatever it freed (a neighbour's bytes), and
         // none in the cool-down after it, a new episode's either
         static PASSES: AtomicU8 = AtomicU8::new(0);
-        set_backstop_programs(|| GIB, |_| {
+        static CAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(GIB);
+        static FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        set_backstop_programs(|| CAN.load(Ordering::Relaxed), |_| {
             PASSES.fetch_add(1, Ordering::Relaxed);
-            0
+            FREED.load(Ordering::Relaxed)
         });
+        static LANDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        *POOL_LANDING.lock().unwrap() = Some(|| LANDING.load(Ordering::Relaxed));
+        let fresh = |before: u64| {
+            PROGRAMS_SPENT.store(false, Ordering::Relaxed);
+            PROGRAMS_AT_MS.store(u64::MAX, Ordering::Relaxed);
+            LAST_SAMPLE.store(before, Ordering::Relaxed);
+            BACKSTOP_TRIMMED.store(false, Ordering::Relaxed);
+        };
         let passes = |n: u32| {
             (0..n).for_each(|_| drop(backstop_sample(at(91), limit, 90, 95)));
             PASSES.load(Ordering::Relaxed)
@@ -3128,15 +3144,23 @@ mod tests {
         assert_eq!(passes(1200), 1);
         WATCH_MS.fetch_add(mempolicy::watchdog::PROGRAMS_COOLDOWN_MS, Ordering::Relaxed);
         assert_eq!(passes(1200), 2);
-        (PROGRAMS_SPENT.store(false, Ordering::Relaxed), PROGRAMS_AT_MS.store(u64::MAX, Ordering::Relaxed));
-        LAST_SAMPLE.store(at(94), Ordering::Relaxed);
-        BACKSTOP_TRIMMED.store(false, Ordering::Relaxed);
-        assert_eq!((backstop_sample(at(94), limit, 90, 95), passes(0)), (Some(false), 3), "a pass: its cancel waits a sample");
-        (PROGRAMS_SPENT.store(false, Ordering::Relaxed), PROGRAMS_AT_MS.store(u64::MAX, Ordering::Relaxed));
-        LAST_SAMPLE.store(at(90), Ordering::Relaxed);
-        BACKSTOP_TRIMMED.store(false, Ordering::Relaxed);
-        assert_eq!((backstop_sample(at(93), limit, 90, 95), passes(0)), (Some(true), 3), "growing past the top tier: at once");
+        fresh(at(94));
+        assert_eq!((backstop_sample(at(94), limit, 90, 95), passes(0)), (Some(true), 3), "a pass that freed nothing holds no cancel");
+        fresh(at(94));
+        FREED.store(at(5), Ordering::Relaxed);
+        assert_eq!((backstop_sample(at(94), limit, 90, 95), passes(0)), (Some(false), 4), "one that freed enough: a sample's wait");
+        fresh(at(94));
+        CAN.store(at(1), Ordering::Relaxed);
+        assert_eq!((backstop_sample(at(94), limit, 90, 95), passes(0)), (Some(true), 4), "programs that cannot cover it stay");
+        CAN.store(GIB, Ordering::Relaxed);
+        fresh(at(94));
+        LANDING.store(at(5), Ordering::Relaxed);
+        assert_eq!((backstop_sample(at(94), limit, 90, 95), passes(0)), (Some(true), 4), "the pool's bytes on their way cover it");
+        LANDING.store(0, Ordering::Relaxed);
+        fresh(at(90));
+        assert_eq!((backstop_sample(at(93), limit, 90, 95), passes(0)), (Some(true), 4), "growing past the top tier: at once");
         PROGRAMS_SPENT.store(true, Ordering::Relaxed);
+        *POOL_LANDING.lock().unwrap() = None;
         go_tx.send(()).unwrap();
         let (asked, canceled) = stmt.join().unwrap();
         assert!(asked != 0 && !canceled, "the statement read an ask, never a cancel (the sample itself cancels nobody)");

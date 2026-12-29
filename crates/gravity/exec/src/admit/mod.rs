@@ -2274,11 +2274,11 @@ fn file_at(b: &mut Backend, key: ContentKey, h: &Filed) {
     level_file(key, h);
 }
 
-/// REACH: once the reclaimer or the watchdog found memory short, what this level and thread filed goes before the next
+/// REACH: once the memory watchdog made a pass over the programs, what this level and thread filed goes before the next
 /// filing, or at the session's idle release.
 pub(crate) fn shed_when_short(b: &mut Backend) {
-    let short = mcx::memory_short_epoch();
-    if core::mem::replace(&mut b.short, short) != short {
+    let passes = gravity_driver::mem::reclaim::program_passes();
+    if core::mem::replace(&mut b.passes, passes) != passes {
         b.cache.reset();
         b.graph_words.clear();
         b.graph_registry.clear();
@@ -2352,13 +2352,15 @@ impl LevelTier {
     /// Every filing at what its programs weigh now, once whatever its keys; then the least recently used go until an
     /// eighth of either bound is free, so a full tier is not weighed at each filing.
     fn make_room(&mut self) {
+        let mut by_use: Vec<(u64, ContentKey)> = self.filed.iter().map(|(k, f)| (f.used, *k)).collect(); // alloc: Cold
+        by_use.sort_unstable_by_key(|x| x.0);
+        // under the key that goes last: the program stays as long as that does
         let mut seen = std::collections::HashSet::new(); // alloc: Cold
-        for f in self.filed.values_mut() {
+        for (_, k) in by_use.iter().rev() {
+            let Some(f) = self.filed.get_mut(k) else { continue };
             f.bytes = if seen.insert(Arc::as_ptr(&f.filed.0)) { level_weight(&f.filed.0, &f.filed.1) } else { 0 }; // alloc: Cold
         }
         self.bytes = self.filed.values().map(|f| f.bytes).sum();
-        let mut by_use: Vec<(u64, ContentKey)> = self.filed.iter().map(|(k, f)| (f.used, *k)).collect(); // alloc: Cold
-        by_use.sort_unstable_by_key(|x| x.0);
         for (_, k) in by_use {
             if self.bytes <= LEVEL_BYTES / 8 * 7 && self.filed.len() <= MEMO_ENTRIES / 8 * 7 {
                 break;
@@ -2590,16 +2592,23 @@ pub(crate) fn free_programs(want: u64) -> u64 {
         if gone >= most || pg_clock::mono_ns() - t0 > PASS_NS {
             break;
         }
+        let mut took = false;
         for k in t.keys {
             let Some(s) = SHARED.get().filter(|s| s.peek(k).is_some_and(|(p, _)| Arc::as_ptr(&p) == t.program)) else { continue };
             if let Some((p, tpl)) = s.take(k) {
                 modules.extend(p.code_modules()); // alloc: Cold
                 mappings.extend(p.code_mappings()); // alloc: Cold
                 drop((p, tpl));
+                took = true;
             }
         }
-        t.fronts.into_iter().for_each(front_tier::take);
-        gone += t.bytes;
+        for k in t.fronts {
+            took |= front_tier::take(k, |p| {
+                modules.extend(p.code_modules()); // alloc: Cold
+                mappings.extend(p.code_mappings()); // alloc: Cold
+            });
+        }
+        gone += if took { t.bytes } else { 0 };
     }
     // their modules after them: the code cache holds each once more
     gravity_backend::cache::release(&modules, &mappings);
@@ -3856,6 +3865,23 @@ mod pass_tests {
         t.make_room();
         assert_eq!(t.filed.len(), MEMO_ENTRIES / 8 * 7);
         assert!(!t.filed.contains_key(&ContentKey(MEMO_ENTRIES as u128)) && t.filed.contains_key(&ContentKey(MEMO_ENTRIES as u128 - 1)));
-        assert!(t.bytes <= level_weight(&h.0, &h.1), "one program under every key");
+        assert_eq!(t.bytes, level_weight(&h.0, &h.1), "one program under every key, weighed under one that stayed");
+    }
+
+    /// Memory that stays short moves its epoch every tick: a session keeps what it filed, private programs with it, until
+    /// the watchdog made a pass over the programs.
+    #[test]
+    fn a_session_sheds_after_a_pass_not_at_every_short_tick() {
+        let mut b = Backend::new_for_test();
+        let (one, two) = (ContentKey(0x5ed_0001), ContentKey(0x5ed_0002));
+        file_here(&mut b, one, &filing());
+        for _ in 0..3 {
+            mcx::memory_short_now();
+            file_here(&mut b, two, &filing());
+        }
+        assert!(b.graph_words.contains_key(&one) && b.cache.l2(one).is_some());
+        gravity_driver::mem::reclaim::reclaim_programs(0);
+        file_here(&mut b, two, &filing());
+        assert!(!b.graph_words.contains_key(&one) && b.cache.l2(one).is_none() && b.graph_words.contains_key(&two));
     }
 }
