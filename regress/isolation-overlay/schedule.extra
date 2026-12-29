@@ -562,3 +562,4 @@ test: gate-subplan-again
 test: pulled-held-build
 test: pulled-raising-sort
 test: write-cte-partition-move
+test: merge-rescan-kept-sort

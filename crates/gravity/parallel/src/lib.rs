@@ -753,7 +753,7 @@ pub fn pull_late<R>(entry: &mut Entry, exec: &mut Exec, binding: &mut Binding<'_
 /// D2816: a lazy build's wait (`Entry::build_wait`) runs the producers fed into the build out of order, in program order.
 /// A pulled set's last member among them (`Plan::pull_readers`: a merge join's pulled inner, which feeds the build through
 /// the merge) is stepped past as the producer order steps it, its store opened zeroed for its readers (`skip_pulled`), so
-/// its reader's first pull opens and calls it (`Entry::pull_nested`). Run whole here, it stayed opened but not parked, and
+/// its reader's first pull opens and calls it (`Entry::pull_nested`), its producers first (`pulled_feed`). Run whole here, it stayed opened but not parked, and
 /// that pull called it on under its reader's regions (PostgreSQL fetches a merge's inner only as the merge reads it, also
 /// inside a Hash or Sort it builds at its parent's first outer row). `true`: stepped past.
 /// D3524: so is a rerun set's member whose owner is fed into the build too (not open yet: it runs later in this wait):
@@ -774,10 +774,22 @@ pub fn skip_in_wait(entry: &mut Entry, exec: &mut Exec, plan: &dyn Plan, p: usiz
     match owner {
         Some(o) if readers.is_empty() => entry.skip_rerun(exec, o)?,
         Some(o) => entry.skip_rearmed(exec, o, &readers)?,
+        None if readers.is_empty() && pulled_feed(exec.node().program(), p) => entry.skip_deferred(exec),
         None if readers.is_empty() => return Ok(false),
         None => entry.skip_pulled(exec, &readers)?,
     }
     Ok(true)
+}
+
+/// Whether a pulled set's first pull runs producer `p` (`Entry::pull_nested`: not one lazy for a member): run in the wait
+/// too, it folded a second time into the table it had finished ('phase-1 table shape').
+fn pulled_feed(program: &gravity_program::Program, p: usize) -> bool {
+    let protos = program.v4.as_deref().map_or(&[][..], |d| &d.protos[..]);
+    protos.iter().filter(|x| gravity_program::protos::pulled(x) && x.pipeline as usize != p).any(|x| {
+        let m = program.members(x.pipeline as usize).members;
+        let holds = |q: usize| m.iter().any(|&y| y as usize == q);
+        holds(p) && !usize::try_from(program.pipelines[p].lazy_for).is_ok_and(holds)
+    })
 }
 
 pub fn run_program(entry: &mut Entry, exec: &mut Exec, binding: &mut Binding<'_>, derive: &mut dyn Derive, pool: &dyn Pool, plan: &dyn Plan) -> Result<u64> {
