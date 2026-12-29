@@ -1,0 +1,39 @@
+Parsed test spec with 1 sessions
+
+starting permutation: del rows
+step del: WITH c AS MATERIALIZED (SELECT k FROM ds) DELETE FROM dt WHERE a >= NULL::int AND NOT EXISTS (SELECT 1 FROM c WHERE c.k = dt.a) RETURNING *;
+a|b
+-+-
+(0 rows)
+
+step rows: SELECT * FROM dt ORDER BY a;
+a|b
+-+-
+1|1
+2|2
+(2 rows)
+
+
+starting permutation: upd rows
+step upd: WITH c AS MATERIALIZED (SELECT k FROM ds) UPDATE dt SET b = 5 WHERE false AND NOT EXISTS (SELECT 1 FROM c WHERE c.k = dt.a) RETURNING *;
+a|b
+-+-
+(0 rows)
+
+step rows: SELECT * FROM dt ORDER BY a;
+a|b
+-+-
+1|1
+2|2
+(2 rows)
+
+
+starting permutation: join rows
+step join: WITH c AS MATERIALIZED (SELECT k FROM ds) UPDATE dt SET b = c.k FROM c WHERE c.k = dt.a AND 1 = 0;
+step rows: SELECT * FROM dt ORDER BY a;
+a|b
+-+-
+1|1
+2|2
+(2 rows)
+
