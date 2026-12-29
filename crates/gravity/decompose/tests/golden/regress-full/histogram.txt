@@ -19,7 +19,7 @@ mapped kinds in served fixtures:
   Hash 571
   HashJoin 571
   FunctionScan 543
-  SubPlan 539
+  SubPlan 538
   Append 508
   NestLoopParam 453
   ValuesScan 289

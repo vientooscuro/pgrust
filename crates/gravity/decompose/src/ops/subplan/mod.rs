@@ -53,64 +53,97 @@ pub fn map_stmt(b: &mut Builder<'_, '_>) -> Result<(), Refusal> {
     Ok(())
 }
 
-// Rewriting a projection can leave a chain of SELECT CTEs whose
-// only readers are other CTEs in the chain. PostgreSQL initializes
-// these plans (including permission checks), but never pulls a row.
-// Be conservative about nested subplans and keep every modifying CTE.
+/// Some WITH query of the statement has no reader left (`unread`).
 pub fn unread_ctes(stmt: &types_nodes::plannodes::PlannedStmt<'_>) -> bool {
-    if stmt.subplans.is_nil() || stmt.hasModifyingCTE || !stmt.rowMarks.is_nil()
+    unread(stmt) != 0
+}
+
+/// The statement's WITH queries (bit = plan id) that nothing it runs scans: their readers are other such queries, or
+/// subplans the planner left in the statement when it dropped the relation that called them. PostgreSQL initializes
+/// these plans (including permission checks), but never pulls a row. Every modifying CTE is kept.
+fn unread(stmt: &types_nodes::plannodes::PlannedStmt<'_>) -> u128 {
+    if stmt.subplans.is_nil() || stmt.subplans.len() > 126 || stmt.hasModifyingCTE || !stmt.rowMarks.is_nil()
         || !stmt.partPruneInfos.is_nil() || stmt.commandType != types_nodes::CmdType::CMD_SELECT
     {
-        return false;
+        return 0;
     }
-    let Some(root) = stmt.planTree else { return false };
-    let Some(plan) = root.as_plan() else { return false };
-    let ctes = || plan.initPlan.iter().filter_map(|n| n.as_sub_plan())
-        .filter(|s| s.subLinkType == SubLinkType::CTE_SUBLINK);
-    if ctes().next().is_none() {
-        return false;
+    let Some(root) = stmt.planTree else { return 0 };
+    let mut ctes = 0u128;
+    for r in core::iter::once(root).chain(stmt.subplans.iter().flatten()) {
+        crate::rerun::each_node(r, &mut |n| {
+            let links = n.as_plan().into_iter().flat_map(|p| p.initPlan.iter()).filter_map(|x| x.as_sub_plan());
+            ctes |= links.filter(|s| s.subLinkType == SubLinkType::CTE_SUBLINK).fold(0, |m, s| m | bit(s.plan_id));
+        });
     }
-    let reads = |n| {
-        let mut read = false;
-        crate::rerun::each_node(n, &mut |x| read |= x.node_tag() == NodeTag::T_CteScan);
-        read
-    };
-    !reads(root) && (calls_none(root) || !stmt.subplans.iter().enumerate().any(|(i, n)| {
-        n.is_some_and(|n| !ctes().any(|s| s.plan_id == i as i32 + 1) && reads(n))
-    }))
+    if ctes == 0 {
+        return 0;
+    }
+    let others = (1..=stmt.subplans.len() as i32).fold(0, |m, i| m | bit(i)) & !ctes;
+    let runs = |n| reached(n).unwrap_or_else(|scanned| scanned | others);
+    let (mut run, mut done) = (runs(root), 0u128);
+    while run & !done != 0 {
+        let i = (run & !done).trailing_zeros();
+        done |= 1 << i;
+        if let Some(Some(n)) = stmt.subplans.iter().nth(i as usize - 1) {
+            run |= runs(n);
+        }
+    }
+    ctes & !run
 }
 
-/// The tree under `root` runs no subplan but its CTEs' (one left in the statement by a join the planner dropped with a
-/// false qual reads nothing). Asked of the nodes such a tree is made of; any other node: false.
-fn calls_none(root: Node<'_>) -> bool {
-    let mut none = true;
+fn bit(plan_id: i32) -> u128 {
+    if (1..=126).contains(&plan_id) { 1 << plan_id } else { 0 }
+}
+
+/// The subplans the tree under `root` runs: the CTEs it scans and those its expressions and InitPlans call. `Err` with the
+/// scanned ones when it holds a node whose expressions are not listed here.
+fn reached(root: Node<'_>) -> Result<u128, u128> {
+    let (mut scanned, mut called, mut known) = (0u128, 0u128, true);
     crate::rerun::each_node(root, &mut |n| {
-        let own: [Option<Node<'_>>; 2] = match n.node_tag() {
-            NodeTag::T_Result => [n.as_result().and_then(|r| r.resconstantqual), None],
-            NodeTag::T_Limit => n.as_limit().map_or([None; 2], |l| [l.limitOffset, l.limitCount]),
-            NodeTag::T_WindowAgg => n.as_window_agg().map_or([None; 2], |w| [w.startOffset, w.endOffset]),
-            NodeTag::T_Agg | NodeTag::T_Sort | NodeTag::T_IncrementalSort | NodeTag::T_Unique | NodeTag::T_SubqueryScan => [None; 2],
-            _ => {
-                none = false;
-                return;
+        let mut own: [Option<&NodeList<'_>>; 4] = [None; 4];
+        let mut ones: [Option<Node<'_>>; 2] = [None; 2];
+        match n.node_tag() {
+            NodeTag::T_CteScan => scanned |= n.as_cte_scan().map_or(0, |c| bit(c.ctePlanId)),
+            NodeTag::T_Result => ones[0] = n.as_result().and_then(|r| r.resconstantqual),
+            NodeTag::T_Limit => ones = n.as_limit().map_or(ones, |l| [l.limitOffset, l.limitCount]),
+            NodeTag::T_WindowAgg => {
+                (own[0], ones) = n.as_window_agg().map_or((None, ones), |w| (Some(&w.runCondition), [w.startOffset, w.endOffset]));
             }
+            NodeTag::T_HashJoin => own = n.as_hash_join().map_or(own, |j| [Some(&j.join.joinqual), Some(&j.hashclauses), Some(&j.hashkeys), None]),
+            NodeTag::T_MergeJoin => own = n.as_merge_join().map_or(own, |j| [Some(&j.join.joinqual), Some(&j.mergeclauses), None, None]),
+            NodeTag::T_NestLoop => own[0] = n.as_nest_loop().map(|j| &j.join.joinqual),
+            NodeTag::T_Hash => own[0] = n.as_hash().map(|h| &h.hashkeys),
+            NodeTag::T_Memoize => own[0] = n.as_memoize().map(|m| &m.param_exprs),
+            NodeTag::T_IndexScan => own = n.as_index_scan().map_or(own, |s| [&s.indexqual, &s.indexqualorig, &s.indexorderby, &s.indexorderbyorig].map(Some)),
+            NodeTag::T_IndexOnlyScan => own = n.as_index_only_scan().map_or(own, |s| [Some(&s.indexqual), Some(&s.recheckqual), Some(&s.indexorderby), None]),
+            NodeTag::T_BitmapHeapScan => own[0] = n.as_bitmap_heap_scan().map(|s| &s.bitmapqualorig),
+            NodeTag::T_BitmapIndexScan => own = n.as_bitmap_index_scan().map_or(own, |s| [Some(&s.indexqual), Some(&s.indexqualorig), None, None]),
+            NodeTag::T_Agg | NodeTag::T_Group | NodeTag::T_Sort | NodeTag::T_IncrementalSort | NodeTag::T_Unique | NodeTag::T_SetOp | NodeTag::T_SubqueryScan
+            | NodeTag::T_Append | NodeTag::T_MergeAppend | NodeTag::T_Material | NodeTag::T_SeqScan => {}
+            _ => known = false,
+        }
+        let Some(p) = n.as_plan() else {
+            known = false;
+            return;
         };
-        let Some(p) = n.as_plan() else { return };
-        none &= p.initPlan.iter().filter_map(|x| x.as_sub_plan()).all(|s| s.subLinkType == SubLinkType::CTE_SUBLINK);
-        none &= p.targetlist.iter().chain(p.qual.iter()).chain(own.into_iter().flatten()).all(subless);
-        none &= n.as_window_agg().is_none_or(|w| w.runCondition.iter().all(subless));
+        // a CTE's own InitPlan runs it only by a scan
+        called |= p.initPlan.iter().filter_map(|x| x.as_sub_plan()).filter(|s| s.subLinkType != SubLinkType::CTE_SUBLINK).fold(0, |m, s| m | bit(s.plan_id));
+        for e in p.targetlist.iter().chain(p.qual.iter()).chain(own.into_iter().flatten().flat_map(|l| l.iter())).chain(ones.into_iter().flatten()) {
+            known &= calls(e, &mut called);
+        }
     });
-    none
+    if known { Ok(scanned | called) } else { Err(scanned | called) }
 }
 
-/// Expression tree `n` holds no SubPlan, every node of it known.
-fn subless(n: Node<'_>) -> bool {
+/// The SubPlans expression tree `n` calls, into `called`; false when a node of it is not known.
+fn calls(n: Node<'_>, called: &mut u128) -> bool {
     crate::walk::stack_check();
-    if matches!(n.node_tag(), NodeTag::T_SubPlan | NodeTag::T_AlternativeSubPlan) {
+    if n.node_tag() == NodeTag::T_AlternativeSubPlan {
         return false;
     }
+    *called |= n.as_sub_plan().map_or(0, |s| bit(s.plan_id));
     let mut ok = true;
-    let known = expr::kids(n, &mut |c| ok = ok && subless(c));
+    let known = expr::kids(n, &mut |c| ok &= calls(c, called));
     known && ok
 }
 
@@ -119,9 +152,8 @@ fn subless(n: Node<'_>) -> bool {
 pub fn map_init_plans<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> Result<(), Refusal> {
     let plan = node.as_plan().unwrap();
     let id = plan.plan_node_id;
-    let skip_ctes = !plan.initPlan.is_nil()
-        && b.stmt.planTree.and_then(|n| n.as_plan()).is_some_and(|p| core::ptr::eq(p, plan))
-        && unread_ctes(b.stmt);
+    let holds = plan.initPlan.iter().filter_map(|n| n.as_sub_plan()).any(|s| s.subLinkType == SubLinkType::CTE_SUBLINK);
+    let skipped = if holds { unread(b.stmt) } else { 0 };
     for n in plan.initPlan.iter() {
         let s = n.as_sub_plan().ok_or(Refusal::shape(k, id, "an initPlan entry that is not a SubPlan"))?;
         if !s.parParam.is_nil() || !s.args.is_nil() {
@@ -131,7 +163,7 @@ pub fn map_init_plans<'p>(b: &mut Builder<'p, '_>, node: Node<'p>, k: Kind) -> R
         let root = root_of(b, s.plan_id, Kind::SubPlan, id)?;
         match link {
             SubLink::Cte => {
-                if skip_ctes {
+                if skipped & bit(s.plan_id) != 0 {
                     continue;
                 }
                 let cols = crate::facts::demand::cte::cte_cols(b, s.plan_id);

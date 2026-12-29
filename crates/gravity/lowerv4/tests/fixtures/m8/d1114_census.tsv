@@ -72,7 +72,6 @@ plans/regress-full/truncate-002.plan	p5	streamed-arm
 plans/regress-full/union-038.plan	p4	streamed-arm
 plans/regress-full/updatable_views-109.plan	p2	on-demand
 plans/regress-full/with-074.plan	p2	pulled
-plans/regress-full/with-076.plan	p1	pulled
 plans/regress-full/with-085.plan	p3	on-demand
 plans/regress-full/with-086.plan	p3	pulled
 plans/regress-full/with-089.plan	p2	pulled
