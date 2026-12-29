@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gravity_abi::Ctx;
-use gravity_program::{Arena, Cmd, Code, Generation, Handle, IndexPlan, Layout, OutCol, PlanKey, Program, ProgramCache, SiteDesc, WritePlan};
+use gravity_program::{Arena, Cmd, Code, ContentKey, Generation, Handle, IndexPlan, Layout, OutCol, PlanKey, Program, ProgramCache, SiteDesc, WritePlan};
 
 unsafe extern "C-unwind" fn fake_entry(_ctx: *mut Ctx) -> i64 {
     gravity_abi::status::DONE
