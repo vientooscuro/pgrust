@@ -551,3 +551,4 @@ test: rerun-failed-once
 test: masked-limit
 test: union-arm-sites
 test: gate-shared-cte
+test: gate-any-subplan

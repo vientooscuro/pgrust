@@ -419,6 +419,14 @@ fn limit_feeder<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> Option<PgBox<'g, dyn S
                 op if crate::graph::step_kind(op) == KindId::StepLimit => full_check(px, k, q, j),
                 // D2571: a qual that calls is evaluated once per call: by the gate's own step over a quiet `k`, else by this
                 // check, whose verdict the gate's step reads (`Gate::fed`)
+                Op::Gate(n) if feeds_alone(gx, k, q, j, false) && (gravity_decompose::expr::has_subplan(*n) || bound_later(px, k, q, *n)) => {
+                    // (a SubPlan's test only a step of `q` evaluates) `k` runs whether or not the gate ever opens: a raise of its own only under a licence to run ahead
+                    let raises = gravity_decompose::effects::Effects::RAISES;
+                    if !(r.quiet || crate::effects::visible::merge::quiet(gx, k, usize::MAX)) && px.run_ahead(k, raises).or_else(|| px.ahead_unchecked(k, raises)).is_none() {
+                        crate::refuse!(qp.node_id, Reason::Shape { why: ShapeWhy(LATE_GATE) })
+                    }
+                    None
+                }
                 Op::Gate(n) if feeds_alone(gx, k, q, j, false) && qual_calls(gx, *n) => {
                     let exec = n.as_list().map_or_else(|| has_exec(*n), |l| l.iter().any(has_exec));
                     match r.quiet {
@@ -433,14 +441,6 @@ fn limit_feeder<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> Option<PgBox<'g, dyn S
                             Some(Check::Gate(g))
                         }
                     }
-                }
-                Op::Gate(n) if feeds_alone(gx, k, q, j, false) && bound_later(px, k, q, *n) => {
-                    // `k` runs whether or not the gate ever opens: a raise of its own only under a licence to run ahead
-                    let raises = gravity_decompose::effects::Effects::RAISES;
-                    if !(r.quiet || crate::effects::visible::merge::quiet(gx, k, usize::MAX)) && px.run_ahead(k, raises).or_else(|| px.ahead_unchecked(k, raises)).is_none() {
-                        crate::refuse!(qp.node_id, Reason::Shape { why: ShapeWhy(LATE_GATE) })
-                    }
-                    None
                 }
                 // D1755: a qual over a per-execution parameter (an InitPlan's) too, but not where a mask may skip `q`
                 Op::Gate(n) if feeds_alone(gx, k, q, j, false) => {
@@ -543,7 +543,7 @@ pub(crate) fn checks_gate(px: &mut Px<'_, '_>, k: usize, q: usize, j: usize) -> 
     let Op::Gate(n) = gx.pipelines()[q].ops[j] else { return false };
     let exec = n.as_list().map_or_else(|| has_exec(n), |l| l.iter().any(has_exec));
     let r = Reach::of(gx, k);
-    q > k && !exec && !qual_calls(gx, n) && r.holds(q, j) && !r.masked(q, j) && feeds_alone(gx, k, q, j, false)
+    q > k && !exec && !qual_calls(gx, n) && !gravity_decompose::expr::has_subplan(n) && r.holds(q, j) && !r.masked(q, j) && feeds_alone(gx, k, q, j, false)
 }
 
 /// Construct C2 (b), the run-ahead tracer's stamp only (frame/program.rs `checks_results`): whether the feeder of graph
@@ -555,7 +555,7 @@ pub(crate) fn feeder_checks_gate(px: &mut Px<'_, '_>, k: usize, q: usize, j: usi
     let gx = px.gx;
     let Op::Gate(n) = gx.pipelines()[q].ops[j] else { return false };
     let r = Reach::of(gx, k);
-    if q <= k || !r.holds(q, j) || !feeds_alone(gx, k, q, j, false) {
+    if q <= k || gravity_decompose::expr::has_subplan(n) || !r.holds(q, j) || !feeds_alone(gx, k, q, j, false) {
         return false;
     }
     let exec = n.as_list().map_or_else(|| has_exec(n), |l| l.iter().any(has_exec));
