@@ -670,6 +670,9 @@ impl<'mcx, D: Copy + Default, R: Deref<Target = RelationData<'mcx>>> ReadStream<
         self.distance = 0;
         self.buffered_blocknum = InvalidBlockNumber;
         self.fast_path = false;
+        // unlike C, whose drain issues it: an ending scan reads nothing more, and with every local buffer pinned the read
+        // would fail the close (its forwarded buffers are released below)
+        self.pending_read_nblocks = 0;
 
         let mut no_more = |_: &mut D| -> PgResult<BlockNumber> { Ok(InvalidBlockNumber) };
         loop {

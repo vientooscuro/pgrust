@@ -458,6 +458,33 @@ fn reset_releases_lookahead_and_restarts() {
     assert_no_pins();
 }
 
+/// A scan ended early drops the read it has queued: with every local buffer pinned that read would fail the close.
+#[test]
+fn an_ended_stream_starts_no_read() {
+    let mut queued = 0;
+    for additional in [0, 1, 3, 16] {
+        for hits in [&[][..], &[0, 1, 5, 6]] {
+            for taken in 1..14 {
+                let _g = setup(4, 4, hits);
+                ADDITIONAL.store(additional, Ordering::Relaxed);
+                let mut s = begin::<()>(READ_STREAM_DEFAULT);
+                let mut it = 0..;
+                let mut cb = |_: &mut ()| -> PgResult<BlockNumber> { Ok(it.next().unwrap()) };
+                for _ in 0..taken {
+                    let b = s.next_buffer(&mut cb).unwrap();
+                    bufmgr_seams::release_buffer::call(b).unwrap();
+                }
+                queued += (s.pending_read_nblocks > 0) as i32;
+                let started = with(|f| f.ios.len());
+                s.end().unwrap();
+                assert_eq!(with(|f| f.ios.len()), started, "{additional} {hits:?} {taken}");
+                assert_no_pins();
+            }
+        }
+    }
+    assert!(queued > 0, "no case ended over a queued read");
+}
+
 #[test]
 fn drop_mid_stream_releases_pins() {
     let _g = setup(4, 4, &[3]);
