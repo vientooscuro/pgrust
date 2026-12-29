@@ -1,0 +1,240 @@
+Parsed test spec with 1 sessions
+
+starting permutation: a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 rows
+step a1: WITH i AS (INSERT INTO ba(v) VALUES ('X') RETURNING id), u AS (UPDATE bb SET v = 'c' WHERE id = 3) SELECT id > 0 FROM i;
+?column?
+--------
+t       
+(1 row)
+
+step a2: WITH i AS (INSERT INTO ba(v) VALUES ('Y') RETURNING id) SELECT count(*) FROM bt WHERE owner = (SELECT buid());
+count
+-----
+    3
+(1 row)
+
+step a3: WITH s AS MATERIALIZED (SELECT bslug(v) v FROM bb), i AS (INSERT INTO ba(v) SELECT v FROM s RETURNING id) SELECT (SELECT count(*) FROM s), (SELECT count(*) FROM i);
+count|count
+-----+-----
+    5|    5
+(1 row)
+
+step a4: WITH x AS (INSERT INTO ba(v) VALUES ('W') RETURNING id), y AS (UPDATE bb SET v = 'd' WHERE id = 2 RETURNING id) SELECT (SELECT id > 0 FROM x), (SELECT id FROM y);
+?column?|id
+--------+--
+t       | 2
+(1 row)
+
+step a5: WITH u AS (UPDATE bb SET v = 'q' WHERE id = 6 RETURNING id) INSERT INTO ba(v) SELECT 'z' WHERE NOT EXISTS (SELECT 1 FROM u);
+step a6: WITH u AS (UPDATE bp SET v = v || '!' WHERE id > 5 RETURNING id), i AS (INSERT INTO ba(v) VALUES ('p')) SELECT count(*) FROM u;
+count
+-----
+    3
+(1 row)
+
+step a7: WITH m AS (MERGE INTO bb USING bt ON bb.id = bt.id WHEN MATCHED AND bt.id = 1 THEN UPDATE SET v = 'm' WHEN NOT MATCHED THEN INSERT (id, v) VALUES (bt.id, 'n') RETURNING bb.id), i AS (INSERT INTO ba(v) VALUES ('M')) SELECT count(*) FROM m;
+count
+-----
+    2
+(1 row)
+
+step a8: WITH o AS (INSERT INTO bb(id, v) VALUES (1, 'o'), (8, 'o') ON CONFLICT (id) DO UPDATE SET v = excluded.v || 'u' RETURNING id), i AS (INSERT INTO ba(v) VALUES ('O') RETURNING id) SELECT (SELECT count(*) FROM o), (SELECT count(*) FROM i);
+count|count
+-----+-----
+    2|    1
+(1 row)
+
+step a9: WITH u AS (UPDATE bb SET v = 'j' WHERE id < 3 RETURNING id), i AS (INSERT INTO ba(v) VALUES ('J')) SELECT u.id, bt.owner FROM u JOIN bt USING (id) ORDER BY 1;
+id|owner
+--+-----
+ 1|    1
+ 2|    0
+(2 rows)
+
+step a10: WITH d AS (DELETE FROM bb WHERE id = 5 RETURNING id, v) INSERT INTO ba(v) SELECT v FROM d;
+step rows: SELECT id, v, updated_at IS NOT NULL t FROM ba ORDER BY id; SELECT id, v, updated_at IS NOT NULL t FROM bb ORDER BY id; SELECT * FROM bp ORDER BY id;
+id|v |t
+--+--+-
+ 1|x |t
+ 2|y |t
+ 3|b1|t
+ 4|b2|t
+ 5|b4|t
+ 6|b5|t
+ 7|c |t
+ 8|w |t
+ 9|z |t
+10|p |t
+11|m |t
+12|o |t
+13|j |t
+14|b5|t
+(14 rows)
+
+id|v |t
+--+--+-
+ 1|j |t
+ 2|j |t
+ 3|c |t
+ 4|B4|t
+ 6|n |t
+ 8|o |t
+(6 rows)
+
+id|v   
+--+----
+ 1|p1  
+ 7|p7! 
+13|p13!
+19|p19!
+(4 rows)
+
+
+starting permutation: ncast alive log
+step ncast: WITH i AS (INSERT INTO ba(v) VALUES ('1') RETURNING id), j AS (INSERT INTO bl SELECT ncast()) SELECT 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 2))
+step alive: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step log: SELECT * FROM bl;
+n
+-
+(0 rows)
+
+
+starting permutation: ncastx alive log
+step ncastx: WITH i AS (INSERT INTO ba(v) VALUES ('2')) INSERT INTO bl SELECT ncastx();
+step alive: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step log: SELECT * FROM bl;
+n
+-
+0
+(1 row)
+
+
+starting permutation: noper alive log
+step noper: WITH i AS (INSERT INTO ba(v) VALUES ('3')) INSERT INTO bl SELECT noper();
+step alive: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step log: SELECT * FROM bl;
+n
+-
+0
+(1 row)
+
+
+starting permutation: nover alive log
+step nover: WITH i AS (INSERT INTO ba(v) VALUES ('4')) INSERT INTO bl SELECT nover();
+step alive: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step log: SELECT * FROM bl;
+n
+-
+0
+(1 row)
+
+
+starting permutation: nnote alive log
+step nnote: WITH i AS (INSERT INTO ba(v) VALUES ('5')) INSERT INTO bl SELECT nnote(bt) FROM bt WHERE id = 1;
+step alive: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step log: SELECT * FROM bl;
+n
+-
+0
+(1 row)
+
+
+starting permutation: nrec alive log
+step nrec: WITH i AS (INSERT INTO ba(v) VALUES ('6')) INSERT INTO bl SELECT nping(9);
+step alive: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step log: SELECT * FROM bl;
+n
+-
+0
+(1 row)
+
+
+starting permutation: ndeep alive log
+step ndeep: WITH i AS (INSERT INTO ba(v) VALUES ('7')) INSERT INTO bl SELECT ndeep();
+step alive: SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step log: SELECT * FROM bl;
+n
+-
+1
+(1 row)
+
+
+starting permutation: prep swap exec log
+step prep: PREPARE p AS WITH i AS (INSERT INTO ba(v) VALUES ('8')) INSERT INTO bl SELECT buid(); EXECUTE p; EXECUTE p;
+step swap: CREATE OR REPLACE FUNCTION buid() RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN bcount(); END';
+step exec: EXECUTE p;
+step log: SELECT * FROM bl;
+n
+-
+1
+1
+2
+(3 rows)
+
+
+starting permutation: prep swaptrig exec a1 rows
+step prep: PREPARE p AS WITH i AS (INSERT INTO ba(v) VALUES ('8')) INSERT INTO bl SELECT buid(); EXECUTE p; EXECUTE p;
+ERROR:  prepared statement "p" already exists
+step swaptrig: CREATE OR REPLACE FUNCTION btouch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.v := NEW.v || bcount(); RETURN NEW; END';
+step exec: EXECUTE p;
+step a1: WITH i AS (INSERT INTO ba(v) VALUES ('X') RETURNING id), u AS (UPDATE bb SET v = 'c' WHERE id = 3) SELECT id > 0 FROM i;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 2))
+step rows: SELECT id, v, updated_at IS NOT NULL t FROM ba ORDER BY id; SELECT id, v, updated_at IS NOT NULL t FROM bb ORDER BY id; SELECT * FROM bp ORDER BY id;
+id| v|t
+--+--+-
+ 1|80|f
+(1 row)
+
+id|v |t
+--+--+-
+ 1|B1|t
+ 2|B2|t
+ 3|B3|t
+ 4|B4|t
+ 5|B5|t
+(5 rows)
+
+id|v  
+--+---
+ 1|p1 
+ 7|p7 
+13|p13
+19|p19
+(4 rows)
+

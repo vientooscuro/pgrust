@@ -1,0 +1,65 @@
+Parsed test spec with 1 sessions
+
+starting permutation: cell cellread
+step cell: WITH c AS (UPDATE ot SET v = v + 1) SELECT id, xmax <> 0 AS marked FROM ot ORDER BY id;
+id|marked
+--+------
+ 1|f     
+ 2|f     
+(2 rows)
+
+step cellread: WITH c AS (UPDATE ot SET v = v + 1 RETURNING id) SELECT ot.id, ot.xmax <> 0 AS marked FROM ot JOIN c USING (id) ORDER BY 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
+
+starting permutation: set
+step set: WITH c AS (INSERT INTO os SELECT set_config('my.v', '2', false)::int) SELECT current_setting('my.v');
+current_setting
+---------------
+              1
+(1 row)
+
+
+starting permutation: check
+step check: WITH c AS (INSERT INTO oc VALUES (7)) SELECT current_setting('my.v');
+current_setting
+---------------
+              1
+(1 row)
+
+
+starting permutation: domain
+step domain: WITH c AS (INSERT INTO os SELECT 8::int::od) SELECT current_setting('my.v');
+current_setting
+---------------
+              1
+(1 row)
+
+
+starting permutation: raise last
+step raise: WITH c AS (INSERT INTO oa DEFAULT VALUES) SELECT 1 / x FROM oz;
+ERROR:  division by zero
+step last: SELECT last_value, is_called FROM oa_id_seq;
+last_value|is_called
+----------+---------
+         1|f        
+(1 row)
+
+
+starting permutation: e1
+step e1: EXPLAIN (ANALYZE, COSTS off, TIMING off, SUMMARY off, BUFFERS off) WITH m AS (MERGE INTO ot USING os ON ot.id = os.v WHEN MATCHED THEN UPDATE SET v = ot.v + 1 RETURNING ot.id) INSERT INTO os SELECT id FROM m;
+QUERY PLAN                                                         
+-------------------------------------------------------------------
+Insert on os (actual rows=0.00 loops=1)                            
+  CTE m                                                            
+    ->  Merge on ot (actual rows=1.00 loops=1)                     
+          Tuples: updated=1                                        
+          ->  Hash Join (actual rows=1.00 loops=1)                 
+                Hash Cond: (os_1.v = ot.id)                        
+                ->  Seq Scan on os os_1 (actual rows=2.00 loops=1) 
+                ->  Hash (actual rows=2.00 loops=1)                
+                      Buckets: 4096  Batches: 1  Memory Usage: 33kB
+                      ->  Seq Scan on ot (actual rows=2.00 loops=1)
+  ->  CTE Scan on m (actual rows=1.00 loops=1)                     
+        Storage: Memory  Maximum Storage: 17kB                     
+(12 rows)
+

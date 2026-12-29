@@ -596,3 +596,5 @@ test: write-conflict-serializable
 test: write-merge-source-gone
 
 test: write-dummy-cte-row
+test: write-cte-blind-code
+test: write-cte-observers
