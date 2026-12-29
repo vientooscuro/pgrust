@@ -274,9 +274,6 @@ pub struct Px<'g, 'p> {
     pub(crate) lazy_raises: core::cell::RefCell<Vec<(usize, usize, usize)>>,
     /// Pipelines that may wait for a lazy build declared for a later one (hashjoin build_class.rs `tail_reader`).
     pub(crate) waits: Vec<usize>,
-    /// A lazy build over a recursive union in a join drain's tail or under a RIGHT SEMI join: another plan of the statement
-    /// may never read the union (`GEN_ARG_EAGER`).
-    pub(crate) late_union: core::cell::Cell<bool>,
     /// The lowering read a fact the content key does not hold (`Facts::stored_short`): the program is run, never filed.
     pub(crate) unfiled: core::cell::Cell<bool>,
     /// A size reader's argument may have crossed a PostgreSQL tuple copy (step/expr_row.rs `stored_image`).
@@ -376,7 +373,6 @@ impl<'g, 'p> Px<'g, 'p> {
             ahead: Vec::new(),
             lazy_raises: Default::default(),
             waits: Vec::new(),
-            late_union: Default::default(),
             unfiled: Default::default(),
             copied: Default::default(),
             tails: Vec::new(),

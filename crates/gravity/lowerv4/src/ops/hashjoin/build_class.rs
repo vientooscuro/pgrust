@@ -404,7 +404,6 @@ pub(crate) fn lazy<'g>(px: &crate::frame::px::Px<'g, '_>, b: usize, q: usize, j:
     if endless(px.gx, b, q) {
         if let Some(first) = tail_reader(px.gx, q) {
             let rerun = |x: usize| px.gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(x as u16)));
-            px.late_union.set(true);
             return match px.lazy.contains(&(b, q)) {
                 true => Some(PgVec::new_in(px.mcx())),
                 false if px.ident(q) != q && !rerun(first) && !rerun(q) => lazy_group_by(px, b, first, &[first, q], consumed, slot, &[]),
@@ -415,7 +414,6 @@ pub(crate) fn lazy<'g>(px: &crate::frame::px::Px<'g, '_>, b: usize, q: usize, j:
     // PostgreSQL's Right Semi join never builds under an empty outer: its drain, the build's other reader, then opens over
     // the pending slot, zeroed, and finds no record
     if let Some(d) = semi_drain(px.gx, b, q, j).filter(|_| endless(px.gx, b, q) && px.ident(q) == q) {
-        px.late_union.set(true);
         return lazy_group_by(px, b, q, &[q, d], consumed, slot, &[]);
     }
     lazy_group(px, b, q, consumed, slot, &[])

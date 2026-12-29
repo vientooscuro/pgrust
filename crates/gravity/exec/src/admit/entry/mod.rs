@@ -1245,8 +1245,7 @@ fn admit_alone(cplan: CachedPlanHandle, pstmt: &PlannedStmt<'_>, params: ParamLi
         stack_met(stack0, admitted.as_ref().is_ok_and(|a| a.is_some()))?;
         // no program the cursor's own start would refuse (`portal_refusal`)
         let loud = |a: &crate::Admitted| cursor && (whole_only(a, pstmt) && (traced || raises) || ahead_start(pstmt).is_some() && crate::runner::loud_pull(a).is_some());
-        // admitted here is a replacement for a refused plan, which may never have read a union this one reads first
-        admitted.map(|a| a.is_some_and(|a| !loud(&a) && !crate::runner::eager_union(&a)))
+        admitted.map(|a| a.is_some_and(|a| !loud(&a)))
     });
     let mut got = admit();
     if let Some(ways) = got.as_ref().ok().and_then(|got| got.as_ref()?.as_ref().err()).filter(|_| cursor && !traced).and_then(|e| crate::runner::refusal_of(e)).map(|why| ways(why, raises)) {

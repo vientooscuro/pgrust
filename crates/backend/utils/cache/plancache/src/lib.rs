@@ -32,6 +32,7 @@ const REGCLASSOID: Oid = 2205;
 mod ladder;
 mod pl_fixed;
 mod shared;
+mod union_first;
 mod unnamed;
 pub use ladder::{replannable, replannable_lock, replannable_write, GetAdmittedPlan, Search};
 pub use shared::{
@@ -1313,6 +1314,7 @@ pub fn GetAlternativePlan(
     })();
     guc::AtEOXact_GUC(false, nest);
     let Some(handle) = planned? else { return Ok(None) };
+    // Pinned before the look at it, which may plan again.
     with_cache(|pc| {
         let saved = source_mut(pc, h).is_saved;
         let p = plan_mut(pc, handle);
@@ -1321,6 +1323,14 @@ pub fn GetAlternativePlan(
         // What a session under these settings runs in the refused plan's place, so another one may copy it.
         p.settings = asked_under;
     });
+    let adds_wait = match CachedPlanStmtList(handle) {
+        [stmt] => union_first::reads_first(stmt).and_then(|first| Ok(first && ladder::adds_wait(h, refused, bound, QueryEnvHandle::NULL)?)),
+        _ => Ok(false),
+    };
+    if !matches!(adds_wait, Ok(false)) {
+        ReleaseCachedPlan(handle);
+        return adds_wait.map(|_| None);
+    }
     Ok(Some(AlternativePlan { handle, replaces }))
 }
 

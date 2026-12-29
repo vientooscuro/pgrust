@@ -111,6 +111,26 @@ pub(crate) fn build_instead(
     Ok(None)
 }
 
+/// A plan of `h`'s statement that reads a recursion without an end before a table that may spare it (union_first.rs) adds
+/// that wait: the plan it stands in for, `refused` or without its handle the planner's own, does not read it first.
+pub(crate) fn adds_wait(h: CachedPlanSourceHandle, refused: CachedPlanHandle, params: ParamListHandle, queryEnv: QueryEnvHandle) -> PgResult<bool> {
+    let waits = |plan: CachedPlanHandle| match CachedPlanStmtList(plan) {
+        [own] => union_first::reads_first(own),
+        _ => Ok(false),
+    };
+    if !refused.is_null() {
+        return Ok(!waits(refused)?);
+    }
+    let rung = with_source(h, |src| src.rung.take());
+    let own = build_instead(h, refused, params, queryEnv);
+    with_source(h, |src| src.rung = rung);
+    let Some(own) = own? else { return Ok(true) };
+    with_cache(|pc| plan_mut(pc, own).refcount += 1);
+    let first = waits(own);
+    ReleaseCachedPlan(own);
+    Ok(!first?)
+}
+
 /// Whose plan is looked for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Search {
@@ -177,6 +197,7 @@ pub fn GetAdmittedPlan(
     if matches!(tried, Some((_, 2..))) {
         return Ok(None);
     }
+    let mut first: Option<bool> = None;
     let mut search_in = |rungs: core::ops::Range<usize>| -> PgResult<Option<usize>> {
         for rung in rungs {
             with_source(h, |src| src.rung = Some(rung as u8));
@@ -196,6 +217,15 @@ pub fn GetAdmittedPlan(
         plans.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (i, &(_, _, plan)) in plans.iter().enumerate() {
             if let [stmt] = CachedPlanStmtList(plan) {
+                // asked of a recursion's plan alone, and once: the refused plan answers for every rung
+                if union_first::reads_first(stmt)? {
+                    if first.is_none() {
+                        first = Some(adds_wait(h, refused, bound, queryEnv)?);
+                    }
+                    if first == Some(true) {
+                        continue;
+                    }
+                }
                 if admit(plan, stmt)? {
                     return Ok(Some(i));
                 }

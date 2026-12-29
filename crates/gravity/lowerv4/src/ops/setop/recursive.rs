@@ -89,7 +89,7 @@ use crate::table::keyimg::{self, KeyCell};
 /// A window of the working table (the driver's and the WorkTableScan's).
 const WINDOW: i64 = 4096;
 /// The Generation proto's `arg`: the working table's handle word, the intermediate one's at bits 16..32, a streamed union's
-/// view words at bits 32..48 (exec reads only the kernels' `GEN_ARG_LOUD` bit, D2732, `GEN_ARG_THIN`, D2230, and `GEN_ARG_EAGER`).
+/// view words at bits 32..48 (exec reads only the kernels' `GEN_ARG_LOUD` bit, D2732, and `GEN_ARG_THIN`, D2230).
 const ARG_NEXT_SHIFT: u32 = 16;
 const ARG_VIEW_SHIFT: u32 = 32;
 /// D2034: the first pull of a streamed generation asks for this many term rows, each later pull of it for twice the last,
@@ -184,35 +184,6 @@ fn srf_small(word: u64, args: &[u64; 4]) -> u64 {
     (v.unsigned_abs() <= gravity_program::cost::expr::SRF_SMALL) as u64
 }
 
-/// The integer literal's `word` of `width` bytes.
-fn int_word(word: u64, width: u64) -> Option<i64> {
-    match width {
-        4 => Some(word as u32 as i32 as i64),
-        8 => Some(word as i64),
-        _ => None,
-    }
-}
-
-fn steps_up(word: u64, args: &[u64; 4]) -> u64 {
-    int_word(word, args[0]).is_some_and(|v| v > 0) as u64
-}
-
-/// A count from or to further than this is no end in practice.
-fn near(word: u64, args: &[u64; 4]) -> u64 {
-    int_word(word, args[0]).is_some_and(|v| v.unsigned_abs() <= 1 << 20) as u64
-}
-
-/// Recursive union `node` ends whatever the tables hold (decompose ops/setop.rs `counts_up`): a literal guard on its
-/// step, one on its bound and one on its seed, so a statement of the key counting down, or not at all, lowers again.
-pub(crate) fn counted(gx: &Gx<'_, '_>, node: i32) -> bool {
-    use gravity_lower::inputs::key::lit_decide;
-    let holds = |c: types_nodes::Node<'_>, decide: fn(u64, &[u64; 4]) -> u64| {
-        let width = c.as_const().map_or(0, |c| c.constlen as u64);
-        lit_decide(c, decide, [width, 0, 0, 0]) == Some(1)
-    };
-    gx.graph.counted.iter().find(|c| c.0 == node).is_some_and(|&(_, [step, bound, seed])| holds(step, steps_up) && holds(bound, near) && holds(seed, near))
-}
-
 /// The term's rerun set in the graph (decompose declared it with the body).
 fn set_of(gx: &Gx<'_, '_>, d: &IterDesc, node: i32) -> usize {
     gx.graph.reruns.iter().position(|r| r.plan_id == RECURSIVE_SET && r.pipelines.contains(&d.body)).unwrap_or_else(|| shape(node, NO_SET))
@@ -277,10 +248,9 @@ fn admit<'g>(px: &mut Px<'g, '_>, q: usize, d: &IterDesc) -> Gen<'g> {
     let loud = if d.pull_loud { gravity_kernels::ops::setop::entries::GEN_ARG_LOUD } else { 0 };
     // D2230: a reader that may drop the union's rows: a counted pull asks for the rows it owes only (exec admission `thin_pull`)
     let thin = if d.thin { gravity_kernels::ops::setop::entries::GEN_ARG_THIN } else { 0 };
-    let eager = if d.eager && !counted(gx, node) { gravity_kernels::ops::setop::entries::GEN_ARG_EAGER } else { 0 };
     // D2034: the view's handle word and the count word after it (zeroed at bind; the driver stores the handle per window)
     let vw = if d.stream { px.proto_words(2) } else { 0 };
-    let arg = work.words().0 as u64 | (next.words().0 as u64) << ARG_NEXT_SHIFT | (vw as u64) << ARG_VIEW_SHIFT | loud | thin | eager;
+    let arg = work.words().0 as u64 | (next.words().0 as u64) << ARG_NEXT_SHIFT | (vw as u64) << ARG_VIEW_SHIFT | loud | thin;
     // D2230 / D2212: read through another CTE's plan the lowering runs whole first: a counted pull refuses (`peer`)
     let through = if d.through { q as u16 } else { gravity_program::protos::NONE };
     px.declare_proto(Proto::new(ProtoKind::Generation, q as u16).words(g, 1).arg(arg).peer(through));

@@ -134,10 +134,6 @@ pub struct IterDesc {
     /// is an INNER or SEMI probe's empty table only: lowerv4 ops/setop/recursive.rs refuses where that join spools its rows,
     /// as the spool's fill reads the union to its end before the probe that may stop it.
     pub drained: bool,
-    /// (decompose ops/setop.rs `hash_join`, `merge_join`, a nested loop's outer) this plan reads the union before the table that may stop its reader, where
-    /// another plan of the statement may never read it: no replacement for a refused one (exec admission `eager_union`),
-    /// as the union may have no end.
-    pub eager: bool,
 }
 
 pub enum SetDesc<'p> {
