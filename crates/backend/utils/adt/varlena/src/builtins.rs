@@ -900,12 +900,23 @@ pub fn cached_arg_typlen(flinfo: &mut FmgrInfo, argno: i16) -> PgResult<i16> {
     Ok(flinfo.fn_extra_ref::<ArgTypLen>().unwrap().0)
 }
 
+#[cold]
+fn size_of_a_copy() -> Box<types_error::PgError> {
+    let why = "gravity: refused (Shape: pg_column_size of a short value stored with a 4-byte header, read past a PostgreSQL tuple copy, which may have packed it (D2954))";
+    Box::new(types_error::PgError::error(why).with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED))
+}
+
 pub fn fc_pg_column_size(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
     let flinfo = flinfo.expect("pg_column_size needs a resolved FmgrInfo");
     let typlen = cached_arg_typlen(flinfo, 0)?;
     let result: i32 = if typlen == -1 {
         // SAFETY: catalog arg 0 is a non-null varlena (proisstrict 't' "any").
-        ::detoast::toast_datum_size(unsafe { fcinfo.arg_varlena_raw(0) }) as i32
+        let image = unsafe { fcinfo.arg_varlena_raw(0) };
+        // SAFETY: `image` is that varlena.
+        if fcinfo.fncollation == types_core::COPIED_VARLENA && unsafe { ::types_tuple::varatt::varatt_can_make_short(image.as_ptr()) } {
+            return Err(size_of_a_copy());
+        }
+        ::detoast::toast_datum_size(image) as i32
     } else if typlen == -2 {
         // SAFETY: catalog arg 0 is a non-null cstring (typlen == -2).
         unsafe { fcinfo.arg_cstring(0) }.to_bytes().len() as i32 + 1

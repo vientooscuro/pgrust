@@ -29,3 +29,7 @@ pub use instrument::*;
 pub use keywords::*;
 pub use primitive::*;
 pub use xact::*;
+
+/// The collation gravity gives a `pg_column_size` call whose argument crossed a tuple copy: such a call ignores it, and
+/// refuses a value whose header that copy may have packed.
+pub const COPIED_VARLENA: Oid = Oid::MAX;

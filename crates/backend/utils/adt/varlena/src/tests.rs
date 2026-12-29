@@ -1547,15 +1547,19 @@ mod pg_column_funcs {
     }
 
     fn call(func: PGFunction, image: &[u8]) -> (Datum, bool) {
+        call_coll(func, image, 0).unwrap()
+    }
+
+    fn call_coll(func: PGFunction, image: &[u8], coll: types_core::Oid) -> types_error::PgResult<(Datum, bool)> {
         install();
         let ctx = MemoryContext::new("t");
         let mut flinfo = FmgrInfo::unresolved();
-        let mut fcinfo = LocalFcinfo::<1>::new(0);
+        let mut fcinfo = LocalFcinfo::<1>::new(coll);
         // SAFETY: ctx outlives the call.
         unsafe { fcinfo.set_result_mcx(ctx.mcx()) };
         fcinfo.set_arg(0, Datum::from_usize(image.as_ptr() as usize));
-        let d = func(Some(&mut flinfo), &mut fcinfo).unwrap();
-        (d, fcinfo.isnull)
+        let d = func(Some(&mut flinfo), &mut fcinfo)?;
+        Ok((d, fcinfo.isnull))
     }
 
     #[test]
@@ -1564,6 +1568,18 @@ mod pg_column_funcs {
         let (d, isnull) = call(fc_pg_column_size, &image);
         assert!(!isnull);
         assert_eq!(d.as_i32(), image.len() as i32);
+    }
+
+    /// D2954: past a tuple copy the size of a value that copy may have packed is not known; any other header survives it.
+    #[test]
+    fn pg_column_size_past_a_copy_refuses_a_header_it_may_have_packed() {
+        let size = |image: &[u8]| call_coll(fc_pg_column_size, image, types_core::COPIED_VARLENA);
+        let e = size(&text_image(b"hello")).unwrap_err();
+        assert!(e.message().starts_with("gravity: refused (Shape: pg_column_size of a short value"), "{}", e.message());
+        let long = text_image(&[b'x'; 200]);
+        assert_eq!(size(&long).unwrap().0.as_i32(), 204);
+        let short = [&[(6u8 << 1) | 1][..], b"hello"].concat();
+        assert_eq!(size(&short).unwrap().0.as_i32(), 6);
     }
 
     #[test]

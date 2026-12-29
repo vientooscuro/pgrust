@@ -279,6 +279,8 @@ pub struct Px<'g, 'p> {
     pub(crate) late_union: core::cell::Cell<bool>,
     /// The lowering read a fact the content key does not hold (`Facts::stored_short`): the program is run, never filed.
     pub(crate) unfiled: core::cell::Cell<bool>,
+    /// A size reader's argument may have crossed a PostgreSQL tuple copy (step/expr_row.rs `stored_image`).
+    pub(crate) copied: core::cell::Cell<bool>,
     /// D1443: graph pipelines that run on the leader (join.drain's seeded arms over a resident keyed end, F-ARMS).
     pub(crate) serial: Vec<usize>,
     /// D3024 (b): graph pipelines whose keyed group emit runs wide (table/emit_group.rs `Emit::new`, made before the end): a
@@ -376,6 +378,7 @@ impl<'g, 'p> Px<'g, 'p> {
             waits: Vec::new(),
             late_union: Default::default(),
             unfiled: Default::default(),
+            copied: Default::default(),
             tails: Vec::new(),
             claims: ArenaVec::new_in(arena),
             offered: ArenaVec::new_in(arena),

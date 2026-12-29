@@ -316,6 +316,10 @@ impl<'m> Hosted<'m> {
                 // B2: an admitted catalog body's argument and result types (whether or not its pipeline runs parallel:
                 // imaging a type a serial site reaches is harmless)
                 for s in e.c.prog.sites.iter() {
+                    // a size reader past a tuple copy refuses what the same IR over the stored value answers
+                    if s.collation == types_core::COPIED_VARLENA {
+                        sig.push(u32::MAX - 6);
+                    }
                     if let How::Fmgr(ix) = s.how {
                         if gravity_fn::pool_catalog::audited(s.funcid) {
                             // only a site `catalog_site` admits: one whose closure cannot be imaged stays serial and

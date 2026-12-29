@@ -361,8 +361,17 @@ fn compile_parts<'g, 'p>(px: &mut Px<'g, 'p>, node: Node<'p>, root: Node<'p>, ou
         if let Some((what, _)) = hir::refused(&c) {
             shape(id, what);
         }
+        px.copied.set(false);
         if let Some(why) = crate::step::expr_row::stored_image(px, at, outer, returning.is_some(), node) {
             shape(id, why);
+        }
+        if px.copied.get() {
+            for s in c.prog.sites.iter_mut().filter(|s| gravity_fn::typesem::image::reads_header_width(s.funcid)) {
+                s.collation = types_core::COPIED_VARLENA;
+                if let gravity_expr::nodes::func::How::Fmgr(ix) = s.how {
+                    c.state.calls[ix as usize].set_collation(types_core::COPIED_VARLENA);
+                }
+            }
         }
         if crate::effects::visible::expr::acts(px.gx.facts, &c) {
             held = crate::step::expr_ext::held(px, at, &c, ex, id);

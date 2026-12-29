@@ -60,6 +60,12 @@ impl FmgrCall {
         self.fn_expr = Some(boxed);
     }
 
+    /// The collation every call of it is given from now on, its twins' too.
+    pub fn set_collation(&mut self, collation: Oid) {
+        self.collation = collation;
+        self.fc.fncollation = collation;
+    }
+
     pub fn bind(proc_oid: Oid, nargs: usize, collation: Oid) -> PgResult<FmgrCall> {
         Self::bind_in(proc_oid, nargs, collation, Box::new(MemoryContext::new_bump("gravity_fn fmgr window")), RET_UNKNOWN) // alloc: Node
     }

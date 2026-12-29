@@ -163,6 +163,9 @@ fn whole_at(c: &Compiled<'_>, id: NodeId) -> Option<Var> {
 /// plain-storage varlena, which a copy never packs, refuses alike and the fallback answers it). Called for every compiled
 /// expression with a hosted call (step/expr.rs `compile_parts`). D3374: a reader whose NULL-ness and `> 0` follow its
 /// argument's (`image::sized_when_set`) is served where only they are read (`set_only`): any image answers alike.
+/// `Px::copied` is set where such a copy may lie on the way. A value stored while its column was PLAIN can hold a 4-byte
+/// header a short one would do for, which PostgreSQL's copy keeps or packs by the slot it copies from: the size reader
+/// refuses that one as it runs (`types_core::COPIED_VARLENA`).
 pub(crate) fn stored_image<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer<'_, 'p>, returning: bool, node: Node<'p>) -> Option<&'static str> {
     use gravity_fn::typesem::image::{reads_header_width, reads_stored_image_size, sized_when_set};
     let catalog = px.gx.catalog;
@@ -241,15 +244,19 @@ fn vouched<'p>(px: &Px<'_, 'p>, at: (usize, usize), outer: Outer<'_, 'p>, return
     if v.varlevelsup != 0 || returning || v.varreturningtype != VarReturningType::VAR_RETURNING_DEFAULT {
         return false;
     }
+    let copied = || {
+        px.copied.set(true);
+        true
+    };
     if let Some((_, list)) = outer.filter(|o| o.0 == v.varno && v.varattno > 0) {
-        return list.iter().nth(v.varattno as usize - 1).is_some_and(|t| stored_column(px, at.0, entry(t)));
+        return list.iter().nth(v.varattno as usize - 1).is_some_and(|t| stored_column(px, at.0, entry(t)) && copied());
     }
     if v.varno == OUTER_VAR && v.varattno > 0 {
         let ops = &px.gx.pipelines()[at.0].ops;
         for j in (0..at.1.min(ops.len())).rev() {
             match &ops[j] {
                 Op::Filter(_) | Op::Gate(_) | Op::SubPlan(_) => {}
-                Op::Project(list) => return list.iter().nth(v.varattno as usize - 1).is_some_and(|t| stored_column(px, at.0, entry(t))),
+                Op::Project(list) => return list.iter().nth(v.varattno as usize - 1).is_some_and(|t| stored_column(px, at.0, entry(t)) && copied()),
                 _ => return false,
             }
         }
@@ -294,6 +301,7 @@ fn below<'p>(px: &Px<'_, 'p>, node: Node<'p>, e: Node<'p>) -> bool {
     let ok = at.is_some_and(|n| hands_on(px, stmt, n, e));
     if ok {
         px.unfiled.set(true);
+        px.copied.set(true);
     }
     ok
 }
