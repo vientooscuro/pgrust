@@ -17,6 +17,8 @@ step off	{ SELECT id FROM mkl_s WHERE id > 99 EXCEPT (SELECT id FROM mkl_s OFFSE
 step lim	{ SELECT id FROM mkl_s WHERE id > 99 EXCEPT (SELECT id FROM mkl_s LIMIT -1); }
 step prep	{ PREPARE q(int) AS SELECT id FROM mkl_s WHERE id > 99 EXCEPT (SELECT id FROM mkl_s ORDER BY g OFFSET $1); EXECUTE q(-1); }
 step join	{ SELECT count(*) FROM (SELECT * FROM mkl_s WHERE id > 99) a JOIN (SELECT id FROM mkl_s ORDER BY g OFFSET -1) b ON a.id = b.id; }
+step deep	{ SELECT count(*) FROM (SELECT * FROM mkl_s WHERE id > 99) a JOIN (SELECT x.id FROM mkl_s x JOIN (SELECT id FROM mkl_s ORDER BY g OFFSET -1) y ON x.id = y.id) b ON a.id = b.id; }
+step some	{ SELECT count(*) FROM (SELECT * FROM mkl_s WHERE id > 38) a JOIN (SELECT id FROM mkl_s ORDER BY g OFFSET 3) b ON a.id = b.id; }
 step reached	{ SELECT id FROM mkl_s WHERE id > 39 EXCEPT (SELECT id FROM mkl_s OFFSET -1); }
 
-permutation off lim prep join reached
+permutation off lim prep join deep some reached

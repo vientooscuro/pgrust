@@ -1,6 +1,6 @@
 Parsed test spec with 1 sessions
 
-starting permutation: off lim prep join reached
+starting permutation: off lim prep join deep some reached
 step off: SELECT id FROM mkl_s WHERE id > 99 EXCEPT (SELECT id FROM mkl_s OFFSET -1);
 id
 --
@@ -20,6 +20,18 @@ step join: SELECT count(*) FROM (SELECT * FROM mkl_s WHERE id > 99) a JOIN (SELE
 count
 -----
     0
+(1 row)
+
+step deep: SELECT count(*) FROM (SELECT * FROM mkl_s WHERE id > 99) a JOIN (SELECT x.id FROM mkl_s x JOIN (SELECT id FROM mkl_s ORDER BY g OFFSET -1) y ON x.id = y.id) b ON a.id = b.id;
+count
+-----
+    0
+(1 row)
+
+step some: SELECT count(*) FROM (SELECT * FROM mkl_s WHERE id > 38) a JOIN (SELECT id FROM mkl_s ORDER BY g OFFSET 3) b ON a.id = b.id;
+count
+-----
+    2
 (1 row)
 
 step reached: SELECT id FROM mkl_s WHERE id > 39 EXCEPT (SELECT id FROM mkl_s OFFSET -1);

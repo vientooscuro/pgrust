@@ -218,7 +218,10 @@ pub(crate) fn outer<'g>(gx: &Gx<'g, '_>, b: usize, q: usize, j: usize) -> Outer<
     }
     // gen ct-0097: a `q` reading a CTE's store as its source pulls the CTE as it reads (ops/ctescan/lower.rs): the runner
     // skips it whole over an empty build (DRIVER's `run_empty`, a site-less pipeline's too), so it pulls no row
-    if q > b && q < 40 && calls(q) && src.and_then(|s| gx.life_of(q, s)).is_some_and(|l| (l.0 as usize) < gx.pipelines().len() && gx.cte_write(l.0 as usize)) {
+    let store = src.and_then(|s| gx.life_of(q, s)).is_some_and(|l| (l.0 as usize) < gx.pipelines().len() && gx.cte_write(l.0 as usize));
+    // or one that reads a bound or a one-time qual at its open, before it probes: PG never reaches that Limit or Result
+    let opens = || src.is_some() && p.ops[..j].iter().any(|o| matches!(o, Op::Gate(_)) || crate::frame::iface::limit_bounds(o).is_some());
+    if q > b && q < 40 && calls(q) && (store || opens()) {
         o.skip |= 1 << q;
     }
     let f = feed(gx, q, src.into_iter().chain(probes));
