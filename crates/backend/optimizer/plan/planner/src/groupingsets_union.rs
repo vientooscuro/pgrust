@@ -211,6 +211,13 @@ fn rewrite_level<'mcx>(mcx: Mcx<'mcx>, q: &Query<'mcx>) -> PgResult<Option<Query
             // also matches a column inside it (`g AS x, g AS y … GROUP BY x, ROLLUP (y)`).
             let expr = if col.groupref != 0 && !members.contains(&(col.groupref as i32)) {
                 null_const(mcx, coltypes[k].0, coltypes[k].1, coltypes[k].2)?
+            } else if let Some((i, v)) = refs.iter().position(|&r| r == col.groupref && r != 0).zip(src.as_var().filter(|v| v.varlevelsup == 0 && v.varno == group_rti)) {
+                // the parser binds the second of two equal items to the first one's column, so PostgreSQL's DISTINCT and
+                // windows above the grouping take both for one key; over the union they are two
+                if v.varattno as usize != i + 1 && (!q.distinctClause.is_nil() || q.hasWindowFuncs) {
+                    return Ok(None);
+                }
+                Node::mk(mcx, Var { varattno: newattno[i], varattnosyn: newattno[i], varnullingrels: types_nodes::Bitmapset::empty(), ..*v })?
             } else {
                 subst(&mut ctx, mcx, *src)?.unwrap_or(*src)
             };
@@ -683,6 +690,27 @@ mod tests {
         assert_eq!(const_of(none.targetList.nth(2).as_target_entry().unwrap().expr), (false, 3));
         assert_eq!(const_of(none.targetList.nth(0).as_target_entry().unwrap().expr), (true, 0));
         assert!(none.targetList.nth(3).as_target_entry().unwrap().expr.as_aggref().is_some());
+    }
+
+    #[test]
+    fn the_second_of_two_equal_items_reads_its_own_column() {
+        let ctx = cx();
+        let mcx = ctx.mcx();
+        let mut q = rollup(mcx);
+        // SELECT a, a .. GROUP BY GROUPING SETS ((1), (2)): the parser binds both entries to the first item
+        q.targetList = NodeList::make2(mcx, q.targetList.nth(0), te(mcx, group_var(mcx, 1, true), 2, "b", 2)).unwrap();
+        q.hasAggs = false;
+        let sets = NodeList::make2(mcx, simple(mcx, 1), simple(mcx, 2)).unwrap();
+        q.groupingSets = NodeList::make1(mcx, Node::mk_grouping_set(mcx, GroupingSetKind::GROUPING_SET_SETS, sets, -1).unwrap()).unwrap();
+        let outer = alternative(mcx, &q).unwrap().expect("rewritten");
+        let union = outer.rtable.nth(0).as_range_tbl_entry().unwrap().subquery.unwrap();
+        for (arm, own) in [(0, 0), (1, 1)] {
+            let tl = &union.rtable.nth(arm).as_range_tbl_entry().unwrap().subquery.unwrap().targetList;
+            assert_eq!(tl.nth(own).as_target_entry().unwrap().expr.as_var().map(|v| v.varattno), Some(1), "arm {arm}: its own item");
+            assert!(tl.nth(1 - own).as_target_entry().unwrap().expr.as_const().is_some_and(|c| c.constisnull), "arm {arm}: the other one");
+        }
+        q.distinctClause = NodeList::make2(mcx, sgc(mcx, 1), sgc(mcx, 2)).unwrap();
+        assert!(alternative(mcx, &q).unwrap().is_none(), "one key to PostgreSQL's DISTINCT");
     }
 
     #[test]
