@@ -54,6 +54,8 @@ pub struct BeforeRow {
     /// V4R-313: a MERGE action's prologue (ExecBRUpdateTriggers / ExecBRDeleteTriggers with is_merge_update /
     /// is_merge_delete): the lock's TM_SelfModified is ExecMergeMatched's error, not a skip.
     merge: bool,
+    /// `WritePlan::alone`.
+    pub(super) alone: bool,
     scratch: NodeScratch,
 }
 
@@ -70,7 +72,7 @@ impl BeforeRow {
         let old = tableam::table_slot_create(scratch.mcx(), heap)?;
         let new = tableam::table_slot_create(scratch.mcx(), heap)?;
         let excluded = tableam::table_slot_create(scratch.mcx(), heap)?;
-        Ok(BeforeRow { desc: Rc::clone(desc), fmgr: TriggerFmgrCache::default(), when: TriggerWhenCache::default(), modified, snapshot, old, new, excluded, words: Vec::new(), wnulls: Vec::new(), replaced: false, returned: false, update_mode: None, merge: false, scratch }) // alloc: Node
+        Ok(BeforeRow { desc: Rc::clone(desc), fmgr: TriggerFmgrCache::default(), when: TriggerWhenCache::default(), modified, snapshot, old, new, excluded, words: Vec::new(), wnulls: Vec::new(), replaced: false, returned: false, update_mode: None, merge: false, alone: false, scratch }) // alloc: Node
     }
 
     pub fn merge(mut self, on: bool) -> BeforeRow {
@@ -162,7 +164,7 @@ impl BeforeRow {
             // ExecMergeMatched's TM_SelfModified (the lock returned it un-rechecked): 21000 when this transaction's
             // command already touched the row
             TM_Result::TM_SelfModified if self.merge => Err(crate::ops::modifytable::write::merge_self_modified(&tmfd, cid)),
-            TM_Result::TM_SelfModified => Ok(Pre::Skip),
+            TM_Result::TM_SelfModified => crate::ops::modifytable::write::met(self.alone).map(|()| Pre::Skip),
             TM_Result::TM_Updated if xact_snapshot => Err(crate::serialization_failure()),
             TM_Result::TM_Deleted if xact_snapshot => Err(crate::concurrent_delete()),
             // D2042: GetTupleForTrigger hands TM_Deleted to ExecMergeMatched, which takes the row as no longer matched

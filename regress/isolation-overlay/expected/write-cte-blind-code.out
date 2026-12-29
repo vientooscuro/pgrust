@@ -214,18 +214,23 @@ ERROR:  prepared statement "p" already exists
 step swaptrig: CREATE OR REPLACE FUNCTION btouch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.v := NEW.v || bcount(); RETURN NEW; END';
 step exec: EXECUTE p;
 step a1: WITH i AS (INSERT INTO ba(v) VALUES ('X') RETURNING id), u AS (UPDATE bb SET v = 'c' WHERE id = 3) SELECT id > 0 FROM i;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 2))
+?column?
+--------
+t       
+(1 row)
+
 step rows: SELECT id, v, updated_at IS NOT NULL t FROM ba ORDER BY id; SELECT id, v, updated_at IS NOT NULL t FROM bb ORDER BY id; SELECT * FROM bp ORDER BY id;
-id| v|t
+id|v |t
 --+--+-
  1|80|f
-(1 row)
+ 2|x1|f
+(2 rows)
 
 id|v |t
 --+--+-
  1|B1|t
  2|B2|t
- 3|B3|t
+ 3|c2|t
  4|B4|t
  5|B5|t
 (5 rows)

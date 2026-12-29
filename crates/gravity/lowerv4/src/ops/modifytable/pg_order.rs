@@ -6,7 +6,8 @@
 //! `noticed`: something in the statement may see that order: code that may read or write a table (a trigger function, a
 //! function in any expression or CHECK, unless its body proves it blind: `Facts::order_sight`), a setting or a row's xmax
 //! another part may change, a sequence two parts take numbers of. Such a statement serves only in a form that is that order:
-//! - post.rs `groups`: the statement's own plan, then each CTE nothing reads, each writer bound at its turn;
+//! - post.rs `groups`: the statement's own plan, then each CTE nothing reads, each writer bound at its turn. A statement all of
+//!   whose writing CTEs are such always runs so, whether anything sees it or not;
 //! - post.rs `tails`: those CTEs one after the other under a SELECT that notices nothing;
 //! - `pulled`: every writing CTE pulled by its readers a row per miss, bound at its first pull, the rest drained at the end,
 //!   where those readers keep PostgreSQL's step (`in_step`);
@@ -106,12 +107,12 @@ pub(crate) enum Notice {
     Must,
 }
 
-/// The statement serves in PostgreSQL's order alone (module doc).
+/// The statement serves in PostgreSQL's order alone (module doc), and post.rs `groups` does not give it.
 pub(crate) fn noticed(gx: &Gx<'_, '_>) -> bool {
-    notice(gx) == Notice::Must
+    super::post::set(gx).is_none() && notice(gx) == Notice::Must
 }
 
-/// PostgreSQL's order is worth a form of its own (post.rs).
+/// Something of the statement sees the order, if only in what an error leaves behind.
 pub(crate) fn wanted(gx: &Gx<'_, '_>) -> bool {
     notice(gx) != Notice::None
 }
@@ -156,8 +157,23 @@ fn seen(gx: &Gx<'_, '_>) -> Notice {
     if left || c.formats.iter().any(beside) { Notice::Wish } else { Notice::None }
 }
 
+/// Nothing of the statement outside its writing CTEs sees when they ran, nor takes a number.
+pub(super) fn plain(gx: &Gx<'_, '_>) -> bool {
+    let key = crate::memo::key_of(&gx.graph.pipelines);
+    if let Some(Some(p)) = crate::memo::read(key, |m| m.plain) {
+        return p;
+    }
+    let ids = writers(gx).1;
+    let p = code(gx).is_some_and(|c| !c.sets && c.parts.iter().chain(&c.asks).chain(&c.counts).all(|p| ids.contains(p)) && c.cells.iter().all(|x| ids.contains(&x.1)));
+    crate::memo::write(key, |m| m.plain = Some(p));
+    p
+}
+
 /// The statement runs its writes in PostgreSQL's order (module doc).
 pub(super) fn exact(gx: &Gx<'_, '_>) -> bool {
+    if super::post::set(gx).is_some() {
+        return true;
+    }
     let Some(c) = code(gx) else { return false };
     let (ws, ids) = writers(gx);
     let reads = !c.asks.is_empty() || !c.cells.is_empty() || c.sets;
@@ -169,9 +185,12 @@ pub(super) fn exact(gx: &Gx<'_, '_>) -> bool {
         return true;
     }
     // (a scan takes a page's xmax and cmax before its first row goes on)
+    if inits(gx, &c) {
+        return true;
+    }
     // an InitPlan, a SubPlan or a CTE that only reads runs here when its value or store is made, there at its first read
     let placed = |p: &i32| *p == 0 || ids.contains(p);
-    c.parts.iter().chain(&c.asks).all(placed) && c.cells.iter().all(|x| placed(&x.1)) && (super::post::set(gx).is_some() || tails() || c.cells.is_empty() && pulled(gx) && in_step(gx, reads || !c.parts.is_empty() || !c.counts.is_empty()))
+    c.parts.iter().chain(&c.asks).all(placed) && c.cells.iter().all(|x| placed(&x.1)) && (tails() || c.cells.is_empty() && pulled(gx) && in_step(gx, reads || !c.parts.is_empty() || !c.counts.is_empty()))
 }
 
 /// Every writing CTE is pulled by its readers and drained at the end (D2605 PULLED, rowop.rs `pulled_ends`).
@@ -181,6 +200,54 @@ pub(super) fn pulled(gx: &Gx<'_, '_>) -> bool {
     let plain = ws.iter().all(|(_, w)| matches!(w.cmd, Cmd::Insert | Cmd::Update | Cmd::Delete) && w.merge.is_none());
     let each = ws.iter().filter(|w| gx.cte_write(w.0)).all(|w| crate::frame::iface::cte_pulled_write(gx, w.0));
     !ids.is_empty() && !locks && plain && each && super::post::set(gx).is_none()
+}
+
+/// `SELECT (SELECT .. FROM a), (SELECT .. FROM b)`: a Result of no input whose target list reads InitPlans, each once and
+/// whatever the others give. An InitPlan runs at the first read of its value here as there (nest.initplan), so the CTEs run in
+/// the order of the list, each to its end by the one scalar subquery that reads it; those nothing reads are drained after.
+fn inits(gx: &Gx<'_, '_>, c: &Code<'_>) -> bool {
+    use types_nodes::primnodes::ParamKind;
+    fn reads<'p>(n: Node<'p>, of: &mut dyn FnMut(i32)) -> bool {
+        crate::stack_check();
+        match n.node_tag() {
+            NodeTag::T_Param => {
+                n.as_param().filter(|p| p.paramkind == ParamKind::PARAM_EXEC).into_iter().for_each(|p| of(p.paramid));
+                true
+            }
+            NodeTag::T_Const => true,
+            NodeTag::T_TargetEntry => n.as_target_entry().is_some_and(|t| reads(t.expr, of)),
+            NodeTag::T_FuncExpr | NodeTag::T_OpExpr | NodeTag::T_RelabelType | NodeTag::T_CoerceViaIO => {
+                let mut ok = true;
+                gravity_decompose::expr::kids(n, &mut |k| ok &= reads(k, of)) && ok
+            }
+            _ => false,
+        }
+    }
+    let Some(s) = gx.graph.stmt else { return false };
+    let bare = s.planTree.filter(|t| t.as_result().is_some_and(|r| r.resconstantqual.is_none())).and_then(|t| t.as_plan()).filter(|p| p.lefttree.is_none() && p.qual.is_nil());
+    let Some(top) = bare else { return false };
+    let own = |p: &i32| *p == 0;
+    if c.parts.iter().chain(&c.asks).any(own) || c.cells.iter().any(|x| x.1 == 0) || !pulled(gx) {
+        return false;
+    }
+    let mut seen: PgVec<'_, i32> = PgVec::new_in(gx.mcx);
+    if !top.targetlist.iter().all(|t| reads(t, &mut |p| seen.push_in(p))) {
+        return false;
+    }
+    let ps = gx.pipelines();
+    let ctes: PgVec<'_, usize> = writers(gx).0.iter().map(|w| w.0).filter(|&k| gx.cte_write(k)).collect_in(gx.mcx);
+    let inits: PgVec<'_, &gravity_decompose::graph::InitPlan<'_>> = gx.graph.init_plans.iter().filter(|i| !matches!(i.link, SubLink::Cte)).collect_in(gx.mcx);
+    // each reads its one CTE to the end, and is read
+    let whole = inits.iter().all(|i| {
+        let from = gx.with_producers([i.pipeline as usize]);
+        let root = gravity_decompose::rerun::subplan_root(s, i.plan_id);
+        let of: PgVec<'_, usize> = ctes.iter().copied().filter(|x| from.contains(x)).collect_in(gx.mcx);
+        matches!(i.link, SubLink::Expr) && seen.iter().filter(|&&p| p == i.param).count() == 1 && of.len() <= 1 && of.iter().all(|&x| root.is_some_and(|r| super::write_order::drains(r, plan_id(gx, x))))
+    });
+    // nothing else reads one: each other pipeline over a writing CTE feeds an InitPlan
+    let fed = |q: usize| { let p = gx.with_producers([q]); ctes.iter().any(|&x| x != q && p.contains(&x)) };
+    let only = (0..ps.len()).filter(|&q| fed(q)).all(|q| !ctes.contains(&q) && inits.iter().any(|i| gx.with_producers([i.pipeline as usize]).contains(&q)));
+    whole && only && gx.graph.reruns.is_empty()
 }
 
 /// The readers of the pulled CTEs pull them where PostgreSQL's plan does: no set operation, union or join over two of them,

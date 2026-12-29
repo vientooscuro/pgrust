@@ -106,6 +106,9 @@ pub struct WritePlan {
     /// `apart`, and no row is asked for its place or a check option after it: a heap target may take the rows together
     /// (hosts write_batch.rs).
     pub batch: bool,
+    /// Another write of the statement may take one of this UPDATE's or DELETE's rows, in an order not proven PostgreSQL's
+    /// (lowerv4 write_order.rs `apart`): the later of the two refuses at such a row instead of passing it by.
+    pub alone: bool,
 }
 
 /// One admitted leaf of a routed write: the host re-reads it under the leaf's lock at the first row routed there.
@@ -136,7 +139,7 @@ pub enum Conflict {
 }
 
 impl WritePlan {
-    pub const SELECT: WritePlan = WritePlan { target_rel: 0, indexes: ArenaVec::new_in(ArenaRef::EMPTY), cmd: Cmd::Select, lock: LockKind::None, wait: WaitPolicy::Block, conflict: Conflict::None, arbiters: ArenaVec::new_in(ArenaRef::EMPTY), route: None, old: false, sys: false, sys_header: false, cte: false, sys_old: false, epq_ir: false, checks_of: 0, defer: false, apart: false, batch: false };
+    pub const SELECT: WritePlan = WritePlan { target_rel: 0, indexes: ArenaVec::new_in(ArenaRef::EMPTY), cmd: Cmd::Select, lock: LockKind::None, wait: WaitPolicy::Block, conflict: Conflict::None, arbiters: ArenaVec::new_in(ArenaRef::EMPTY), route: None, old: false, sys: false, sys_header: false, cte: false, sys_old: false, epq_ir: false, checks_of: 0, defer: false, apart: false, batch: false, alone: false };
 
     pub fn write(a: ArenaRef, cmd: Cmd, target_rel: u32, indexes: &[IndexPlan]) -> WritePlan {
         let mut ix = ArenaVec::with_capacity_in(indexes.len(), a);
@@ -147,7 +150,7 @@ impl WritePlan {
     }
 
     pub const fn locking(target_rel: u32, lock: LockKind, wait: WaitPolicy) -> WritePlan {
-        WritePlan { target_rel, indexes: ArenaVec::new_in(ArenaRef::EMPTY), cmd: Cmd::Select, lock, wait, conflict: Conflict::None, arbiters: ArenaVec::new_in(ArenaRef::EMPTY), route: None, old: false, sys: false, sys_header: false, cte: false, sys_old: false, epq_ir: false, checks_of: 0, defer: false, apart: false, batch: false }
+        WritePlan { target_rel, indexes: ArenaVec::new_in(ArenaRef::EMPTY), cmd: Cmd::Select, lock, wait, conflict: Conflict::None, arbiters: ArenaVec::new_in(ArenaRef::EMPTY), route: None, old: false, sys: false, sys_header: false, cte: false, sys_old: false, epq_ir: false, checks_of: 0, defer: false, apart: false, batch: false, alone: false }
     }
 
     /// The same plan with an ON CONFLICT action over `arbiters`.
@@ -188,7 +191,7 @@ impl WritePlan {
         for i in self.indexes.iter() {
             ix.push(i.copy_in(a));
         }
-        WritePlan { target_rel: self.target_rel, indexes: ix, cmd: self.cmd, lock: self.lock, wait: self.wait, conflict: self.conflict, arbiters: copy_vec(&self.arbiters, a), route: self.route.as_ref().map(|r| RoutePlan { root: r.root, leaves: copy_vec(&r.leaves, a), moves: copy_vec(&r.moves, a) }), old: self.old, sys: self.sys, sys_header: self.sys_header, cte: self.cte, sys_old: self.sys_old, epq_ir: self.epq_ir, checks_of: self.checks_of, defer: self.defer, apart: self.apart, batch: self.batch }
+        WritePlan { target_rel: self.target_rel, indexes: ix, cmd: self.cmd, lock: self.lock, wait: self.wait, conflict: self.conflict, arbiters: copy_vec(&self.arbiters, a), route: self.route.as_ref().map(|r| RoutePlan { root: r.root, leaves: copy_vec(&r.leaves, a), moves: copy_vec(&r.moves, a) }), old: self.old, sys: self.sys, sys_header: self.sys_header, cte: self.cte, sys_old: self.sys_old, epq_ir: self.epq_ir, checks_of: self.checks_of, defer: self.defer, apart: self.apart, batch: self.batch, alone: self.alone }
     }
 
     pub fn arena_bytes(&self) -> usize {

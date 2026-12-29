@@ -70,6 +70,10 @@ pub(crate) struct Memo {
     /// write_order.rs `shown` and `checked`, by relation.
     pub(crate) shown_trigs: Vec<(u32, gravity_decompose::ops::modifytable::trig_facts::TrigExt)>,
     pub(crate) open_checks: Vec<(u32, bool)>,
+    /// ops/modifytable/pg_order.rs `plain`.
+    pub(crate) plain: Option<bool>,
+    /// write_order.rs `after_row`, by relation.
+    pub(crate) after_rows: Vec<(u32, gravity_decompose::ops::modifytable::trig_facts::AfterRow)>,
     /// D3681: `Gx::reads_product`: how many graph pipelines produce a slot or hold no Append arm.
     pub(crate) products: Option<usize>,
     /// pg_order.rs `sorted_drain`: per graph pipeline, its build and its order's index in `graph.drain_orders` (outer `None`:

@@ -19,7 +19,7 @@ id|v
 
 starting permutation: second rows
 step second: WITH a AS (UPDATE wo SET v = 100 WHERE id = 1), b AS (INSERT INTO wx VALUES (1) RETURNING x) UPDATE wo SET v = v + 7 WHERE id = 1;
-ERROR:  gravity: refused (graph: lower: lowerv4: NotBuilt M8: nest nest.cte (node 5))
+ERROR:  gravity: refused (two writes of one statement reach one row, in an order not proven PostgreSQL's)
 step rows: SELECT * FROM wo;
 id|v
 --+-

@@ -1,0 +1,426 @@
+Parsed test spec with 1 sessions
+
+starting permutation: upsert upsertnew rows
+step upsert: WITH u AS (UPDATE po SET note = 'z' WHERE id = 5 RETURNING id) INSERT INTO po SELECT 5, 'x', 'new' WHERE NOT EXISTS (SELECT 1 FROM u);
+step upsertnew: WITH u AS (UPDATE po SET note = 'z' WHERE id = 50 RETURNING id), i AS (INSERT INTO po SELECT 50, 'x', 'new' WHERE NOT EXISTS (SELECT 1 FROM u) RETURNING id) SELECT * FROM u UNION ALL SELECT * FROM i;
+id
+--
+50
+(1 row)
+
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |n   
+ 2|c2  |n   
+ 3|c3  |n   
+ 4|c4  |n   
+ 5|c5  |z   
+ 6|c6  |n   
+ 7|c7  |n   
+ 8|c8  |n   
+ 9|c9  |n   
+50|x   |new 
+(10 rows)
+
+id|o
+--+-
+ 1|2
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 7|8
+ 8|9
+ 9|1
+(9 rows)
+
+
+starting permutation: three rows
+step three: WITH a AS (UPDATE po SET note = 'a' WHERE id = 1 RETURNING id), b AS (DELETE FROM po WHERE id = 2 RETURNING id) SELECT (SELECT id FROM a), (SELECT id FROM b);
+id|id
+--+--
+ 1| 2
+(1 row)
+
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |a   
+ 3|c3  |n   
+ 4|c4  |n   
+ 5|c5  |n   
+ 6|c6  |n   
+ 7|c7  |n   
+ 8|c8  |n   
+ 9|c9  |n   
+(8 rows)
+
+id|o
+--+-
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 7|8
+ 8|9
+ 9|1
+(8 rows)
+
+
+starting permutation: meet rows
+step meet: WITH a AS (UPDATE po SET note = 'a' WHERE id < 5 RETURNING id), b AS (UPDATE po SET note = 'b' WHERE id > 3 RETURNING id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+count|count
+-----+-----
+    4|    5
+(1 row)
+
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |a   
+ 2|c2  |a   
+ 3|c3  |a   
+ 4|c4  |a   
+ 5|c5  |b   
+ 6|c6  |b   
+ 7|c7  |b   
+ 8|c8  |b   
+ 9|c9  |b   
+(9 rows)
+
+id|o
+--+-
+ 1|2
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 7|8
+ 8|9
+ 9|1
+(9 rows)
+
+
+starting permutation: meetdel rows
+step meetdel: WITH a AS (UPDATE po SET note = 'a' WHERE id < 8 RETURNING id), b AS (DELETE FROM po WHERE id > 6 RETURNING id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+count|count
+-----+-----
+    7|    2
+(1 row)
+
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |a   
+ 2|c2  |a   
+ 3|c3  |a   
+ 4|c4  |a   
+ 5|c5  |a   
+ 6|c6  |a   
+ 7|c7  |a   
+(7 rows)
+
+id|o
+--+-
+ 1|2
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 9|1
+(7 rows)
+
+
+starting permutation: meetjoin rows
+step meetjoin: WITH a AS (UPDATE po SET note = 'a' WHERE id < 5 RETURNING id), b AS (UPDATE po SET note = 'b' WHERE id > 3 RETURNING id) SELECT a.id, b.id FROM a, b ORDER BY 1, 2 LIMIT 1;
+ERROR:  gravity: refused (two writes of one statement reach one row, in an order not proven PostgreSQL's)
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |n   
+ 2|c2  |n   
+ 3|c3  |n   
+ 4|c4  |n   
+ 5|c5  |n   
+ 6|c6  |n   
+ 7|c7  |n   
+ 8|c8  |n   
+ 9|c9  |n   
+(9 rows)
+
+id|o
+--+-
+ 1|2
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 7|8
+ 8|9
+ 9|1
+(9 rows)
+
+
+starting permutation: apartjoin rows
+step apartjoin: WITH a AS (UPDATE po SET note = 'a' WHERE id < 5 RETURNING id), b AS (UPDATE po SET note = 'b' WHERE id > 7 RETURNING id) SELECT a.id, b.id FROM a, b ORDER BY 1, 2 LIMIT 1;
+id|id
+--+--
+ 1| 8
+(1 row)
+
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |a   
+ 2|c2  |a   
+ 3|c3  |a   
+ 4|c4  |a   
+ 5|c5  |n   
+ 6|c6  |n   
+ 7|c7  |n   
+ 8|c8  |b   
+ 9|c9  |b   
+(9 rows)
+
+id|o
+--+-
+ 1|2
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 7|8
+ 8|9
+ 9|1
+(9 rows)
+
+
+starting permutation: delmeetjoin rows
+step delmeetjoin: WITH a AS (UPDATE po SET note = 'a' WHERE id < 8 RETURNING id), b AS (DELETE FROM po WHERE id > 6 RETURNING id) SELECT a.id, b.id FROM a, b ORDER BY 1, 2 LIMIT 1;
+ERROR:  gravity: refused (two writes of one statement reach one row, in an order not proven PostgreSQL's)
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |n   
+ 2|c2  |n   
+ 3|c3  |n   
+ 4|c4  |n   
+ 5|c5  |n   
+ 6|c6  |n   
+ 7|c7  |n   
+ 8|c8  |n   
+ 9|c9  |n   
+(9 rows)
+
+id|o
+--+-
+ 1|2
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 7|8
+ 8|9
+ 9|1
+(9 rows)
+
+
+starting permutation: nothing rows
+step nothing: WITH a AS (UPDATE po SET note = 'a' WHERE id = 5 RETURNING id), b AS (INSERT INTO po VALUES (5, 'x', 'i'), (50, 'y', 'i') ON CONFLICT DO NOTHING RETURNING id) SELECT a.id, b.id AS b FROM a, b;
+id| b
+--+--
+ 5|50
+(1 row)
+
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |n   
+ 2|c2  |n   
+ 3|c3  |n   
+ 4|c4  |n   
+ 5|c5  |a   
+ 6|c6  |n   
+ 7|c7  |n   
+ 8|c8  |n   
+ 9|c9  |n   
+50|y   |i   
+(10 rows)
+
+id|o
+--+-
+ 1|2
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 7|8
+ 8|9
+ 9|1
+(9 rows)
+
+
+starting permutation: key rows
+step key: WITH a AS (UPDATE po SET code = 'c99' WHERE id = 6 RETURNING id), b AS (INSERT INTO po VALUES (70, 'c6', 'i') RETURNING id) SELECT (SELECT id FROM a), (SELECT id FROM b);
+id|id
+--+--
+ 6|70
+(1 row)
+
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |n   
+ 2|c2  |n   
+ 3|c3  |n   
+ 4|c4  |n   
+ 5|c5  |n   
+ 6|c99 |n   
+ 7|c7  |n   
+ 8|c8  |n   
+ 9|c9  |n   
+70|c6  |i   
+(10 rows)
+
+id|o
+--+-
+ 1|2
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 7|8
+ 8|9
+ 9|1
+(9 rows)
+
+
+starting permutation: insdel rows
+step insdel: WITH a AS (INSERT INTO po VALUES (7, 'c70', 'i') RETURNING id), b AS (DELETE FROM po WHERE id = 7 RETURNING id) SELECT (SELECT id FROM a), (SELECT id FROM b);
+ERROR:  duplicate key value violates unique constraint "po_pkey"
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |n   
+ 2|c2  |n   
+ 3|c3  |n   
+ 4|c4  |n   
+ 5|c5  |n   
+ 6|c6  |n   
+ 7|c7  |n   
+ 8|c8  |n   
+ 9|c9  |n   
+(9 rows)
+
+id|o
+--+-
+ 1|2
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 7|8
+ 8|9
+ 9|1
+(9 rows)
+
+
+starting permutation: dels rows
+step dels: WITH a AS (DELETE FROM po WHERE id = 3 RETURNING id), b AS (DELETE FROM po WHERE id = 4 RETURNING id) SELECT (SELECT id FROM a), (SELECT id FROM b);
+ERROR:  update or delete on table "po" violates foreign key constraint "pn_o_fkey" on table "pn"
+step rows: SELECT * FROM po ORDER BY id; SELECT * FROM pi ORDER BY id;
+id|code|note
+--+----+----
+ 1|c1  |n   
+ 2|c2  |n   
+ 3|c3  |n   
+ 4|c4  |n   
+ 5|c5  |n   
+ 6|c6  |n   
+ 7|c7  |n   
+ 8|c8  |n   
+ 9|c9  |n   
+(9 rows)
+
+id|o
+--+-
+ 1|2
+ 2|3
+ 3|4
+ 4|5
+ 5|6
+ 6|7
+ 7|8
+ 8|9
+ 9|1
+(9 rows)
+
+
+starting permutation: leaves prows
+step leaves: WITH a AS (INSERT INTO pn VALUES (1)) UPDATE pp SET v = 0 WHERE id > 3;
+step prows: SELECT tableoid::regclass AS t, * FROM pp ORDER BY id;
+t  |id|v
+---+--+-
+pp1| 1|1
+pp1| 2|2
+pp1| 3|3
+pp1| 4|0
+pp2| 5|0
+pp2| 6|0
+pp2| 7|0
+pp2| 8|0
+pp2| 9|0
+(9 rows)
+
+
+starting permutation: moved prows
+step moved: WITH a AS (INSERT INTO pn VALUES (1)) UPDATE pp SET id = id + 10 WHERE id BETWEEN 3 AND 7;
+step prows: SELECT tableoid::regclass AS t, * FROM pp ORDER BY id;
+t  |id|v
+---+--+-
+pp1| 1|1
+pp1| 2|2
+pp2| 8|8
+pp2| 9|9
+pp2|13|3
+pp2|14|4
+pp2|15|5
+pp2|16|6
+pp2|17|7
+(9 rows)
+
+
+starting permutation: leafpair prows
+step leafpair: WITH a AS (UPDATE pp SET v = 1 WHERE id < 7 RETURNING id), b AS (INSERT INTO pp VALUES (20, 20), (0, 0) RETURNING id) SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+count|count
+-----+-----
+    6|    2
+(1 row)
+
+step prows: SELECT tableoid::regclass AS t, * FROM pp ORDER BY id;
+t  |id| v
+---+--+--
+pp1| 0| 0
+pp1| 1| 1
+pp1| 2| 1
+pp1| 3| 1
+pp1| 4| 1
+pp2| 5| 1
+pp2| 6| 1
+pp2| 7| 7
+pp2| 8| 8
+pp2| 9| 9
+pp2|20|20
+(11 rows)
+

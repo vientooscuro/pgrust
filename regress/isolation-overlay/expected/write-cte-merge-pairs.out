@@ -372,7 +372,11 @@ id|k|v
 
 starting permutation: pmm rows
 step pmm: WITH a AS (MERGE INTO mq USING (SELECT * FROM ms ORDER BY id LIMIT 9) s ON mq.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v), b AS (MERGE INTO mq USING (VALUES (2)) s(id) ON mq.id = s.id WHEN MATCHED THEN DELETE) SELECT 1;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a MERGE in a data-modifying CTE (its EvalPlanQual re-evaluates the WHEN clauses: D655 Row C) (node 4))
+?column?
+--------
+       1
+(1 row)
+
 step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
 id|k|v
 --+-+-
@@ -394,17 +398,20 @@ id|k|v
  3|1|3
 (3 rows)
 
-id|k|v
---+-+-
- 1|1|1
- 2|1|2
- 3|1|3
-(3 rows)
+id|k| v
+--+-+--
+ 1|1|10
+ 3|1| 3
+(2 rows)
 
 
 starting permutation: pleaf rows
 step pleaf: WITH a AS (MERGE INTO mq USING (SELECT * FROM ms ORDER BY id LIMIT 9) s ON mq.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v), b AS (MERGE INTO mq0 USING (VALUES (2)) s(id) ON mq0.id = s.id WHEN MATCHED THEN DELETE) SELECT 1;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a MERGE in a data-modifying CTE (its EvalPlanQual re-evaluates the WHEN clauses: D655 Row C) (node 4))
+?column?
+--------
+       1
+(1 row)
+
 step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
 id|k|v
 --+-+-
@@ -426,17 +433,20 @@ id|k|v
  3|1|3
 (3 rows)
 
-id|k|v
---+-+-
- 1|1|1
- 2|1|2
- 3|1|3
-(3 rows)
+id|k| v
+--+-+--
+ 1|1|10
+ 3|1| 3
+(2 rows)
 
 
 starting permutation: pmi rows
 step pmi: WITH a AS (MERGE INTO mq USING (SELECT * FROM ms ORDER BY id LIMIT 9) s ON mq.id = s.id WHEN MATCHED THEN DELETE), b AS (INSERT INTO mq VALUES (7, 2, 7)) SELECT 1;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a MERGE in a data-modifying CTE (its EvalPlanQual re-evaluates the WHEN clauses: D655 Row C) (node 4))
+?column?
+--------
+       1
+(1 row)
+
 step rows: SELECT * FROM mm ORDER BY id; SELECT * FROM mg ORDER BY id; SELECT * FROM mr ORDER BY id; SELECT * FROM mq ORDER BY id;
 id|k|v
 --+-+-
@@ -460,8 +470,8 @@ id|k|v
 
 id|k|v
 --+-+-
- 1|1|1
  2|1|2
  3|1|3
+ 7|2|7
 (3 rows)
 

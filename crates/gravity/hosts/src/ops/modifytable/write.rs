@@ -63,12 +63,13 @@ pub struct WriteRecipe {
     pub arbiters: Vec<Oid>,
     pub defer: bool,
     pub apart: bool,
+    pub alone: bool,
     pub batch: bool,
 }
 
 impl WriteRecipe {
     pub fn from_plan(p: &WritePlan) -> WriteRecipe {
-        WriteRecipe { heap: p.target_rel, cmd: p.cmd, conflict: p.conflict, arbiters: p.arbiters.to_vec(), defer: p.defer, apart: p.apart, batch: p.batch } // alloc: Node
+        WriteRecipe { heap: p.target_rel, cmd: p.cmd, conflict: p.conflict, arbiters: p.arbiters.to_vec(), defer: p.defer, apart: p.apart, alone: p.alone, batch: p.batch } // alloc: Node
     }
 }
 
@@ -254,6 +255,15 @@ pub fn result_kind_error(heap: &Relation<'_>) -> Option<Box<PgError>> {
         _ => "relation",
     };
     Some(Box::new(PgError::error(format!("cannot change {what} \"{}\"", String::from_utf8_lossy(heap.rd_rel.relname.name_str()))).with_sqlstate(ERRCODE_WRONG_OBJECT_TYPE))) // alloc: Cold
+}
+
+/// A row this command changed already is passed by; `alone` (`WritePlan::alone`): it is the other write's, and which of the
+/// two comes first in PostgreSQL is not known here.
+pub(super) fn met(alone: bool) -> PgResult<()> {
+    if !alone {
+        return Ok(());
+    }
+    Err(Box::new(PgError::error("gravity: refused (two writes of one statement reach one row, in an order not proven PostgreSQL's)".to_string()).with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED))) // alloc: Cold
 }
 
 /// MERGE's `TM_SelfModified` (`ExecMergeMatched`): a row the command already affected is the
@@ -669,6 +679,9 @@ impl WriteHost {
             Bound::Host(t) => Some(t),
             Bound::Refused(_) => return Ok(false),
         };
+        if let Some(b) = self.triggers.as_mut().and_then(|t| t.before.as_mut()) {
+            b.alone = self.recipe.alone;
+        }
         Ok(true)
     }
 
@@ -768,7 +781,7 @@ impl WriteHost {
             TM_Result::TM_Deleted if self.recipe.cmd == Cmd::Merge => Ok(Outcome::NotMatched),
             TM_Result::TM_Deleted => Ok(Outcome::Skipped),
             TM_Result::TM_SelfModified if self.recipe.cmd == Cmd::Merge => Err(merge_self_modified(tmfd, self.cid)),
-            TM_Result::TM_SelfModified if tmfd.cmax == self.cid => Ok(Outcome::Skipped),
+            TM_Result::TM_SelfModified if tmfd.cmax == self.cid => met(self.recipe.alone).map(|()| Outcome::Skipped),
             TM_Result::TM_Updated => {
                 let slot = self.slot.as_mut().expect("bound");
                 let r = tableam::table_tuple_lock(self.scratch.exec_mcx(), heap, otid, &None, slot, self.cid, lockmode, LockWaitPolicy::LockWaitBlock, TUPLE_LOCK_FLAG_FIND_LAST_VERSION, tmfd)?;
@@ -780,7 +793,7 @@ impl WriteHost {
                     TM_Result::TM_Deleted if self.recipe.cmd == Cmd::Merge => Ok(Outcome::NotMatched),
                     TM_Result::TM_Deleted => Ok(Outcome::Skipped),
                     TM_Result::TM_SelfModified if self.recipe.cmd == Cmd::Merge => Err(merge_self_modified(tmfd, self.cid)),
-                    TM_Result::TM_SelfModified if tmfd.cmax == self.cid => Ok(Outcome::Skipped),
+                    TM_Result::TM_SelfModified if tmfd.cmax == self.cid => met(self.recipe.alone).map(|()| Outcome::Skipped),
                     other => Err(tm_error(what, other, tmfd, self.cid)),
                 };
                 exectuples::exec_clear_tuple(slot, self.scratch.mcx());

@@ -16,14 +16,14 @@
 //!
 //! Fail closed (`set` is `None`, and the statement keeps D1687's order and refusals): none of the statement's own write
 //! pipelines is a CTE's (or it has none and a row lock outside every CTE, none inside one, the CTEs' targets firing no
-//! trigger: D3379 LOCKPOST; or it is a SELECT and something may see the order: pg_order.rs); nothing reads a CTE's product, none has a RETURNING list (its rows would go to a store:
-//! D2815), no two CTEs write one relation, and a relation the own write and a CTE both write fires no trigger (its facts
-//! known: D3379 POSTSAME); no rerun set holds a post pipeline; a post pipeline reads only its
+//! trigger: D3379 LOCKPOST; or it is a SELECT); nothing reads a CTE's product (but one the SELECT reads first, whole: `read_first`), none of the others has a RETURNING list (its rows would go to a store:
+//! D2815), no two CTEs write one relation with statement triggers, and a relation the own write and a CTE both write fires no trigger (its facts
+//! known: D3379 POSTSAME) but row triggers; no rerun set holds a post pipeline; a post pipeline reads only its
 //! group's products, and no slot number is made both inside and outside the set; the set is the graph's first pipelines
 //! and not all of them. D3507 (graphile-worker's get_job: `WITH j AS (SELECT .. LIMIT 1 FOR UPDATE SKIP LOCKED), q AS
 //! (UPDATE job_queues .. FROM j ..) UPDATE jobs .. FROM j ..`): or a post pipeline also reads the store of a CTE that
 //! writes nothing, outside every group (the claim the own write reads too, run before the post groups as the own write
-//! pulls it), and the set is then any of the graph's pipelines (`order` moves it last).
+//! pulls it), and the set is then any of the graph's pipelines (`order` moves it last), as beside a CTE read first (`read_first`).
 //!
 //! D3379 POSTSAME (isowrite_drained_cte_order): the CTE may write the own write's relation, the same rows. PostgreSQL's
 //! order then shows in the rows: the CTE's scan reads the statement's snapshot, so it meets the own command's versions
@@ -82,8 +82,8 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     let g = gx.graph;
     let write = |k: usize| ps[k].ops.iter().find_map(|o| if let Op::Write(w) = o { Some(w) } else { None }).filter(|w| w.cmd != Cmd::Select);
     // `cte_write` names a CTE link's pipeline; a plain InitPlan's stay with the statement's own
-    let ctes: PgVec<'_, usize> = (0..n).filter(|&k| gx.cte_write(k) && write(k).is_some()).collect_in(mcx);
-    if ctes.is_empty() {
+    let all: PgVec<'_, usize> = (0..n).filter(|&k| gx.cte_write(k) && write(k).is_some()).collect_in(mcx);
+    if all.is_empty() {
         return None;
     }
     let readers = |q: usize| ps[q].desc.produces().map_or_else(|| PgVec::<usize>::new_in(mcx), |s| (0..n).filter(|&m| m != q && ps[m].desc.consumes.contains(&s)).collect_in(mcx));
@@ -97,8 +97,20 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     // beside q's, a CTE's own InitPlan's aggregate) no read of it
     let claimish = (0..n).any(|x| gx.cte_write(x) && write(x).is_none() && ps[x].ops.iter().any(|o| matches!(o, Op::Lock(_))));
     let life_readers = |q: usize| (0..n).filter(|&r| r != q && ps[r].desc.consumes.iter().enumerate().any(|(j, &s)| producer(r, j, s) == Some(q))).collect_in(mcx);
-    // each CTE unread, no Append arm, no RETURNING list, its targets none of another CTE's (two ModifyTables of one
-    // relation would share its statement triggers and the rows one wrote: fail closed)
+    // beside one the SELECT reads to its end, which is then done when the rest run (`read_first`)
+    let read: PgVec<'_, usize> = all.iter().copied().filter(|&c| !life_readers(c).is_empty()).collect_in(mcx);
+    let ctes: PgVec<'_, usize> = match read[..] {
+        [] => all,
+        [x] if all.len() > 1 && read_first(gx, x) => all.iter().copied().filter(|&c| c != x).collect_in(mcx),
+        _ => return None,
+    };
+    // row triggers and a foreign key's fire row by row, in this order as in PostgreSQL's
+    let by_row = |r: &u32| {
+        let t = gx.facts.trig_ext(*r);
+        t.known && t.statement | t.transition | t.instead_row == 0
+    };
+    // each CTE unread, no Append arm, no RETURNING list, its targets none of another CTE's where they have statement triggers
+    // (two ModifyTables of one relation share those: fail closed)
     let mut crels: PgVec<'_, u32> = PgVec::new_in(mcx);
     for &c in &ctes {
         let cw = write(c)?;
@@ -112,13 +124,16 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
             return None;
         }
         let r = rels(cw);
-        if r.iter().any(|x| crels.contains(x)) {
+        if r.iter().any(|x| crels.contains(x) && !by_row(x)) {
             return None;
         }
         crels.extend_in(r);
     }
     // the statement's own write: every other write pipeline is one of its ModifyTable's
-    let own: PgVec<'_, &WriteDesc<'_>> = (0..n).filter(|k| !ctes.contains(k)).filter_map(write).collect_in(mcx);
+    let own: PgVec<'_, &WriteDesc<'_>> = (0..n).filter(|k| !ctes.contains(k) && !read.contains(k)).filter_map(write).collect_in(mcx);
+    if !read.is_empty() && !own.is_empty() {
+        return None;
+    }
     // D3379 POSTSAME: a relation both write fires no trigger (module doc); D3379 CTE-MERGE: or both only insert into it
     let quiet = |r: &u32| gx.facts.trig_ext(*r) == TrigExt::NONE;
     let inserts = |w: &WriteDesc<'_>| {
@@ -135,12 +150,12 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     let lock = |k: usize| ps[k].ops.iter().any(|o| matches!(o, Op::Lock(_)));
     let locks = own.is_empty() && (0..n).any(|k| !gx.cte_write(k) && lock(k)) && !(0..n).any(|k| gx.cte_write(k) && lock(k)) && crels.iter().all(quiet);
     match own.first() {
-        // a SELECT of its own, its rows made first where the order may show (pg_order.rs)
-        None if !locks && ((0..n).any(lock) || !super::pg_order::wanted(gx)) => return None,
+        // a SELECT of its own: its rows made first
+        None if !locks && (0..n).any(lock) => return None,
         None => {}
         Some(first) => {
             let same = |w: &WriteDesc<'_>| w.cmd == first.cmd && w.targets.iter().map(|t| t.relid).eq(first.targets.iter().map(|t| t.relid));
-            if !own.iter().all(|w| same(w) && rels(w).iter().filter(|r| crels.contains(r)).all(|r| quiet(r) || shared(w, r))) {
+            if !own.iter().all(|w| same(w) && rels(w).iter().filter(|r| crels.contains(r)).all(|r| by_row(r) || shared(w, r))) {
                 return None;
             }
         }
@@ -165,7 +180,7 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     // D3507: a read of a store of a CTE that writes nothing, outside every group (`claim_store`)
     let claim_store = |x: usize| claimish && !post.contains(&x) && gx.cte_write(x) && write(x).is_none() && !ps[x].ops.iter().any(|o| matches!(o, Op::Write(_)));
     let prefix = post.iter().enumerate().all(|(i, &q)| i == q);
-    if m >= n || !prefix && !post.iter().any(|&q| ps[q].desc.consumes.iter().enumerate().any(|(j, &s)| producer(q, j, s).is_some_and(claim_store))) {
+    if m >= n || !prefix && read.is_empty() && !post.iter().any(|&q| ps[q].desc.consumes.iter().enumerate().any(|(j, &s)| producer(q, j, s).is_some_and(claim_store))) {
         return None;
     }
     // a post pipeline reads only its group's products (`producer`); no slot number is made both by a post pipeline and
@@ -191,6 +206,16 @@ fn groups<'g>(gx: &Gx<'g, '_>) -> Option<PgVec<'g, PgVec<'g, usize>>> {
     groups.iter_mut().for_each(|gr| gr[1..].sort_unstable());
     groups.sort_by_key(|gr| core::cmp::Reverse(plan_id(gr[0])));
     Some(groups)
+}
+
+/// CTE write `x`, whose rows the statement's SELECT reads, is pulled by it to its end before its last row: the plan reads its
+/// CTE Scan so (write_order.rs `drains`), no statement trigger of its marks when it began or ended, and nothing of the SELECT
+/// itself sees when it ran (pg_order.rs `plain`).
+fn read_first(gx: &Gx<'_, '_>, x: usize) -> bool {
+    let Some(w) = gx.pipelines()[x].ops.iter().find_map(|o| if let Op::Write(w) = o { Some(w) } else { None }) else { return false };
+    let id = gx.graph.init_plans.iter().find(|i| i.pipeline as usize == x && matches!(i.link, SubLink::Cte)).map(|i| i.plan_id);
+    let read = id.zip(gx.graph.stmt.and_then(|s| s.planTree)).is_some_and(|(id, t)| super::write_order::drains(t, id));
+    read && crate::frame::iface::cte_pulled_write(gx, x) && !super::write_order::fires(gx, w, &|t| t.statement | t.transition) && super::pg_order::plain(gx)
 }
 
 /// Where the post group of CTE write pipeline `k` starts in the program (`at`: a graph pipeline's program index, as in

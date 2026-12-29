@@ -60,7 +60,7 @@ fn values_row(gx: &Gx<'_, '_>, k: usize) -> bool {
 /// gave its end. A row made of no row of the side that holds the scan (an outer or anti join's, an aggregate's over no
 /// input) proves nothing by coming after that side ended, which may be without a look at the CTE: there the side must read
 /// the scan to its end whenever it ends (`drains`).
-fn reaches(s: &PlannedStmt<'_>, n: Node<'_>, id: i32, whole: bool) -> bool {
+fn reaches<'p>(s: &'p PlannedStmt<'p>, n: Node<'p>, id: i32, whole: bool) -> bool {
     use JoinType::*;
     crate::stack_check();
     let Some(p) = n.as_plan() else { return false };
@@ -68,7 +68,11 @@ fn reaches(s: &PlannedStmt<'_>, n: Node<'_>, id: i32, whole: bool) -> bool {
     if p.qual.iter().any(|q| set_drains(s, q, id)) {
         return true;
     }
-    let row = |c: Option<Node<'_>>| c.is_some_and(|c| reaches(s, c, id, whole));
+    // a Result's one-time filter comes before its rows, and an InitPlan it tests first with it
+    if n.as_result().and_then(|r| r.resconstantqual).is_some_and(|q| gated(s, q, id, whole)) {
+        return true;
+    }
+    let row = |c: Option<Node<'p>>| c.is_some_and(|c| reaches(s, c, id, whole));
     let end = |c: Option<Node<'_>>| c.is_some_and(|c| drains(c, id));
     let (outer, inner) = (p.lefttree, p.righttree);
     match n.node_tag() {
@@ -99,6 +103,22 @@ fn reaches(s: &PlannedStmt<'_>, n: Node<'_>, id: i32, whole: bool) -> bool {
     }
 }
 
+/// One-time filter `q` tests first the value of an InitPlan, or its negation, whose plan reads CTE Scan `id`: an EXISTS to its
+/// first row or its end, a scalar subquery to its end.
+fn gated<'p>(s: &'p PlannedStmt<'p>, q: Node<'p>, id: i32, whole: bool) -> bool {
+    let q = q.as_list().map_or(Some(q), |l| (!l.is_nil()).then(|| l.nth(0)));
+    let q = q.map(|q| q.as_bool_expr().filter(|b| b.boolop == BoolExprType::NOT_EXPR && b.args.len() == 1).map_or(q, |b| b.args.nth(0)));
+    let Some(p) = q.and_then(|q| q.as_param()).filter(|p| p.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXEC) else { return false };
+    let mut hit = false;
+    gravity_decompose::rerun::each_plan_node(s, &mut |n| {
+        for i in n.as_plan().into_iter().flat_map(|n| n.initPlan.iter()).filter_map(|i| i.as_sub_plan()).filter(|i| i.setParam.iter().any(|x| x == p.paramid)) {
+            let all = i.subLinkType == types_nodes::primnodes::SubLinkType::EXPR_SUBLINK;
+            hit |= (all || !whole && i.subLinkType == types_nodes::primnodes::SubLinkType::EXISTS_SUBLINK) && gravity_decompose::rerun::subplan_root(s, i.plan_id).is_some_and(|r| drains(r, id));
+        }
+    });
+    hit
+}
+
 /// Conjunct `q` is an uncorrelated hashed `[NOT] IN (SELECT ..)` whose plan reads CTE Scan `id` to its end.
 fn set_drains(s: &PlannedStmt<'_>, q: Node<'_>, id: i32) -> bool {
     let q = q.as_bool_expr().filter(|b| b.boolop == BoolExprType::NOT_EXPR && b.args.len() == 1).map_or(q, |b| b.args.nth(0));
@@ -113,7 +133,7 @@ fn blocks(n: Node<'_>) -> bool {
 }
 
 /// Read to its end, plan `n` has read a CTE Scan of plan `id` to its end.
-fn drains(n: Node<'_>, id: i32) -> bool {
+pub(super) fn drains(n: Node<'_>, id: i32) -> bool {
     crate::stack_check();
     let Some(p) = n.as_plan() else { return false };
     match n.node_tag() {
@@ -207,7 +227,7 @@ pub(super) fn checked(gx: &Gx<'_, '_>, w: &WriteDesc<'_>) -> bool {
         if let Some(Some(o)) = crate::memo::read(key, |m| m.open_checks.iter().find(|x| x.0 == r).map(|x| x.1)) {
             return o;
         }
-        let o = gx.facts.check_sight(r, &|e| judge(gx, e)) == Sight::Open;
+        let o = gx.facts.check_sight(r, &|e| gravity_decompose::rerun::check_sight(e, gx.facts, *gx.graph.pipelines.allocator())) == Sight::Open;
         crate::memo::write(key, |m| m.open_checks.push((r, o))); // alloc: Program
         o
     };
@@ -251,6 +271,16 @@ pub(super) fn touching(gx: &Gx<'_, '_>) -> bool {
 ///   drained ones after the emit, rerun/epq/marks.rs `drained`), as ExecPostprocessPlan runs `es_auxmodifytables`;
 /// - the statement reads one to its end and the other is drained after it.
 pub(super) fn data(gx: &Gx<'_, '_>) -> bool {
+    in_order(gx, &|_, _| false)
+}
+
+/// `data`, a pair the order of which is not proven passing where it cannot show but in a row both take (`apart`), which the
+/// later of the two refuses (`WritePlan::alone`).
+pub(super) fn unmet(gx: &Gx<'_, '_>) -> bool {
+    in_order(gx, &|a, b| apart(gx, a, b))
+}
+
+fn in_order(gx: &Gx<'_, '_>, or: &dyn Fn(&WriteDesc<'_>, &WriteDesc<'_>) -> bool) -> bool {
     let ws = writes(gx);
     let plan_id = |k: usize| gx.graph.init_plans.iter().find(|i| i.pipeline as usize == k && matches!(i.link, SubLink::Cte)).map_or(0, |i| i.plan_id);
     let post = super::post::set(gx);
@@ -278,7 +308,97 @@ pub(super) fn data(gx: &Gx<'_, '_>) -> bool {
         };
         unread || after(gx, a, b) || after(gx, b, a) || streams(gx, a, b) || streams(gx, b, a) || lends(gx, a, b) || lends(gx, b, a)
     };
-    ws.iter().enumerate().all(|(i, &a)| ws[i + 1..].iter().all(|&b| !touch(gx, a.1, b.1) || ordered(a, b)))
+    ws.iter().enumerate().all(|(i, &a)| ws[i + 1..].iter().all(|&b| !touch(gx, a.1, b.1) || ordered(a, b) || or(a.1, b.1)))
+}
+
+/// Two writes of one relation, in either order, leave the same rows unless both take one row. Each reads the statement's
+/// snapshot, so neither sees a row the other made, and nothing else of the statement sees one (pg_order.rs `noticed`); what
+/// is left is a unique or exclusion key one frees or takes:
+/// - an INSERT meets no row of an UPDATE's or of another INSERT's. A key both take raises in either order; an UPDATE that
+///   changes one, or a DELETE, may free the INSERT's;
+/// - of two UPDATEs one may change such keys, beside a DELETE none.
+///
+/// ON CONFLICT DO NOTHING finds the keys an UPDATE of none leaves where they are. DO UPDATE and MERGE look for the other's
+/// rows, and a RETURNING of `ctid` reads where a row went: no.
+fn apart(gx: &Gx<'_, '_>, a: &WriteDesc<'_>, b: &WriteDesc<'_>) -> bool {
+    use gravity_decompose::ops::shared::modifytable::TargetKind::{Heap, Partitioned};
+    use Cmd::{Delete, Insert, Update};
+    let nothing = |w: &WriteDesc<'_>| w.on_conflict.as_ref().is_some_and(|oc| !oc.update);
+    let plain = |w: &WriteDesc<'_>| w.merge.is_none() && (w.on_conflict.is_none() || nothing(w)) && !places(w) && w.targets.iter().all(|t| matches!(t.kind, Heap | Partitioned));
+    plain(a) && plain(b) && match (a.cmd, b.cmd) {
+        (Insert, Insert) => !nothing(a) && !nothing(b),
+        (Delete, Delete) => true,
+        (Insert, Update) | (Delete, Update) => !rekeys(gx, b),
+        (Update, Insert) | (Update, Delete) => !rekeys(gx, a),
+        (Update, Update) => !rekeys(gx, a) || !rekeys(gx, b),
+        _ => false,
+    }
+}
+
+/// A RETURNING list of write `w` reads a row's place or a system column of it (but tableoid).
+fn places(w: &WriteDesc<'_>) -> bool {
+    fn sys(n: Node<'_>) -> bool {
+        crate::stack_check();
+        let mut hit = n.as_var().is_some_and(|v| v.varattno < 0 && v.varattno != -6);
+        let known = gravity_decompose::expr::kids(n, &mut |k| hit |= sys(k));
+        hit || !known
+    }
+    w.returning.into_iter().chain(w.targets.iter().filter_map(|t| t.returning)).flat_map(|l| l.iter()).any(sys)
+}
+
+/// UPDATE `w` may change a key of a unique or exclusion index of a relation it writes (its SET list, its BEFORE ROW triggers,
+/// a generated column), or move a row to another partition. An index over an expression or a part of the rows counts.
+fn rekeys(gx: &Gx<'_, '_>, w: &WriteDesc<'_>) -> bool {
+    use gravity_decompose::ops::modifytable::trig_facts::TRIG_UPDATE;
+    w.route.as_ref().is_some_and(|r| r.cross_partition) || w.targets.iter().any(|t| {
+        let Some(set) = t.set else { return true };
+        let trig = gx.facts.trig_ext(t.relid);
+        let own = match trig.known && trig.before_row & TRIG_UPDATE == 0 {
+            true => Some(Vec::new()), // alloc: Cold
+            false => gx.facts.trig_sets(t.relid, &|e| judge(gx, e)),
+        };
+        let Some(own) = own else { return true };
+        let sets = |a: i16| set.iter().any(|x| x == i32::from(a)) || own.contains(&a) || t.generated.iter().any(|g| g.0 == a);
+        t.indexes.iter().filter(|i| i.unique || i.exclusion || !i.known).any(|i| !i.known || i.partial || i.expression || gx.facts.index(i.indexid).is_none_or(|f| f.keys().iter().any(|&k| k <= 0 || sets(k))))
+    })
+}
+
+/// The order two writes queue their AFTER ROW and AFTER STATEMENT events in may show: two of them queue any, and one's act.
+/// Checks alone (a foreign key's) raise or pass whatever their order. An UPDATE that changes no unique key queues nothing for
+/// the keys that refer to its table.
+pub(super) fn events_show(gx: &Gx<'_, '_>) -> bool {
+    use gravity_decompose::ops::modifytable::trig_facts::{AfterRow, TRIG_DELETE, TRIG_INSERT, TRIG_UPDATE};
+    let (mut queue, mut act) = (0, false);
+    for (_, w) in writes(gx) {
+        let moves = w.route.as_ref().is_some_and(|r| r.cross_partition);
+        let bits = super::rowop::write_bits(w) | if moves { TRIG_INSERT | TRIG_DELETE } else { 0 };
+        let keyed = bits & TRIG_UPDATE != 0 && (w.cmd != Cmd::Update || rekeys(gx, w));
+        let mut all = AfterRow::default();
+        let leaves = w.leaves.iter().filter(|l| spreads(gx, w) && l.has_triggers).map(|l| l.relid);
+        for r in named(gx, w).into_iter().chain(leaves) {
+            let t = after_row(gx, r);
+            all = AfterRow { acts: all.acts | t.acts, checks: all.checks | t.checks, acts_key: all.acts_key || t.acts_key, checks_key: all.checks_key || t.checks_key };
+        }
+        let blind = spreads(gx, w) && !w.leaves_known;
+        let acts = blind || all.acts & bits != 0 || keyed && all.acts_key || fires(gx, w, &|t| t.statement | t.transition);
+        queue += usize::from(acts || all.checks & bits != 0 || keyed && all.checks_key);
+        act |= acts;
+    }
+    queue > 1 && act
+}
+
+/// `Facts::after_row` of relation `r`, asked once a lowering.
+fn after_row(gx: &Gx<'_, '_>, r: u32) -> gravity_decompose::ops::modifytable::trig_facts::AfterRow {
+    let key = crate::memo::key_of(&gx.graph.pipelines);
+    if let Some(Some(t)) = crate::memo::read(key, |m| m.after_rows.iter().find(|x| x.0 == r).map(|x| x.1)) {
+        return t;
+    }
+    let t = match gx.facts.trig_ext(r) {
+        t if t.known && t.after_row == 0 => Default::default(),
+        _ => gx.facts.after_row(r, &|e| judge(gx, e)),
+    };
+    crate::memo::write(key, |m| m.after_rows.push((r, t))); // alloc: Program
+    t
 }
 
 /// Write `x`, a CTE's, has written its one row, or all of them, before write `y`, which reads its RETURNING rows, writes

@@ -50,6 +50,10 @@ A statement something in which may see that order runs in it (lowerv4 `ops/modif
   cast, an operator or a type it looked up changes. A body it does not follow counts as code that sees.
 - Where only an error shows the order (the numbers a CTE took before the main plan raised), PostgreSQL's order is taken when
   a form has it, and the statement is served without it otherwise.
+- A builtin that runs its arguments' types' own functions (input and output, a cast to `json`) sees what those see: a domain's
+  `CHECK`, a user's cast. A base type's C functions are taken as seeing nothing.
+- A trigger function another session replaces while the statement waits for a row lock is judged as it was when the statement
+  was lowered.
 - It runs in it: the statement's own plan, then each CTE nothing reads, each bound at its turn (post.rs `groups`); such CTEs
   one after the other under a `SELECT` that sees nothing (`tails`); or every writing CTE pulled by its readers a row at a
   time, bound at its first pull and drained at the end (`pulled`, `in_step`); or in any form where one write's every row needs a
@@ -61,14 +65,23 @@ A statement something in which may see that order runs in it (lowerv4 `ops/modif
   PostgreSQL stops, so a function in it runs for rows PostgreSQL never makes. The value stored is the same.
 
 Where nothing sees the order, a row two writes both reach still shows it: the first writes it, the other finds it changed by
-its own command and leaves it (`TM_SelfModified`; `MERGE` and `ON CONFLICT` raise). Two writes of one relation, or one of
-which may route a row to a leaf of the other, are served only where the order here is proven PostgreSQL's
-(`write_order.rs` `data`), else refused.
+its own command and leaves it. So does a unique key one frees and the other takes. Two writes of one table, or of tables one of
+which may route a row to a leaf of the other, are served (`write_order.rs`):
+
+- where the order here is PostgreSQL's (`data`, `pg_order.rs` `exact`): one reads the other first, nothing reads either, or a
+  bare `SELECT` reads them in scalar subqueries one after the other;
+- where they cannot meet but in a row (`apart`): an `INSERT` beside an `INSERT` or beside an `UPDATE` that changes no unique
+  key (with `ON CONFLICT DO NOTHING` beside the `UPDATE` alone), two `UPDATE`s one of which changes none, a `DELETE` beside such an `UPDATE` or another `DELETE`. Two that may take one
+  row are told so (`WritePlan::alone`), and the later refuses at the first row the other has taken:
+  `gravity: refused (two writes of one statement reach one row ..)`, 0A000;
+- else refused: an `INSERT` beside a `DELETE` or an `UPDATE` of a key, `ON CONFLICT DO UPDATE`, `MERGE`, a `RETURNING` of
+  `ctid`.
 
 NOT a surface: the order of writes that share nothing and that nothing sees. Where two of them raise, the statement fails by
-the error of the one that runs first here. How often a `VOLATILE` function in a `WHERE` runs, and the row order within one
-write, are the plan's in PostgreSQL too. An index expression's or a generated column's function is taken at its word
-(`IMMUTABLE`).
+the error of the one that runs first here; so where two writes' foreign keys are both violated and the plan has no form in
+PostgreSQL's order. How often a `VOLATILE` function in a `WHERE` runs, and the row order within one
+write, are the plan's in PostgreSQL too. A function declared `IMMUTABLE` in an index
+expression, a generated column, a `CHECK` or a trigger's `WHEN` is taken at its word.
 
 ## The order of two writes' triggers
 

@@ -140,7 +140,12 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
         crate::refuse!(node, Reason::Shape { why: super::pg_order::ORDER });
     }
     // the rules below prove an order; a statement in PostgreSQL's own needs none
-    let noticed = noticed || super::pg_order::wanted(px.gx) && super::post::set(px.gx).is_some();
+    let noticed = noticed || super::post::set(px.gx).is_some();
+    // both of two writes that may take one row are told, whichever runs first
+    let beside_writes = !noticed && super::write_order::writes(px.gx).len() > 1;
+    let by_data = !beside_writes || super::write_order::data(px.gx) || super::pg_order::exact(px.gx);
+    let unmet = !by_data && super::write_order::unmet(px.gx);
+    let plan = WritePlan { alone: unmet && matches!(plan.cmd, Cmd::Update | Cmd::Delete), ..plan };
     let beside = px.write_plan().is_some() || plan.cte && (main_writes(px.gx) && two_plans_served(px.gx) || px.gx.lock_beside_drained());
     if beside {
         let shared = px.ext::<Arms>(Face::RowOp).filter(|c| arm && c.write_node == write_node && px.write_plan().is_some_and(|s| shares(s, &plan, several)));
@@ -155,18 +160,21 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
             }
             crate::not_built!(node, crate::admit::refusal::Variant::Kind(KindId::NestCte))
         }
-        if !noticed && !super::write_order::data(px.gx) {
+        if !by_data && !unmet {
             crate::refuse!(node, Reason::Shape { why: super::write_order::DATA_ORDER });
         }
         // D2605 PULLED: unless every writing CTE is pulled by its readers, each ModifyTable's statement triggers then firing at
         // its own first call and end (`pulled_ends`); D2605 EARLY: unless the CTE's end is the own write pipeline's, which
         // then queues its AFTER STATEMENT events (early_as.rs)
         let pulled = pulled_ends(px.gx);
-        if !noticed && !trigger_order_kept(px.gx) && !pulled && !super::early_as::declare(px) {
+        // (checks alone, a foreign key's, show their order only in which of two that raise is named: a plan in PostgreSQL's
+        // order is looked for first, `at_run::last`)
+        let shown = |gx: &crate::graph::Gx<'_, '_>| !crate::rerun::epq::at_run::last() || super::write_order::events_show(gx);
+        if !noticed && !trigger_order_kept(px.gx) && !pulled && !super::early_as::declare(px) && shown(px.gx) {
             crate::refuse!(node, Reason::Shape { why: crate::admit::refusal::ShapeWhy("two write plans whose targets both fire statement or AFTER ROW triggers, beside a writing CTE the statement reads or under a SELECT (PG queues a writing CTE's AFTER STATEMENT events when its ModifyTable ends: D2605)") });
         }
         // D2772 POST: unless the CTE's pipelines run after the statement's own, its writer bound at the turn (post.rs)
-        if !noticed && apart_order_lost(px.gx) && super::post::set(px.gx).is_none() && !pulled {
+        if !noticed && apart_order_lost(px.gx) && super::post::set(px.gx).is_none() && !pulled && shown(px.gx) {
             crate::refuse!(node, Reason::Shape { why: APART_ORDER });
         }
         if !main_writes(px.gx) && px.gx.lock_beside_drained() {
@@ -513,7 +521,8 @@ pub(crate) fn writes(px: &mut Px<'_, '_>, at: &dyn Fn(usize) -> Option<usize>, p
     let gx = px.gx;
     let pulled = pulled_ends(gx);
     let end = |k: usize| -> u16 {
-        if post && gx.cte_write(k) {
+        // (one the SELECT reads first is in no group: post.rs `read_first`)
+        if post && super::post::set(gx).is_some_and(|s| s.contains(&k)) {
             return match super::post::start(gx, k, at).and_then(|i| u16::try_from(i).ok()).filter(|&i| i != END_STATEMENT) {
                 Some(i) => i,
                 None => crate::refuse!(node, Reason::Bug { payload: "a post CTE's group has no program pipeline (D3449)" }),
@@ -562,7 +571,7 @@ fn shares(s: &WritePlan, p: &WritePlan, several: bool) -> bool {
     if !several {
         return s == p;
     }
-    let WritePlan { target_rel, indexes, cmd, lock, wait, conflict, arbiters, route, old, sys, sys_header, cte, sys_old, epq_ir, checks_of, defer, apart, batch } = s;
+    let WritePlan { target_rel, indexes, cmd, lock, wait, conflict, arbiters, route, old, sys, sys_header, cte, sys_old, epq_ir, checks_of, defer, apart, batch, alone } = s;
     let route = match (route, &p.route) {
         (Some(a), Some(b)) => a.root == b.root && a.moves == b.moves && b.leaves.is_empty(),
         _ => false,

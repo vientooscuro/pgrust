@@ -24,6 +24,13 @@ thread_local! {
     static KIND: Cell<bool> = const { Cell::new(false) };
     /// The refusal's log line of a `retrying` lowering, printed once it is final.
     static LOG: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+    /// The lowering's statement has no other plan to ask (`retrying`'s `may_move`).
+    static LAST: Cell<bool> = const { Cell::new(false) };
+}
+
+/// No other plan of the statement may be asked for what this one lacks (rowop.rs: the order two writes' checks raise in).
+pub(crate) fn last() -> bool {
+    LAST.get()
 }
 
 /// The reasons that guard nothing but the recheck: what it reruns, the row it takes, the form of its redo. Left out, as
@@ -93,14 +100,15 @@ pub(crate) fn log(line: String) {
 /// `refuses`: the lowering's result is such a refusal. The first refusal when every try ends in one, or none is allowed
 /// (`may_move`).
 pub fn retrying<T>(graph: &PipelineGraph<'_>, may_move: bool, mut lower: impl FnMut() -> T, refuses: impl Fn(&T) -> bool) -> T {
-    struct Reset(Vec<usize>, Option<Option<String>>);
+    struct Reset(Vec<usize>, Option<Option<String>>, bool);
     impl Drop for Reset {
         fn drop(&mut self) {
             REFUSED.set(core::mem::take(&mut self.0));
             LOG.set(self.1.take());
+            LAST.set(self.2);
         }
     }
-    let _reset = Reset(REFUSED.take(), LOG.replace(Some(None)));
+    let _reset = Reset(REFUSED.take(), LOG.replace(Some(None)), LAST.replace(may_move));
     NOTED.set(None);
     let first = lower();
     if !refuses(&first) {
@@ -126,9 +134,10 @@ pub fn retrying<T>(graph: &PipelineGraph<'_>, may_move: bool, mut lower: impl Fn
     first
 }
 
-/// The graph holds a write or lock whose recheck `retrying` may move to run time.
+/// The graph holds a write or lock whose recheck `retrying` may move to run time, or two writes (`last`).
 pub fn movable(graph: &PipelineGraph<'_>) -> bool {
-    !candidates(graph).is_empty()
+    let writes = |p: &gravity_decompose::graph::PipelineNode<'_>| p.ops.iter().filter(|o| matches!(o, Op::Write(w) if w.cmd != Cmd::Select)).count();
+    !candidates(graph).is_empty() || graph.pipelines.iter().map(writes).sum::<usize>() > 1
 }
 
 /// The pipelines that may stop for a recheck: an UPDATE's, a DELETE's or a MERGE's, or a row lock's of one relation.

@@ -287,7 +287,7 @@ impl RouteHost {
             fires::fire("route.lazy_leaf");
             let leaf = r.router.leaf_rel(idx);
             let recipes = revalidate(mcx, leaf)?;
-            let recipe = WriteRecipe { heap: leaf.rd_id, cmd: Cmd::Insert, conflict: *conflict, arbiters: leaf_arbiters(mcx, leaf, arbiters)?, defer: *defer, apart: *batch, batch: *batch }; // alloc: Node
+            let recipe = WriteRecipe { heap: leaf.rd_id, cmd: Cmd::Insert, conflict: *conflict, arbiters: leaf_arbiters(mcx, leaf, arbiters)?, defer: *defer, apart: *batch, batch: *batch, alone: false }; // alloc: Node
             // the mapped quals live in the statement's context (reset at unbind, where the leaf hosts drop). G2(d): with
             // `checks_of` set, the leaf host maps the first result relation's list onto the leaf at its bind (WriteHost
             // `checks_onto`, as for an INSERT into an inheritance root)
@@ -347,7 +347,7 @@ impl RouteHost {
         }
         if hosts[0].is_none() {
             let recipes = revalidate(mcx, root)?;
-            let recipe = WriteRecipe { heap: root.rd_id, cmd: Cmd::Insert, conflict: Conflict::None, arbiters: Vec::new(), defer: false, apart: false, batch: false }; // alloc: Node
+            let recipe = WriteRecipe { heap: root.rd_id, cmd: Cmd::Insert, conflict: Conflict::None, arbiters: Vec::new(), defer: false, apart: false, batch: false, alone: false }; // alloc: Node
             let (wco, of) = match *checks_of {
                 0 => (leaf_checks(exec, checks, root, root)?, 0),
                 first => (first_list(checks), first),
@@ -727,6 +727,8 @@ impl Drop for RouteHost {
 pub struct MultiTargetHost {
     root: Oid,
     cmd: Cmd,
+    /// `WritePlan::alone`.
+    alone: bool,
     /// W6-MERGE-ROUTE-MATCHED: a MERGE's subcommands (the registry's, per admission), the root's statement triggers' too.
     merge: MergeOps,
     leaves: Vec<RouteLeaf>,
@@ -788,7 +790,7 @@ struct OldRow {
 impl MultiTargetHost {
     pub fn new(plan: &WritePlan) -> MultiTargetHost {
         let (root, leaves) = plan.route.as_ref().map_or((plan.target_rel, Vec::new()), |r| (r.root, r.leaves.to_vec())); // alloc: Node
-        MultiTargetHost { root, cmd: plan.cmd, merge: MergeOps::NONE, leaves, modified: None, cols_owned: false, root_rel: None, stmt: None, hosts: Vec::new(), last: None, set: Vec::new(), olds: Vec::new(), row_values: Vec::new(), row_nulls: Vec::new(), held: None, sys: (plan.sys, plan.sys_header), old: plan.old, sys_old: plan.sys_old, cid: 0, snapshot: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, mover: crate::ops::modifytable::write_move::Mover::of(plan), checks: None, ins: (plan.cmd == Cmd::Merge).then(|| Box::new(RouteHost::new(plan))), ins_last: false, scratch: NodeScratch::new("GravityMultiTargetHost") } // alloc: Node
+        MultiTargetHost { root, cmd: plan.cmd, alone: plan.alone, merge: MergeOps::NONE, leaves, modified: None, cols_owned: false, root_rel: None, stmt: None, hosts: Vec::new(), last: None, set: Vec::new(), olds: Vec::new(), row_values: Vec::new(), row_nulls: Vec::new(), held: None, sys: (plan.sys, plan.sys_header), old: plan.old, sys_old: plan.sys_old, cid: 0, snapshot: None, words: crate::ops::modifytable::write_check::ParamWords::NONE, mover: crate::ops::modifytable::write_move::Mover::of(plan), checks: None, ins: (plan.cmd == Cmd::Merge).then(|| Box::new(RouteHost::new(plan))), ins_last: false, scratch: NodeScratch::new("GravityMultiTargetHost") } // alloc: Node
     }
 
     pub fn with_modified(mut self, cols: Option<ModifiedCols>) -> MultiTargetHost {
@@ -962,7 +964,7 @@ impl MultiTargetHost {
                 }
                 false => Vec::new(), // alloc: Node
             };
-            let recipe = WriteRecipe { heap: admitted.relid, cmd: self.cmd, conflict: Conflict::None, arbiters: Vec::new(), defer: false, apart: false, batch: false }; // alloc: Node
+            let recipe = WriteRecipe { heap: admitted.relid, cmd: self.cmd, conflict: Conflict::None, arbiters: Vec::new(), defer: false, apart: false, batch: false, alone: self.alone }; // alloc: Node
             let wco = self.target_checks(idx);
             let mut host = WriteHost::for_leaf(recipe, indexes, alias, self.stmt.clone()).with_merge(self.merge).with_modified(self.modified).with_mover(self.mover.clone()).with_checks(wco).with_sys(self.sys.0, self.sys.1).with_old(self.old).with_sys_old(self.sys_old); // alloc: Node
             if !host.bind_leaf(self.cid, self.snapshot.clone(), self.words)? {
