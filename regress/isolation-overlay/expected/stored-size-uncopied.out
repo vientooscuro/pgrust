@@ -1,0 +1,34 @@
+Parsed test spec with 1 sessions
+
+starting permutation: vector tsquery made hashed handed
+step vector: SELECT sum(pg_column_size(indkey)) > 0 AS any FROM pg_index;
+any
+---
+t  
+(1 row)
+
+step tsquery: SELECT sum(pg_column_size(q)) FROM ssu_t;
+sum
+---
+207
+(1 row)
+
+step made: SELECT sum(pg_column_size(t) + pg_column_size(upper(t))) FROM ssu_x;
+sum
+---
+532
+(1 row)
+
+step hashed: SELECT length(t) AS g, sum(pg_column_size(t)) FROM ssu_x GROUP BY 1 ORDER BY 1;
+g|sum
+-+---
+2| 27
+3|164
+(2 rows)
+
+step handed: SELECT sum(pg_column_size(coalesce(t, ''))) FROM ssu_x;
+sum
+---
+191
+(1 row)
+
