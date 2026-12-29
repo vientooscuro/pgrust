@@ -549,7 +549,8 @@ fn readers<'p>(b: &Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) -> Result<(bool,
     });
     // a CteScan in a SubPlan's tree is never reached from the root (but in an InitPlan `root_reads` names), so a count short
     // of `scans` refuses
-    let mut r = Reach { stmt, facts: b.facts, arena: b.arena, partial: b.graph.partial, plan_id, found: 0, thin: false, through: false, entered: 0, stopped: false, zero: None, early: false, top: false, root: false, seed_pulls: 0, window: None, lazy_inner: false, arms: false, arms_later: false, drained: false };
+    let dry = core::cell::RefCell::new(ArenaVec::new_in(b.arena));
+    let mut r = Reach { stmt, facts: b.facts, arena: b.arena, partial: b.graph.partial, plan_id, found: 0, thin: false, through: false, entered: 0, stopped: false, zero: None, early: false, top: false, root: false, seed_pulls: 0, window: None, lazy_inner: false, arms: false, arms_later: false, drained: false, dry: &dry };
     // D2212: PG runs a data-modifying CTE to its end whether a reader reads it or not (ExecPostprocessPlan), so its plan is
     // walked first, and the statement's tree then passes over its CteScans
     let mut walked = Ok(());
@@ -740,6 +741,8 @@ struct Reach<'p, 'f> {
     arms_later: bool,
     /// A RIGHT or FULL hash join's outer under a probe an empty table may end reads the union as it goes (`IterDesc::drained`)
     drained: bool,
+    /// The CTEs `holds` found without a CteScan of the union: walked once, however many CTEs read them
+    dry: &'f core::cell::RefCell<ArenaVec<i32>>,
 }
 
 impl<'p> Reach<'p, '_> {
@@ -788,7 +791,16 @@ impl<'p> Reach<'p, '_> {
         let Some(n) = n else { return false };
         let Some(p) = n.as_plan() else { return false };
         self.scan(n)
-            || self.other_cte(n).is_some_and(|(id, r)| !self.entered(id) && self.holds(Some(r)))
+            || self.other_cte(n).is_some_and(|(id, r)| {
+                if self.entered(id) || self.dry.borrow().contains(&id) {
+                    return false;
+                }
+                let holds = self.holds(Some(r));
+                if !holds {
+                    self.dry.borrow_mut().push(id);
+                }
+                holds
+            })
             || [p.lefttree, p.righttree, n.as_subquery_scan().and_then(|s| s.subplan)].into_iter().any(|c| self.holds(c))
             || n.as_append().is_some_and(|a| a.appendplans.iter().any(|c| self.holds(Some(c))))
     }
