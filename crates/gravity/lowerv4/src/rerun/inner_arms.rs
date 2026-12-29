@@ -487,6 +487,7 @@ fn make_arm<'g>(px: &mut Px<'g, '_>, ik: usize, kf: usize, a: usize) -> Arm<'g> 
     let protos = px.protos.len();
     let lent = |j: usize| crate::rerun::inner_arms_gate::gate_sub(body, j);
     let held = hold_inners(px, kf); // D4062
+    let owned = holds(px, ident).is_some();
     let (mut src, steps, gates, lenders) = px.making(kf, ident, |px| {
         let src = (crate::frame::iface::kind_impl::<SourceMaker>(&fp.node_id, kind).0)(px, kf);
         let gates = crate::rerun::inner_arms_gate::compile(px, fp, kf); // S2d: checked at the arm's open, never a step
@@ -509,7 +510,18 @@ fn make_arm<'g>(px: &mut Px<'g, '_>, ik: usize, kf: usize, a: usize) -> Arm<'g> 
         }
         d
     });
-    let site = draft.map(|d| crate::rerun::inner_arms_index::site(px, kf, d)); // an index arm's where exec admit pairs it
+    // an inner under the arm (its qual's SubPlan) held a number for its owner under `ident`: a pipeline that scans nothing
+    // never fills it, so it is the arm's, whose source exec admit walks ahead of that inner's too
+    if let Some(at) = holds(px, ident).filter(|_| !owned && ident != kf && gx.pipelines().get(ident).is_some_and(|p| p.source.relation().is_none())) {
+        if draft.is_none() || holds(px, kf).is_some() {
+            shape(fp.node_id, UNION_ARM_BEYOND_FORMS);
+        }
+        px.ext_mut::<NestExt>(Face::Nest).sites[at].0 = kf;
+    }
+    let site = draft.map(|d| match holds(px, kf) {
+        Some(_) if matches!(fp.source, Source::Range { .. }) => crate::pipes::place_site(px, kf, d),
+        _ => crate::rerun::inner_arms_index::site(px, kf, d), // an index arm's where exec admit pairs it
+    });
     px.set_pipeline_site(kf, site); // a row mark's recheck finds the marked relation's producer here (marks.rs)
     for p in px.protos[protos..].iter_mut().filter(|p| p.site == DRAFT_SITE) {
         p.site = site.map_or(-1, |s| s as i16);
@@ -532,6 +544,11 @@ fn make_arm<'g>(px: &mut Px<'g, '_>, ik: usize, kf: usize, a: usize) -> Arm<'g> 
     }
     let expands = steps.iter().enumerate().filter_map(|(i, s)| s.expand().map(|e| (i, e.offset))).collect_in(mcx);
     Arm { src, steps, gates, lenders, site, pos, words, expands, node: fp.node_id, k: kf, skip: None }
+}
+
+/// Where `NestExt::sites` holds a number for `key` (pipes.rs `reserve_site`).
+fn holds(px: &Px<'_, '_>, key: usize) -> Option<usize> {
+    px.ext::<NestExt>(Face::Nest)?.sites.iter().position(|s| s.0 == key)
 }
 
 /// D4062: the site numbers feed `kf`'s own make (`make_empty`'s pipeline, dead code made in graph order before the union's

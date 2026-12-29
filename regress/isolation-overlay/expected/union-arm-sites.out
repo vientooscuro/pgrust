@@ -1,0 +1,15 @@
+Parsed test spec with 1 sessions
+
+starting permutation: agg arms
+step agg: SELECT count(*), sum(a.id), sum(x.id) FROM uas_a a, (SELECT z.c, b.id FROM (SELECT 1 c, min('x')) z, uas_b b WHERE z.c <= b.g AND (SELECT length(b.t) LIMIT 1) > 1) x;
+count| sum| sum
+-----+----+----
+  270|4185|3060
+(1 row)
+
+step arms: SELECT count(*), sum(a.id), sum(x.id) FROM (SELECT id FROM uas_a0 UNION ALL SELECT id FROM uas_c UNION ALL SELECT id FROM uas_b1) a, (SELECT z.c, b.id FROM (SELECT 1 c, min('x')) z, uas_b b WHERE z.c <= b.g AND (SELECT length(b.t) FROM uas_c LIMIT 1) > 1) x;
+count| sum| sum
+-----+----+----
+  270|3105|3060
+(1 row)
+

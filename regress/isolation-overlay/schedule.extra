@@ -549,3 +549,4 @@ test: record-array-group
 test: recursion-calendar
 test: rerun-failed-once
 test: masked-limit
+test: union-arm-sites
