@@ -592,3 +592,5 @@ test: write-current-of-recheck
 test: write-cte-noticed
 
 test: write-conflict-serializable
+
+test: write-merge-source-gone

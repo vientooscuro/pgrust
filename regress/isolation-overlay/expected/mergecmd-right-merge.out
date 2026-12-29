@@ -325,8 +325,7 @@ INSERT      |  4|     40|inserted
 UPDATE      |  5|    550|initial updated  
 INSERT      |  6|     60|inserted         
 UPDATE      |  7|    700|initial by source
-INSERT      |   |       |inserted         
-(8 rows)
+(7 rows)
 
 step s2s: SELECT * FROM rm_t ORDER BY tid, val;
 tid|balance|val              
@@ -338,8 +337,7 @@ tid|balance|val
   5|    550|initial updated  
   6|     60|inserted         
   7|    700|initial by source
-   |       |inserted         
-(8 rows)
+(7 rows)
 
 
 starting permutation: s1u9 s2fd s1c s2s

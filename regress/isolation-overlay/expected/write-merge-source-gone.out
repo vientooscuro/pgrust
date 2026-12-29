@@ -1,0 +1,72 @@
+Parsed test spec with 2 sessions
+
+starting permutation: b1 d2 upd c1 rows
+step b1: BEGIN;
+step d2: DELETE FROM mg WHERE id = 2;
+step upd: MERGE INTO mg t USING mh s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = t.v + 1; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+step rows: SELECT * FROM mg ORDER BY id;
+id|  v
+--+---
+ 1|100
+(1 row)
+
+
+starting permutation: b1 d2 del c1 rows
+step b1: BEGIN;
+step d2: DELETE FROM mg WHERE id = 2;
+step del: MERGE INTO mg t USING mh s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v) WHEN NOT MATCHED BY SOURCE THEN DELETE; <waiting ...>
+step c1: COMMIT;
+step del: <... completed>
+step rows: SELECT * FROM mg ORDER BY id;
+id|  v
+--+---
+ 1|100
+(1 row)
+
+
+starting permutation: b1 d2 ret c1 rows
+step b1: BEGIN;
+step d2: DELETE FROM mg WHERE id = 2;
+step ret: MERGE INTO mg t USING mh s ON t.id = s.id WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = 0 RETURNING merge_action(), t.id, t.v; <waiting ...>
+step c1: COMMIT;
+step ret: <... completed>
+merge_action|id|v
+------------+--+-
+(0 rows)
+
+step rows: SELECT * FROM mg ORDER BY id;
+id| v
+--+--
+ 1|10
+(1 row)
+
+
+starting permutation: b1 d1 upd c1 rows
+step b1: BEGIN;
+step d1: DELETE FROM mg WHERE id = 1;
+step upd: MERGE INTO mg t USING mh s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = t.v + 1; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+step rows: SELECT * FROM mg ORDER BY id;
+id|  v
+--+---
+ 1|100
+ 2| 21
+(2 rows)
+
+
+starting permutation: b1 d1 d2 upd c1 rows
+step b1: BEGIN;
+step d1: DELETE FROM mg WHERE id = 1;
+step d2: DELETE FROM mg WHERE id = 2;
+step upd: MERGE INTO mg t USING mh s ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = t.v + 1; <waiting ...>
+step c1: COMMIT;
+step upd: <... completed>
+step rows: SELECT * FROM mg ORDER BY id;
+id|  v
+--+---
+ 1|100
+(1 row)
+
