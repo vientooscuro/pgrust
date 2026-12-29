@@ -555,3 +555,4 @@ test: gate-any-subplan
 test: nest-distinct-on
 test: dummy-record-row
 test: raising-sorted-groups
+test: grouping-sets-over-right-join

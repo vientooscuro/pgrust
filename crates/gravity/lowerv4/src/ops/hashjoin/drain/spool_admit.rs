@@ -604,7 +604,7 @@ fn exempt(gx: &Gx<'_, '_>, q: usize, tail: &[Op<'_>]) -> bool {
 }
 
 /// Whether drain `d` (its Drain op `jd`) hands every row on to an end that takes them all before it hands one on: a tail of
-/// filters, projections, sort runs, joins and SubPlans (no LIMIT, no one-time gate) into a sort, top-N, fold, DISTINCT pair
+/// filters, projections, sort runs, joins, SubPlans and set functions (a grouping sets' tag too; no LIMIT, no one-time gate) into a sort, top-N, fold, DISTINCT pair
 /// set (D2136) or hash build end (D2131: MultiExecHash reads its child to the end before the join hands a row on; whether the join builds at all is
 /// its own outer-first rule's, build_class.rs), into row A2a's write (D2247: PostgreSQL runs a write to its end before the portal hands a row on), into the next
 /// right-family join's spool whose drain does the same, into a CTE's store its readers read to its end (`cte_read_whole`),
@@ -616,7 +616,7 @@ fn every_row(gx: &Gx<'_, '_>, d: usize, jd: usize, sink: bool) -> bool {
     // a bare arm marker (D2132 narrowed) hands every row on to the union's end; a settled union's Feed (domain#507) to its
     // record, filled whole before its emit reads a row (`union_record`)
     let arm = |o: &Op<'_>| crate::ops::hashjoin::drain::spool_arms::bare_arm(o) || crate::ops::hashjoin::drain::spool_arms::feed_whole(gx, o);
-    p.ops[jd + 1..].iter().enumerate().all(|(i, o)| Some(i) == write || arm(o) || matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_) | Op::Join(_) | Op::SubPlan(_)))
+    p.ops[jd + 1..].iter().enumerate().all(|(i, o)| Some(i) == write || arm(o) || matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_) | Op::Join(_) | Op::SubPlan(_) | Op::Srf(_)))
         && (write.is_some()
             || match (gx.end_kind(d), p.desc.produces()) {
                 (EndKind::Breaker(BreakerKind::Sort | BreakerKind::TopK | BreakerKind::PlainAgg | BreakerKind::HashAgg | BreakerKind::HashBuild), _) => true,
@@ -631,8 +631,17 @@ fn every_row(gx: &Gx<'_, '_>, d: usize, jd: usize, sink: bool) -> bool {
                     drain_of(gx, d, m).is_some_and(|(e, je)| every_row(gx, e, je, sink))
                 }
                 (EndKind::Breaker(BreakerKind::Materialize), _) if gx.spool_kind(d) == KindId::NestCte => cte_read_whole(gx, d),
+                (EndKind::Breaker(BreakerKind::Materialize), Some(m)) if gx.spool_kind(d) == KindId::KeyedGsets => sets_free(gx, d, m, sink),
                 _ => false,
             })
+}
+
+/// Grouping-set input spool `m`, filled by `d`: the Sort or the table under nodeAgg reads the join to its end before a
+/// group leaves, as the fill does before a set reads it. Every set's end must take the rows in any order.
+fn sets_free(gx: &Gx<'_, '_>, d: usize, m: u8, sink: bool) -> bool {
+    let ps = gx.pipelines();
+    let mut readers = (0..ps.len()).filter(|&j| matches!(ps[j].source, Source::Breaker { slot } if slot == m && gx.life_of(j, slot).is_some_and(|l| l.0 as usize == d))).peekable();
+    readers.peek().is_some() && readers.all(|j| gx.end_kind(j) != EndKind::Sink && order_free_as(gx, j, false, sink))
 }
 
 /// D3377 (writesubplan c7): CTE producer `d`'s store is read to its end by every reader that runs. Each reader is a graph

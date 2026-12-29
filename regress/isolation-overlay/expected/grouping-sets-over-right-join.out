@@ -1,0 +1,80 @@
+Parsed test spec with 1 sessions
+
+starting permutation: sub dist full cube fails
+step sub: SELECT a.g, max(a.id) FILTER (WHERE a.id NOT IN (SELECT id + 100 FROM gsr_a)), count(*) FROM gsr_a a RIGHT JOIN gsr_b b ON a.id = b.id GROUP BY a.g, ROLLUP (a.g) ORDER BY 1, 2, 3;
+g|max|count
+-+---+-----
+0| 10|    1
+0| 10|    1
+1|  6|    1
+1|  6|    1
+2| 12|    2
+2| 12|    2
+3|  8|    1
+3|  8|    1
+4|  4|    1
+4|  4|    1
+ |   |    3
+ |   |    3
+(12 rows)
+
+step dist: SELECT a.g, sum(DISTINCT b.n), count(*) FROM gsr_a a RIGHT JOIN gsr_b b ON a.id = b.id GROUP BY ROLLUP (a.g) ORDER BY 1, 2, 3;
+g|                    sum|count
+-+-----------------------+-----
+0|     2.5000000000000000|    1
+1|     1.5000000000000000|    1
+2| 3.50000000000000000000|    2
+3|     2.0000000000000000|    1
+4| 1.00000000000000000000|    1
+ |    12.0000000000000000|    3
+ |22.50000000000000000000|    9
+(7 rows)
+
+step full: SELECT a.g, count(DISTINCT b.n), count(b.id) FROM gsr_a a FULL JOIN gsr_b b ON a.id = b.id GROUP BY GROUPING SETS ((a.g), (a.g), ()) ORDER BY 1, 2, 3;
+g|count|count
+-+-----+-----
+0|    1|    1
+0|    1|    1
+1|    1|    1
+1|    1|    1
+2|    2|    2
+2|    2|    2
+3|    1|    1
+3|    1|    1
+4|    1|    1
+4|    1|    1
+ |    3|    3
+ |    3|    3
+ |    9|    9
+(13 rows)
+
+step cube: SELECT a.g, b.id % 4 m, sum(DISTINCT b.n), max(a.t) FROM gsr_a a FULL JOIN gsr_b b ON a.id = b.id GROUP BY CUBE (a.g, b.id % 4) ORDER BY 1, 2, 3, 4;
+g|m|                    sum|max
+-+-+-----------------------+---
+0|2|     2.5000000000000000|v10
+0| |     2.5000000000000000|v5 
+0| |                       |v5 
+1|2|     1.5000000000000000|v6 
+1| |     1.5000000000000000|v6 
+1| |                       |v11
+2|0|     3.0000000000000000|v12
+2|2| 0.50000000000000000000|v2 
+2| | 3.50000000000000000000|v7 
+2| |                       |v7 
+3|0|     2.0000000000000000|v8 
+3| |     2.0000000000000000|v8 
+3| |                       |v3 
+4|0| 1.00000000000000000000|v4 
+4| | 1.00000000000000000000|v9 
+4| |                       |v9 
+ |0|     4.0000000000000000|   
+ |0|10.00000000000000000000|v8 
+ |2|     8.0000000000000000|   
+ |2|12.50000000000000000000|v6 
+ | |    12.0000000000000000|   
+ | |22.50000000000000000000|v9 
+ | |                       |v9 
+(23 rows)
+
+step fails: SELECT a.g, max(1 / (a.id - 6)) FILTER (WHERE a.id NOT IN (SELECT id + 100 FROM gsr_a)) FROM gsr_a a RIGHT JOIN gsr_b b ON a.id = b.id GROUP BY a.g, ROLLUP (a.g);
+ERROR:  division by zero
