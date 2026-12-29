@@ -29,9 +29,9 @@ use crate::face::kinds::{Face, KindId};
 use crate::face::source::{Body, SourceMech};
 use crate::face::step::{ExprFace, StepMech};
 use crate::frame::diag;
-use crate::frame::env::Env;
+use crate::frame::env::{Env, FullFrom, FULL_NONE};
 use crate::frame::iface;
-use crate::frame::frame::{Next, SourceMaker, StepMaker, Win};
+use crate::frame::frame::{reached, Next, SourceMaker, StepMaker, Win};
 use crate::frame::open::{Base, OpenWord, OpenWords};
 use crate::frame::px::{ExId, Px, WordKey, DRAFT_SITE};
 use crate::frame::row::{Carry, RowVals};
@@ -144,6 +144,8 @@ pub(crate) fn group_run(gx: &crate::graph::Gx<'_, '_>, ik: usize, ip: &PipelineN
 /// An inner with an op that hands on other than its rows (a LIMIT, a probe, a keeping op) beyond the forms the re-open
 /// lowers, or over another breaker than a Material or a CTE (a CteScan). D1018 names the shape and its witnesses.
 pub(crate) const INNER_BEYOND_FORMS: &str = "a nest inner with a LIMIT, a join or a keeping op, or over a breaker other than a Material (D1018)";
+/// The refusal of a merge join's fill a nest inner's re-open could skip (`make`).
+pub(crate) const FILL_CUT: &str = "a nest inner's RIGHT / FULL merge join over a one-time gate, a zero LIMIT or another join's fill cut short";
 fn shape(node: i32, why: &'static str) -> ! {
     crate::refuse!(node, Reason::Shape { why: ShapeWhy(why) })
 }
@@ -452,6 +454,16 @@ pub(crate) fn make_through<'g>(px: &mut Px<'g, '_>, k: usize, j: usize, through:
     if held.is_some() && source.once() || (held.is_some() || steps.iter().any(|s| s.flushes())) && (copy.is_some() || memo.is_some()) {
         shape(node, INNER_BEYOND_FORMS);
     }
+    // a merge join's fill of its inner's unmatched rows goes on where its outer ends early: not past a gate or a zero count
+    // below it, which shuts the re-open before the set that feeds the fill runs; nor where a count met by an earlier
+    // fill's row would end the walk before a later fill
+    if let Some(last) = steps.iter().rposition(|s| s.flushes()).map(|s| at[s]) {
+        let first = steps.iter().position(|s| s.flushes()).map_or(last, |s| at[s]);
+        let limit = |i: usize| iface::limit_bounds(&ip.ops[i]).is_some();
+        if gates.iter().any(|g| g.2 < last) || zero && (0..last).any(limit) || (first + 1..last).any(|i| limit(i) || matches!(ip.ops[i], Op::Join(JoinDesc::Merge { .. })) && !at.iter().position(|&a| a == i).is_some_and(|s| steps[s].flushes())) {
+            shape(node, FILL_CUT);
+        }
+    }
     // (`merge` holds for any breaker source the owner's set runs, a streamed union's last feed too)
     let below = instr_plan(gx, k, ik, rerun.is_none() && !refill && !win && (union.is_some() || !merge), union.as_ref(), m.or(gates.last().map(|g| g.2)));
     Inner { node, k: ik, source, steps, site, pos, expands, gates, at, shut, ex, words, resets, rerun, rearm, early, memo, limit, probe, copy, guard, held, below, ahead }
@@ -586,6 +598,8 @@ struct Side<'e> {
     /// EXPLAIN ANALYZE's node boundaries the side's rows count at (frame/instr.rs: the inner's own while its rows lower,
     /// the owner's in its continuation).
     bounds: Option<crate::frame::instr::Bounds>,
+    /// The step an inner's count was reached at (`Env::full`), read where its later holding steps flush (`Walk::from`).
+    full_from: Option<FullFrom>,
 }
 
 /// D3833: the environment's side and `s` exchanged in place. A `Side` is 456 bytes; swapped by value, its copies sat in
@@ -610,6 +624,7 @@ fn swap_in<'e>(env: &mut Env<'e, '_>, s: &mut Side<'e>) {
     core::mem::swap(&mut env.loc, &mut s.loc);
     s.full = s.full.take().map(|f| crate::rerun::inner_limit::swap_full(env, f));
     s.bounds = crate::frame::instr::replace_current(s.bounds.take());
+    core::mem::swap(&mut env.full_from, &mut s.full_from);
 }
 
 /// `Inner::walk`'s state across its row loop's body, boxed: the walk's frame is one per nest level of the recursion (D3833).
@@ -631,6 +646,12 @@ struct Walk<'e> {
     l_end: Option<gravity_ir::Block>,
     l_replay: Option<gravity_ir::Block>,
     l_flush: Option<gravity_ir::Block>,
+    /// `FullFrom`'s word: a count reached below a step that holds rows back flushes it, as the pipeline's (D2580).
+    from: Option<Value>,
+    /// D2141 in an inner: step `i`'s window done, for each `i` before the last holding step, and the window's carry.
+    dones: PgVec<'e, gravity_ir::Block>,
+    wc: Carry<'e>,
+    hoists: usize,
 }
 
 impl<'g> Inner<'g> {
@@ -727,7 +748,7 @@ impl<'g> Inner<'g> {
     /// frames (D3833).
     #[inline(never)]
     fn enter<'e>(&self, env: &mut Env<'e, '_>, (expands, full, aggs): (PgVec<'e, (usize, i32)>, Option<crate::rerun::inner_limit::Exit>, Option<crate::frame::env::AggRow<'e>>)) -> PgBox<'e, Side<'e>> {
-        let mut s = mcx::box_in(Side { site: self.site, k: self.k, node: self.node, step: None, win: None, expands, pos: self.pos, single: None, inner: None, srfs: None, aggs, mult: None, tables: None, codes: PgVec::new_in(env.mcx), body: Body::default(), loc: None, full, bounds: crate::frame::instr::bounds_of(self.k) }, env.mcx);
+        let mut s = mcx::box_in(Side { site: self.site, k: self.k, node: self.node, step: None, win: None, expands, pos: self.pos, single: None, inner: None, srfs: None, aggs, mult: None, tables: None, codes: PgVec::new_in(env.mcx), body: Body::default(), loc: None, full, bounds: crate::frame::instr::bounds_of(self.k), full_from: None }, env.mcx);
         swap_in(env, &mut s);
         s
     }
@@ -986,9 +1007,18 @@ impl<'g> Inner<'g> {
         // the inner's steps start over the owner's aggregate cells (an inner that drains its own plain aggregate replaces them)
         let aggs = env.aggs.clone();
         let outer = Some(self.enter(env, (expands, full, aggs)));
+        let holds = self.steps.iter().rposition(|s| s.flushes());
         b.switch_to(l_win);
         let p = b.block_params(l_win);
         let (skip, wc) = (p[0], Carry::from_params(&p[1..], env.mcx));
+        let from = holds.filter(|_| ends.is_some()).map(|last| {
+            let slot = b.declare_stack_slot(8, 8);
+            let (at, none) = (b.stack_addr(slot), b.iconst(Type::I64, FULL_NONE));
+            b.store(at, 0, none);
+            env.full_from = Some(FullFrom { at, k: env.k, node: env.node, last });
+            at
+        });
+        let dones: PgVec<'e, gravity_ir::Block> = (0..holds.unwrap_or(0)).map(|_| b.create_block(&[])).collect_in(env.mcx);
         // D1018 (aggregates#527): a streamed group's stop exits (`Held`): the inner's steps stop into its unmap
         let held = self.held.map(|word| {
             let s = b.declare_stack_slot(8, 8);
@@ -1005,7 +1035,10 @@ impl<'g> Inner<'g> {
             b.cond_br(shut, (l_fin, &wc.params()), (l_go, &[]));
             b.switch_to(l_go);
         }
-        self.steps.iter().for_each(|s| s.window(b, env, &xi));
+        let hoists = env.hoisted.len();
+        for (i, s) in self.steps.iter().enumerate() {
+            s.window(b, env, &dones.get(i).map_or(xi, |&l| Exits { l_done: l, ..xi }));
+        }
         ends.iter().for_each(|e| e.window(b, &wc));
         wd.iter().for_each(|w| w.seal(b, l_done, &wc));
         let l_eof = b.create_block(&[Type::I64]);
@@ -1047,13 +1080,13 @@ impl<'g> Inner<'g> {
         env.memo.clear();
         let past = b.int_bin(IntBinOp::Add, j, env.one);
         let row = self.source.row(b, env, &win, j, rc, past);
-        mcx::box_in(Walk { outer, row, memo, htypes, j, past, win_end: win.end, ends, held, l_head, l_done, l_fin, l_row, l_wend, l_end, l_replay, l_flush }, env.mcx)
+        mcx::box_in(Walk { outer, row, memo, htypes, j, past, win_end: win.end, ends, held, l_head, l_done, l_fin, l_row, l_wend, l_end, l_replay, l_flush, from, dones, wc, hoists }, env.mcx)
     }
 
     /// `walk` past its row loop's body: the windows' end, the Memoize replay, the LIMIT's end, the flush, the inner's end.
     #[inline(never)]
     fn walk_tail<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, x: &Exits, (w, c): (PgBox<'_, Walk<'e>>, Carry<'e>), on_row: OnRow<'_, 'e>) -> Carry<'e> {
-        let Walk { mut outer, memo, htypes, past, win_end, ends, held, l_head, l_done, l_fin, l_row, l_wend, l_end, l_replay, l_flush, .. } = PgBox::into_inner(w);
+        let Walk { mut outer, memo, htypes, past, win_end, ends, held, l_head, l_done, l_fin, l_row, l_wend, l_end, l_replay, l_flush, from, dones, wc, hoists, .. } = PgBox::into_inner(w);
         b.br(l_row, &mcx::concat_in(&[&[past][..], &c.params()[..]], env.mcx));
         b.switch_to(l_wend);
         let p = mcx::to_vec_in(b.block_params(l_wend), env.mcx);
@@ -1078,13 +1111,13 @@ impl<'g> Inner<'g> {
             self.replay(b, env, x, (l_r, &htypes, l_done, &mut outer), &mut *on_row);
         }
         if let Some(e) = ends {
-            e.seal(b, env, x, self.memo.as_ref().map(|m| &m.1), l_done);
+            e.seal(b, env, x, self.memo.as_ref().map(|m| &m.1), l_done, from.zip(l_flush));
         }
         // D1018 (aggregates#527): the input's end hands each holding step's rows on (frame.rs `flush_path`), the inner's
         // cursor kept at its end (a stop in it resumes there: the step's own words say what it still holds); then the
         // inner's steps' stop exit back to the owner's
         if let Some(l_f) = l_flush {
-            self.flush(b, env, (l_f, l_fin, l_done, held, &mut outer), &mut *on_row);
+            self.flush(b, env, x, (l_f, l_fin, l_done, held, &mut outer), (from, &dones[..], &wc, hoists), &mut *on_row);
         }
         if let Some(l_e) = l_end {
             if self.memo.is_some() {
@@ -1121,14 +1154,70 @@ impl<'g> Inner<'g> {
     /// inner's cursor kept at its end (a stop in it resumes there: the step's own words say what it still holds); then the
     /// inner's steps' stop exit back to the owner's.
     #[inline(never)]
-    fn flush<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, (l_f, l_fin, l_done, held, outer): (gravity_ir::Block, gravity_ir::Block, gravity_ir::Block, Option<Held>, &mut Option<PgBox<'_, Side<'e>>>), on_row: OnRow<'_, 'e>) {
+    fn flush<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, x: &Exits, (l_f, l_fin, l_done, held, outer): (gravity_ir::Block, gravity_ir::Block, gravity_ir::Block, Option<Held>, &mut Option<PgBox<'_, Side<'e>>>), (from, dones, wc, hoists): (Option<Value>, &[gravity_ir::Block], &Carry<'e>, usize), on_row: OnRow<'_, 'e>) {
         b.switch_to(l_f);
+        // a count reached entered with its step in `from`, the input's end with none: the holding steps after it flush
+        let after = from.map(|at| {
+            let (v, none, first) = (b.load(Type::I64, at, 0), b.iconst(Type::I64, FULL_NONE), b.iconst(Type::I64, -1));
+            b.store(at, 0, none);
+            let whole = b.icmp(IntCond::Eq, v, none);
+            b.select(whole, first, v)
+        });
+        env.full_from = None;
+        let c = Carry::from_params(b.block_params(l_f), env.mcx);
+        let c = self.flush_after(b, env, (0, after, c), (l_done, held, &mut *outer), &mut *on_row);
+        b.br(l_fin, &c.params());
+        // a step's window done below a holding step: the windows past it again (their values do not reach here), then the
+        // flush from it; a later step's done is entered from here too
+        for (i, &l) in dones.iter().enumerate() {
+            if !reached(b, l) {
+                continue;
+            }
+            b.switch_to(l);
+            let (win, raise_row) = (env.win.take(), env.l_raise_row.take());
+            let above = env.hoisted.drain(hoists.min(env.hoisted.len())..).collect_in(env.mcx);
+            env.memo.clear();
+            let l_over = b.create_block(&[]);
+            for (n, s) in self.steps.iter().enumerate().skip(i + 1) {
+                s.window(b, env, &Exits { l_done: dones.get(n).copied().unwrap_or(l_over), ..*x });
+            }
+            let c = self.flush_after(b, env, (i + 1, None, wc.copy_in(env.mcx)), (l_done, held, &mut *outer), &mut *on_row);
+            b.br(l_fin, &c.params());
+            if reached(b, l_over) {
+                b.switch_to(l_over);
+                b.br(l_done, &wc.params());
+            }
+            env.hoisted.truncate(hoists);
+            env.hoisted.extend_in(above);
+            (env.win, env.l_raise_row) = (win, raise_row);
+        }
+        if let Some(h) = held {
+            env.x.l_stop_in = h.stop_in;
+            b.switch_to(h.unmap);
+            let p = mcx::to_vec_in(b.block_params(h.unmap), env.mcx);
+            let cur = b.load(Type::I64, h.slot, 0);
+            b.br(h.stop_in, &[p[0], cur, p[2]]);
+        }
+    }
+
+    /// Each holding step from `lo` on hands its rows on through the steps after it, one at or before `after` only where that
+    /// says so (the last always: a count reached enters only before it).
+    fn flush_after<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, (lo, after, mut c): (usize, Option<Value>, Carry<'e>), (l_done, held, outer): (gravity_ir::Block, Option<Held>, &mut Option<PgBox<'_, Side<'e>>>), on_row: OnRow<'_, 'e>) -> Carry<'e> {
         if let Some(h) = held {
             env.store_word(b, h.word, env.zero);
         }
         env.memo.clear();
-        let mut c = Carry::from_params(b.block_params(l_f), env.mcx);
-        for (s, step) in self.steps.iter().enumerate().filter(|(_, st)| st.flushes()) {
+        let last = self.steps.iter().rposition(|s| s.flushes());
+        for (s, step) in self.steps.iter().enumerate().skip(lo).filter(|(_, st)| st.flushes()) {
+            let skip = after.filter(|_| Some(s) != last).map(|after| {
+                let types: PgVec<'_, Type> = c.params().iter().map(|&v| b.value_type(v)).collect_in(env.mcx);
+                let sv = b.iconst(Type::I64, s as i64);
+                let on = b.icmp(IntCond::Slt, after, sv);
+                let (l_go, l_join) = (b.create_block(&[]), b.create_block(&types));
+                b.cond_br(on, (l_go, &[]), (l_join, &c.params()));
+                b.switch_to(l_go);
+                l_join
+            });
             let rest = &self.steps[s + 1..];
             env.step = Some(s);
             c = step.flush(b, env, c, &mut |b, env, r| {
@@ -1137,15 +1226,13 @@ impl<'g> Inner<'g> {
                 c
             });
             env.step = None;
+            if let Some(l_join) = skip {
+                b.br(l_join, &c.params());
+                b.switch_to(l_join);
+                c = Carry::from_params(b.block_params(l_join), env.mcx);
+            }
         }
-        b.br(l_fin, &c.params());
-        if let Some(h) = held {
-            env.x.l_stop_in = h.stop_in;
-            b.switch_to(h.unmap);
-            let p = mcx::to_vec_in(b.block_params(h.unmap), env.mcx);
-            let cur = b.load(Type::I64, h.slot, 0);
-            b.br(h.stop_in, &[p[0], cur, p[2]]);
-        }
+        c
     }
 }
 

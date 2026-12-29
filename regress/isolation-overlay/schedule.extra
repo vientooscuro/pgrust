@@ -531,3 +531,4 @@ test: rerun-kept-probe
 test: masked-lazy-set
 test: srf-subplan-qual
 test: cte-dropped-reader
+test: merge-fill-inner

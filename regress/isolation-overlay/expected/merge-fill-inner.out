@@ -1,0 +1,87 @@
+Parsed test spec with 1 sessions
+
+starting permutation: merge spent both lim right param cur gate
+step merge: SET enable_hashjoin = off; SET enable_material = off;
+step spent: SELECT count(*), count(a.f1) FROM mfi_a a JOIN mfi_o o ON a.f1 = o.x JOIN mfi_o u ON true FULL JOIN mfi_b b ON o.x = b.q2 JOIN mfi_o t ON true;
+count|count
+-----+-----
+    5|    0
+(1 row)
+
+step both: SELECT count(*), count(a.f1) FROM mfi_a a JOIN mfi_b c ON a.f1 = c.q1 JOIN mfi_o u ON true FULL JOIN mfi_b b ON c.q1 = b.q2 JOIN mfi_o t ON true;
+count|count
+-----+-----
+    6|    4
+(1 row)
+
+step lim: SELECT z.* FROM mfi_o t, (SELECT a.f1, b.q1 FROM (SELECT f1 FROM mfi_a ORDER BY f1 LIMIT 2) a FULL JOIN mfi_b b ON a.f1 = b.q1) z ORDER BY 1, 2;
+f1|q1
+--+--
+-4|  
+ 0| 0
+  | 3
+  | 3
+  | 7
+  |  
+(6 rows)
+
+step right: SELECT z.* FROM mfi_o t, (SELECT a.f1, b.q1 FROM (SELECT f1 FROM mfi_a ORDER BY f1 LIMIT 2) a RIGHT JOIN mfi_b b ON a.f1 = b.q1) z ORDER BY 1, 2;
+f1|q1
+--+--
+ 0| 0
+  | 3
+  | 3
+  | 7
+  |  
+(5 rows)
+
+step param: SELECT t.f1, count(*), count(z.f1) FROM mfi_a t, LATERAL (SELECT a.f1, b.q1 FROM (SELECT f1 FROM mfi_a ORDER BY f1 LIMIT (t.g % 3)) a FULL JOIN mfi_b b ON a.f1 = b.q1) z GROUP BY 1 ORDER BY 1;
+f1|count|count
+--+-----+-----
+-4|    5|    0
+ 0|    6|    1
+ 3|    6|    2
+ 7|    7|    5
+  |    6|    1
+(5 rows)
+
+step cur: BEGIN; DECLARE c CURSOR FOR SELECT z.* FROM mfi_o t, (SELECT a.f1, b.q1 FROM (SELECT f1 FROM mfi_a ORDER BY f1 LIMIT 2) a FULL JOIN mfi_b b ON a.f1 = b.q1) z; FETCH 1 c; FETCH 2 c; FETCH 2 c; FETCH ALL c; COMMIT;
+f1|q1
+--+--
+-4|  
+(1 row)
+
+f1|q1
+--+--
+ 0| 0
+  | 3
+(2 rows)
+
+f1|q1
+--+--
+  | 3
+  | 7
+(2 rows)
+
+f1|q1
+--+--
+  |  
+(1 row)
+
+step gate: SET enable_seqscan = off; SET enable_sort = off; SELECT v.x, z.* FROM (VALUES (3), (1)) v(x), LATERAL (SELECT a.f1, b.q1 FROM (SELECT f1 FROM mfi_a WHERE v.x = 3) a FULL JOIN mfi_b b ON a.f1 = b.q1) z ORDER BY 1, 2, 3;
+x|f1|q1
+-+--+--
+1|  | 0
+1|  | 3
+1|  | 3
+1|  | 7
+1|  |  
+3|-4|  
+3| 0| 0
+3| 3| 3
+3| 3| 3
+3| 7| 7
+3|  |  
+3|  |  
+(12 rows)
+

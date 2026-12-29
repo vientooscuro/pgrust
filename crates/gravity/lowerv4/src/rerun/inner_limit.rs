@@ -170,7 +170,7 @@ impl Ends {
 
     /// The ends, lowered: to `l_done`, through the Memoize's done (the entry complete) when there is one; `back` to the
     /// owner's stop exit with the outer cursor.
-    pub(crate) fn seal(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, x: &Exits, memo: Option<&crate::ops::memoize::lower::Memo>, l_done: Block) {
+    pub(crate) fn seal(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, x: &Exits, memo: Option<&crate::ops::memoize::lower::Memo>, l_done: Block, flush: Option<(Value, Block)>) {
         if reached(b, self.back) {
             b.switch_to(self.back);
             let p = mcx::to_vec_in(b.block_params(self.back), env.mcx);
@@ -180,7 +180,16 @@ impl Ends {
         if reached(b, self.full) {
             b.switch_to(self.full);
             let p = mcx::to_vec_in(b.block_params(self.full), env.mcx);
-            b.br(self.end, &mcx::concat_in(&[&p[..1], &p[2..]], env.mcx)[..]);
+            let c = mcx::concat_in(&[&p[..1], &p[2..]], env.mcx);
+            // below a step that holds rows back (`FullFrom`): those leave first
+            match flush {
+                Some((at, l_flush)) => {
+                    let (from, none) = (b.load(Type::I64, at, 0), b.iconst(Type::I64, crate::frame::env::FULL_NONE));
+                    let end = b.icmp(IntCond::Eq, from, none);
+                    b.cond_br(end, (self.end, &c[..]), (l_flush, &c[..]));
+                }
+                None => b.br(self.end, &c[..]),
+            }
         }
         if !reached(b, self.end) {
             return;
