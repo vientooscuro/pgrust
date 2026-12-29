@@ -1,6 +1,6 @@
 # A recursive union on either side of a hash join below another join: a build over it waits for the row PostgreSQL builds
 # at, a RIGHT or FULL join above it hands its rows on as they come, and a union that never ends is not run where
-# PostgreSQL's empty join input skips it (the steps `endless_`). A recursion with a depth limit may run under another plan
+# PostgreSQL's empty join input skips it (the steps `endless_`). A plain counter up to a limit may run under another plan
 # of its statement (the steps `bounded`). The expected output is what PostgreSQL 19 printed.
 
 setup
@@ -29,8 +29,8 @@ step late_wait	{ WITH RECURSIVE r(id, l) AS (SELECT 1, 0 WHERE false UNION ALL S
 step endless_outer	{ WITH RECURSIVE r(id, l) AS (SELECT 1, 0 UNION ALL SELECT id, l FROM r) SELECT o.id, x.m FROM ruj_e o LEFT JOIN ruj_b s ON s.a = o.id LEFT JOIN (SELECT id, min(l) m FROM r GROUP BY id) x ON x.id = o.id; }
 step endless_in	{ WITH RECURSIVE r(id, l) AS (SELECT 1, 0 UNION ALL SELECT id, l FROM r) SELECT o.id, x.l FROM ruj_a o LEFT JOIN r x ON x.id = o.id WHERE o.g IN (SELECT id FROM ruj_e); }
 step merge	{ RESET enable_mergejoin; SET enable_hashjoin = off; }
-step bounded	{ WITH RECURSIVE r(id, l) AS (SELECT 1, 0 UNION ALL SELECT b.id, l + 1 FROM r JOIN ruj_b b ON b.a = r.id WHERE l < 4) SELECT o.id, x.id AS xid, x.m FROM ruj_a o FULL JOIN (SELECT id, min(l) m FROM r GROUP BY id) x ON x.id = o.id WHERE EXISTS (SELECT 1 FROM ruj_b e WHERE e.a = o.id AND e.y > 2) ORDER BY 1, 2; }
+step bounded	{ WITH RECURSIVE r(id, l) AS (SELECT 1, 0 UNION ALL SELECT id + 1, l + 1 FROM r WHERE l < 4) SELECT o.id, x.id AS xid, x.m FROM ruj_a o FULL JOIN (SELECT id, min(l) m FROM r GROUP BY id) x ON x.id = o.id WHERE EXISTS (SELECT 1 FROM ruj_b e WHERE e.a = o.id AND e.y > 2) ORDER BY 1, 2; }
 step nohash	{ SET enable_hashagg = off; }
-step bounded_sorted	{ WITH RECURSIVE r(id, l) AS (SELECT 1, 0 UNION ALL SELECT b.id, l + 1 FROM r JOIN ruj_b b ON b.a = r.id WHERE l < 4) SELECT o.id, x.id AS xid, x.m FROM ruj_a o FULL JOIN (SELECT id, min(l) m FROM r GROUP BY id) x ON x.id = o.id WHERE EXISTS (SELECT 1 FROM ruj_b e WHERE e.a = o.id AND e.y > 2) ORDER BY 1, 2; }
+step bounded_sorted	{ WITH RECURSIVE r(id, l) AS (SELECT 1, 0 UNION ALL SELECT id + 1, l + 1 FROM r WHERE l < 4) SELECT o.id, x.id AS xid, x.m FROM ruj_a o FULL JOIN (SELECT id, min(l) m FROM r GROUP BY id) x ON x.id = o.id WHERE EXISTS (SELECT 1 FROM ruj_b e WHERE e.a = o.id AND e.y > 2) ORDER BY 1, 2; }
 
 permutation hash leftleft semi in_agg in_rows full full_anti late_wait endless_outer endless_in merge bounded nohash bounded_sorted

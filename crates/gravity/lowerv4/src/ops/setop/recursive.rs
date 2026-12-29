@@ -197,20 +197,20 @@ fn steps_up(word: u64, args: &[u64; 4]) -> u64 {
     int_word(word, args[0]).is_some_and(|v| v > 0) as u64
 }
 
-/// A limit this far away is no end in practice.
+/// A count from or to further than this is no end in practice.
 fn near(word: u64, args: &[u64; 4]) -> u64 {
-    int_word(word, args[0]).is_some_and(|v| v <= 1 << 20) as u64
+    int_word(word, args[0]).is_some_and(|v| v.unsigned_abs() <= 1 << 20) as u64
 }
 
-/// Recursive union `node` ends whatever the tables hold (decompose ops/setop.rs `counts_up`): a literal guard on its step
-/// and one on its bound, so a statement of the key counting down, or not at all, lowers again.
+/// Recursive union `node` ends whatever the tables hold (decompose ops/setop.rs `counts_up`): a literal guard on its
+/// step, one on its bound and one on its seed, so a statement of the key counting down, or not at all, lowers again.
 pub(crate) fn counted(gx: &Gx<'_, '_>, node: i32) -> bool {
     use gravity_lower::inputs::key::lit_decide;
     let holds = |c: types_nodes::Node<'_>, decide: fn(u64, &[u64; 4]) -> u64| {
         let width = c.as_const().map_or(0, |c| c.constlen as u64);
         lit_decide(c, decide, [width, 0, 0, 0]) == Some(1)
     };
-    gx.graph.counted.iter().find(|c| c.0 == node).is_some_and(|&(_, step, bound)| holds(step, steps_up) && holds(bound, near))
+    gx.graph.counted.iter().find(|c| c.0 == node).is_some_and(|&(_, [step, bound, seed])| holds(step, steps_up) && holds(bound, near) && holds(seed, near))
 }
 
 /// The term's rerun set in the graph (decompose declared it with the body).

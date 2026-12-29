@@ -1374,29 +1374,26 @@ fn srf_ends<'p>(n: Node<'p>, lits: &mut dyn FnMut(Node<'p>)) -> bool {
     plan_kids(n).all(|k| srf_ends(k, lits))
 }
 
-/// The step and the bound of a term that counts one column up to a limit: it gives the column its own value plus a constant,
-/// and scans only the rows of this union's working table where that column is below a constant. With a positive step each
-/// generation starts higher, so the last one is reached whatever the tables hold (the WorkTableScan is on no join's
-/// nullable side: the grammar's rule for WITH RECURSIVE). Neither value is read here: the content key holds them as words,
-/// so lowerv4 decides on them by literal guards (`counted`).
-fn counts_up<'p>(ru: &RecursiveUnion<'p>) -> Option<(Node<'p>, Node<'p>)> {
-    let term = ru.plan.righttree?;
+/// The step, the bound and the seed of a union that counts one column up to a limit: its seed is one row that gives the
+/// column a constant, its term a scan of this union's working table alone, so one row at most for each it reads, that gives
+/// the column its own value plus a constant and passes only the rows where it is below a constant. With a positive step
+/// each generation starts higher, so the union ends after bound - seed rows whatever the tables hold. No value is read
+/// here: the content key holds them as words, so lowerv4 decides on them by literal guards (`counted`).
+fn counts_up<'p>(ru: &RecursiveUnion<'p>) -> Option<[Node<'p>; 3]> {
+    let ws = ru.plan.righttree?.as_work_table_scan().filter(|ws| ws.wtParam == ru.wtParam)?;
+    let seed = ru.plan.lefttree?.as_result().filter(|r| r.plan.lefttree.is_none())?;
     let lit = |c: Node<'_>| c.as_const().is_some_and(|c| c.constbyval && !c.constisnull);
-    term.as_plan()?.targetlist.iter().filter_map(|t| t.as_target_entry()).find_map(|t| {
-        let (n, e) = handed(term, t.expr)?;
-        let (op, a, b) = binary(e).filter(|o| matches!(o.0, INT4PL | INT8PL))?;
-        let (var, step) = if lit(b) { (a, b) } else { (b, a) };
-        let (ws, v) = handed(n, var).and_then(|(n, e)| n.as_work_table_scan().zip(e.as_var()))?;
-        if !lit(step) || ws.wtParam != ru.wtParam || v.varattno != t.resno {
-            return None;
-        }
-        let own = |x: Node<'_>| x.as_var().is_some_and(|x| x.varattno == t.resno && x.varno == v.varno && x.varlevelsup == 0);
+    ws.scan.plan.targetlist.iter().filter_map(|t| t.as_target_entry()).find_map(|t| {
+        let own = |x: Node<'_>| x.as_var().is_some_and(|x| x.varattno == t.resno && x.varno == ws.scan.scanrelid as i32 && x.varlevelsup == 0);
+        let (op, a, b) = binary(t.expr).filter(|o| matches!(o.0, INT4PL | INT8PL))?;
+        let step = if own(a) && lit(b) { b } else if lit(a) && own(b) { a } else { return None };
+        let first = seed.plan.targetlist.iter().filter_map(|x| x.as_target_entry()).find(|x| x.resno == t.resno).map(|x| x.expr).filter(|&x| lit(x))?;
         let bound = ws.scan.plan.qual.iter().filter_map(binary).find_map(|(cmp, a, b)| match (op, cmp) {
             (INT4PL, INT4LT | INT4LE) | (INT8PL, INT8LT | INT8LE) if own(a) && lit(b) => Some(b),
             (INT4PL, INT4GT | INT4GE) | (INT8PL, INT8GT | INT8GE) if lit(a) && own(b) => Some(a),
             _ => None,
         })?;
-        Some((step, bound))
+        Some([step, bound, first])
     })
 }
 
@@ -1420,25 +1417,6 @@ fn binary<'p>(e: Node<'p>) -> Option<(u32, Node<'p>, Node<'p>)> {
     }
 }
 
-/// Expression `e` of plan node `n`, followed through the nodes that hand a child's column on: the node it is computed in, or
-/// the scan whose column it is.
-fn handed<'p>(n: Node<'p>, e: Node<'p>) -> Option<(Node<'p>, Node<'p>)> {
-    crate::walk::stack_check(); // D3748
-    let Some(v) = e.as_var().filter(|v| v.varno < 0) else { return Some((n, e)) };
-    let p = n.as_plan()?;
-    use types_nodes::primnodes::{INNER_VAR, OUTER_VAR};
-    let child = match n.node_tag() {
-        NodeTag::T_NestLoop | NodeTag::T_HashJoin | NodeTag::T_MergeJoin | NodeTag::T_Hash | NodeTag::T_Sort | NodeTag::T_IncrementalSort | NodeTag::T_Material | NodeTag::T_Result => match v.varno {
-            OUTER_VAR => p.lefttree?,
-            INNER_VAR => p.righttree?,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let t = child.as_plan()?.targetlist.iter().nth((v.varattno as usize).checked_sub(1)?)?.as_target_entry()?;
-    handed(child, t.expr)
-}
-
 #[inline(never)] // D3748: never inlined into `map`, whose frame a set-operation nest keeps live per level
 fn map_recursive_union<'p>(b: &mut Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) -> Result<Open<'p>, Refusal> {
     let (plan, k) = (&ru.plan, Kind::RecursiveUnion);
@@ -1460,8 +1438,8 @@ fn map_recursive_union<'p>(b: &mut Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) 
         }
         Err(why) => (false, false, None, false, false, false, None, false, false, false, false, false, Some(why)),
     };
-    if let Some((step, bound)) = counts_up(ru) {
-        b.graph.counted.push((id, step, bound));
+    if let Some(lits) = counts_up(ru) {
+        b.graph.counted.push((id, lits));
     }
     // with#114 (append): a UNION ALL seed keeps its union's Materialize form (`sort::spool` settles it: its arms feed the
     // union's own spool, whose one emit fills the working table): no table end continues over a streamed union's arms

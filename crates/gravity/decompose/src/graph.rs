@@ -705,9 +705,9 @@ pub struct PipelineGraph<'p> {
     /// set-returning functions (ops/setop.rs `srf_ends`): lowerv4 serves the union only where a literal guard finds each
     /// one small (`gravity_program::cost::expr::SRF_SMALL`).
     pub srf_lits: ArenaVec<(i32, Node<'p>)>,
-    /// Each recursive union (plan node id) whose term counts a column up to a limit, with its step and its bound
-    /// (ops/setop.rs `counts_up`): it ends where lowerv4's literal guards find the step positive and the bound small.
-    pub counted: ArenaVec<(i32, Node<'p>, Node<'p>)>,
+    /// Each recursive union (plan node id) that counts a column up to a limit, with its step, its bound and its seed
+    /// (ops/setop.rs `counts_up`): it ends where lowerv4's literal guards find the step positive and the other two near zero.
+    pub counted: ArenaVec<(i32, [Node<'p>; 3])>,
     /// D3373: the per-arm copies of check option SubPlan steps whose inner is their own set's emit (nested_arms.rs
     /// `copy_sets`), each union's taken by its push (ops/append.rs `push_union`).
     pub(crate) arm_subs: ArenaVec<crate::nested_arms::ArmSub<'p>>,
