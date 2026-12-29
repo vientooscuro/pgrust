@@ -542,3 +542,4 @@ test: cross-join-unread
 test: stored-size-past-join
 test: recursion-under-joins
 test: recursion-one-row
+test: scan-key-subplan

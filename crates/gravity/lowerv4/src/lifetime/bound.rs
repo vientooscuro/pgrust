@@ -164,8 +164,17 @@ fn placed(v: Node<'_>, late: bool) -> BoundAt {
     }
 }
 
+/// A word is computed outside the pipelines, whose steps run the SubPlans: one over a SubPlan has no cell to read. Refused,
+/// the statement is planned again without its index scan, whose filter reads the SubPlan's step.
+fn no_subplan(v: Node<'_>, node: i32) {
+    if gravity_decompose::expr::has_subplan(v) {
+        crate::refuse!(node, Reason::Shape { why: crate::admit::refusal::ShapeWhy("a scan key or bound computed by a SubPlan") })
+    }
+}
+
 /// Value `v` feeding `feed` in pipeline `k` (plan node `node`) as a bind-time word: the WordPlan's `key`, declared.
 pub(crate) fn word<'p>(px: &mut Px<'_, 'p>, feed: Feed, k: usize, v: Node<'p>, node: i32) -> Place {
+    no_subplan(v, node);
     let p = px.plan.key(v);
     if p != Place::Fold {
         declare(px, feed, k, v, node, placed(v, false));
@@ -176,6 +185,7 @@ pub(crate) fn word<'p>(px: &mut Px<'_, 'p>, feed: Feed, k: usize, v: Node<'p>, n
 /// `word` bound when the pipeline reading it starts (D899: PostgreSQL's runtime key at its scan's first pull): the
 /// WordPlan's `key_late`, declared.
 pub(crate) fn late<'p>(px: &mut Px<'_, 'p>, feed: Feed, k: usize, v: Node<'p>, node: i32) -> Place {
+    no_subplan(v, node);
     let p = px.plan.key_late(v);
     if p != Place::Fold {
         declare(px, feed, k, v, node, placed(v, true));

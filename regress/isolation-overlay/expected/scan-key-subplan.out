@@ -1,0 +1,33 @@
+Parsed test spec with 1 sessions
+
+starting permutation: null found not_in range inner
+step null: SELECT * FROM sks_t WHERE id = (NULL::int IN (SELECT id FROM sks_t))::int;
+id
+--
+(0 rows)
+
+step found: SELECT * FROM sks_t WHERE id = (3 IN (SELECT id FROM sks_t))::int;
+id
+--
+ 1
+(1 row)
+
+step not_in: SELECT * FROM sks_t WHERE id = (3 NOT IN (SELECT id FROM sks_t WHERE id > 5000))::int;
+id
+--
+ 1
+(1 row)
+
+step range: SELECT * FROM sks_t WHERE id BETWEEN (1 IN (SELECT id FROM sks_t))::int AND 1 + (2 IN (SELECT id FROM sks_t))::int ORDER BY 1;
+id
+--
+ 1
+ 2
+(2 rows)
+
+step inner: SELECT * FROM sks_t a WHERE id = (SELECT max(id) FROM sks_t b WHERE b.id = (3 IN (SELECT id FROM sks_t))::int);
+id
+--
+ 1
+(1 row)
+
