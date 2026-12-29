@@ -4,9 +4,11 @@
 //! `RowExpr` of type `record`, or the `record` constant the planner folded a constant ROW() to, whose blessed typmod the
 //! backend's record cache answers) and all of them agree on each column's type and collation: through the plan's
 //! pass-through columns (a Var of an outer or inner child's target list), a subquery scan's subplan, a VALUES list's
-//! rows, a CTE's plan, every arm of an Append / MergeAppend and both inputs of a SetOp. Anything else (a function's
+//! rows, a CTE's plan, every arm of an Append / MergeAppend, both terms of a recursive union and both inputs of a SetOp. Anything else (a function's
 //! record, a whole-row reference, a recursive work table, rows of different column types) answers `None`, and the key
 //! keeps its refusal: two producers that disagree are values `record_eq` raises on, never two equal images.
+use core::cell::Cell;
+
 use types_nodes::primnodes::{INNER_VAR, OUTER_VAR};
 use types_nodes::{Node, NodeTag};
 
@@ -15,26 +17,40 @@ use crate::walk::Builder;
 
 /// How deep the walk follows pass-through columns before it gives up (a plan deeper than this keeps the refusal).
 const DEPTH: u8 = 32;
+/// The plan nodes one question may visit, however its walk branches (an Append's arms, a recursive union's two terms, a CTE
+/// read more than once): past them the columns are not known, as past `DEPTH`.
+pub(super) const NODES: u32 = 4096;
+
+/// One node of a walk's budget `left`; `None` once it is spent.
+pub(super) fn step(left: &Cell<u32>) -> Option<()> {
+    left.set(left.get().checked_sub(1)?);
+    Some(())
+}
 
 /// The ROW() standing for the columns of anonymous `record` key `e` of group node `id` (an Agg, Group, Unique or SetOp;
 /// its keys' `resno` index its input's target list, 0 for a DISTINCT aggregate's argument): `e` itself when it is one
 /// ROW(); else the input column `resno` resolved through the plan (the node's left input, and its right one for a
 /// SetOp, which must agree); else, for an argument still over the node's own input (`agg`: its Vars are the node's),
-/// that Var's input column. `None` when the columns are not known before a row.
+/// that Var's input column. `None` when the columns are not known before a row. A `record[]` key's is its elements'
+/// (facts::record_union `array_row`).
 pub fn key_row<'p>(b: &Builder<'p, '_>, id: i32, resno: i16, e: Node<'p>, agg: bool) -> Option<Node<'p>> {
+    if crate::catalog::expr_type::type_of(e).is_some_and(crate::catalog::arrays::record_array) {
+        return super::record_union::array_row(b, plan_node(b, id)?, resno, e, agg);
+    }
     if let Some(r) = built(b.facts, e) {
         return Some(r);
     }
     let node = plan_node(b, id)?;
+    let nodes = &Cell::new(NODES);
     let col = match () {
         _ if resno > 0 => resno,
         _ if agg => e.as_var().filter(|v| v.varno == OUTER_VAR && v.varlevelsup == 0)?.varattno,
         _ => return None,
     };
     let p = node.as_plan()?;
-    let left = column(b, p.lefttree?, col, DEPTH)?;
+    let left = column(b, p.lefttree?, col, DEPTH, nodes)?;
     match node.node_tag() {
-        NodeTag::T_SetOp => agree(b.facts, left, column(b, p.righttree?, col, DEPTH)?),
+        NodeTag::T_SetOp => agree(b.facts, left, column(b, p.righttree?, col, DEPTH, nodes)?),
         _ => Some(left),
     }
 }
@@ -62,7 +78,7 @@ pub fn per_row<'p>(b: &Builder<'p, '_>, id: i32, resno: i16, e: Node<'p>, agg: b
 /// anonymous records of more than one column layout: no ROW() every arm agrees on (`column`'s walk), and no whole-row
 /// reference to a scanned relation.
 pub fn node_per_row(b: &Builder<'_, '_>, id: i32, col: i16) -> bool {
-    plan_node(b, id).is_none_or(|n| column(b, n, col, DEPTH).is_none() && !whole_col(b, n, col, DEPTH))
+    plan_node(b, id).is_none_or(|n| column(b, n, col, DEPTH, &Cell::new(NODES)).is_none() && !whole_col(b, n, col, DEPTH))
 }
 
 /// `e` (through relabels) is a whole-row Var of a scanned relation (`varattno` 0).
@@ -173,21 +189,25 @@ pub(super) fn relabels(mut e: Node<'_>) -> Node<'_> {
 
 /// The ROW() column `col` of plan node `n` delivers: its target list's entry, resolved; an Append's or MergeAppend's
 /// arms, which must agree.
-fn column<'p>(b: &Builder<'p, '_>, n: Node<'p>, col: i16, depth: u8) -> Option<Node<'p>> {
+fn column<'p>(b: &Builder<'p, '_>, n: Node<'p>, col: i16, depth: u8, left: &Cell<u32>) -> Option<Node<'p>> {
     crate::walk::stack_check(); // D3748
+    step(left)?;
     let depth = depth.checked_sub(1)?;
     if let Some(arms) = n.as_append().map(|a| &a.appendplans).or_else(|| n.as_merge_append().map(|m| &m.mergeplans)) {
-        let mut rows = arms.iter().map(|arm| column(b, arm, col, depth));
+        let mut rows = arms.iter().map(|arm| column(b, arm, col, depth, left));
         let first = rows.next()??;
         return rows.try_fold(first, |acc, r| agree(b.facts, acc, r?));
     }
+    if let Some(ru) = n.as_recursive_union() {
+        return super::record_union::union_row(b, ru, col, false, left);
+    }
     let p = n.as_plan()?;
     let te = p.targetlist.iter().filter_map(|t| t.as_target_entry()).find(|t| t.resno == col)?;
-    expr(b, n, te.expr, depth)
+    expr(b, n, te.expr, depth, left)
 }
 
 /// The ROW() expression `e`, evaluated by plan node `n` over its inputs, produces.
-fn expr<'p>(b: &Builder<'p, '_>, n: Node<'p>, e: Node<'p>, depth: u8) -> Option<Node<'p>> {
+fn expr<'p>(b: &Builder<'p, '_>, n: Node<'p>, e: Node<'p>, depth: u8, left: &Cell<u32>) -> Option<Node<'p>> {
     let e = relabels(e);
     if let Some(r) = built(b.facts, e) {
         return Some(r);
@@ -195,21 +215,21 @@ fn expr<'p>(b: &Builder<'p, '_>, n: Node<'p>, e: Node<'p>, depth: u8) -> Option<
     let v = e.as_var().filter(|v| v.varlevelsup == 0)?;
     let p = n.as_plan()?;
     match v.varno {
-        OUTER_VAR => column(b, p.lefttree?, v.varattno, depth),
-        INNER_VAR => column(b, p.righttree?, v.varattno, depth),
-        scan => scanned(b, n, scan, v.varattno, depth),
+        OUTER_VAR => column(b, p.lefttree?, v.varattno, depth, left),
+        INNER_VAR => column(b, p.righttree?, v.varattno, depth, left),
+        scan => scanned(b, n, scan, v.varattno, depth, left),
     }
 }
 
 /// Column `col` of the relation scan `n` reads as range table entry `scan`: a subquery scan's subplan column, a VALUES
 /// list's rows (each row's entry, all agreeing), a CTE's plan column.
-fn scanned<'p>(b: &Builder<'p, '_>, n: Node<'p>, scan: i32, col: i16, depth: u8) -> Option<Node<'p>> {
+fn scanned<'p>(b: &Builder<'p, '_>, n: Node<'p>, scan: i32, col: i16, depth: u8, left: &Cell<u32>) -> Option<Node<'p>> {
     let depth = depth.checked_sub(1)?;
     match n.node_tag() {
         NodeTag::T_SubqueryScan => {
             let s = n.as_subquery_scan()?;
             (s.scan.scanrelid as i32 == scan).then_some(())?;
-            column(b, s.subplan?, col, depth)
+            column(b, s.subplan?, col, depth, left)
         }
         NodeTag::T_ValuesScan => {
             let vs = n.as_values_scan()?;
@@ -222,7 +242,7 @@ fn scanned<'p>(b: &Builder<'p, '_>, n: Node<'p>, scan: i32, col: i16, depth: u8)
         NodeTag::T_CteScan => {
             let cs = n.as_cte_scan()?;
             (cs.scan.scanrelid as i32 == scan).then_some(())?;
-            column(b, crate::rerun::subplan_root(b.stmt, cs.ctePlanId)?, col, depth)
+            column(b, crate::rerun::subplan_root(b.stmt, cs.ctePlanId)?, col, depth, left)
         }
         _ => None,
     }

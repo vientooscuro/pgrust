@@ -124,7 +124,7 @@ fn user_words(lx: &mut Lx<'_, '_, '_>, c: CellRef<'_>, tf: &TypeFacts, spec: u64
 pub(crate) fn record_tf(facts: &dyn gravity_decompose::catalog::Facts, node: i32, tf: TypeFacts, k: &gravity_decompose::ops::shared::agg::KeyDecl<'_>) -> TypeFacts {
     // D2163: a key under a user `=` over byteaeq keys by its payload bytes: bytea's form (KeyDecl `bytes_eq`); an anonymous
     // record by its plan-known columns' form. KeySem decides it (keysem::rep::record_key_form)
-    let cols = (!k.bytes_eq).then(|| k.rec.filter(|_| gravity_decompose::catalog::anonymous_record(tf.typid))).flatten().map(|row| gravity_decompose::facts::record::columns(facts, row));
+    let cols = (!k.bytes_eq).then(|| k.rec.filter(|_| gravity_decompose::catalog::anonymous_record(tf.typid) || gravity_decompose::catalog::arrays::record_array(tf.typid))).flatten().map(|row| gravity_decompose::facts::record::columns(facts, row));
     record_form_tf(node, tf, k.bytes_eq, cols.as_deref())
 }
 
@@ -132,7 +132,7 @@ pub(crate) fn record_tf(facts: &dyn gravity_decompose::catalog::Facts, node: i32
 /// TieDesc `rows`): their canonical form (`bytes_eq`: bytea's), or `tf` as it is; a column with no form refuses by its
 /// reason.
 pub(crate) fn record_form_tf(node: i32, tf: TypeFacts, bytes_eq: bool, cols: Option<&[(u32, u32)]>) -> TypeFacts {
-    match gravity_fn::typesem::keysem::rep::record_key_form(bytes_eq, cols) {
+    match gravity_fn::typesem::keysem::rep::record_key_form(bytes_eq, cols, gravity_decompose::catalog::arrays::record_array(tf.typid)) {
         Ok(Some(rec)) => TypeFacts { rec, ..tf },
         Ok(None) => tf,
         Err(Some(why)) => crate::refuse!(node, Reason::Shape { why: ShapeWhy(why) }),

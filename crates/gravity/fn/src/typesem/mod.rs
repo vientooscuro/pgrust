@@ -300,7 +300,8 @@ pub fn form(typid: Oid) -> R<Result<(u64, &'static Form), &'static str>> {
 /// so the form is the composite form over the columns' forms in `record`'s storage (typlen -1, by reference, double
 /// aligned). A column with no form is the reason; so is one under a collation whose equal values are not its equal bytes,
 /// but a text, varchar or bpchar column (`coll_leaf`). The lowering's call, as `form`'s.
-pub fn record_form(cols: &[(Oid, Oid)]) -> R<Result<(u64, &'static Form), &'static str>> {
+/// `array`: a `record[]` key whose elements are such records (array_eq: the dimensions, then each element by record_eq).
+pub fn record_form(cols: &[(Oid, Oid)], array: bool) -> R<Result<(u64, &'static Form), &'static str>> {
     let mut forms = Vec::with_capacity(cols.len()); // alloc: Cold
     for &(typ, coll) in cols {
         if !coll_bytes(coll)? {
@@ -315,7 +316,8 @@ pub fn record_form(cols: &[(Oid, Oid)]) -> R<Result<(u64, &'static Form), &'stat
             Err(why) => return Ok(Err(why)),
         }
     }
-    Ok(Ok(intern(record_of(forms))))
+    let row = record_of(forms);
+    Ok(Ok(intern(if array { Form { kind: Kind::Array(Box::new(row)), ..record_of(Vec::new()) } } else { row }))) // alloc: Cold
 }
 
 /// `record_form`'s column of type `typ` under nondeterministic collation `coll`: a text, varchar or bpchar keyed by its

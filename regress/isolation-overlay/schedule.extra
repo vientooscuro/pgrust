@@ -543,3 +543,4 @@ test: stored-size-past-join
 test: recursion-under-joins
 test: recursion-one-row
 test: scan-key-subplan
+test: record-array-group

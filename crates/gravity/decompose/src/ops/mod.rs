@@ -409,12 +409,12 @@ pub fn first_of_run<'p>(b: &Builder<'p, '_>, open: &Open<'p>, (cols, ops, cs): (
 }
 
 /// D4126: DISTINCT ON key `resno` (of type `typid`, over the Unique `id`'s input projection `tlist`)'s ROW() columns
-/// (type, collation) when it is an anonymous `record` whose columns the plan knows (facts::record `key_row`, as a group
+/// (type, collation) when it is an anonymous `record`, or an array of them, whose columns the plan knows (facts::record `key_row`, as a group
 /// key's KeyDecl `rec`); empty for any other key and for a record known only per row (run.pergroup keeps hosted hash's
 /// refusal for it). A column under no determinable collation refuses by sort's name, as a group key's ROW() does.
 fn tie_row<'p>(b: &Builder<'p, '_>, tlist: &NodeList<'p>, resno: i16, typid: u32, k: Kind, id: i32) -> Result<ArenaVec<(u32, u32)>, Refusal> {
     let mut cols = ArenaVec::new_in(b.arena);
-    if !crate::catalog::anonymous_record(typid) {
+    if !crate::catalog::anonymous_record(typid) && !crate::catalog::arrays::record_array(typid) {
         return Ok(cols);
     }
     let e = (resno as usize).checked_sub(1).filter(|&i| i < tlist.len()).and_then(|i| tlist.nth(i).as_target_entry()).map(|t| t.expr);

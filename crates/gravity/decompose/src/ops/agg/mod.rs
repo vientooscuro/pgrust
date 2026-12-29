@@ -187,7 +187,7 @@ impl<'p> Shape<'p> {
         }
         let attno = scan_attno(b, child, e.node).unwrap_or(0);
         let bytes = crate::facts::pinned::scan_column(b, child, e.node).and_then(|(relid, a)| b.facts.att_value_bytes(relid, a)).unwrap_or(0);
-        let rec = crate::catalog::anonymous_record(tf).then(|| crate::facts::record::key_row(b, id, resno, e.node, e.agg)).flatten();
+        let rec = (crate::catalog::anonymous_record(tf) || crate::catalog::arrays::record_array(tf)).then(|| crate::facts::record::key_row(b, id, resno, e.node, e.agg)).flatten();
         if rec.is_some_and(|r| crate::facts::record::indeterminate(b.facts, r)) {
             return Err(keys::indeterminate_coll(k, id));
         }
@@ -1759,7 +1759,7 @@ fn cell<'p>(b: &Builder<'p, '_>, child: &Open<'p>, node: Node<'p>, sh: &mut Shap
                 // an anonymous record argument read through a projection that only passes it on (a Sort's column): its
                 // columns from the argument as the Agg reads it, over its own input
                 let key = &mut sh.keys[*distinct_key as usize];
-                if crate::catalog::anonymous_record(key.tf) && key.rec.is_none() {
+                if (crate::catalog::anonymous_record(key.tf) || crate::catalog::arrays::record_array(key.tf)) && key.rec.is_none() {
                     key.rec = arg.and_then(|x| crate::facts::record::key_row(b, id, 0, x, true));
                     if key.rec.is_some_and(|r| crate::facts::record::indeterminate(b.facts, r)) {
                         return Err(keys::indeterminate_coll(k, id));
