@@ -43,3 +43,17 @@ SELECT EXISTS (SELECT FROM (SELECT id FROM a UNION ALL SELECT g FROM a) x WHERE 
 ```
 
 PostgreSQL 19 returns true, this server raises `division by zero`.
+
+## An error not raised: a negative bound over an empty hash table
+
+The other way round: a hash join whose table is empty skips its outer side here, as PostgreSQL's first run does. Run again for
+an outer row, PostgreSQL reads the bounds of a LIMIT on that side first:
+
+```sql
+SELECT (SELECT count(*) FROM (SELECT * FROM a WHERE id > 99 + x.id) y JOIN (SELECT id FROM a ORDER BY g OFFSET -1) z ON y.id = z.id)
+FROM a x;
+```
+
+PostgreSQL 19 raises `OFFSET must not be negative`, this server returns zeros. To raise it: only where PostgreSQL rescans the join
+(not in the first generation of a recursive query, not below a sort or an aggregate it keeps whole), and by evaluating the
+bounds alone, never by reading the side.
