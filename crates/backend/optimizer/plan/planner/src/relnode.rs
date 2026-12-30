@@ -64,7 +64,7 @@ pub fn find_base_rel_ignore_join(run: &crate::run::PlannerRun<'_>, relid: i32) -
             }
         }
     }
-    types_error::raise_elog!("no relation entry for relid {relid} (find_base_rel_ignore_join)");
+    types_error::raise_elog!("no relation entry for relid {relid}");
 }
 
 // build_simple_rel (relnode.c): a RELATION rel's userid is its

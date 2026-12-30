@@ -359,7 +359,9 @@ fn compare_tlist_datatypes<'mcx>(
             safety.unsafe_flags[tle.resno as usize] |= UNSAFE_TYPE_MISMATCH;
         }
     }
-    assert!(col_iter.next().is_none(), "wrong number of tlist entries");
+    if col_iter.next().is_some() {
+        types_error::raise_elog!("wrong number of tlist entries");
+    }
 }
 
 fn target_is_in_all_partition_lists(tle: &TargetEntry<'_>, query: &Query<'_>) -> bool {

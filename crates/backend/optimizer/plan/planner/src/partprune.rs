@@ -370,7 +370,7 @@ fn perform_pruning_base_step_planner<'mcx>(
                 },
             )
         }
-        other => return Err(types_error::elog_error(format!("unexpected partition strategy: {}", other as char))),
+        other => return Err(types_error::elog_error(format!("unexpected partition strategy: {other}"))),
     };
     if let Some(e) = sup_err.into_inner() {
         return Err(e);

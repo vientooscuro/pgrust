@@ -350,20 +350,23 @@ pub fn set_worktable_pathlist(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) 
     debug_assert!(rte.self_reference);
     let ctename = rte.ctename.expect("CTE RTE has ctename");
     let levelsup = rte.ctelevelsup as usize;
-    assert!(levelsup > 0, "bad levelsup for CTE \"{ctename}\"");
+    if levelsup == 0 {
+        types_error::raise_elog!("bad levelsup for CTE \"{ctename}\"");
+    }
     let up = levelsup - 1;
     let (wt_param, nr_path) = if up == 0 {
         (run.root.wt_param_id, run.root.non_recursive_path)
     } else {
-        assert!(
-            up <= run.suspended_roots.len(),
-            "bad levelsup for CTE \"{ctename}\""
-        );
+        if up > run.suspended_roots.len() {
+            types_error::raise_elog!("bad levelsup for CTE \"{ctename}\"");
+        }
         let cteroot: &PlannerInfo<'_> =
             &run.suspended_roots[run.suspended_roots.len() - up].root;
         (cteroot.wt_param_id, cteroot.non_recursive_path)
     };
-    assert!(wt_param >= 0, "could not find param ID for CTE \"{ctename}\"");
+    if wt_param < 0 {
+        types_error::raise_elog!("could not find param ID for CTE \"{ctename}\"");
+    }
     let nr_rows = {
         let pid = nr_path.unwrap_or_else(|| types_error::raise_elog!("could not find path for CTE \"{ctename}\""));
         if up == 0 {
@@ -390,10 +393,9 @@ fn resolve_cte_plan(run: &PlannerRun<'_>, rte: &RangeTblEntry<'_>) -> (i32, i32)
     let cteroot: &PlannerInfo<'_> = if levelsup == 0 {
         &run.root
     } else {
-        assert!(
-            levelsup <= run.suspended_roots.len(),
-            "bad levelsup for CTE \"{ctename}\""
-        );
+        if levelsup > run.suspended_roots.len() {
+            types_error::raise_elog!("bad levelsup for CTE \"{ctename}\"");
+        }
         &run.suspended_roots[run.suspended_roots.len() - levelsup].root
     };
     let ndx = cteroot
@@ -403,12 +405,13 @@ fn resolve_cte_plan(run: &PlannerRun<'_>, rte: &RangeTblEntry<'_>) -> (i32, i32)
             c.as_common_table_expr().expect("cteList cell").ctename == Some(ctename)
         })
         .unwrap_or_else(|| types_error::raise_elog!("could not find CTE \"{ctename}\""));
-    assert!(
-        ndx < cteroot.cte_plan_ids.len(),
-        "could not find plan for CTE \"{ctename}\""
-    );
+    if ndx >= cteroot.cte_plan_ids.len() {
+        types_error::raise_elog!("could not find plan for CTE \"{ctename}\"");
+    }
     let plan_id = cteroot.cte_plan_ids[ndx];
-    assert!(plan_id > 0, "no plan was made for CTE \"{ctename}\"");
+    if plan_id <= 0 {
+        types_error::raise_elog!("no plan was made for CTE \"{ctename}\"");
+    }
 
     let cte_param = cteroot
         .init_plans

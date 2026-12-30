@@ -1825,12 +1825,13 @@ fn examine_simple_variable<'mcx>(
                     c.as_common_table_expr().expect("cteList cell").ctename == Some(ctename)
                 })
                 .unwrap_or_else(|| types_error::raise_elog!("could not find CTE \"{ctename}\""));
-            assert!(
-                ndx < cteroot.cte_plan_ids.len(),
-                "could not find plan for CTE \"{ctename}\""
-            );
+            if ndx >= cteroot.cte_plan_ids.len() {
+                types_error::raise_elog!("could not find plan for CTE \"{ctename}\"");
+            }
             let plan_id = cteroot.cte_plan_ids[ndx];
-            assert!(plan_id > 0, "no plan was made for CTE \"{ctename}\"");
+            if plan_id <= 0 {
+                types_error::raise_elog!("no plan was made for CTE \"{ctename}\"");
+            }
             let sub_up = RootAncestors::Link { parent: cteroot, up: &cte_up };
             examine_subroot_output(
                 run,
@@ -1883,7 +1884,9 @@ fn examine_subroot_output<'mcx>(
             types_error::raise_elog!("subquery {} does not have attribute {varattno}", aliasname())
         });
     let ste = ste_node.as_target_entry().unwrap();
-    assert!(!ste.resjunk, "subquery {} does not have attribute {varattno}", aliasname());
+    if ste.resjunk {
+        types_error::raise_elog!("subquery {} does not have attribute {varattno}", aliasname());
+    }
 
     // A single-column DISTINCT (or DISTINCT ON) / GROUP BY makes the output
     // unique, but its stats are no longer usable.

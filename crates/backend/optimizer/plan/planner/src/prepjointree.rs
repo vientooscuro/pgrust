@@ -3908,7 +3908,7 @@ fn reduce_outer_joins_pass2<'mcx>(
     }
     let j = node
         .as_join_expr()
-        .unwrap_or_else(|| types_error::raise_elog!("reached base rel: {:?}", node.node_tag()));
+        .unwrap_or_else(|| types_error::raise_elog!("reached base rel"));
     let rtindex = j.rtindex;
     let mut jointype = j.jointype;
     let (mut larg, mut rarg) = (j.larg, j.rarg);

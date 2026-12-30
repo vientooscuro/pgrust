@@ -1516,8 +1516,9 @@ pub fn function_selectivity<'mcx>(
                 datum::Datum::from_usize(addr),
             )?;
             if result.as_usize() == addr {
-                if !(0.0..=1.0).contains(&req.selectivity) {
-                    types_error::raise_elog!("invalid function selectivity: {}", req.selectivity);
+                // a NaN passes, as in C
+                if req.selectivity < 0.0 || req.selectivity > 1.0 {
+                    types_error::raise_elog!("invalid function selectivity: {:.6}", req.selectivity);
                 }
                 return Ok(req.selectivity);
             }
