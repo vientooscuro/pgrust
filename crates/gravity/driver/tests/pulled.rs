@@ -14,7 +14,7 @@ use gravity_abi::ctx::{cancel_pending, resume, site_ptr, RESUME_NONE};
 use gravity_abi::site::{next_row, seek, site};
 use gravity_abi::status::{suspend, CANCELLED, DONE, ERROR};
 use gravity_abi::Ctx;
-use gravity_driver::{Binding, Call, Entry, Error, Exec, Grant, Pulled, Step, DEPOT, POOL, REGIONS};
+use gravity_driver::{Binding, Call, Entry, Error, Exec, Grant, Merge, Pulled, State, Step, DEPOT, POOL, REGIONS};
 use gravity_program::{Arena, Code, End, Generation, Handle, Layout, OutCol, Pipeline, PlanKey, Program, Reason, SiteDesc, WritePlan};
 
 const KEY: PlanKey = PlanKey { handle: Handle(32), generation: Generation(6) };
@@ -362,5 +362,56 @@ fn a_recheck_pulls_nothing_into_the_statements_store() {
     });
     assert!(matches!(&r, Err(gravity_driver::Error::Refused(why)) if why.contains("past the rows of a CTE")), "{r:?}");
     assert!(!ran.get(), "no producer of the plan ran");
+    entry.end(exec, false);
+}
+
+/// A pull inside the call of a hash build that defers errors (op 14): the producer's error is the pull's, never held for the
+/// build, which runs: a hold passed the pulled plan, whose own turn then read the slot the hold had freed.
+#[test]
+fn a_producers_error_is_not_held_for_the_build_that_pulls_it() {
+    struct Plain;
+    impl Merge for Plain {}
+    struct Defers;
+    impl Merge for Defers {
+        fn defer_error(&self, _leader: &mut State<'_>) -> gravity_driver::Result<bool> {
+            Ok(true)
+        }
+        fn defers(&self) -> bool {
+            true
+        }
+    }
+    let merge_for = |p: usize| -> &'static dyn Merge { if p == 2 { &Defers } else { &Plain } };
+    let _g = serial();
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2]), SiteDesc::range_source(st.handle(), 2002, &[1, 2])];
+    let agg = |slot| End::Breaker(Breaker::sized(BreakerKind::PlainAgg, COUNT_SUM_BYTES).in_slot(slot));
+    let pipes = [
+        (Pipeline::serial(0, agg(1), Reason::Host), Code::hand(k_prod)),
+        (Pipeline::serial(1, agg(0), Reason::Host).consuming(&[1]), Code::hand(k_pull)),
+        (Pipeline::serial(-1, agg(2), Reason::NoDrivingSite).consuming(&[0]), Code::hand(k_read)),
+        (Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[2]), Code::hand(k_read)),
+    ];
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    let layout = Layout { nsites: 2, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 };
+    let program = Arc::new(Program::with_pipelines(layout, &sites, &cols, WritePlan::SELECT, pipes));
+    let table = RangeTable::new(BLOCKS, PER_BLOCK);
+    let mut derive = FakeDerive::ranges(table.clone());
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(8 << 20))).unwrap();
+    entry.skip_deferred(&mut exec);
+    entry.skip_pulled(&mut exec, &[2]).unwrap();
+    READER_STOP.store(1, Relaxed);
+    assert!(matches!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Suspended { .. }), "the build stops at its pull");
+    table.fail_block.store(1, Relaxed);
+    let r = entry.pull_nested(&mut exec, &mut b, &SET, &mut |e, x, b, p| match e.run_pipeline(x, b, Call::batch(4)) {
+        Ok(_) => Ok(()),
+        Err(err) => e.defer_failed(x, b, merge_for(p), p, err).or_else(|err| e.defer_fed(x, b, &merge_for, p, err)),
+    });
+    assert!(matches!(&r, Err(Error::Host(why)) if why.contains("range read failed")), "{r:?}");
+    assert!(exec.held_error().is_none());
+    assert_eq!(PULL_CALLS.load(Relaxed), 0, "the plan over the failed producer never runs");
     entry.end(exec, false);
 }

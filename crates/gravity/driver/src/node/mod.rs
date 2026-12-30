@@ -1956,6 +1956,11 @@ impl Node {
         self.arm_ended(p) || self.is_opened(p) && gravity_program::laneset::has(&self.ended, p) && live()
     }
 
+    /// Pipeline `p` is inside a call: opened, not at its production's end, and no parked plan.
+    pub(crate) fn is_running(&self, p: usize) -> bool {
+        self.is_opened(p) && !gravity_program::laneset::has(&self.ended, p) && !self.is_parked(p)
+    }
+
     /// Pipeline `p` runs at a reader's pulls, which have begun, or at its rerun set's owner's calls.
     pub(crate) fn on_demand(&self, p: usize) -> bool {
         self.has_pulled(p) || self.program.v4.as_deref().is_some_and(|d| d.lifetimes.member(p as u16).is_some())

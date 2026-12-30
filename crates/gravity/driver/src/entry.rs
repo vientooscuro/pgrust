@@ -1640,7 +1640,8 @@ impl Entry {
             }
             x = c;
         };
-        if (p..b).any(|y| last(y) > b) {
+        // a pipeline from `p` to `b` that runs now, `p`'s pull (a CTE's, a window's) inside its call: the error is that call's
+        if (p..b).any(|y| last(y) > b) || (p + 1..=b).any(|y| exec.node.is_running(y)) {
             return Err(e);
         }
         let Some(slot) = exec.node.program().pipelines[b].produces() else { return Err(e) };

@@ -1,0 +1,22 @@
+Parsed test spec with 1 sessions
+
+starting permutation: fails norow leftj win winrow fine
+step fails: WITH w AS MATERIALIZED (SELECT id v, 1 c FROM prs_a WHERE t::int > 0 ORDER BY id) SELECT count(*) FROM prs_b b JOIN w ON b.g = w.c;
+ERROR:  invalid input syntax for type integer: "x"
+step norow: WITH w AS MATERIALIZED (SELECT id v, 1 c FROM prs_a WHERE t::int > 0 ORDER BY id) SELECT count(*) FROM (SELECT * FROM prs_b WHERE id > 999) b JOIN w ON b.g = w.c;
+ERROR:  invalid input syntax for type integer: "x"
+step leftj: WITH w AS MATERIALIZED (SELECT id v, 1 c FROM prs_a WHERE t::int > 0 ORDER BY id) SELECT b.id, w.v FROM prs_b b LEFT JOIN w ON b.g = w.v;
+ERROR:  invalid input syntax for type integer: "x"
+step win: WITH w AS MATERIALIZED (SELECT sum(g) OVER (PARTITION BY t::int) s, id FROM prs_a) SELECT DISTINCT ON (b.n) x.c FROM (SELECT 'z' c, id FROM w ORDER BY s LIMIT 9) x RIGHT JOIN prs_b b ON x.id = b.id WHERE b.g = 9;
+c
+-
+(0 rows)
+
+step winrow: WITH w AS MATERIALIZED (SELECT sum(g) OVER (PARTITION BY t::int) s, id FROM prs_a) SELECT DISTINCT ON (b.n) x.c FROM (SELECT 'z' c, id FROM w ORDER BY s LIMIT 9) x RIGHT JOIN prs_b b ON x.id = b.id;
+ERROR:  invalid input syntax for type integer: "x"
+step fine: WITH w AS MATERIALIZED (SELECT id v, 1 c FROM prs_a WHERE id < 30 AND t::int > 0 ORDER BY id) SELECT count(*), sum(w.v) FROM prs_b b JOIN w ON b.g = w.c;
+count| sum
+-----+----
+  261|3915
+(1 row)
+
