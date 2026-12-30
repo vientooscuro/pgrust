@@ -732,12 +732,9 @@ pub struct SpillTable {
     /// Per slot, what its ended lives' streams reached (read after the statement): the leader's queue, gen-0 parts, generations, bytes.
     ended: Vec<(u32, u32, u8, u64)>,
     /// Op 14: the first deferred pipeline error of the statement (`Entry::defer_failed`), raised by its consumer
-    /// (`raise_held`), dropped unraised with the statement (`clear`, every exit path); a rerun call's own (`call_begin`).
-    held: Mutex<Held>,
-    /// D2086: the rerun calls begun while nothing was held, whose layer marks (each 0) are counted here instead of pushed under
-    /// the lock (two locks per nested run); every locked use first moves them into `Held.marks` (`held_settled`).
-    quiet: AtomicUsize,
-    /// D2086: `Held.errs`' length, written under the lock: 0 lets `call_begin` / `call_end` count instead of lock.
+    /// (`raise_held`), dropped unraised with the statement (`clear`, every exit path) or at its slot's next life.
+    held: Mutex<Vec<Held>>,
+    /// `held`'s length, written under the lock: 0 lets a slot's new life pass it by.
     nerrs: AtomicUsize,
     /// D1719: the stored (kind-7) streams' file I/O, one at a time: a pair pass's claim writes its partition's drain part into
     /// its own file of the build slot's stream while another claim of the same pass opens that file's build and kept parts
@@ -746,13 +743,11 @@ pub struct SpillTable {
     stored_io: Mutex<()>,
 }
 
-/// Op 14's held errors as layers: the statement's, then one per rerun call in progress (`marks`: where each call's layer
-/// starts). A layer keeps its first error (a later one is dropped), unless that one is a finished call's (`done`); each entry
-/// names the pipeline whose region is stamped FAILED (`usize::MAX`: not named).
-#[derive(Default)]
+/// Op 14: an error held, the pipeline whose region is stamped FAILED and that region's slot.
 struct Held {
-    errs: Vec<(HeldError, usize, bool)>,
-    marks: Vec<usize>,
+    e: HeldError,
+    region: usize,
+    slot: Option<u8>,
 }
 
 /// Op 14: a pipeline's deferred error and the host's stashed error behind it (a `PgError`, opaque to the driver: `HELD_HOOKS`).
@@ -795,6 +790,11 @@ impl SpillTable {
 
     /// Slot `slot`'s new life (its breaker opens it): the stream emptied, the old life's files dropped (D165 by construction).
     pub fn begin_life(&mut self, slot: u8) -> u32 {
+        if *self.nerrs.get_mut() != 0 {
+            let h = self.held.get_mut().unwrap_or_else(|p| p.into_inner());
+            h.retain(|x| x.slot != Some(slot));
+            *self.nerrs.get_mut() = h.len();
+        }
         self.lives = self.lives.wrapping_add(1).max(1);
         let s = &mut self.streams[slot as usize];
         s.clear();
@@ -879,8 +879,7 @@ impl SpillTable {
         }
         self.delete_files_across(width);
         self.set = Mutex::new(None);
-        self.held = Mutex::new(Held::default());
-        self.quiet = AtomicUsize::new(0);
+        self.held = Mutex::new(Vec::new());
         self.nerrs = AtomicUsize::new(0);
     }
 
@@ -903,112 +902,52 @@ impl SpillTable {
         }
     }
 
-    /// The held layers, locked, with the counted quiet marks (`quiet`) moved into `marks` first (they are the newest).
-    fn held_settled(&self) -> std::sync::MutexGuard<'_, Held> {
-        let mut h = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        let q = self.quiet.swap(0, Ordering::AcqRel);
-        h.marks.extend(core::iter::repeat_n(0, q)); // alloc: Cold
-        h
+    /// Op 14: hold `e` for the reader of pipeline `region`'s FAILED region in `slot`, until the slot's next life
+    /// (`begin_life`).
+    pub fn hold_for(&self, e: HeldError, region: usize, slot: Option<u8>) {
+        let mut h = self.held_lock();
+        h.retain(|x| x.region != region && (slot.is_none() || x.slot != slot));
+        h.push(Held { e, region, slot }); // alloc: Cold
+        self.nerrs.store(h.len(), Ordering::Release);
     }
 
-    /// Op 14: hold `e` for its consumer's raise; the statement's first held error stays (a later one is dropped).
-    pub fn hold(&self, e: HeldError) {
-        self.hold_for(e, usize::MAX);
-    }
-
-    /// Op 14: `hold`, the error of pipeline `region`'s FAILED region, in the innermost layer (a rerun call's own while one
-    /// runs: `call_begin`); a finished call's error kept there gives way to it.
-    pub fn hold_for(&self, e: HeldError, region: usize) {
-        let mut h = self.held_settled();
-        let start = h.marks.last().copied().unwrap_or(0);
-        match h.errs.get(start) {
-            Some(&(_, _, false)) => {}
-            _ => {
-                h.errs.truncate(start);
-                h.errs.push((e, region, false)); // alloc: Cold
-            }
-        }
-        self.nerrs.store(h.errs.len(), Ordering::Release);
-    }
-
-    /// D1902 (errorhold): a rerun call of the set `member` names begins: a held error of a member's region from the set's
-    /// earlier call is dropped (the region is reset in place for this call: nothing can raise it), and the call's own layer
-    /// opens, so the call's member probes raise its own build's error, never an earlier call's (PG rebuilds per rescan).
-    pub fn call_begin(&self, member: &dyn Fn(usize) -> bool) {
-        // D2086: nothing held (every mark is then 0, errs never shorter than a mark): the call's mark 0 is counted, no lock
-        if self.nerrs.load(Ordering::Acquire) == 0 {
-            self.quiet.fetch_add(1, Ordering::AcqRel);
-            return;
-        }
-        let mut h = self.held_settled();
-        let start = h.marks.last().copied().unwrap_or(0);
-        if h.errs.get(start).is_some_and(|x| member(x.1)) {
-            h.errs.truncate(start);
-        }
-        let n = h.errs.len();
-        h.marks.push(n); // alloc: Cold
-        self.nerrs.store(n, Ordering::Release);
-    }
-
-    /// The rerun call `call_begin` opened ends: an error it held unraised (its outer had no row) is dropped when the layer
-    /// around it holds one already, else kept there, marked finished (a later hold there replaces it).
-    pub fn call_end(&self) {
-        // D2086: a counted quiet mark with nothing held since (a hold moves the counted marks under the lock): popped by count
-        // bounded("other: a compare-exchange retry: it passes again only when another thread moved `quiet` between its load and the exchange, and does no work per pass")
-        while self.nerrs.load(Ordering::Acquire) == 0 {
-            let q = self.quiet.load(Ordering::Acquire);
-            if q == 0 || self.quiet.compare_exchange(q, q - 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                if q > 0 {
-                    return;
-                }
-                break;
-            }
-        }
-        let mut h = self.held_settled();
-        let Some(m) = h.marks.pop() else { return };
-        let start = h.marks.last().copied().unwrap_or(0);
-        if m > start {
-            h.errs.truncate(m);
-        } else if let Some(x) = h.errs.get_mut(m) {
-            x.2 = true;
-        }
-        self.nerrs.store(h.errs.len(), Ordering::Release);
-    }
-
-    /// Op 14 (`program::raise_held`, any participant's thread): the held error, its host payload stashed again on this
-    /// thread for the raise (`HELD_HOOKS.restash`); `None` when nothing is held. The held error stays for the next raiser.
-    /// The innermost layer's: a rerun call's own while it runs.
-    pub fn raise_held(&self) -> Option<Error> {
-        let h = self.held.lock().unwrap_or_else(|p| p.into_inner());
-        let h = &h.errs.last()?.0;
+    /// Op 14 (`program::raise_held`, any participant's thread): the error held for the first of `slots` that has one (those
+    /// the raising pipeline reads, in its probes' order: PG's outer-first join runs the innermost's build first), else the last
+    /// held, its host payload stashed again on this thread for the raise (`HELD_HOOKS.restash`); `None` when nothing is held.
+    /// The held error stays for the next raiser.
+    pub fn raise_held(&self, slots: &[u8]) -> Option<Error> {
+        let h = self.held_lock();
+        let h = &slots.iter().find_map(|&s| h.iter().find(|x| x.slot == Some(s))).or_else(|| h.last())?.e;
         if let (Some(p), Some(hooks)) = (h.payload.as_deref(), HELD_HOOKS.get()) {
             (hooks.restash)(p);
         }
         Some(h.err.clone()) // alloc: Cold
     }
 
-    /// The errors held for the regions of the pipelines `member` names are dropped, in whatever layer: those regions are reset
-    /// and filled again before they are read (`Entry::rearm_pulled`).
+    /// The errors held for the regions of the pipelines `member` names are dropped: those regions are reset and filled again
+    /// before they are read, and a wait runs a build again only with no error held for it (`Entry::rearm_pulled`,
+    /// `Entry::rerun_nested`).
     pub fn drop_held(&self, member: &dyn Fn(usize) -> bool) {
         if self.nerrs.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut h = self.held_settled();
-        while let Some(i) = h.errs.iter().position(|x| member(x.1)) {
-            h.errs.remove(i);
-            h.marks.iter_mut().filter(|m| **m > i).for_each(|m| *m -= 1);
-        }
-        self.nerrs.store(h.errs.len(), Ordering::Release);
+        let mut h = self.held_lock();
+        h.retain(|x| !member(x.region));
+        self.nerrs.store(h.len(), Ordering::Release);
     }
 
-    /// An error is held for pipeline `region`'s region, in any layer.
+    /// An error is held for pipeline `region`'s region.
     pub(crate) fn holds_for(&self, region: usize) -> bool {
-        self.nerrs.load(Ordering::Acquire) != 0 && self.held.lock().unwrap_or_else(|p| p.into_inner()).errs.iter().any(|x| x.1 == region)
+        self.nerrs.load(Ordering::Acquire) != 0 && self.held_lock().iter().any(|x| x.region == region)
     }
 
-    /// The held error, without a raise (diagnostics and tests).
+    /// The last held error, without a raise (diagnostics and tests).
     pub fn held(&self) -> Option<Error> {
-        self.held.lock().unwrap_or_else(|p| p.into_inner()).errs.last().map(|h| h.0.err.clone())
+        self.held_lock().last().map(|x| x.e.err.clone())
+    }
+
+    fn held_lock(&self) -> std::sync::MutexGuard<'_, Vec<Held>> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn spilled(&self) -> bool {

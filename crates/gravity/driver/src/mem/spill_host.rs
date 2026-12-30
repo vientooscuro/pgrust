@@ -317,8 +317,11 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
             Ok(r as i64)
         }
         // op 14: the held (deferred) error raised on this thread, its host payload stashed again. Asked only over a region
-        // whose fill failed, so with nothing held its error was dropped (a layer keeps its first): refused, never read as empty
-        SPILL_RAISE_HELD => Err(n.spill_table().raise_held().unwrap_or_else(|| Error::Refused("graph: a region whose fill failed read after its held error was dropped".into()))),
+        // whose fill failed, so with nothing held its error was dropped: refused, never read as empty
+        SPILL_RAISE_HELD => {
+            let slots = n.consumes;
+            Err(n.spill_table().raise_held(slots).unwrap_or_else(|| Error::Refused("graph: a region whose fill failed read after its held error was dropped".into())))
+        }
         _ => Err(Error::host(format!("gravity: spill: unknown op {op}"))), // alloc: Cold
     }
 }

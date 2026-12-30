@@ -1,0 +1,15 @@
+Parsed test spec with 1 sessions
+
+starting permutation: both swapped lefts second none agg
+step both: SELECT sum(b.v), sum(c.v) FROM thb_a a JOIN (SELECT id, 1 / (id - 7) v FROM thb_b OFFSET 0) b ON a.id = b.id JOIN (SELECT id, ln((id - 9)::numeric) v FROM thb_c OFFSET 0) c ON a.g = c.id;
+ERROR:  cannot take logarithm of a negative number
+step swapped: SELECT sum(b.v), sum(c.v) FROM thb_a a JOIN (SELECT id, ln((id - 9)::numeric) v FROM thb_b OFFSET 0) b ON a.id = b.id JOIN (SELECT id, 1 / (id - 7) v FROM thb_c OFFSET 0) c ON a.g = c.id;
+ERROR:  division by zero
+step lefts: SELECT sum(b.v), sum(c.v) FROM thb_a a LEFT JOIN (SELECT id, 1 / (id - 7) v FROM thb_b OFFSET 0) b ON a.id = b.id LEFT JOIN (SELECT id, ln((id - 9)::numeric) v FROM thb_c OFFSET 0) c ON a.g = c.id;
+ERROR:  division by zero
+step second: SELECT sum(b.v), sum(c.v) FROM thb_a a JOIN (SELECT id, 1 / (id - 77) v FROM thb_b OFFSET 0) b ON a.id = b.id JOIN (SELECT id, ln((id - 9)::numeric) v FROM thb_c OFFSET 0) c ON a.g = c.id;
+ERROR:  cannot take logarithm of a negative number
+step none: SELECT sum(b.v), sum(c.v) FROM (SELECT * FROM thb_a WHERE id < 0) a JOIN (SELECT id, 1 / (id - 7) v FROM thb_b OFFSET 0) b ON a.id = b.id JOIN (SELECT id, ln((id - 9)::numeric) v FROM thb_c OFFSET 0) c ON a.g = c.id;
+ERROR:  cannot take logarithm of a negative number
+step agg: SELECT count(*) FROM (SELECT a.g, max(b.v) m FROM thb_a a JOIN (SELECT id, 1 / (id - 7) v FROM thb_b OFFSET 0) b ON a.id = b.id GROUP BY a.g) x JOIN (SELECT id, ln((id - 9)::numeric) v FROM thb_c OFFSET 0) c ON x.g = c.id WHERE c.v > 0;
+ERROR:  cannot take logarithm of a negative number

@@ -1201,6 +1201,7 @@ impl Entry {
                 Some(Some(slot)) => {
                     exec.node.keep_member(slot);
                     exec.node.reset_in_place(slot);
+                    exec.node.spill.drop_held(&|b| b == m as usize);
                 }
                 // D1262: an InitPlan's cell end produces no slot: it opens again as a slot's producers do
                 Some(None) => exec.node.reopen(m as usize),
@@ -1210,14 +1211,10 @@ impl Entry {
             // mask is that run's (PG skips the outer of an empty build per rescan), never the statement's
             exec.unmask(m as usize);
         }
-        // D1902 (errorhold): the call's held errors are its own (a member build's, raised by a member probe at the call's
-        // first row, PG's rebuild per rescan); one an earlier call held for a member's region, reset above, is dropped
-        exec.node.spill.call_begin(&|b| members.iter().any(|&m| m as usize == b));
         // a member lazy build runs at its declared probe's first row, at every run (D1700)
         let lazy_of = |p: &Program, m: u16| p.v4.as_deref().and_then(|d| d.lifetimes.member(m)).and_then(|x| x.lazy_probe()).filter(|q| members.contains(q));
         let _demand = crate::ahead_trace::demand(crate::ahead_trace::Origin::Rerun, exec.node.program(), members.last().map_or(usize::MAX, |&m| m as usize));
         let r = self.run_nested_with(exec, binding, members, needs.lazy.then_some(&lazy_of as &dyn Fn(&Program, u16) -> Option<u16>), run);
-        exec.node.spill.call_end();
         exec.node.rerun_keep_end(keep);
         exec.node.rerun_done(members);
         r
@@ -1383,7 +1380,7 @@ impl Entry {
     /// adopting its slot, and calls the pulled pipeline from its start. Its store's words are the owner run's (lowerv4
     /// ops/ctescan/lower.rs `eager_resets`). A lazy build among them whose reader is not (one of a set inside the plan, whose
     /// first row runs the build, D4189), or waits for such a one in turn, waits for that reader again. An error held for a
-    /// member's region is the earlier plan's: dropped, as a set's run drops its members' (`call_begin`).
+    /// member's region is the earlier plan's: dropped, as a set's run drops its members' (`rerun_nested`).
     pub fn rearm_pulled(&mut self, exec: &mut Exec, members: &[u16]) -> Result<()> {
         let Some(&last) = members.last() else { return Ok(()) };
         exec.node.pull_rearm(last, members);
@@ -1719,7 +1716,7 @@ impl Entry {
     /// closed, and pipelines `p..=b` passed as done (`free_after` from `freed` on: the caller ran it for those before).
     fn hold_and_pass(exec: &mut Exec, p: usize, b: usize, freed: usize, e: Error) {
         let payload = crate::mem::spill::HELD_HOOKS.get().and_then(|h| (h.take)());
-        exec.node.spill.hold_for(crate::mem::spill::HeldError { err: e, payload }, b);
+        exec.node.spill.hold_for(crate::mem::spill::HeldError { err: e, payload }, b, exec.node.program().pipelines[b].produces());
         // the failed run's driving site left open mid-claim closes (a later pipeline's open finds it clean: L8). D1018
         // (hashjoin, regress join#346 / #347): never a site a held call keeps (`Node::kept_site`, as an open's sweep skips
         // it): a member with no driving site (a Result's build) failing inside a nested rerun call closed the owner's,
