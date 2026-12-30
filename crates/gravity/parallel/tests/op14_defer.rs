@@ -105,12 +105,13 @@ fn a_producer_whose_merge_defers_its_error_is_held_and_the_statement_runs_on_at_
 // ---- the raise (V4R-9): `program::raise_held` from the consumer, as JOIN's probe calls it at its first outer row
 
 /// `(build, outer)` counts from the two slots; PG's outer-first probe: the build's error surfaces only once an outer
-/// row reaches the join, so the raise is asked only when the outer counted one (it answers 0 when nothing is held).
+/// row reaches the join, so the raise is asked only when the outer counted one, and only over a build whose fill failed
+/// (both sides count the same rows, so here the one whose count differs).
 unsafe extern "C-unwind" fn k_emit_raise(ctx: *mut Ctx) -> i64 {
     use gravity_kernels::par_scan_count::{BYTES, LAYOUT};
     let a = HashAgg::at(consumed(ctx, 0), &LAYOUT, 1, BYTES).single().count(0);
     let b = HashAgg::at(consumed(ctx, 1), &LAYOUT, 1, BYTES).single().count(0);
-    if b > 0 && gravity_abi::program::raise_held(ctx) < 0 {
+    if b > 0 && a != b && gravity_abi::program::raise_held(ctx) < 0 {
         return ERROR;
     }
     let v = [(a + b) as u64, a as u64, b as u64];

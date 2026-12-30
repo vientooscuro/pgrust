@@ -89,8 +89,8 @@ pub const SPILL_REGION_GROW: u32 = 13;
 pub const SPILL_REGION_GROW_IN: u32 = 23;
 /// JOIN's deferred build error (PG's outer-first hash join): the error a build pipeline raised while its merge
 /// deferred it (`Merge::defer_error`), held by the driver on the node's spill table, raised now: the error status with the
-/// held error re-stashed for the raise exit (every caller gets its own copy, so any participant's probe can raise it), or
-/// 0 when nothing is held (`raise_held`).
+/// held error re-stashed for the raise exit (every caller gets its own copy, so any participant's probe can raise it).
+/// Asked only over a region whose fill failed: with nothing held it is refused (`raise_held`).
 pub const SPILL_RAISE_HELD: u32 = 14;
 /// V4R-136: the rows of stream `arg`'s runs (0 the own slot, else `slot + 1`), summed over every owner as the runs were put
 /// or adopted: a sort emit's exact row count (`sort_total`, D463).
