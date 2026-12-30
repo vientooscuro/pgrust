@@ -1084,8 +1084,10 @@ impl Node {
         new.retain(|&b| self.pin_owner(b).is_none());
         let dead = old.clone(); // alloc: Exec
         pull::trade_kept(&mut self.inner.chunks[..], |c| c.as_ptr() as usize, from, &new, &mut old);
-        // a traded one is the running set's to unpin: no plan around it holds it any more
-        self.pulls.iter_mut().for_each(|x| x.held.retain(|b| !dead.contains(b) || old.contains(b)));
+        // a traded one is the running set's to unpin: no plan around the run holds it any more. A plan parked elsewhere, that
+        // this run is no part of, may still read the fill it stopped over
+        let pulling = &self.pulling;
+        self.pulls.iter_mut().filter(|x| pulling.contains(&x.last)).for_each(|x| x.held.retain(|b| !dead.contains(b) || old.contains(b)));
         self.kept_pins.extend(new.iter().copied().chain(old).map(|b| (p, b))); // alloc: Exec
         self.check_owned(&new, PinOwner::Kept(p));
     }

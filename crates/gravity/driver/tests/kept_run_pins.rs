@@ -636,3 +636,52 @@ fn a_kept_member_filled_again_inside_a_pull_holds_one_fills_pins() {
     assert!(ever <= 3, "{ever} chunks pinned over 200 fills");
     entry.end(exec, false);
 }
+
+/// A plan that has its set's kept member filled at its first pull only, and reads that fill at every later one.
+unsafe extern "C-unwind" fn k_fills_once(ctx: *mut Ctx) -> i64 {
+    check_live();
+    if BUILDS.load(Relaxed) == 0 {
+        let (e, x, b) = frame();
+        x.next_set(1);
+        e.refill_nested(x, b, &[0], &mut run_whole).unwrap();
+    }
+    (*ctx).resume = resume::word(resume::EMIT, 0);
+    suspend(false)
+}
+
+unsafe extern "C-unwind" fn k_filled_each(ctx: *mut Ctx) -> i64 {
+    pin_stamped(ctx, stamp(BUILDS.fetch_add(1, Relaxed)));
+    DONE
+}
+
+/// The member filled again while the plan is parked over its first fill, by a run the plan is no part of.
+#[test]
+fn a_fill_a_parked_plan_stopped_over_outlives_a_refill_outside_it() {
+    let _g = fresh();
+    let kept = RunMember { life: RunLife::FirstRun, ..member(0, Runner::Set(1)) };
+    let program = Arc::new(chain(&[k_filled_each, k_fills_once, k_owner], Lifetimes::new(vec![kept]).unwrap()));
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(64 << 20))).unwrap();
+    entry.skip_rerun(&mut exec, 1).unwrap();
+    entry.skip_pulled(&mut exec, &[2]).unwrap();
+    assert!(matches!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Suspended { .. }));
+    publish(&mut entry, &mut exec, &mut b);
+    assert_eq!(entry.pull_nested(&mut exec, &mut b, &[1], &mut run_whole).unwrap(), Pulled::Stopped);
+    for run in 1..=RUNS {
+        RUN.store(run, Relaxed);
+        exec.next_set(1);
+        entry.refill_nested(&mut exec, &mut b, &[0], &mut run_whole).unwrap();
+        entry.run_pipeline(&mut exec, &mut b, Call::resume(4)).unwrap();
+        PINS.lock().unwrap().truncate(1); // the parked plan's; the refills' are dead at the next
+        assert_eq!(BAD.load(Relaxed), 0, "refill {run}: the parked plan's fill was handed out again");
+        publish(&mut entry, &mut exec, &mut b);
+        if run < RUNS {
+            assert_eq!(entry.pull_nested(&mut exec, &mut b, &[1], &mut run_whole).unwrap(), Pulled::Stopped);
+        }
+    }
+    entry.end(exec, true);
+}
