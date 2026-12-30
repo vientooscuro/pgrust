@@ -174,7 +174,7 @@ pub(crate) fn claim<'g>(px: &mut Px<'g, '_>, k: usize, relid: u32, natts: u16, p
         false => std::rc::Rc::new(core::cell::Cell::new(px.add_site(SiteDesc::write(relid, natts)))),
     };
     if arm {
-        *px.ext_mut::<Arms>(Face::RowOp) = Arms { write_node, site: site.clone(), old: None, sys: None };
+        *px.ext_mut::<Arms>(Face::RowOp) = Arms { write_node, site: site.clone(), old: None, sys: None, conflict: None };
     }
     let mut plan = plan;
     if let (true, Some(w), Some(r)) = (several, w, plan.route.as_mut()) {
@@ -524,27 +524,46 @@ fn shares(s: &WritePlan, p: &WritePlan, several: bool) -> bool {
 }
 
 /// The write site the first arm of a write over several result relations claimed, by its ModifyTable node, its old site
-/// (V4R-350: RETURNING OLD of each arm's row) and its sys site (D774 x R5: its system columns), `shared_sys`.
+/// (V4R-350: RETURNING OLD of each arm's row), its sys site (D774 x R5: its system columns) and an INSERT's DO UPDATE's
+/// conflict site, `shared_site`.
 #[derive(Default)]
 struct Arms {
     write_node: i32,
     site: Late,
     old: Option<Late>,
     sys: Option<Late>,
+    conflict: Option<Late>,
 }
 crate::frame::px::ext_g!(Arms);
 
-/// The sys site (`old`: the old site) after write site `site` (write/rowop_step.rs): an arm of a write over several result
+/// A site of an op beside its write site (`shared_site`).
+#[derive(Clone, Copy)]
+pub(crate) enum Beside {
+    Old,
+    Sys,
+    Conflict,
+}
+
+impl Arms {
+    fn beside(&mut self, of: Beside) -> &mut Option<Late> {
+        match of {
+            Beside::Old => &mut self.old,
+            Beside::Sys => &mut self.sys,
+            Beside::Conflict => &mut self.conflict,
+        }
+    }
+}
+
+/// The site `of` after write site `site` (write/rowop_step.rs): an arm of a write over several result
 /// relations shares the first arm's, as its write site (`claim`), so every arm's is the site after the one write site.
-pub(crate) fn shared_sys(px: &mut Px<'_, '_>, site: &Late, relid: u32, cells: u16, old: bool) -> Late {
+pub(crate) fn shared_site(px: &mut Px<'_, '_>, site: &Late, relid: u32, cells: u16, of: Beside) -> Late {
     let arm = px.ext::<Arms>(Face::RowOp).is_some_and(|a| std::rc::Rc::ptr_eq(&a.site, site));
-    if let Some(s) = px.ext::<Arms>(Face::RowOp).filter(|_| arm).and_then(|a| if old { a.old.clone() } else { a.sys.clone() }) {
+    if let Some(s) = arm.then(|| px.ext_mut::<Arms>(Face::RowOp).beside(of).clone()).flatten() {
         return s;
     }
     let s = px.add_late_site(SiteDesc::write(relid, cells));
     if arm {
-        let a = px.ext_mut::<Arms>(Face::RowOp);
-        *(if old { &mut a.old } else { &mut a.sys }) = Some(s.clone());
+        *px.ext_mut::<Arms>(Face::RowOp).beside(of) = Some(s.clone());
     }
     s
 }

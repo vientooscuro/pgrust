@@ -31,7 +31,7 @@ use crate::frame::px::Px;
 use crate::frame::row::{Carry, RowVals};
 use crate::admit::refusal::Reason;
 
-use crate::ops::modifytable::rowop::{claim, host_op, shared_sys, stop_at, store_loc, store_pos, Late};
+use crate::ops::modifytable::rowop::{claim, host_op, shared_site, Beside, stop_at, store_loc, store_pos, Late};
 
 /// The step form's maker, one more row of `write.delete` (the kind that owns the row-op machinery at M1).
 pub(crate) const ROWS: crate::ops::Table = crate::ops::Table { kinds: &[(KindId::WriteDelete, &RowOpMaker(make_op))], ..crate::ops::NONE };
@@ -47,14 +47,14 @@ pub(crate) fn make_op<'g>(px: &mut Px<'g, '_>, k: usize, d: RowOpDecl) -> PgBox<
         t.known && t.before_row & TRIG_INSERT == 0 && d.plan.route.as_ref().is_none_or(|r| r.leaves.iter().all(|l| !l.before_row))
     };
     let (site, node, write_node, marks) = claim(px, k, d.relid, d.natts, d.plan, true);
-    let conflict = d.conflict.then(|| px.add_late_site(SiteDesc::write(d.relid, d.natts)));
+    let conflict = d.conflict.then(|| shared_site(px, &site, d.relid, d.natts, Beside::Conflict));
     // M4-RET R4a: RETURNING OLD's site, the successor of the site the host updates (the write site's; under DO UPDATE the
     // conflict site's, whose update fetches the existing row it replaced): driver dml.rs fills `i + 1`; V4R-501: its
     // system columns after its cells (`WritePlan.sys_old`)
-    let old = wants_old.then(|| shared_sys(px, &site, d.relid, old_n, true));
+    let old = wants_old.then(|| shared_site(px, &site, d.relid, old_n, Beside::Old));
     // D774: RETURNING's system columns (WritePlan.sys): six cells after every other site of the op (driver dml.rs
     // `Writer::sys_off`); `cells` hands them after the written row's
-    let sys = wants_sys.then(|| shared_sys(px, &site, d.relid, SYS_CELLS, false));
+    let sys = wants_sys.then(|| shared_site(px, &site, d.relid, SYS_CELLS, Beside::Sys));
     let fed = crate::ops::modifytable::rowop_sub::fed(px, k, node);
     let epq = super::rowop_epq::in_ir(px.gx, k);
     mcx::pg_box_dyn!(px.mcx(), RowOpStep { op: d.op, relid: d.relid, natts: d.natts, site, loc: d.loc, conflict, old, old_n, sys, node, write_node, marks, fed, epq, nothing } => dyn RowOpMech + 'g)
