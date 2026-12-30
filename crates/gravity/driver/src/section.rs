@@ -513,7 +513,7 @@ impl Open<'_> {
         };
         let gate = || node.owner_refuses(self.produced_slot());
         let region = own_all(merge, node.ctx(), &node.spill, self.produced_slot(), &partials[..n], &files[..nf], site, pbits, spare, &gate, node.owner_give_floor())?;
-        owned_header(self.leader_region(), give_tables(node, self.pipeline, merge, region))
+        owned_header(self.leader_region(), give_tables(node, self.pipeline, merge, region)?)
     }
 
     /// C10 2b (D3582): the section's batched road, when the produced slot takes it (`mem::batch::fold_for`): every claimed
@@ -585,7 +585,7 @@ impl Open<'_> {
             // KN-02 (B): the header points every reader (`Owned::owner`) at the pinned chunk
             base if !base.is_null() => {
                 let owners = Owners { base, k: self.width as u32, bytes: bytes as usize };
-                owned_header(self.leader_region(), give_tables(self.exec.node(), self.pipeline, merge, owners))
+                owned_header(self.leader_region(), give_tables(self.exec.node(), self.pipeline, merge, owners)?)
             }
             _ => Ok(()),
         }
@@ -1198,22 +1198,23 @@ pub static OWN_TABLES_GIVEN: AtomicU64 = AtomicU64::new(0);
 /// their pinned chunk, the rest back to its holder. Their pin stays to the slot's last reader, for a CUBE the statement's
 /// end, and half of each region was table, most of the other half room for records that met in one group. Only with a
 /// grouping still to run, which draws from the same room; a lone GROUP BY keeps its chunk whole for the next statement's.
-/// After the owner phase and before the header that shows the region to any reader, on the leader's thread, with no step
-/// that can fail or be canceled between the move and that header.
-pub(crate) fn give_tables(node: &crate::Node, p: usize, merge: &dyn Merge, r: Owners) -> Owners {
+/// After the owner phase and before the header that shows the region to any reader, on the leader's thread; a cancel between
+/// two owners ends the statement, which reads neither.
+pub(crate) fn give_tables(node: &crate::Node, p: usize, merge: &dyn Merge, r: Owners) -> Result<Owners> {
     use gravity_abi::breaker::{BreakerKind, OWNED_READER_BYTES};
     let ctx = node.ctx();
     let later = || node.program().pipelines[p + 1..].iter().any(|q| q.breaker().is_some_and(|b| b.kind == BreakerKind::HashAgg));
     let whole = r.k as usize * r.bytes;
     if whole < TABLES_GIVE_MIN || !later() || !raw::pin_shrinks(ctx, r.base) {
-        return r;
+        return Ok(r);
     }
     let ends = |o: usize| merge.runs_end(raw::owner_of(&r, o));
-    let Some(kept) = (0..r.k as usize).try_fold(0, |n, o| Some(n + ends(o)?)) else { return r };
+    let Some(kept) = (0..r.k as usize).try_fold(0, |n, o| Some(n + ends(o)?)) else { return Ok(r) };
     if whole < kept + OWNED_READER_BYTES + TABLES_GIVE_MIN {
-        return r;
+        return Ok(r);
     }
-    let Some(end) = raw::join_owners(&r) else { return r };
+    let joined = raw::lend_cancel(ctx, || raw::join_owners(&mut cancelpoll::step("section give_tables: the finished owners joined"), &r))?;
+    let Some(end) = joined else { return Ok(r) };
     let bytes = (end + OWNED_READER_BYTES).next_multiple_of(8);
     let given = raw::shrink_pin(ctx, r.base, bytes);
     OWN_TABLES_GIVEN.fetch_add(given, Ordering::Relaxed);
@@ -1221,7 +1222,7 @@ pub(crate) fn give_tables(node: &crate::Node, p: usize, merge: &dyn Merge, r: Ow
     if crate::env::set("PGRUST_GRAVITY_PHASES") {
         eprintln!("OWN pipeline={p} tables given={given} kept={bytes}");
     }
-    Owners { base: r.base, k: 1, bytes }
+    Ok(Owners { base: r.base, k: 1, bytes })
 }
 
 /// D485: a one-round owner whose records ask past the wall (`owner_wall_at`; the u32 words of `OwnerTop` / `Owned`, D089) as

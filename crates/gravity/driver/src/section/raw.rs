@@ -432,14 +432,14 @@ pub(super) fn owner_of(r: &Owners, o: usize) -> crate::sink::Region {
 
 /// The finished owners of `r` (`OwnerFns::runs_end`'s form) made one: every owner's records laid behind the first one's and
 /// their runs behind its own in its directory. The joined owner's end; `None` (nothing moved) when the runs or the bytes
-/// pass what one owner names.
-pub(super) fn join_owners(r: &Owners) -> Option<usize> {
+/// pass what one owner names. A cancel stops it between two owners.
+pub(super) fn join_owners(step: &mut cancelpoll::Step, r: &Owners) -> Result<Option<usize>> {
     use gravity_abi::breaker::{OWNERTOP_HDR, OWNER_MAX_RUNS, OWNER_RUN_OFF};
     let k = r.k as usize;
     let top = |o: usize| owner_top(owner_of(r, o));
     let (runs, bytes) = (0..k).fold((0usize, 0u64), |(n, b), o| (n + top(o).worst as usize, b + top(o).total));
     if runs > OWNER_MAX_RUNS || OWNER_RUN_OFF as u64 + bytes > (r.bytes * k) as u64 || bytes > u32::MAX as u64 / 2 {
-        return None;
+        return Ok(None);
     }
     // SAFETY: the owners' chunk is this thread's alone since the owner phase ended. An owner's records end before its table
     // space, so what owners `0..o` keep ends before owner `o`: moved down in order, no copy lands on an owner still to move,
@@ -448,6 +448,7 @@ pub(super) fn join_owners(r: &Owners) -> Option<usize> {
         let first = r.base as *mut OwnerTop;
         let dir = r.base.add(OWNERTOP_HDR) as *mut u32;
         for o in 1..k {
+            step.tick()?;
             let base = r.base.add(o * r.bytes);
             let t = (base as *const OwnerTop).read();
             let from = base.add(OWNERTOP_HDR) as *const u32;
@@ -468,7 +469,7 @@ pub(super) fn join_owners(r: &Owners) -> Option<usize> {
         }
         let end = OWNER_RUN_OFF + (*first).total as usize;
         (*first).table_off = end as u32;
-        Some(end)
+        Ok(Some(end))
     }
 }
 
@@ -717,7 +718,7 @@ mod join_tests {
             let (mut chunk, words) = owners(runs, bytes);
             let r = Owners { base: chunk.as_mut_ptr() as *mut u8, k: runs.len() as u32, bytes };
             let seen = (0..runs.len()).map(|o| owner_top(owner_of(&r, o))).fold((i64::MAX, i64::MIN), |(lo, hi), t| (lo.min(t.key_lo), hi.max(t.key_hi)));
-            let end = join_owners(&r).expect("few runs");
+            let end = join_owners(&mut cancelpoll::step("test"), &r).unwrap().expect("few runs");
             assert_eq!(end, OWNER_RUN_OFF + 8 * words);
             let t = owner_top(owner_of(&r, 0));
             let recs = words / 3;
@@ -743,7 +744,7 @@ mod join_tests {
         let many = vec![0usize; OWNER_MAX_RUNS];
         let (mut chunk, _) = owners(&[&many, &[1]], 2 * (OWNER_RUN_OFF + 8 * REC));
         let was = chunk.clone();
-        assert_eq!(join_owners(&Owners { base: chunk.as_mut_ptr() as *mut u8, k: 2, bytes: 2 * (OWNER_RUN_OFF + 8 * REC) }), None);
+        assert_eq!(join_owners(&mut cancelpoll::step("test"), &Owners { base: chunk.as_mut_ptr() as *mut u8, k: 2, bytes: 2 * (OWNER_RUN_OFF + 8 * REC) }).unwrap(), None);
         assert!(chunk == was);
     }
 }
