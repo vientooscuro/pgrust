@@ -1,0 +1,329 @@
+Parsed test spec with 1 sessions
+
+starting permutation: move rows
+step move: WITH d AS (DELETE FROM mp WHERE k < 7 RETURNING k, v) INSERT INTO ml SELECT k, v FROM d RETURNING *;
+k| v
+-+--
+1|10
+2|20
+3|30
+4|40
+5|50
+6|60
+(6 rows)
+
+step rows: SELECT * FROM mp ORDER BY k; SELECT * FROM ml ORDER BY k; SELECT k, v FROM ms ORDER BY id; SELECT * FROM mi ORDER BY k; SELECT * FROM mb ORDER BY k;
+k|g| v
+-+-+--
+7|1|70
+8|2|80
+9|0|90
+(3 rows)
+
+k| v
+-+--
+1|10
+2|20
+3|30
+4|40
+5|50
+6|60
+(6 rows)
+
+k|v
+-+-
+(0 rows)
+
+k| v
+-+--
+1|10
+2|20
+(2 rows)
+
+k|b
+-+-
+(0 rows)
+
+
+starting permutation: filtered rows
+step filtered: WITH d AS (DELETE FROM mp WHERE k < 7 AND v < 60 RETURNING k, v) INSERT INTO ml SELECT k, v FROM d;
+step rows: SELECT * FROM mp ORDER BY k; SELECT * FROM ml ORDER BY k; SELECT k, v FROM ms ORDER BY id; SELECT * FROM mi ORDER BY k; SELECT * FROM mb ORDER BY k;
+k|g| v
+-+-+--
+6|0|60
+7|1|70
+8|2|80
+9|0|90
+(4 rows)
+
+k| v
+-+--
+1|10
+2|20
+3|30
+4|40
+5|50
+(5 rows)
+
+k|v
+-+-
+(0 rows)
+
+k| v
+-+--
+1|10
+2|20
+(2 rows)
+
+k|b
+-+-
+(0 rows)
+
+
+starting permutation: serial rows
+step serial: WITH d AS (DELETE FROM mp WHERE k < 7 RETURNING k, v) INSERT INTO ms(k, v) SELECT k, v FROM d RETURNING *;
+id|k| v
+--+-+--
+ 1|1|10
+ 2|2|20
+ 3|3|30
+ 4|4|40
+ 5|5|50
+ 6|6|60
+(6 rows)
+
+step rows: SELECT * FROM mp ORDER BY k; SELECT * FROM ml ORDER BY k; SELECT k, v FROM ms ORDER BY id; SELECT * FROM mi ORDER BY k; SELECT * FROM mb ORDER BY k;
+k|g| v
+-+-+--
+7|1|70
+8|2|80
+9|0|90
+(3 rows)
+
+k|v
+-+-
+(0 rows)
+
+k| v
+-+--
+1|10
+2|20
+3|30
+4|40
+5|50
+6|60
+(6 rows)
+
+k| v
+-+--
+1|10
+2|20
+(2 rows)
+
+k|b
+-+-
+(0 rows)
+
+
+starting permutation: update rows
+step update: WITH d AS (UPDATE mp SET v = v + 1 WHERE k < 7 RETURNING k, v) INSERT INTO ml SELECT k, v FROM d RETURNING *;
+k| v
+-+--
+1|11
+2|21
+3|31
+4|41
+5|51
+6|61
+(6 rows)
+
+step rows: SELECT * FROM mp ORDER BY k; SELECT * FROM ml ORDER BY k; SELECT k, v FROM ms ORDER BY id; SELECT * FROM mi ORDER BY k; SELECT * FROM mb ORDER BY k;
+k|g| v
+-+-+--
+1|1|11
+2|2|21
+3|0|31
+4|1|41
+5|2|51
+6|0|61
+7|1|70
+8|2|80
+9|0|90
+(9 rows)
+
+k| v
+-+--
+1|11
+2|21
+3|31
+4|41
+5|51
+6|61
+(6 rows)
+
+k|v
+-+-
+(0 rows)
+
+k| v
+-+--
+1|10
+2|20
+(2 rows)
+
+k|b
+-+-
+(0 rows)
+
+
+starting permutation: ownxid rows
+step ownxid: WITH d AS (DELETE FROM mp WHERE k < 7 RETURNING k, v) INSERT INTO mx(k, v) SELECT k, v FROM d RETURNING k, x = pg_current_xact_id() AS own;
+k|own
+-+---
+1|t  
+2|t  
+3|t  
+4|t  
+5|t  
+6|t  
+(6 rows)
+
+step rows: SELECT * FROM mp ORDER BY k; SELECT * FROM ml ORDER BY k; SELECT k, v FROM ms ORDER BY id; SELECT * FROM mi ORDER BY k; SELECT * FROM mb ORDER BY k;
+k|g| v
+-+-+--
+7|1|70
+8|2|80
+9|0|90
+(3 rows)
+
+k|v
+-+-
+(0 rows)
+
+k|v
+-+-
+(0 rows)
+
+k| v
+-+--
+1|10
+2|20
+(2 rows)
+
+k|b
+-+-
+(0 rows)
+
+
+starting permutation: inherited rows
+step inherited: WITH d AS (DELETE FROM mi RETURNING k, v) INSERT INTO ml SELECT k, v FROM d RETURNING *;
+k| v
+-+--
+1|10
+2|20
+(2 rows)
+
+step rows: SELECT * FROM mp ORDER BY k; SELECT * FROM ml ORDER BY k; SELECT k, v FROM ms ORDER BY id; SELECT * FROM mi ORDER BY k; SELECT * FROM mb ORDER BY k;
+k|g| v
+-+-+--
+1|1|10
+2|2|20
+3|0|30
+4|1|40
+5|2|50
+6|0|60
+7|1|70
+8|2|80
+9|0|90
+(9 rows)
+
+k| v
+-+--
+1|10
+2|20
+(2 rows)
+
+k|v
+-+-
+(0 rows)
+
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+(0 rows)
+
+
+starting permutation: asked rows
+step asked: WITH d AS (DELETE FROM mp WHERE k < 7 RETURNING k, pg_current_xact_id_if_assigned() IS NULL AS b) INSERT INTO mb SELECT k, b FROM d RETURNING *;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 3))
+step rows: SELECT * FROM mp ORDER BY k; SELECT * FROM ml ORDER BY k; SELECT k, v FROM ms ORDER BY id; SELECT * FROM mi ORDER BY k; SELECT * FROM mb ORDER BY k;
+k|g| v
+-+-+--
+1|1|10
+2|2|20
+3|0|30
+4|1|40
+5|2|50
+6|0|60
+7|1|70
+8|2|80
+9|0|90
+(9 rows)
+
+k|v
+-+-
+(0 rows)
+
+k|v
+-+-
+(0 rows)
+
+k| v
+-+--
+1|10
+2|20
+(2 rows)
+
+k|b
+-+-
+(0 rows)
+
+
+starting permutation: askedfirst rows
+step askedfirst: INSERT INTO mb SELECT k, pg_current_xact_id_if_assigned() IS NULL FROM mp WHERE k < 7;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step rows: SELECT * FROM mp ORDER BY k; SELECT * FROM ml ORDER BY k; SELECT k, v FROM ms ORDER BY id; SELECT * FROM mi ORDER BY k; SELECT * FROM mb ORDER BY k;
+k|g| v
+-+-+--
+1|1|10
+2|2|20
+3|0|30
+4|1|40
+5|2|50
+6|0|60
+7|1|70
+8|2|80
+9|0|90
+(9 rows)
+
+k|v
+-+-
+(0 rows)
+
+k|v
+-+-
+(0 rows)
+
+k| v
+-+--
+1|10
+2|20
+(2 rows)
+
+k|b
+-+-
+(0 rows)
+

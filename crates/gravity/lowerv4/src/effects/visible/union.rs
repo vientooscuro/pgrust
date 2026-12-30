@@ -171,7 +171,7 @@ pub(crate) fn reads_moves(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef) -> 
     let mut moves = false;
     gravity_decompose::rerun::each_plan_node(s, &mut |n| {
         if let Some(src) = n.as_modify_table().and_then(|m| m.plan.lefttree) {
-            moves |= gravity_decompose::rerun::of_source(s, gx.facts, arena, src).insert_moves;
+            moves |= gravity_decompose::rerun::source_moves(s, gx.facts, arena, src);
         }
     });
     moves

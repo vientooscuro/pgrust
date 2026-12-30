@@ -56,6 +56,8 @@ struct Walk<'a, 'p> {
     domains: &'a [u32],
     /// `of_source`: a NextValueExpr is its sequence's nextval, not an unknown node.
     identity: bool,
+    /// `source_moves`: a ModifyTable below (a CTE's) is its child and its own expressions, its write apart.
+    through: bool,
     /// `of_all_plans_typed`: whether an expression of a user type was met; none: not looked for.
     user_type: Option<bool>,
 }
@@ -83,6 +85,15 @@ pub fn of_source<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaR
     w.identity = true;
     w.plan(root);
     w.found
+}
+
+/// Whether a write's source `root` calls a function whose answer the rows of a write move (`Found::insert_moves`), a
+/// data-modifying CTE's plan read for its calls.
+pub fn source_moves<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, root: Node<'p>) -> bool {
+    let mut w = Walk::new(Some(stmt), facts, arena);
+    (w.identity, w.through) = (true, true);
+    w.plan(root);
+    w.found.insert_moves
 }
 
 /// The facts of the whole statement in one walk: its tree, then each subplan the tree did not reach. A SubPlan's or a
@@ -462,7 +473,36 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, user_type: None } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: false, user_type: None } // alloc: Cold
+    }
+
+    /// `source_moves`: a ModifyTable's child and expressions.
+    fn written(&mut self, m: &'p types_nodes::plannodes::ModifyTable<'p>) {
+        match m.plan.lefttree {
+            Some(c) => self.plan(c),
+            None => self.unknown(),
+        }
+        for l in [&m.plan.qual, &m.plan.initPlan, &m.returningLists, &m.onConflictSet, &m.mergeJoinConditions] {
+            self.list(l);
+        }
+        self.opt(m.onConflictWhere);
+        for c in m.withCheckOptionLists.iter() {
+            match c.as_list() {
+                Some(l) => l.iter().for_each(|c| match c.as_with_check_option() {
+                    Some(c) => self.opt(c.qual),
+                    None => self.unknown(),
+                }),
+                None => self.unknown(),
+            }
+        }
+        for a in m.mergeActionLists.iter() {
+            let Some(l) = a.as_list() else { return self.unknown() };
+            for a in l.iter() {
+                let Some(a) = a.as_merge_action() else { return self.unknown() };
+                self.opt(a.qual);
+                self.list(&a.targetList);
+            }
+        }
     }
 
     /// `of_all_plans`: the tree, then each subplan it did not reach.
@@ -1054,6 +1094,11 @@ impl<'a, 'p> Walk<'a, 'p> {
             NodeTag::T_LockRows => {
                 self.found.rescan_stable = false;
                 self.raises();
+            }
+            NodeTag::T_ModifyTable if self.through => {
+                if let Some(m) = n.as_modify_table() {
+                    self.written(m);
+                }
             }
             // a write (a data-modifying CTE), a foreign / custom / table-function scan, Gather, any other node
             _ => self.unknown(),
