@@ -168,13 +168,17 @@ pub(crate) fn rearm(rt: &CteRt) -> PgResult<()> {
 /// with#170 / #171: the members of CTE `p`'s pulled set a re-arm runs again: those of a rerun set holding `p` (the term's
 /// set re-arming it), `p` last. A member no rerun set holds (a Hash build over another CTE's store the set's members probe:
 /// lowerv4 ops/ctescan/lower.rs `rearms`' kept member) ran at the first pull and keeps its product, as PG's ExecReScanHashJoin
-/// keeps a one-batch table whose inner reads no changed parameter; with no set holding `p` this is every member.
-fn rearmed(program: &gravity_program::Program, p: usize, members: &[u16]) -> Option<Box<[u16]>> {
+/// keeps a one-batch table whose inner reads no changed parameter; with no set holding `p` this is every member. With them,
+/// what `members` leaves to the term's first row: a build that waits for a reader in a set inside the plan, and its
+/// producers. No pull and no set runs those, so only this resets them, to wait again (`Entry::rearm_pulled`): a merge join
+/// under the recursion read the first outer row's Sort at every later one.
+fn rearmed(program: &gravity_program::Program, p: usize) -> Option<Box<[u16]>> {
     let protos = program.v4.as_ref().map_or(&[][..], |d| &d.protos[..]);
     let sets = || protos.iter().filter(|x| x.kind == ProtoKind::Rerun && x.pipeline as usize == p).map(|x| x.words.base);
     sets().next()?;
     let held = |m: u16| protos.iter().any(|x| x.kind == ProtoKind::Rerun && x.pipeline == m && sets().any(|b| b == x.words.base));
-    Some(members.iter().copied().filter(|&m| held(m)).collect()) // alloc: Program
+    let elsewhere = |m: u16| protos.iter().any(|x| x.kind == ProtoKind::Rerun && x.pipeline == m && sets().all(|b| b != x.words.base));
+    Some(program.members(p).members.into_iter().filter(|&m| held(m) && !elsewhere(m)).collect()) // alloc: Program
 }
 
 fn layout(program: &gravity_program::Program, pipeline: u16, memo: Option<&AdmitMemo>) -> PgResult<Arc<CteLayout>> {
@@ -184,7 +188,7 @@ fn layout(program: &gravity_program::Program, pipeline: u16, memo: Option<&Admit
         if members.last() != Some(&pipeline) {
             return Err(bad("nest.cte's pulled set does not end in the CTE's pipeline"));
         }
-        let rearmed = rearmed(program, k, &members);
+        let rearmed = rearmed(program, k);
         let readers = program.consumers_of(gravity_program::LifeId(pipeline)).collect(); // alloc: Program
         Ok(Arc::new(CteLayout { members: members.into_boxed_slice(), rearmed, readers })) // alloc: Program
     };
@@ -437,6 +441,13 @@ mod tests {
         let nested = layout(&program(&[1]), 2, None).unwrap();
         assert_eq!(&*nested.members, &[0, 2]);
         assert!(nested.rearmed.is_none());
+        // the build waits for the probe, a member of a set inside the plan: no pull runs it, the re-arm resets it
+        let mut waits = program_with(&[0, 2], true);
+        let mut d = waits.v4.as_deref().unwrap().thaw();
+        d.protos.push(Proto::new(ProtoKind::Rerun, 1).peer(2).words(1, 1));
+        waits.set_v4(&d);
+        let waits = layout(&waits, 2, None).unwrap();
+        assert_eq!((&*waits.members, waits.rearmed.as_deref().unwrap()), (&[2][..], &[0, 2][..]));
     }
 
     /// F7: a rerun member leaves the pull (its owner reruns it); the CTE's pipeline as one is a Bug by name.

@@ -833,6 +833,14 @@ impl Node {
         Ok(())
     }
 
+    /// Lazy build slot `slot`, reset in place, waits for its reader's first row again (`Entry::rearm_pulled`). One not live
+    /// (never opened) is pending from its first open on.
+    pub(crate) fn pend_again(&mut self, slot: u8) {
+        if self.slot_live(slot) {
+            self.slot_life.pend(slot);
+        }
+    }
+
     /// M8 (RT-2e): rerun member `m` stepped past in the producer order (`Entry::skip_rerun`; PG re-executes the set on each
     /// chgParam from `owner`, the pipeline that calls `m8_rerun`): the slot it produces is kept for the statement and marked
     /// never run, and opened zeroed now when `owner` reads it (every consumed slot is live at an open, as D824's

@@ -1376,7 +1376,8 @@ impl Entry {
     /// dropped (its resume never runs), the producers that ran count as not run, and every member's kept slot is reset in
     /// place (`Node::reset_in_place`: its region, life and grant kept), so the next pull runs the producers again, each
     /// adopting its slot, and calls the pulled pipeline from its start. Its store's words are the owner run's (lowerv4
-    /// ops/ctescan/lower.rs `eager_resets`).
+    /// ops/ctescan/lower.rs `eager_resets`). A lazy build among them whose reader is not (one of a set inside the plan, whose
+    /// first row runs the build, D4189) waits for that reader again.
     pub fn rearm_pulled(&mut self, exec: &mut Exec, members: &[u16]) -> Result<()> {
         let Some(&last) = members.last() else { return Ok(()) };
         exec.node.pull_rearm(last, members);
@@ -1384,8 +1385,16 @@ impl Entry {
         // run, `count_scan`'s other caller) runs again from its start, as PG's ExecRecursiveUnion rescans its term
         exec.node.count_scan(last as usize);
         for &m in members {
-            if let Some(Some(slot)) = exec.node.program().pipelines.get(m as usize).map(|x| x.produces()) {
-                exec.node.reset_in_place(slot);
+            let Some(x) = exec.node.program().pipelines.get(m as usize).copied() else { continue };
+            let waits = usize::try_from(x.lazy_for).ok().filter(|&q| !members.iter().any(|&y| y as usize == q));
+            exec.unmask(m as usize);
+            let Some(slot) = x.produces() else { continue };
+            if waits.is_some() {
+                exec.node.keep_member(slot);
+            }
+            exec.node.reset_in_place(slot);
+            if waits.is_some_and(|q| exec.node.program().producer_of_slot(q, slot) == Some(m as usize)) {
+                exec.node.pend_again(slot);
             }
         }
         Ok(())

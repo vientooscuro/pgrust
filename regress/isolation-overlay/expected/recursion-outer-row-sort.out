@@ -1,0 +1,76 @@
+Parsed test spec with 1 sessions
+
+starting permutation: sorted grouped absent stored merge sorted grouped absent stored
+step sorted: SELECT o.k, (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r JOIN (SELECT x r, 's' || x || '_' || o.k t FROM generate_series(0, 9) x ORDER BY x * o.k % 7, x LIMIT 8) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) FROM ror_o o ORDER BY 1;
+k|string_agg      
+-+----------------
+1|a,s0_1,s1_1,s2_1
+2|a,s0_2,s1_2,s2_2
+3|a,s0_3,s1_3     
+4|a,s0_4,s1_4,s2_4
+(4 rows)
+
+step grouped: SELECT o.k, x.* FROM ror_o o CROSS JOIN LATERAL (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r LEFT JOIN (SELECT b.v % 5 r, 'g' || count(*) || '_' || o.k t FROM ror_b b WHERE b.v < 20 + o.k GROUP BY 1) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) x ORDER BY 1;
+k|string_agg      
+-+----------------
+1|a,g5_1,g4_1,g4_1
+2|a,g5_2,g5_2,g4_2
+3|a,g5_3,g5_3,g5_3
+4|a,g5_4,g5_4,g5_4
+(4 rows)
+
+step absent: SELECT o.k, (WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT r.n + 1 FROM r WHERE r.n < 4 AND NOT EXISTS (SELECT 1 FROM (SELECT 'k' || (x % 5) || '_' || o.k t, x % 5 r FROM generate_series(1, 40) x GROUP BY 1, 2) g WHERE g.r = r.n AND g.t LIKE '%1')) SELECT string_agg(n::text, ',' ORDER BY n) FROM r) FROM ror_o o ORDER BY 1;
+k|string_agg
+-+----------
+1|0         
+2|0,1,2,3,4 
+3|0,1,2,3,4 
+4|0,1,2,3,4 
+(4 rows)
+
+step stored: SELECT o.k, x.* FROM ror_o o CROSS JOIN LATERAL (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL (WITH w AS MATERIALIZED (SELECT v % 5 r, 't' || v || '_' || o.k t FROM ror_b WHERE v < 6 + o.k % 3) SELECT r.n + 1, w.t FROM r JOIN w ON w.r = r.n WHERE r.n < 3)) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) x ORDER BY 1;
+k|string_agg                                                             
+-+-----------------------------------------------------------------------
+1|a,t0_1,t5_1,t1_1,t1_1,t6_1,t6_1,t2_1,t2_1,t2_1,t2_1                    
+2|a,t0_2,t5_2,t1_2,t1_2,t6_2,t6_2,t2_2,t2_2,t2_2,t2_2,t7_2,t7_2,t7_2,t7_2
+3|a,t0_3,t5_3,t1_3,t1_3,t2_3,t2_3                                        
+4|a,t0_4,t5_4,t1_4,t1_4,t6_4,t6_4,t2_4,t2_4,t2_4,t2_4                    
+(4 rows)
+
+step merge: SET enable_hashjoin = off; SET enable_nestloop = off;
+step sorted: SELECT o.k, (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r JOIN (SELECT x r, 's' || x || '_' || o.k t FROM generate_series(0, 9) x ORDER BY x * o.k % 7, x LIMIT 8) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) FROM ror_o o ORDER BY 1;
+k|string_agg      
+-+----------------
+1|a,s0_1,s1_1,s2_1
+2|a,s0_2,s1_2,s2_2
+3|a,s0_3,s1_3     
+4|a,s0_4,s1_4,s2_4
+(4 rows)
+
+step grouped: SELECT o.k, x.* FROM ror_o o CROSS JOIN LATERAL (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r LEFT JOIN (SELECT b.v % 5 r, 'g' || count(*) || '_' || o.k t FROM ror_b b WHERE b.v < 20 + o.k GROUP BY 1) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) x ORDER BY 1;
+k|string_agg      
+-+----------------
+1|a,g5_1,g4_1,g4_1
+2|a,g5_2,g5_2,g4_2
+3|a,g5_3,g5_3,g5_3
+4|a,g5_4,g5_4,g5_4
+(4 rows)
+
+step absent: SELECT o.k, (WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT r.n + 1 FROM r WHERE r.n < 4 AND NOT EXISTS (SELECT 1 FROM (SELECT 'k' || (x % 5) || '_' || o.k t, x % 5 r FROM generate_series(1, 40) x GROUP BY 1, 2) g WHERE g.r = r.n AND g.t LIKE '%1')) SELECT string_agg(n::text, ',' ORDER BY n) FROM r) FROM ror_o o ORDER BY 1;
+k|string_agg
+-+----------
+1|0         
+2|0,1,2,3,4 
+3|0,1,2,3,4 
+4|0,1,2,3,4 
+(4 rows)
+
+step stored: SELECT o.k, x.* FROM ror_o o CROSS JOIN LATERAL (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL (WITH w AS MATERIALIZED (SELECT v % 5 r, 't' || v || '_' || o.k t FROM ror_b WHERE v < 6 + o.k % 3) SELECT r.n + 1, w.t FROM r JOIN w ON w.r = r.n WHERE r.n < 3)) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) x ORDER BY 1;
+k|string_agg                                                             
+-+-----------------------------------------------------------------------
+1|a,t0_1,t5_1,t1_1,t1_1,t6_1,t6_1,t2_1,t2_1,t2_1,t2_1                    
+2|a,t0_2,t5_2,t1_2,t1_2,t6_2,t6_2,t2_2,t2_2,t2_2,t2_2,t7_2,t7_2,t7_2,t7_2
+3|a,t0_3,t5_3,t1_3,t1_3,t2_3,t2_3                                        
+4|a,t0_4,t5_4,t1_4,t1_4,t6_4,t6_4,t2_4,t2_4,t2_4,t2_4                    
+(4 rows)
+
