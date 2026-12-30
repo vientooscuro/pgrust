@@ -1,0 +1,33 @@
+Parsed test spec with 1 sessions
+
+starting permutation: joined calls late calls
+step joined: SELECT o.k, (SELECT string_agg(z::text, ',' ORDER BY z::text) FROM (SELECT a.v, h.c FROM (SELECT v % 7 v FROM kflo_b WHERE v < 10 * (o.k - 1) GROUP BY 1) a LEFT JOIN (SELECT v % 5 m, sum(nextval('kflo_s')) c FROM kflo_b GROUP BY 1) h ON h.m = a.v) z) FROM kflo_o o ORDER BY 1;
+k|string_agg                                       
+-+-------------------------------------------------
+1|                                                 
+2|(0,403),(1,354),(2,366),(3,378),(4,390),(5,),(6,)
+3|(0,403),(1,354),(2,366),(3,378),(4,390),(5,),(6,)
+4|(0,403),(1,354),(2,366),(3,378),(4,390),(5,),(6,)
+(4 rows)
+
+step calls: SELECT last_value FROM kflo_s;
+last_value
+----------
+        61
+(1 row)
+
+step late: SELECT o.k, x.* FROM kflo_o o CROSS JOIN LATERAL (SELECT count(c), sum(c) FROM (SELECT v % 7 v FROM kflo_b WHERE v < 10 * (o.k - 2) GROUP BY 1) a LEFT JOIN (SELECT v % 5 m, sum(nextval('kflo_s')) c FROM kflo_b GROUP BY 1) h ON h.m = a.v) x ORDER BY 1;
+k|count| sum
+-+-----+----
+1|    0|    
+2|    0|    
+3|    5|5612
+4|    5|5612
+(4 rows)
+
+step calls: SELECT last_value FROM kflo_s;
+last_value
+----------
+       122
+(1 row)
+

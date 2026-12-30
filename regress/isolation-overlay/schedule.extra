@@ -606,3 +606,5 @@ test: plan-cancelled
 test: rows-without-columns
 test: cte-reads-serializable
 test: serializable-lazy-locks
+
+test: kept-fill-left-out

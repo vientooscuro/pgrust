@@ -463,6 +463,12 @@ pub trait OnDemand {
     fn refill_members(&mut self, _members: &[u16]) -> Result<()> {
         Err(Error::Refused("gravity: Bug: a refill through a frame that runs none (D4120)".into()))
     }
+
+    /// Whether the last run left member `m` out: an empty build's outer side (`Exec::run_empty`), its slot opened and never
+    /// filled.
+    fn left_out(&mut self, _m: u16) -> bool {
+        false
+    }
     /// M8 (RT-2f): a pulled set's `members` (program order; the last one the pulled pipeline, PG's CTE plan under
     /// CteScanNext) run on until the last one stops resumably after the rows its host's budget word allows, or ends
     /// (`Entry::pull_nested`). `budget` is the protocol's (the driver never reads it). A frame that pulls none refuses by name.
