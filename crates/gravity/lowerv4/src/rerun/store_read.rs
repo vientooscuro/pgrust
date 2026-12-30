@@ -206,19 +206,25 @@ fn make_named<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + '
     scan(px, k, *scanrelid as i32, types)
 }
 
-/// M8 L0-l: what the ScanStore evaluates in its own executor state: a store's calls (op `j`'s FROM functions, or the table
-/// function of the pipeline's source; a named tuplestore has none), then the scan node's own qual and projection (the
-/// filters and the projection decompose places after its row), which its `ExecInit*` compiles (D1034).
-pub(crate) fn calls<'g, 'p>(gx: &crate::graph::Gx<'g, 'p>, rt: &RowType) -> PgVec<'g, Node<'p>> {
+/// The ScanStore's calls alone, and the first op after them.
+fn call_nodes<'g, 'p>(gx: &crate::graph::Gx<'g, 'p>, rt: &RowType) -> (PgVec<'g, Node<'p>>, usize) {
     let p = &gx.pipelines()[rt.k];
-    let (mut out, from): (PgVec<'g, Node<'p>>, usize) = match (p.ops.get(rt.j), &p.source) {
+    match (p.ops.get(rt.j), &p.source) {
         (Some(Op::Srf(d)), _) => (d.functions.iter().map(|f| f.node).collect_in(gx.mcx), rt.j + 1),
         (None, Source::TableFunc { func, .. }) => {
             let cols = [&func.colexprs, &func.coldefexprs, &func.colvalexprs].into_iter().flat_map(|l| l.iter().flatten());
             (func.docexpr.into_iter().chain(func.rowexpr).chain(func.passingvalexprs.iter()).chain(func.ns_uris.iter()).chain(cols).collect_in(gx.mcx), 0)
         }
         _ => (PgVec::new_in(gx.mcx), 0),
-    };
+    }
+}
+
+/// M8 L0-l: what the ScanStore evaluates in its own executor state: a store's calls (op `j`'s FROM functions, or the table
+/// function of the pipeline's source; a named tuplestore has none), then the scan node's own qual and projection (the
+/// filters and the projection decompose places after its row), which its `ExecInit*` compiles (D1034).
+pub(crate) fn calls<'g, 'p>(gx: &crate::graph::Gx<'g, 'p>, rt: &RowType) -> PgVec<'g, Node<'p>> {
+    let p = &gx.pipelines()[rt.k];
+    let (mut out, from) = call_nodes(gx, rt);
     for op in p.ops.get(from..).unwrap_or_default() {
         match op {
             Op::Filter(q) => out.push_in(*q),
@@ -247,6 +253,9 @@ impl<'g> StoreRead<'g> {
         // EXISTS SubPlan in the qual or target list, whose test reads the SubPlan's own output parameter)
         let store_calls = match px.gx.pipelines()[rt.k].ops.get(rt.j) {
             Some(Op::Srf(d)) => d.functions.iter().map(|f| f.node).collect_in(px.mcx()),
+            // a table function opened once reads no parameter of the scan's qual and projection either: an InitPlan of theirs
+            // runs at its first reading row, never for a function that returns none
+            None if !crate::lifetime::bound::reopened(px, rt.k) => call_nodes(px.gx, rt).0,
             _ => calls(px.gx, rt),
         };
         let (pars, seen) = crate::lifetime::store::reopened(px, rt, &store_calls);

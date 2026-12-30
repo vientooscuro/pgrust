@@ -567,3 +567,4 @@ test: rescan-kept-aggregate
 test: kept-marks-skipped-probes
 test: subquery-cte-part
 test: recursion-outer-row-sort
+test: table-func-initplan

@@ -1,0 +1,37 @@
+Parsed test spec with 1 sessions
+
+starting permutation: qual target row fine arg nested
+step qual: SELECT o FROM json_table('[]', '$[*]' COLUMNS (o FOR ORDINALITY)) j WHERE (SELECT 1 / (id - 1) FROM tfi_a LIMIT 1) > j.o;
+o
+-
+(0 rows)
+
+step target: SELECT o, (SELECT 1 / (id - 1) FROM tfi_a LIMIT 1) FROM json_table('[]', '$[*]' COLUMNS (o FOR ORDINALITY)) j;
+o|?column?
+-+--------
+(0 rows)
+
+step row: SELECT o FROM json_table('[1]', '$[*]' COLUMNS (o FOR ORDINALITY)) j WHERE (SELECT 1 / (id - 1) FROM tfi_a LIMIT 1) > j.o;
+ERROR:  division by zero
+step fine: SELECT o, v, (SELECT max(id) FROM tfi_a) m FROM json_table('[5, 6, 7]', '$[*]' COLUMNS (o FOR ORDINALITY, v int PATH '$')) j WHERE (SELECT min(id) FROM tfi_a) < j.o;
+o|v| m
+-+-+--
+2|6|20
+3|7|20
+(2 rows)
+
+step arg: SELECT o, v FROM json_table((SELECT json_agg(id) FROM tfi_a WHERE id < 5)::jsonb, '$[*]' COLUMNS (o FOR ORDINALITY, v int PATH '$')) j WHERE (SELECT 2) < j.o;
+o|v
+-+-
+3|3
+4|4
+(2 rows)
+
+step nested: SELECT a.id, j.v FROM tfi_a a, LATERAL (SELECT v FROM json_table(jsonb_build_array(a.id, a.id + 1), '$[*]' COLUMNS (v int PATH '$')) t WHERE t.v > (SELECT min(id) + 1 FROM tfi_a)) j WHERE a.id < 4 ORDER BY 1, 2;
+id|v
+--+-
+ 2|3
+ 3|3
+ 3|4
+(3 rows)
+
