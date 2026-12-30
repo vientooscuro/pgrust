@@ -1,6 +1,6 @@
 Parsed test spec with 1 sessions
 
-starting permutation: sorted grouped absent stored once nested merge sorted grouped absent stored once nested
+starting permutation: sorted grouped absent stored once nested skipped merge sorted grouped absent stored once nested skipped
 step sorted: SELECT o.k, (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r JOIN (SELECT x r, 's' || x || '_' || o.k t FROM generate_series(0, 9) x ORDER BY x * o.k % 7, x LIMIT 8) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) FROM ror_o o ORDER BY 1;
 k|string_agg      
 -+----------------
@@ -54,6 +54,17 @@ k|string_agg
 3|0a,1g4_3,1g5_3,2g4_3,3g4_3      
 4|0a,1g4_4,1g5_4,2g4_4,2g5_4,3g4_4
 (4 rows)
+
+step skipped: SELECT o.k, (WITH RECURSIVE r(n, t) AS (SELECT CASE WHEN o.k % 2 = 0 THEN 9 ELSE 0 END, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r JOIN (SELECT x r, 's' || x || '_' || o.k t FROM generate_series(0, 9) x ORDER BY x * o.k % 7, x LIMIT 8) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) FROM generate_series(1, 6) o(k) ORDER BY 1;
+k|string_agg      
+-+----------------
+1|a,s0_1,s1_1,s2_1
+2|a               
+3|a,s0_3,s1_3     
+4|a               
+5|a,s0_5,s1_5,s2_5
+6|a               
+(6 rows)
 
 step merge: SET enable_hashjoin = off; SET enable_nestloop = off;
 step sorted: SELECT o.k, (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r JOIN (SELECT x r, 's' || x || '_' || o.k t FROM generate_series(0, 9) x ORDER BY x * o.k % 7, x LIMIT 8) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) FROM ror_o o ORDER BY 1;
@@ -109,4 +120,15 @@ k|string_agg
 3|0a,1g4_3,1g5_3,2g4_3,3g4_3      
 4|0a,1g4_4,1g5_4,2g4_4,2g5_4,3g4_4
 (4 rows)
+
+step skipped: SELECT o.k, (WITH RECURSIVE r(n, t) AS (SELECT CASE WHEN o.k % 2 = 0 THEN 9 ELSE 0 END, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r JOIN (SELECT x r, 's' || x || '_' || o.k t FROM generate_series(0, 9) x ORDER BY x * o.k % 7, x LIMIT 8) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) FROM generate_series(1, 6) o(k) ORDER BY 1;
+k|string_agg      
+-+----------------
+1|a,s0_1,s1_1,s2_1
+2|a               
+3|a,s0_3,s1_3     
+4|a               
+5|a,s0_5,s1_5,s2_5
+6|a               
+(6 rows)
 

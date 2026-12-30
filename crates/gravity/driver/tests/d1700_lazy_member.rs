@@ -18,7 +18,7 @@ use gravity_abi::breaker::{Breaker, BreakerKind};
 use gravity_abi::ctx::FLAG_PENDING_SHIFT;
 use gravity_abi::status::{build_wait, DONE};
 use gravity_abi::Ctx;
-use gravity_driver::{Binding, Call, Entry, Exec, Grant, Step, REGIONS};
+use gravity_driver::{Binding, Call, Entry, Error, Exec, Grant, Merge, State, Step, REGIONS};
 use gravity_program::{Arena, Code, End, Generation, Handle, Layout, OutCol, Pipeline, PlanKey, Program, Reason, SiteDesc, WritePlan};
 
 const KEY: PlanKey = PlanKey { handle: Handle(37), generation: Generation(1) };
@@ -330,4 +330,77 @@ fn run_waiting(e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, p: usize) -> gr
             s => panic!("pipeline {p} stopped with {s:?}"),
         }
     }
+}
+
+/// The merge of a held run's fill (exec ops/sort/held.rs `HeldRows`): it takes its own error, over a waiting fill too, and
+/// no feeder's (`defers`).
+struct HeldFill;
+
+impl Merge for HeldFill {
+    fn defer_error(&self, _leader: &mut State<'_>) -> gravity_driver::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// `run_waiting`, pipeline 0's error held.
+fn run_deferring(e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, p: usize) -> gravity_driver::Result<()> {
+    let mut call = Call::batch(4);
+    loop {
+        match e.run_pipeline(x, b, call) {
+            Ok(Step::Done) => return Ok(()),
+            Ok(Step::BuildWait { pipeline }) => {
+                e.build_wait(x, b, pipeline, &mut run_deferring)?;
+                call = Call::resume(4);
+            }
+            Ok(s) => panic!("pipeline {p} stopped with {s:?}"),
+            Err(err) if p == 0 => return e.defer_failed(x, b, &HeldFill, p, err),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// A build held failed for one outer row runs again for the next: its error is the earlier row's, and while it is held the
+/// wait leaves the build out. Pipelines: 0 the failing build (slot 0), 1 the build it feeds (slot 1), both waiting for 2, the
+/// term (slot 2), 3 the CTE's plan (slot 3), 4 the owner.
+#[test]
+fn a_build_held_failed_for_an_earlier_outer_row_runs_again_after_a_re_arm() {
+    use gravity_program::lifetime::{Lifetimes, RunLife, RunMember, Runner, SetRearms, NO_PROBE};
+    let _g = serial();
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2])];
+    let end = |slot| End::Breaker(Breaker::sized(BreakerKind::PlainAgg, COUNT_SUM_BYTES).in_slot(slot));
+    let pipe = |slot, reads: &'static [u8]| Pipeline::serial(-1, end(slot), Reason::NoDrivingSite).consuming(reads);
+    let (mut failing, mut fed) = (Pipeline::serial(0, end(0), Reason::Host), pipe(1, &[0]));
+    (failing.lazy_for, fed.lazy_for) = (2, 2);
+    let owner = Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[3]);
+    let pipes = [(failing, Code::hand(k_build)), (fed, Code::hand(k_noop)), (pipe(2, &[1]), Code::hand(k_term)), (pipe(3, &[2]), Code::hand(k_noop)), (owner, Code::hand(k_noop))];
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    let mut program = Program::with_pipelines(Layout { nsites: 1, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 }, &sites, &cols, WritePlan::SELECT, pipes);
+    let m = |pipeline, runner| RunMember { pipeline, runner, life: RunLife::EveryRun, lazy_probe: NO_PROBE };
+    let mut outer = SetRearms::default();
+    outer.ctes.push(9);
+    let mut d = program.v4.as_deref().map(|d| d.thaw()).unwrap_or_default();
+    d.lifetimes = Lifetimes::new(vec![m(0, Runner::Cte(9)), m(1, Runner::Cte(9)), m(2, Runner::Set(1)), m(3, Runner::Cte(9))]).unwrap().with_rearms(vec![outer, SetRearms::default()]);
+    program.set_v4(&d);
+    let program = Arc::new(program);
+    let table = RangeTable::new(24, 10);
+    let mut derive = FakeDerive::ranges(table.clone());
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(8 << 20))).unwrap();
+    assert!(entry.skip_lazy(&mut exec).unwrap() && entry.skip_lazy(&mut exec).unwrap());
+    entry.skip_rerun(&mut exec, 3).unwrap();
+    entry.skip_rearmed(&mut exec, 4, &[4]).unwrap();
+    for (row, fails) in [true, false, true, true, false].into_iter().enumerate() {
+        table.fail_block.store(if fails { 5 } else { u64::MAX }, Relaxed);
+        entry.rearm_pulled(&mut exec, &[0, 1, 3]).unwrap();
+        assert_eq!(exec.held_error(), None, "row {row}: the earlier row's error is dropped");
+        let builds = BUILDS.load(Relaxed);
+        entry.rerun_nested(&mut exec, &mut b, &[2], &mut run_deferring).unwrap();
+        assert_eq!(BUILDS.load(Relaxed) - builds, 1, "row {row}: the build runs for this row");
+        assert_eq!(exec.held_error(), fails.then(|| Error::host("range read failed")), "row {row}: its own error, or none");
+    }
+    entry.end(exec, false);
 }
