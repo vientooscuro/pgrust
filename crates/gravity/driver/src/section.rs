@@ -233,13 +233,19 @@ impl Open<'_> {
     /// memory (`Entry`'s `pool_refused`). D4280: the pin runs with the statement's abort byte lent, so a two-round
     /// chunk's zero fill (the arena's `zero_stepped`, a tick a piece) answers a cancel as `Error::Cancelled`.
     pub fn own_past_grant(&self, merge: &dyn Merge) -> Result<Option<u8>> {
-        self.own_past_grant_at(merge, 1)
+        self.pin_owners(merge, 1, true)
     }
 
     /// D3004: `own_past_grant` with each owner sized for `scale` times its share of the real records: a one-round owner
     /// phase whose owners overflowed claims its partitions again into larger regions (a group-routed layout puts a skewed
     /// group's every pair in one partition, so one owner's claims may pass its even share).
     pub fn own_past_grant_at(&self, merge: &dyn Merge, scale: usize) -> Result<Option<u8>> {
+        self.pin_owners(merge, scale, false)
+    }
+
+    /// `first`: no owner phase ran yet, so a cut that takes the records tight is still to try (`owned_tight`); after one
+    /// overflowed, that same cut is no road.
+    fn pin_owners(&self, merge: &dyn Merge, scale: usize, first: bool) -> Result<Option<u8>> {
         let mut partials: [Partial<'_>; SLOTS] = [EMPTY; SLOTS];
         let n = self.partials(&mut partials[..self.width.min(SLOTS as u16) as usize]);
         let Some(pbits) = self.spill_bits().or_else(|| merge.partition_bits(&partials[..n])) else { return Ok(None) };
@@ -276,7 +282,7 @@ impl Open<'_> {
         let mut base = pin(bytes, chunk)?;
         if base.is_null() && !two_round && scale <= 1 {
             let counted = tight(merge, real);
-            if fits(counted, self.owner_bytes() as usize) {
+            if first && fits(counted, self.owner_bytes() as usize) {
                 return none("the cut holds them", chunk);
             }
             if let Some(tight) = sized(counted).filter(|&b| b < bytes) {
