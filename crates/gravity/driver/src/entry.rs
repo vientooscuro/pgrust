@@ -1259,6 +1259,7 @@ impl Entry {
             Err(e) => Err(e),
             Ok(outer) => {
                 let h = exec.node.is_opened(q).then(|| exec.node.hold(q));
+                let window = exec.node.window();
                 exec.node.pulling.push(last); // alloc: Exec
                 exec.state = ExecState::Running;
                 let program = exec.node.program().clone();
@@ -1290,6 +1291,7 @@ impl Entry {
                             continue;
                         }
                         exec.next_pipeline = m as usize;
+                        let pins = exec.node.pins();
                         if let Err(e) = run(self, exec, binding, m as usize) {
                             crate::note_ahead(exec.node.program(), m as usize, &e);
                             break 'pull Err(e);
@@ -1300,6 +1302,8 @@ impl Entry {
                         if exec.next_pipeline > m as usize + 1 {
                             passed = exec.next_pipeline;
                         }
+                        // one the pull's re-arm leaves out, or a set around the pull, reads on past the pull's own pins
+                        exec.node.keep_run_pins(m as usize, pins);
                         exec.node.mark_pull_ran(last, m);
                         exec.state = ExecState::Running;
                     }
@@ -1349,6 +1353,8 @@ impl Entry {
                     // setop_rec-0043: the pins it keeps past the reader filed as the pull's (a re-arm unpins them)
                     let back = exec.node.reattach_pull(q, h, matches!(r, Ok(Pulled::Stopped)), last);
                     r = r.and_then(|pulled| back.map(|()| pulled));
+                } else {
+                    exec.node.put_window(window);
                 }
                 exec.node.outer_lane(outer);
                 r

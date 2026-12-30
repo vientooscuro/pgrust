@@ -390,3 +390,204 @@ fn a_parked_plans_scratch_is_not_its_readers() {
     }
     entry.end(exec, true);
 }
+
+/// The entry, execution and binding of the call on the stack, for a kernel that runs a set or a pull inside its own call as
+/// the hosts do through the runner's frame.
+static FRAME: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+fn publish(e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>) {
+    for (f, p) in FRAME.iter().zip([e as *mut Entry as usize, x as *mut Exec as usize, b as *mut Binding<'_> as *mut () as usize]) {
+        f.store(p as u64, Relaxed);
+    }
+}
+
+unsafe fn frame<'a>() -> (&'a mut Entry, &'a mut Exec, &'a mut Binding<'static>) {
+    let p = |i: usize| FRAME[i].load(Relaxed) as usize;
+    (&mut *(p(0) as *mut Entry), &mut *(p(1) as *mut Exec), &mut *(p(2) as *mut Binding<'static>))
+}
+
+fn check_live() {
+    for &(p, s) in PINS.lock().unwrap().iter() {
+        // SAFETY: a chunk of the lease, mapped to the statement's end.
+        if unsafe { core::slice::from_raw_parts(p as *const u8, PIN_BYTES) }.iter().any(|&b| b != s) {
+            BAD.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// A lateral group's table: the last run's is dead.
+unsafe extern "C-unwind" fn k_lateral_group(ctx: *mut Ctx) -> i64 {
+    PINS.lock().unwrap().clear();
+    pin_stamped(ctx, stamp(BUILDS.fetch_add(1, Relaxed)));
+    DONE
+}
+
+/// The plan of a CTE over a lateral group: each pull goes on over the group it parked in, then runs the group's set.
+unsafe extern "C-unwind" fn k_lateral(ctx: *mut Ctx) -> i64 {
+    check_live();
+    let (e, x, b) = frame();
+    x.next_set(1);
+    if e.rerun_nested(x, b, &[0], &mut run_whole).is_err() {
+        return gravity_abi::status::ERROR;
+    }
+    (*ctx).resume = resume::word(resume::EMIT, 0);
+    suspend(false)
+}
+
+fn run_over_lateral(e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, _p: usize) -> gravity_driver::Result<()> {
+    assert!(matches!(e.run_pipeline(x, b, Call::batch(4))?, Step::Suspended { .. }));
+    for _ in 0..2 {
+        publish(e, x, b);
+        assert_eq!(e.pull_nested(x, b, &[1], &mut run_whole)?, Pulled::Stopped);
+    }
+    assert_eq!(e.run_pipeline(x, b, Call::resume(4))?, Step::Done);
+    Ok(())
+}
+
+#[test]
+fn a_set_inside_a_parked_plan_keeps_its_last_pins_when_a_run_around_it_pulls_twice() {
+    let _g = fresh();
+    let lives = Lifetimes::new(vec![member(0, Runner::Set(1)), member(2, Runner::Set(0))]).unwrap();
+    let program = Arc::new(chain(&[k_lateral_group, k_lateral, k_member_window, k_reader], lives));
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(64 << 20))).unwrap();
+    entry.skip_rerun(&mut exec, 1).unwrap();
+    entry.skip_pulled(&mut exec, &[2]).unwrap();
+    entry.skip_rerun(&mut exec, 3).unwrap();
+    assert!(matches!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Suspended { .. }));
+    for run in 1..=RUNS {
+        RUN.store(run, Relaxed);
+        exec.next_set(0);
+        entry.rerun_nested(&mut exec, &mut b, &[2], &mut run_over_lateral).unwrap();
+        entry.run_pipeline(&mut exec, &mut b, Call::resume(4)).unwrap();
+        assert_eq!(BAD.load(Relaxed), 0, "run {run}: the group the plan parked in was handed out again");
+    }
+    let ever = EVER.lock().unwrap().len();
+    assert!(ever <= 6, "one run's pins held: {ever} chunks pinned over {RUNS} runs");
+    entry.end(exec, false);
+}
+
+/// The same, a cancel arriving inside the group's run: the statement's end finds every pin where one owner left it.
+#[test]
+fn a_cancel_inside_a_nested_set_of_a_pull_ends_cleanly() {
+    let _g = fresh();
+    let lives = Lifetimes::new(vec![member(0, Runner::Set(1)), member(2, Runner::Set(0))]).unwrap();
+    let program = Arc::new(chain(&[k_lateral_group, k_lateral, k_member_window, k_owner], lives));
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    for round in 0..3 {
+        STOPPED.store(false, Relaxed);
+        PINS.lock().unwrap().clear();
+        let flag = AtomicU8::new(0);
+        let mut sink = LegSink::new();
+        let mut b = binding(&THR, &[0], &mut sink, &flag);
+        let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(64 << 20))).unwrap();
+        entry.skip_rerun(&mut exec, 1).unwrap();
+        entry.skip_pulled(&mut exec, &[2]).unwrap();
+        entry.skip_rerun(&mut exec, 3).unwrap();
+        assert!(matches!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Suspended { .. }));
+        exec.next_set(0);
+        entry.rerun_nested(&mut exec, &mut b, &[2], &mut run_over_lateral).unwrap();
+        flag.store(1, Relaxed);
+        exec.next_set(0);
+        STOPPED.store(false, Relaxed);
+        assert!(entry.rerun_nested(&mut exec, &mut b, &[2], &mut run_over_lateral).is_err(), "round {round}");
+        entry.end(exec, false);
+    }
+}
+
+unsafe extern "C-unwind" fn k_pulled_each(ctx: *mut Ctx) -> i64 {
+    pin_stamped(ctx, stamp(RUN.load(Relaxed)));
+    DONE
+}
+
+fn run_over_partly_rearmed(e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, _p: usize) -> gravity_driver::Result<()> {
+    assert!(matches!(e.run_pipeline(x, b, Call::batch(4))?, Step::Suspended { .. }));
+    for _ in 0..2 {
+        PINS.lock().unwrap().truncate(1);
+        e.rearm_pulled(x, &[1])?;
+        assert_eq!(e.pull_nested(x, b, &[0, 1], &mut run_whole)?, Pulled::Done);
+    }
+    assert_eq!(e.run_pipeline(x, b, Call::resume(4))?, Step::Done);
+    Ok(())
+}
+
+#[test]
+fn a_producer_a_pulls_re_arm_leaves_out_keeps_its_pins() {
+    let _g = fresh();
+    let mut set = SetRearms::default();
+    set.ctes.push(5);
+    let lives = Lifetimes::new(vec![member(1, Runner::Cte(5)), member(2, Runner::Set(0))]).unwrap().with_rearms(vec![set]);
+    let program = Arc::new(chain(&[k_kept, k_pulled_each, k_member_window, k_owner], lives));
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(64 << 20))).unwrap();
+    entry.skip_deferred(&mut exec);
+    entry.skip_rearmed(&mut exec, 3, &[2]).unwrap();
+    entry.skip_rerun(&mut exec, 3).unwrap();
+    assert!(matches!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Suspended { .. }));
+    for run in 1..=RUNS {
+        RUN.store(run, Relaxed);
+        entry.rerun_nested(&mut exec, &mut b, &[2], &mut run_over_partly_rearmed).unwrap();
+        entry.run_pipeline(&mut exec, &mut b, Call::resume(4)).unwrap();
+        assert_eq!(BAD.load(Relaxed), 0, "run {run}: a live pin was handed out again");
+    }
+    assert_eq!(BUILDS.load(Relaxed), 1);
+    entry.end(exec, true);
+}
+
+/// A recursive term's body: scratch drawn, then parked over it.
+unsafe extern "C-unwind" fn k_term(ctx: *mut Ctx) -> i64 {
+    assert!(((*(*ctx).program).arena_grow.expect("the grow host"))(ctx, GROW_BYTES) > 0);
+    let p = (*ctx).arena_cur as usize;
+    let mut e = EVER.lock().unwrap();
+    if !e.contains(&p) {
+        e.push(p);
+    }
+    (*ctx).resume = resume::word(resume::EMIT, 0);
+    suspend(false)
+}
+
+/// The CTE around it: one generation a pull.
+unsafe extern "C-unwind" fn k_generation(ctx: *mut Ctx) -> i64 {
+    let (e, x, b) = frame();
+    e.rearm_pulled(x, &[0]).unwrap();
+    assert_eq!(e.pull_nested(x, b, &[0], &mut run_whole).unwrap(), Pulled::Stopped);
+    (*ctx).resume = resume::word(resume::EMIT, 0);
+    suspend(false)
+}
+
+/// A caller that takes no chunk of its own: what is pinned under it is the runs' alone.
+unsafe extern "C-unwind" fn k_reader(ctx: *mut Ctx) -> i64 {
+    (*ctx).resume = resume::word(resume::EMIT, 0);
+    suspend(false)
+}
+
+#[test]
+fn a_term_parked_over_its_scratch_holds_no_chunk_per_generation() {
+    let _g = fresh();
+    let program = Arc::new(chain(&[k_term, k_generation, k_reader], Lifetimes::new(vec![member(0, Runner::Set(0))]).unwrap()));
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(64 << 20))).unwrap();
+    entry.skip_rerun(&mut exec, 1).unwrap();
+    entry.skip_pulled(&mut exec, &[2]).unwrap();
+    assert!(matches!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Suspended { .. }));
+    for _ in 0..100 {
+        publish(&mut entry, &mut exec, &mut b);
+        assert_eq!(entry.pull_nested(&mut exec, &mut b, &[1], &mut run_whole).unwrap(), Pulled::Stopped);
+    }
+    let ever = EVER.lock().unwrap().len();
+    assert!(ever <= 4, "{ever} chunks over 100 generations");
+    entry.end(exec, false);
+}

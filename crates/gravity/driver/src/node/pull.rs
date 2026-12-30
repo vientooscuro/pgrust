@@ -19,6 +19,9 @@ pub(crate) struct Pull {
     /// setop_rec-0043: the bases of the chunks this set's pulls kept pinned past their reader that no set's run files
     /// (`reattach_pull`), unpinned when a rerun set re-arms the pull (`pull_rearm`).
     pub(super) pins: Vec<usize>,
+    /// Those of its pins from before its last re-arm that lay under the running call's floor (`pull_rearm`): dead, each
+    /// leaves for a new pin of the pull's (`reattach_pull`), as a set's stale ones do.
+    pub(super) stale: Vec<usize>,
     /// The chunks pinned inside its pulls that a set or a pull inside it owns: a set around it leaves them as it leaves `pins`
     /// (`Node::outlives_set`).
     pub(super) held: Vec<usize>,
@@ -318,7 +321,7 @@ impl Node {
         let i = match self.pulls.iter().position(|p| p.last == last) {
             Some(i) => i,
             None => {
-                self.pulls.push(Pull { last, ran: Vec::new(), phase: PullPhase::Fresh, pins: Vec::new(), held: Vec::new(), win: None, resumed_in: None }); // alloc: Exec
+                self.pulls.push(Pull { last, ran: Vec::new(), phase: PullPhase::Fresh, pins: Vec::new(), stale: Vec::new(), held: Vec::new(), win: None, resumed_in: None }); // alloc: Exec
                 self.pulls.len() - 1
             }
         };
@@ -408,9 +411,10 @@ impl Node {
         p.ran.retain(|m| !members.contains(m));
         (p.win, p.resumed_in) = (None, None);
         p.held.clear();
-        let pins = core::mem::take(&mut p.pins);
+        let mut pins = core::mem::take(&mut p.pins);
+        pins.append(&mut p.stale); // alloc: Exec
         let stale = self.unpin(&pins);
-        self.pull_of(last).pins = stale;
+        self.pull_of(last).stale = stale;
     }
 
     /// `reattach` after a pull of set `last` read by pipeline `q`. D2344: when its last member parked (`parked`:
@@ -437,20 +441,27 @@ impl Node {
         if kept > 0 && !filed {
             // D2751: a chunk a rerun set's run inside the pull filed stays the set's (`unheld`)
             let bases: Vec<usize> = self.inner.chunks[from..from + kept].iter().map(|c| c.as_ptr() as usize).collect(); // alloc: Exec
-            let owned = |b: &usize| self.pin_owner(*b);
-            let others: Vec<usize> = bases.iter().copied().filter(|b| matches!(owned(b), Some(PinOwner::Run(_) | PinOwner::Pull(_)))).collect(); // alloc: Exec
             let mut bases = unheld(bases, &self.rerun_pins, &self.kept_pins);
-            bases.retain(|b| owned(b).is_none());
+            bases.retain(|b| self.pin_owner(*b).is_none());
             let end = win.1 as usize;
             grown_in = self.inner.chunks[from..from + kept].iter().any(|c| c.as_ptr() as usize + c.len() == end && bases.contains(&(c.as_ptr() as usize)));
-            let inside = self.rerun_keep.is_some();
-            let p = self.pull_of(last);
-            p.pins.extend(&bases); // alloc: Exec
-            if inside {
-                p.held.extend(others); // alloc: Exec
+            let inside = self.pinned_from(from, kept);
+            let mut stale = core::mem::take(&mut self.pull_of(last).stale);
+            if !stale.is_empty() {
+                stale.retain(|&b| self.pin_owner(b).is_none());
+                let n = &mut self.inner;
+                let at = (n.chunk_next, n.pinned);
+                let (left, at) = trade_stale(&mut n.chunks, |c| c.as_ptr() as usize, &stale, from, kept, at);
+                (n.chunk_next, n.pinned) = at;
+                self.pulls.iter_mut().for_each(|p| p.held.retain(|b| !stale.contains(b) || left.contains(b)));
+                self.pull_of(last).stale = left;
             }
+            self.note_inside(&inside);
+            self.pull_of(last).pins.extend(&bases); // alloc: Exec
             self.check_owned(&bases, PinOwner::Pull(last));
         }
+        // a scratch file mapped for the call (hostimpl/arena/raw.rs `grow_mapped`) is held to the statement's end
+        grown_in |= self.inner.owner_maps.iter().any(|m| m.as_mut_ptr() as usize + m.len() == win.1 as usize);
         let p = self.pull_of(last);
         let own = parked && !filed && win.1 != held_end && (grown_in || p.resumed_in.take() == Some(win.1));
         (p.win, p.resumed_in) = (own.then_some(win), None);
@@ -459,12 +470,25 @@ impl Node {
 
     /// D3236 (B): whether a pulled set keeps the chunk at `base` pinned (`Pull::pins`): its pull re-arm unpins it by its base.
     pub(crate) fn pull_pinned(&self, base: usize) -> bool {
-        self.pulls.iter().any(|p| p.pins.contains(&base))
+        self.pulls.iter().any(|p| p.pins.contains(&base) || p.stale.contains(&base))
     }
 
     /// Chunk bases `bases` taken off every pull's filed pins (`unfile`: one owner per pinned chunk).
     pub(crate) fn unfile_pulls(&mut self, bases: &[usize]) {
-        self.pulls.iter_mut().for_each(|p| p.pins.retain(|b| !bases.contains(b)));
+        for p in self.pulls.iter_mut() {
+            p.pins.retain(|b| !bases.contains(b));
+            p.stale.retain(|b| !bases.contains(b));
+        }
+    }
+
+    /// The bound call's arena window and scratch, for a pull with no call to hold (`shut_window` moves them).
+    pub(crate) fn window(&self) -> [(*mut u8, *mut u8); 2] {
+        [raw::arena_window(self.inner.ctx), (self.inner.scratch, self.inner.scratch_end)]
+    }
+
+    pub(crate) fn put_window(&mut self, [arena, scratch]: [(*mut u8, *mut u8); 2]) {
+        raw::set_arena_window(self.inner.ctx, arena.0, arena.1);
+        (self.inner.scratch, self.inner.scratch_end) = scratch;
     }
 
     pub(crate) fn pull_over(&mut self, last: u16, ok: bool) {

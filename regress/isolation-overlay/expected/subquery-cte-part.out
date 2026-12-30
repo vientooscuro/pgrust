@@ -1,6 +1,6 @@
 Parsed test spec with 1 sessions
 
-starting permutation: grouped small arrays readers recursive stop
+starting permutation: grouped small arrays readers recursive stop lateral term
 step grouped: WITH c AS MATERIALIZED (SELECT 'k' || i AS a, count(*) AS b FROM generate_series(1, 20000) i GROUP BY 1) SELECT o.v, (SELECT sum(n) FROM (SELECT l.a, count(*) AS n FROM (SELECT * FROM c LIMIT o.v * 3000) l GROUP BY 1) g) FROM generate_series(1, 6) o(v);
 v|  sum
 -+-----
@@ -65,4 +65,21 @@ v|sum
 6|465
 7|465
 (7 rows)
+
+step lateral: WITH c AS MATERIALIZED (SELECT x.i, g.k FROM generate_series(1, 3000) x(i) CROSS JOIN LATERAL (SELECT 'k' || (j + x.i) k, count(*) FROM generate_series(1, 50) j GROUP BY 1) g) SELECT o.v, (SELECT count(*) || '/' || count(*) FILTER (WHERE k !~ '^k[0-9]+$') FROM (SELECT * FROM c LIMIT o.v * 4500) l), (SELECT count(*) FROM (SELECT k FROM c OFFSET o.v * 1000 LIMIT 7000) l WHERE k IS NOT NULL) FROM generate_series(1, 6) o(v);
+v|?column?|count
+-+--------+-----
+1|4500/0  | 7000
+2|9000/0  | 7000
+3|13500/0 | 7000
+4|18000/0 | 7000
+5|22500/0 | 7000
+6|27000/0 | 7000
+(6 rows)
+
+step term: WITH RECURSIVE r(n, t) AS (SELECT 1, 'k1' UNION ALL (WITH w AS MATERIALIZED (SELECT r.n, s.t FROM r JOIN (SELECT 'k' || j AS t, count(*) FROM generate_series(1, 3000) j GROUP BY 1) s ON s.t = 'k' || r.n) SELECT w.n + 1, w.t FROM w WHERE w.n < 40)) SELECT count(*), sum(n), min(t), max(t), count(*) FILTER (WHERE t !~ '^k[0-9]+$') FROM r;
+count|sum|min|max|count
+-----+---+---+---+-----
+   40|820|k1 |k9 |    0
+(1 row)
 

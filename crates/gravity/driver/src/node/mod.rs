@@ -1045,7 +1045,7 @@ impl Node {
         let statement = self.inner.stmt_pins.contains(&base).then_some(PinOwner::Statement);
         let kept = self.kept_pins.iter().filter(|&&(_, k)| k == base).map(|&(p, _)| PinOwner::Kept(p));
         let runs = self.rerun_pins.iter().filter(|(_, l)| l.contains(&base)).map(|&(r, _)| PinOwner::Run(r));
-        let pulls = self.pulls.iter().filter(|p| p.pins.contains(&base)).map(|p| PinOwner::Pull(p.last));
+        let pulls = self.pulls.iter().filter(|p| p.pins.contains(&base) || p.stale.contains(&base)).map(|p| PinOwner::Pull(p.last));
         let mut owners = statement.into_iter().chain(kept).chain(runs).chain(pulls);
         let first = owners.next();
         if cfg!(debug_assertions) || region_debug() & crate::mem::region::PINS != 0 {
@@ -1097,6 +1097,7 @@ impl Node {
     /// with one of this run's and leaves the pinned prefix (`trade_stale`), so a set re-run inside a resumed pull holds one
     /// run's pins, never one per pull.
     pub(crate) fn file_pins(&mut self, set: Runner, from: usize, kept: usize) {
+        let inside = self.pinned_from(from, kept);
         let mut bases = self.unfile(set, from, kept);
         if let Some(i) = self.rerun_pins.iter().position(|(s, _)| *s == set) {
             let mut stale = self.rerun_pins.swap_remove(i).1;
@@ -1108,9 +1109,32 @@ impl Node {
             self.pulls.iter_mut().for_each(|p| p.held.retain(|b| !stale.contains(b) || left.contains(b)));
             bases.extend(left); // alloc: Exec
         }
+        self.note_inside(&inside);
         let first = self.rerun_pins.len();
         self.rerun_pins.push((set, bases)); // alloc: Exec
         self.check_owned(&self.rerun_pins[first].1, PinOwner::Run(set));
+    }
+
+    /// The bases of chunks `[from, from + n)`, when a pulled plan runs around the call that pinned them.
+    pub(crate) fn pinned_from(&self, from: usize, n: usize) -> Vec<usize> {
+        match self.pulling.is_empty() {
+            true => Vec::new(), // alloc: Exec
+            false => self.inner.chunks[from..from + n].iter().map(|c| c.as_ptr() as usize).collect(), // alloc: Exec
+        }
+    }
+
+    /// The chunks `bases`, pinned and filed inside the plans being pulled now, are held inside each (`Pull::held`). Noted as
+    /// they are filed: a trade (`trade_stale`) then puts one below the chunks the pull's own reattach looks at.
+    pub(crate) fn note_inside(&mut self, bases: &[usize]) {
+        for i in 0..self.pulling.len() {
+            let last = self.pulling[i];
+            let p = self.pull_of(last);
+            for &b in bases {
+                if !p.held.contains(&b) {
+                    p.held.push(b); // alloc: Exec
+                }
+            }
+        }
     }
 
     /// The bases of chunks `[from, from + n)` that set `set`'s next run may unpin (`outlives_set`), taken off every other
