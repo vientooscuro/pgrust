@@ -163,7 +163,7 @@ fn own_calm(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, cmd: Cmd, relid: 
 
 /// A write's source calls a function whose answer the rows a write puts in move (`types_core::quiet::INSERT_MOVES`: the
 /// transaction's id once assigned): filled ahead of the write it would answer as before it.
-pub(crate) fn reads_moves(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef) -> bool {
+pub(crate) fn reads_moves(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef, node: i32) -> bool {
     if !gx.pipelines().iter().any(|p| p.ops.iter().any(|op| matches!(op, Op::Write(w) if w.cmd != Cmd::Select))) {
         return false;
     }
@@ -178,7 +178,7 @@ pub(crate) fn reads_moves(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef) -> 
     let mut moves = false;
     gravity_decompose::rerun::each_plan_node(s, &mut |n| {
         if let Some(m) = n.as_modify_table() {
-            moves = moves || gravity_decompose::rerun::source_moves(s, gx.facts, arena, m);
+            moves = moves || gravity_decompose::rerun::source_moves(s, gx.facts, arena, m, &|| crate::admit::refusal::check_interrupts(node));
         }
     });
     crate::memo::write(key, |m| m.source_moves = Some((facts, moves)));

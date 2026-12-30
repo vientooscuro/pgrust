@@ -1,17 +1,19 @@
-# A union's arms fill ahead of the write they feed; one that reads an InitPlan asking whether the transaction has its id would
-# answer as before the first row's write, where PostgreSQL runs the InitPlan at that arm (after it). The InitPlan hangs on the
-# written node, its reader in the arm: answered as PostgreSQL does or refused (0A000). One that ON CONFLICT's SET, a MERGE
-# action or RETURNING reads runs behind the row's write either way, one read above the union before it: served. Refused too is
-# one that calls a VOLATILE function, or a user function not declared IMMUTABLE, whatever it reads.
+# A union's arms fill ahead of the write they feed. An InitPlan an arm reads PostgreSQL runs when that arm first asks for it:
+# after the rows of the arms before it are written. One that may see them (whether the transaction has its id, a VOLATILE
+# function, a user function not declared IMMUTABLE) is answered as PostgreSQL does or refused (0A000), wherever it hangs and
+# whichever way the arms are filled. Served: one ON CONFLICT's SET, a MERGE action or RETURNING reads (behind the row's write
+# either way), one read above the union, and one every arm up to its reader asks for each row it hands on, as a tenant's
+# filter over the union does: the first row written has asked it.
 setup
 {
   CREATE TABLE xa(k int PRIMARY KEY); CREATE TABLE xb(k int PRIMARY KEY); CREATE TABLE xo(k int, b boolean); CREATE TABLE xu(k int PRIMARY KEY, b boolean); CREATE TABLE xc(k int);
   CREATE TABLE xt(k int, v bigint); CREATE FUNCTION xn() RETURNS bigint LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT count(*) FROM xt); END'; CREATE FUNCTION xs() RETURNS bigint LANGUAGE plpgsql STABLE AS 'BEGIN RETURN (SELECT count(*) FROM xt); END';
   CREATE FUNCTION xi() RETURNS boolean LANGUAGE plpgsql STABLE AS 'BEGIN RETURN pg_current_xact_id_if_assigned() IS NULL; END'; CREATE FUNCTION xk(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 + 1; END';
   CREATE TABLE xv(k int PRIMARY KEY, v bigint); CREATE FUNCTION xn2() RETURNS bigint LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT count(*) FROM xv); END';
+  CREATE FUNCTION ten() RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN 1; END'; CREATE TABLE xe(k int);
   INSERT INTO xa VALUES (1); INSERT INTO xb VALUES (2); INSERT INTO xu VALUES (1, NULL), (2, NULL);
 }
-teardown { DROP TABLE xa, xb, xo, xu, xc, xt, xv; DROP FUNCTION xn(), xn2(), xs(), xi(), xk(int); }
+teardown { DROP TABLE xa, xb, xo, xu, xc, xt, xv, xe; DROP FUNCTION ten(), xn(), xn2(), xs(), xi(), xk(int); }
 session s1
 step plain { INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb; }
 step exists { INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, EXISTS (SELECT 1 FROM xb WHERE pg_current_xact_id_if_assigned() IS NULL) FROM xb; }
@@ -54,6 +56,24 @@ step onappend { INSERT INTO xt SELECT k, 0 FROM (SELECT k FROM (SELECT k FROM xa
 step threearms { INSERT INTO xt SELECT k, 0 FROM (SELECT k FROM xa UNION ALL SELECT k FROM xb UNION ALL SELECT k + 10 FROM xb) s WHERE k = 1 OR (SELECT xn()) = 1 LIMIT 5; }
 step chainabove { INSERT INTO xt SELECT k, 0 FROM (SELECT k FROM xa UNION ALL SELECT k FROM xb) s WHERE k = 1 OR (SELECT count(*) FROM xa WHERE (SELECT xn()) = 1) = 1 LIMIT 5; }
 step conflictabove { INSERT INTO xv SELECT k, 0 FROM (SELECT k FROM xa UNION ALL SELECT k FROM xb) s WHERE k = 1 OR (SELECT xn2()) = 1 LIMIT 5 ON CONFLICT (k) DO UPDATE SET v = (SELECT xn2()); }
+# hidden in a CTE, behind a lateral join; asked by every arm or not; calls that see nothing of the write
+step hidden { WITH q AS MATERIALIZED (SELECT (SELECT xn()) v) INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT 2, v FROM q; }
+step hiddenown { INSERT INTO xt WITH q AS MATERIALIZED (SELECT (SELECT xn()) v) SELECT k, 0 FROM xa UNION ALL SELECT 2, v FROM q; }
+step lateral { INSERT INTO xt SELECT s.k, 0 FROM xa, LATERAL (SELECT max(k) k FROM xa a WHERE a.k >= xa.k UNION ALL SELECT max(k) FROM xb b WHERE b.k >= xa.k) s WHERE s.k = 1 OR (SELECT xn()) = 1; }
+step tenant { INSERT INTO xt SELECT v.k, 0 FROM (SELECT k FROM xa UNION ALL SELECT k FROM xb) v WHERE v.k >= (SELECT ten()); }
+step tenantempty { INSERT INTO xt SELECT v.k, 0 FROM (SELECT k FROM xe UNION ALL SELECT k FROM xa UNION ALL SELECT k FROM xb) v WHERE v.k >= (SELECT ten()); }
+step tenantvolatile { INSERT INTO xt SELECT v.k, (SELECT xn()) FROM (SELECT k FROM xa UNION ALL SELECT k FROM xb) v WHERE v.k > (SELECT xn()); }
+step tenantjoin { INSERT INTO xt SELECT v.k, 0 FROM (SELECT xa.k FROM xa JOIN xb ON xb.k > xa.k UNION ALL SELECT k FROM xb) v WHERE v.k >= (SELECT ten()); }
+step tenantcte { WITH q AS MATERIALIZED (SELECT k FROM xa WHERE k >= (SELECT ten())) INSERT INTO xt SELECT k, 0 FROM q UNION ALL SELECT k + 10, 0 FROM q; }
+step tenantdelete { WITH d AS (DELETE FROM xb RETURNING k) INSERT INTO xt SELECT v.k, 0 FROM (SELECT k FROM xa UNION ALL SELECT k FROM d) v WHERE v.k >= (SELECT ten()); }
+step secondarm { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 0 FROM xb WHERE k >= (SELECT ten()); }
+step firstarm { INSERT INTO xt SELECT k, 0 FROM xa WHERE k > (SELECT xn()) UNION ALL SELECT k, 0 FROM xb; }
+step casearm { INSERT INTO xt SELECT v.k, 0 FROM (SELECT k FROM xa UNION ALL SELECT k FROM xb) v WHERE CASE WHEN v.k = 1 THEN true ELSE (SELECT xn()) = 1 END; }
+step coalesced { INSERT INTO xt SELECT v.k, coalesce(v.n, (SELECT xn())) FROM (SELECT k, 0 AS n FROM xa UNION ALL SELECT k, NULL FROM xb) v; }
+step emptyagg { INSERT INTO xt SELECT v.k, 0 FROM (SELECT count(*)::int AS k FROM xe WHERE k >= (SELECT xn()) UNION ALL SELECT k FROM xb WHERE k > (SELECT xn())) v; }
+step immutnow { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xk(1) + (now() IS NULL)::int) FROM xb; }
+step uuid { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT length(gen_random_uuid()::text)) FROM xb; }
+step clock { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT (clock_timestamp() IS NULL)::int) FROM xb; }
 step vrows { SELECT * FROM xv ORDER BY k; }
 step trows { SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k; }
 step rows { SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k; }
@@ -95,3 +115,20 @@ permutation onappend trows
 permutation threearms trows
 permutation chainabove trows
 permutation conflictabove vrows
+permutation hidden trows
+permutation hiddenown trows
+permutation lateral trows
+permutation tenant trows
+permutation tenantempty trows
+permutation tenantvolatile trows
+permutation tenantjoin trows
+permutation tenantcte trows
+permutation tenantdelete trows
+permutation secondarm trows
+permutation firstarm trows
+permutation casearm trows
+permutation coalesced trows
+permutation emptyagg trows
+permutation immutnow trows
+permutation uuid trows
+permutation clock trows

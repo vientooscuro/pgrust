@@ -32,6 +32,9 @@ const DOMAIN_DEPTH: usize = 8;
 const DOMAIN_IN: u32 = 2597;
 const ENUM_IN: u32 = 3504;
 
+/// clock_timestamp, timeofday: VOLATILE, and no write moves them.
+const CLOCKS: [u32; 2] = [2649, 274];
+
 struct Walk<'a, 'p> {
     /// None: a reader with no statement (lowering's): every SubPlan and scanned relation is then unknown.
     stmt: Option<&'p PlannedStmt<'p>>,
@@ -58,11 +61,20 @@ struct Walk<'a, 'p> {
     identity: bool,
     /// `source_moves`: a ModifyTable below (a CTE's) is its child and its own expressions, its write apart.
     through: bool,
-    /// `source_moves`: the walk is in an arm of a union; the InitPlans that hang above it.
+    /// `source_moves`: the walk is in an arm of a union (`union`: its arms and which; none inside an InitPlan of one).
     arm: bool,
-    above: ArenaVec<&'p NodeList<'p>>,
+    union: Option<(&'p NodeList<'p>, usize)>,
+    /// `source_moves`: every InitPlan of the statement, by the parameter it sets.
+    inits: ArenaVec<(i32, Node<'p>)>,
     /// `source_moves`: whether InitPlan `.0` shows the write (`arm_init`).
     verdicts: ArenaVec<(i32, bool)>,
+    /// `source_moves`: a call met since `arm_init` began may see the write.
+    shows: bool,
+    /// `source_moves`: how many of the union's first arms ask InitPlan parameter `.0` for each row, and whether all so far.
+    asked: ArenaVec<(i32, usize, bool)>,
+    /// `hands_on`: its answer for CTE `.0` and parameter `.1`: a chain of CTEs each read twice is walked once.
+    ctes_asked: ArenaVec<(i32, i32, bool)>,
+    poll: Option<&'a dyn Fn()>,
     /// `of_all_plans_typed`: whether an expression of a user type was met; none: not looked for.
     user_type: Option<bool>,
 }
@@ -94,15 +106,99 @@ pub fn of_source<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaR
 
 /// Whether the source of write `m`, a union's arms filled ahead of its rows, answers another way than behind them: it calls
 /// a function whose answer the rows of a write move (`Found::insert_moves`; a data-modifying CTE's plan is read for its
-/// calls), or an arm reads an InitPlan that is VOLATILE or calls user code not declared IMMUTABLE, which PostgreSQL runs at
-/// that arm's first row. An InitPlan read above the union runs before the first write either way.
-pub fn source_moves<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, m: &'p types_nodes::plannodes::ModifyTable<'p>) -> bool {
+/// calls), or an arm reads an InitPlan that may see the write (`Walk::arm_init`), which PostgreSQL runs at that arm. One
+/// read above the union runs before the first write either way, and so does one every arm up to its reader asks for each
+/// row it hands on (`hands_on`): the first row written, whichever arm's, has asked it.
+/// `poll`: called at each plan node walked (a pending interrupt).
+pub fn source_moves<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, m: &'p types_nodes::plannodes::ModifyTable<'p>, poll: &dyn Fn()) -> bool {
     let Some(root) = m.plan.lefttree else { return false };
     let mut w = Walk::new(Some(stmt), facts, arena);
-    (w.identity, w.through) = (true, true);
-    w.above.push(&m.plan.initPlan); // alloc: Cold
+    (w.identity, w.through, w.poll) = (true, true, Some(poll));
+    // by parameter, wherever each hangs
+    each_plan_node(stmt, &mut |n| {
+        for i in n.as_plan().into_iter().flat_map(|p| p.initPlan.iter()) {
+            i.as_sub_plan().into_iter().flat_map(|s| s.setParam.iter()).for_each(|id| w.inits.push((id, i))); // alloc: Cold
+        }
+    });
     w.plan(root);
     w.found.insert_moves
+}
+
+/// Every row plan `n` hands on asked for parameter `id` before: a condition it passed or an expression made for it did
+/// (`asks`), or a child's row it needs.
+fn hands_on<'p>(stmt: &'p PlannedStmt<'p>, n: Node<'p>, id: i32, ctes: &mut ArenaVec<(i32, i32, bool)>, poll: Option<&dyn Fn()>) -> bool {
+    use types_nodes::jointype::JoinType::{JOIN_ANTI, JOIN_INNER, JOIN_LEFT, JOIN_SEMI};
+    crate::walk::stack_check();
+    if let Some(poll) = poll {
+        poll();
+    }
+    let Some(p) = n.as_plan() else { return false };
+    let holds = |l: &NodeList<'_>| l.iter().any(|e| asks(e, id, true));
+    let mut child = |c: Option<Node<'p>>| c.is_some_and(|c| hands_on(stmt, c, id, ctes, poll));
+    if holds(&p.qual) || p.targetlist.iter().any(|e| asks(e, id, false)) {
+        return true;
+    }
+    let join = n.as_hash_join().map(|j| (&j.join, Some(&j.hashclauses))).or_else(|| n.as_merge_join().map(|j| (&j.join, Some(&j.mergeclauses)))).or_else(|| n.as_nest_loop().map(|j| (&j.join, None)));
+    if let Some((j, keys)) = join {
+        return match j.jointype {
+            JOIN_INNER | JOIN_SEMI => holds(&j.joinqual) || keys.is_some_and(holds) || child(p.lefttree) || child(p.righttree),
+            JOIN_LEFT | JOIN_ANTI => child(p.lefttree),
+            _ => false,
+        };
+    }
+    match n.node_tag() {
+        NodeTag::T_IndexScan => n.as_index_scan().is_some_and(|s| holds(&s.indexqual)),
+        NodeTag::T_IndexOnlyScan => n.as_index_only_scan().is_some_and(|s| holds(&s.indexqual)),
+        NodeTag::T_BitmapIndexScan => n.as_bitmap_index_scan().is_some_and(|s| holds(&s.indexqual)),
+        NodeTag::T_Result => n.as_result().and_then(|r| r.resconstantqual).is_some_and(|q| asks(q, id, true)) || child(p.lefttree),
+        NodeTag::T_Agg => n.as_agg().is_some_and(|a| a.numCols > 0 && a.groupingSets.is_nil() && a.chain.is_nil()) && child(p.lefttree),
+        NodeTag::T_SubqueryScan => child(n.as_subquery_scan().and_then(|s| s.subplan)),
+        NodeTag::T_CteScan => {
+            let Some(cte) = n.as_cte_scan().map(|s| s.ctePlanId) else { return false };
+            if let Some(c) = ctes.iter().find(|c| (c.0, c.1) == (cte, id)) {
+                return c.2;
+            }
+            let at = ctes.len();
+            ctes.push((cte, id, false)); // alloc: Cold
+            let asks = subplan_root(stmt, cte).filter(|r| r.as_modify_table().is_none()).is_some_and(|r| hands_on(stmt, r, id, ctes, poll));
+            ctes[at].2 = asks;
+            asks
+        }
+        NodeTag::T_Append => n.as_append().is_some_and(|a| !a.appendplans.is_nil() && a.appendplans.iter().all(|k| child(Some(k)))),
+        NodeTag::T_MergeAppend => n.as_merge_append().is_some_and(|a| !a.mergeplans.is_nil() && a.mergeplans.iter().all(|k| child(Some(k)))),
+        NodeTag::T_BitmapHeapScan | NodeTag::T_Sort | NodeTag::T_IncrementalSort | NodeTag::T_Limit | NodeTag::T_Material | NodeTag::T_Unique | NodeTag::T_Group | NodeTag::T_Hash | NodeTag::T_WindowAgg => child(p.lefttree),
+        _ => false,
+    }
+}
+
+/// Expression `e`, evaluated (`holds`: to true), asked for parameter `id`: not one only behind another arm of OR, CASE or
+/// COALESCE. A call evaluates each of its arguments first, strict or not (ExecInitFunc).
+fn asks(e: Node<'_>, id: i32, holds: bool) -> bool {
+    use types_nodes::primnodes::{BoolExprType, ParamKind};
+    crate::walk::stack_check();
+    if let Some(l) = e.as_list() {
+        return holds && l.iter().any(|x| asks(x, id, true));
+    }
+    match e.node_tag() {
+        NodeTag::T_Param => e.as_param().is_some_and(|q| q.paramkind == ParamKind::PARAM_EXEC && q.paramid == id),
+        NodeTag::T_BoolExpr => e.as_bool_expr().is_some_and(|b| match b.boolop {
+            BoolExprType::AND_EXPR if holds => b.args.iter().any(|x| asks(x, id, true)),
+            BoolExprType::NOT_EXPR => b.args.iter().any(|x| asks(x, id, false)),
+            _ => b.args.iter().next().is_some_and(|x| asks(x, id, false)),
+        }),
+        NodeTag::T_CaseExpr => e.as_case_expr().is_some_and(|c| match c.arg {
+            Some(a) => asks(a, id, false),
+            None => c.args.iter().next().and_then(|w| w.as_case_when()).and_then(|w| w.expr).is_some_and(|w| asks(w, id, false)),
+        }),
+        NodeTag::T_CoalesceExpr => e.as_coalesce_expr().is_some_and(|c| c.args.iter().next().is_some_and(|x| asks(x, id, false))),
+        NodeTag::T_TargetEntry => e.as_target_entry().is_some_and(|t| asks(t.expr, id, holds)),
+        NodeTag::T_FuncExpr | NodeTag::T_OpExpr | NodeTag::T_DistinctExpr | NodeTag::T_NullIfExpr | NodeTag::T_ScalarArrayOpExpr | NodeTag::T_RelabelType | NodeTag::T_CoerceViaIO
+        | NodeTag::T_NullTest | NodeTag::T_BooleanTest | NodeTag::T_ArrayExpr | NodeTag::T_RowExpr | NodeTag::T_MinMaxExpr => {
+            let mut hit = false;
+            crate::expr::kids(e, &mut |x| hit |= asks(x, id, false)) && hit
+        }
+        _ => false,
+    }
 }
 
 /// The facts of the whole statement in one walk: its tree, then each subplan the tree did not reach. A SubPlan's or a
@@ -482,13 +578,13 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: false, arm: false, above: ArenaVec::new_in(arena), verdicts: ArenaVec::new_in(arena), user_type: None } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: false, arm: false, union: None, shows: false, asked: ArenaVec::new_in(arena), ctes_asked: ArenaVec::new_in(arena), poll: None, inits: ArenaVec::new_in(arena), verdicts: ArenaVec::new_in(arena), user_type: None } // alloc: Cold
     }
 
-    /// `source_moves`: InitPlan `i` an arm reads. Its verdict is its own, whoever walked its plan before (`seen`), and every
-    /// reader's; one met again inside its own plan counts as moving.
+    /// `source_moves`: InitPlan `i` an arm reads: whether a call of its plan may see the write (`shows`), or it is one the walk
+    /// cannot name. Its verdict is its own, whoever walked its plan before (`seen`), and every reader's; one met again inside
+    /// its own plan counts as moving.
     fn arm_init(&mut self, i: Node<'p>) {
-        use crate::effects::Volatility::{Immutable, Volatile};
         let Some(id) = i.as_sub_plan().map(|p| p.plan_id) else { return self.unknown() };
         if let Some(v) = self.verdicts.iter().find(|v| v.0 == id) {
             self.found.insert_moves |= v.1;
@@ -498,12 +594,31 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.verdicts.push((id, true)); // alloc: Cold
         let found = core::mem::replace(&mut self.found, Found::CLEAN);
         let seen = core::mem::replace(&mut self.seen, ArenaVec::new_in(self.arena));
+        let (shows, union) = (core::mem::replace(&mut self.shows, false), self.union.take());
         self.expr(i);
-        self.seen = seen;
-        let f = core::mem::replace(&mut self.found, found);
-        let moves = f.insert_moves || f.volatility == Volatile || f.user_call && f.volatility != Immutable;
+        let moves = self.shows || self.found.insert_moves;
+        (self.found, self.seen, self.shows, self.union) = (found, seen, shows, union);
         self.verdicts[at].1 = moves;
         self.found.insert_moves |= moves;
+    }
+
+    /// `source_moves`: PostgreSQL has run the InitPlan of parameter `id`, read in the arm walked, before the first row is
+    /// written: this arm and each before it asks it for every row it hands on.
+    fn before_writes(&mut self, id: i32) -> bool {
+        let (Some((arms, at)), Some(stmt)) = (self.union, self.stmt) else { return false };
+        let k = match self.asked.iter().position(|a| a.0 == id) {
+            Some(k) => k,
+            None => {
+                self.asked.push((id, 0, true)); // alloc: Cold
+                self.asked.len() - 1
+            }
+        };
+        let (_, mut n, mut all) = self.asked[k];
+        while all && n <= at {
+            (all, n) = (hands_on(stmt, arms.nth(n), id, &mut self.ctes_asked, self.poll), n + 1);
+        }
+        self.asked[k] = (id, n, all);
+        all
     }
 
     /// `source_moves`: a ModifyTable's own expressions (its child, qual and InitPlans are `plan`'s).
@@ -549,6 +664,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     fn unknown(&mut self) {
+        self.shows = true;
         self.found.add(Found::UNKNOWN);
     }
 
@@ -592,6 +708,15 @@ impl<'a, 'p> Walk<'a, 'p> {
                 (row, quiet, acts)
             }
         };
+        if self.through {
+            use crate::effects::Volatility::{Immutable, Volatile};
+            // a user function not IMMUTABLE may read the written rows, a VOLATILE builtin act; a draw or the clock does not
+            let user = crate::effects::runs_user_code(self.facts, oid);
+            self.shows |= row.is_none_or(|p| match oid >= FIRST_NORMAL_OID {
+                true => p.volatility != Immutable,
+                false => user || p.volatility == Volatile && !types_core::quiet::call_local_draw(oid) && !CLOCKS.contains(&oid),
+            });
+        }
         match row {
             Some(p) => {
                 self.found.volatility = self.found.volatility.max(p.volatility);
@@ -625,6 +750,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     fn domain(&mut self, typid: u32) {
         let (facts, arena) = (self.facts, self.arena);
         if self.domains.contains(&typid) || self.domains.len() >= DOMAIN_DEPTH {
+            self.shows = true;
             return self.found.add(Found::DOMAIN_CHECK);
         }
         let mut inside: ArenaVec<u32> = ArenaVec::new_in(arena); // alloc: Cold
@@ -639,6 +765,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 found.add(w.found);
             }
         });
+        self.shows |= !read || found.user_call || found.insert_moves || found.volatility == crate::effects::Volatility::Volatile;
         self.found.add(if read { found } else { Found::DOMAIN_CHECK });
     }
 
@@ -659,7 +786,10 @@ impl<'a, 'p> Walk<'a, 'p> {
                 self.domain(ty);
             }
             Some((ENUM_IN, _)) => self.func(ENUM_IN),
-            _ => self.found.add(Found::DOMAIN_CHECK),
+            _ => {
+                self.shows = true;
+                self.found.add(Found::DOMAIN_CHECK)
+            }
         }
     }
 
@@ -754,9 +884,11 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// its children.
     fn node(&mut self, n: Node<'p>) -> Children<'p> {
         if let Some(q) = n.as_param().filter(|q| self.arm && q.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXEC) {
-            for at in 0..self.above.len() {
-                for i in self.above[at].iter().filter(|i| i.as_sub_plan().is_some_and(|i| i.setParam.iter().any(|x| x == q.paramid))) {
-                    self.arm_init(i);
+            if !self.before_writes(q.paramid) {
+                for at in 0..self.inits.len() {
+                    if self.inits[at].0 == q.paramid {
+                        self.arm_init(self.inits[at].1);
+                    }
                 }
             }
         }
@@ -945,6 +1077,9 @@ impl<'a, 'p> Walk<'a, 'p> {
         if self.through && self.found.insert_moves {
             return;
         }
+        if let Some(poll) = self.poll {
+            poll();
+        }
         let Some(p) = n.as_plan() else { return self.unknown() };
         if self.at_top() && n.node_tag() == NodeTag::T_Sort {
             return;
@@ -964,13 +1099,9 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         self.list(&p.targetlist);
         self.list(&p.qual);
-        if self.through && self.arm {
-            p.initPlan.iter().for_each(|i| self.arm_init(i));
-        } else {
+        // (`source_moves`: walked where a parameter reads it)
+        if !self.through {
             self.list(&p.initPlan);
-        }
-        if self.through && !self.arm && !p.initPlan.is_nil() {
-            self.above.push(&p.initPlan); // alloc: Cold
         }
         match n.node_tag() {
             NodeTag::T_SeqScan | NodeTag::T_Material | NodeTag::T_ProjectSet | NodeTag::T_BitmapAnd | NodeTag::T_BitmapOr | NodeTag::T_SubqueryScan => {}
@@ -1166,14 +1297,24 @@ impl<'a, 'p> Walk<'a, 'p> {
         let mut kids = 0;
         plan_kids(n, &mut |_| kids += 1);
         let top = self.top(self.at_top() && kids == 1);
-        let arm = self.arm;
-        self.arm |= self.through && matches!(n.node_tag(), NodeTag::T_Append | NodeTag::T_MergeAppend);
+        let arms = n.as_append().map(|a| &a.appendplans).or_else(|| n.as_merge_append().map(|a| &a.mergeplans));
+        if let Some(arms) = arms.filter(|_| self.through && !self.arm) {
+            // each arm by itself: what another walked before runs, for this one, when this one reads it
+            for (at, k) in arms.iter().enumerate() {
+                (self.arm, self.union) = (true, Some((arms, at)));
+                let seen = core::mem::replace(&mut self.seen, ArenaVec::new_in(self.arena));
+                self.plan(k);
+                (self.arm, self.union, self.seen) = (false, None, seen);
+            }
+            self.asked.clear();
+            self.top(top);
+            return;
+        }
         plan_kids(n, &mut |k| {
             if !cut.is_some_and(|c| c(n, k)) {
                 self.plan(k)
             }
         });
-        self.arm = arm;
         self.top(top);
     }
 }

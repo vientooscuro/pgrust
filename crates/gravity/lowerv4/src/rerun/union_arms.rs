@@ -509,6 +509,10 @@ pub(crate) fn stops(px: &mut Px<'_, '_>, ps: &[usize], q: usize, j: usize) -> bo
 fn admit(gx: &Gx<'_, '_>, arena: ArenaRef, k: usize, slot: Option<u8>, node: i32, stops: Stops<'_>) -> (usize, Vec<usize>, bool) {
     let ps = gx.pipelines();
     let Some(slot) = slot else { shape(node, KEPT_UNION) };
+    // whatever rule below fills them, arms run ahead of the write their rows go to
+    if crate::effects::visible::union::reads_moves(gx, arena, node) {
+        shape(node, MOVED_UNION);
+    }
     if let Some((emit, _, feeds)) = refill_of(gx, k) {
         return (emit, feeds, false); // S2r: the nest's set refills it at every re-open
     }
@@ -554,10 +558,6 @@ fn admit(gx: &Gx<'_, '_>, arena: ArenaRef, k: usize, slot: Option<u8>, node: i32
     }
     if feeds.is_empty() {
         shape(node, KEPT_UNION);
-    }
-    // whatever rule fills them, arms run ahead of the write their rows go to
-    if crate::effects::visible::union::reads_moves(gx, arena) {
-        shape(node, MOVED_UNION);
     }
     // a union a rerun set re-runs (`holders`): S2q refills it at every run (`refills_whole`, `end`), else PG re-runs arms we
     // would not
