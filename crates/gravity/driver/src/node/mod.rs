@@ -906,18 +906,22 @@ impl Node {
 
     /// M8 (RT-2e): kept slot `slot` produced again by a rerun: its region, life and grant kept (no draw), its header prefix
     /// zeroed (a share re-armed), its spill stream's life restarted (the old life's files dropped); the member's open adopts
-    /// it. A slot not kept or not live (a member not yet run: its first open draws as any) is left alone. Which slots: those
+    /// it. A slot not kept is left alone, and one not live (a member not yet run: its first open draws as any) but for that. Which slots: those
     /// of the members the program's lifetimes declare for the run (`Entry::rerun_nested`), and a re-armed pulled set's
     /// (`Entry::rearm_pulled`); this only says how.
     pub(crate) fn reset_in_place(&mut self, slot: u8) {
-        if !self.slot_life.is_kept(slot) || !self.slot_live(slot) {
+        if !self.slot_life.is_kept(slot) {
             return;
         }
-        // its members open again (their sites' per-open words, their partials; `open_slot` adopts the region)
+        // its members open again (their sites' per-open words, their partials; `open_slot` adopts the region), one a hold
+        // passed before its slot opened included
         let pw = self.opened.len();
         for ((o, e), p) in self.opened.iter_mut().zip(self.ended.iter_mut()).zip(&self.producers[slot as usize * pw..(slot as usize + 1) * pw]) {
             *o &= !p;
             *e &= !p;
+        }
+        if !self.slot_live(slot) {
+            return;
         }
         self.spill.begin_life(slot);
         self.settle_handed();
@@ -2149,7 +2153,8 @@ impl Node {
         self.arm_ended(p) || self.is_opened(p) && gravity_program::laneset::has(&self.ended, p) && live()
     }
 
-    /// Pipeline `p` is inside a call: opened, not at its production's end, and no parked plan.
+    /// Pipeline `p` opened, did not reach its production's end and is no parked plan: it is inside a call, or it failed or a
+    /// hold passed it and it was not reset since.
     pub(crate) fn is_running(&self, p: usize) -> bool {
         self.is_opened(p) && !gravity_program::laneset::has(&self.ended, p) && !self.is_parked(p)
     }

@@ -444,3 +444,56 @@ fn a_failed_region_without_its_error_is_refused_at_its_reader() {
     }
     entry.end(exec, false);
 }
+
+/// A rerun set of feeder, link, deferring build and probe run again and again, the feeder failing at some runs: a hold passes
+/// the link before its slot ever opened, and the next run opens and runs it as the first, or holds the feeder's error again.
+#[test]
+fn a_link_a_hold_passed_opens_at_the_sets_next_run() {
+    static LINKS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C-unwind" fn k_link(ctx: *mut Ctx) -> i64 {
+        LINKS.fetch_add(1, Relaxed);
+        count_sum(own(ctx)).add_count(0, 1);
+        DONE
+    }
+    unsafe extern "C-unwind" fn k_done(_ctx: *mut Ctx) -> i64 {
+        DONE
+    }
+    let _g = serial();
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2])];
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    let layout = Layout { nsites: 1, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 };
+    let agg = |slot: u8| End::Breaker(Breaker::sized(BreakerKind::PlainAgg, COUNT_SUM_BYTES).in_slot(slot));
+    let pipes = vec![
+        (Pipeline::serial(0, agg(0), Reason::Host), Code::hand(k_range_count)),
+        (Pipeline::serial(-1, agg(1), Reason::NoDrivingSite).consuming(&[0]), Code::hand(k_link)),
+        (Pipeline::serial(-1, agg(2), Reason::NoDrivingSite).consuming(&[1]), Code::hand(k_done)),
+        (Pipeline::serial(-1, agg(3), Reason::NoDrivingSite).consuming(&[2]), Code::hand(k_done)),
+        (Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[3]), Code::hand(k_done)),
+    ];
+    let set = [0u16, 1, 2, 3];
+    let program = Arc::new(rerun_set(Program::with_pipelines(layout, &sites, &cols, WritePlan::SELECT, pipes), &set));
+    let table = RangeTable::new(24, 10);
+    let mut derive = FakeDerive::ranges(table.clone());
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let key = PlanKey { handle: Handle(4920), generation: Generation(1) };
+    let mut exec = entry.start(Some(key), &program, &mut derive, &mut b, lease(Grant::of(8 << 20))).unwrap();
+    for _ in set {
+        entry.skip_rerun(&mut exec, 4).unwrap();
+    }
+    let merge_for = |p: usize| -> &'static dyn Merge { if p == 2 { &DEFER } else { &PLAIN } };
+    for (i, fails) in [true, true, false, true, false].into_iter().enumerate() {
+        table.fail_block.store(if fails { 5 } else { u64::MAX }, Relaxed);
+        let (links, taken) = (LINKS.load(Relaxed), takes());
+        let r = entry.rerun_nested(&mut exec, &mut b, &set, &mut |e, x, b, p| match e.run_pipeline(x, b, Call::batch(4)) {
+            Ok(s) => Ok(assert_eq!(s, Step::Done, "run {i}, pipeline {p}")),
+            Err(err) => e.defer_failed(x, b, merge_for(p), p, err).or_else(|err| e.defer_fed(x, b, &merge_for, p, err)),
+        });
+        assert!(r.is_ok(), "run {i}: no row reached the probe: {r:?}");
+        assert_eq!((LINKS.load(Relaxed) - links, takes() - taken), if fails { (0, 1) } else { (1, 0) }, "run {i}");
+    }
+    entry.end(exec, true);
+}
