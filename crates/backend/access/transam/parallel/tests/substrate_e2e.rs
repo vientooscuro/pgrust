@@ -356,6 +356,7 @@ fn setup() {
         parallel::register_parallel_worker_entrypoint("substrate_e2e_main", e2e_worker_main);
         parallel::register_parallel_worker_entrypoint("substrate_e2e_error", e2e_error_main);
         parallel::register_parallel_worker_entrypoint("substrate_e2e_noop", |_| Ok(()));
+        #[cfg(debug_assertions)]
         parallel::register_parallel_post_task_park(query_task_binder_hook);
     });
     leader_thread_boot();
@@ -489,6 +490,7 @@ fn e2e_error_main(_shared: &parallel::ParallelShared) -> PgResult<()> {
     ))
 }
 
+#[cfg(debug_assertions)]
 struct HelperState {
     identity: miscinit::SessionIdentityState,
     xact: types_core::SavedTransactionCharacteristics,
@@ -500,6 +502,7 @@ struct HelperState {
     record_registry: typcache_seams::RecordRegistryHandle,
 }
 
+#[cfg(debug_assertions)]
 fn seed_helper_state() -> PgResult<HelperState> {
     guc::SetConfigOption(
         "work_mem",
@@ -517,6 +520,7 @@ fn seed_helper_state() -> PgResult<HelperState> {
     Ok(capture_helper_state())
 }
 
+#[cfg(debug_assertions)]
 fn capture_helper_state() -> HelperState {
     HelperState {
         identity: miscinit::CaptureSessionIdentityState(),
@@ -530,6 +534,7 @@ fn capture_helper_state() -> HelperState {
     }
 }
 
+#[cfg(debug_assertions)]
 fn assert_helper_state(expected: &HelperState) -> PgResult<()> {
     assert_query_task_helper_clean()?;
     let actual = capture_helper_state();
@@ -547,6 +552,7 @@ fn assert_helper_state(expected: &HelperState) -> PgResult<()> {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 fn panic_text(payload: &(dyn Any + Send)) -> Option<&str> {
     payload
         .downcast_ref::<&'static str>()
@@ -557,6 +563,7 @@ fn panic_text(payload: &(dyn Any + Send)) -> Option<&str> {
 // The leader's uncommitted enum value a bound helper must see (0 = none).
 static EXPECT_UNCOMMITTED_ENUM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[cfg(debug_assertions)]
 fn query_task_binder_hook(_source: &parallel::ParallelShared) {
     let Some(target) = BINDER_TARGET.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
@@ -769,6 +776,7 @@ fn query_task_binder_hook(_source: &parallel::ParallelShared) {
     BINDER_REPORT.1.notify_all();
 }
 
+#[cfg(debug_assertions)]
 fn assert_query_task_helper_clean() -> PgResult<()> {
     if miscinit::GetAuthenticatedUserId() != 10 || miscinit::GetUserId() != 10 {
         return Err(PgError::error("query-task helper boundary: identity was not restored").into());
@@ -1014,6 +1022,7 @@ fn worker_error_rethrows_with_c_shape() {
     assert_no_leaked_worker_identity();
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn query_task_binder_restores_clean_helper_across_outcomes() {
     let _s = serial();
@@ -1161,4 +1170,39 @@ fn cancel_holdoff_forces_zero_workers() {
 
     parallel::DestroyParallelContext(pcxt).unwrap();
     end_parallel_ready_xact();
+}
+
+fn raising_worker_main(plain: u64) -> PgResult<()> {
+    if plain != 0 {
+        panic!("a broken invariant");
+    }
+    types_error::raise_elog!("failed to build any {}-way joins", 4)
+}
+
+// C's elog(ERROR) raised in a background worker by a function that returns no PgResult: the worker reports it and exits
+// with 1. A plain panic still leaves by the thread's top, which stops the server.
+#[test]
+fn an_elog_raised_in_a_background_worker_ends_that_worker_alone() {
+    let _s = serial();
+    let _w = Watchdog::arm(180, "an_elog_raised_in_a_background_worker_ends_that_worker_alone");
+    setup();
+    for (plain, code) in [(0, 1), (1, 27)] {
+        g::SetIsUnderPostmaster(true);
+        let registered = bgworker::RegisterDynamicBackgroundWorker(bgworker::BackgroundWorker {
+            bgw_name: "raising".to_string(),
+            bgw_type: String::new(),
+            bgw_flags: bgworker::BGWORKER_SHMEM_ACCESS,
+            bgw_start_time: bgworker::BgWorkerStartTime::ConsistentState,
+            bgw_restart_time: bgworker::BGW_NEVER_RESTART,
+            bgw_main: raising_worker_main,
+            bgw_main_arg: plain,
+            bgw_extra: [0; bgworker::BGW_EXTRALEN],
+            bgw_notify_pid: 0,
+        });
+        g::SetIsUnderPostmaster(false);
+        assert!(registered.unwrap().is_some());
+        let codes: Vec<i32> = launch_registered_workers().into_iter().map(|j| j.join().unwrap()).collect();
+        assert_eq!(codes, [code], "worker log: {}", wlog_dump());
+    }
+    assert_no_leaked_worker_identity();
 }

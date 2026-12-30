@@ -1129,30 +1129,36 @@ fn an_error_of_the_publication_never_reaches_the_client() {
 }
 
 thread_local! {
-    static PLANNER_RAISES: Cell<bool> = const { Cell::new(false) };
+    static PLANNER_RAISES: Cell<u32> = const { Cell::new(0) };
 }
 
 fn raise_in_planner(_query_id: i64) {
-    if PLANNER_RAISES.take() {
+    if let Some(left) = PLANNER_RAISES.get().checked_sub(1) {
+        PLANNER_RAISES.set(left);
         types_error::raise_elog!("failed to build any {}-way joins", 4);
     }
+}
+
+fn install_planner_tap() {
+    static TAP: Once = Once::new();
+    install_fixtures();
+    TAP.call_once(|| planner::tap_planner_enter::install(raise_in_planner));
 }
 
 // C's elog(ERROR) in the planner, raised where no PgResult is returned: the statement's error (XX000), and neither its
 // session nor another one ends.
 #[test]
 fn an_elog_of_the_planner_ends_its_statement_alone() {
-    static TAP: Once = Once::new();
-    install_fixtures();
-    TAP.call_once(|| planner::tap_planner_enter::install(raise_in_planner));
+    install_planner_tap();
     let run = |sql: &str| run_session([unnamed_execute(sql, b"42"), sync_msg(), unnamed_execute(sql, b"43"), sync_msg()].concat());
     let types = |wire: &[u8]| frames(wire).iter().map(|f| f.0 as char).collect::<String>();
     let (failed, go) = std::sync::mpsc::channel::<()>();
     let other = std::thread::spawn(move || {
+        install_fixtures();
         go.recv().unwrap();
         run_session([unnamed_execute("select $1 as beside", b"42"), sync_msg()].concat())
     });
-    PLANNER_RAISES.set(true);
+    PLANNER_RAISES.set(1);
     let wire = run("select $1 as raised");
     failed.send(()).unwrap();
     assert_eq!(types(&wire), "Z1EZ12DCZ");
@@ -1160,6 +1166,16 @@ fn an_elog_of_the_planner_ends_its_statement_alone() {
     assert_eq!((error_field(&error, b'S').as_deref(), error_field(&error, b'C').as_deref()), (Some("ERROR"), Some("XX000")));
     assert_eq!(error_field(&error, b'M').as_deref(), Some("failed to build any 4-way joins"));
     assert_eq!(types(&other.join().unwrap()), "Z12DCZ");
+}
+
+// Twice in a session, through one prepared statement: each time an error of that execution.
+#[test]
+fn an_elog_of_the_planner_leaves_a_prepared_statement_usable() {
+    install_planner_tap();
+    PLANNER_RAISES.set(2);
+    let execute = |value: &[u8]| [bind_msg("", "s", &[value]), execute_msg("", 0), sync_msg()].concat();
+    let wire = run_session([parse_msg("s", "select $1 as twice", &[INT4OID]), sync_msg(), execute(b"42"), execute(b"43"), execute(b"44")].concat());
+    assert_eq!(frames(&wire).iter().map(|f| f.0 as char).collect::<String>(), "Z1ZEZEZ2DCZ");
 }
 
 // An execution that met a value it rejects is published like a completed one, after its error is out.

@@ -739,6 +739,19 @@ pub fn pg_error_from_panic(
     }
 }
 
+/// `f`, its structured error (a `PgError` payload) returned as the error it is, for a caller with something to undo or a
+/// thread with no statement boundary above it. Any other payload goes on unwinding.
+pub fn catch_error<T>(f: impl FnOnce() -> Result<T, Box<PgError>>) -> Result<T, Box<PgError>> {
+    // unwind-ok: only an ereport by panic ends here
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(payload) => match pg_error_from_panic(payload) {
+            Ok(e) => Err(Box::new(e)),
+            Err(payload) => std::panic::resume_unwind(payload),
+        },
+    }
+}
+
 /// C's `elog(ERROR, message)`: an internal error (XX000).
 #[cold]
 #[inline(never)]

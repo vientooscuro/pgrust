@@ -1,0 +1,92 @@
+Parsed test spec with 2 sessions
+
+starting permutation: slow locks alter alive
+step slow: SELECT count(*) FROM pcn_a t1, pcn_a t2, pcn_a t3, pcn_a t4, pcn_a t5, pcn_a t6, pcn_a t7, pcn_a t8, pcn_a t9, pcn_a t10, pcn_a t11, pcn_a t12, pcn_a t13, pcn_a t14 WHERE t1.x = t2.x AND t2.x = t3.x AND t3.x = t4.x AND t4.x = t5.x AND t5.x = t6.x AND t6.x = t7.x AND t7.x = t8.x AND t8.x = t9.x AND t9.x = t10.x AND t10.x = t11.x AND t11.x = t12.x AND t12.x = t13.x AND t13.x = t14.x;
+ERROR:  canceling statement due to statement timeout
+step locks: SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname LIKE 'pcn_%';
+count
+-----
+    0
+(1 row)
+
+step alter: SET lock_timeout = '5s'; ALTER TABLE pcn_a ADD COLUMN z int;
+step alive: SELECT count(*) FROM pcn_a;
+count
+-----
+    9
+(1 row)
+
+
+starting permutation: prepare execute execute alive locks alter
+step prepare: PREPARE p AS SELECT count(*) FROM pcn_a t1, pcn_a t2, pcn_a t3, pcn_a t4, pcn_a t5, pcn_a t6, pcn_a t7, pcn_a t8, pcn_a t9, pcn_a t10, pcn_a t11, pcn_a t12, pcn_a t13, pcn_a t14 WHERE t1.x = t2.x AND t2.x = t3.x AND t3.x = t4.x AND t4.x = t5.x AND t5.x = t6.x AND t6.x = t7.x AND t7.x = t8.x AND t8.x = t9.x AND t9.x = t10.x AND t10.x = t11.x AND t11.x = t12.x AND t12.x = t13.x AND t13.x = t14.x;
+step execute: EXECUTE p;
+ERROR:  canceling statement due to statement timeout
+step execute: EXECUTE p;
+ERROR:  canceling statement due to statement timeout
+step alive: SELECT count(*) FROM pcn_a;
+count
+-----
+    9
+(1 row)
+
+step locks: SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname LIKE 'pcn_%';
+count
+-----
+    0
+(1 row)
+
+step alter: SET lock_timeout = '5s'; ALTER TABLE pcn_a ADD COLUMN z int;
+
+starting permutation: caught alive locks alter caught
+step caught: SELECT pcn_f();
+pcn_f                                             
+--------------------------------------------------
+57014 canceling statement due to statement timeout
+(1 row)
+
+step alive: SELECT count(*) FROM pcn_a;
+count
+-----
+    9
+(1 row)
+
+step locks: SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname LIKE 'pcn_%';
+count
+-----
+    0
+(1 row)
+
+step alter: SET lock_timeout = '5s'; ALTER TABLE pcn_a ADD COLUMN z int;
+step caught: SELECT pcn_f();
+pcn_f                                             
+--------------------------------------------------
+57014 canceling statement due to statement timeout
+(1 row)
+
+
+starting permutation: begin alive saved slow back alive commit locks alter
+step begin: BEGIN;
+step alive: SELECT count(*) FROM pcn_a;
+count
+-----
+    9
+(1 row)
+
+step saved: SAVEPOINT s;
+step slow: SELECT count(*) FROM pcn_a t1, pcn_a t2, pcn_a t3, pcn_a t4, pcn_a t5, pcn_a t6, pcn_a t7, pcn_a t8, pcn_a t9, pcn_a t10, pcn_a t11, pcn_a t12, pcn_a t13, pcn_a t14 WHERE t1.x = t2.x AND t2.x = t3.x AND t3.x = t4.x AND t4.x = t5.x AND t5.x = t6.x AND t6.x = t7.x AND t7.x = t8.x AND t8.x = t9.x AND t9.x = t10.x AND t10.x = t11.x AND t11.x = t12.x AND t12.x = t13.x AND t13.x = t14.x;
+ERROR:  canceling statement due to statement timeout
+step back: ROLLBACK TO s;
+step alive: SELECT count(*) FROM pcn_a;
+count
+-----
+    9
+(1 row)
+
+step commit: COMMIT;
+step locks: SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname LIKE 'pcn_%';
+count
+-----
+    0
+(1 row)
+
+step alter: SET lock_timeout = '5s'; ALTER TABLE pcn_a ADD COLUMN z int;

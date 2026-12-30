@@ -602,3 +602,4 @@ test: write-pairs-one-table
 test: write-cte-own-types
 
 test: lateral-join-order
+test: plan-cancelled

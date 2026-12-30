@@ -1230,8 +1230,8 @@ fn plpgsql_call_handler(
                 entry
             }
         };
-        entry.use_count.set(entry.use_count.get() + 1);
-        let r = match (entry.func.fn_is_trigger, trigdata, evtrigdata) {
+        let _in_use = InUse::new(&entry.use_count);
+        match (entry.func.fn_is_trigger, trigdata, evtrigdata) {
             (FnTrigger::DmlTrigger, Some(td), None) => {
                 plpgsql_exec_trigger(&entry.func, td, fcinfo)
             }
@@ -1248,15 +1248,29 @@ fn plpgsql_call_handler(
                 "plpgsql_call_handler: call context does not match the compiled \
                  trigger-ness (function {fn_oid})"
             ),
-        };
-        entry.use_count.set(entry.use_count.get() - 1);
-        r
+        }
     })();
 
     let result = outcome?;
     let rc = spi::SPI_finish()?;
     assert_eq!(rc, spi::SPI_OK_FINISH, "SPI_finish failed");
     Ok(result)
+}
+
+/// One call of a compiled function in progress: counted until it ends, by an unwind too.
+struct InUse<'a>(&'a core::cell::Cell<u32>);
+
+impl<'a> InUse<'a> {
+    fn new(count: &'a core::cell::Cell<u32>) -> Self {
+        count.set(count.get() + 1);
+        InUse(count)
+    }
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
 }
 
 // plpgsql_call_handler up to the function's first statement, then `exec::warm` in place of running it.
@@ -1269,10 +1283,9 @@ fn warm_plpgsql(
     let rc = spi::SPI_connect_ext(0)?;
     assert_eq!(rc, spi::SPI_OK_CONNECT, "SPI_connect failed");
     let entry = plpgsql_compile(fn_oid, collation, false, CallKind::Function, None)?;
-    entry.use_count.set(entry.use_count.get() + 1);
-    let r = crate::exec::warm::warm_function(&entry.func, admit);
-    entry.use_count.set(entry.use_count.get() - 1);
-    r?;
+    let in_use = InUse::new(&entry.use_count);
+    crate::exec::warm::warm_function(&entry.func, admit)?;
+    drop(in_use);
     let rc = spi::SPI_finish()?;
     assert_eq!(rc, spi::SPI_OK_FINISH, "SPI_finish failed");
     Ok(())

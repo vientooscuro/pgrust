@@ -1779,8 +1779,11 @@ fn BuildCachedPlan(
     // change of the catalogs instead.
     let reading = with_source(h, |src| src.records && (boundParams.is_null() || src.reads.is_some()))
         .then(gravity_deps::Recording::start);
-    let result = ladder::under(rung, || {
-        build_stmt_list(ctx_mcx(plan_ctx), query_list, query_string, cursor_options, requires_snapshot, boundParams)
+    // an error raised as a panic must not pass the outer plan's marks and the contexts by
+    let result = types_error::catch_error(|| {
+        ladder::under(rung, || {
+            build_stmt_list(ctx_mcx(plan_ctx), query_list, query_string, cursor_options, requires_snapshot, boundParams)
+        })
     });
     let reads = reading.map(|r| Box::new(r.finish()));
     let inlined = shared::end_plan(outer);
@@ -1930,7 +1933,7 @@ fn build_stmt_list(
                 });
             } else {
                 let scratch = Box::into_raw(Box::new(MemoryContext::new("CachedPlan planning")));
-                let planned = plan_one(ctx_mcx(scratch), q).and_then(|p| copyfuncs::copy_planned_stmt(mcx, &p));
+                let planned = types_error::catch_error(|| plan_one(ctx_mcx(scratch), q).and_then(|p| copyfuncs::copy_planned_stmt(mcx, &p)));
                 reclaim_ctx(scratch);
                 stmts.push(planned?);
             }

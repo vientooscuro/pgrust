@@ -4171,3 +4171,44 @@ fn a_parse_of_the_same_text_asks_a_folded_user_function_again() {
     DropCachedPlan(h2);
     DropCachedPlan(h);
 }
+
+fn raising() -> PgResult<()> {
+    types_error::raise_elog!("failed to build any {}-way joins", 4)
+}
+
+// An error the planner raises as a panic leaves nothing behind: the statement plans again, twice over, as after an Err.
+#[test]
+fn an_elog_raised_in_the_planner_is_the_error_of_the_plan() {
+    install();
+    push_snapshot();
+    let h = make_saved_source(false);
+    for _ in 0..2 {
+        PLANNING.set(Some(Box::new(raising)));
+        let e = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap_err();
+        assert_eq!((e.message(), e.sqlstate()), ("failed to build any 4-way joins", types_error::ERRCODE_INTERNAL_ERROR));
+    }
+    let plan = GetCachedPlan(h, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(h);
+}
+
+// A function the planner runs plans a statement of its own, which fails so; the function goes on (its EXCEPTION block). What
+// the outer plan had read of the session before it stays known: that plan is no other session's.
+#[test]
+fn a_nested_planning_that_raises_keeps_the_outer_plans_marks() {
+    install();
+    push_snapshot();
+    let (outer, nested) = (make_saved_source(false), make_saved_source(false));
+    PLANNING.set(Some(Box::new(move || {
+        NoteInlinedSessionLiteral(true);
+        PLANNING.set(Some(Box::new(raising)));
+        let caught = types_error::catch_error(|| GetCachedPlan(nested, ParamListHandle::NULL, None, QueryEnvHandle::NULL));
+        assert_eq!(caught.unwrap_err().message(), "failed to build any 4-way joins");
+        Ok(())
+    })));
+    let plan = GetCachedPlan(outer, ParamListHandle::NULL, None, QueryEnvHandle::NULL).unwrap();
+    assert!(CachedPlanIsOwn(plan));
+    ReleaseCachedPlan(plan);
+    DropCachedPlan(outer);
+    DropCachedPlan(nested);
+}

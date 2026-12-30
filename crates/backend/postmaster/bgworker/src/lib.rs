@@ -1086,8 +1086,9 @@ pub fn BackgroundWorkerMain(startup_data: &StartupData) -> ! {
     install_signal_handlers(worker.bgw_flags & BGWORKER_BACKEND_DATABASE_CONNECTION != 0);
 
     // sigsetjmp(local_sigjmp_buf) equivalent: an Err out of the body reports
-    // to the log (and the parallel leader, once attached) then exits(1).
-    match run_worker_body(&worker) {
+    // to the log (and the parallel leader, once attached) then exits(1). So
+    // does an error raised as a panic; a plain panic is a crash as anywhere.
+    match types_error::catch_error(|| run_worker_body(&worker)) {
         Ok(()) => {
             // Retention (wretain): a clean pooled task parks the thread with
             // its PGPROC + sinval slot + warm caches; the exit-callback park
