@@ -26,10 +26,10 @@ step ends: WITH w AS NOT MATERIALIZED (SELECT a.id c, a.n FROM ual_p a JOIN ual_
 
 step fails: WITH w AS NOT MATERIALIZED (SELECT a.id c FROM ual_p a JOIN ual_e b ON a.id = b.g UNION ALL SELECT c.g FROM ual_p c) SELECT count(*), sum(y.d) FROM w x LEFT JOIN (SELECT 1 / (c - 2) d, c FROM w OFFSET 0) y ON x.c = y.c;
 ERROR:  division by zero
-step cte: SET enable_nestloop = off; SET enable_hashjoin = on; WITH w AS MATERIALIZED (SELECT id, g FROM ual_p) SELECT count(*), sum(y.d) FROM (SELECT id FROM ual_p WHERE id < 0 UNION ALL SELECT max(id) FROM w GROUP BY g UNION ALL SELECT id FROM ual_e) x LEFT JOIN (SELECT id, 10 / (id - 1000) d FROM w OFFSET 0) y ON x.id = y.id;
+step cte: SET enable_nestloop = off; SET enable_hashjoin = on; WITH w AS MATERIALIZED (SELECT id, g FROM ual_e) SELECT count(*), sum(y.d) FROM (SELECT id FROM ual_e WHERE id < 0 UNION ALL SELECT max(id) FROM w GROUP BY g UNION ALL SELECT id FROM ual_e) x LEFT JOIN (SELECT id, 10 / (id - 1000) d FROM w OFFSET 0) y ON x.id = y.id;
 count|sum
 -----+---
-    9|  0
+   10|  0
 (1 row)
 
 step ctelast: WITH w AS MATERIALIZED (SELECT id, g FROM ual_p) SELECT count(*), sum(y.d) FROM (SELECT id FROM ual_e WHERE id < 0 UNION ALL SELECT id FROM ual_e WHERE g < 0 UNION ALL SELECT id FROM ual_e) x LEFT JOIN (SELECT id, 10 / (id - 1000) d FROM w OFFSET 0) y ON x.id = y.id;

@@ -306,10 +306,10 @@ unsafe extern "C-unwind" fn k_waits(ctx: *mut Ctx) -> i64 {
     if (*ctx).flags & 1 << FLAG_PENDING_SHIFT != 0 { build_wait(0) } else { DONE }
 }
 
-/// `waits` waits of a rerun set {build, probe} whose lazy build `chain` feeds, pipeline by pipeline, the first one (over the
-/// range) failing: per wait its error, else whether an error is held at its end, and the runs of the chain's others. `other`:
+/// Waits of a rerun set {build, probe} whose lazy build a chain of `chain` pipelines feeds, the first one (over the range)
+/// failing at the waits `fails` names: per wait its error, else the runs of the chain's others. `other`:
 /// the failing pipeline is a member of a rerun set of its own. `again`: on the Node of an execution that ended well before.
-fn waits(handle: u64, chain: usize, waits: usize, (other, again): (bool, bool)) -> Vec<Result<(bool, usize)>> {
+fn waits(handle: u64, chain: usize, fails: &[bool], (other, again): (bool, bool)) -> Vec<Result<usize>> {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     static SLOTS: [[u8; 1]; 5] = [[0], [1], [2], [3], [4]];
     unsafe extern "C-unwind" fn k_link(_ctx: *mut Ctx) -> i64 {
@@ -349,7 +349,7 @@ fn waits(handle: u64, chain: usize, waits: usize, (other, again): (bool, bool)) 
     let mut sink = LegSink::new();
     let mut b = binding(&THR, &[0], &mut sink, &flag);
     let key = PlanKey { handle: Handle(handle), generation: Generation(1) };
-    // pipeline 1's merge defers (`Shape::Fed`): the failing feeder's error is held for it
+    // pipeline 1's merge defers (`Shape::Fed`), over a slot still pending: the failing feeder's error is the wait's
     let member = &mut |e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, _p: usize| run_probe(Shape::Fed, e, x, b);
     let mut start = |entry: &mut Entry, b: &mut Binding<'_>| {
         let mut exec = entry.start(Some(key), &program, &mut derive, b, lease(Grant::of(8 << 20))).unwrap();
@@ -367,35 +367,39 @@ fn waits(handle: u64, chain: usize, waits: usize, (other, again): (bool, bool)) 
         first = Some(exec.node() as *const _ as usize);
         entry.end(exec, true);
     }
-    table.fail_block.store(5, Relaxed);
     let mut exec = start(&mut entry, &mut b);
     assert!(first.is_none_or(|n| n == exec.node() as *const _ as usize), "the second execution runs on the first one's Node");
     let mut out = Vec::new();
-    for _ in 0..waits {
+    for &fail in fails {
+        table.fail_block.store(if fail { 5 } else { u64::MAX }, Relaxed);
         let runs = RUNS.load(Relaxed);
         let r = entry.rerun_nested(&mut exec, &mut b, &[build as u16, probe as u16], member);
-        out.push(r.map(|()| (exec.held_error().is_some(), RUNS.load(Relaxed) - runs)));
+        assert!(exec.held_error().is_none(), "a pending build's wait raises its feeder's error");
+        out.push(r.map(|()| RUNS.load(Relaxed) - runs));
     }
     let ok = out.iter().all(|r| r.is_ok());
     entry.end(exec, ok);
     out
 }
 
-/// A feeder's error held for a build under a producer that ran to its end (a join whose outer has no row reads no build):
-/// the next waits run the set's build over what that producer made, never the passed feeder and build below it.
+/// A feeder that failed starts over at the next wait, with all it feeds; the waits after that run the set's build alone, over
+/// what its feeders made.
 #[test]
-fn a_held_feeder_below_a_producer_that_stands_is_left_at_later_waits() {
+fn a_failed_feeder_starts_over_and_then_stands() {
     let _g = serial();
-    // 0 fails, held for 1; 2 runs, then the set's build 3
-    assert_eq!(waits(4895, 3, 3, (false, false)).into_iter().map(|w| w.unwrap().1).collect::<Vec<_>>(), [2, 1, 1]);
+    let mut w = waits(4895, 3, &[true, false, false], (false, false)).into_iter();
+    let first = w.next().unwrap();
+    assert!(matches!(&first, Err(Error::Host(why)) if why.contains("range read failed")), "{first:?}");
+    assert_eq!(w.map(|w| w.unwrap()).collect::<Vec<_>>(), [3, 1]);
 }
 
-/// The same error held for the set's own build: the build is new at each run, so each wait runs the feeder again and holds
-/// its error again.
+/// The feeder of the set's own build fails again at each wait: each raises the error, none builds over the failed run's rows.
 #[test]
-fn a_feeder_held_for_the_sets_own_build_fails_again_at_each_wait() {
+fn a_feeder_of_the_sets_own_build_raises_at_each_wait() {
     let _g = serial();
-    assert_eq!(waits(4896, 1, 3, (false, false)).into_iter().map(|w| w.unwrap()).collect::<Vec<_>>(), [(true, 0); 3]);
+    for (i, w) in waits(4896, 1, &[true; 3], (false, false)).into_iter().enumerate() {
+        assert!(matches!(&w, Err(Error::Host(why)) if why.contains("range read failed")), "wait {i}: {w:?}");
+    }
 }
 
 /// The failed feeder is a rerun set's member, whose set has a state of its own: it cannot start over by itself, so the next
@@ -405,8 +409,9 @@ fn a_failed_feeder_that_cannot_start_over_refuses_the_next_wait() {
     let _g = serial();
     // a prepared statement's next execution too, on the Node whose feeder ran to its end the time before
     for again in [false, true] {
-        let mut w = waits(4897 + 10 * again as u64, 1, 2, (true, again)).into_iter();
-        assert_eq!(w.next().unwrap().unwrap(), (true, 0), "again {again}: the first wait holds the error for the set's build");
+        let mut w = waits(4897 + 10 * again as u64, 1, &[true; 2], (true, again)).into_iter();
+        let first = w.next().unwrap();
+        assert!(matches!(&first, Err(Error::Host(why)) if why.contains("range read failed")), "again {again}: the first wait: {first:?}");
         match w.next().unwrap() {
             Err(Error::Refused(why)) => assert!(why.contains("pipeline 0 failed under a lazy build"), "{why}"),
             r => panic!("again {again}: the second wait: {r:?}"),
