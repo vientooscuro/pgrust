@@ -308,7 +308,8 @@ pub fn expr_sight<'p>(e: Node<'p>, facts: &dyn Facts, arena: ArenaRef) -> Sight 
 }
 
 /// `expr_sight` of a table's CHECK, generated column or trigger WHEN, whose functions declared IMMUTABLE are taken at their
-/// word, as an index's are (PostgreSQL asks that of a CHECK's functions, and requires it of the others').
+/// word, as an index's are (PostgreSQL requires that of a generated column's functions and asks it of a CHECK's; a WHEN may
+/// call any: one it declares otherwise is judged by its body).
 pub fn check_sight<'p>(e: Node<'p>, facts: &dyn Facts, arena: ArenaRef) -> Sight {
     let mut w = Walk::ordered(None, facts, arena);
     if let Some(o) = w.order.as_mut() {
@@ -873,8 +874,11 @@ impl<'a, 'p> Walk<'a, 'p> {
                 let s = if word && oid >= FIRST_NORMAL_OID && self.facts.func(oid).is_some_and(|p| p.volatility == crate::effects::Volatility::Immutable) { Sight::Blind } else { sight(self.facts, self.arena, oid) };
                 self.sees(s);
                 // a builtin that runs its arguments' types' own functions (their I/O, a cast to json, a domain's CHECK)
-                if let Some((l, _)) = args.filter(|_| types_core::quiet::dispatch(oid).is_some()) {
-                    l.iter().for_each(|n| self.sees_value(n));
+                match args {
+                    _ if types_core::quiet::dispatch(oid).is_none() => {}
+                    Some((l, _)) => l.iter().for_each(|n| self.sees_value(n)),
+                    // a sort's, a group's or a join's
+                    None => self.sees_columns(),
                 }
             }
         }
@@ -909,6 +913,11 @@ impl<'a, 'p> Walk<'a, 'p> {
         if n.as_param().is_some_and(|p| p.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXTERN) {
             return;
         }
+        self.sees_columns()
+    }
+
+    /// The type of any column some node of the statement makes.
+    fn sees_columns(&mut self) {
         let Some(stmt) = self.stmt else { return self.sees(Sight::Open) };
         let mut types: ArenaVec<u32> = ArenaVec::new_in(self.arena); // alloc: Cold
         each_plan_node(stmt, &mut |p| {
@@ -1259,8 +1268,12 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         self.found.may_write |= crate::effects::node_may_write(self.facts, n);
         let user = |o: u32| o >= FIRST_NORMAL_OID;
-        if self.order.is_some() && (n.as_row_compare_expr().is_some_and(|r| r.opnos.iter().any(user)) || n.as_min_max_expr().is_some_and(|m| user(m.minmaxtype) && self.facts.type_io(m.minmaxtype).is_none_or(|t| t.0 != ENUM_IN))) {
+        if self.order.is_some() && (n.as_row_compare_expr().is_some_and(|r| r.opnos.iter().any(user))) {
             self.sees(Sight::Open);
+        }
+        // GREATEST and LEAST compare by the type's own function
+        if let Some(m) = n.as_min_max_expr() {
+            self.sees_type(m.minmaxtype);
         }
         match n.node_tag() {
             // cmin, xmax, cmax: a later command of the same transaction moves them in a row the snapshot still sees

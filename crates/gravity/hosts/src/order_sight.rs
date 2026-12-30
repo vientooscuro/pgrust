@@ -47,6 +47,7 @@ const RECORDOID: Oid = 2249;
 const VOIDOID: Oid = 2278;
 const TRIGGEROID: Oid = 2279;
 const JSONOID: Oid = 114;
+const CLANGUAGEID: Oid = 13;
 const JSONBOID: Oid = 3802;
 
 /// A trigger function's TG_ variables (pl_comp.c), and FOUND.
@@ -130,7 +131,8 @@ pub(crate) fn of_type(facts: &RelcacheFacts<'_>, t: Oid, judge: Judge<'_>, depth
         return Sight::Open;
     }
     let below = |t: Oid| of_type(facts, t, judge, depth + 1);
-    match facts.ask(lsyscache::typ::get_typtype(t)).map(|k| k as u8) {
+    let own = compares(facts, t, judge);
+    own.max(match facts.ask(lsyscache::typ::get_typtype(t)).map(|k| k as u8) {
         Some(b'e') => Sight::Blind,
         Some(b'b') => match facts.ask(lsyscache::typ::get_element_type(t)) {
             Some(0) => Sight::Blind,
@@ -145,7 +147,23 @@ pub(crate) fn of_type(facts: &RelcacheFacts<'_>, t: Oid, judge: Judge<'_>, depth
         }
         Some(b'c') => facts.ask(typcache::lookup_rowtype_tupdesc_copy(facts.mcx, t, -1)).map_or(Sight::Open, |d| d.attrs.iter().filter(|a| !a.attisdropped).fold(Sight::Blind, |s, a| s.max(below(a.atttypid)))),
         _ => Sight::Open,
-    }
+    })
+}
+
+/// What the functions that compare, sort or hash values of user type `t` show (its default operator classes', typcache.c): a
+/// C function is taken as blind, as its input and output are.
+fn compares(facts: &RelcacheFacts<'_>, t: Oid, judge: Judge<'_>) -> Sight {
+    use typcache::{TYPECACHE_CMP_PROC, TYPECACHE_EQ_OPR, TYPECACHE_HASH_PROC};
+    let Some(e) = facts.ask(typcache::lookup_type_cache(t, TYPECACHE_EQ_OPR | TYPECACHE_CMP_PROC | TYPECACHE_HASH_PROC)) else { return Sight::Open };
+    let eq = if e.eq_opr() == 0 { Some(0) } else { facts.ask(lsyscache::operator::get_opcode(e.eq_opr())) };
+    let Some(eq) = eq else { return Sight::Open };
+    [eq, e.cmp_proc(), e.hash_proc()].into_iter().filter(|&f| f >= FirstNormalObjectId).fold(Sight::Blind, |s, f| {
+        s.max(match facts.ask(syscache_seams::lookup_pg_proc_shape::call(f)).flatten() {
+            Some(p) if p.prolang == CLANGUAGEID => Sight::Blind,
+            Some(_) => of_function(facts, f, None, judge),
+            None => Sight::Open,
+        })
+    })
 }
 
 /// A variable of the function: its name as the hooks key it, type, typmod and collation.
@@ -316,7 +334,7 @@ impl<'m> Proof<'_, 'm, '_> {
         let mcx = self.facts.mcx;
         let list = self.ask(parser_seams::raw_parser::call(mcx, src, mode))?;
         let [one] = &list[..] else { return None };
-        bare(one, &mut |name, op| !self.catalog_only || self.ours(name, op).is_some())?;
+        bare(one, &mut |name, of| !self.catalog_only || self.ours(name, of).is_some())?;
         let mut pstate = parser_small1::make_parsestate(mcx, None);
         pstate.p_sourcetext = Some(src.as_bytes());
         pstate.p_ref_hook_state = hooks;
@@ -366,23 +384,27 @@ impl<'m> Proof<'_, 'm, '_> {
             (!f.funcretset && p.pronargs as usize == f.args.len() && p.provariadic == 0 || f.funcid < FirstNormalObjectId).then_some(())?;
             if self.catalog_only && f.funcid < FirstNormalObjectId {
                 let name = self.ask(syscache_seams::pg_proc_proname::call(f.funcid))??;
-                self.ours(core::str::from_utf8(name.name_str()).ok()?, false)?;
+                self.ours(core::str::from_utf8(name.name_str()).ok()?, Of::Function)?;
             }
         }
         let op = n.as_op_expr().map(|o| o.opno).or_else(|| n.as_distinct_expr().map(|o| o.opno)).or_else(|| n.as_null_if_expr().map(|o| o.opno)).or_else(|| n.as_scalar_array_op_expr().map(|o| o.opno));
         if let Some(o) = op.filter(|&o| self.catalog_only && o < FirstNormalObjectId) {
             let name = self.ask(syscache_seams::pg_operator_oprname::call(o))??;
-            self.ours(core::str::from_utf8(name.name_str()).ok()?, true)?;
+            self.ours(core::str::from_utf8(name.name_str()).ok()?, Of::Operator)?;
         }
         Some(())
     }
 
-    /// Every function (`op`: operator) named `name`, of any schema, is a builtin.
-    fn ours(&self, name: &str, op: bool) -> Option<()> {
+    /// Every function, operator or type named `name`, of any schema, is a builtin; a call of one argument may be a cast to the
+    /// type of that name.
+    fn ours(&self, name: &str, of: Of) -> Option<()> {
         let mcx = self.facts.mcx;
-        let all = match op {
-            true => self.ask(syscache_seams::lookup_pg_operator_name_candidates::call(mcx, name))?.iter().all(|c| c.oid < FirstNormalObjectId),
-            false => self.ask(syscache_seams::lookup_pg_proc_name_candidates::call(mcx, name))?.iter().all(|c| c.oid < FirstNormalObjectId),
+        let builtin = |oid: Oid| oid < FirstNormalObjectId;
+        let types = || Some(self.ask(syscache_seams::lookup_pg_type_name_candidates::call(mcx, name))?.iter().all(|&t| builtin(t)));
+        let all = match of {
+            Of::Operator => self.ask(syscache_seams::lookup_pg_operator_name_candidates::call(mcx, name))?.iter().all(|c| builtin(c.oid)),
+            Of::Function => self.ask(syscache_seams::lookup_pg_proc_name_candidates::call(mcx, name))?.iter().all(|c| builtin(c.oid)) && types()?,
+            Of::Type => types()?,
         };
         all.then_some(())
     }
@@ -405,14 +427,15 @@ impl<'m> NodeWalker<'m> for Nodes<'_, '_, 'm, '_> {
 }
 
 /// `raw` is a SELECT of one expression with no other clause and no subquery: its analysis opens and locks no relation.
-/// `name`: takes each function or operator (`true`) it names without a schema.
-fn bare(raw: &RawStmt<'_>, name: &mut dyn FnMut(&str, bool) -> bool) -> Option<()> {
-    struct Flat<'f>(&'f mut dyn FnMut(&str, bool) -> bool);
+/// `name`: takes each function, operator or type it names without a schema.
+fn bare(raw: &RawStmt<'_>, name: &mut dyn FnMut(&str, Of) -> bool) -> Option<()> {
+    struct Flat<'f>(&'f mut dyn FnMut(&str, Of) -> bool);
     impl<'m> NodeWalker<'m> for Flat<'_> {
         fn visit(&mut self, n: Node<'m>) -> PgResult<bool> {
-            let named = n.as_func_call().map(|f| (&f.funcname, false)).or_else(|| n.as_a_expr().map(|e| (&e.name, true))).filter(|(l, _)| l.len() == 1);
+            let cast = n.as_type_cast().and_then(|c| c.typeName).and_then(|t| t.as_type_name()).or_else(|| n.as_type_name());
+            let named = n.as_func_call().map(|f| (&f.funcname, Of::Function)).or_else(|| n.as_a_expr().map(|e| (&e.name, Of::Operator))).or_else(|| cast.map(|t| (&t.names, Of::Type)));
             // (BETWEEN's name is no operator's)
-            if named.and_then(|(l, op)| l.nth(0).as_string().map(|s| (s.sval, op))).is_some_and(|(s, op)| !s.contains("BETWEEN") && !(self.0)(s, op)) {
+            if named.filter(|(l, _)| l.len() == 1).and_then(|(l, of)| l.nth(0).as_string().map(|s| (s.sval, of))).is_some_and(|(s, of)| !(of == Of::Operator && s.contains("BETWEEN")) && !(self.0)(s, of)) {
                 return Err(unproven());
             }
             stack_depth_core::check_stack_depth()?;
@@ -431,6 +454,14 @@ fn bare(raw: &RawStmt<'_>, name: &mut dyn FnMut(&str, bool) -> bool) -> Option<(
     let t = s.targetList.nth(0).as_res_target()?;
     t.indirection.is_nil().then_some(())?;
     Flat(name).visit(t.val?).ok().map(|_| ())
+}
+
+/// What a name without a schema is looked up as (`Proof::ours`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    Function,
+    Operator,
+    Type,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -631,9 +662,11 @@ impl Body<'_, '_, '_, '_, '_> {
             Some(of) => self.type_of(of.trim_end())?,
             None => {
                 let t = self.proof.ask(parse_utilcmd::typeStringToTypeName(mcx, &t))?;
-                // under a path of its own a bare name must be pg_catalog's
+                if let (true, 1) = (self.proof.catalog_only, t.names.len()) {
+                    self.proof.ours(t.names.nth(0).as_string()?.sval, Of::Type)?;
+                }
                 let (oid, typmod) = self.proof.ask(parse_utilcmd::typenameTypeIdAndMod(mcx, None, t))?;
-                (!t.setof && (!self.proof.catalog_only || t.names.len() > 1 || oid < FirstNormalObjectId)).then_some(())?;
+                (!t.setof).then_some(())?;
                 (oid, typmod)
             }
         };

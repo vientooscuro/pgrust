@@ -1033,6 +1033,17 @@ fn lookup_pg_type_oid_by_name(typname: &str, typnamespace: Oid) -> PgResult<Oid>
     )
 }
 
+fn lookup_pg_type_name_candidates<'mcx>(mcx: Mcx<'mcx>, typname: &str) -> PgResult<PgVec<'mcx, Oid>> {
+    let list = SearchSysCacheList1(TYPENAMENSP, SysCacheKey::Str(typname))?;
+    let n = list.n_members() as usize;
+    let mut out = mcx::vec_with_capacity_in(mcx, n)?;
+    for i in 0..n {
+        out.push(getattr(&list.member(i).tuple(), TYPENAMENSP, ANUM_PG_TYPE_OID).as_oid());
+    }
+    ReleaseSysCacheList(list);
+    Ok(out)
+}
+
 fn lookup_pg_cast_oid(sourcetypeid: Oid, targettypeid: Oid) -> PgResult<Oid> {
     const ANUM_PG_CAST_OID: i32 = 1;
     GetSysCacheOid(
@@ -3237,6 +3248,7 @@ pub(crate) fn install() {
     syscache_seams::lookup_pg_language_name::set(lookup_pg_language_name);
     syscache_seams::lookup_pg_proc_prosrc::set(lookup_pg_proc_prosrc);
     syscache_seams::lookup_pg_proc_probin::set(lookup_pg_proc_probin);
+    syscache_seams::lookup_pg_type_name_candidates::set(lookup_pg_type_name_candidates);
     syscache_seams::lookup_pg_proc_name_candidates::set(lookup_pg_proc_name_candidates);
     syscache_seams::lookup_pg_operator_candidates::set(lookup_pg_operator_candidates);
     syscache_seams::pg_operator_name_candidates_exist::set(pg_operator_name_candidates_exist);

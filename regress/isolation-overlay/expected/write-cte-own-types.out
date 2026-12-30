@@ -1,0 +1,438 @@
+Parsed test spec with 1 sessions
+
+starting permutation: cast seen
+set_config
+----------
+-         
+(1 row)
+
+step cast: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES (f(0), 1) RETURNING v) SELECT count(*) FROM c, x;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 5))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: castr seen
+set_config
+----------
+-         
+(1 row)
+
+step castr: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES (f(0), 1) RETURNING v) SELECT count(*) FROM x WHERE v IN (SELECT id FROM c);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: call seen
+set_config
+----------
+-         
+(1 row)
+
+step call: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES (fc(0), 1) RETURNING v) SELECT count(*) FROM c, x;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 5))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: callr seen
+set_config
+----------
+-         
+(1 row)
+
+step callr: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES (fc(0), 1) RETURNING v) SELECT count(*) FROM x WHERE v IN (SELECT id FROM c);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: decl seen
+set_config
+----------
+-         
+(1 row)
+
+step decl: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES (fd(0), 1) RETURNING v) SELECT count(*) FROM c, x;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 5))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: declr seen
+set_config
+----------
+-         
+(1 row)
+
+step declr: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES (fd(0), 1) RETURNING v) SELECT count(*) FROM x WHERE v IN (SELECT id FROM c);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: ownpath seen
+set_config
+----------
+-         
+(1 row)
+
+step ownpath: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES (fp(0), 1) RETURNING v) SELECT count(*) FROM c, x;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 5))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: ownpathr seen
+set_config
+----------
+-         
+(1 row)
+
+step ownpathr: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES (fp(0), 1) RETURNING v) SELECT count(*) FROM x WHERE v IN (SELECT id FROM c);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: greatest seen
+set_config
+----------
+-         
+(1 row)
+
+step greatest: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES ((SELECT length(GREATEST(a, b)::text) FROM om LIMIT 1), 1) RETURNING v) SELECT count(*) FROM c, x;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 5))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: greatestr seen
+set_config
+----------
+-         
+(1 row)
+
+step greatestr: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES ((SELECT length(GREATEST(a, b)::text) FROM om LIMIT 1), 1) RETURNING v) SELECT count(*) FROM x WHERE v IN (SELECT id FROM c);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: arrays seen
+set_config
+----------
+-         
+(1 row)
+
+step arrays: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES ((SELECT (ARRAY[a] = ARRAY[b])::int FROM om LIMIT 1), 1) RETURNING v) SELECT count(*) FROM c, x;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 5))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: arraysr seen
+set_config
+----------
+-         
+(1 row)
+
+step arraysr: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES ((SELECT (ARRAY[a] = ARRAY[b])::int FROM om LIMIT 1), 1) RETURNING v) SELECT count(*) FROM x WHERE v IN (SELECT id FROM c);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: rowtypes seen
+set_config
+----------
+-         
+(1 row)
+
+step rowtypes: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES ((SELECT (om = om)::int FROM om LIMIT 1), 1) RETURNING v) SELECT count(*) FROM c, x;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 5))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: rowtypesr seen
+set_config
+----------
+-         
+(1 row)
+
+step rowtypesr: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES ((SELECT (om = om)::int FROM om LIMIT 1), 1) RETURNING v) SELECT count(*) FROM x WHERE v IN (SELECT id FROM c);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: sorted seen
+set_config
+----------
+-         
+(1 row)
+
+step sorted: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES ((SELECT length(a::text) FROM om ORDER BY ARRAY[a] LIMIT 1), 1) RETURNING v) SELECT count(*) FROM c, x;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 5))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: sortedr seen
+set_config
+----------
+-         
+(1 row)
+
+step sortedr: WITH c AS (UPDATE ot SET v = v + 5 RETURNING id), x AS (INSERT INTO onr VALUES ((SELECT length(a::text) FROM om ORDER BY ARRAY[a] LIMIT 1), 1) RETURNING v) SELECT count(*) FROM x WHERE v IN (SELECT id FROM c);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a data-modifying CTE whose place in PostgreSQL's order a trigger, a function or a sequence may show, in a form that does not run in that order (node 6))
+step seen: SELECT current_setting('my.seen'); SELECT * FROM ot ORDER BY id; SELECT * FROM onr ORDER BY id;
+current_setting
+---------------
+-              
+(1 row)
+
+id|v
+--+-
+ 1|0
+ 2|0
+ 3|0
+(3 rows)
+
+v|id
+-+--
+(0 rows)
+
+
+starting permutation: log logged
+set_config
+----------
+-         
+(1 row)
+
+step log: WITH r AS MATERIALIZED (SELECT cnt_log() c FROM generate_series(1, 3)), x AS (INSERT INTO ol SELECT c FROM r) SELECT 1;
+?column?
+--------
+       1
+(1 row)
+
+step logged: SELECT * FROM ol ORDER BY c;
+c
+-
+0
+1
+2
+(3 rows)
+

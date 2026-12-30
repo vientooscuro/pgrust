@@ -1201,6 +1201,11 @@ pub struct PgProcCandidate<'mcx> {
 }
 
 seam_core::seam!(
+    /// The types named `typname`, of any schema.
+    pub fn lookup_pg_type_name_candidates<'mcx>(mcx: Mcx<'mcx>, typname: &str) -> PgResult<PgVec<'mcx, Oid>>
+);
+
+seam_core::seam!(
     pub fn lookup_pg_proc_name_candidates<'mcx>(
         mcx: Mcx<'mcx>,
         proname: &str,
