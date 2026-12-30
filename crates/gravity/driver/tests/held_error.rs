@@ -91,3 +91,24 @@ fn a_rerun_call_raises_its_own_held_error_and_drops_an_earlier_calls() {
     t.clear();
     assert_eq!(t.held(), None);
 }
+
+/// A plan re-armed for a later outer row drops the errors held for its members' regions in every layer, and no other: the
+/// layers around keep their own.
+#[test]
+fn a_re_armed_plan_drops_the_errors_held_for_its_members() {
+    let t = SpillTable::with_slots(2);
+    let hold = |text: &'static str, region| t.hold_for(HeldError { err: Error::host(text), payload: None }, region);
+    hold("outside", 1);
+    t.call_begin(&|_| false);
+    hold("member", 3);
+    t.drop_held(&|b| b == 4);
+    assert_eq!(t.held(), Some(Error::host("member")), "another plan's re-arm leaves it");
+    t.drop_held(&|b| b == 3);
+    assert_eq!(t.held(), Some(Error::host("outside")), "the earlier row's error is gone, the one around it stays");
+    hold("member again", 3);
+    assert_eq!(t.raise_held(), Some(Error::host("member again")), "the call's layer still holds its own first error");
+    t.call_end();
+    assert_eq!(t.held(), Some(Error::host("outside")));
+    t.drop_held(&|b| b == 1);
+    assert_eq!(t.held(), None);
+}

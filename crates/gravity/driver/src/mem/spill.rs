@@ -987,6 +987,20 @@ impl SpillTable {
         Some(h.err.clone()) // alloc: Cold
     }
 
+    /// The errors held for the regions of the pipelines `member` names are dropped, in whatever layer: those regions are reset
+    /// and filled again before they are read (`Entry::rearm_pulled`).
+    pub fn drop_held(&self, member: &dyn Fn(usize) -> bool) {
+        if self.nerrs.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut h = self.held_settled();
+        while let Some(i) = h.errs.iter().position(|x| member(x.1)) {
+            h.errs.remove(i);
+            h.marks.iter_mut().filter(|m| **m > i).for_each(|m| *m -= 1);
+        }
+        self.nerrs.store(h.errs.len(), Ordering::Release);
+    }
+
     /// An error is held for pipeline `region`'s region, in any layer.
     pub(crate) fn holds_for(&self, region: usize) -> bool {
         self.nerrs.load(Ordering::Acquire) != 0 && self.held.lock().unwrap_or_else(|p| p.into_inner()).errs.iter().any(|x| x.1 == region)

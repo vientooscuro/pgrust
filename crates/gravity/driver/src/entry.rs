@@ -1382,13 +1382,15 @@ impl Entry {
     /// place (`Node::reset_in_place`: its region, life and grant kept), so the next pull runs the producers again, each
     /// adopting its slot, and calls the pulled pipeline from its start. Its store's words are the owner run's (lowerv4
     /// ops/ctescan/lower.rs `eager_resets`). A lazy build among them whose reader is not (one of a set inside the plan, whose
-    /// first row runs the build, D4189), or waits for such a one in turn, waits for that reader again.
+    /// first row runs the build, D4189), or waits for such a one in turn, waits for that reader again. An error held for a
+    /// member's region is the earlier plan's: dropped, as a set's run drops its members' (`call_begin`).
     pub fn rearm_pulled(&mut self, exec: &mut Exec, members: &[u16]) -> Result<()> {
         let Some(&last) = members.last() else { return Ok(()) };
         exec.node.pull_rearm(last, members);
         // D3670: a recursive union's term set re-armed at a generation's first pull: the pulled pipeline (never a producer
         // run, `count_scan`'s other caller) runs again from its start, as PG's ExecRecursiveUnion rescans its term
         exec.node.count_scan(last as usize);
+        exec.node.spill.drop_held(&|b| members.iter().any(|&m| m as usize == b));
         let listed = |q: usize| members.iter().any(|&y| y as usize == q);
         for &m in members {
             let program = exec.node.program();
