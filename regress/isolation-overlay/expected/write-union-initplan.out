@@ -2,11 +2,12 @@ Parsed test spec with 1 sessions
 
 starting permutation: plain rows
 step plain: INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
 step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
 k|b
 -+-
-(0 rows)
+1|f
+2|f
+(2 rows)
 
 k|b
 -+-
@@ -47,7 +48,6 @@ k|b
 
 starting permutation: conflict rows
 step conflict: INSERT INTO xu SELECT k, false FROM xa UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb ON CONFLICT (k) DO UPDATE SET b = excluded.b;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
 step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
 k|b
 -+-
@@ -55,8 +55,8 @@ k|b
 
 k|b
 -+-
-1| 
-2| 
+1|f
+2|f
 (2 rows)
 
 
@@ -188,11 +188,12 @@ k|b
 
 starting permutation: volatile trows
 step volatile: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xn()) FROM xb;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
 step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
 k|v
 -+-
-(0 rows)
+1|0
+2|1
+(2 rows)
 
 k|b
 -+-
@@ -203,11 +204,12 @@ k|b
 
 starting permutation: stable trows
 step stable: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xs()) FROM xb;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
 step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
 k|v
 -+-
-(0 rows)
+1|0
+2|0
+(2 rows)
 
 k|b
 -+-
@@ -218,11 +220,12 @@ k|b
 
 starting permutation: stablexid trows
 step stablexid: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xi())::int FROM xb;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
 step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
 k|v
 -+-
-(0 rows)
+1|0
+2|0
+(2 rows)
 
 k|b
 -+-
@@ -309,11 +312,12 @@ k|b
 
 starting permutation: wrapped trows
 step wrapped: INSERT INTO xt SELECT k, v FROM (SELECT k, 0 v FROM xa UNION ALL SELECT k, (SELECT xn()) FROM xb OFFSET 0) s;
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
 step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
 k|v
 -+-
-(0 rows)
+1|0
+2|1
+(2 rows)
 
 k|b
 -+-
@@ -479,11 +483,12 @@ k|b
 
 starting permutation: conflictset vrows
 step conflictset: INSERT INTO xv SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xn2()) FROM xb ON CONFLICT (k) DO UPDATE SET v = (SELECT xn2());
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
 step vrows: SELECT * FROM xv ORDER BY k;
 k|v
 -+-
-(0 rows)
+1|0
+2|1
+(2 rows)
 
 
 starting permutation: onwrite trows
@@ -712,11 +717,12 @@ k|b
 
 starting permutation: secondarm trows
 step secondarm: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 0 FROM xb WHERE k >= (SELECT ten());
-ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
 step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
 k|v
 -+-
-(0 rows)
+1|0
+2|0
+(2 rows)
 
 k|b
 -+-
@@ -834,3 +840,383 @@ k|b
 2| 
 (2 rows)
 
+
+starting permutation: perrow rows
+step perrow: INSERT INTO xo SELECT xa.k, l.b FROM xa, LATERAL (SELECT (SELECT pg_current_xact_id_if_assigned() IS NULL WHERE xa.k > 0) AS b OFFSET 0) l UNION ALL SELECT k, false FROM xb;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: perrowmany rows
+step perrowmany: INSERT INTO xo SELECT g.k, l.b FROM generate_series(1, 3) g(k), LATERAL (SELECT (SELECT pg_current_xact_id_if_assigned() IS NULL WHERE g.k > 0) AS b OFFSET 0) l UNION ALL SELECT k + 10, false FROM xb;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: perrowfn trows
+step perrowfn: INSERT INTO xt SELECT g.k, l.n FROM generate_series(1, 3) g(k), LATERAL (SELECT (SELECT xn() WHERE g.k > 0) AS n OFFSET 0) l UNION ALL SELECT k + 10, -1 FROM xb;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: eacharm trows
+step eacharm: INSERT INTO xt SELECT k, 0 FROM xa WHERE k >= (SELECT tens()) UNION ALL SELECT k, 0 FROM xb WHERE k >= (SELECT tens()) RETURNING *;
+k|v
+-+-
+1|0
+2|0
+(2 rows)
+
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+1|0
+2|0
+(2 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: eacharmvol trows
+step eacharmvol: INSERT INTO xt SELECT k, (SELECT xn()) FROM xa UNION ALL SELECT k, (SELECT xn()) FROM xb UNION ALL SELECT k + 10, (SELECT xn()) FROM xb RETURNING *;
+ k|v
+--+-
+ 1|0
+ 2|1
+12|2
+(3 rows)
+
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+ k|v
+--+-
+ 1|0
+ 2|1
+12|2
+(3 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: manyrows tcount
+step manyrows: INSERT INTO xt SELECT g, 0 FROM generate_series(1, 700) g UNION ALL SELECT k + 1000, (SELECT xn()) FROM xb;
+step tcount: SELECT count(*), max(v) FROM xt;
+count|max
+-----+---
+  701|700
+(1 row)
+
+
+starting permutation: serialarms trows
+step serialarms: INSERT INTO xs2(k, v) SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xn3()) FROM xb RETURNING id, k, v;
+id|k|v
+--+-+-
+ 1|1|0
+ 2|2|1
+(2 rows)
+
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: parted trows
+step parted: INSERT INTO xp SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT count(*) FROM xa WHERE ten() = 1) + (SELECT xn()) FROM xb RETURNING *;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: sortedarm trows
+step sortedarm: INSERT INTO xt (SELECT k, (SELECT xn()) FROM xa ORDER BY k DESC LIMIT 2) UNION ALL (SELECT k, (SELECT xn()) FROM xb ORDER BY k DESC LIMIT 2);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: grouparm trows
+step grouparm: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, count(*) FROM xb WHERE (SELECT xn()) > 0 GROUP BY k;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: buildarm trows
+step buildarm: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT x.k, y.n FROM xb x LEFT JOIN (SELECT k, (SELECT xn()) AS n FROM xb OFFSET 0) y ON y.k = x.k;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: hashedarm trows
+step hashedarm: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM xb WHERE k NOT IN (SELECT k + xn() FROM xb);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union kept in its Materialize form over an arm that can raise or call a user or VOLATILE function, or an exec-pruned one (PostgreSQL may skip it) (D1486) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: joinarm trows
+step joinarm: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT x.k, (SELECT xn()) FROM xb x JOIN xu y ON y.k = x.k;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: countarm trows
+step countarm: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM (SELECT k FROM xb ORDER BY -k LIMIT (SELECT xn())) s;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: gatearm trows
+step gatearm: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM (SELECT k FROM xb ORDER BY -k OFFSET 0) s WHERE (SELECT xn()) = 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: aggcall trows
+step aggcall: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xn()) FROM xb UNION ALL SELECT 30, max(xn()) FROM xb;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: countcte trows
+step countcte: WITH w AS (INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM (SELECT k FROM xb ORDER BY -k LIMIT (SELECT xn())) s RETURNING k, v) SELECT * FROM w ORDER BY k;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 5))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: countxid trows
+step countxid: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM (SELECT k FROM xb ORDER BY -k LIMIT (SELECT CASE WHEN pg_current_xact_id_if_assigned() IS NULL THEN 0 ELSE 1 END)) s;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: hashedxid trows
+step hashedxid: INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM xb WHERE k NOT IN (SELECT CASE WHEN pg_current_xact_id_if_assigned() IS NULL THEN 2 ELSE 99 END FROM xb);
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: skiparms vrows
+step skiparms: INSERT INTO xv SELECT k, (SELECT xn2()) FROM xa UNION ALL SELECT k - 1, (SELECT xn2()) FROM xb ON CONFLICT (k) DO NOTHING RETURNING *;
+k|v
+-+-
+1|0
+(1 row)
+
+step vrows: SELECT * FROM xv ORDER BY k;
+k|v
+-+-
+1|0
+(1 row)
+
+
+starting permutation: twicearms vrows
+step twicearms: INSERT INTO xv SELECT k, (SELECT xn2()) FROM xa UNION ALL SELECT k - 1, (SELECT xn2()) FROM xb ON CONFLICT (k) DO UPDATE SET v = 7 RETURNING *;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+step vrows: SELECT * FROM xv ORDER BY k;
+k|v
+-+-
+(0 rows)
+
+
+starting permutation: upsertarms rows
+step upsertarms: INSERT INTO xu SELECT k, (SELECT xi()) FROM xa UNION ALL SELECT k + 1, (SELECT xi()) FROM xb ON CONFLICT (k) DO UPDATE SET b = excluded.b RETURNING *;
+k|b
+-+-
+1|t
+3|f
+(2 rows)
+
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1|t
+2| 
+3|f
+(3 rows)
+
+
+starting permutation: transarms trows
+step transarms: INSERT INTO xs3 SELECT k, (SELECT xn4()) FROM xa UNION ALL SELECT k, (SELECT xn4()) FROM xb;
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+k| v
+-+--
+2|31
+(1 row)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: rowcount trows
+step rowcount: DO 'DECLARE n int; BEGIN INSERT INTO xt SELECT k, (SELECT xn()) FROM xa UNION ALL SELECT k, (SELECT xn()) FROM xb; GET DIAGNOSTICS n = ROW_COUNT; INSERT INTO xt VALUES (100, n); END';
+step trows: SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k;
+  k|v
+---+-
+  1|0
+  2|1
+100|2
+(3 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: seqstate
+step seqstate: WITH q AS MATERIALIZED (SELECT g.k, (SELECT last_value FROM xq WHERE g.k > 0) AS v FROM generate_series(1, 3) g(k)) INSERT INTO xs4(k, v) SELECT k, v FROM q UNION ALL SELECT k + 7, (SELECT xn5()) FROM xb RETURNING *;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
