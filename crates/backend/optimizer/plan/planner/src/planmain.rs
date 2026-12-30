@@ -152,7 +152,7 @@ fn add_base_rels_to_query<'mcx>(
                 add_base_rels_to_query(run, child)?;
             }
         }
-        other => panic!("add_base_rels_to_query (initsplan.c): {other:?}; M2 join lane"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
     Ok(())
 }

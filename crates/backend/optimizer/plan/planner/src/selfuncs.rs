@@ -600,7 +600,7 @@ fn get_actual_variable_endpoint<'mcx>(
             exectuples::exec_clear_tuple(tableslot, mcx);
         }
         let Some(itup) = scan.xs_itup else {
-            panic!("no data returned for index-only scan");
+            types_error::raise_elog!("no data returned for index-only scan");
         };
         if scan.xs_recheck {
             break;
@@ -1814,7 +1814,7 @@ fn examine_simple_variable<'mcx>(
                 (root, up)
             } else {
                 up.ancestor(levelsup)
-                    .unwrap_or_else(|| panic!("bad levelsup for CTE \"{ctename}\""))
+                    .unwrap_or_else(|| types_error::raise_elog!("bad levelsup for CTE \"{ctename}\""))
             };
             // cte_list is SS_process_ctes' snapshot: a mid-preprocessing
             // ancestor (CTE cross-reference) has no sealed parse yet.
@@ -1824,7 +1824,7 @@ fn examine_simple_variable<'mcx>(
                 .position(|c| {
                     c.as_common_table_expr().expect("cteList cell").ctename == Some(ctename)
                 })
-                .unwrap_or_else(|| panic!("could not find CTE \"{ctename}\""));
+                .unwrap_or_else(|| types_error::raise_elog!("could not find CTE \"{ctename}\""));
             assert!(
                 ndx < cteroot.cte_plan_ids.len(),
                 "could not find plan for CTE \"{ctename}\""
@@ -1880,7 +1880,7 @@ fn examine_subroot_output<'mcx>(
         .iter()
         .find(|n| n.as_target_entry().expect("tlist cell").resno == varattno)
         .unwrap_or_else(|| {
-            panic!("subquery {} does not have attribute {varattno}", aliasname())
+            types_error::raise_elog!("subquery {} does not have attribute {varattno}", aliasname())
         });
     let ste = ste_node.as_target_entry().unwrap();
     assert!(!ste.resjunk, "subquery {} does not have attribute {varattno}", aliasname());
@@ -2634,7 +2634,7 @@ fn index_other_operands_eval_cost(
                 None
             }
             NodeTag::T_NullTest => None,
-            other => panic!("index_other_operands_eval_cost (selfuncs.c): {other:?}; M2 lane"),
+            other => return Err(types_error::elog_error(format!("unsupported indexqual type: {other:?}"))),
         };
         if let Some(op) = other_operand {
             let cost = crate::costsize::cost_qual_eval_node(Some(&mut *run), op)?;
@@ -2655,7 +2655,7 @@ fn index_orderby_operands_eval_cost(
         let clause = *run.root.expr_node(nid);
         let other_operand = match clause.node_tag() {
             NodeTag::T_OpExpr => clause.as_op_expr().unwrap().args.nth(1),
-            other => panic!("index_other_operands_eval_cost (selfuncs.c): {other:?} orderby"),
+            other => return Err(types_error::elog_error(format!("unsupported indexqual type: {other:?}"))),
         };
         let cost = crate::costsize::cost_qual_eval_node(Some(&mut *run), other_operand)?;
         qual_arg_cost += cost.startup + cost.per_tuple;
@@ -2955,7 +2955,7 @@ fn btcostestimate(
                     }
                     0
                 }
-                other => panic!("btcostestimate (selfuncs.c): indexqual {other:?}; M2 lane"),
+                other => return Err(types_error::elog_error(format!("unsupported indexqual type: {other:?}"))),
             };
             if clause_op != 0 {
                 let opfamily = bt_ip!(run, path_id).indexinfo.as_ref().unwrap().opfamily[indexcol as usize];
@@ -5639,7 +5639,7 @@ fn gincostestimate(
                             break;
                         }
                     }
-                    other => panic!("unsupported GIN indexqual type: {other:?}"),
+                    other => return Err(types_error::elog_error(format!("unsupported GIN indexqual type: {other:?}"))),
                 }
             }
         }

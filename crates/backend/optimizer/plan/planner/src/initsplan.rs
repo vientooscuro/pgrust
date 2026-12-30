@@ -1500,13 +1500,10 @@ fn deconstruct_recurse<'mcx>(
                     joinlist.push(JoinlistNode::Sub(pair));
                     Ok((qualscope, inner_join_rels, joinlist))
                 }
-                other => panic!(
-                    "deconstruct_recurse (initsplan.c): {other:?} arm; join-outer lane covers \
-                     INNER/LEFT/FULL/SEMI/ANTI (RIGHT flips in reduce_outer_joins)"
-                ),
+                other => return Err(types_error::elog_error(format!("unrecognized join type: {other:?}"))),
             }
         }
-        other => panic!("deconstruct_recurse (initsplan.c): {other:?} jointree item; M2 join lane"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
 }
 
@@ -1930,7 +1927,7 @@ fn distribute_qual_to_rels<'mcx>(
                 return Ok(());
             }
         }
-        panic!("failed to postpone qual containing lateral reference");
+        types_error::raise_elog!("failed to postpone qual containing lateral reference");
     }
     assert!(
         crate::relnode::relids_is_unset(ojscope) || relids_is_subset(&relids, ojscope),

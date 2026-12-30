@@ -229,7 +229,7 @@ fn get_matching_partitions_planner<'mcx>(
                 )?;
                 results[c.step_id as usize] = Some(res);
             }
-            other => panic!("invalid pruning step type: {other:?}"),
+            other => return Err(types_error::elog_error(format!("invalid pruning step type: {other:?}"))),
         }
     }
     let final_result = results[num_steps - 1].as_ref().expect("final step evaluated");
@@ -370,7 +370,7 @@ fn perform_pruning_base_step_planner<'mcx>(
                 },
             )
         }
-        other => panic!("unexpected partition strategy: {}", other as char),
+        other => return Err(types_error::elog_error(format!("unexpected partition strategy: {}", other as char))),
     };
     if let Some(e) = sup_err.into_inner() {
         return Err(e);
@@ -590,7 +590,7 @@ fn step_id_of(step: Node<'_>) -> i32 {
         NodeTag::T_PartitionPruneStepCombine => {
             step.as_partition_prune_step_combine().unwrap().step_id
         }
-        other => panic!("invalid pruning step type: {other:?}"),
+        other => types_error::raise_elog!("invalid pruning step type: {other:?}"),
     }
 }
 
@@ -682,7 +682,7 @@ fn gen_prune_steps_from_opexps<'mcx>(
                     );
                     hash_clauses[pc.op_strategy as usize].push(pc);
                 }
-                other => panic!("invalid partition strategy: {}", other as char),
+                other => return Err(types_error::elog_error(format!("invalid partition strategy: {}", other as char))),
             }
         }
         if !consider_next_key {
@@ -823,7 +823,7 @@ fn gen_prune_steps_from_opexps<'mcx>(
                 }
             }
         }
-        other => panic!("invalid partition strategy: {}", other as char),
+        other => return Err(types_error::elog_error(format!("invalid partition strategy: {}", other as char))),
     }
     Ok(opsteps)
 }
@@ -1154,7 +1154,7 @@ fn match_clause_to_partition_key<'mcx>(
                         op_righttype,
                         HASHEXTENDED_PROC,
                     )?,
-                    other => panic!("invalid partition strategy: {}", other as char),
+                    other => return Err(types_error::elog_error(format!("invalid partition strategy: {}", other as char))),
                 };
                 if f == InvalidOid {
                     return Ok(PartClauseMatchStatus::NoMatch);

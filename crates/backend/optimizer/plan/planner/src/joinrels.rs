@@ -144,8 +144,13 @@ pub fn standard_join_search<'mcx>(
     levels_needed: usize,
     initial_rels: PgVec<'mcx, RelId>,
 ) -> PgResult<RelId> {
-    Ok(search_levels(run, levels_needed, initial_rels)?
-        .unwrap_or_else(|| panic!("failed to build any {levels_needed}-way joins")))
+    search_levels(run, levels_needed, initial_rels)?.ok_or_else(|| no_join(levels_needed))
+}
+
+#[cold]
+#[inline(never)]
+fn no_join(level: usize) -> Box<types_error::PgError> {
+    types_error::elog_error(format!("failed to build any {level}-way joins"))
 }
 
 // An optional prefix may not form a legal join on its own. Always
@@ -253,7 +258,7 @@ fn join_search_one_level(run: &mut PlannerRun<'_>, level: usize) -> PgResult<()>
             && run.root.join_info_list.is_empty()
             && !run.root.hasLateralRTEs
         {
-            panic!("failed to build any {level}-way joins");
+            return Err(no_join(level));
         }
     }
     Ok(())
@@ -661,7 +666,7 @@ pub(crate) fn populate_joinrel_with_paths<'mcx>(
             // C's default arm: SpecialJoinInfos carry only LEFT/FULL/SEMI/
             // ANTI (deconstruct_jointree) plus the fabricated INNER; all
             // arms above cover them, same as C.
-            other => panic!("unrecognized join type: {other}"),
+            other => return Err(types_error::elog_error(format!("unrecognized join type: {other}"))),
         }
     }
     try_partitionwise_join(run, rel1, rel2, joinrel, sjinfo, restrictlist)
@@ -1112,7 +1117,7 @@ fn build_joinrel_tlist<'mcx>(
         }
         let var = node
             .as_var()
-            .unwrap_or_else(|| panic!("unexpected node type in rel targetlist: {:?}", node.node_tag()));
+            .unwrap_or_else(|| types_error::raise_elog!("unexpected node type in rel targetlist: {:?}", node.node_tag()));
         if var.varno == types_nodes::primnodes::ROWID_VAR {
             // relnode.c:1176-1184: UPDATE/DELETE/MERGE row identity vars are
             // always needed; width from the RowIdentityVarInfo. Never nulled
@@ -1309,7 +1314,7 @@ fn try_partitionwise_join<'mcx>(
                     continue;
                 }
             }
-            other => panic!("try_partitionwise_join (joinrels.c): jointype {other}"),
+            other => return Err(types_error::elog_error(format!("unrecognized join type: {other}"))),
         }
 
         // An entirely-pruned child has no paths: reject partitionwise join

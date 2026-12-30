@@ -265,7 +265,7 @@ fn pull_up_union_leaf_queries<'mcx>(
                 leftmost_remap,
             )
         }
-        other => panic!("pull_up_union_leaf_queries (prepjointree.c): {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
 }
 
@@ -448,7 +448,7 @@ fn is_simple_union_all_recurse<'mcx>(
                 col_types,
             )?)
         }
-        other => panic!("is_simple_union_all_recurse (prepjointree.c): {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
 }
 
@@ -530,10 +530,7 @@ fn find_pullable_subquery<'mcx>(
             find_pullable_subquery(parse, j.larg, loj, target, kept)?;
             find_pullable_subquery(parse, j.rarg, loj, target, kept)?;
         }
-        other => panic!(
-            "pull_up_subqueries_recurse (prepjointree.c): {other:?} jointree arm; \
-             M2 join lane"
-        ),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
     Ok(())
 }
@@ -562,7 +559,7 @@ pub(crate) fn get_relids_in_jointree<'mcx>(
                 out.add_member(mcx, j.rtindex)?;
             }
         }
-        other => panic!("get_relids_in_jointree (prepjointree.c): {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
     Ok(())
 }
@@ -610,7 +607,7 @@ fn jointree_contains_lateral_outer_refs<'mcx>(
             };
             Ok(restricted && quals_unsafe(j.quals)?)
         }
-        other => panic!("jointree_contains_lateral_outer_refs (prepjointree.c): {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
 }
 
@@ -1781,7 +1778,7 @@ pub(crate) fn get_relids_in_jointree_no_inner<'mcx>(
                 out.add_member(mcx, j.rtindex)?;
             }
         }
-        other => panic!("get_relids_in_jointree (prepjointree.c): {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
     Ok(())
 }
@@ -1807,7 +1804,7 @@ fn get_relids_in_jointree_base<'mcx>(
             get_relids_in_jointree_base(mcx, j.larg, out)?;
             get_relids_in_jointree_base(mcx, j.rarg, out)?;
         }
-        other => panic!("get_relids_in_jointree (prepjointree.c): {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
     Ok(())
 }
@@ -2547,11 +2544,11 @@ fn get_nullingrels_recurse<'mcx>(
                     get_nullingrels_recurse(mcx, j.larg, &local, info)?;
                     get_nullingrels_recurse(mcx, j.rarg, upper_nullingrels, info)?;
                 }
-                other => panic!("get_nullingrels_recurse: unrecognized join type: {other:?}"),
+                other => return Err(types_error::elog_error(format!("unrecognized join type: {other:?}"))),
             }
             Ok(())
         }
-        other => panic!("get_nullingrels_recurse: unrecognized node type: {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
 }
 
@@ -3245,7 +3242,7 @@ fn replace_in_sibling_jointree<'mcx>(
                 },
             )
         }
-        other => panic!("replace_vars_in_jointree (prepjointree.c): {other:?} jointree arm"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
 }
 
@@ -3867,7 +3864,7 @@ fn reduce_outer_joins_pass1<'mcx>(mcx: Mcx<'mcx>, node: Node<'mcx>) -> PgResult<
                 result.sub_states.push(sub);
             }
         }
-        other => panic!("reduce_outer_joins_pass1 (prepjointree.c): {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
     Ok(result)
 }
@@ -3911,7 +3908,7 @@ fn reduce_outer_joins_pass2<'mcx>(
     }
     let j = node
         .as_join_expr()
-        .unwrap_or_else(|| panic!("reduce_outer_joins_pass2: reached {:?}", node.node_tag()));
+        .unwrap_or_else(|| types_error::raise_elog!("reached base rel: {:?}", node.node_tag()));
     let rtindex = j.rtindex;
     let mut jointype = j.jointype;
     let (mut larg, mut rarg) = (j.larg, j.rarg);
@@ -3950,9 +3947,7 @@ fn reduce_outer_joins_pass2<'mcx>(
             }
         }
         types_nodes::JoinType::JOIN_SEMI | types_nodes::JoinType::JOIN_ANTI => {}
-        other => panic!(
-            "reduce_outer_joins_pass2 (prepjointree.c): unrecognized join type {other:?}"
-        ),
+        other => return Err(types_error::elog_error(format!("unrecognized join type: {other:?}"))),
     }
 
     // JOIN_RIGHT -> JOIN_LEFT by swapping inputs.

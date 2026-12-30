@@ -405,7 +405,7 @@ fn set_rel_size(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> PgResult<()
         RTEKind::RTE_RESULT => {
             crate::costsize::set_result_size_estimates(run, rel)?;
         }
-        other => panic!("set_rel_size (allpaths.c): {other:?}; M2 scan lane"),
+        other => return Err(types_error::elog_error(format!("unexpected rtekind: {other:?}"))),
     }
     debug_assert!(
         run.root.rel(rel).rows > 0.0 || crate::joinrels::is_dummy_rel(&run.root, rel)
@@ -759,7 +759,7 @@ fn set_rel_pathlist(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> PgResul
             RTEKind::RTE_CTE => {} // fully handled during set_rel_size
             RTEKind::RTE_NAMEDTUPLESTORE => set_namedtuplestore_pathlist(run, rel)?,
             RTEKind::RTE_RESULT => set_result_pathlist(run, rel)?,
-            other => panic!("set_rel_pathlist (allpaths.c): {other:?}; M2 scan lane"),
+            other => return Err(types_error::elog_error(format!("unexpected rtekind: {other:?}"))),
         }
     }
 

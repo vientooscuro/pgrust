@@ -55,7 +55,7 @@ pub fn ss_process_ctes<'mcx>(run: &mut PlannerRun<'mcx>, parse: &Query<'mcx>) ->
         let tlist = crate::pathkeys::extract_subquery_tlist(run, best_path);
         run.pop_root_to_subroot();
         if !run.root.plan_params.is_empty() {
-            panic!("SS_process_ctes (subselect.c): unexpected outer reference in CTE query");
+            types_error::raise_elog!("unexpected outer reference in CTE query");
         }
 
         let (first_col_type, first_col_typmod, first_col_collation) =
@@ -365,7 +365,7 @@ pub fn set_worktable_pathlist(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) 
     };
     assert!(wt_param >= 0, "could not find param ID for CTE \"{ctename}\"");
     let nr_rows = {
-        let pid = nr_path.unwrap_or_else(|| panic!("could not find path for CTE \"{ctename}\""));
+        let pid = nr_path.unwrap_or_else(|| types_error::raise_elog!("could not find path for CTE \"{ctename}\""));
         if up == 0 {
             run.root.path(pid).base().rows
         } else {
@@ -402,7 +402,7 @@ fn resolve_cte_plan(run: &PlannerRun<'_>, rte: &RangeTblEntry<'_>) -> (i32, i32)
         .position(|c| {
             c.as_common_table_expr().expect("cteList cell").ctename == Some(ctename)
         })
-        .unwrap_or_else(|| panic!("could not find CTE \"{ctename}\""));
+        .unwrap_or_else(|| types_error::raise_elog!("could not find CTE \"{ctename}\""));
     assert!(
         ndx < cteroot.cte_plan_ids.len(),
         "could not find plan for CTE \"{ctename}\""
@@ -420,7 +420,7 @@ fn resolve_cte_plan(run: &PlannerRun<'_>, rte: &RangeTblEntry<'_>) -> (i32, i32)
                 .expect("init_plans holds SubPlan nodes");
             (sp.plan_id == plan_id).then(|| sp.setParam.nth(0))
         })
-        .unwrap_or_else(|| panic!("could not find plan for CTE \"{ctename}\""));
+        .unwrap_or_else(|| types_error::raise_elog!("could not find plan for CTE \"{ctename}\""));
     (plan_id, cte_param)
 }
 

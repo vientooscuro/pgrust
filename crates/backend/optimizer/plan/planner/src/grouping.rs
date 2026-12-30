@@ -758,7 +758,7 @@ pub(crate) fn preprocess_groupclause<'mcx>(
                     n.as_sort_group_clause().expect("groupClause cell").tleSortGroupRef
                         == r as u32
                 })
-                .unwrap_or_else(|| panic!("ORDER/GROUP BY expression not found in list"));
+                .unwrap_or_else(|| types_error::raise_elog!("ORDER/GROUP BY expression not found in list"));
             new_groupclause.push(cl);
         }
         let mut ids: mcx::PgVec<'mcx, types_pathnodes::NodeId> = mcx::PgVec::new_in(mcx);

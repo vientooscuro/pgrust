@@ -150,7 +150,7 @@ fn recurse_set_operations<'mcx>(
         postprocess_setop_rel(run, rel)?;
         Ok((rel, tlist, trivial))
     } else {
-        panic!("recurse_set_operations (prepunion.c): unrecognized node {:?}", set_op.node_tag());
+        types_error::raise_elog!("unrecognized node type: {:?}", set_op.node_tag());
     }
 }
 
@@ -764,7 +764,7 @@ fn generate_nonunion_paths<'mcx>(
         (SetOperation::SETOP_INTERSECT, true) => SETOPCMD_INTERSECT_ALL,
         (SetOperation::SETOP_EXCEPT, false) => SETOPCMD_EXCEPT,
         (SetOperation::SETOP_EXCEPT, true) => SETOPCMD_EXCEPT_ALL,
-        (other, _) => panic!("unrecognized set op: {other:?}"),
+        (other, _) => return Err(types_error::elog_error(format!("unrecognized set op: {other:?}"))),
     };
 
     if can_hash {

@@ -1128,6 +1128,40 @@ fn an_error_of_the_publication_never_reaches_the_client() {
     assert_eq!(PUBLICATIONS.with(RefCell::take).len(), 1);
 }
 
+thread_local! {
+    static PLANNER_RAISES: Cell<bool> = const { Cell::new(false) };
+}
+
+fn raise_in_planner(_query_id: i64) {
+    if PLANNER_RAISES.take() {
+        types_error::raise_elog!("failed to build any {}-way joins", 4);
+    }
+}
+
+// C's elog(ERROR) in the planner, raised where no PgResult is returned: the statement's error (XX000), and neither its
+// session nor another one ends.
+#[test]
+fn an_elog_of_the_planner_ends_its_statement_alone() {
+    static TAP: Once = Once::new();
+    install_fixtures();
+    TAP.call_once(|| planner::tap_planner_enter::install(raise_in_planner));
+    let run = |sql: &str| run_session([unnamed_execute(sql, b"42"), sync_msg(), unnamed_execute(sql, b"43"), sync_msg()].concat());
+    let types = |wire: &[u8]| frames(wire).iter().map(|f| f.0 as char).collect::<String>();
+    let (failed, go) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        go.recv().unwrap();
+        run_session([unnamed_execute("select $1 as beside", b"42"), sync_msg()].concat())
+    });
+    PLANNER_RAISES.set(true);
+    let wire = run("select $1 as raised");
+    failed.send(()).unwrap();
+    assert_eq!(types(&wire), "Z1EZ12DCZ");
+    let error = frames(&wire).into_iter().find(|(t, _)| *t == b'E').unwrap().1;
+    assert_eq!((error_field(&error, b'S').as_deref(), error_field(&error, b'C').as_deref()), (Some("ERROR"), Some("XX000")));
+    assert_eq!(error_field(&error, b'M').as_deref(), Some("failed to build any 4-way joins"));
+    assert_eq!(types(&other.join().unwrap()), "Z12DCZ");
+}
+
 // An execution that met a value it rejects is published like a completed one, after its error is out.
 #[test]
 fn an_execute_that_rejects_a_value_is_published_too() {

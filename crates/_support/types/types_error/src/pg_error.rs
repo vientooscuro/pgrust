@@ -739,6 +739,23 @@ pub fn pg_error_from_panic(
     }
 }
 
+/// C's `elog(ERROR, message)`: an internal error (XX000).
+#[cold]
+#[inline(never)]
+pub fn elog_error(message: String) -> Box<PgError> {
+    Box::new(PgError::error(message))
+}
+
+/// C's `elog(ERROR, ...)` in a function that returns no `PgResult`: the error is the panic's payload, which the statement's
+/// boundary reports as any ereport (`pg_error_from_panic`). Only for what C raises: a broken invariant (an `Assert`, a
+/// Rust-only "cannot happen") stays a `panic!`, which stops the server.
+#[macro_export]
+macro_rules! raise_elog {
+    ($($message:tt)*) => {
+        ::std::panic::panic_any($crate::elog_error(::std::format!($($message)*)))
+    };
+}
+
 pub fn nonzero_position(position: i32) -> Option<i32> {
     (position != 0).then_some(position)
 }

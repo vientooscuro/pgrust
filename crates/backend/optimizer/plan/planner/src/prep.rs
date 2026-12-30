@@ -457,9 +457,7 @@ fn remove_useless_results_recurse<'mcx>(
                     }
                 }
                 JoinType::JOIN_FULL | JoinType::JOIN_ANTI => {}
-                other => panic!(
-                    "remove_useless_results_recurse (prepjointree.c): join type {other:?}"
-                ),
+                other => return Err(types_error::elog_error(format!("unrecognized join type: {other:?}"))),
             }
             if lres.is_none() && rres.is_none() && !slot.changed {
                 return Ok(None);
@@ -479,7 +477,7 @@ fn remove_useless_results_recurse<'mcx>(
                 },
             )?))
         }
-        other => panic!("remove_useless_results_recurse (prepjointree.c): {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
 }
 
@@ -700,9 +698,7 @@ fn collect_jointree_relids<'mcx>(
             walk(mcx, j.larg, out)?;
             walk(mcx, j.rarg, out)?;
         } else {
-            panic!(
-                "get_relids_in_jointree (prepjointree.c): {:?} jointree node",
-                node.node_tag()
+            types_error::raise_elog!("unrecognized node type: {:?}", node.node_tag()
             );
         }
         Ok(())

@@ -168,9 +168,7 @@ fn pull_up_sublinks_jointree_recurse<'mcx>(
                         newj.with_mut::<types_nodes::JoinExpr, _>(|nj| nj.quals = j.quals)
                     };
                 }
-                other => panic!(
-                    "pull_up_sublinks_jointree_recurse (prepjointree.c): {other:?} arm"
-                ),
+                other => return Err(types_error::elog_error(format!("unrecognized join type: {other:?}"))),
             }
             let mut relids = types_nodes::Bitmapset::empty();
             relids.add_members(mcx, &leftrelids)?;
@@ -180,9 +178,7 @@ fn pull_up_sublinks_jointree_recurse<'mcx>(
             }
             Ok((result, relids))
         }
-        other => panic!(
-            "pull_up_sublinks_jointree_recurse (prepjointree.c): {other:?} jointree node"
-        ),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
 }
 
@@ -2608,7 +2604,7 @@ fn finalize_plan<'mcx>(
                 finalize_primnode(run, root, w, &mut paramids)?;
             }
         }
-        other => panic!("finalize_plan (subselect.c): {other:?}; M2 plan lane"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
 
     let scan_params = scan_owned.as_ref().unwrap_or(scan_params);

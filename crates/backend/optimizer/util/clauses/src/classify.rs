@@ -1143,7 +1143,7 @@ pub type MultiBitmapset<'mcx> = mcx::PgVec<'mcx, Bitmapset<'mcx>>;
 #[inline(never)]
 fn negative_mbms_index() -> ! {
     // C divergence: elog(ERROR, "negative multibitmapset member index not allowed").
-    panic!("negative multibitmapset member index not allowed");
+    types_error::raise_elog!("negative multibitmapset member index not allowed");
 }
 
 pub fn mbms_add_member<'mcx>(

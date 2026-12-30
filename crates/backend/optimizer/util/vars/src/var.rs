@@ -1068,7 +1068,7 @@ fn alias_relid_set<'mcx>(
                 }
             }
             let jtnode =
-                jtnode.unwrap_or_else(|| panic!("could not find join node {rti}"));
+                jtnode.unwrap_or_else(|| types_error::raise_elog!("could not find join node {rti}"));
             join_relids_no_inner(mcx, jtnode, &mut out)?;
         } else {
             out.add_member(mcx, rti)?;
@@ -1097,7 +1097,7 @@ fn find_jointree_node_for_rel<'mcx>(node: Node<'mcx>, relid: i32) -> Option<Node
             find_jointree_node_for_rel(j.larg, relid)
                 .or_else(|| find_jointree_node_for_rel(j.rarg, relid))
         }
-        other => panic!("find_jointree_node_for_rel (prepjointree.c): {other:?}"),
+        other => types_error::raise_elog!("unrecognized node type: {other:?}"),
     }
 }
 
@@ -1125,7 +1125,7 @@ fn join_relids_no_inner<'mcx>(
                 out.add_member(mcx, j.rtindex)?;
             }
         }
-        other => panic!("get_relids_in_jointree (prepjointree.c): {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
     Ok(())
 }

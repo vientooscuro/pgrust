@@ -1830,9 +1830,7 @@ pub fn cost_bitmap_tree_node(run: &PlannerRun<'_>, path_id: types_pathnodes::Pat
         ),
         PathNode::BitmapAndPath(ap) => (ap.path.total_cost, ap.bitmapselectivity),
         PathNode::BitmapOrPath(op) => (op.path.total_cost, op.bitmapselectivity),
-        other => panic!(
-            "cost_bitmap_tree_node (costsize.c): pathtype {}",
-            other.base().pathtype
+        other => types_error::raise_elog!("unrecognized node type: {}", other.base().pathtype
         ),
     }
 }
@@ -1909,9 +1907,7 @@ fn get_indexpath_pages(run: &PlannerRun<'_>, path_id: types_pathnodes::PathId) -
             .iter()
             .map(|&q| get_indexpath_pages(run, q))
             .sum(),
-        other => panic!(
-            "get_indexpath_pages (costsize.c): pathtype {}",
-            other.base().pathtype
+        other => types_error::raise_elog!("unrecognized node type: {}", other.base().pathtype
         ),
     }
 }
@@ -2775,7 +2771,7 @@ pub fn expr_type_typmod(node: Node<'_>) -> (u32, i32) {
                     let tent = sl
                         .subselect
                         .as_query()
-                        .unwrap_or_else(|| panic!("cannot get type for untransformed sublink"))
+                        .unwrap_or_else(|| types_error::raise_elog!("cannot get type for untransformed sublink"))
                         .targetList
                         .first()
                         .expect("sublink tlist")
@@ -4976,7 +4972,7 @@ fn calc_joinrel_size_estimate<'mcx>(
             }
             nrows * pselec
         }
-        other => panic!("calc_joinrel_size_estimate (costsize.c): jointype {other}"),
+        other => return Err(types_error::elog_error(format!("unrecognized join type: {other}"))),
     };
     Ok(crate::clamp_row_est(nrows))
 }

@@ -1056,7 +1056,7 @@ fn expand_indexqual_rowcompare<'mcx>(
         op_strategy = match op_strategy {
             s if s == BTLessStrategyNumber as i32 => BTLessEqualStrategyNumber as i32,
             s if s == BTGreaterStrategyNumber as i32 => BTGreaterEqualStrategyNumber as i32,
-            other => panic!("unexpected strategy number {other}"),
+            other => return Err(types_error::elog_error(format!("unexpected strategy number {other}"))),
         };
         let mut ops = PgVec::new_in(mcx);
         for k in 0..matching_cols {
@@ -2725,9 +2725,7 @@ fn find_indexpath_quals<'mcx>(
                 preds.push(*run.root.expr_node(pid));
             }
         }
-        other => panic!(
-            "find_indexpath_quals (indxpath.c): pathtype {}",
-            other.base().pathtype
+        other => types_error::raise_elog!("unrecognized node type: {}", other.base().pathtype
         ),
     }
 }

@@ -1517,7 +1517,7 @@ pub fn function_selectivity<'mcx>(
             )?;
             if result.as_usize() == addr {
                 if !(0.0..=1.0).contains(&req.selectivity) {
-                    panic!("invalid function selectivity: {}", req.selectivity);
+                    types_error::raise_elog!("invalid function selectivity: {}", req.selectivity);
                 }
                 return Ok(req.selectivity);
             }
@@ -1918,7 +1918,7 @@ pub fn has_row_triggers(
         CMD_UPDATE => t.trig_update_after_row || t.trig_update_before_row,
         CMD_DELETE => t.trig_delete_after_row || t.trig_delete_before_row,
         CMD_MERGE => false,
-        other => panic!("unrecognized CmdType: {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized CmdType: {other:?}"))),
     })
 }
 
@@ -1940,7 +1940,7 @@ pub fn has_transition_tables(
         CMD_UPDATE => t.trig_update_old_table || t.trig_update_new_table,
         CMD_DELETE => t.trig_delete_old_table,
         CMD_MERGE => false,
-        other => panic!("unrecognized CmdType: {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized CmdType: {other:?}"))),
     })
 }
 

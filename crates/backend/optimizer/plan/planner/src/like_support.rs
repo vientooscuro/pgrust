@@ -657,7 +657,7 @@ fn const_node<'mcx>(mcx: Mcx<'mcx>, pc: PrefixConst) -> PgResult<types_nodes::No
         TEXTOID | BPCHAROID => (DEFAULT_COLLATION_OID, -1),
         NAMEOID => (C_COLLATION_OID, NAMEDATALEN),
         BYTEAOID => (0, -1),
-        other => panic!("string_to_const (like_support.c): datatype {other}"),
+        other => return Err(types_error::elog_error(format!("unexpected datatype in string_to_const: {other}"))),
     };
     types_nodes::Node::mk(
         mcx,

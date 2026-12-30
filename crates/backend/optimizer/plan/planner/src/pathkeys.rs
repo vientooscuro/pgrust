@@ -27,7 +27,7 @@ pub fn get_sortgroupclause_expr<'mcx>(
             return tle.expr;
         }
     }
-    panic!("ORDER/GROUP BY expression not found in targetlist");
+    types_error::raise_elog!("ORDER/GROUP BY expression not found in targetlist");
 }
 
 // The _extended form with remove_redundant/remove_group_rtindex/
@@ -235,7 +235,7 @@ pub fn build_expression_pathkey<'mcx>(
     create_it: bool,
 ) -> PgResult<PgVec<'mcx, PathKey>> {
     let (opfamily, opcintype, cmptype) = lsyscache::amop::get_ordering_op_properties(opno)?
-        .unwrap_or_else(|| panic!("operator {opno} is not a valid ordering operator"));
+        .unwrap_or_else(|| types_error::raise_elog!("operator {opno} is not a valid ordering operator"));
     let collation = expr_collation(expr);
     let cpathkey = make_pathkey_from_sortinfo(
         run,
@@ -265,7 +265,7 @@ pub fn make_pathkey_from_sortop<'mcx>(
     sortref: u32,
 ) -> PgResult<PathKey> {
     let (opfamily, opcintype, _cmptype) = lsyscache::amop::get_ordering_op_properties(ordering_op)?
-        .unwrap_or_else(|| panic!("operator {ordering_op} is not a valid ordering operator"));
+        .unwrap_or_else(|| types_error::raise_elog!("operator {ordering_op} is not a valid ordering operator"));
     let collation = expr_collation(expr);
     Ok(make_pathkey_from_sortinfo(
         run,
@@ -960,7 +960,7 @@ pub fn make_inner_pathkeys_for_merge<'mcx>(
         let (oeclass, ieclass) = mergeclause_outer_inner_ecs(run, rid);
         if oeclass != lastoeclass {
             let Some(&opk) = lop.next() else {
-                panic!("too few pathkeys for mergeclauses");
+                types_error::raise_elog!("too few pathkeys for mergeclauses");
             };
             opathkey = Some(opk);
             lastoeclass = opk.pk_eclass;
@@ -1277,7 +1277,7 @@ pub fn expr_collation(node: Node<'_>) -> u32 {
                         .subselect
                         .as_query()
                         .unwrap_or_else(|| {
-                            panic!("cannot get collation for untransformed sublink")
+                            types_error::raise_elog!("cannot get collation for untransformed sublink")
                         })
                         .targetList
                         .first()

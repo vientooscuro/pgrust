@@ -64,7 +64,7 @@ pub fn find_base_rel_ignore_join(run: &crate::run::PlannerRun<'_>, relid: i32) -
             }
         }
     }
-    panic!("no relation entry for relid {relid} (find_base_rel_ignore_join)");
+    types_error::raise_elog!("no relation entry for relid {relid} (find_base_rel_ignore_join)");
 }
 
 // build_simple_rel (relnode.c): a RELATION rel's userid is its
@@ -149,7 +149,7 @@ pub fn build_simple_rel<'mcx>(
                 rel.attr_needed.push(relids_empty());
             }
         }
-        other => panic!("build_simple_rel (relnode.c): rtekind {other:?}; M2 scan lane"),
+        other => return Err(types_error::elog_error(format!("unrecognized RTE kind: {other:?}"))),
     }
 
     let id = run.root.alloc_rel(rel);
@@ -225,7 +225,7 @@ pub fn build_simple_rel_child<'mcx>(
                 rel.attr_needed.push(relids_empty());
             }
         }
-        other => panic!("build_simple_rel (relnode.c): child rtekind {other:?}"),
+        other => return Err(types_error::elog_error(format!("unrecognized RTE kind: {other:?}"))),
     }
     rel.parent = Some(parent);
     let top = root.rel(parent).top_parent.unwrap_or(parent);
@@ -626,7 +626,7 @@ fn set_joinrel_partition_key_exprs<'mcx>(
                     }
                 }
             }
-            other => panic!("set_joinrel_partition_key_exprs (relnode.c): jointype {other}"),
+            other => return Err(types_error::elog_error(format!("unrecognized join type: {other}"))),
         }
         partexprs.push(partexpr);
         nullable_partexprs.push(nullable_partexpr);

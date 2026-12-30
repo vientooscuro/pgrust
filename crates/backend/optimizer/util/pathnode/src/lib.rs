@@ -1598,7 +1598,7 @@ pub fn create_gather_merge_path<'mcx>(
     // The subpath must already deliver the order: createplan.c cannot add a
     // sort here (the sort expressions might not be parallel safe).
     if !types_pathnodes::pathkeys_contained_in(&pathkeys, &sub.pathkeys) {
-        panic!("gather merge input not sufficiently sorted");
+        types_error::raise_elog!("gather merge input not sufficiently sorted");
     }
     let num_workers = sub.parallel_workers;
     let (input_disabled, input_startup, input_total) =

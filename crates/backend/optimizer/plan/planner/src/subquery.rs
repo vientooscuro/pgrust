@@ -835,7 +835,7 @@ fn preprocess_jointree_quals<'mcx>(
                 },
             )
         }
-        other => panic!("preprocess_qual_conditions (planner.c): {other:?}; M2 join lane"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other:?}"))),
     }
 }
 

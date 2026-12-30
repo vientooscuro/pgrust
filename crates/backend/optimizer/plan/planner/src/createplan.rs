@@ -88,10 +88,7 @@ fn create_plan_recurse<'mcx>(
         PathNode::LockRowsPath(_) => create_lockrows_plan(run, path_id, flags),
         PathNode::UniquePath(_) => create_unique_plan(run, path_id, flags),
         PathNode::ModifyTablePath(_) => create_modifytable_plan(run, path_id),
-        other => panic!(
-            "create_plan_recurse (createplan.c): pathtype {}; M2 plan lane",
-            other.base().pathtype
-        ),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {}", other.base().pathtype))),
     }
 }
 
@@ -532,7 +529,7 @@ fn create_scan_plan<'mcx>(
         t if t == crate::pathnode::tag16(NodeTag::T_ForeignScan) => {
             create_foreignscan_plan(run, best_path, tlist, scan_clauses)?
         }
-        other => panic!("create_scan_plan (createplan.c): pathtype {other}; M2 scan lane"),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {other}"))),
     };
 
     if !gating_clauses.is_nil() {
@@ -2040,10 +2037,7 @@ fn create_bitmap_subplan<'mcx>(
                 ip.path.parallel_safe,
                 ip.indexinfo.as_ref().expect("indexinfo set").indpred,
             ),
-            other => panic!(
-                "create_bitmap_subplan (createplan.c): pathtype {}",
-                other.base().pathtype
-            ),
+            other => return Err(types_error::elog_error(format!("unrecognized node type: {}", other.base().pathtype))),
         }
     };
 
@@ -2235,7 +2229,7 @@ fn fix_indexqual_clause<'mcx>(
                 },
             )
         }
-        other => panic!("fix_indexqual_clause (createplan.c): {other:?}; M2 lane"),
+        other => return Err(types_error::elog_error(format!("unsupported indexqual type: {other:?}"))),
     }
 }
 
@@ -2264,7 +2258,7 @@ fn fix_indexqual_operand<'mcx>(
                 return Node::mk(mcx, newvar);
             }
         }
-        panic!("index key does not match expected index column");
+        types_error::raise_elog!("index key does not match expected index column");
     }
     let mut pos = 0usize;
     for i in 0..indexcol as usize {
@@ -2289,7 +2283,7 @@ fn fix_indexqual_operand<'mcx>(
             0,
         );
     }
-    panic!("index key does not match expected index column");
+    types_error::raise_elog!("index key does not match expected index column");
 }
 
 // create_projection_plan (createplan.c).
@@ -2745,7 +2739,7 @@ fn create_group_plan<'mcx>(run: &mut PlannerRun<'mcx>, path_id: PathId) -> PgRes
         let tle_node = subplan_tlist
             .iter()
             .find(|n| n.as_target_entry().expect("tlist cell").ressortgroupref == sgref)
-            .unwrap_or_else(|| panic!("ORDER/GROUP BY expression not found in targetlist"));
+            .unwrap_or_else(|| types_error::raise_elog!("ORDER/GROUP BY expression not found in targetlist"));
         let tle = tle_node.as_target_entry().unwrap();
         grp_col_idx.push(tle.resno);
         grp_operators.push(eqop);
@@ -2811,7 +2805,7 @@ fn create_agg_plan<'mcx>(run: &mut PlannerRun<'mcx>, path_id: PathId) -> PgResul
                 let tle_node = subplan_tlist
             .iter()
             .find(|n| n.as_target_entry().expect("tlist cell").ressortgroupref == sgref)
-            .unwrap_or_else(|| panic!("ORDER/GROUP BY expression not found in targetlist"));
+            .unwrap_or_else(|| types_error::raise_elog!("ORDER/GROUP BY expression not found in targetlist"));
         let tle = tle_node.as_target_entry().unwrap();
         grp_col_idx.push(tle.resno);
         grp_operators.push(eqop);
@@ -3129,7 +3123,7 @@ fn sortgroupref_tle<'mcx>(sgref: u32, tlist: &NodeList<'mcx>) -> &'mcx TargetEnt
     tlist
         .iter()
         .find(|n| n.as_target_entry().expect("tlist cell").ressortgroupref == sgref)
-        .unwrap_or_else(|| panic!("ORDER/GROUP BY expression not found in targetlist"))
+        .unwrap_or_else(|| types_error::raise_elog!("ORDER/GROUP BY expression not found in targetlist"))
         .as_target_entry()
         .unwrap()
 }
@@ -3167,7 +3161,7 @@ fn make_sort_from_groupcols<'mcx>(
         let tle = sub_tlist
             .iter()
             .find(|n| n.as_target_entry().expect("tlist cell").resno == grp_col_idx[i])
-            .unwrap_or_else(|| panic!("could not retrieve tle for sort-from-groupcols"))
+            .unwrap_or_else(|| types_error::raise_elog!("could not retrieve tle for sort-from-groupcols"))
             .as_target_entry()
             .unwrap();
         sort_col_idx.push(tle.resno);
@@ -3394,7 +3388,7 @@ fn create_windowagg_plan<'mcx>(run: &mut PlannerRun<'mcx>, path_id: PathId) -> P
                     n.as_target_entry().expect("tlist cell").ressortgroupref
                         == sgc.tleSortGroupRef
                 })
-                .unwrap_or_else(|| panic!("ORDER/GROUP BY expression not found in targetlist"));
+                .unwrap_or_else(|| types_error::raise_elog!("ORDER/GROUP BY expression not found in targetlist"));
             let tle = tle_node.as_target_entry().unwrap();
             idx.push(tle.resno);
             ops.push(sgc.eqop);
@@ -4177,7 +4171,7 @@ fn create_limit_plan<'mcx>(
                 .iter()
                 .map(|n| n.as_target_entry().expect("tlist cell"))
                 .find(|tle| tle.ressortgroupref == sgc.tleSortGroupRef)
-                .unwrap_or_else(|| panic!("ORDER/GROUP BY expression not found in targetlist"));
+                .unwrap_or_else(|| types_error::raise_elog!("ORDER/GROUP BY expression not found in targetlist"));
             idx.push(tle.resno);
             ops.push(sgc.eqop);
             colls.push(expr_collation(tle.expr));
@@ -4359,10 +4353,7 @@ fn create_join_plan<'mcx>(run: &mut PlannerRun<'mcx>, path_id: PathId) -> PgResu
         PathNode::NestPath(_) => create_nestloop_plan(run, path_id)?,
         PathNode::MergePath(_) => create_mergejoin_plan(run, path_id)?,
         PathNode::HashPath(_) => create_hashjoin_plan(run, path_id)?,
-        other => panic!(
-            "create_join_plan (createplan.c): pathtype {}",
-            other.base().pathtype
-        ),
+        other => return Err(types_error::elog_error(format!("unrecognized node type: {}", other.base().pathtype))),
     };
     let restrict = match run.root.path(path_id) {
         PathNode::NestPath(np) => {
