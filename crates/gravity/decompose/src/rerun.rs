@@ -1188,7 +1188,9 @@ pub fn declare_rerun(b: &mut Builder<'_, '_>, p0: usize, node_id: i32, plan_id: 
             }
         }
         b.graph.reruns.push(Rerun { node_id, plan_id, pipelines: set, slots });
-        lifetime::claim_refills(b, p0, (b.graph.reruns.len() - 1) as u16, &changed);
+        let at = (b.graph.reruns.len() - 1) as u16;
+        lifetime::claim_refills(b, p0, at, &changed);
+        lifetime::refill_kept(b, at, &keep, &changed).map_err(|why| Refusal::shape(k, node_id, why))?;
     }
     Ok(())
 }

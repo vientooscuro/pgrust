@@ -165,6 +165,30 @@ pub(crate) fn claim_refills(b: &mut Builder<'_, '_>, p0: usize, a: u16, changed:
     });
 }
 
+/// A member rerun set `a` runs again that a set nested in its inner holds too is left to the nested one (lowerv4
+/// rerun/sets.rs `nested_away`). Where that one keeps it (a hashed table, a top-N, a set operation a nest's inner reads
+/// again) over a param `a` changes, each run of `a` marks it stale, as `claim_refills` does: kept past `a`'s run, it held
+/// the rows of `a`'s first. One that reads none stays kept, as PG's: a recursion's generations share it. `own` are the
+/// members `a` keeps itself. A refill runs every kept fill of the nested set again, so one PG keeps there may not act.
+pub(crate) fn refill_kept(b: &mut Builder<'_, '_>, a: u16, own: &[u16], changed: &[i32]) -> Result<(), &'static str> {
+    let reads = |b: &Builder<'_, '_>, q: u16| b.closers.get(q as usize).and_then(|c| c.as_plan()).is_none_or(|c| c.allParam.overlap_list(changed));
+    for s in 0..a {
+        let (set, inner) = (&b.graph.reruns[a as usize].pipelines, &b.graph.reruns[s as usize].pipelines);
+        let stale = |q: &u16| set.contains(q) && !own.contains(q) && reads(b, *q);
+        let kept = || inner.iter().filter(|&q| b.graph.kept.contains(q));
+        if !kept().any(stale) {
+            continue;
+        }
+        if kept().any(|q| !stale(q) && fill_effects(b, *q as usize).acts) {
+            return Err(KEPT_HASHED_RAISES);
+        }
+        if !b.graph.refills.contains(&(a, s)) {
+            b.graph.refills.push((a, s));
+        }
+    }
+    Ok(())
+}
+
 /// D4120: the refusal of a kept fill that reads a param no enclosing rerun set claimed (`claim_refills`): exec would keep
 /// its table where PG rebuilds it.
 pub(crate) fn refills_left(g: &crate::graph::PipelineGraph<'_>) -> Option<Refusal> {

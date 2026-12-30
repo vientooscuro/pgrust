@@ -1602,6 +1602,7 @@ fn map_recursive_union<'p>(b: &mut Builder<'p, '_>, ru: &'p RecursiveUnion<'p>) 
         b.graph.reruns.push(crate::graph::Rerun { node_id: id, plan_id: RECURSIVE_SET, pipelines: set, slots });
         let at = (b.graph.reruns.len() - 1) as u16;
         crate::lifetime::claim_refills(b, term_start, at, &changed);
+        crate::lifetime::refill_kept(b, at, &keep, &changed).map_err(|why| Refusal::shape(k, id, why))?;
         // D4120: a kept fill reading an enclosing owner's params waits for that owner's set to claim them
         b.graph.stale_reads.extend(outer.iter().map(|&x| (at, x, id)));
     }

@@ -1,6 +1,6 @@
 Parsed test spec with 1 sessions
 
-starting permutation: sorted grouped absent stored once merge sorted grouped absent stored once
+starting permutation: sorted grouped absent stored once nested merge sorted grouped absent stored once nested
 step sorted: SELECT o.k, (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r JOIN (SELECT x r, 's' || x || '_' || o.k t FROM generate_series(0, 9) x ORDER BY x * o.k % 7, x LIMIT 8) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) FROM ror_o o ORDER BY 1;
 k|string_agg      
 -+----------------
@@ -44,6 +44,15 @@ k|string_agg
 2|a,s0_2    
 3|a,s0_3    
 4|a,s0_4    
+(4 rows)
+
+step nested: SELECT o.k, x.* FROM ror_o o CROSS JOIN LATERAL (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION SELECT r.n + 1, g.t FROM r LEFT JOIN (SELECT b.v % 5 r, 'g' || count(*) || '_' || o.k t FROM ror_b b WHERE b.v < 20 + o.k GROUP BY 1) g ON g.r >= r.n + 2 WHERE r.n < 3) SELECT string_agg(n || t, ',' ORDER BY n, t) FROM r) x ORDER BY 1;
+k|string_agg                      
+-+--------------------------------
+1|0a,1g4_1,2g4_1,3g4_1            
+2|0a,1g4_2,2g4_2,3g4_2            
+3|0a,1g4_3,1g5_3,2g4_3,3g4_3      
+4|0a,1g4_4,1g5_4,2g4_4,2g5_4,3g4_4
 (4 rows)
 
 step merge: SET enable_hashjoin = off; SET enable_nestloop = off;
@@ -90,5 +99,14 @@ k|string_agg
 2|a,s0_2    
 3|a,s0_3    
 4|a,s0_4    
+(4 rows)
+
+step nested: SELECT o.k, x.* FROM ror_o o CROSS JOIN LATERAL (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION SELECT r.n + 1, g.t FROM r LEFT JOIN (SELECT b.v % 5 r, 'g' || count(*) || '_' || o.k t FROM ror_b b WHERE b.v < 20 + o.k GROUP BY 1) g ON g.r >= r.n + 2 WHERE r.n < 3) SELECT string_agg(n || t, ',' ORDER BY n, t) FROM r) x ORDER BY 1;
+k|string_agg                      
+-+--------------------------------
+1|0a,1g4_1,2g4_1,3g4_1            
+2|0a,1g4_2,2g4_2,3g4_2            
+3|0a,1g4_3,1g5_3,2g4_3,3g4_3      
+4|0a,1g4_4,1g5_4,2g4_4,2g5_4,3g4_4
 (4 rows)
 

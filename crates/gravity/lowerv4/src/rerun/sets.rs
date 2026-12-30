@@ -792,9 +792,11 @@ fn owner_inner(gx: &crate::graph::Gx<'_, '_>, set: usize) -> Option<usize> {
 
 /// D3217: rerun set `r` is kept whole: every member in decompose `graph.kept` (D1018 item 9 (b): the fill of a hashed Agg
 /// or a Sort a nest inner reads, kept by PostgreSQL's rescan that changes no param), so the set runs its members once, at
-/// its first run (exec `again` skips them), as PostgreSQL runs them once.
+/// its first run (exec `again` skips them), as PostgreSQL runs them once. Not one an enclosing set refills
+/// (`graph.refills`): it runs again after each run of that set.
 pub(crate) fn kept_whole(gx: &crate::graph::Gx<'_, '_>, r: &gravity_decompose::graph::Rerun) -> bool {
-    r.pipelines.iter().all(|p| gx.graph.kept.contains(p))
+    let refilled = |s: u16| gx.graph.reruns.get(s as usize).is_some_and(|x| core::ptr::eq(x, r));
+    r.pipelines.iter().all(|p| gx.graph.kept.contains(p)) && !gx.graph.refills.iter().any(|&(_, s)| refilled(s))
 }
 
 /// Whether set `s` leaves member `q` to a set nested in it (`nested`).
