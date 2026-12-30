@@ -1,0 +1,128 @@
+Parsed test spec with 2 sessions
+
+starting permutation: crossed alive outer full deeper inner alive genetic crossed outer full deeper inner normal
+step crossed: SELECT t4.a, count(*) FROM ljo_a t2 LEFT JOIN ljo_b t3 ON t2.x = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1 FROM ljo_c u CROSS JOIN ljo_c w) t4(a) GROUP BY CUBE (t4.a) ORDER BY 1, 2;
+ERROR:  failed to build any 4-way joins
+step alive: SELECT count(*) FROM ljo_a;
+count
+-----
+    3
+(1 row)
+
+step outer: SELECT t4.a, count(*) FROM ljo_b t3 RIGHT JOIN ljo_a t2 ON t2.x = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1 FROM ljo_c u LEFT JOIN ljo_a w ON u.x = w.x) t4(a) GROUP BY ROLLUP (t4.a) ORDER BY 1, 2;
+ERROR:  failed to build any 4-way joins
+step full: SELECT (t4.a IS NULL) AS n, count(*), grouping(t4.a IS NULL) FROM (SELECT coalesce(u.q2, -1), u.q1 + 1 FROM ljo_b u WHERE u.q1 > u.q2) t0(a, b) RIGHT JOIN ljo_b t1 ON true FULL JOIN (SELECT u.x, (u.x IS NULL)::int FROM ljo_a u) t2(a, b) ON t0.a = t2.a LEFT JOIN ljo_b t3 ON t2.b = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1, w.c FROM ljo_c u LEFT JOIN (SELECT x AS p, 1 AS c FROM ljo_a) w ON u.x = w.p) t4(a, b) GROUP BY CUBE ((t4.a IS NULL)) ORDER BY 1, 2, 3;
+ERROR:  failed to build any 4-way joins
+step deeper: SELECT t4.a, t5.a AS b, count(*) FROM ljo_a t2 LEFT JOIN ljo_b t3 ON t2.x = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1 FROM ljo_c u CROSS JOIN ljo_c w) t4(a) LEFT JOIN LATERAL (SELECT t3.q2 FROM ljo_a u JOIN ljo_c w ON u.x = w.x) t5(a) ON t5.a = t2.x GROUP BY GROUPING SETS ((t4.a, t5.a), ()) ORDER BY 1, 2, 3;
+a|b|count
+-+-+-----
+0|3|    4
+3|0|    4
+ |1|    4
+ | |   12
+(4 rows)
+
+step inner: SELECT t4.a, count(*) FROM ljo_a t2 JOIN ljo_b t3 ON t2.x = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1 FROM ljo_c u CROSS JOIN ljo_c w) t4(a) GROUP BY CUBE (t4.a) ORDER BY 1, 2;
+a|count
+-+-----
+0|    4
+3|    4
+ |    4
+ |   12
+(4 rows)
+
+step alive: SELECT count(*) FROM ljo_a;
+count
+-----
+    3
+(1 row)
+
+step genetic: SET geqo_threshold = 2;
+step crossed: SELECT t4.a, count(*) FROM ljo_a t2 LEFT JOIN ljo_b t3 ON t2.x = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1 FROM ljo_c u CROSS JOIN ljo_c w) t4(a) GROUP BY CUBE (t4.a) ORDER BY 1, 2;
+a|count
+-+-----
+0|    4
+3|    4
+ |    4
+ |   12
+(4 rows)
+
+step outer: SELECT t4.a, count(*) FROM ljo_b t3 RIGHT JOIN ljo_a t2 ON t2.x = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1 FROM ljo_c u LEFT JOIN ljo_a w ON u.x = w.x) t4(a) GROUP BY ROLLUP (t4.a) ORDER BY 1, 2;
+a|count
+-+-----
+0|    2
+3|    2
+ |    2
+ |    6
+(4 rows)
+
+step full: SELECT (t4.a IS NULL) AS n, count(*), grouping(t4.a IS NULL) FROM (SELECT coalesce(u.q2, -1), u.q1 + 1 FROM ljo_b u WHERE u.q1 > u.q2) t0(a, b) RIGHT JOIN ljo_b t1 ON true FULL JOIN (SELECT u.x, (u.x IS NULL)::int FROM ljo_a u) t2(a, b) ON t0.a = t2.a LEFT JOIN ljo_b t3 ON t2.b = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1, w.c FROM ljo_c u LEFT JOIN (SELECT x AS p, 1 AS c FROM ljo_a) w ON u.x = w.p) t4(a, b) GROUP BY CUBE ((t4.a IS NULL)) ORDER BY 1, 2, 3;
+n|count|grouping
+-+-----+--------
+f|   14|       0
+ |   14|       1
+(2 rows)
+
+step deeper: SELECT t4.a, t5.a AS b, count(*) FROM ljo_a t2 LEFT JOIN ljo_b t3 ON t2.x = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1 FROM ljo_c u CROSS JOIN ljo_c w) t4(a) LEFT JOIN LATERAL (SELECT t3.q2 FROM ljo_a u JOIN ljo_c w ON u.x = w.x) t5(a) ON t5.a = t2.x GROUP BY GROUPING SETS ((t4.a, t5.a), ()) ORDER BY 1, 2, 3;
+a|b|count
+-+-+-----
+0|3|    4
+3|0|    4
+ |1|    4
+ | |   12
+(4 rows)
+
+step inner: SELECT t4.a, count(*) FROM ljo_a t2 JOIN ljo_b t3 ON t2.x = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1 FROM ljo_c u CROSS JOIN ljo_c w) t4(a) GROUP BY CUBE (t4.a) ORDER BY 1, 2;
+a|count
+-+-----
+0|    4
+3|    4
+ |    4
+ |   12
+(4 rows)
+
+step normal: RESET geqo_threshold;
+
+starting permutation: crossed locks alter caught alive
+step crossed: SELECT t4.a, count(*) FROM ljo_a t2 LEFT JOIN ljo_b t3 ON t2.x = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1 FROM ljo_c u CROSS JOIN ljo_c w) t4(a) GROUP BY CUBE (t4.a) ORDER BY 1, 2;
+ERROR:  failed to build any 4-way joins
+step locks: SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname LIKE 'ljo_%';
+count
+-----
+    0
+(1 row)
+
+step alter: SET lock_timeout = '5s'; ALTER TABLE ljo_b ADD COLUMN z int; DROP INDEX ljo_b_q2_idx;
+step caught: SELECT ljo_f();
+ljo_f                                                                            
+---------------------------------------------------------------------------------
+1 XX000 failed to build any 4-way joins 2 XX000 failed to build any 4-way joins 3
+(1 row)
+
+step alive: SELECT count(*) FROM ljo_a;
+count
+-----
+    3
+(1 row)
+
+
+starting permutation: begin alive saved crossed back alive end alter
+step begin: BEGIN;
+step alive: SELECT count(*) FROM ljo_a;
+count
+-----
+    3
+(1 row)
+
+step saved: SAVEPOINT s;
+step crossed: SELECT t4.a, count(*) FROM ljo_a t2 LEFT JOIN ljo_b t3 ON t2.x = t3.q2 CROSS JOIN LATERAL (SELECT t3.q1 FROM ljo_c u CROSS JOIN ljo_c w) t4(a) GROUP BY CUBE (t4.a) ORDER BY 1, 2;
+ERROR:  failed to build any 4-way joins
+step back: ROLLBACK TO s;
+step alive: SELECT count(*) FROM ljo_a;
+count
+-----
+    3
+(1 row)
+
+step end: COMMIT;
+step alter: SET lock_timeout = '5s'; ALTER TABLE ljo_b ADD COLUMN z int; DROP INDEX ljo_b_q2_idx;
