@@ -68,6 +68,11 @@ fn row_for_row(n: Node<'_>) -> bool {
 /// The plan nodes from the root down to node `id` (its own last) and whether the root is the statement's plan tree (not a
 /// subplan's); `None` when no tree holds it.
 fn path_up<'p>(pstmt: &PlannedStmt<'p>, id: i32) -> Option<(Vec<Node<'p>>, bool)> {
+    path_in(pstmt, id).map(|(up, sub)| (up, sub.is_none()))
+}
+
+/// `path_up`, with the subplan that holds the node (its place in `pstmt.subplans`) in place of the flag.
+fn path_in<'p>(pstmt: &PlannedStmt<'p>, id: i32) -> Option<(Vec<Node<'p>>, Option<usize>)> {
     fn path<'p>(n: Option<Node<'p>>, id: i32, out: &mut Vec<Node<'p>>) -> bool {
         stack_depth_core::check_stack_depth_or_panic();
         let Some(n) = n else { return false };
@@ -82,9 +87,76 @@ fn path_up<'p>(pstmt: &PlannedStmt<'p>, id: i32) -> Option<(Vec<Node<'p>>, bool)
     }
     let mut up = Vec::new(); // alloc: Program
     if path(pstmt.planTree, id, &mut up) {
-        return Some((up, true));
+        return Some((up, None));
     }
-    pstmt.subplans.iter().any(|s| path(s, id, &mut up)).then_some((up, false))
+    let sub = pstmt.subplans.iter().position(|s| path(s, id, &mut up))?;
+    Some((up, Some(sub)))
+}
+
+/// What stands between a node and the root of its tree, the nearest first: a node that may stop it before its end (a Limit, a
+/// merge join (its other input ends first), a nest loop that stops at its inner side's first match), or one that reads its whole
+/// input (`breaks`), above which nothing can stop it.
+#[derive(Clone, Copy, Default)]
+struct Above {
+    stops: bool,
+    broken: bool,
+}
+
+impl Above {
+    /// The child `below` of `n`, itself under `self`.
+    fn child(self, n: Node<'_>, below: Node<'_>) -> Above {
+        use types_nodes::jointype::JoinType;
+        if breaks(n) {
+            return Above { stops: false, broken: true };
+        }
+        let first_match = n.as_nest_loop().is_some_and(|j| {
+            let inner = j.join.plan.righttree.and_then(|r| r.as_plan()).zip(below.as_plan()).is_some_and(|(r, b)| r.plan_node_id == b.plan_node_id);
+            inner && (j.join.inner_unique || matches!(j.join.jointype, JoinType::JOIN_SEMI | JoinType::JOIN_ANTI))
+        });
+        Above { stops: self.stops || n.as_limit().is_some() || n.as_merge_join().is_some() || first_match, ..self }
+    }
+}
+
+/// A CteScan: its CTE and the subplan it stands in (places in `pstmt.subplans`; `None`: the statement's plan tree).
+struct Reader {
+    cte: usize,
+    within: Option<usize>,
+    above: Above,
+}
+
+/// Every CteScan of the statement, each node visited once.
+fn cte_readers(pstmt: &PlannedStmt<'_>) -> Vec<Reader> {
+    fn walk<'p>(n: Option<Node<'p>>, within: Option<usize>, above: Above, out: &mut Vec<Reader>) {
+        stack_depth_core::check_stack_depth_or_panic();
+        let Some((n, p)) = n.and_then(|n| Some((n, n.as_plan()?))) else { return };
+        if let Some(cte) = n.as_cte_scan().and_then(|c| usize::try_from(c.ctePlanId - 1).ok()) {
+            out.push(Reader { cte, within, above });
+        }
+        let lists = [n.as_append().map(|a| &a.appendplans), n.as_merge_append().map(|m| &m.mergeplans)];
+        let kids = [p.lefttree, p.righttree, n.as_subquery_scan().and_then(|s| s.subplan)].into_iter().flatten();
+        for c in kids.chain(lists.into_iter().flatten().flat_map(|l| l.iter())) {
+            walk(Some(c), within, above.child(n, c), out);
+        }
+    }
+    let mut out = Vec::new(); // alloc: Program
+    walk(pstmt.planTree, None, Above::default(), &mut out);
+    pstmt.subplans.iter().enumerate().for_each(|(i, s)| walk(s, Some(i), Above::default(), &mut out));
+    out
+}
+
+/// Subplan `sub` is a CTE's plan and every CteScan of it reads it to its end: PostgreSQL then reads the plan whole. `known`
+/// keeps one answer per subplan (a chain of CTEs each read twice by the next has 2^n paths); one in progress reads as no.
+fn cte_read_whole(readers: &[Reader], sub: usize, known: &mut [Option<bool>]) -> bool {
+    stack_depth_core::check_stack_depth_or_panic();
+    match known.get(sub) {
+        None => return false,
+        Some(&Some(k)) => return k,
+        Some(None) => known[sub] = Some(false),
+    }
+    let mut own = readers.iter().filter(|r| r.cte == sub).peekable();
+    let whole = own.peek().is_some() && own.all(|r| !r.above.stops && (r.above.broken || r.within.is_none_or(|w| cte_read_whole(readers, w, known))));
+    known[sub] = Some(whole);
+    whole
 }
 
 /// D590: a LIMIT / OFFSET word a walk's run bound reads at each execution: absent (`All`: no LIMIT, LIMIT ALL / NULL, no
@@ -145,6 +217,10 @@ impl LimitWord {
 pub struct RunBound {
     pub limit: Option<(LimitWord, LimitWord)>,
     pub root: bool,
+    /// Something above the walk may stop it before its end: `Above::stops`, or the caller of a sublink or of a CTE that
+    /// not every reader takes to its end. A SERIALIZABLE walk then takes one row a window: how many
+    /// rows PostgreSQL reads, and locks, is not known ahead where a join or a filter stands between.
+    pub stops: bool,
 }
 
 impl RunBound {
@@ -155,12 +231,13 @@ impl RunBound {
 
 /// The run bound of the walk at plan node `id` (`RunBound`).
 pub fn run_bound<'p>(pstmt: &PlannedStmt<'p>, id: i32) -> RunBound {
-    let Some((up, top)) = path_up(pstmt, id) else { return RunBound::default() };
+    let Some((up, sub)) = path_in(pstmt, id) else { return RunBound::default() };
     let (mut limit, mut one_per_row) = (None, true);
+    let stops = up.windows(2).fold(Above::default(), |a, w| a.child(w[0], w[1])).stops;
     // bounded("other: one plan node per pass on the path from the walk up to the plan's root, at plan time; the plan's depth bounds them")
     for n in up.iter().rev().skip(1) {
         if breaks(*n) {
-            return RunBound::default();
+            return RunBound { stops, ..RunBound::default() };
         }
         if let Some(l) = n.as_limit() {
             if one_per_row && limit.is_none() {
@@ -174,5 +251,41 @@ pub fn run_bound<'p>(pstmt: &PlannedStmt<'p>, id: i32) -> RunBound {
             one_per_row = false;
         }
     }
-    RunBound { limit, root: top && one_per_row }
+    RunBound { limit, root: sub.is_none() && one_per_row, stops: stops || sub.is_some_and(|s| !cte_read_whole(&cte_readers(pstmt), s, &mut vec![None; pstmt.subplans.len()])) } // alloc: Program
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn whole(readers: &[Reader], sub: usize, n: usize) -> bool {
+        cte_read_whole(readers, sub, &mut vec![None; n]) // alloc: Cold
+    }
+
+    fn reader(cte: usize, within: Option<usize>, stops: bool, broken: bool) -> Reader {
+        Reader { cte, within, above: Above { stops, broken } }
+    }
+
+    /// c0 read twice by c1, c1 twice by c2 and so on: 2^40 paths from c0 to the statement, one answer per CTE.
+    #[test]
+    fn a_chain_of_ctes_each_read_twice_is_answered_once_per_cte() {
+        const N: usize = 40;
+        let chain = |stops| {
+            let links = (0..N).flat_map(move |i| [0, 1].map(move |_| reader(i, (i + 1 < N).then_some(i + 1), stops && i + 1 == N, false)));
+            links.collect::<Vec<_>>()
+        };
+        assert!(whole(&chain(false), 0, N));
+        assert!(!whole(&chain(true), 0, N), "a LIMIT over the last CTE stops the first");
+    }
+
+    #[test]
+    fn a_cte_is_read_whole_only_where_every_reader_takes_it_to_its_end() {
+        assert!(whole(&[reader(0, None, false, false)], 0, 1));
+        assert!(!whole(&[reader(0, None, false, false), reader(0, None, true, false)], 0, 1));
+        assert!(!whole(&[], 0, 1), "a subplan no CteScan reads is a sublink's");
+        // EXISTS (SELECT FROM c), and (SELECT count(*) FROM c)
+        assert!(!whole(&[reader(0, Some(1), false, false)], 0, 2));
+        assert!(whole(&[reader(0, Some(1), false, true)], 0, 2));
+        assert!(!whole(&[reader(0, Some(1), false, false), reader(1, Some(0), false, false)], 0, 2), "a ring");
+    }
 }

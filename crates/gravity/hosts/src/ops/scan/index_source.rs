@@ -1029,6 +1029,10 @@ impl IndexSource {
         if self.batched && self.batch.is_none() {
             self.batch = Some(crate::ops::scan::index_window::IosBatch::new(&heap, &self.recipe.attnos, self.recipe.row_budget, self.recipe.run.as_ref().map(|r| r.clone())));
         }
+        if let Some(b) = self.batch.as_mut().filter(|_| self.recipe.run_bound.stops) {
+            let serializable = xact_seams::isolation_is_serializable::is_installed() && xact_seams::isolation_is_serializable::call();
+            b.set_budget(if serializable { Some(0) } else { self.recipe.row_budget });
+        }
         let enabled = LastPoint::enabled(&self.recipe, &heap, &index, &snapshot);
         self.tail = if self.batched && !self.recipe.only && !enabled
             && self.recipe.index_am == BTREE_AM_OID && heap_am(&heap)
@@ -1630,7 +1634,7 @@ mod tests {
         use std::sync::Arc;
         let image: Arc<[u8]> = Arc::from(&[1u8, 2, 3][..]); // alloc: Cold
         let r = SiteRecipe { heap: 7, index: 8, index_lockmode: 1, nkeys: 1, keys: vec![ScanKeyData::empty()], natts: 1, attnos: vec![1], key_heap_attnos: vec![1], host_keys: vec![true], host_args: vec![Some(image.clone())], filter: None, misses: None, point: false, copy_dear: false, plan_node: 3, backward: false, only: true, rows: Vec::new(), words: vec![KeyWord::Key(0)], heap_natts: 1, index_am: BTREE_AM_OID, am: None, heap_fetches: Arc::default(), bitmap: Arc::default(), row_budget: Some(5), run_bound: Default::default(), run: None, worker: None, leaves: None, ranges: None }; // alloc: Cold
-        let r = r.with_run_bound(crate::ops::scan::index_window::RunBound { limit: None, root: true });
+        let r = r.with_run_bound(crate::ops::scan::index_window::RunBound { limit: None, root: true, stops: false });
         let d = r.detached().expect("a plain recipe travels");
         assert_eq!((d.heap, d.index, d.nkeys, d.plan_node, d.only, d.row_budget, d.words.len()), (7, 8, 1, 3, true, Some(5), 1), "the recipe as admitted");
         assert!(!Arc::ptr_eq(&d.heap_fetches, &r.heap_fetches) && !Arc::ptr_eq(&d.bitmap, &r.bitmap), "its own counters");

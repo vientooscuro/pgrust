@@ -175,6 +175,11 @@ impl IosBatch {
         v(&self.byref) + v(&self.lanes) + v(&self.valid) + v(&self.has_null) + v(&self.tids) + v(&self.bytes) + v(&self.vals) + v(&self.nulls) + v(&self.attnos)
     }
 
+    /// The walk's read-ahead bound from its next seek on (`Sizes::budget`).
+    pub(crate) fn set_budget(&mut self, budget: Option<u64>) {
+        self.sizes = Sizes::new(budget);
+    }
+
     /// A seek: the next window starts at one row again.
     pub fn rewind(&mut self) {
         self.sizes = Sizes::new(self.sizes.budget);
@@ -863,6 +868,21 @@ mod tests {
             read += n;
         }
         out
+    }
+
+    /// A SERIALIZABLE walk that may be stopped (`IndexSource`'s bind): one row a window, whatever a run cell says, until the
+    /// next bind takes the recipe's own bound back.
+    #[test]
+    fn a_walk_that_may_be_stopped_takes_one_row_a_window() {
+        let mut b = super::IosBatch::with_byref(vec![0], &[1], None, None); // alloc: Cold
+        b.set_budget(Some(0));
+        assert_eq!(caps(core::mem::replace(&mut b.sizes, Sizes::new(Some(0))), 5), [1, 1, 1, 1, 1]);
+        b.sizes.set_left(100);
+        assert_eq!(b.sizes.cap(), 1);
+        b.rewind();
+        assert_eq!(b.sizes.cap(), 1, "a seek keeps the bound");
+        b.set_budget(None);
+        assert_eq!(caps(core::mem::replace(&mut b.sizes, Sizes::new(None)), 7), [1, 2, 4]);
     }
 
     /// No budget: 1, 2, 4 .. up to one index page's rows. A LIMIT's budget caps the windows at its count; spent (a filter

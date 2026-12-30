@@ -614,7 +614,7 @@ pub(super) mod tests {
             let heap = types_rel::Relation::open(rig::heap_relation_data(mcx), None);
             let index = types_rel::Relation::open(rig::index_relation_data(mcx, true), None);
             let none = types_nodes::NodeList::nil();
-            gravity_hosts::SiteRecipe::from_plan(&heap, &index, &none, &none, types_storage::lock::NoLock, &[1]).unwrap().with_run_bound(gravity_hosts::ops::scan::index_window::RunBound { limit: None, root: true })
+            gravity_hosts::SiteRecipe::from_plan(&heap, &index, &none, &none, types_storage::lock::NoLock, &[1]).unwrap().with_run_bound(gravity_hosts::ops::scan::index_window::RunBound { limit: None, root: true, stops: false })
         };
         let tag = types_nodes::NodeTag::T_OpExpr;
         let mut root = mcx::SendRoot::new("front tier key lists");
