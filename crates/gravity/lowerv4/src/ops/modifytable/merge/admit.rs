@@ -429,7 +429,7 @@ mod tests {
             targets.push(Target { rti: 1, relid: 16390, kind: TargetKind::Heap, site: SiteDesc::none_in(a), plan, indexes: ArenaVec::new_in(a), junk_col: 1, wholerow_col: 0, instead, generated: ArenaVec::new_in(a), set: None, returning: None, merge: None, to_root: ArenaVec::new_in(a) });
             let plan = WritePlan::write(a, cmd, 16390, &[]);
             let (checks, leaves, mark_descs, old_cols) = (&[][..], &[][..], &[][..], &[][..]);
-            let mut w = WriteDesc { cmd, rti: 1, site: SiteDesc::none_in(a), plan, set: None, returning: ret.map(reads), on_conflict: None, epq: 0, marks: nil, merge: None, targets: targets.leak(), tableoid_col: 0, checks, route: None, leaves, leaves_known: false, old_new: Default::default(), mark_descs, copy_arms: &[], members: MemberSet::default(), old_cols };
+            let mut w = WriteDesc { cmd, rti: 1, site: SiteDesc::none_in(a), plan, set: None, returning: ret.map(reads), on_conflict: None, epq: 0, marks: nil, merge: None, targets: targets.leak(), tableoid_col: 0, checks, route: None, leaves, leaves_known: false, old_new: Default::default(), mark_descs, copy_arms: &[], members: MemberSet::default(), old_cols, in_arms: false };
             if cmd == Cmd::Merge {
                 let mut actions = ArenaVec::new_in(a);
                 actions.push(MergeAction { kind: MergeMatchKind::MERGE_WHEN_MATCHED, cmd: Some(Cmd::Update), quals: None, tlist: act.map_or(nil, reads), set: None });

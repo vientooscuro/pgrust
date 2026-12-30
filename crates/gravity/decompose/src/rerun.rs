@@ -34,6 +34,8 @@ const ENUM_IN: u32 = 3504;
 
 /// clock_timestamp, timeofday: VOLATILE, and no write moves them.
 const CLOCKS: [u32; 2] = [2649, 274];
+/// nextval(regclass).
+const NEXTVAL: u32 = 1574;
 
 struct Walk<'a, 'p> {
     /// None: a reader with no statement (lowering's): every SubPlan and scanned relation is then unknown.
@@ -114,17 +116,46 @@ pub fn of_source<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaR
 /// `poll`: called at each plan node walked (a pending interrupt).
 pub fn source_moves<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, m: &'p types_nodes::plannodes::ModifyTable<'p>, poll: &dyn Fn()) -> bool {
     let Some(root) = m.plan.lefttree else { return false };
-    let mut w = Walk::new(Some(stmt), facts, arena);
-    (w.identity, w.through, w.poll) = (true, true, Some(poll));
-    w.fixed = fixed_params(stmt, arena);
-    // by parameter, wherever each hangs
-    each_plan_node(stmt, &mut |n| {
-        for i in n.as_plan().into_iter().flat_map(|p| p.initPlan.iter()) {
-            i.as_sub_plan().into_iter().flat_map(|s| s.setParam.iter()).for_each(|id| w.inits.push((id, i))); // alloc: Cold
-        }
-    });
+    let mut w = Walk::of_source(stmt, facts, arena, poll);
     w.plan(root);
     w.found.insert_moves
+}
+
+/// Whether the arms of the union `m` writes from may carry the write. An arm's pipelines past its last run before the arms
+/// before it have written, so each arm after the first must be of a form known to have none (`Walk::carries`): any other
+/// keeps the union in its Materialize form, which `source_moves` then refuses. The first arm may be of any form when
+/// nothing in it sees the write.
+pub fn arms_carry<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, m: &'p types_nodes::plannodes::ModifyTable<'p>, poll: &dyn Fn()) -> bool {
+    let mut w = Walk::of_source(stmt, facts, arena, poll);
+    let Some(root) = m.plan.lefttree.filter(|_| !stmt.hasModifyingCTE) else { return false };
+    let mut n = root;
+    let arms = loop {
+        if let Some(a) = n.as_append() {
+            if !plain_append(n) {
+                return false;
+            }
+            break &a.appendplans;
+        }
+        match passes_on(n) {
+            Some(c) if w.rows_alone(n, root) => n = c,
+            _ => return false,
+        }
+    };
+    arms.iter().enumerate().all(|(at, k)| w.carries(k, k) || at == 0 && w.blind(arms, k))
+}
+
+/// The child of a node that hands its child's rows on one by one and asks nothing else: a projection, a subquery's scan.
+fn passes_on<'p>(n: Node<'p>) -> Option<Node<'p>> {
+    match n.node_tag() {
+        NodeTag::T_SubqueryScan => n.as_subquery_scan()?.subplan,
+        NodeTag::T_Result => n.as_result().filter(|r| r.resconstantqual.is_none())?.plan.lefttree,
+        _ => None,
+    }
+}
+
+/// An Append of all its arms, one after another: none pruned (a pruning step may read an InitPlan at start-up).
+fn plain_append(n: Node<'_>) -> bool {
+    n.as_append().is_some_and(|a| a.part_prune_index < 0 && a.nasyncplans == 0 && !a.plan.parallel_aware)
 }
 
 /// Every row plan `n` hands on asked for parameter `id` before: a condition it passed or an expression made for it did
@@ -584,6 +615,108 @@ impl<'a, 'p> Walk<'a, 'p> {
         Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: false, arm: false, union: None, shows: false, asked: ArenaVec::new_in(arena), ctes_asked: ArenaVec::new_in(arena), poll: None, inits: ArenaVec::new_in(arena), fixed: ArenaVec::new_in(arena), verdicts: ArenaVec::new_in(arena), user_type: None } // alloc: Cold
     }
 
+    fn of_source(stmt: &'p PlannedStmt<'p>, facts: &'a dyn Facts, arena: ArenaRef, poll: &'a dyn Fn()) -> Walk<'a, 'p> {
+        let mut w = Walk::new(Some(stmt), facts, arena);
+        (w.identity, w.through, w.poll) = (true, true, Some(poll));
+        w.fixed = fixed_params(stmt, arena);
+        // by parameter, wherever each hangs
+        each_plan_node(stmt, &mut |n| {
+            for i in n.as_plan().into_iter().flat_map(|p| p.initPlan.iter()) {
+                i.as_sub_plan().into_iter().flat_map(|s| s.setParam.iter()).for_each(|id| w.inits.push((id, i))); // alloc: Cold
+            }
+        });
+        w
+    }
+
+    /// `arms_carry`: all of arm `arm` from node `n` down runs in the arm's one pipeline. A node not named here does not.
+    fn carries(&mut self, n: Node<'p>, arm: Node<'p>) -> bool {
+        crate::walk::stack_check();
+        if let Some(poll) = self.poll {
+            poll();
+        }
+        if !self.rows_alone(n, arm) {
+            return false;
+        }
+        match n.node_tag() {
+            NodeTag::T_SeqScan => true,
+            NodeTag::T_IndexScan => n.as_index_scan().is_some_and(|s| s.indexorderby.is_nil() && s.indexqual.iter().all(|e| self.row_alone(e, Some(arm)))),
+            NodeTag::T_IndexOnlyScan => n.as_index_only_scan().is_some_and(|s| s.indexorderby.is_nil() && s.indexqual.iter().all(|e| self.row_alone(e, Some(arm)))),
+            NodeTag::T_Append => plain_append(n) && n.as_append().is_some_and(|a| a.appendplans.iter().all(|k| self.carries(k, arm))),
+            _ => passes_on(n).is_some_and(|c| self.carries(c, arm)),
+        }
+    }
+
+    /// `arms_carry`: the condition and target list of `n` in arm `arm` (`row_alone`).
+    fn rows_alone(&mut self, n: Node<'p>, arm: Node<'p>) -> bool {
+        n.as_plan().is_some_and(|p| !p.parallel_aware && p.qual.iter().chain(p.targetlist.iter()).all(|e| self.row_alone(e, Some(arm))))
+    }
+
+    /// `arms_carry`: expression `e` runs for each row alone and calls nothing the write moves, but for a sequence's next
+    /// value, drawn in the rows' order either way. An InitPlan it reads is one row of calls (`bare`) and asked for by each
+    /// row of `arm`, so at the arm's first row whether it runs then or at the arm's start. `arm` None: `e` is such an
+    /// InitPlan's, whose calls are what the order is kept for. An expression not named here is refused.
+    fn row_alone(&mut self, e: Node<'p>, arm: Option<Node<'p>>) -> bool {
+        use types_nodes::primnodes::ParamKind;
+        crate::walk::stack_check();
+        let next = match e.node_tag() {
+            NodeTag::T_Param => {
+                let Some(q) = e.as_param() else { return false };
+                return match (q.paramkind, arm, self.stmt) {
+                    (ParamKind::PARAM_EXTERN, ..) => true,
+                    (ParamKind::PARAM_EXEC, Some(arm), Some(stmt)) => self.fixed.contains(&q.paramid) && self.bare(q.paramid) && hands_on(stmt, arm, q.paramid, &mut self.ctes_asked, self.poll),
+                    _ => false,
+                };
+            }
+            NodeTag::T_NextValueExpr => return true,
+            NodeTag::T_FuncExpr => {
+                let Some(f) = e.as_func_expr().filter(|f| !f.funcretset) else { return false };
+                f.funcid == NEXTVAL
+            }
+            NodeTag::T_TargetEntry | NodeTag::T_Var | NodeTag::T_Const | NodeTag::T_OpExpr | NodeTag::T_DistinctExpr | NodeTag::T_NullIfExpr | NodeTag::T_BoolExpr
+            | NodeTag::T_ScalarArrayOpExpr | NodeTag::T_CoalesceExpr | NodeTag::T_MinMaxExpr | NodeTag::T_ArrayExpr | NodeTag::T_RowExpr | NodeTag::T_RelabelType
+            | NodeTag::T_CoerceViaIO | NodeTag::T_CollateExpr | NodeTag::T_CoerceToDomain | NodeTag::T_ArrayCoerceExpr | NodeTag::T_CaseExpr | NodeTag::T_CaseWhen
+            | NodeTag::T_CaseTestExpr | NodeTag::T_NullTest | NodeTag::T_BooleanTest | NodeTag::T_SQLValueFunction => false,
+            _ => return false,
+        };
+        if arm.is_some() && !next && self.sees(|w| {
+            w.node(e);
+        }) {
+            return false;
+        }
+        let mut all = true;
+        crate::expr::kids(e, &mut |k| all = all && self.row_alone(k, arm)) && all
+    }
+
+    /// `arms_carry`: parameter `id` is one InitPlan's `SELECT <calls>`: a Result of one row over nothing.
+    fn bare(&mut self, id: i32) -> bool {
+        let mut of = self.inits.iter().filter(|i| i.0 == id);
+        let (Some(i), None) = (of.next(), of.next()) else { return false };
+        let root = i.1.as_sub_plan().filter(|s| s.subLinkType == SubLinkType::EXPR_SUBLINK).zip(self.stmt).and_then(|(s, st)| subplan_root(st, s.plan_id));
+        let Some(r) = root.and_then(|r| r.as_result()) else { return false };
+        r.resconstantqual.is_none() && r.plan.lefttree.is_none() && r.plan.righttree.is_none() && r.plan.qual.is_nil() && r.plan.initPlan.is_nil() && r.plan.targetlist.iter().all(|e| self.row_alone(e, None))
+    }
+
+    /// `arms_carry`: nothing in `k`, the first of `arms`, sees the write.
+    fn blind(&mut self, arms: &'p NodeList<'p>, k: Node<'p>) -> bool {
+        (self.arm, self.union) = (true, Some((arms, 0)));
+        self.seen.clear();
+        let sees = self.sees(|w| w.plan(k));
+        (self.arm, self.union) = (false, None);
+        !sees
+    }
+
+    /// Whether a call `f` walks may see the write.
+    fn sees(&mut self, f: impl FnOnce(&mut Self)) -> bool {
+        let found = core::mem::replace(&mut self.found, Found::CLEAN);
+        let shows = core::mem::replace(&mut self.shows, false);
+        f(self);
+        let f = core::mem::replace(&mut self.found, found);
+        // a sequence read as a relation, currval: a default of the row written moves them
+        let sees = f.insert_moves || f.local_state || self.shows;
+        self.shows = shows;
+        sees
+    }
+
     /// `source_moves`: InitPlan `i` an arm reads: whether a call of its plan may see the write (`shows`), or it is one the walk
     /// cannot name. Its verdict is its own, whoever walked its plan before (`seen`), and every reader's; one met again inside
     /// its own plan counts as moving.
@@ -986,7 +1119,11 @@ impl<'a, 'p> Walk<'a, 'p> {
                 }
             }
             NodeTag::T_CoerceToDomain => self.domain(n.as_coerce_to_domain().unwrap().resulttype),
-            NodeTag::T_ArrayCoerceExpr | NodeTag::T_MinMaxExpr | NodeTag::T_SubscriptingRef => self.raises(),
+            NodeTag::T_ArrayCoerceExpr | NodeTag::T_MinMaxExpr | NodeTag::T_SubscriptingRef => {
+                // GREATEST over a user type calls a comparison this walk does not name
+                self.shows |= n.as_min_max_expr().is_some_and(|m| m.minmaxtype >= FIRST_NORMAL_OID);
+                self.raises();
+            }
             // AGC-31: IS JSON by the effects home's rule (`effects::json_is_quiet`)
             NodeTag::T_JsonIsPredicate if crate::effects::json_is_quiet(n.as_json_is_predicate().unwrap()) => {}
             // AGC-03: XMLCONCAT / XMLELEMENT / XMLFOREST by the effects home's rule (`effects::xml_quiet`)

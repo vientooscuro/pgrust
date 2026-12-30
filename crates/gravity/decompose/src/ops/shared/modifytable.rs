@@ -141,6 +141,9 @@ pub struct WriteDesc<'p> {
     /// target's scan in the child's projection (carry.rs; `update_carry`). Empty for other commands, and for an UPDATE whose
     /// child is a Result with no input (a constant-false filter: no row comes).
     pub old_cols: &'p [(i16, i16)],
+    /// An INSERT whose union's arms, filled ahead of its rows, would answer another way (rerun.rs `source_moves`): each arm
+    /// carries the write, as PostgreSQL's Append hands on one arm's rows after another.
+    pub in_arms: bool,
 }
 
 /// One result relation: its write site, the frozen `WritePlan` (the btree indexes `IndexPlan`
@@ -368,6 +371,7 @@ impl Clone for WriteDesc<'_> {
             copy_arms: self.copy_arms,
             members: self.members,
             old_cols: self.old_cols,
+            in_arms: false,
         }
     }
 }

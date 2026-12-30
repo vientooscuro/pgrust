@@ -11,9 +11,16 @@ setup
   CREATE FUNCTION xi() RETURNS boolean LANGUAGE plpgsql STABLE AS 'BEGIN RETURN pg_current_xact_id_if_assigned() IS NULL; END'; CREATE FUNCTION xk(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 + 1; END';
   CREATE TABLE xv(k int PRIMARY KEY, v bigint); CREATE FUNCTION xn2() RETURNS bigint LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT count(*) FROM xv); END';
   CREATE FUNCTION ten() RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN 1; END'; CREATE TABLE xe(k int);
+  CREATE FUNCTION tens() RETURNS int LANGUAGE plpgsql STABLE SECURITY DEFINER AS 'BEGIN RETURN (SELECT min(k) FROM xa); END';
+  CREATE TABLE xs2(id serial, k int CHECK (k > 0), v bigint); CREATE FUNCTION xn3() RETURNS bigint LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT count(*) FROM xs2); END';
+  CREATE TABLE xs3(k int, v bigint); CREATE FUNCTION xn4() RETURNS bigint LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT count(*) FROM xs3); END';
+  CREATE FUNCTION xtr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO xt SELECT count(*), sum(k * 10 + v) FROM n; RETURN NULL; END';
+  CREATE TRIGGER tr AFTER INSERT ON xs3 REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION xtr();
+  CREATE SEQUENCE xq; CREATE TABLE xs4(id bigint DEFAULT nextval('xq'), k int, v bigint); CREATE FUNCTION xn5() RETURNS bigint LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT count(*) FROM xs4); END';
+  CREATE TABLE xp(k int, v bigint) PARTITION BY RANGE (k); CREATE TABLE xp1 PARTITION OF xp FOR VALUES FROM (0) TO (2); CREATE TABLE xp2 PARTITION OF xp FOR VALUES FROM (2) TO (99);
   INSERT INTO xa VALUES (1); INSERT INTO xb VALUES (2); INSERT INTO xu VALUES (1, NULL), (2, NULL);
 }
-teardown { DROP TABLE xa, xb, xo, xu, xc, xt, xv, xe; DROP FUNCTION ten(), xn(), xn2(), xs(), xi(), xk(int); }
+teardown { DROP TABLE xa, xb, xo, xu, xc, xt, xv, xe, xs2, xs3, xs4, xp; DROP SEQUENCE xq; DROP FUNCTION xn3(), xn5(), xn4(), xtr(), ten(), tens(), xn(), xn2(), xs(), xi(), xk(int); }
 session s1
 step plain { INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb; }
 step exists { INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, EXISTS (SELECT 1 FROM xb WHERE pg_current_xact_id_if_assigned() IS NULL) FROM xb; }
@@ -74,10 +81,36 @@ step emptyagg { INSERT INTO xt SELECT v.k, 0 FROM (SELECT count(*)::int AS k FRO
 step immutnow { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xk(1) + (now() IS NULL)::int) FROM xb; }
 step uuid { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT length(gen_random_uuid()::text)) FROM xb; }
 step clock { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT (clock_timestamp() IS NULL)::int) FROM xb; }
-# an InitPlan run again for each outer row
+# an InitPlan run again for each outer row; the same filter in each arm; the write's own shapes under it
 step perrow { INSERT INTO xo SELECT xa.k, l.b FROM xa, LATERAL (SELECT (SELECT pg_current_xact_id_if_assigned() IS NULL WHERE xa.k > 0) AS b OFFSET 0) l UNION ALL SELECT k, false FROM xb; }
 step perrowmany { INSERT INTO xo SELECT g.k, l.b FROM generate_series(1, 3) g(k), LATERAL (SELECT (SELECT pg_current_xact_id_if_assigned() IS NULL WHERE g.k > 0) AS b OFFSET 0) l UNION ALL SELECT k + 10, false FROM xb; }
 step perrowfn { INSERT INTO xt SELECT g.k, l.n FROM generate_series(1, 3) g(k), LATERAL (SELECT (SELECT xn() WHERE g.k > 0) AS n OFFSET 0) l UNION ALL SELECT k + 10, -1 FROM xb; }
+step eacharm { INSERT INTO xt SELECT k, 0 FROM xa WHERE k >= (SELECT tens()) UNION ALL SELECT k, 0 FROM xb WHERE k >= (SELECT tens()) RETURNING *; }
+step eacharmvol { INSERT INTO xt SELECT k, (SELECT xn()) FROM xa UNION ALL SELECT k, (SELECT xn()) FROM xb UNION ALL SELECT k + 10, (SELECT xn()) FROM xb RETURNING *; }
+step manyrows { INSERT INTO xt SELECT g, 0 FROM generate_series(1, 700) g UNION ALL SELECT k + 1000, (SELECT xn()) FROM xb; }
+step serialarms { INSERT INTO xs2(k, v) SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xn3()) FROM xb RETURNING id, k, v; }
+step parted { INSERT INTO xp SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT count(*) FROM xa WHERE ten() = 1) + (SELECT xn()) FROM xb RETURNING *; }
+# what a later arm fills before its first row (a sort, a group, a build, a SubPlan's set) is filled ahead of every arm
+step sortedarm { INSERT INTO xt (SELECT k, (SELECT xn()) FROM xa ORDER BY k DESC LIMIT 2) UNION ALL (SELECT k, (SELECT xn()) FROM xb ORDER BY k DESC LIMIT 2); }
+step grouparm { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, count(*) FROM xb WHERE (SELECT xn()) > 0 GROUP BY k; }
+step buildarm { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT x.k, y.n FROM xb x LEFT JOIN (SELECT k, (SELECT xn()) AS n FROM xb OFFSET 0) y ON y.k = x.k; }
+step hashedarm { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM xb WHERE k NOT IN (SELECT k + xn() FROM xb); }
+step joinarm { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT x.k, (SELECT xn()) FROM xb x JOIN xu y ON y.k = x.k; }
+step countarm { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM (SELECT k FROM xb ORDER BY -k LIMIT (SELECT xn())) s; }
+# rows of two arms in one conflict, a transition table over all arms' rows, their count
+step gatearm { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM (SELECT k FROM xb ORDER BY -k OFFSET 0) s WHERE (SELECT xn()) = 1; }
+step aggcall { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xn()) FROM xb UNION ALL SELECT 30, max(xn()) FROM xb; }
+step countcte { WITH w AS (INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM (SELECT k FROM xb ORDER BY -k LIMIT (SELECT xn())) s RETURNING k, v) SELECT * FROM w ORDER BY k; }
+step countxid { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM (SELECT k FROM xb ORDER BY -k LIMIT (SELECT CASE WHEN pg_current_xact_id_if_assigned() IS NULL THEN 0 ELSE 1 END)) s; }
+step hashedxid { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, 1 FROM xb WHERE k NOT IN (SELECT CASE WHEN pg_current_xact_id_if_assigned() IS NULL THEN 2 ELSE 99 END FROM xb); }
+step skiparms { INSERT INTO xv SELECT k, (SELECT xn2()) FROM xa UNION ALL SELECT k - 1, (SELECT xn2()) FROM xb ON CONFLICT (k) DO NOTHING RETURNING *; }
+step twicearms { INSERT INTO xv SELECT k, (SELECT xn2()) FROM xa UNION ALL SELECT k - 1, (SELECT xn2()) FROM xb ON CONFLICT (k) DO UPDATE SET v = 7 RETURNING *; }
+step upsertarms { INSERT INTO xu SELECT k, (SELECT xi()) FROM xa UNION ALL SELECT k + 1, (SELECT xi()) FROM xb ON CONFLICT (k) DO UPDATE SET b = excluded.b RETURNING *; }
+step transarms { INSERT INTO xs3 SELECT k, (SELECT xn4()) FROM xa UNION ALL SELECT k, (SELECT xn4()) FROM xb; }
+step rowcount { DO 'DECLARE n int; BEGIN INSERT INTO xt SELECT k, (SELECT xn()) FROM xa UNION ALL SELECT k, (SELECT xn()) FROM xb; GET DIAGNOSTICS n = ROW_COUNT; INSERT INTO xt VALUES (100, n); END'; }
+# a sequence read as a relation in the first arm, moved by the default of the rows written
+step seqstate { WITH q AS MATERIALIZED (SELECT g.k, (SELECT last_value FROM xq WHERE g.k > 0) AS v FROM generate_series(1, 3) g(k)) INSERT INTO xs4(k, v) SELECT k, v FROM q UNION ALL SELECT k + 7, (SELECT xn5()) FROM xb RETURNING *; }
+step tcount { SELECT count(*), max(v) FROM xt; }
 step vrows { SELECT * FROM xv ORDER BY k; }
 step trows { SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k; }
 step rows { SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k; }
@@ -139,3 +172,25 @@ permutation clock trows
 permutation perrow rows
 permutation perrowmany rows
 permutation perrowfn trows
+permutation eacharm trows
+permutation eacharmvol trows
+permutation manyrows tcount
+permutation serialarms trows
+permutation parted trows
+permutation sortedarm trows
+permutation grouparm trows
+permutation buildarm trows
+permutation hashedarm trows
+permutation joinarm trows
+permutation countarm trows
+permutation gatearm trows
+permutation aggcall trows
+permutation countcte trows
+permutation countxid trows
+permutation hashedxid trows
+permutation skiparms vrows
+permutation twicearms vrows
+permutation upsertarms rows
+permutation transarms trows
+permutation rowcount trows
+permutation seqstate

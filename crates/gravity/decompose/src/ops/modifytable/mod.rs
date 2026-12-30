@@ -658,7 +658,8 @@ fn map_modify_table<'p>(b: &mut Builder<'p, '_>, mt: &'p ModifyTable<'p>) -> Res
         wplan.apart = !f.may_write && !f.insert_moves && insert_apart(b, mt, &targets[0], f.outlives_abort);
         wplan.batch = wplan.apart && wplan.defer && mt.withCheckOptionLists.is_nil();
     }
-    open.push(Op::Write(WriteDesc { cmd, rti, site, plan: wplan, set, returning, on_conflict, epq: mt.epqParam, marks: &mt.rowMarks, merge, targets: targets.leak(), tableoid_col, checks: checks.leak(), route, leaves: leaves.leak(), leaves_known, old_new, mark_descs: mark_descs.leak(), copy_arms: copy_arms.leak(), members: c.set, old_cols: old_cols.leak() }));
+    let in_arms = cmd == Cmd::Insert && open.union.is_some() && crate::rerun::source_moves(b.stmt, b.facts, b.arena, mt, &|| ()) && crate::rerun::arms_carry(b.stmt, b.facts, b.arena, mt, &|| ());
+    open.push(Op::Write(WriteDesc { cmd, rti, site, plan: wplan, set, returning, on_conflict, epq: mt.epqParam, marks: &mt.rowMarks, merge, targets: targets.leak(), tableoid_col, checks: checks.leak(), route, leaves: leaves.leak(), leaves_known, old_new, mark_descs: mark_descs.leak(), copy_arms: copy_arms.leak(), members: c.set, old_cols: old_cols.leak(), in_arms }));
     if let Some(r) = returning {
         ops::project(&mut open, r);
     }

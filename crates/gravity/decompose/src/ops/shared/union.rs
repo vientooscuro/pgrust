@@ -42,7 +42,7 @@ fn owner(c: &Open<'_>) -> Option<Reason> {
         // V4R-214: an UPDATE / DELETE of several result relations (inheritance, a partitioned target not pruned to one
         // leaf): each arm is one target's rows (its `tableoid`), so the write streams into every arm, ModifyTable's
         // per-row `ExecLookupResultRelByOid` over its child's rows in arm order; the arm's own site is the row's target
-        Op::Write(_) if streamed_write(op) => Some(Reason::Write),
+        Op::Write(w) if streamed_write(op) || w.in_arms => Some(Reason::Write),
         _ => None,
     })
 }
@@ -118,7 +118,8 @@ fn copies(op: &Op<'_>, ordered: bool, arms: usize) -> bool {
             }
             crate::ops::shared::sort::SortForm::Walk { .. } => false,
         },
-        Op::Write(_) => streamed_write(op),
+        // an INSERT's too where its rows show in a later arm (`WriteDesc::in_arms`)
+        Op::Write(w) => streamed_write(op) || w.in_arms,
         _ => false,
     }
 }

@@ -610,7 +610,7 @@ mod tests {
         }
         let merge = merge.then(|| MergeDesc { join_cond: None, actions: ArenaVec::new_in(a), rowid_col: 0, target_cols: ArenaVec::new_in(a), returning_action: false });
         let (site, plan) = (SiteDesc::none_in(a), WritePlan::write(a, cmd, 16391, &[]));
-        k.push(Op::Write(WriteDesc { cmd, rti: 1, site, plan, set: None, returning: None, on_conflict: None, epq: 0, marks: nil, merge, targets: targets.leak(), tableoid_col: 2, checks: &[], route: None, leaves: &[], leaves_known: false, old_new: Default::default(), mark_descs: &[], copy_arms: &[], members: MemberSet::default(), old_cols: &[] }));
+        k.push(Op::Write(WriteDesc { cmd, rti: 1, site, plan, set: None, returning: None, on_conflict: None, epq: 0, marks: nil, merge, targets: targets.leak(), tableoid_col: 2, checks: &[], route: None, leaves: &[], leaves_known: false, old_new: Default::default(), mark_descs: &[], copy_arms: &[], members: MemberSet::default(), old_cols: &[], in_arms: false }));
         g.pipelines.push(k);
         let gx = Gx { graph: &g, facts: &NoFacts, catalog: &gravity_expr::PgCatalog, over: None, mcx: rig.mcx() };
         let Some(Op::Write(w)) = g.pipelines[4].ops.last() else { unreachable!() };

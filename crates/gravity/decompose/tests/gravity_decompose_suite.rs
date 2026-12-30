@@ -107,5 +107,7 @@ mod t_srf_dispatch_names;
 mod t_subplan_b4_merge_action;
 #[path = "subplan_types.rs"]
 mod t_subplan_types;
+#[path = "union_arms_carry.rs"]
+mod t_union_arms_carry;
 #[path = "union_source_moves.rs"]
 mod t_union_source_moves;

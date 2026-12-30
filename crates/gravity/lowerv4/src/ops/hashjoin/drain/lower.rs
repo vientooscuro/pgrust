@@ -1323,7 +1323,7 @@ mod tests {
             let plan = WritePlan::write(a, cmd, 16390, &[]);
             let (checks, leaves, mark_descs, old_cols) = (&[][..], &[][..], &[][..], &[][..]);
             let site = SiteDesc::none_in(a);
-            WriteDesc { cmd, rti: 1, site, plan, set: None, returning: None, on_conflict: None, epq: 0, marks: nil, merge: None, targets: targets.leak(), tableoid_col: 0, checks, route: None, leaves, leaves_known: false, old_new: Default::default(), mark_descs, copy_arms: &[], members: MemberSet::default(), old_cols }
+            WriteDesc { cmd, rti: 1, site, plan, set: None, returning: None, on_conflict: None, epq: 0, marks: nil, merge: None, targets: targets.leak(), tableoid_col: 0, checks, route: None, leaves, leaves_known: false, old_new: Default::default(), mark_descs, copy_arms: &[], members: MemberSet::default(), old_cols, in_arms: false }
         };
         let both = InsteadOf { insert: false, update: true, delete: true, known: true };
         let mut w = match v {
