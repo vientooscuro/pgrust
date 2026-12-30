@@ -64,6 +64,8 @@ struct Walk<'a, 'p> {
     /// `source_moves`: the walk is in an arm of a union (`union`: its arms and which; none inside an InitPlan of one).
     arm: bool,
     union: Option<(&'p NodeList<'p>, usize)>,
+    /// `source_moves`: the parameters whose values stay for the statement (`fixed_params`): asked once, asked for good.
+    fixed: ArenaVec<i32>,
     /// `source_moves`: every InitPlan of the statement, by the parameter it sets.
     inits: ArenaVec<(i32, Node<'p>)>,
     /// `source_moves`: whether InitPlan `.0` shows the write (`arm_init`).
@@ -108,12 +110,13 @@ pub fn of_source<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaR
 /// a function whose answer the rows of a write move (`Found::insert_moves`; a data-modifying CTE's plan is read for its
 /// calls), or an arm reads an InitPlan that may see the write (`Walk::arm_init`), which PostgreSQL runs at that arm. One
 /// read above the union runs before the first write either way, and so does one every arm up to its reader asks for each
-/// row it hands on (`hands_on`): the first row written, whichever arm's, has asked it.
+/// row it hands on (`hands_on`), its value then fixed (`fixed_params`): the first row written, whichever arm's, has asked it.
 /// `poll`: called at each plan node walked (a pending interrupt).
 pub fn source_moves<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, m: &'p types_nodes::plannodes::ModifyTable<'p>, poll: &dyn Fn()) -> bool {
     let Some(root) = m.plan.lefttree else { return false };
     let mut w = Walk::new(Some(stmt), facts, arena);
     (w.identity, w.through, w.poll) = (true, true, Some(poll));
+    w.fixed = fixed_params(stmt, arena);
     // by parameter, wherever each hangs
     each_plan_node(stmt, &mut |n| {
         for i in n.as_plan().into_iter().flat_map(|p| p.initPlan.iter()) {
@@ -578,7 +581,7 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: false, arm: false, union: None, shows: false, asked: ArenaVec::new_in(arena), ctes_asked: ArenaVec::new_in(arena), poll: None, inits: ArenaVec::new_in(arena), verdicts: ArenaVec::new_in(arena), user_type: None } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: false, arm: false, union: None, shows: false, asked: ArenaVec::new_in(arena), ctes_asked: ArenaVec::new_in(arena), poll: None, inits: ArenaVec::new_in(arena), fixed: ArenaVec::new_in(arena), verdicts: ArenaVec::new_in(arena), user_type: None } // alloc: Cold
     }
 
     /// `source_moves`: InitPlan `i` an arm reads: whether a call of its plan may see the write (`shows`), or it is one the walk
@@ -606,6 +609,9 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// written: this arm and each before it asks it for every row it hands on.
     fn before_writes(&mut self, id: i32) -> bool {
         let (Some((arms, at)), Some(stmt)) = (self.union, self.stmt) else { return false };
+        if !self.fixed.contains(&id) {
+            return false;
+        }
         let k = match self.asked.iter().position(|a| a.0 == id) {
             Some(k) => k,
             None => {

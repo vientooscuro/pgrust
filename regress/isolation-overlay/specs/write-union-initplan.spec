@@ -74,6 +74,10 @@ step emptyagg { INSERT INTO xt SELECT v.k, 0 FROM (SELECT count(*)::int AS k FRO
 step immutnow { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT xk(1) + (now() IS NULL)::int) FROM xb; }
 step uuid { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT length(gen_random_uuid()::text)) FROM xb; }
 step clock { INSERT INTO xt SELECT k, 0 FROM xa UNION ALL SELECT k, (SELECT (clock_timestamp() IS NULL)::int) FROM xb; }
+# an InitPlan run again for each outer row
+step perrow { INSERT INTO xo SELECT xa.k, l.b FROM xa, LATERAL (SELECT (SELECT pg_current_xact_id_if_assigned() IS NULL WHERE xa.k > 0) AS b OFFSET 0) l UNION ALL SELECT k, false FROM xb; }
+step perrowmany { INSERT INTO xo SELECT g.k, l.b FROM generate_series(1, 3) g(k), LATERAL (SELECT (SELECT pg_current_xact_id_if_assigned() IS NULL WHERE g.k > 0) AS b OFFSET 0) l UNION ALL SELECT k + 10, false FROM xb; }
+step perrowfn { INSERT INTO xt SELECT g.k, l.n FROM generate_series(1, 3) g(k), LATERAL (SELECT (SELECT xn() WHERE g.k > 0) AS n OFFSET 0) l UNION ALL SELECT k + 10, -1 FROM xb; }
 step vrows { SELECT * FROM xv ORDER BY k; }
 step trows { SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k; }
 step rows { SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k; }
@@ -132,3 +136,6 @@ permutation emptyagg trows
 permutation immutnow trows
 permutation uuid trows
 permutation clock trows
+permutation perrow rows
+permutation perrowmany rows
+permutation perrowfn trows
