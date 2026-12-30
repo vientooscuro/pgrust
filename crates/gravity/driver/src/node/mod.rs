@@ -1082,7 +1082,10 @@ impl Node {
         let new: Vec<usize> = self.inner.chunks[from..self.inner.pinned].iter().map(|c| c.as_ptr() as usize).collect(); // alloc: Exec
         let mut new = pull::unheld(new, &self.rerun_pins, &self.kept_pins);
         new.retain(|&b| self.pin_owner(b).is_none());
+        let dead = old.clone(); // alloc: Exec
         pull::trade_kept(&mut self.inner.chunks[..], |c| c.as_ptr() as usize, from, &new, &mut old);
+        // a traded one is the running set's to unpin: no plan around it holds it any more
+        self.pulls.iter_mut().for_each(|x| x.held.retain(|b| !dead.contains(b) || old.contains(b)));
         self.kept_pins.extend(new.iter().copied().chain(old).map(|b| (p, b))); // alloc: Exec
         self.check_owned(&new, PinOwner::Kept(p));
     }
@@ -1759,6 +1762,7 @@ impl Node {
         self.kept_pins.clear();
         self.pulling.clear();
         self.next_set = None;
+        self.rerun_keep = None;
         self.pin_floor = 0;
         crate::entry::end_lap(t, 1);
         self.workers.iter_mut().for_each(WorkerSlot::settle_regions);
@@ -2311,6 +2315,7 @@ impl Node {
         self.kept_pins.clear();
         self.pulling.clear();
         self.next_set = None;
+        self.rerun_keep = None;
         self.pin_floor = 0;
         self.inner.out.count = 0;
         self.inner.out.region_len = 0;

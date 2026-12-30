@@ -591,3 +591,48 @@ fn a_term_parked_over_its_scratch_holds_no_chunk_per_generation() {
     assert!(ever <= 4, "{ever} chunks over 100 generations");
     entry.end(exec, false);
 }
+
+/// A member its set keeps, filled again.
+unsafe extern "C-unwind" fn k_refilled(ctx: *mut Ctx) -> i64 {
+    PINS.lock().unwrap().clear();
+    pin_stamped(ctx, stamp(BUILDS.fetch_add(1, Relaxed)));
+    DONE
+}
+
+/// A plan whose set's kept member is filled again twice a pull, parked over the last fill.
+unsafe extern "C-unwind" fn k_refills(ctx: *mut Ctx) -> i64 {
+    check_live();
+    let (e, x, b) = frame();
+    for _ in 0..2 {
+        x.next_set(1);
+        e.refill_nested(x, b, &[0], &mut run_whole).unwrap();
+        check_live();
+    }
+    (*ctx).resume = resume::word(resume::EMIT, 0);
+    suspend(false)
+}
+
+#[test]
+fn a_kept_member_filled_again_inside_a_pull_holds_one_fills_pins() {
+    let _g = fresh();
+    let kept = RunMember { life: RunLife::FirstRun, ..member(0, Runner::Set(1)) };
+    let program = Arc::new(chain(&[k_refilled, k_refills, k_reader], Lifetimes::new(vec![kept]).unwrap()));
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(64 << 20))).unwrap();
+    entry.skip_rerun(&mut exec, 1).unwrap();
+    entry.skip_pulled(&mut exec, &[2]).unwrap();
+    assert!(matches!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Suspended { .. }));
+    for _ in 0..100 {
+        publish(&mut entry, &mut exec, &mut b);
+        assert_eq!(entry.pull_nested(&mut exec, &mut b, &[1], &mut run_whole).unwrap(), Pulled::Stopped);
+    }
+    assert_eq!((BUILDS.load(Relaxed), BAD.load(Relaxed)), (200, 0));
+    let ever = EVER.lock().unwrap().len();
+    // the live fill, the one before it (unpinned at the set's next run) and the one being made
+    assert!(ever <= 3, "{ever} chunks pinned over 200 fills");
+    entry.end(exec, false);
+}
