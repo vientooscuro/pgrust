@@ -833,6 +833,14 @@ impl Node {
         Ok(())
     }
 
+    /// Every slot pipeline `m` consumes, live or not yet, is kept for the statement: `m` runs again.
+    pub(crate) fn keep_reads(&mut self, m: usize) {
+        let consumes: &'static [u8] = self.program.pipelines[m].consumes;
+        for &s in consumes {
+            self.slot_life.keep_consumed(s, true);
+        }
+    }
+
     /// Lazy build slot `slot`, reset in place, waits for its reader's first row again (`Entry::rearm_pulled`). One not live
     /// (never opened) is pending from its first open on.
     pub(crate) fn pend_again(&mut self, slot: u8) {

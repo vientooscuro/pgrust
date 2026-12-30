@@ -984,12 +984,17 @@ impl Entry {
         let p = exec.next_pipeline;
         let program = exec.node.program();
         let Some(q) = program.pipelines.get(p).and_then(|x| usize::try_from(x.lazy_for).ok()) else { return Ok(false) };
+        // one that runs again reads what it consumes again: kept, as a deferred member's (`Node::defer_rerun`, D1431)
+        let again = program.v4.as_deref().is_some_and(|d| d.lifetimes.member(p as u16).is_some());
         if program.pipelines[p].produces().is_some_and(|s| program.producer_of_slot(q, s) == Some(p)) {
             let split = exec.node.share(p, exec.grant(), 1);
             if let Err(e) = exec.node.open_pending(p, split.breaker, split.images.bytes) {
                 exec.state = ExecState::Failed;
                 return Err(e);
             }
+        }
+        if again {
+            exec.node.keep_reads(p);
         }
         exec.next_pipeline += 1;
         exec.state = ExecState::Running;
@@ -1377,16 +1382,20 @@ impl Entry {
     /// place (`Node::reset_in_place`: its region, life and grant kept), so the next pull runs the producers again, each
     /// adopting its slot, and calls the pulled pipeline from its start. Its store's words are the owner run's (lowerv4
     /// ops/ctescan/lower.rs `eager_resets`). A lazy build among them whose reader is not (one of a set inside the plan, whose
-    /// first row runs the build, D4189) waits for that reader again.
+    /// first row runs the build, D4189), or waits for such a one in turn, waits for that reader again.
     pub fn rearm_pulled(&mut self, exec: &mut Exec, members: &[u16]) -> Result<()> {
         let Some(&last) = members.last() else { return Ok(()) };
         exec.node.pull_rearm(last, members);
         // D3670: a recursive union's term set re-armed at a generation's first pull: the pulled pipeline (never a producer
         // run, `count_scan`'s other caller) runs again from its start, as PG's ExecRecursiveUnion rescans its term
         exec.node.count_scan(last as usize);
+        let listed = |q: usize| members.iter().any(|&y| y as usize == q);
         for &m in members {
-            let Some(x) = exec.node.program().pipelines.get(m as usize).copied() else { continue };
-            let waits = usize::try_from(x.lazy_for).ok().filter(|&q| !members.iter().any(|&y| y as usize == q));
+            let program = exec.node.program();
+            let Some(x) = program.pipelines.get(m as usize).copied() else { continue };
+            let next = |q: usize| program.pipelines.get(q).and_then(|x| usize::try_from(x.lazy_for).ok());
+            // a build precedes its reader, so the chain ends
+            let waits = next(m as usize).filter(|&q| core::iter::successors(Some(q), |&q| next(q)).any(|q| !listed(q)));
             exec.unmask(m as usize);
             let Some(slot) = x.produces() else { continue };
             if waits.is_some() {

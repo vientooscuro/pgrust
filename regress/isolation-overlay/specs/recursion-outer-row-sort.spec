@@ -20,6 +20,7 @@ step sorted { SELECT o.k, (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION 
 step grouped { SELECT o.k, x.* FROM ror_o o CROSS JOIN LATERAL (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r LEFT JOIN (SELECT b.v % 5 r, 'g' || count(*) || '_' || o.k t FROM ror_b b WHERE b.v < 20 + o.k GROUP BY 1) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) x ORDER BY 1; }
 step absent { SELECT o.k, (WITH RECURSIVE r(n) AS (SELECT 0 UNION ALL SELECT r.n + 1 FROM r WHERE r.n < 4 AND NOT EXISTS (SELECT 1 FROM (SELECT 'k' || (x % 5) || '_' || o.k t, x % 5 r FROM generate_series(1, 40) x GROUP BY 1, 2) g WHERE g.r = r.n AND g.t LIKE '%1')) SELECT string_agg(n::text, ',' ORDER BY n) FROM r) FROM ror_o o ORDER BY 1; }
 step stored { SELECT o.k, x.* FROM ror_o o CROSS JOIN LATERAL (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL (WITH w AS MATERIALIZED (SELECT v % 5 r, 't' || v || '_' || o.k t FROM ror_b WHERE v < 6 + o.k % 3) SELECT r.n + 1, w.t FROM r JOIN w ON w.r = r.n WHERE r.n < 3)) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) x ORDER BY 1; }
+step once { WITH w AS MATERIALIZED (SELECT v FROM ror_b) SELECT o.k, (WITH RECURSIVE r(n, t) AS (SELECT 0, 'a'::text UNION ALL SELECT r.n + 1, g.t FROM r JOIN (SELECT v r, 's' || v || '_' || o.k t FROM w ORDER BY v * o.k % 7, v LIMIT 8) g ON g.r = r.n WHERE r.n < 3) SELECT string_agg(t, ',' ORDER BY n, t) FROM r) FROM ror_o o JOIN (SELECT v % 5 m FROM w GROUP BY 1) x ON x.m = o.k ORDER BY 1; }
 step merge { SET enable_hashjoin = off; SET enable_nestloop = off; }
 
-permutation sorted grouped absent stored merge sorted grouped absent stored
+permutation sorted grouped absent stored once merge sorted grouped absent stored once

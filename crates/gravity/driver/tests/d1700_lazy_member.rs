@@ -238,3 +238,96 @@ fn a_feeder_that_failed_runs_from_its_start_at_the_next_wait() {
     assert!(once == 1 && rows > 0);
     assert_eq!(read(true), (2, rows), "the failed run's rows are dropped, all are read again");
 }
+
+/// The outer row, and what each build and the reader last took from the one below it.
+static ROW: AtomicI64 = AtomicI64::new(0);
+static TOOK: [AtomicI64; 3] = [AtomicI64::new(-1), AtomicI64::new(-1), AtomicI64::new(-1)];
+static GENERATIONS: AtomicU32 = AtomicU32::new(0);
+
+/// Waits for the build it reads (its first consumed slot) while that is pending, then takes its value.
+unsafe fn take(ctx: *mut Ctx, i: usize) -> i64 {
+    if (*ctx).flags & 1 << FLAG_PENDING_SHIFT != 0 {
+        return build_wait(0);
+    }
+    TOOK[i].store(if i == 0 { ROW.load(Relaxed) } else { TOOK[i - 1].load(Relaxed) }, Relaxed);
+    DONE
+}
+
+unsafe extern "C-unwind" fn k_first(ctx: *mut Ctx) -> i64 {
+    BUILDS.fetch_add(1, Relaxed);
+    take(ctx, 0)
+}
+
+unsafe extern "C-unwind" fn k_second(ctx: *mut Ctx) -> i64 {
+    take(ctx, 1)
+}
+
+unsafe extern "C-unwind" fn k_term(ctx: *mut Ctx) -> i64 {
+    GENERATIONS.fetch_add(1, Relaxed);
+    take(ctx, 2)
+}
+
+/// A recursion inside a plan an outer row runs again: a build over a once-run input waits for a second build, which waits
+/// for the term, a member of the recursion's own set. Pipelines: 0 the once-run input (slot 0), 1 the first build (slot 1),
+/// 2 the second (slot 2), 3 the term (slot 3), 4 the CTE's plan (slot 4), 5 the owner.
+#[test]
+fn a_chain_of_builds_waiting_inside_a_re_armed_plan_runs_again_for_each_outer_row() {
+    use gravity_program::lifetime::{Lifetimes, RunLife, RunMember, Runner, SetRearms, NO_PROBE};
+    let _g = serial();
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2])];
+    let end = |slot| End::Breaker(Breaker::sized(BreakerKind::PlainAgg, COUNT_SUM_BYTES).in_slot(slot));
+    let pipe = |slot, reads: &'static [u8]| Pipeline::serial(-1, end(slot), Reason::NoDrivingSite).consuming(reads);
+    let input = Pipeline::serial(0, end(0), Reason::Host);
+    let (mut first, mut second) = (pipe(1, &[0]), pipe(2, &[1]));
+    (first.lazy_for, second.lazy_for) = (2, 3);
+    let owner = Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[4]);
+    let pipes = [(input, Code::hand(k_build)), (first, Code::hand(k_first)), (second, Code::hand(k_second)), (pipe(3, &[2]), Code::hand(k_term)), (pipe(4, &[3]), Code::hand(k_noop)), (owner, Code::hand(k_noop))];
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    let mut program = Program::with_pipelines(Layout { nsites: 1, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 }, &sites, &cols, WritePlan::SELECT, pipes);
+    let m = |pipeline, runner| RunMember { pipeline, runner, life: RunLife::EveryRun, lazy_probe: NO_PROBE };
+    let mut outer = SetRearms::default();
+    outer.ctes.push(9);
+    let mut d = program.v4.as_deref().map(|d| d.thaw()).unwrap_or_default();
+    d.lifetimes = Lifetimes::new(vec![m(1, Runner::Cte(9)), m(2, Runner::Cte(9)), m(3, Runner::Set(1)), m(4, Runner::Cte(9))]).unwrap().with_rearms(vec![outer, SetRearms::default()]);
+    program.set_v4(&d);
+    let program = Arc::new(program);
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(8 << 20))).unwrap();
+    run_whole(&mut entry, &mut exec, &mut b, 0).unwrap();
+    assert!(entry.skip_lazy(&mut exec).unwrap() && entry.skip_lazy(&mut exec).unwrap());
+    entry.skip_rerun(&mut exec, 4).unwrap();
+    entry.skip_rearmed(&mut exec, 5, &[5]).unwrap();
+    let builds = BUILDS.load(Relaxed);
+    for row in 1..=4 {
+        ROW.store(row, Relaxed);
+        entry.rearm_pulled(&mut exec, &[1, 2, 4]).unwrap();
+        for _ in 0..3 {
+            TOOK[2].store(-1, Relaxed);
+            entry.rerun_nested(&mut exec, &mut b, &[3], &mut run_waiting).unwrap();
+            assert_eq!(TOOK[2].load(Relaxed), row, "row {row}: the term reads this row's builds");
+        }
+        assert_eq!(BUILDS.load(Relaxed) - builds, row as u32, "row {row}: built once a row, never once a generation");
+        assert!(exec.node().slot_live(0), "row {row}: the once-run input stays");
+    }
+    entry.end(exec, false);
+}
+
+/// `run_member` whose builds may wait in turn.
+fn run_waiting(e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, p: usize) -> gravity_driver::Result<()> {
+    let mut call = Call::batch(4);
+    loop {
+        match e.run_pipeline(x, b, call)? {
+            Step::Done => return Ok(()),
+            Step::BuildWait { pipeline } => {
+                e.build_wait(x, b, pipeline, &mut run_waiting)?;
+                call = Call::resume(4);
+            }
+            s => panic!("pipeline {p} stopped with {s:?}"),
+        }
+    }
+}
