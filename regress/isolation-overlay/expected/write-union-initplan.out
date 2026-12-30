@@ -1,0 +1,187 @@
+Parsed test spec with 1 sessions
+
+starting permutation: plain rows
+step plain: INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: exists rows
+step exists: INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, EXISTS (SELECT 1 FROM xb WHERE pg_current_xact_id_if_assigned() IS NULL) FROM xb;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: twice rows
+step twice: INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, (SELECT (SELECT pg_current_xact_id_if_assigned() IS NULL) OR false) FROM xb;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: conflict rows
+step conflict: INSERT INTO xu SELECT k, false FROM xa UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb ON CONFLICT (k) DO UPDATE SET b = excluded.b;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: merge rows
+step merge: MERGE INTO xu USING (SELECT k, false x FROM xa UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb) s ON s.k = xu.k WHEN MATCHED THEN UPDATE SET b = s.x;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: update rows
+step update: UPDATE xu SET b = s.x FROM (SELECT k, false x FROM xa UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb) s WHERE s.k = xu.k;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: cte rows
+step cte: WITH w AS (INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb RETURNING k, b) SELECT * FROM w ORDER BY 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 4))
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: nested rows
+step nested: WITH w AS (INSERT INTO xc SELECT k FROM xa RETURNING k), x AS (INSERT INTO xo SELECT k, false FROM w UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb RETURNING k, b) SELECT * FROM x ORDER BY 1;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 6))
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: setlist rows
+step setlist: INSERT INTO xu SELECT k, false FROM xa UNION ALL SELECT k, false FROM xb ON CONFLICT (k) DO UPDATE SET b = (SELECT pg_current_xact_id_if_assigned() IS NULL);
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1|f
+2|f
+(2 rows)
+
+
+starting permutation: action rows
+step action: MERGE INTO xu USING (SELECT k FROM xa UNION ALL SELECT k FROM xb) s ON s.k = xu.k WHEN MATCHED THEN UPDATE SET b = (SELECT pg_current_xact_id_if_assigned() IS NULL);
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+(0 rows)
+
+k|b
+-+-
+1|t
+2|t
+(2 rows)
+
+
+starting permutation: returning rows
+step returning: INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, true FROM xb RETURNING k, (SELECT pg_current_xact_id_if_assigned() IS NULL) AS b;
+k|b
+-+-
+1|f
+2|f
+(2 rows)
+
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+1|f
+2|t
+(2 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+
+
+starting permutation: still rows
+step still: INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, (SELECT count(*) > 0 FROM xb) FROM xb;
+step rows: SELECT * FROM xo ORDER BY k; SELECT * FROM xu ORDER BY k;
+k|b
+-+-
+1|f
+2|t
+(2 rows)
+
+k|b
+-+-
+1| 
+2| 
+(2 rows)
+

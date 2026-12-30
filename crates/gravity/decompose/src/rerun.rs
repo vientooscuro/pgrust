@@ -56,8 +56,9 @@ struct Walk<'a, 'p> {
     domains: &'a [u32],
     /// `of_source`: a NextValueExpr is its sequence's nextval, not an unknown node.
     identity: bool,
-    /// `source_moves`: a ModifyTable below (a CTE's) is its child and its own expressions, its write apart.
-    through: bool,
+    /// `source_moves`: a ModifyTable below (a CTE's) is its child and its own expressions, its write apart; the InitPlans of
+    /// the write above, each walked where a parameter reads it.
+    through: Option<&'p NodeList<'p>>,
     /// `of_all_plans_typed`: whether an expression of a user type was met; none: not looked for.
     user_type: Option<bool>,
 }
@@ -87,11 +88,13 @@ pub fn of_source<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaR
     w.found
 }
 
-/// Whether a write's source `root` calls a function whose answer the rows of a write move (`Found::insert_moves`), a
-/// data-modifying CTE's plan read for its calls.
-pub fn source_moves<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, root: Node<'p>) -> bool {
+/// Whether the source of write `m` calls a function whose answer the rows of a write move (`Found::insert_moves`), a
+/// data-modifying CTE's plan read for its calls. An InitPlan hangs on `m` itself, whoever reads it: it counts where the
+/// source does (one a SET list, a MERGE action or RETURNING reads runs behind the row's write).
+pub fn source_moves<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, m: &'p types_nodes::plannodes::ModifyTable<'p>) -> bool {
+    let Some(root) = m.plan.lefttree else { return false };
     let mut w = Walk::new(Some(stmt), facts, arena);
-    (w.identity, w.through) = (true, true);
+    (w.identity, w.through) = (true, Some(&m.plan.initPlan));
     w.plan(root);
     w.found.insert_moves
 }
@@ -473,16 +476,12 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: false, user_type: None } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: None, user_type: None } // alloc: Cold
     }
 
-    /// `source_moves`: a ModifyTable's child and expressions.
+    /// `source_moves`: a ModifyTable's own expressions (its child, qual and InitPlans are `plan`'s).
     fn written(&mut self, m: &'p types_nodes::plannodes::ModifyTable<'p>) {
-        match m.plan.lefttree {
-            Some(c) => self.plan(c),
-            None => self.unknown(),
-        }
-        for l in [&m.plan.qual, &m.plan.initPlan, &m.returningLists, &m.onConflictSet, &m.mergeJoinConditions] {
+        for l in [&m.returningLists, &m.onConflictSet, &m.mergeJoinConditions] {
             self.list(l);
         }
         self.opt(m.onConflictWhere);
@@ -727,6 +726,11 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// Node `n` itself, its children apart: its calls and raises (a SubPlan's also its plan's), and how `expr` reaches
     /// its children.
     fn node(&mut self, n: Node<'p>) -> Children<'p> {
+        if let (Some(inits), Some(q)) = (self.through, n.as_param().filter(|q| q.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXEC)) {
+            for i in inits.iter().filter(|i| i.as_sub_plan().is_some_and(|i| i.setParam.iter().any(|x| x == q.paramid))) {
+                self.expr(i);
+            }
+        }
         self.found.may_write |= crate::effects::node_may_write(self.facts, n);
         match n.node_tag() {
             // cmin, xmax, cmax: a later command of the same transaction moves them in a row the snapshot still sees
@@ -909,6 +913,9 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     fn plan(&mut self, n: Node<'p>) {
         crate::walk::stack_check(); // D3748: one level per plan node of the subtree
+        if self.through.is_some() && self.found.insert_moves {
+            return;
+        }
         let Some(p) = n.as_plan() else { return self.unknown() };
         if self.at_top() && n.node_tag() == NodeTag::T_Sort {
             return;
@@ -1095,7 +1102,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 self.found.rescan_stable = false;
                 self.raises();
             }
-            NodeTag::T_ModifyTable if self.through => {
+            NodeTag::T_ModifyTable if self.through.is_some() => {
                 if let Some(m) = n.as_modify_table() {
                     self.written(m);
                 }

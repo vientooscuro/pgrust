@@ -168,12 +168,20 @@ pub(crate) fn reads_moves(gx: &Gx<'_, '_>, arena: gravity_program::ArenaRef) -> 
         return false;
     }
     let Some(s) = gx.graph.stmt else { return true };
+    // once per lowering under one facts, as `statement_user_code`: a union asks it for each of its arms
+    let (key, facts) = (crate::memo::key_of(&gx.graph.pipelines), gx.facts as *const _ as *const () as usize);
+    if let Some(Some((f, moves))) = crate::memo::read(key, |m| m.source_moves) {
+        if f == facts {
+            return moves;
+        }
+    }
     let mut moves = false;
     gravity_decompose::rerun::each_plan_node(s, &mut |n| {
-        if let Some(src) = n.as_modify_table().and_then(|m| m.plan.lefttree) {
-            moves |= gravity_decompose::rerun::source_moves(s, gx.facts, arena, src);
+        if let Some(m) = n.as_modify_table() {
+            moves = moves || gravity_decompose::rerun::source_moves(s, gx.facts, arena, m);
         }
     });
+    crate::memo::write(key, |m| m.source_moves = Some((facts, moves)));
     moves
 }
 
