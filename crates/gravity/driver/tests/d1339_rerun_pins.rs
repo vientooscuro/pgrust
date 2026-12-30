@@ -131,3 +131,91 @@ fn a_rerun_members_pins_outlive_the_owners_reattach_until_the_sets_next_run() {
     assert!(EVER.lock().unwrap().len() <= 4, "the set's next run unpins the last run's chunks (one run's pins held): {} chunks pinned over {RUNS} runs", EVER.lock().unwrap().len());
     entry.end(exec, true);
 }
+
+/// The owner of the grouping test: stops resumably until its last run.
+unsafe extern "C-unwind" fn k_waits(ctx: *mut Ctx) -> i64 {
+    if GROUP_RUN.load(Relaxed) < RUNS {
+        (*ctx).resume = resume::word(resume::EMIT, 0);
+        return suspend(false);
+    }
+    (*ctx).resume = RESUME_NONE;
+    DONE
+}
+
+static GROUP_RUN: AtomicU64 = AtomicU64::new(0);
+
+/// A runs-form owner of 8 MiB that keeps a page of it, and every region it was opened over.
+struct Runs(Mutex<Vec<usize>>);
+
+impl gravity_driver::Merge for Runs {
+    fn merge_into(&self, _leader: &mut gravity_driver::State<'_>, _partial: gravity_driver::Partial<'_>) -> gravity_driver::Result<()> {
+        Ok(())
+    }
+
+    fn owned_partitions(&self, _partials: &[gravity_driver::Partial<'_>], _held: u64, owner_bytes: u32) -> Option<u8> {
+        (owner_bytes >= 8 << 20).then_some(3)
+    }
+
+    fn owner_floor(&self, _held: u64) -> Option<u64> {
+        Some(8 << 20)
+    }
+
+    fn open_owner(&self, owner: gravity_driver::Region, _ordinal: u16) -> gravity_driver::Result<()> {
+        if owner.len < 8 << 20 {
+            return Err(gravity_driver::Error::Unsupported(gravity_abi::status::UNSUPPORTED_SCRATCH));
+        }
+        // SAFETY: the owner's region, its header zeroed: no runs
+        unsafe { core::ptr::write_bytes(owner.ptr, 0, gravity_abi::breaker::OWNER_RUN_OFF) };
+        let mut seen = self.0.lock().unwrap();
+        if !seen.contains(&(owner.ptr as usize)) {
+            seen.push(owner.ptr as usize);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn own_partition(&self, _owner: gravity_driver::Region, _part: u32, _pbits: u8, _partials: &[gravity_driver::Partial<'_>], _files: &[&dyn gravity_driver::SpillFile], _site: *mut gravity_abi::Site, _cancel: *const u8, _round: u8, _flush: gravity_driver::Flush<'_>) -> gravity_driver::Result<()> {
+        Ok(())
+    }
+
+    fn runs_end(&self, _owner: gravity_driver::Region) -> Option<usize> {
+        Some(gravity_abi::breaker::OWNER_RUN_OFF)
+    }
+}
+
+/// A rerun set of two groupings folds in the chunks of its last run: the first one's, whose table a later grouping would
+/// have had back, was too short for the next run once shrunk, and every run left one behind.
+#[test]
+fn a_rerun_grouping_folds_in_the_last_runs_chunk() {
+    use gravity_abi::breaker::{Budget, Spill};
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2])];
+    let group = |slot| (Pipeline::serial(0, End::Breaker(Breaker { kind: BreakerKind::HashAgg, slot, bytes: 0, budget: Budget::Share, spill: Spill::Partitioned { bits: 3 } }), Reason::Host), Code::hand(k_range_group_spill));
+    let owner = (Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[0, 1]), Code::hand(k_waits));
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    let program = Arc::new(rerun_set(Program::with_pipelines(Layout { nsites: 1, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 }, &sites, &cols, WritePlan::SELECT, [group(0), group(1), owner]), &[0, 1]));
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let params = [7u64, 3];
+    let mut b = binding(&params, &[0, 0], &mut sink, &flag);
+    let mut exec = entry.start(None, &program, &mut derive, &mut b, lease(Grant::of(64 << 20))).unwrap();
+    for _ in 0..2 {
+        entry.skip_rerun(&mut exec, 2).unwrap();
+    }
+    assert!(matches!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Suspended { .. }), "the owner stops resumably");
+    let merge = Runs(Mutex::new(Vec::new()));
+    let mut run_owned = |e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, p: usize| -> gravity_driver::Result<()> {
+        run_whole(e, x, b, p)?;
+        e.own_single_of(x, p, &merge, 3)
+    };
+    for run in 1..=RUNS {
+        GROUP_RUN.store(run, Relaxed);
+        entry.rerun_nested(&mut exec, &mut b, &[0, 1], &mut run_owned).unwrap();
+        entry.run_pipeline(&mut exec, &mut b, Call::resume(4)).unwrap();
+    }
+    let chunks = merge.0.lock().unwrap().len();
+    assert!(chunks <= 4, "two groupings, one run's chunks held and the next run's taken from them: {chunks} chunks over {RUNS} runs");
+    entry.end(exec, true);
+}

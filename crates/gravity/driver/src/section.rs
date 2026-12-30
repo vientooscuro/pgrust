@@ -1204,6 +1204,8 @@ pub static OWN_TABLES_GIVEN: AtomicU64 = AtomicU64::new(0);
 /// their pinned chunk, the rest back to its holder. Their pin stays to the slot's last reader, for a CUBE the statement's
 /// end, and half of each region was table, most of the other half room for records that met in one group. Only with a
 /// grouping still to run, which draws from the same room; a lone GROUP BY keeps its chunk whole for the next statement's.
+/// Never in a rerun set or under a pull or a held call (`Node::owner_give_floor`): the set's next run folds in the last
+/// run's chunk, which a shrunk one is too short for, so every run left one more to the statement's end.
 /// After the owner phase and before the header that shows the region to any reader, on the leader's thread; a cancel between
 /// two owners ends the statement, which reads neither.
 pub(crate) fn give_tables(node: &crate::Node, p: usize, merge: &dyn Merge, r: Owners) -> Result<Owners> {
@@ -1211,7 +1213,7 @@ pub(crate) fn give_tables(node: &crate::Node, p: usize, merge: &dyn Merge, r: Ow
     let ctx = node.ctx();
     let later = || node.program().pipelines[p + 1..].iter().any(|q| q.breaker().is_some_and(|b| b.kind == BreakerKind::HashAgg));
     let whole = r.k as usize * r.bytes;
-    if whole < TABLES_GIVE_MIN || !later() || !raw::pin_shrinks(ctx, r.base) {
+    if whole < TABLES_GIVE_MIN || node.owner_give_floor().is_none() || !later() || !raw::pin_shrinks(ctx, r.base) {
         return Ok(r);
     }
     let ends = |o: usize| merge.runs_end(raw::owner_of(&r, o));
