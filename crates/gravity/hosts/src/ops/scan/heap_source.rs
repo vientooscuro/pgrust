@@ -597,6 +597,8 @@ pub struct HeapRangeSource<S: SampleFilter = NoSample> {
     /// The bind's `check_for_serializable_conflict_out_needed` (asked again per page on the bind thread, as heapam's page scan):
     /// a claim off the bind thread checks against its leader's transaction (`Ssi::Claim`), under the bind's relation lock.
     ssi: bool,
+    /// The relation lock of a serializable read is due (`lock_due`): the bind took none.
+    lock_due: bool,
     /// The staged page's `page_flags` (`PAGE_NONULLS` / `PAGE_FULL` over its visible tuples), from `collect_visible`'s walk.
     flags: u16,
     /// `(direct, tested)`: pages answered from their line pointers (PD_ALL_VISIBLE, a snapshot not taken in recovery, no
@@ -714,6 +716,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             seek_count: false,
             reached: 0,
             ssi: false,
+            lock_due: false,
             flags: 0,
             pages: (0, 0),
             on_bind_thread: false,
@@ -847,10 +850,17 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         let snapshot = snapshot_ptr(b);
         // the leader's registered snapshot, alive from bind to unbind (`snapshot_ptr`); null on a claimless bind;
         // read before the relation is sized (`predicate_lock`)
+        // The leader's one-relation source locks at its first seek: PostgreSQL begins no scan the statement never asks for. A
+        // worker's binds as its section opens, under a lock the pipeline's start took (exec plan.rs `lock_heap`).
+        let late = self.set.is_none() && b.ordinal.is_none();
         let ssi = match raw::snapshot_opt(snapshot) {
-            Some(s) if predicate_seams::check_for_serializable_conflict_out_needed::is_installed() && self.sample.reads() => serializable_read(&heap, s),
+            Some(s) if predicate_seams::check_for_serializable_conflict_out_needed::is_installed() && self.sample.reads() => match late {
+                true => predicate_seams::check_for_serializable_conflict_out_needed::call(&heap, s),
+                false => serializable_read(&heap, s),
+            },
             _ => Ok(false),
         };
+        self.lock_due = late && matches!(ssi, Ok(true));
         self.ssi = match ssi {
             Ok(v) => v,
             Err(e) => {
@@ -942,6 +952,7 @@ impl<S: SampleFilter> HeapRangeSource<S> {
         self.seek_count = false;
         self.walk_fetched = 0;
         self.ssi = false;
+        self.lock_due = false;
         self.bind_thread = Some(me());
         self.on_bind_thread = true;
         self.rel = None;
@@ -1060,6 +1071,25 @@ impl<S: SampleFilter> HeapRangeSource<S> {
             heap.close(types_storage::lock::NoLock)?;
             self.ssi = ssi?;
         }
+        Ok(())
+    }
+
+    /// The relation lock the bind left due, then the relation sized again: a block added since the bind may hold a row whose
+    /// writer looked for the lock before it was there.
+    #[cold]
+    fn lock_late(&mut self) -> PgResult<()> {
+        let Some(snap) = raw::snapshot_opt(self.snapshot).filter(|_| self.on_bind_thread) else {
+            return Err(err("gravity: the leader's serializable scan first read off its thread"));
+        };
+        let heap = table::table_open(self.scratch.mcx(), self.recipe.heap, types_storage::lock::NoLock)?;
+        let n = predicate_lock(&heap, snap).and_then(|()| relation_get_number_of_blocks_in_fork::call(&heap, ForkNumber::MAIN_FORKNUM));
+        heap.close(types_storage::lock::NoLock)?;
+        let n = n?;
+        if n != self.nblocks {
+            self.nblocks = n;
+            self.hints = if self.local { None } else { PageHints::of(self.locator, n, self.nbuffers) };
+        }
+        self.lock_due = false;
         Ok(())
     }
 
@@ -1641,6 +1671,11 @@ impl<S: SampleFilter> Source for HeapRangeSource<S> {
         self.unpin().map_err(crate::stash)?;
         self.on_bind_thread = self.bind_thread == Some(me);
         self.rel = if self.on_bind_thread { self.parked.as_ref().and_then(|w| w.upgrade()) } else { None };
+        // a section end's claim (`MorselRange::SECTION_END`) reads no page
+        let end = !S::ACTIVE && keys.first() == Some(&u64::MAX);
+        if self.lock_due && !end {
+            self.lock_late().map_err(crate::stash)?;
+        }
         if self.substituted.is_some() {
             return Ok(());
         }

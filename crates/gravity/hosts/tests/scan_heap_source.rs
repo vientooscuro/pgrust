@@ -539,11 +539,28 @@ fn a_relation_is_sized_under_its_predicate_lock() {
     let before = race();
     raced(before, RelSet::resolve(mcx, &set, Some(&*snap)).unwrap().total(), "a relation set's claims");
 
+    SERIALIZABLE.store(true, Relaxed);
     let mut src = HeapRangeSource::new(recipe(mcx));
     let before = race();
-    src.bind(&binding_ref(&snap)).unwrap();
-    raced(before, src.nblocks() as u64, "a source's bind");
+    src.bind(&BindingRef { ordinal: Some(1), ..binding_ref(&snap) }).unwrap();
+    raced(before, src.nblocks() as u64, "a worker source's bind");
     src.unbind();
+
+    // the leader's source locks at the first seek after each bind, never before it, and keeps the lock's size
+    let mut src = HeapRangeSource::new(recipe(mcx));
+    for what in ["the leader's first seek", "a bound again source's first seek"] {
+        let before = race();
+        src.bind(&binding_ref(&snap)).unwrap();
+        src.seek(&[u64::MAX, u64::MAX], &[0, 0]).unwrap();
+        assert!(ON_PREDICATE_LOCK.lock().unwrap().is_some(), "{what}: locked at the bind or for a section end, which reads nothing");
+        src.seek(&[0, u64::MAX], &[0, 0]).unwrap();
+        raced(before, src.nblocks() as u64, what);
+        *ON_PREDICATE_LOCK.lock().unwrap() = Some(Box::new(|_| ()));
+        src.seek(&[0, u64::MAX], &[0, 0]).unwrap();
+        assert!(ON_PREDICATE_LOCK.lock().unwrap().take().is_some(), "{what}: a rescan locks again");
+        src.unbind();
+    }
+    SERIALIZABLE.store(false, Relaxed);
     quiesced();
 }
 
@@ -568,6 +585,25 @@ fn a_serializable_scan_without_its_relation_is_refused_on_its_own_thread() {
     assert!(src.next(&mut [0u64; 1], &mut [0u8; 1]).is_err());
     let e = gravity_hosts::take_any_error().expect("the refusal is a PostgreSQL error");
     assert!(e.message().contains("left the relcache"), "{}", e.message());
+    src.unbind();
+    quiesced();
+}
+
+/// PostgreSQL locks the relation of a scan that finds no block too.
+#[test]
+fn an_empty_relation_is_locked_at_its_first_seek() {
+    let _g = serial();
+    install();
+    reset_fixture();
+    let ctx: &'static MemoryContext = Box::leak(Box::new(MemoryContext::new("heap-source-ssi-empty")));
+    let snap = static_mvcc_snapshot();
+    let mut src = HeapRangeSource::new(recipe(ctx.mcx()));
+    SERIALIZABLE.store(true, Relaxed);
+    *ON_PREDICATE_LOCK.lock().unwrap() = Some(Box::new(|_| ()));
+    src.bind(&binding_ref(&snap)).unwrap();
+    src.seek(&[0, 0], &[0, 0]).unwrap();
+    SERIALIZABLE.store(false, Relaxed);
+    assert!(ON_PREDICATE_LOCK.lock().unwrap().take().is_none(), "an insert into it conflicts with this read");
     src.unbind();
     quiesced();
 }
@@ -602,7 +638,7 @@ fn a_source_that_cannot_read_takes_no_predicate_lock() {
     for reads in [false, true] {
         *ON_PREDICATE_LOCK.lock().unwrap() = Some(Box::new(|_| ()));
         let mut src = HeapRangeSource::with_sample(recipe(mcx), Probe(reads));
-        src.bind(&binding_ref(&snap)).unwrap();
+        src.bind(&BindingRef { ordinal: Some(1), ..binding_ref(&snap) }).unwrap();
         src.unbind();
         let locked = ON_PREDICATE_LOCK.lock().unwrap().take().is_none();
         assert_eq!(locked, reads);

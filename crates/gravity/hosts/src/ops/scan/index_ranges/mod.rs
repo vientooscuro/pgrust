@@ -144,6 +144,8 @@ impl RangesRecipe {
     /// is not its operator class's. Nor under SERIALIZABLE. The leader's thread, when the pipeline's run starts.
     pub fn capture(&self, index: &Relation<'_>, heap: &Relation<'_>, keys: &[ScanKeyData], snapshot: &types_snapshot::SnapshotData<'_>, in_recovery: bool, parts: usize) -> PgResult<Option<Arc<Filed>>> {
         // unproven under SERIALIZABLE: no statement of the stand's or the tests' takes this form there
+        // Whoever lifts this settles the heap source's `lock_due` in this walk's seek: an entry of an all-visible page never
+        // touches the heap source, so its first seek would come too late or never, and the read would leave no lock.
         if xact_seams::isolation_is_serializable::is_installed() && xact_seams::isolation_is_serializable::call() {
             return Ok(None);
         }

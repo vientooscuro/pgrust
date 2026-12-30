@@ -106,6 +106,8 @@ pub(super) struct RunnerPlan {
     late_mcx: Mcx<'static>,
     /// The pipelines driven by a bitmap morsel site, each built as it starts (`late_words`).
     bitmaps: Vec<BitmapRun>,
+    /// The pipelines over one heap relation whose serializable read locks it as they start (`lock_heap`).
+    heaps: Vec<HeapRun>,
     /// The pipelines driven by an index-only site the pool reads by leaf pages, each run's walk captured as it starts.
     leaves: Vec<LeafRun>,
     /// The pipelines driven by an ordered index site the pool reads in key ranges, each run's ranges cut as it starts.
@@ -314,6 +316,27 @@ fn capture_probes(mcx: Mcx<'_>, a: &Admitted, snap: &SnapshotData<'static>, widt
     Ok(held)
 }
 
+/// A pipeline over one heap relation, and whether this execution locked it (`RunnerPlan::lock_heap`).
+struct HeapRun {
+    pipeline: usize,
+    heap: types_core::Oid,
+    locked: Cell<bool>,
+}
+
+impl HeapRun {
+    /// The execution's first start of the pipeline: `lock` takes the relation's lock, then its size, which `claims` cover.
+    fn start(&self, claims: &Claims, lock: impl FnOnce(types_core::Oid) -> PgResult<u64>) -> PgResult<()> {
+        if self.locked.replace(true) {
+            return Ok(());
+        }
+        let n = lock(self.heap)?;
+        if let Claims::Blocks(r) = claims {
+            r.0.set_total(n);
+        }
+        Ok(())
+    }
+}
+
 /// A bitmap morsel pipeline's run: its recipe, the site's key words (`param_slots`; -1 a host key),
 /// the execution's width and, once built, the width the expanded pages give (the heap rule: one worker per `BLOCK_C0`
 /// pages up to the grant, the leader alone under two).
@@ -397,6 +420,16 @@ impl RunnerPlan {
                 Claims::Partitions(r, _) | Claims::Slices(r) => r.0.charge_to(owner),
                 Claims::None => {}
             }
+        }
+    }
+
+    /// Pipeline `p`'s heap relation locked for a serializable read as the pipeline starts, so one that never starts locks
+    /// nothing, as PostgreSQL's scan. Sized again under the lock: a block added since the claims were cut may hold a row
+    /// whose writer looked for the lock before it was there.
+    fn lock_heap(&self, p: usize) -> PgResult<()> {
+        match self.heaps.iter().find(|h| h.pipeline == p) {
+            Some(h) => h.start(&self.claims[p], |heap| heap_source::nblocks_read(self.late_mcx, heap, &self.snap)),
+            None => Ok(()),
         }
     }
 
@@ -556,6 +589,7 @@ impl RunnerPlan {
         sized(&mut rows_of, np, || None)?;
         let mut resolved = Box::new(granule_source::Resolved::new()); // alloc: Exec
         let mut bitmaps: Vec<BitmapRun> = Vec::new(); // alloc: Exec
+        let mut heaps: Vec<HeapRun> = Vec::new(); // alloc: Exec
         let mut leaves: Vec<LeafRun> = Vec::new(); // alloc: Exec
         let mut ranges: Vec<RangeRun> = Vec::new(); // alloc: Exec
         let mut drains = false;
@@ -709,6 +743,11 @@ impl RunnerPlan {
             // sortmerge: a merged site reads its parts in key order itself (hosts `MergedRangeSource`): no zone walk
             let walk = a.walk.or(declared_walk(pipe).filter(|w| w.attno > 0)).filter(|_| !program.sites[site].is_merged());
             let (c, d, w, r) = claims_of(mcx, &a.registry, site, &program.sites[site], zone.as_deref(), snap, width, walk, (wants_dense || p == 0 && matches!(pipe.ends_in, End::Breaker(Breaker { kind: BreakerKind::HashAgg, .. }))).then(|| pipe.owner.map_or(0, |o| o.dense_attno)), p == 0 && text_groups, has_word_zone(&zone_slots, site), resolved.site_pruned(site), &mut resolved)?;
+            if xact::IsolationIsSerializable() && matches!(c, Claims::Blocks(_)) {
+                if let Some(r) = a.registry.range_recipe(site).filter(|r| r.set.is_none() && !resolved.site_pruned(site)) {
+                    heaps.push(HeapRun { pipeline: p, heap: r.heap, locked: Cell::new(false) }); // alloc: Exec
+                }
+            }
             claims[p] = c;
             dense_of[p] = d;
             rows_of[p] = r;
@@ -881,7 +920,7 @@ impl RunnerPlan {
         let sorted_emits = program.v4.as_deref().is_some_and(|d| d.protos.iter().any(|q| q.kind == gravity_program::protos::ProtoKind::EmitRuns));
         let plain_emits = program.pipelines.iter().enumerate().any(|(k, p)| widths[k] >= 2 && plain_emit(p)) && !sorted_emits;
         let spare = Spare { dense_of, rows_of, cosplit, owners };
-        Ok(RunnerPlan { bitmaps, leaves, ranges, snap: snap.clone(), pulled: Default::default(), late, late_exprs, late_mcx: mcx, v4, toast, program, widths, claims, partitions, sorted_emits, plain_emits, emit_leader: Default::default(), drains, drain_leader: Default::default(), text_groups, hash_build, hash_aggs, two_pass, pass1, pass2_idx, two: two.map(|(_, d)| d), pass2: pgsync::OnceLock::new(), pass2_rel, pass2_site, admitted: Cell::new((0, 0)), exported: Cell::new(0), top_k, walk, topk_lanes, sections: Cell::new(0), params: words, nulls: word_nulls, nparams, dense, resolved, key: key.filter(|_| !two_pass && desc.is_some()), rerun_sections, spare })
+        Ok(RunnerPlan { bitmaps, heaps, leaves, ranges, snap: snap.clone(), pulled: Default::default(), late, late_exprs, late_mcx: mcx, v4, toast, program, widths, claims, partitions, sorted_emits, plain_emits, emit_leader: Default::default(), drains, drain_leader: Default::default(), text_groups, hash_build, hash_aggs, two_pass, pass1, pass2_idx, two: two.map(|(_, d)| d), pass2: pgsync::OnceLock::new(), pass2_rel, pass2_site, admitted: Cell::new((0, 0)), exported: Cell::new(0), top_k, walk, topk_lanes, sections: Cell::new(0), params: words, nulls: word_nulls, nparams, dense, resolved, key: key.filter(|_| !two_pass && desc.is_some()), rerun_sections, spare })
     }
 
     /// The plan's vectors back to `s` for the level's next plan, the rest of it dropped.
@@ -1038,6 +1077,8 @@ fn claims_of(mcx: Mcx<'static>, registry: &HostRegistry, site: usize, desc: &gra
         let blocks = match &set {
             Some(s) => s.total(),
             None if pruned => 0,
+            // locked, and sized again, as the pipeline starts (`lock_heap`)
+            None if xact::IsolationIsSerializable() => heap_source::nblocks(mcx, r.heap)?,
             None => heap_source::nblocks_read(mcx, r.heap, snap)?,
         };
         // a relation of no blocks hands out no claim: the serial arm's section-end call is what opens the leader's table;
@@ -1279,6 +1320,7 @@ impl Plan for RunnerPlan {
         }
         // M8 (L0-k): the v4 protocols' own (src.prune's exec pruning over in-program InitPlans)
         self.v4.late_words(pipeline, &mut out).map_err(gravity_hosts::stash)?;
+        self.lock_heap(pipeline).map_err(gravity_hosts::stash)?;
         self.build_bitmap(pipeline, &out).map_err(gravity_hosts::stash)?;
         self.build_leaves(pipeline, &out).map_err(gravity_hosts::stash)?;
         self.build_ranges(pipeline, &out).map_err(gravity_hosts::stash)?;
@@ -1436,6 +1478,32 @@ mod d394_tests {
         reg.push_rung(Box::new(Rung)); // alloc: Cold
         assert!(serial_host_site(&reg, 0), "a serial TID / TABLESAMPLE site walks its source itself");
         assert!(!serial_host_site(&reg, 1));
+    }
+}
+
+#[cfg(test)]
+mod heap_run_tests {
+    use super::*;
+    use gravity_parallel::MorselSource;
+
+    fn blocks(c: &Claims) -> u64 {
+        let Claims::Blocks(b) = c else { unreachable!() };
+        core::iter::from_fn(|| b.claim()).map(|m| m.hi - m.lo).sum()
+    }
+
+    /// A relation of no blocks when the claims were cut, grown before its pipeline starts: the claims cover the size read under
+    /// the lock, or the rows added meanwhile are never met and their writer's conflict is missed.
+    #[test]
+    fn a_heap_is_claimed_at_the_size_read_under_its_lock() {
+        for cut in [0, 2] {
+            let run = HeapRun { pipeline: 0, heap: 7, locked: Cell::new(false) };
+            let claims = Claims::Blocks(BlockRange::new(cut, ClaimSize::Fixed(1)));
+            let mut locks = 0;
+            run.start(&claims, |heap| { locks += 1; assert_eq!(heap, 7); Ok(5) }).unwrap();
+            assert_eq!(blocks(&claims), 5, "cut at {cut} blocks");
+            run.start(&claims, |_| unreachable!("locked once an execution")).unwrap();
+            assert_eq!((locks, blocks(&claims)), (1, 0), "a second start hands nothing out again");
+        }
     }
 }
 
