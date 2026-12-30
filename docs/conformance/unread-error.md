@@ -32,3 +32,14 @@ SELECT g, jsonb_object_agg(nullif(id, 2)::text, 1 / (id - 9) ORDER BY id) FROM a
 
 PostgreSQL 19 raises `field name must not be null`, this server `division by zero`. Under a LIMIT the error may be one of a
 group PostgreSQL would not have reached.
+
+## A subquery over a UNION ALL or a partitioned table
+
+A subquery with no column of the query around it runs once, and an EXISTS or a LIMIT over a UNION ALL, an inheritance tree or
+a partitioned table reads every arm to its end where PostgreSQL stops at the first row it needs:
+
+```sql
+SELECT EXISTS (SELECT FROM (SELECT id FROM a UNION ALL SELECT g FROM a) x WHERE 1 / (id - 20) <> 7);
+```
+
+PostgreSQL 19 returns true, this server raises `division by zero`.
