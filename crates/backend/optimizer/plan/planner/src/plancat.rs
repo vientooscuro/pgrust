@@ -1146,7 +1146,7 @@ pub fn estimate_rel_size(
             // ONLY / zero partitions).
             return Ok((rel.rd_rel.relpages as BlockNumber, rel.rd_rel.reltuples as f64, 0.0));
         }
-        panic!("estimate_rel_size (plancat.c): relkind {relkind}; M2 lane");
+        types_error::raise_not_ported!("estimate_rel_size (plancat.c): relkind {relkind}; M2 lane");
     }
     let mut pages: BlockNumber = 0;
     let mut tuples = 0.0f64;

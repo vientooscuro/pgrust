@@ -756,6 +756,21 @@ macro_rules! raise_elog {
     };
 }
 
+/// A case PostgreSQL handles and this server does not: a deliberate check of the statement (0A000), nothing is broken.
+#[cold]
+#[inline(never)]
+pub fn not_ported(message: String) -> Box<PgError> {
+    Box::new(PgError::error(message).with_sqlstate(crate::ERRCODE_FEATURE_NOT_SUPPORTED))
+}
+
+/// `not_ported` where no `PgResult` is returned, as `raise_elog!`.
+#[macro_export]
+macro_rules! raise_not_ported {
+    ($($message:tt)*) => {
+        ::std::panic::panic_any($crate::not_ported(::std::format!($($message)*)))
+    };
+}
+
 pub fn nonzero_position(position: i32) -> Option<i32> {
     (position != 0).then_some(position)
 }

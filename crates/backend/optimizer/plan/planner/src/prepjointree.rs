@@ -2729,7 +2729,7 @@ pub(crate) fn replace_var_expr_su<'mcx>(
                     };
                     if wrap {
                         let Some(p) = ph else {
-                            panic!(
+                            types_error::raise_not_ported!(
                                 "pullup_replace_vars_callback (prepjointree.c): replacement \
                                  needs a PlaceHolderVar on a path without a PHV allocator \
                                  (expand_virtual_generated_columns)"

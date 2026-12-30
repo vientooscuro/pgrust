@@ -257,7 +257,7 @@ pub(crate) fn pull_var_nodes<'mcx>(node: Node<'mcx>, out: &mut PgVec<'mcx, Node<
                 pull_var_nodes(a, out);
             }
         }
-        other => panic!("pull_var_clause (var.c): {other:?}; M2 expression lane"),
+        other => types_error::raise_not_ported!("pull_var_clause (var.c): {other:?}; M2 expression lane"),
     }
 }
 
@@ -1081,7 +1081,7 @@ fn strip_var_nulling<'mcx>(
             )?))
         }
         NodeTag::T_SubLink | NodeTag::T_Query => {
-            panic!("remove_nulling_relids_mutator (rewriteManip.c): sublevel recursion in a commuted OJ qual")
+            types_error::raise_not_ported!("remove_nulling_relids_mutator (rewriteManip.c): sublevel recursion in a commuted OJ qual")
         }
         _ => nodes_core::expression_tree_mutator(mcx, node, &mut |n| {
             strip_var_nulling(mcx, n, removable)
@@ -1128,7 +1128,7 @@ fn add_var_nulling<'mcx>(
             )?))
         }
         NodeTag::T_SubLink | NodeTag::T_Query => {
-            panic!("add_nulling_relids_mutator (rewriteManip.c): sublevel recursion in a commuted OJ qual")
+            types_error::raise_not_ported!("add_nulling_relids_mutator (rewriteManip.c): sublevel recursion in a commuted OJ qual")
         }
         _ => nodes_core::expression_tree_mutator(mcx, node, &mut |n| {
             add_var_nulling(mcx, n, target_relids, added_ojrelid)

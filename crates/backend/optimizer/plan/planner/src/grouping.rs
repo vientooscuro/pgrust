@@ -1155,7 +1155,7 @@ fn pull_agg_input_vars<'mcx>(
         }
         // PVC_INCLUDE_PLACEHOLDERS: the PHV joins the input target whole.
         NodeTag::T_PlaceHolderVar => out.push(node),
-        other => panic!("pull_var_clause (var.c): {other:?}; M3 expression lane"),
+        other => types_error::raise_not_ported!("pull_var_clause (var.c): {other:?}; M3 expression lane"),
     }
 }
 

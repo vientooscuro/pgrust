@@ -1734,9 +1734,7 @@ fn strip_ojrelid_nulling_mut<'mcx>(
             }
             Ok(None)
         }
-        NodeTag::T_SubLink | NodeTag::T_Query => panic!(
-            "remove_nulling_relids_mutator (rewriteManip.c): sublevel recursion in a full-join COALESCE"
-        ),
+        NodeTag::T_SubLink | NodeTag::T_Query => return Err(types_error::not_ported(format!("remove_nulling_relids_mutator (rewriteManip.c): sublevel recursion in a full-join COALESCE"))),
         _ => nodes_core::expression_tree_mutator(mcx, node, &mut |n| {
             strip_ojrelid_nulling_mut(mcx, n, ojrelid)
         }),

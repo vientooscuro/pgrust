@@ -331,9 +331,7 @@ fn preprocess_aggrefs_walker<'mcx>(
             }
             Ok(())
         }
-        other => panic!(
-            "preprocess_aggrefs_walker (prepagg.c): {other:?}; M3 expression lane"
-        ),
+        other => return Err(types_error::not_ported(format!("preprocess_aggrefs_walker (prepagg.c): {other:?}; M3 expression lane"))),
     }
 }
 

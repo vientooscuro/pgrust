@@ -130,7 +130,7 @@ pub fn cost_qual_eval(run: &mut PlannerRun<'_>, quals: &[RinfoId]) -> PgResult<Q
             cached
         } else {
             if run.root.rinfo(rid).orclause.is_some() {
-                panic!("cost_qual_eval_walker (costsize.c): orclause; M2 OR lane");
+                types_error::raise_not_ported!("cost_qual_eval_walker (costsize.c): orclause; M2 OR lane");
             }
             let clause = *run.root.expr_node(run.root.rinfo(rid).clause);
             let mut cost = QualCost::default();
@@ -527,7 +527,7 @@ fn cost_qual_eval_walker<'mcx>(
         NodeTag::T_SubLink => Err(Box::new(types_error::PgError::error(
             "cannot handle unplanned sub-select".to_string(),
         ))),
-        other => panic!("cost_qual_eval_walker (costsize.c): {other:?}; M2 expression lane"),
+        other => return Err(types_error::not_ported(format!("cost_qual_eval_walker (costsize.c): {other:?}; M2 expression lane"))),
     }
 }
 fn get_restriction_qual_cost(

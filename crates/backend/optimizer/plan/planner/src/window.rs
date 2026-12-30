@@ -511,7 +511,7 @@ fn pull_window_input_vars<'mcx>(node: Node<'mcx>, out: &mut PgVec<'_, Node<'mcx>
                 pull_window_input_vars(a, out);
             }
         }
-        other => panic!("pull_var_clause (var.c): {other:?}; window-input lane"),
+        other => types_error::raise_not_ported!("pull_var_clause (var.c): {other:?}; window-input lane"),
     }
 }
 

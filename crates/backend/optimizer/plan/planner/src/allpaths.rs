@@ -1813,7 +1813,7 @@ fn set_rel_consider_parallel(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -
         RTEKind::RTE_RESULT => {
             // RESULT RTEs, in themselves, are no problem.
         }
-        other => panic!("set_rel_consider_parallel (allpaths.c): {other:?}; M2 lane"),
+        other => return Err(types_error::not_ported(format!("set_rel_consider_parallel (allpaths.c): {other:?}; M2 lane"))),
     }
 
     // is_parallel_safe over baserestrictinfo and the reltarget exprs.

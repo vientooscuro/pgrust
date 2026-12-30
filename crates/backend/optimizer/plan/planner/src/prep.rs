@@ -509,7 +509,7 @@ pub fn preprocess_rowmarks<'mcx>(
             // re-fetching by mark; identical results unless several source
             // rows join the same rechecked target row.
             CmdType::CMD_UPDATE | CmdType::CMD_DELETE | CmdType::CMD_MERGE => {}
-            other => panic!("preprocess_rowmarks (planner.c): {other:?} rowmarks; M2 DML lane"),
+            other => return Err(types_error::not_ported(format!("preprocess_rowmarks (planner.c): {other:?} rowmarks; M2 DML lane"))),
         }
     }
 

@@ -854,7 +854,7 @@ fn assert_no_join_alias_vars<'mcx>(
         fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
             if let Some(v) = node.as_var() {
                 if v.varlevelsup == 0 && self.join_rtes.contains(&v.varno) {
-                    panic!(
+                    types_error::raise_not_ported!(
                         "flatten_join_alias_vars (var.c): join alias Var (varno {}); \
                          join-using lane",
                         v.varno

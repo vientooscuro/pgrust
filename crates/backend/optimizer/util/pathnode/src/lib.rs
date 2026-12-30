@@ -142,7 +142,7 @@ pub fn is_projection_capable_pathtype(pathtype: u16) -> bool {
         t if t == tag16(NodeTag::T_GatherMerge) => true,
         t if t == tag16(NodeTag::T_Agg) => true,
         t if t == tag16(NodeTag::T_WindowAgg) => true,
-        _ => panic!(
+        _ => types_error::raise_not_ported!(
             "is_projection_capable_path (createplan.c): pathtype {pathtype}; \
              M2 plan lane"
         ),
@@ -1360,7 +1360,7 @@ pub fn get_param_path_clause_serials<'mcx>(
     }
     let jpath = match node {
         PathNode::MergeAppendPath(_) => {
-            panic!("get_param_path_clause_serials (relnode.c): parameterized MergeAppend")
+            types_error::raise_not_ported!("get_param_path_clause_serials (relnode.c): parameterized MergeAppend")
         }
         PathNode::NestPath(p) => Some(&p.jpath),
         PathNode::MergePath(p) => Some(&p.jpath),

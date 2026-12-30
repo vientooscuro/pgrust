@@ -2205,7 +2205,7 @@ pub fn amcostestimate(
         types_relscan::IndexAmKind::Hnsw => hnswcostestimate(run, path_id, loop_count),
         types_relscan::IndexAmKind::Bloom => blcostestimate(run, path_id, loop_count),
         #[allow(unreachable_patterns)]
-        other => panic!("amcostestimate (selfuncs.c): {other:?}; M2 index-AM lane"),
+        other => return Err(types_error::not_ported(format!("amcostestimate (selfuncs.c): {other:?}; M2 index-AM lane"))),
     }
 }
 

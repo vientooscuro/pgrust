@@ -919,7 +919,7 @@ fn jointype_enum(jointype: u32) -> types_nodes::JoinType {
         types_pathnodes::JOIN_ANTI => types_nodes::JoinType::JOIN_ANTI,
         types_pathnodes::JOIN_RIGHT_SEMI => types_nodes::JoinType::JOIN_RIGHT_SEMI,
         types_pathnodes::JOIN_RIGHT_ANTI => types_nodes::JoinType::JOIN_RIGHT_ANTI,
-        other => panic!("create_join_plan (createplan.c): jointype {other} unported"),
+        other => types_error::raise_not_ported!("create_join_plan (createplan.c): jointype {other} unported"),
     }
 }
 
@@ -2431,7 +2431,7 @@ fn create_modifytable_plan<'mcx>(
         x if x == CmdType::CMD_UPDATE as u32 => CmdType::CMD_UPDATE,
         x if x == CmdType::CMD_DELETE as u32 => CmdType::CMD_DELETE,
         x if x == CmdType::CMD_MERGE as u32 => CmdType::CMD_MERGE,
-        other => panic!("make_modifytable (createplan.c): operation {other} unported"),
+        other => return Err(types_error::not_ported(format!("make_modifytable (createplan.c): operation {other} unported"))),
     };
 
     let subplan = create_plan_recurse(run, subpath_id, CP_EXACT_TLIST)?;

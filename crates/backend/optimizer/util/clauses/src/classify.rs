@@ -633,12 +633,12 @@ pub fn expression_returns_set_rows(clause: Option<Node<'_>>) -> PgResult<f64> {
     };
     if let Some(f) = clause.as_func_expr() {
         if f.funcretset {
-            panic!("expression_returns_set_rows deferred: get_function_rows (plancat) unported");
+            types_error::raise_not_ported!("expression_returns_set_rows deferred: get_function_rows (plancat) unported");
         }
     }
     if let Some(o) = clause.as_op_expr() {
         if o.opretset {
-            panic!("expression_returns_set_rows deferred: get_function_rows (plancat) unported");
+            types_error::raise_not_ported!("expression_returns_set_rows deferred: get_function_rows (plancat) unported");
         }
     }
     Ok(1.0)
@@ -742,7 +742,7 @@ pub fn convert_saop_to_hashed_saop(node: Node<'_>) -> PgResult<()> {
 }
 
 pub fn num_relids(_clause: Node<'_>) -> i32 {
-    panic!("NumRelids deferred: needs pull_varnos over PlannerInfo outer_join_rels");
+    types_error::raise_not_ported!("NumRelids deferred: needs pull_varnos over PlannerInfo outer_join_rels");
 }
 
 // CommuteOpExpr (clauses.c:2147): commute a binary operator clause.

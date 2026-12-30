@@ -708,9 +708,7 @@ fn convert_exists_sublink_to_join<'mcx>(
                 rewrite_manip::IncrementVarSublevelsUp(copy, -1, 1)?;
                 off_fromlist.lappend(mcx, copy)?;
             }
-            other => panic!(
-                "OffsetVarNodes (rewriteManip.c): {other:?} EXISTS jointree arm; join lane"
-            ),
+            other => return Err(types_error::not_ported(format!("OffsetVarNodes (rewriteManip.c): {other:?} EXISTS jointree arm; join lane"))),
         }
     }
     let where_clause = offset_and_pull_down(mcx, where_clause, rtoffset)?;
