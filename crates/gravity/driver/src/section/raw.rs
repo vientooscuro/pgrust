@@ -689,7 +689,7 @@ mod join_tests {
 
     /// Owners of `bytes` each whose runs hold `runs[o]` records of `REC` bytes, record `i` of all the words `3 i ..`.
     fn owners(runs: &[&[usize]], bytes: usize) -> (Vec<u64>, usize) {
-        let mut chunk = vec![u64::MAX; bytes / 8 * runs.len()];
+        let mut chunk = vec![u64::MAX; bytes / 8 * runs.len()]; // alloc: Cold
         let mut i = 0usize;
         for (o, rs) in runs.iter().enumerate() {
             let base = &mut chunk[bytes / 8 * o..][..bytes / 8];
@@ -741,7 +741,7 @@ mod join_tests {
 
     #[test]
     fn owners_with_more_runs_than_one_names_stay_as_they_are() {
-        let many = vec![0usize; OWNER_MAX_RUNS];
+        let many = vec![0usize; OWNER_MAX_RUNS]; // alloc: Cold
         let (mut chunk, _) = owners(&[&many, &[1]], 2 * (OWNER_RUN_OFF + 8 * REC));
         let was = chunk.clone();
         assert_eq!(join_owners(&mut cancelpoll::step("test"), &Owners { base: chunk.as_mut_ptr() as *mut u8, k: 2, bytes: 2 * (OWNER_RUN_OFF + 8 * REC) }).unwrap(), None);

@@ -1,4 +1,5 @@
 # D1114: pipelines whose consumes the chain default changes (plan, pipeline, class); every_chain_default_difference_is_pinned
+fixtures/ctedue/exists.plan	p2	pulled
 fixtures/m8/m8x-010.plan	p2	on-demand
 fixtures/m8/m8x-011.plan	p2	on-demand
 fixtures/m8/m8x-017.plan	p2	on-demand

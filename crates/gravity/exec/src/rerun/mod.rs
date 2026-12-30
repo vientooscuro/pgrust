@@ -307,7 +307,7 @@ fn bare_in<A: gravity_program::Allocator + Clone>(program: &gravity_program::Pro
 fn lay<A: gravity_program::Allocator + Clone>(p: &Proto, protos: &[Proto], lifetimes: &Lifetimes<A>, npipelines: usize, words: &mut [u64], nulls: &mut [u8], nparams: &mut usize, prunes: Vec<RerunPrune>, words_site: usize) -> PgResult<Option<Box<dyn Live>>> {
     let mut held: ChargedVec<RerunPrune> = ChargedVec::none();
     held.with_vec(|v| *v = prunes);
-    lay_owned(p, protos, lifetimes, npipelines, words, nulls, nparams, held, words_site, None, &|k| vec![k])
+    lay_owned(p, protos, lifetimes, npipelines, words, nulls, nparams, held, words_site, None, &|k| vec![k]) // alloc: Cold
 }
 
 /// The set's object and state, its handle laid in its word, when `p` is its set's first proto (the others share it). What a

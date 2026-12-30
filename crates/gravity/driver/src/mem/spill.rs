@@ -879,7 +879,7 @@ impl SpillTable {
         }
         self.delete_files_across(width);
         self.set = Mutex::new(None);
-        self.held = Mutex::new(Vec::new());
+        self.held = Mutex::new(Vec::new()); // alloc: Exec
         self.nerrs = AtomicUsize::new(0);
     }
 

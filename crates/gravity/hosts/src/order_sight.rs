@@ -60,7 +60,7 @@ leader_tls::leader_tls! {
     thread_local! {
         /// The functions whose proofs are under way, one met again being recursive, and whether each runs under pg_catalog
         /// names alone (`Proof::catalog_only`), which the functions it calls do too.
-        static UNDER: RefCell<Vec<(Oid, bool)>> = const { RefCell::new(Vec::new()) };
+        static UNDER: RefCell<Vec<(Oid, bool)>> = const { RefCell::new(Vec::new()) }; // alloc: Cold
         /// A proof under way met `DEPTH` or a function above it: what it answers is no answer of the function's own.
         static CUT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
@@ -308,7 +308,7 @@ impl<'m> Proof<'_, 'm, '_> {
 
     /// PL/pgSQL expression `src`, its value cast to `to`.
     fn expr(&mut self, src: &str, to: Option<(Oid, i32)>) -> Option<()> {
-        let used = RefCell::new(Vec::new());
+        let used = RefCell::new(Vec::new()); // alloc: Cold
         let vars = core::mem::take(&mut self.vars);
         let names: Vec<PlpgsqlNameEntry<'_>> = vars.iter().enumerate().map(|(i, v)| PlpgsqlNameEntry { key: &v.key, dno: i as i32, typoid: v.ty.0, typmod: v.ty.1, collation: v.ty.2 }).collect(); // alloc: Cold
         let types: Vec<Option<(Oid, i32, Oid)>> = vars.iter().map(|v| Some(v.ty)).collect(); // alloc: Cold

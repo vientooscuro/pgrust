@@ -162,7 +162,7 @@ pub(crate) mod d2641_trade_stale {
         // a base that left the prefix, handed out again past it (7), is dropped, never traded; the one left stays the pipeline's
         let (mut c, mut old) = ([1, 2, 3, 7, 8], vec![2, 3, 7]); // alloc: Cold
         super::trade_kept(&mut c, id, 3, &[8], &mut old);
-        assert_eq!((c, old), ([1, 2, 8, 7, 3], vec![2]));
+        assert_eq!((c, old), ([1, 2, 8, 7, 3], vec![2])); // alloc: Cold
     }
 
     #[test]
