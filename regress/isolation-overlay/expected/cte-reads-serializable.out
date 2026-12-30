@@ -1,0 +1,648 @@
+Parsed test spec with 2 sessions
+
+starting permutation: rec_exists r2 far w1 c2 c1
+step rec_exists: WITH RECURSIVE c(id, parent) AS (SELECT id, parent FROM ccs_ch WHERE id = 1 UNION ALL SELECT x.id, x.parent FROM c JOIN ccs_ch x ON x.id = c.parent) SELECT EXISTS (SELECT 1 FROM c WHERE id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: rec_exists r2 near w1 c2 c1
+step rec_exists: WITH RECURSIVE c(id, parent) AS (SELECT id, parent FROM ccs_ch WHERE id = 1 UNION ALL SELECT x.id, x.parent FROM c JOIN ccs_ch x ON x.id = c.parent) SELECT EXISTS (SELECT 1 FROM c WHERE id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: rec_limit r2 far w1 c2 c1
+step rec_limit: WITH RECURSIVE c(id, parent) AS (SELECT id, parent FROM ccs_ch WHERE id = 1 UNION ALL SELECT x.id, x.parent FROM c JOIN ccs_ch x ON x.id = c.parent) SELECT id FROM c LIMIT 3;
+id
+--
+ 1
+ 2
+ 3
+(3 rows)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: rec_filtered r2 far w1 c2 c1
+step rec_filtered: WITH RECURSIVE c(id, parent) AS (SELECT id, parent FROM ccs_ch WHERE id = 1 UNION ALL SELECT x.id, x.parent FROM c JOIN ccs_ch x ON x.id = c.parent) SELECT id FROM c WHERE id > 1 LIMIT 2;
+id
+--
+ 2
+ 3
+(2 rows)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: rec_scalar r2 far w1 c2 c1
+step rec_scalar: WITH RECURSIVE c(id, parent) AS (SELECT id, parent FROM ccs_ch WHERE id = 1 UNION ALL SELECT x.id, x.parent FROM c JOIN ccs_ch x ON x.id = c.parent) SELECT (SELECT id FROM c WHERE id = 2 LIMIT 1), (SELECT id FROM c LIMIT 1);
+id|id
+--+--
+ 2| 1
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: save rec_sum back r2 far w1 c2 c1
+step save: SAVEPOINT a;
+step rec_sum: WITH RECURSIVE c(id, parent) AS (SELECT id, parent FROM ccs_ch WHERE id = 1 UNION ALL SELECT x.id, x.parent FROM c JOIN ccs_ch x ON x.id = c.parent) SELECT sum(1 / (4 - id)) FROM c;
+ERROR:  division by zero
+step back: ROLLBACK TO a;
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: save rec_sum back r2 near w1 c2 c1
+step save: SAVEPOINT a;
+step rec_sum: WITH RECURSIVE c(id, parent) AS (SELECT id, parent FROM ccs_ch WHERE id = 1 UNION ALL SELECT x.id, x.parent FROM c JOIN ccs_ch x ON x.id = c.parent) SELECT sum(1 / (4 - id)) FROM c;
+ERROR:  division by zero
+step back: ROLLBACK TO a;
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: rec_whole r2 far w1 c2 c1
+step rec_whole: WITH RECURSIVE c(id, parent) AS (SELECT id, parent FROM ccs_ch WHERE id = 1 UNION ALL SELECT x.id, x.parent FROM c JOIN ccs_ch x ON x.id = c.parent) SELECT count(*) FROM c;
+count
+-----
+ 2000
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: cte_exists r2 far w1 c2 c1
+step cte_exists: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT EXISTS (SELECT 1 FROM c WHERE id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: cte_exists r2 near w1 c2 c1
+step cte_exists: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT EXISTS (SELECT 1 FROM c WHERE id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: cte_limit r2 far w1 c2 c1
+step cte_limit: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT id FROM c LIMIT 3;
+id
+--
+ 1
+ 2
+ 3
+(3 rows)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: cte_filtered r2 far w1 c2 c1
+step cte_filtered: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT id FROM c WHERE id > 1 LIMIT 2;
+id
+--
+ 2
+ 3
+(2 rows)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: cte_scalar r2 far w1 c2 c1
+step cte_scalar: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT (SELECT id FROM c WHERE id = 2 LIMIT 1), (SELECT id FROM c LIMIT 1);
+id|id
+--+--
+ 2| 1
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: save cte_sum back r2 near w1 c2 c1
+step save: SAVEPOINT a;
+step cte_sum: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT sum(1 / (4 - id)) FROM c;
+ERROR:  division by zero
+step back: ROLLBACK TO a;
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: cte_whole r2 far w1 c2 c1
+step cte_whole: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT count(*) FROM c;
+count
+-----
+ 2000
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: nl_exists r2 far w1 c2 c1
+step nl_exists: WITH c AS MATERIALIZED (SELECT a.id, b.id bid FROM ccs_ch a JOIN ccs_ch b ON b.id = a.parent WHERE a.id > 0) SELECT EXISTS (SELECT 1 FROM c WHERE id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: nl_exists r2 near w1 c2 c1
+step nl_exists: WITH c AS MATERIALIZED (SELECT a.id, b.id bid FROM ccs_ch a JOIN ccs_ch b ON b.id = a.parent WHERE a.id > 0) SELECT EXISTS (SELECT 1 FROM c WHERE id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: save nl_sum back r2 near w1 c2 c1
+step save: SAVEPOINT a;
+step nl_sum: WITH c AS MATERIALIZED (SELECT a.id, b.id bid FROM ccs_ch a JOIN ccs_ch b ON b.id = a.parent WHERE a.id > 0) SELECT sum(1 / (4 - id)) FROM c;
+ERROR:  division by zero
+step back: ROLLBACK TO a;
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: nl_whole r2 far w1 c2 c1
+step nl_whole: WITH c AS MATERIALIZED (SELECT a.id, b.id bid FROM ccs_ch a JOIN ccs_ch b ON b.id = a.parent WHERE a.id > 0) SELECT count(*) FROM c;
+count
+-----
+ 1999
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: over_exists r2 far w1 c2 c1
+step over_exists: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0), d AS MATERIALIZED (SELECT id, v + 1 w FROM c) SELECT EXISTS (SELECT 1 FROM d WHERE id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: over_exists r2 near w1 c2 c1
+step over_exists: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0), d AS MATERIALIZED (SELECT id, v + 1 w FROM c) SELECT EXISTS (SELECT 1 FROM d WHERE id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: lim_exists r2 far w1 c2 c1
+step lim_exists: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT EXISTS (SELECT 1 FROM (SELECT id FROM c LIMIT 1800) l WHERE l.id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: lim_exists r2 near w1 c2 c1
+step lim_exists: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT EXISTS (SELECT 1 FROM (SELECT id FROM c LIMIT 1800) l WHERE l.id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: save lim_sum back r2 far w1 c2 c1
+step save: SAVEPOINT a;
+step lim_sum: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT sum(1 / (4 - l.id)) FROM (SELECT id FROM c LIMIT 1800) l;
+ERROR:  division by zero
+step back: ROLLBACK TO a;
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: save lim_sum back r2 near w1 c2 c1
+step save: SAVEPOINT a;
+step lim_sum: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT sum(1 / (4 - l.id)) FROM (SELECT id FROM c LIMIT 1800) l;
+ERROR:  division by zero
+step back: ROLLBACK TO a;
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: save lim_raise back r2 far w1 c2 c1
+step save: SAVEPOINT a;
+step lim_raise: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT 1 / (4 - id) FROM c LIMIT 1800;
+ERROR:  division by zero
+step back: ROLLBACK TO a;
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: save lim_raise back r2 near w1 c2 c1
+step save: SAVEPOINT a;
+step lim_raise: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT 1 / (4 - id) FROM c LIMIT 1800;
+ERROR:  division by zero
+step back: ROLLBACK TO a;
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: lim_fetch r2 far w1 c2 c1
+step lim_fetch: DECLARE cur CURSOR FOR WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT id FROM c LIMIT 1800; FETCH 3 FROM cur;
+id
+--
+ 1
+ 2
+ 3
+(3 rows)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: lim_fetch r2 near w1 c2 c1
+step lim_fetch: DECLARE cur CURSOR FOR WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT id FROM c LIMIT 1800; FETCH 3 FROM cur;
+id
+--
+ 1
+ 2
+ 3
+(3 rows)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: prep p_exists r2 far w1 c2 c1
+step prep: DEALLOCATE ALL; PREPARE p AS WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT EXISTS (SELECT 1 FROM c WHERE id = 3); COMMIT; BEGIN ISOLATION LEVEL READ COMMITTED; EXECUTE p; EXECUTE p; COMMIT; BEGIN ISOLATION LEVEL SERIALIZABLE;
+exists
+------
+t     
+(1 row)
+
+exists
+------
+t     
+(1 row)
+
+step p_exists: EXECUTE p;
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+
+starting permutation: prep p_exists r2 near w1 c2 c1
+step prep: DEALLOCATE ALL; PREPARE p AS WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT EXISTS (SELECT 1 FROM c WHERE id = 3); COMMIT; BEGIN ISOLATION LEVEL READ COMMITTED; EXECUTE p; EXECUTE p; COMMIT; BEGIN ISOLATION LEVEL SERIALIZABLE;
+exists
+------
+t     
+(1 row)
+
+exists
+------
+t     
+(1 row)
+
+step p_exists: EXECUTE p;
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: bitmap bm_exists r2 near w1 c2 c1
+step bitmap: SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; SET LOCAL enable_bitmapscan = on;
+step bm_exists: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id BETWEEN 1 AND 1700) SELECT EXISTS (SELECT 1 FROM c WHERE id = 3);
+exists
+------
+t     
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step near: UPDATE ccs_ch SET v = 1 WHERE id = 2;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: over_whole r2 far w1 c2 c1
+step over_whole: WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0), d AS MATERIALIZED (SELECT id, v + 1 w FROM c) SELECT count(*) FROM d;
+count
+-----
+ 2000
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+
+starting permutation: lim_whole r2 far w1 c2 c1
+step lim_whole: SELECT count(*) FROM (WITH c AS MATERIALIZED (SELECT * FROM ccs_ch WHERE id > 0) SELECT id FROM c LIMIT 1800) l;
+count
+-----
+ 1800
+(1 row)
+
+step r2: SELECT v FROM ccs_a WHERE id = 1;
+v
+-
+0
+(1 row)
+
+step far: UPDATE ccs_ch SET v = 1 WHERE id = 1500;
+step w1: UPDATE ccs_a SET v = v + 1;
+step c2: COMMIT;
+step c1: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions

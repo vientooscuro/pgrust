@@ -36,3 +36,36 @@ index, which is what a key inserted later conflicts with, found or not.
 The executor opens a nest's constant inner scan (`d.id = 77`) with the statement,
 so the table is locked even when the driving side has no row and PostgreSQL never
 starts that scan.
+
+A CTE its readers read to the end is filled before they start, so a reader that
+raises leaves the whole CTE read. PostgreSQL has read it up to the failing row:
+
+```sql
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SAVEPOINT a;
+WITH c AS MATERIALIZED (SELECT * FROM t WHERE id > 0) SELECT sum(1 / (4 - id)) FROM c;  -- division by zero
+ROLLBACK TO a;
+```
+
+A transaction that then writes a later row of `t` is a conflict here and not in
+PostgreSQL. So it is where a cursor over such a CTE is read in part, a more
+ordinary form:
+
+```sql
+DECLARE c CURSOR FOR WITH w AS MATERIALIZED (SELECT * FROM t WHERE id > 0) SELECT id FROM w;
+FETCH 3 FROM c;
+```
+
+A recursion runs a generation whole, and mostly its seed: EXISTS over a tree
+whose root has 2000 children locks them all, where PostgreSQL stops at the first
+that matches.
+
+A bitmap scan locks its table whole, where PostgreSQL locks the rows it reads.
+
+A reader of a CTE that takes every row of it is served by windows, and whether it
+does is known only from the plan. So rows it never took are locked where
+
+- an Execute on the unnamed portal asks for a number of rows; an SPI count and a
+  SQL function read a row at a time are suspected of the same;
+- the CTE is the outer side of a hash join whose table is built late and found empty;
+- a type's output function raises at one of the rows.

@@ -61,6 +61,10 @@ pub(crate) struct CteRt {
     held: Cell<Option<Box<types_error::PgError>>>,
     /// The rows `read_on` has asked for.
     ahead: Cell<u64>,
+    /// A SERIALIZABLE transaction over a plan that locks its rows one by one (`CTE_LOCKS_ROWS`): a pull takes one row.
+    pub(super) one_by_one: bool,
+    /// The parameter word that holds a pull's budget.
+    pub(super) budget: usize,
 }
 
 /// `OP_CTE_PULL`'s answer for an error held behind the rows the pull stored (lowerv4 ops/ctescan/lower.rs `HELD`).
@@ -205,7 +209,7 @@ fn lay(p: &Proto, program: &gravity_program::Program, memo: Option<&AdmitMemo>, 
         return Err(bad("nest.cte's declaration is not one handle word over one of the program's pipelines"));
     }
     let layout = layout(program, p.pipeline, memo)?;
-    let rt = Box::new(CteRt { layout, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None), ahead: Cell::new(0) }); // alloc: Exec
+    let rt = Box::new(CteRt { layout, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None), ahead: Cell::new(0), one_by_one: p.arg & gravity_program::protos::CTE_LOCKS_ROWS != 0 && xact::IsolationIsSerializable(), budget: p.arg as u16 as usize }); // alloc: Exec
     let mut cell = vec![0u64; WORDS].into_boxed_slice(); // alloc: Exec
     super::raw::lay_head(&mut cell, &rt);
     words[base] = cell.as_ptr() as u64;
@@ -290,12 +294,12 @@ pub(super) fn bad(what: &str) -> Box<types_error::PgError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    struct Rec {
-        pulls: Vec<(Vec<u16>, u64)>, // alloc: Cold
-        answer: Vec<gravity_driver::Result<gravity_driver::Pulled>>, // alloc: Cold
+    pub(crate) struct Rec {
+        pub(crate) pulls: Vec<(Vec<u16>, u64)>, // alloc: Cold
+        pub(crate) answer: Vec<gravity_driver::Result<gravity_driver::Pulled>>, // alloc: Cold
     }
 
     impl gravity_driver::OnDemand for Rec {
@@ -308,12 +312,12 @@ mod tests {
         }
     }
 
-    fn rt(members: &[u16]) -> CteRt {
+    pub(crate) fn rt(members: &[u16]) -> CteRt {
         let layout = Arc::new(CteLayout { members: members.into(), rearmed: None, readers: Box::default() }); // alloc: Cold
-        CteRt { layout, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None), ahead: Cell::new(0) } // alloc: Cold
+        CteRt { layout, frame: Cell::new(None), running: Cell::new(false), done: Cell::new(false), failed: Cell::new(false), held: Cell::new(None), ahead: Cell::new(0), one_by_one: false, budget: 0 } // alloc: Cold
     }
 
-    fn with_frame<R>(rt: &CteRt, rec: &mut Rec, f: impl FnOnce(&CteRt) -> R) -> R {
+    pub(crate) fn with_frame<R>(rt: &CteRt, rec: &mut Rec, f: impl FnOnce(&CteRt) -> R) -> R {
         // the test's frame outlives every pull below
         let fr = super::super::raw::test_frame(rec);
         rt.frame.set(Some(fr));

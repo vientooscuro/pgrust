@@ -595,7 +595,7 @@ fn object<'g>(px: &mut Px<'g, '_>, k: usize, node: i32) -> (Rec<'g>, Option<PgVe
         if !matches!(plan_late(px, k), Late::No) {
             shape(node, LICENSED_LATE);
         }
-        px.declare_proto(Proto::new(ProtoKind::Cte, k as u16).words(h, 1).arg(x as u64));
+        px.declare_proto(Proto::new(ProtoKind::Cte, k as u16).words(h, 1).arg(x as u64 | if locks_rows(px.gx, k) { gravity_program::protos::CTE_LOCKS_ROWS } else { 0 }));
         return (rec, keep, h, x);
     }
     let drain = if drains(px.gx, k) { DRAIN } else { 0 };
@@ -656,8 +656,9 @@ fn object<'g>(px: &mut Px<'g, '_>, k: usize, node: i32) -> (Rec<'g>, Option<PgVe
         0 => 0,
         _ => px.gx.graph.init_plans.iter().find(|i| i.pipeline as usize == k && matches!(i.link, SubLink::Cte)).map_or(0, |i| (i.plan_id.clamp(0, 0xffff) as u64) << gravity_program::protos::CTE_RANK_SHIFT),
     };
+    let rows = if locks_rows(px.gx, k) { gravity_program::protos::CTE_LOCKS_ROWS } else { 0 };
     let still = if drain == 0 && runs_on(px, k) { gravity_program::protos::CTE_READS_ONLY } else { 0 };
-    px.declare_proto(Proto::new(ProtoKind::Cte, k as u16).words(h, 1).arg(x as u64 | drain | ahead | still | rank));
+    px.declare_proto(Proto::new(ProtoKind::Cte, k as u16).words(h, 1).arg(x as u64 | drain | ahead | still | rows | rank));
     (rec, keep, h, x)
 }
 
@@ -838,6 +839,8 @@ struct CteRows<'g> {
     pull: Pull,
     /// frame::iface's bound on the rows this reader reads (a Limit's count + offset over it): no pull goes past it.
     bound: Option<u64>,
+    /// The reader takes all the rows of a pull (`takes_all`).
+    due: bool,
     cursor: i32,
     win: Once<bool>,
     node: i32,
@@ -891,6 +894,37 @@ fn claimable(gx: &Gx<'_, '_>, k: usize) -> bool {
 fn record_row(gx: &Gx<'_, '_>, k: usize) -> bool {
     let p = &gx.pipelines()[k];
     gx.graph.record_rows.iter().any(|r| r.node_id == p.node_id || p.node_ops.iter().any(|n| n.node_id == r.node_id))
+}
+
+/// CTE `k`'s pull reads rows one by one from a table (`CTE_LOCKS_ROWS`). A step not known to read none does.
+fn locks_rows(gx: &Gx<'_, '_>, k: usize) -> bool {
+    let p = &gx.pipelines()[k];
+    let source = match p.source {
+        // another CTE's store is filled as it is read, every other breaker whole
+        Source::Breaker { slot } => gx.life_of(k, slot).is_none_or(|l| {
+            let q = l.0 as usize;
+            is_cte(gx, q) && (q >= k || locks_rows(gx, q))
+        }),
+        Source::Range { .. } | Source::Const | Source::Values { .. } => false,
+        _ => true,
+    };
+    source || p.union.is_some() || p.ops.iter().any(|op| !matches!(op, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::Sort(_) | Op::Window(_) | Op::Join(gravity_decompose::join::JoinDesc::Probe { .. })))
+}
+
+/// Reader `k` takes every row of the CTE: it runs once, and nothing from its source to its end stops it (`bounded` by a
+/// LIMIT, a LIMIT's own step, which `span_quiet` does not pass, a gate) or raises. An error it did meet would leave the rows of one window read past it.
+fn takes_all(px: &Px<'_, '_>, k: usize, bounded: bool) -> bool {
+    let gx = px.gx;
+    let Some(p) = gx.graph.pipelines.get(k) else { return false };
+    !bounded
+        && p.desc.lazy_for < 0
+        && !is_cte(gx, k)
+        && !gx.graph.reruns.iter().any(|r| r.pipelines.contains(&(k as u16)))
+        && !on_demand(gx).contains(&k)
+        && !(gx.graph.partial && gx.end_kind(k) == crate::graph::EndKind::Sink)
+        && !p.ops.iter().any(|op| matches!(op, Op::Gate(_)))
+        && crate::effects::span_quiet(gx, p, 0, p.ops.len(), false)
+        && gx.group_at(k).is_none_or(|g| g.aggs.iter().all(|a| crate::effects::fold_quiet(gx, a.node) && a.filter.is_none_or(|f| crate::effects::fold_quiet(gx, f))))
 }
 
 /// The rows one pull asks of the CTE's plan.
@@ -1067,6 +1101,7 @@ fn make_source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 
         }, None),
         b => (pull, b),
     };
+    let due = takes_all(px, k, bound.is_some());
     if matches!(pull, Pull::Batch(_)) {
         // the road's own signal: `batches` fires lower.cte.batch when it grants the licence, before a bound turns the
         // pull into `Pull::Grow`; this one fires only where the reader keeps `Pull::Batch`
@@ -1098,7 +1133,7 @@ fn make_source<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn SourceMech + 
     if mark.is_some() && chunks.is_some() {
         bug(p.node_id, "a CTE a recheck reads as it was left, read by claims");
     }
-    mcx::pg_box_dyn!(px.mcx(), CteRows { mark, rec, keep, h, x, pull, bound, cursor, win: Once::new(false), node: p.node_id, eager: rerun_member(gx, q) || filled, chunks, rows } => dyn SourceMech + 'g)
+    mcx::pg_box_dyn!(px.mcx(), CteRows { mark, rec, keep, h, x, pull, bound, due, cursor, win: Once::new(false), node: p.node_id, eager: rerun_member(gx, q) || filled, chunks, rows } => dyn SourceMech + 'g)
 }
 
 impl<'g> CteRows<'g> {
@@ -1209,7 +1244,14 @@ impl<'g> SourceMech for CteRows<'g> {
         set_word(b, env, self.x + W_GOT, env.zero);
         let f = b.declare_host_once("m8_cte_pull", &[Type::Ptr, Type::I64, Type::I64], Some(Type::I64), m8::m8_cte_pull as *const () as usize, HostFlags { touches_memory: true, may_error: true, ..HostFlags::default() });
         let hv = word(b, env, self.h);
-        let r = b.call_host(f, &[env.ctx, hv, budget], Some(Type::I64)).expect("m8_cte_pull returns its status");
+        let asked = match self.due {
+            true => {
+                let due = b.iconst(Type::I64, m8::CTE_PULL_DUE as i64);
+                b.int_bin(IntBinOp::Or, budget, due)
+            }
+            false => budget,
+        };
+        let r = b.call_host(f, &[env.ctx, hv, asked], Some(Type::I64)).expect("m8_cte_pull returns its status");
         set_word(b, env, self.x + W_BUDGET, env.zero); // the statement-end drain of a data-modifying CTE runs unbudgeted
         // below zero: the pull's error (the host stashed it), raised where PG raises it, inside the reader's read
         let (bad, l_bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]), b.create_block(&[]));

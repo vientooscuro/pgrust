@@ -938,6 +938,12 @@ pub const CTE_FILL_PARALLEL: u64 = 1 << 35;
 /// rerun/epq.rs `forced`). Any other CTE is left where it is, and a recheck that reads past its rows refuses.
 pub const CTE_READS_ONLY: u64 = 1 << 36;
 
+/// The Cte proto's `arg` bit of a CTE whose pull reads its rows one by one from a table (an index, bitmap or TID scan, a
+/// nested loop's inner, a recursion): a SERIALIZABLE transaction locks each row it reads, so there a pull takes the one row
+/// its reader asks for (exec ops/ctescan/raw.rs `op`). Not of one over a sequential scan, which locks its table whole at
+/// its first row, nor over a sort, a group or a hash table, read whole at theirs: PostgreSQL's locks are the same.
+pub const CTE_LOCKS_ROWS: u64 = 1 << 37;
+
 /// D2605: the Cte proto's `arg` bits from here up hold a data-modifying CTE's drain rank, its plan id (PostgreSQL's
 /// `plannedstmt->subplans` index): ExecPostprocessPlan runs `es_auxmodifytables`, which ExecInitModifyTable builds with
 /// `lcons` as the CTE plans initialize in subplan order, so the statement-end drain runs the higher plan id first (exec

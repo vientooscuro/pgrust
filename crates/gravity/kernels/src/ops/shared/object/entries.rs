@@ -62,6 +62,8 @@ pub const SPOOL_MAGIC: u64 = 0x8a11_7e11_0000_0007;
 pub const OP_INIT_RUN: u64 = 1;
 pub const OP_RERUN: u64 = 2;
 pub const OP_CTE_PULL: u64 = 3;
+/// `m8_cte_pull`'s bit beside its row count: the reader takes every row the pull stores.
+pub const CTE_PULL_DUE: u64 = 1 << 62;
 pub const OP_MEMO_MISS: u64 = 4;
 pub const OP_SUBHASH_INSERT: u64 = 5;
 pub const OP_SUBHASH_SEAL: u64 = 6;
