@@ -336,3 +336,57 @@ fn a_statement_pin_inside_a_pull_outlives_the_pulls_re_arm() {
     assert!(ever <= 4, "{ever} chunks pinned over {RUNS} runs");
     entry.end(exec, true);
 }
+
+/// The pulled plan parks over a word it drew from its arena window, as agg_gather's records of a few groups are.
+unsafe extern "C-unwind" fn k_parks_over_scratch(ctx: *mut Ctx) -> i64 {
+    if BUILDS.fetch_add(1, Relaxed) == 0 {
+        if ((*ctx).arena_end as usize) - ((*ctx).arena_cur as usize) < SCRATCH {
+            assert!(((*(*ctx).program).arena_grow.expect("the grow host"))(ctx, GROW_BYTES) > 0);
+        }
+        let p = (*ctx).arena_cur;
+        (*ctx).arena_cur = p.add(SCRATCH);
+        core::ptr::write_bytes(p, BUILD_STAMP, SCRATCH);
+        PARKED.store(p as usize as u64, Relaxed);
+    }
+    let p = PARKED.load(Relaxed) as usize as *const u8;
+    if core::slice::from_raw_parts(p, SCRATCH).iter().any(|&b| b != BUILD_STAMP) {
+        BAD.fetch_add(1, Relaxed);
+    }
+    (*ctx).resume = resume::word(resume::EMIT, 0);
+    suspend(false)
+}
+
+/// `k_member`, stopped with an arena window of its own open.
+unsafe extern "C-unwind" fn k_member_window(ctx: *mut Ctx) -> i64 {
+    if !STOPPED.load(Relaxed) {
+        let n = ((*(*ctx).program).arena_grow.expect("the grow host"))(ctx, GROW_BYTES);
+        assert!(n > 0);
+        core::ptr::write_bytes((*ctx).arena_cur, 0xEE, n as usize);
+    }
+    k_member(ctx)
+}
+
+const SCRATCH: usize = 256;
+static PARKED: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn a_parked_plans_scratch_is_not_its_readers() {
+    let _g = fresh();
+    let program = Arc::new(chain(&[k_parks_over_scratch, k_member_window, k_owner], Lifetimes::new(vec![member(1, Runner::Set(0))]).unwrap()));
+    let mut derive = FakeDerive::ranges(RangeTable::new(24, 10));
+    let mut entry = Entry::new(2);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = entry.start(Some(KEY), &program, &mut derive, &mut b, lease(Grant::of(64 << 20))).unwrap();
+    entry.skip_pulled(&mut exec, &[1]).unwrap();
+    entry.skip_rerun(&mut exec, 2).unwrap();
+    assert!(matches!(entry.run_pipeline(&mut exec, &mut b, Call::batch(4)).unwrap(), Step::Suspended { .. }));
+    for run in 1..=RUNS {
+        RUN.store(run, Relaxed);
+        entry.rerun_nested(&mut exec, &mut b, &[1], &mut run_over_parked).unwrap();
+        entry.run_pipeline(&mut exec, &mut b, Call::resume(4)).unwrap();
+        assert_eq!(BAD.load(Relaxed), 0, "run {run}: the parked call's scratch was drawn from again");
+    }
+    entry.end(exec, true);
+}

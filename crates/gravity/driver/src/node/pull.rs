@@ -373,16 +373,27 @@ impl Node {
                 let p = self.pull_of(last);
                 let win = p.win.take();
                 p.resumed_in = win.map(|w| w.1);
-                if let Some((cur, end)) = win {
-                    raw::set_arena_window(ctx, cur, end);
+                match win {
+                    Some((cur, end)) => raw::set_arena_window(ctx, cur, end),
+                    None => self.shut_window(),
                 }
                 pointed.map(|()| true)
             }
             other => {
                 self.pull_of(last).phase = other;
+                self.shut_window();
                 Ok(false)
             }
         }
+    }
+
+    /// A pulled plan's call draws its scratch from chunks of its own, never the rest of its reader's window: the call may
+    /// park over it (agg_gather's record pointers) and resume under another reader, or in the reader's next run, once that
+    /// window is drawn from again.
+    fn shut_window(&mut self) {
+        let end = raw::arena_window(self.inner.ctx).1;
+        raw::set_arena_window(self.inner.ctx, end, end);
+        (self.inner.scratch, self.inner.scratch_end) = (end, end);
     }
 
     /// setop_rec-0043: pulled set `last` re-armed (`Entry::rearm_pulled`): fresh, its producers not run, a parked call
@@ -404,8 +415,7 @@ impl Node {
 
     /// `reattach` after a pull of set `last` read by pipeline `q`. D2344: when its last member parked (`parked`:
     /// `Pulled::Stopped`), its call's scratch (agg_gather's record pointer array, a final's rendered images) is what its
-    /// resume reads, so the window it used is kept: the chunks it grew stay pinned with its pins, and the held call's cursor
-    /// goes on past it (to its window's end when the member grew past it). setop_rec-0043: the chunks it kept past the
+    /// resume reads: the chunks it grew for it (`shut_window`) stay pinned with its pins. setop_rec-0043: the chunks it kept past the
     /// reader (`keep_nested`) are filed as the pull's, unless a set's run at this depth that re-arms the pull files them
     /// (`rerun_keep`), to unpin them at its next run. A re-armed pull is read again in the same reader call at every
     /// owner run: unfiled, each pull's by-reference images would stay pinned for the whole call.
@@ -586,16 +596,9 @@ impl Node {
             self.file_pins(set, h.chunks.1, kept);
         }
         let ctx = self.inner.ctx;
-        // D2344 (b): a parked member's arena window stays its own: the held cursor goes on past it (to the held
-        // window's end when the member grew a chunk of its own).
-        let (arena_cur, arena_end) = raw::arena_window(ctx);
-        let cur = match parked {
-            false => h.arena.0,
-            true if arena_end == h.arena.1 => arena_cur.max(h.arena.0),
-            true => h.arena.1,
-        };
         raw::set_resume_claim(ctx, h.resume, h.claim);
-        raw::set_arena_window(ctx, cur, h.arena.1);
+        // a parked member drew nothing from the held window (`shut_window`)
+        raw::set_arena_window(ctx, h.arena.0, h.arena.1);
         pointed
     }
 }

@@ -1,0 +1,68 @@
+Parsed test spec with 1 sessions
+
+starting permutation: grouped small arrays readers recursive stop
+step grouped: WITH c AS MATERIALIZED (SELECT 'k' || i AS a, count(*) AS b FROM generate_series(1, 20000) i GROUP BY 1) SELECT o.v, (SELECT sum(n) FROM (SELECT l.a, count(*) AS n FROM (SELECT * FROM c LIMIT o.v * 3000) l GROUP BY 1) g) FROM generate_series(1, 6) o(v);
+v|  sum
+-+-----
+1| 3000
+2| 6000
+3| 9000
+4|12000
+5|15000
+6|18000
+(6 rows)
+
+step small: WITH c AS MATERIALIZED (SELECT 'k' || i AS a, count(*) AS b FROM generate_series(1, 5000) i GROUP BY 1) SELECT o.v, (SELECT count(*) FILTER (WHERE a !~ '^k[0-9]+$') || '/' || sum(n) FROM (SELECT l.a, sum(b) AS n FROM (SELECT * FROM c LIMIT o.v * 900) l GROUP BY 1) g) FROM generate_series(1, 6) o(v);
+v|?column?
+-+--------
+1|0/900   
+2|0/1800  
+3|0/2700  
+4|0/3600  
+5|0/4500  
+6|0/5000  
+(6 rows)
+
+step arrays: SET enable_hashagg = off; WITH c AS MATERIALIZED (SELECT 'k' || i AS a, sum(b) AS b FROM (SELECT i, array_agg('k' || i) z, count(*) b FROM generate_series(1, 9000) i GROUP BY i) q(i, z, b) GROUP BY i) SELECT o.v, (SELECT sum(n) FROM (SELECT l.a, sum(b) AS n FROM (SELECT * FROM c LIMIT o.v * 1500) l GROUP BY ROLLUP (1)) g WHERE a IS NULL) FROM generate_series(1, 8) o(v); RESET enable_hashagg;
+v| sum
+-+----
+1|1500
+2|3000
+3|4500
+4|6000
+5|7500
+6|9000
+7|9000
+8|9000
+(8 rows)
+
+step readers: WITH c AS MATERIALIZED (SELECT DISTINCT 'k' || i AS a FROM generate_series(1, 7000) i) SELECT (SELECT count(*) FROM (SELECT a FROM c LIMIT 1000) x WHERE a ~ '^k[0-9]+$'), (SELECT count(DISTINCT a) FROM (SELECT a FROM c LIMIT 6000) x WHERE a ~ '^k[0-9]+$'), (SELECT count(DISTINCT a) FROM c WHERE a ~ '^k[0-9]+$');
+count|count|count
+-----+-----+-----
+ 1000| 6000| 7000
+(1 row)
+
+step recursive: WITH RECURSIVE r(n, t) AS (SELECT 1, 'k1' UNION ALL SELECT n + 1, 'k' || (n + 1) FROM r WHERE n < 3000 AND 'k' || n NOT IN (SELECT 'q' || j FROM generate_series(1, 500) j)) SELECT o.v, (SELECT sum(k) FROM (SELECT t, count(*) k FROM (SELECT * FROM r LIMIT o.v * 600) q GROUP BY 1) z) FROM generate_series(1, 7) o(v);
+v| sum
+-+----
+1| 600
+2|1200
+3|1800
+4|2400
+5|3000
+6|3000
+7|3000
+(7 rows)
+
+step stop: WITH RECURSIVE r(n, t) AS (SELECT 1, 'k1' UNION SELECT n + 1, 'k' || (n + 1) FROM r WHERE n < 30 AND n NOT IN (SELECT -j FROM generate_series(1, 5000) j)) SELECT o.v, (SELECT sum(n) FROM (SELECT n FROM r LIMIT o.v * 6) q) FROM generate_series(1, 7) o(v);
+v|sum
+-+---
+1| 21
+2| 78
+3|171
+4|300
+5|465
+6|465
+7|465
+(7 rows)
+
