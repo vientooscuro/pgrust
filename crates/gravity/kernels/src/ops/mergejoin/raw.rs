@@ -95,7 +95,7 @@ crate::contract::host! {
         if !held(consumed(ctx, k as usize) as *const SortRun) {
             return 0;
         }
-        (gravity_abi::program::raise_held(ctx) != 0) as i64
+        (gravity_abi::program::raise_held(ctx, k) != 0) as i64
     }
 
     /// merge.join's inner (runs/slot_run.rs), consumed region `k` filling slot `slot`: `spool_view`'s sealed run; the empty

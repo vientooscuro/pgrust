@@ -911,13 +911,11 @@ impl SpillTable {
         self.nerrs.store(h.len(), Ordering::Release);
     }
 
-    /// Op 14 (`program::raise_held`, any participant's thread): the error held for the first of `slots` that has one (those
-    /// the raising pipeline reads, in its probes' order: PG's outer-first join runs the innermost's build first), else the last
-    /// held, its host payload stashed again on this thread for the raise (`HELD_HOOKS.restash`); `None` when nothing is held.
-    /// The held error stays for the next raiser.
-    pub fn raise_held(&self, slots: &[u8]) -> Option<Error> {
+    /// Op 14 (`program::raise_held`, any participant's thread): the error held for `slot`, its host payload stashed again on
+    /// this thread for the raise (`HELD_HOOKS.restash`); `None` when none is. It stays for the next raiser.
+    pub fn raise_held(&self, slot: u8) -> Option<Error> {
         let h = self.held_lock();
-        let h = &slots.iter().find_map(|&s| h.iter().find(|x| x.slot == Some(s))).or_else(|| h.last())?.e;
+        let h = &h.iter().find(|x| x.slot == Some(slot))?.e;
         if let (Some(p), Some(hooks)) = (h.payload.as_deref(), HELD_HOOKS.get()) {
             (hooks.restash)(p);
         }

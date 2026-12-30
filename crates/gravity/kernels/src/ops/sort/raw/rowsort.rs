@@ -1149,7 +1149,7 @@ crate::contract::host! {
         if own.is_null() || table_kind(own) != TABLE_SORT || (*(own as *const SortRun)).pad[2] & RUN_HELD == 0 {
             return 0;
         }
-        (gravity_abi::program::raise_held(ctx) != 0) as i64
+        (gravity_abi::program::raise_held(ctx, k) != 0) as i64
     }
 }
 /// The emit's open over `own`, the merge over run stream `stream` (0 the pipeline's own; else `slot + 1`, the fills based at `own`).

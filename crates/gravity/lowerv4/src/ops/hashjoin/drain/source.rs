@@ -373,7 +373,7 @@ impl<'g> SourceMech for Drain<'g> {
                 b.cond_br(failed, (l_eof, &[env.zero]), (l_built, &[]));
                 b.switch_to(l_built);
             }
-            false => crate::ops::hashjoin::probe_wait::raise_failed(b, env, form),
+            false => crate::ops::hashjoin::probe_wait::raise_failed(b, env, form, self.consumed),
         }
         let n = b.load(Type::I64, r, N as i32);
         let flags = b.load_zext(Type::I8, r, FLAGS as i32);

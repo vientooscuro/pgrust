@@ -47,8 +47,8 @@ impl LazyMech for Lazy {
 const WAIT: i64 = 1 << 62;
 
 /// Op 14: a build whose merge held its error (FORM FAILED) raises it here, at the first row to reach the probe, where PG's
-/// outer-first hash join would have built; the driver re-stashes the held error for this participant (`raise_held`).
-pub(crate) fn raise_failed(b: &mut FunctionBuilder<'_>, env: &Env, form: Value) {
+/// outer-first hash join would have built; the driver re-stashes the error held for region `consumed` for this participant (`raise_held`).
+pub(crate) fn raise_failed(b: &mut FunctionBuilder<'_>, env: &Env, form: Value, consumed: usize) {
     let ff = b.iconst(Type::I64, FAILED as i64);
     let failed = b.icmp(IntCond::Eq, form, ff);
     let (l_fail, l_go) = (b.create_block(&[]), b.create_block(&[]));
@@ -56,9 +56,10 @@ pub(crate) fn raise_failed(b: &mut FunctionBuilder<'_>, env: &Env, form: Value) 
     b.switch_to(l_fail);
     b.mark_cold(l_fail);
     let flags = HostFlags { may_error: true, ..HostFlags::default() };
-    let f = gravity_abi::host_words!(gravity_kernels::host_abi::raise_held(ctx));
-    let h = b.declare_host_once("raise_held", &[Type::Ptr], Some(Type::I64), f, flags);
-    b.call_host(h, &[env.ctx], Some(Type::I64));
+    let f = gravity_abi::host_words!(gravity_kernels::host_abi::raise_held(ctx, k));
+    let h = b.declare_host_once("raise_held", &[Type::Ptr, Type::I64], Some(Type::I64), f, flags);
+    let k = b.iconst(Type::I64, consumed as i64);
+    b.call_host(h, &[env.ctx, k], Some(Type::I64));
     let e = b.iconst(Type::I64, raise::bit(raise::HOST) as i64);
     b.br(env.l_raise, &[e]);
     b.switch_to(l_go);

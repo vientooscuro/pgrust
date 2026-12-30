@@ -165,8 +165,8 @@ pub unsafe extern "C" fn region_grow(ctx: u64, need: u64, head: u64, tail: u64) 
 
 /// op 14 (V4R-9): a build's held error raised by each probing participant (`gravity_abi::program::raise_held`, the
 /// driver's spill op): the error status for the IR's raise exit when the build failed and its error was held, else 0.
-pub unsafe extern "C" fn raise_held(ctx: *mut Ctx) -> i64 {
-    gravity_abi::program::raise_held(ctx)
+pub unsafe extern "C" fn raise_held(ctx: *mut Ctx, k: u64) -> i64 {
+    gravity_abi::program::raise_held(ctx, k)
 }
 
 /// D1339 row C: `agg_gather` over consumed region `at & 0xff` (an embedded inner's group among its owner's regions), fresh

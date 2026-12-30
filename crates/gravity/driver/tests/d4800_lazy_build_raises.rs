@@ -424,7 +424,7 @@ fn a_failed_feeder_that_cannot_start_over_refuses_the_next_wait() {
 #[test]
 fn a_failed_region_without_its_error_is_refused_at_its_reader() {
     unsafe extern "C-unwind" fn k_reads_failed(ctx: *mut Ctx) -> i64 {
-        gravity_abi::program::raise_held(ctx)
+        gravity_abi::program::raise_held(ctx, 0)
     }
     let _g = serial();
     let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];

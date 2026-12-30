@@ -108,7 +108,7 @@ fn raise_held_is_the_drivers_op_14_and_passes_its_status_through() {
     unsafe { (*c).program = &mut *program };
     for held in [0i64, -7] {
         HELD.with(|h| h.set((held, Vec::new())));
-        assert_eq!(unsafe { raise_held(c) }, held, "nothing held reads 0, a held error its status");
-        assert_eq!(HELD.with(|h| h.take().1), vec![(gravity_abi::program::SPILL_RAISE_HELD, 0)]);
+        assert_eq!(unsafe { raise_held(c, 1) }, held, "nothing held reads 0, a held error its status");
+        assert_eq!(HELD.with(|h| h.take().1), vec![(gravity_abi::program::SPILL_RAISE_HELD, 1)]);
     }
 }

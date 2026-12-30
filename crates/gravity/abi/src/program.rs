@@ -90,7 +90,8 @@ pub const SPILL_REGION_GROW_IN: u32 = 23;
 /// JOIN's deferred build error (PG's outer-first hash join): the error a build pipeline raised while its merge
 /// deferred it (`Merge::defer_error`), held by the driver on the node's spill table, raised now: the error status with the
 /// held error re-stashed for the raise exit (every caller gets its own copy, so any participant's probe can raise it).
-/// Asked only over a region whose fill failed: with nothing held it is refused (`raise_held`).
+/// Asked only over a region whose fill failed, `arg` its consumed index (`u64::MAX` the own): with nothing held for it the
+/// statement is refused (`raise_held`).
 pub const SPILL_RAISE_HELD: u32 = 14;
 /// V4R-136: the rows of stream `arg`'s runs (0 the own slot, else `slot + 1`), summed over every owner as the runs were put
 /// or adopted: a sort emit's exact row count (`sort_total`, D463).
@@ -460,11 +461,12 @@ pub unsafe extern "C" fn out_grow(ctx: *mut Ctx, bytes: u64) -> i64 {
     spill(ctx, SPILL_OUT_GROW, bytes)
 }
 
-/// The held build error raised (`SPILL_RAISE_HELD`): the error status for the IR's raise exit (a refusal when nothing is held).
+/// The error held for consumed region `k` (`u64::MAX`: the pipeline's own), whose fill failed, raised (`SPILL_RAISE_HELD`): the
+/// error status for the IR's raise exit (a refusal when nothing is held for it).
 /// # Safety — `ctx` is bound.
 #[inline(never)]
-pub unsafe fn raise_held(ctx: *mut Ctx) -> i64 {
-    spill(ctx, SPILL_RAISE_HELD, 0)
+pub unsafe fn raise_held(ctx: *mut Ctx, k: u64) -> i64 {
+    spill(ctx, SPILL_RAISE_HELD, k)
 }
 
 /// A statement-lifetime region of `bytes` (zeroed; the driver's pinned pool chunk), null when the pool is capped or the binding has no pin. # Safety — `ctx` is bound.

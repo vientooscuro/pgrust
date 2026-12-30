@@ -23,15 +23,15 @@ fn restash(p: &(dyn std::any::Any + Send + Sync)) {
 fn a_held_error_is_raised_by_every_participant_and_dropped_unraised_at_the_clear() {
     assert!(HELD_HOOKS.set(HeldHooks { take, restash }).is_ok());
     let mut t = SpillTable::with_slots(2);
-    assert_eq!((t.held(), t.raise_held(&[1])), (None, None), "nothing held: a raise answers None");
+    assert_eq!((t.held(), t.raise_held(1)), (None, None), "nothing held: a raise answers None");
 
     let payload = (HELD_HOOKS.get().unwrap().take)();
     t.hold_for(HeldError { err: Error::host("pg"), payload }, 0, Some(1));
 
     let t_ref = &t;
     let raised: Vec<Option<Error>> = std::thread::scope(|s| {
-        let a = s.spawn(|| t_ref.raise_held(&[1]));
-        let b = s.spawn(|| t_ref.raise_held(&[1]));
+        let a = s.spawn(|| t_ref.raise_held(1));
+        let b = s.spawn(|| t_ref.raise_held(1));
         vec![a.join().unwrap(), b.join().unwrap()]
     });
     assert_eq!(raised, vec![Some(Error::host("pg")), Some(Error::host("pg"))], "each participant raises the same error");
@@ -39,30 +39,28 @@ fn a_held_error_is_raised_by_every_participant_and_dropped_unraised_at_the_clear
     assert_eq!(t.held(), Some(Error::host("pg")), "a raise leaves it for the next raiser");
 
     t.clear();
-    assert_eq!((t.held(), t.raise_held(&[1])), (None, None), "the clear drops it unraised");
+    assert_eq!((t.held(), t.raise_held(1)), (None, None), "the clear drops it unraised");
     assert_eq!(RESTASHED.load(Ordering::Relaxed), 2);
 }
 
-/// Each reader raises the error of the region it reads, the first it probes first; a slot's next life drops its error, and a
-/// later error of the slot or the pipeline replaces it.
+/// Each reader raises the error of the region it reads, none for another; a slot's next life drops its error, and a later
+/// error of the slot or the pipeline replaces it.
 #[test]
 fn a_reader_raises_the_error_of_its_own_slot() {
     let mut t = SpillTable::with_slots(4);
     let hold = |t: &SpillTable, e: &'static str, region: usize, slot: Option<u8>| t.hold_for(HeldError { err: Error::host(e), payload: None }, region, slot);
     hold(&t, "three", 3, Some(3));
     hold(&t, "one", 1, Some(1));
-    let raised = |t: &SpillTable, slots: &[u8]| t.raise_held(slots);
-    assert_eq!(raised(&t, &[3]), Some(Error::host("three")));
-    assert_eq!(raised(&t, &[0, 1, 3]), Some(Error::host("one")), "the first probed that failed");
-    assert_eq!(raised(&t, &[2]), Some(Error::host("one")), "no slot of the reader's: the last held");
+    assert_eq!((t.raise_held(3), t.raise_held(1)), (Some(Error::host("three")), Some(Error::host("one"))));
+    assert_eq!(t.raise_held(2), None, "another build's error is never this reader's");
     hold(&t, "one again", 1, Some(1));
-    assert_eq!(raised(&t, &[1]), Some(Error::host("one again")));
+    assert_eq!(t.raise_held(1), Some(Error::host("one again")));
     t.begin_life(1);
-    assert_eq!(raised(&t, &[1, 3]), Some(Error::host("three")), "slot 1 is produced again: its old error is gone");
+    assert_eq!((t.raise_held(1), t.raise_held(3)), (None, Some(Error::host("three"))), "slot 1 is produced again: its old error is gone");
     hold(&t, "no slot", 5, None);
     hold(&t, "no slot again", 5, None);
     t.begin_life(3);
-    assert_eq!(raised(&t, &[3]), Some(Error::host("no slot again")));
+    assert_eq!((t.raise_held(3), t.held()), (None, Some(Error::host("no slot again"))));
     t.clear();
     assert_eq!(t.held(), None);
 }

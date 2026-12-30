@@ -489,7 +489,7 @@ const RF_WIN: u8 = 8;
 /// number, so the eager build is read by its raises only.
 /// D4101 (k2): or a fed build (`fed_held_side`: a semi join's unique-ified inner, a HashAggregate over a scan whose
 /// projection may raise, both members of the set): op 14 holds a feeder's error under the build (driver
-/// `Entry::defer_fed`), and the rerun call drops a member's held error at its next call (`spill.call_begin`), so each
+/// `Entry::defer_fed`), and a member's held error goes with its slot's life (`spill.begin_life`), so each
 /// re-open holds and drops its own, as PG builds again at every rescan whose probe side hands a row.
 pub(crate) fn nest_held(gx: &crate::graph::Gx<'_, '_>, ik: usize, i: usize, b: usize) -> bool {
     let ps = gx.pipelines();
@@ -860,7 +860,7 @@ impl StepMech for Probe<'_> {
         let mode = self.calls.as_ref().map(|c| c.at_window(b, env));
         self.cm.set(mode);
         if let Some(o) = &self.order {
-            o.at_window(b, env, form, x.l_done);
+            o.at_window(b, env, form, self.consumed, x.l_done);
         }
         if self.prefix_safe {
             let mut empty = b.icmp(IntCond::Eq, form, env.zero);
@@ -930,7 +930,7 @@ impl StepMech for Probe<'_> {
             b.switch_to(l_go);
         }
         if self.defer {
-            crate::ops::hashjoin::probe_wait::raise_failed(b, env, hv.form);
+            crate::ops::hashjoin::probe_wait::raise_failed(b, env, hv.form, self.consumed);
         }
         let mcx = env.mcx;
         let ctypes: PgVec<'_, Type> = row.carry.params().iter().map(|&v| b.value_type(v)).collect_in(mcx);

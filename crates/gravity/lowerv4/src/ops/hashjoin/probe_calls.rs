@@ -289,7 +289,7 @@ impl Order {
     /// any outer row (`l_done`); at the first window a build-first call over a table with rows clears `seen`, as PG
     /// resets hj_OuterNotEmpty after its build. A held build's (`held`): a build-first call raises its held error (FORM
     /// FAILED) here, before any outer row, as PG's build raises over an empty outer too.
-    pub(crate) fn at_window(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, form: Value, l_done: Block) {
+    pub(crate) fn at_window(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, form: Value, consumed: usize, l_done: Block) {
         let m = env.load_word(b, self.mode);
         let unset = b.icmp(IntCond::Eq, m, env.zero);
         let (l_set, l_on) = (b.create_block(&[]), b.create_block(&[Type::I64]));
@@ -317,7 +317,7 @@ impl Order {
             let (l_bf, l_on) = (b.create_block(&[]), b.create_block(&[]));
             b.cond_br(bf, (l_bf, &[]), (l_on, &[]));
             b.switch_to(l_bf);
-            crate::ops::hashjoin::probe_wait::raise_failed(b, env, form);
+            crate::ops::hashjoin::probe_wait::raise_failed(b, env, form, consumed);
             b.br(l_on, &[]);
             b.switch_to(l_on);
         }

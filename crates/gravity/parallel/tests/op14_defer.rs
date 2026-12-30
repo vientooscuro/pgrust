@@ -111,7 +111,7 @@ unsafe extern "C-unwind" fn k_emit_raise(ctx: *mut Ctx) -> i64 {
     use gravity_kernels::par_scan_count::{BYTES, LAYOUT};
     let a = HashAgg::at(consumed(ctx, 0), &LAYOUT, 1, BYTES).single().count(0);
     let b = HashAgg::at(consumed(ctx, 1), &LAYOUT, 1, BYTES).single().count(0);
-    if b > 0 && a != b && gravity_abi::program::raise_held(ctx) < 0 {
+    if b > 0 && a != b && gravity_abi::program::raise_held(ctx, 0) < 0 {
         return ERROR;
     }
     let v = [(a + b) as u64, a as u64, b as u64];
