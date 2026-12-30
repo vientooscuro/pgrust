@@ -56,9 +56,13 @@ struct Walk<'a, 'p> {
     domains: &'a [u32],
     /// `of_source`: a NextValueExpr is its sequence's nextval, not an unknown node.
     identity: bool,
-    /// `source_moves`: a ModifyTable below (a CTE's) is its child and its own expressions, its write apart; the InitPlans of
-    /// the write above, each walked where a parameter reads it.
-    through: Option<&'p NodeList<'p>>,
+    /// `source_moves`: a ModifyTable below (a CTE's) is its child and its own expressions, its write apart.
+    through: bool,
+    /// `source_moves`: the walk is in an arm of a union; the InitPlans that hang above it.
+    arm: bool,
+    above: ArenaVec<&'p NodeList<'p>>,
+    /// `source_moves`: whether InitPlan `.0` shows the write (`arm_init`).
+    verdicts: ArenaVec<(i32, bool)>,
     /// `of_all_plans_typed`: whether an expression of a user type was met; none: not looked for.
     user_type: Option<bool>,
 }
@@ -88,13 +92,15 @@ pub fn of_source<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaR
     w.found
 }
 
-/// Whether the source of write `m` calls a function whose answer the rows of a write move (`Found::insert_moves`), a
-/// data-modifying CTE's plan read for its calls. An InitPlan hangs on `m` itself, whoever reads it: it counts where the
-/// source does (one a SET list, a MERGE action or RETURNING reads runs behind the row's write).
+/// Whether the source of write `m`, a union's arms filled ahead of its rows, answers another way than behind them: it calls
+/// a function whose answer the rows of a write move (`Found::insert_moves`; a data-modifying CTE's plan is read for its
+/// calls), or an arm reads an InitPlan that is VOLATILE or calls user code not declared IMMUTABLE, which PostgreSQL runs at
+/// that arm's first row. An InitPlan read above the union runs before the first write either way.
 pub fn source_moves<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: ArenaRef, m: &'p types_nodes::plannodes::ModifyTable<'p>) -> bool {
     let Some(root) = m.plan.lefttree else { return false };
     let mut w = Walk::new(Some(stmt), facts, arena);
-    (w.identity, w.through) = (true, Some(&m.plan.initPlan));
+    (w.identity, w.through) = (true, true);
+    w.above.push(&m.plan.initPlan); // alloc: Cold
     w.plan(root);
     w.found.insert_moves
 }
@@ -476,7 +482,28 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: None, user_type: None } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, through: false, arm: false, above: ArenaVec::new_in(arena), verdicts: ArenaVec::new_in(arena), user_type: None } // alloc: Cold
+    }
+
+    /// `source_moves`: InitPlan `i` an arm reads. Its verdict is its own, whoever walked its plan before (`seen`), and every
+    /// reader's; one met again inside its own plan counts as moving.
+    fn arm_init(&mut self, i: Node<'p>) {
+        use crate::effects::Volatility::{Immutable, Volatile};
+        let Some(id) = i.as_sub_plan().map(|p| p.plan_id) else { return self.unknown() };
+        if let Some(v) = self.verdicts.iter().find(|v| v.0 == id) {
+            self.found.insert_moves |= v.1;
+            return;
+        }
+        let at = self.verdicts.len();
+        self.verdicts.push((id, true)); // alloc: Cold
+        let found = core::mem::replace(&mut self.found, Found::CLEAN);
+        let seen = core::mem::replace(&mut self.seen, ArenaVec::new_in(self.arena));
+        self.expr(i);
+        self.seen = seen;
+        let f = core::mem::replace(&mut self.found, found);
+        let moves = f.insert_moves || f.volatility == Volatile || f.user_call && f.volatility != Immutable;
+        self.verdicts[at].1 = moves;
+        self.found.insert_moves |= moves;
     }
 
     /// `source_moves`: a ModifyTable's own expressions (its child, qual and InitPlans are `plan`'s).
@@ -726,9 +753,11 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// Node `n` itself, its children apart: its calls and raises (a SubPlan's also its plan's), and how `expr` reaches
     /// its children.
     fn node(&mut self, n: Node<'p>) -> Children<'p> {
-        if let (Some(inits), Some(q)) = (self.through, n.as_param().filter(|q| q.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXEC)) {
-            for i in inits.iter().filter(|i| i.as_sub_plan().is_some_and(|i| i.setParam.iter().any(|x| x == q.paramid))) {
-                self.expr(i);
+        if let Some(q) = n.as_param().filter(|q| self.arm && q.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXEC) {
+            for at in 0..self.above.len() {
+                for i in self.above[at].iter().filter(|i| i.as_sub_plan().is_some_and(|i| i.setParam.iter().any(|x| x == q.paramid))) {
+                    self.arm_init(i);
+                }
             }
         }
         self.found.may_write |= crate::effects::node_may_write(self.facts, n);
@@ -913,7 +942,7 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     fn plan(&mut self, n: Node<'p>) {
         crate::walk::stack_check(); // D3748: one level per plan node of the subtree
-        if self.through.is_some() && self.found.insert_moves {
+        if self.through && self.found.insert_moves {
             return;
         }
         let Some(p) = n.as_plan() else { return self.unknown() };
@@ -935,7 +964,14 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         self.list(&p.targetlist);
         self.list(&p.qual);
-        self.list(&p.initPlan);
+        if self.through && self.arm {
+            p.initPlan.iter().for_each(|i| self.arm_init(i));
+        } else {
+            self.list(&p.initPlan);
+        }
+        if self.through && !self.arm && !p.initPlan.is_nil() {
+            self.above.push(&p.initPlan); // alloc: Cold
+        }
         match n.node_tag() {
             NodeTag::T_SeqScan | NodeTag::T_Material | NodeTag::T_ProjectSet | NodeTag::T_BitmapAnd | NodeTag::T_BitmapOr | NodeTag::T_SubqueryScan => {}
             NodeTag::T_Result => self.opt(n.as_result().unwrap().resconstantqual),
@@ -1102,11 +1138,22 @@ impl<'a, 'p> Walk<'a, 'p> {
                 self.found.rescan_stable = false;
                 self.raises();
             }
-            NodeTag::T_ModifyTable if self.through.is_some() => {
+            NodeTag::T_ModifyTable if self.through => {
                 if let Some(m) = n.as_modify_table() {
                     self.written(m);
                 }
             }
+            // JSON_TABLE, XMLTABLE: their expressions, and each column's input function (`filled`)
+            NodeTag::T_TableFuncScan if self.through => match n.as_table_func_scan().and_then(|t| t.tablefunc).and_then(|t| t.as_table_func()) {
+                Some(t) => {
+                    [&t.ns_uris, &t.passingvalexprs].into_iter().for_each(|l| self.list(l));
+                    [t.docexpr, t.rowexpr].into_iter().for_each(|e| self.opt(e));
+                    [&t.colexprs, &t.coldefexprs, &t.colvalexprs].into_iter().flat_map(|l| l.iter()).for_each(|e| self.opt(e));
+                    t.coltypes.iter().for_each(|ty| self.filled(ty));
+                    self.raises();
+                }
+                None => self.unknown(),
+            },
             // a write (a data-modifying CTE), a foreign / custom / table-function scan, Gather, any other node
             _ => self.unknown(),
         }
@@ -1119,11 +1166,14 @@ impl<'a, 'p> Walk<'a, 'p> {
         let mut kids = 0;
         plan_kids(n, &mut |_| kids += 1);
         let top = self.top(self.at_top() && kids == 1);
+        let arm = self.arm;
+        self.arm |= self.through && matches!(n.node_tag(), NodeTag::T_Append | NodeTag::T_MergeAppend);
         plan_kids(n, &mut |k| {
             if !cut.is_some_and(|c| c(n, k)) {
                 self.plan(k)
             }
         });
+        self.arm = arm;
         self.top(top);
     }
 }
