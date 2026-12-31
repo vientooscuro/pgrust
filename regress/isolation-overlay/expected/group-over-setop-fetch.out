@@ -1,0 +1,205 @@
+Parsed test spec with 1 sessions
+
+starting permutation: sorted intersect except intersectall exceptall union having joined filtered done
+step sorted: SET enable_hashagg = off; BEGIN;
+step intersect: DECLARE c_intersect CURSOR FOR SELECT v, count(*), sum(w) FROM (SELECT v, w % 11 w FROM gsf_b INTERSECT SELECT v, w % 5 FROM gsf_a) q GROUP BY v; FETCH 1 FROM c_intersect; FETCH 1 FROM c_intersect; FETCH 2 FROM c_intersect; FETCH ALL FROM c_intersect; CLOSE c_intersect;
+v|count|sum
+-+-----+---
+0|    5| 10
+(1 row)
+
+v|count|sum
+-+-----+---
+1|    4|  7
+(1 row)
+
+v|count|sum
+-+-----+---
+2|    4|  6
+3|    5| 10
+(2 rows)
+
+v|count|sum
+-+-----+---
+4|    5| 10
+5|    5| 10
+6|    5| 10
+(3 rows)
+
+step except: DECLARE c_except CURSOR FOR SELECT v, count(*), sum(w) FROM (SELECT v, w % 11 w FROM gsf_b EXCEPT SELECT v, w % 5 FROM gsf_a) q GROUP BY v; FETCH 1 FROM c_except; FETCH 1 FROM c_except; FETCH 2 FROM c_except; FETCH ALL FROM c_except; CLOSE c_except;
+v|count|sum
+-+-----+---
+0|    6| 45
+(1 row)
+
+v|count|sum
+-+-----+---
+1|    6| 45
+(1 row)
+
+v|count|sum
+-+-----+---
+2|    6| 45
+3|    5| 40
+(2 rows)
+
+v|count|sum
+-+-----+---
+4|    5| 39
+5|    5| 38
+6|    5| 37
+7|   10| 46
+8|   10| 45
+(5 rows)
+
+step intersectall: DECLARE c_intersectall CURSOR FOR SELECT v, count(*), sum(w) FROM (SELECT v, w % 11 w FROM gsf_b INTERSECT ALL SELECT v, w % 5 FROM gsf_a) q GROUP BY v; FETCH 1 FROM c_intersectall; FETCH 1 FROM c_intersectall; FETCH 2 FROM c_intersectall; FETCH ALL FROM c_intersectall; CLOSE c_intersectall;
+v|count|sum
+-+-----+---
+0|    5| 10
+(1 row)
+
+v|count|sum
+-+-----+---
+1|    4|  7
+(1 row)
+
+v|count|sum
+-+-----+---
+2|    4|  6
+3|    5| 10
+(2 rows)
+
+v|count|sum
+-+-----+---
+4|    5| 10
+5|    5| 10
+6|    5| 10
+(3 rows)
+
+step exceptall: DECLARE c_exceptall CURSOR FOR SELECT v, count(*), sum(w) FROM (SELECT v, w % 11 w FROM gsf_b EXCEPT ALL SELECT v, w % 5 FROM gsf_a) q GROUP BY v; FETCH 1 FROM c_exceptall; FETCH 1 FROM c_exceptall; FETCH 2 FROM c_exceptall; FETCH ALL FROM c_exceptall; CLOSE c_exceptall;
+v|count|sum
+-+-----+---
+0|    6| 45
+(1 row)
+
+v|count|sum
+-+-----+---
+1|    6| 45
+(1 row)
+
+v|count|sum
+-+-----+---
+2|    6| 45
+3|    5| 40
+(2 rows)
+
+v|count|sum
+-+-----+---
+4|    5| 39
+5|    5| 38
+6|    5| 37
+7|   10| 46
+8|   10| 45
+(5 rows)
+
+step union: DECLARE c_union CURSOR FOR SELECT v, count(*), sum(w) FROM (SELECT v, w % 11 w FROM gsf_b UNION SELECT v, w % 5 FROM gsf_a) q GROUP BY v; FETCH 1 FROM c_union; FETCH 1 FROM c_union; FETCH 2 FROM c_union; FETCH ALL FROM c_union; CLOSE c_union;
+v|count|sum
+-+-----+---
+0|   11| 55
+(1 row)
+
+v|count|sum
+-+-----+---
+1|   11| 55
+(1 row)
+
+v|count|sum
+-+-----+---
+2|   11| 55
+3|   10| 50
+(2 rows)
+
+v|count|sum
+-+-----+---
+4|   10| 49
+5|   10| 48
+6|   10| 47
+7|   10| 46
+8|   10| 45
+(5 rows)
+
+step having: DECLARE c_having CURSOR FOR SELECT v, count(*) FROM (SELECT v, w FROM gsf_b INTERSECT SELECT v, w FROM gsf_a) q GROUP BY v HAVING count(*) > 0; FETCH 1 FROM c_having; FETCH 1 FROM c_having; FETCH 2 FROM c_having; FETCH ALL FROM c_having; CLOSE c_having;
+v|count
+-+-----
+0|    1
+(1 row)
+
+v|count
+-+-----
+1|    1
+(1 row)
+
+v|count
+-+-----
+2|    1
+3|    1
+(2 rows)
+
+v|count
+-+-----
+4|    1
+5|    1
+6|    1
+(3 rows)
+
+step joined: DECLARE c_joined CURSOR FOR SELECT q.v, count(*) FROM (SELECT v, w % 11 w FROM gsf_b EXCEPT SELECT v, w % 5 FROM gsf_a) q JOIN gsf_a a ON a.v = q.v GROUP BY q.v; FETCH 1 FROM c_joined; FETCH 1 FROM c_joined; FETCH 2 FROM c_joined; FETCH ALL FROM c_joined; CLOSE c_joined;
+v|count
+-+-----
+0|   36
+(1 row)
+
+v|count
+-+-----
+1|   36
+(1 row)
+
+v|count
+-+-----
+2|   36
+3|   30
+(2 rows)
+
+v|count
+-+-----
+4|   30
+5|   30
+6|   25
+(3 rows)
+
+step filtered: DECLARE c_filtered CURSOR FOR SELECT q.v, string_agg(q.w::text, ',' ORDER BY q.w) FROM (SELECT v, w FROM gsf_b WHERE w < 40 INTERSECT SELECT v, w FROM gsf_b) q WHERE q.w > 3 GROUP BY q.v; FETCH 1 FROM c_filtered; FETCH 1 FROM c_filtered; FETCH 2 FROM c_filtered; FETCH ALL FROM c_filtered; CLOSE c_filtered;
+v|string_agg
+-+----------
+0|9,18,27,36
+(1 row)
+
+v|string_agg 
+-+-----------
+1|10,19,28,37
+(1 row)
+
+v|string_agg 
+-+-----------
+2|11,20,29,38
+3|12,21,30,39
+(2 rows)
+
+v|string_agg
+-+----------
+4|4,13,22,31
+5|5,14,23,32
+6|6,15,24,33
+7|7,16,25,34
+8|8,17,26,35
+(5 rows)
+
+step done: COMMIT;
