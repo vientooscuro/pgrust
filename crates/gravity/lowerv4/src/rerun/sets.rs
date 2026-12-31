@@ -200,6 +200,34 @@ pub(crate) fn holds_init(gx: &crate::graph::Gx<'_, '_>, set: usize) -> bool {
     gx.graph.init_plans.iter().any(|i| !matches!(i.link, SubLink::Cte) && ps.contains(&i.pipeline))
 }
 
+/// Whether InitPlan pipeline `init` may read what the pipelines `fills` hand to other readers too: all of them members of one
+/// rerun set, a CTE filled whole at each run and read by an aggregate of the subquery and by the InitPlan that aggregate
+/// compares with. The set's run fills them in program order, so every read of the InitPlan's parameters must come after the
+/// last of them: none by a member up to it, and none by a one-time qual or a bound, which the re-open reads before the run.
+pub(crate) fn init_after_fills(gx: &crate::graph::Gx<'_, '_>, init: usize, fills: impl Iterator<Item = usize>) -> bool {
+    let fills: Vec<usize> = fills.collect(); // alloc: Program
+    let Some(i) = gx.graph.init_plans.iter().find(|i| i.pipeline as usize == init && !matches!(i.link, SubLink::Cte)) else { return false };
+    let Some(set) = gx.graph.reruns.iter().find(|r| r.pipelines.contains(&i.pipeline)) else { return false };
+    let Some(&last) = fills.iter().max() else { return false };
+    let ids = |id: i32| id == i.param || i.params.iter().any(|x| x == id);
+    let reads = |n: types_nodes::Node<'_>| {
+        let mut hit = false;
+        let known = gravity_decompose::expr::walk(n, &mut |x| {
+            hit |= x.as_param().is_some_and(|p| ids(p.paramid));
+            true
+        });
+        hit || !known
+    };
+    let ps = gx.pipelines();
+    let early = |p: &PipelineNode<'_>| p.ops.iter().any(|op| match op {
+        Op::Gate(n) => reads(*n),
+        op => crate::frame::iface::limit_bounds(op).is_some_and(|(c, o)| [c, o].into_iter().any(|b| matches!(b, gravity_decompose::graph::Bound::Expr(n) if reads(*n)))),
+    });
+    fills.iter().all(|&x| x < ps.len() && set.pipelines.contains(&(x as u16)))
+        && !ps.iter().chain(ps.inners().iter().map(|x| x.1)).any(early)
+        && !set.pipelines.iter().map(|&q| q as usize).filter(|&q| q <= last && q < ps.len() && q != init).any(|q| crate::rerun::spool::form::reads_param_as(&ps[q], &reads))
+}
+
 /// D1337(A): whether every member of a nested SubPlan's rerun set `set` (owner `k`) is re-run by a proven road: each reader
 /// of the slot a member produces is the slot's plain aggregate emit (fold.plain) or a sort run's rows (runs.sort, D1339 row
 /// B: a member's, an ordered aggregate's feed re-run with the set, or `k`'s own inner's, `emit_ok`; never a grouping sort's

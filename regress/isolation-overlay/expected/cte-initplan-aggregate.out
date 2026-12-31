@@ -1,0 +1,434 @@
+Parsed test spec with 1 sessions
+
+starting permutation: summed above grouped sorted share two groupedcte called calls updated fetched nl summed above grouped sorted share two groupedcte called calls updated fetched small summed above grouped sorted share two groupedcte called calls updated fetched
+step summed: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m = (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1|  8
+2| 16
+3| 24
+4| 32
+5| 40
+6| 40
+ |   
+(7 rows)
+
+step above: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v >= o.k) SELECT string_agg(m::text, ',' ORDER BY m) FROM c WHERE m > (SELECT avg(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|string_agg                     
+-+-------------------------------
+1|4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5
+2|4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5
+3|5,5,5,5,5,5,5,5                
+4|5,5,5,5,5,5,5,5                
+5|                               
+6|                               
+ |                               
+(7 rows)
+
+step grouped: SELECT o.k, l.* FROM cia_o o LEFT JOIN LATERAL (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT m % 2 p, count(*) FROM c WHERE m > (SELECT avg(m) FROM c) GROUP BY 1) l ON true ORDER BY 1, 2;
+k|p|count
+-+-+-----
+1| |     
+2|0|    8
+3|1|    8
+4|0|    8
+4|1|    8
+5|0|    8
+5|1|    8
+6|0|    8
+6|1|    8
+ | |     
+(10 rows)
+
+step sorted: SELECT o.k, l.* FROM cia_o o LEFT JOIN LATERAL (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT m FROM c WHERE m >= (SELECT avg(m) FROM c) ORDER BY m DESC LIMIT 2) l ON true ORDER BY 1, 2;
+k|m
+-+-
+1|1
+1|1
+2|2
+2|2
+3|3
+3|3
+4|4
+4|4
+5|5
+5|5
+6|5
+6|5
+ | 
+(13 rows)
+
+step share: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT round(max(m) * 1.0 / (SELECT sum(m) FROM c), 4) FROM c) FROM cia_o o ORDER BY 1;
+k| round
+-+------
+1|0.1250
+2|0.0833
+3|0.0625
+4|0.0500
+5|0.0417
+6|0.0417
+ |      
+(7 rows)
+
+step two: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m > (SELECT min(m) FROM c) AND m < (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1|   
+2|   
+3| 16
+4| 40
+5| 72
+6| 72
+ |   
+(7 rows)
+
+step groupedcte: SELECT o.k, (WITH c AS (SELECT v m, count(*) n FROM cia_g WHERE v >= o.k GROUP BY v) SELECT sum(n) FROM c WHERE n = (SELECT max(n) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1| 40
+2| 32
+3| 24
+4| 16
+5|  8
+6|   
+ |   
+(7 rows)
+
+step called: SELECT o.k, (WITH c AS MATERIALIZED (SELECT v m, nextval('cia_s') FROM cia_g WHERE v = o.k) SELECT sum(m) FROM c WHERE m = (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1|  8
+2| 16
+3| 24
+4| 32
+5| 40
+6|   
+ |   
+(7 rows)
+
+step calls: SELECT last_value FROM cia_s;
+last_value
+----------
+        40
+(1 row)
+
+step updated: BEGIN; UPDATE cia_o o SET k = (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m > (SELECT avg(m) FROM c)); SELECT * FROM cia_o ORDER BY 1; ROLLBACK;
+ k
+--
+16
+24
+56
+72
+72
+  
+  
+(7 rows)
+
+step fetched: BEGIN; DECLARE c CURSOR FOR SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m = (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1; FETCH 1 FROM c; FETCH 2 FROM c; FETCH ALL FROM c; COMMIT;
+k|sum
+-+---
+1|  8
+(1 row)
+
+k|sum
+-+---
+2| 16
+3| 24
+(2 rows)
+
+k|sum
+-+---
+4| 32
+5| 40
+6| 40
+ |   
+(4 rows)
+
+step nl: SET enable_hashjoin = off; SET enable_material = off;
+step summed: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m = (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1|  8
+2| 16
+3| 24
+4| 32
+5| 40
+6| 40
+ |   
+(7 rows)
+
+step above: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v >= o.k) SELECT string_agg(m::text, ',' ORDER BY m) FROM c WHERE m > (SELECT avg(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|string_agg                     
+-+-------------------------------
+1|4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5
+2|4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5
+3|5,5,5,5,5,5,5,5                
+4|5,5,5,5,5,5,5,5                
+5|                               
+6|                               
+ |                               
+(7 rows)
+
+step grouped: SELECT o.k, l.* FROM cia_o o LEFT JOIN LATERAL (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT m % 2 p, count(*) FROM c WHERE m > (SELECT avg(m) FROM c) GROUP BY 1) l ON true ORDER BY 1, 2;
+k|p|count
+-+-+-----
+1| |     
+2|0|    8
+3|1|    8
+4|0|    8
+4|1|    8
+5|0|    8
+5|1|    8
+6|0|    8
+6|1|    8
+ | |     
+(10 rows)
+
+step sorted: SELECT o.k, l.* FROM cia_o o LEFT JOIN LATERAL (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT m FROM c WHERE m >= (SELECT avg(m) FROM c) ORDER BY m DESC LIMIT 2) l ON true ORDER BY 1, 2;
+k|m
+-+-
+1|1
+1|1
+2|2
+2|2
+3|3
+3|3
+4|4
+4|4
+5|5
+5|5
+6|5
+6|5
+ | 
+(13 rows)
+
+step share: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT round(max(m) * 1.0 / (SELECT sum(m) FROM c), 4) FROM c) FROM cia_o o ORDER BY 1;
+k| round
+-+------
+1|0.1250
+2|0.0833
+3|0.0625
+4|0.0500
+5|0.0417
+6|0.0417
+ |      
+(7 rows)
+
+step two: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m > (SELECT min(m) FROM c) AND m < (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1|   
+2|   
+3| 16
+4| 40
+5| 72
+6| 72
+ |   
+(7 rows)
+
+step groupedcte: SELECT o.k, (WITH c AS (SELECT v m, count(*) n FROM cia_g WHERE v >= o.k GROUP BY v) SELECT sum(n) FROM c WHERE n = (SELECT max(n) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1| 40
+2| 32
+3| 24
+4| 16
+5|  8
+6|   
+ |   
+(7 rows)
+
+step called: SELECT o.k, (WITH c AS MATERIALIZED (SELECT v m, nextval('cia_s') FROM cia_g WHERE v = o.k) SELECT sum(m) FROM c WHERE m = (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1|  8
+2| 16
+3| 24
+4| 32
+5| 40
+6|   
+ |   
+(7 rows)
+
+step calls: SELECT last_value FROM cia_s;
+last_value
+----------
+        80
+(1 row)
+
+step updated: BEGIN; UPDATE cia_o o SET k = (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m > (SELECT avg(m) FROM c)); SELECT * FROM cia_o ORDER BY 1; ROLLBACK;
+ k
+--
+16
+24
+56
+72
+72
+  
+  
+(7 rows)
+
+step fetched: BEGIN; DECLARE c CURSOR FOR SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m = (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1; FETCH 1 FROM c; FETCH 2 FROM c; FETCH ALL FROM c; COMMIT;
+k|sum
+-+---
+1|  8
+(1 row)
+
+k|sum
+-+---
+2| 16
+3| 24
+(2 rows)
+
+k|sum
+-+---
+4| 32
+5| 40
+6| 40
+ |   
+(4 rows)
+
+step small: SET work_mem = '64kB';
+step summed: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m = (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1|  8
+2| 16
+3| 24
+4| 32
+5| 40
+6| 40
+ |   
+(7 rows)
+
+step above: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v >= o.k) SELECT string_agg(m::text, ',' ORDER BY m) FROM c WHERE m > (SELECT avg(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|string_agg                     
+-+-------------------------------
+1|4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5
+2|4,4,4,4,4,4,4,4,5,5,5,5,5,5,5,5
+3|5,5,5,5,5,5,5,5                
+4|5,5,5,5,5,5,5,5                
+5|                               
+6|                               
+ |                               
+(7 rows)
+
+step grouped: SELECT o.k, l.* FROM cia_o o LEFT JOIN LATERAL (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT m % 2 p, count(*) FROM c WHERE m > (SELECT avg(m) FROM c) GROUP BY 1) l ON true ORDER BY 1, 2;
+k|p|count
+-+-+-----
+1| |     
+2|0|    8
+3|1|    8
+4|0|    8
+4|1|    8
+5|0|    8
+5|1|    8
+6|0|    8
+6|1|    8
+ | |     
+(10 rows)
+
+step sorted: SELECT o.k, l.* FROM cia_o o LEFT JOIN LATERAL (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT m FROM c WHERE m >= (SELECT avg(m) FROM c) ORDER BY m DESC LIMIT 2) l ON true ORDER BY 1, 2;
+k|m
+-+-
+1|1
+1|1
+2|2
+2|2
+3|3
+3|3
+4|4
+4|4
+5|5
+5|5
+6|5
+6|5
+ | 
+(13 rows)
+
+step share: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT round(max(m) * 1.0 / (SELECT sum(m) FROM c), 4) FROM c) FROM cia_o o ORDER BY 1;
+k| round
+-+------
+1|0.1250
+2|0.0833
+3|0.0625
+4|0.0500
+5|0.0417
+6|0.0417
+ |      
+(7 rows)
+
+step two: SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m > (SELECT min(m) FROM c) AND m < (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1|   
+2|   
+3| 16
+4| 40
+5| 72
+6| 72
+ |   
+(7 rows)
+
+step groupedcte: SELECT o.k, (WITH c AS (SELECT v m, count(*) n FROM cia_g WHERE v >= o.k GROUP BY v) SELECT sum(n) FROM c WHERE n = (SELECT max(n) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1| 40
+2| 32
+3| 24
+4| 16
+5|  8
+6|   
+ |   
+(7 rows)
+
+step called: SELECT o.k, (WITH c AS MATERIALIZED (SELECT v m, nextval('cia_s') FROM cia_g WHERE v = o.k) SELECT sum(m) FROM c WHERE m = (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1;
+k|sum
+-+---
+1|  8
+2| 16
+3| 24
+4| 32
+5| 40
+6|   
+ |   
+(7 rows)
+
+step calls: SELECT last_value FROM cia_s;
+last_value
+----------
+       120
+(1 row)
+
+step updated: BEGIN; UPDATE cia_o o SET k = (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m > (SELECT avg(m) FROM c)); SELECT * FROM cia_o ORDER BY 1; ROLLBACK;
+ k
+--
+16
+24
+56
+72
+72
+  
+  
+(7 rows)
+
+step fetched: BEGIN; DECLARE c CURSOR FOR SELECT o.k, (WITH c AS (SELECT v m, t FROM cia_g WHERE v <= o.k) SELECT sum(m) FROM c WHERE m = (SELECT max(m) FROM c)) FROM cia_o o ORDER BY 1; FETCH 1 FROM c; FETCH 2 FROM c; FETCH ALL FROM c; COMMIT;
+k|sum
+-+---
+1|  8
+(1 row)
+
+k|sum
+-+---
+2| 16
+3| 24
+(2 rows)
+
+k|sum
+-+---
+4| 32
+5| 40
+6| 40
+ |   
+(4 rows)
+

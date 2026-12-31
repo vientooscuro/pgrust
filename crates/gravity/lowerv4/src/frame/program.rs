@@ -551,7 +551,10 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
         let m = gravity_program::protos::members_in(&pipelines, &px.protos, p);
         // a CTE filled whole in program order (its licence its own) feeds a set as any reader: its slot is held to the probes
         let filled = |x: u16| px.protos.iter().any(|c| c.kind == ProtoKind::Cte && c.arg & gravity_program::protos::CTE_FILL_PARALLEL != 0 && gravity_program::protos::members_in(&pipelines, &px.protos, c.pipeline as usize).members.contains(&x));
-        if !(set && m.shared.iter().all(|&x| filled(x))) && !m.shared.is_empty() {
+        // an InitPlan over a CTE its own rerun set fills before any reader of the InitPlan: it reads the store the run just filled
+        let own = |x: usize| px.after_of(mechs[x].k);
+        let before = || !set && crate::rerun::sets::init_after_fills(gx, own(p), m.shared.iter().map(|&x| own(x as usize)));
+        if !m.shared.is_empty() && !(set && m.shared.iter().all(|&x| filled(x))) && !before() {
             crate::refuse!(node, Reason::Shape { why: crate::admit::refusal::ShapeWhy(if set { "a LAZY hashed SubPlan's set whose producer a pipeline outside it also reads" } else { "an InitPlan whose producer a pipeline outside it also reads" }) });
         }
         m.members.iter().for_each(|&x| {
