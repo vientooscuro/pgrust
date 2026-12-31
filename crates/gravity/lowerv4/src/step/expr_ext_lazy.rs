@@ -81,7 +81,7 @@ struct Lazy<'r, 'g, 'e, 'p> {
 /// evaluated refuses (gravity_expr would read an aggregate cell in its place).
 fn subs<'e>(env: &Env<'e, '_>, node: i32, id: ExId) -> PgVec<'e, (i32, i32, i32, usize)> {
     let p = &env.placed(id).c.prog;
-    let held = |pid: i32| env.subplans.iter().find(|s| s.0 == pid).copied().unwrap_or_else(|| crate::refuse!(node, Reason::Shape { why: ShapeWhy("a SubPlan read where no step of its row evaluated it") }));
+    let held = |pid: i32| env.subplans.iter().rev().find(|s| s.0 == pid).copied().unwrap_or_else(|| crate::refuse!(node, Reason::Shape { why: ShapeWhy("a SubPlan read where no step of its row evaluated it") }));
     p.nodes.iter().filter_map(|n| if let ExprNode::SubPlan(q) = n { Some(held(q.plan_id)) } else { None }).collect_in(env.mcx)
 }
 

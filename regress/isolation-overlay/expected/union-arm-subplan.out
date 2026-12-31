@@ -1,0 +1,1854 @@
+Parsed test spec with 1 sessions
+
+starting permutation: arr1 card1 sub1 ex1 nin1 two1 call1 arr2 card2 sub2 ex2 nin2 two2 call2 arr3 card3 sub3 ex3 nin3 two3 call3 arr4 card4 sub4 ex4 nin4 two4 call4 arr5 card5 sub5 ex5 nin5 two5 call5 target joined plain nl arr1 card1 sub1 ex1 nin1 two1 call1 arr2 card2 sub2 ex2 nin2 two2 call2 arr3 card3 sub3 ex3 nin3 two3 call3 arr4 card4 sub4 ex4 nin4 two4 call4 arr5 card5 sub5 ex5 nin5 two5 call5 target joined plain
+step arr1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1|7
+2|2
+2|2
+2|7
+3|2
+3|3
+3|7
+4|2
+4|4
+4|7
+5|2
+5|5
+5|7
+ |2
+ |7
+(17 rows)
+
+step card1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE cardinality(ARRAY(SELECT v FROM uas_x WHERE v < a.v)) > 2 ORDER BY 1, 2;
+k|v
+-+-
+1|7
+2|7
+3|3
+3|7
+4|4
+4|7
+5|5
+5|7
+ |7
+(9 rows)
+
+step sub1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE (SELECT count(*) FROM uas_x WHERE v < a.v) BETWEEN 2 AND 6 ORDER BY 1, 2;
+k|v
+-+-
+1|2
+2|2
+2|2
+3|2
+3|3
+4|2
+4|4
+5|2
+5|5
+ |2
+(10 rows)
+
+step ex1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE EXISTS (SELECT 1 FROM uas_x WHERE v = a.v + 1) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1|7
+2|2
+2|2
+2|7
+3|2
+3|3
+3|7
+4|2
+4|4
+4|7
+5|2
+5|5
+5|7
+ |2
+ |7
+(17 rows)
+
+step nin1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE a.v NOT IN (SELECT v + 3 FROM uas_x WHERE v <> a.v) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1| 
+2|2
+2|2
+2| 
+3|2
+3| 
+4|2
+4| 
+5|2
+5| 
+ |2
+ | 
+ | 
+(15 rows)
+
+step two1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) AND 3 <> ALL (ARRAY(SELECT v + 1 FROM uas_x WHERE v = a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|7
+2|7
+3|3
+3|7
+4|4
+4|7
+5|5
+5|7
+ |7
+(10 rows)
+
+step call1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE a.v = ANY (ARRAY(SELECT v + (random() * 0)::int FROM uas_x WHERE a.v > 2)) ORDER BY 1, 2;
+k|v
+-+-
+1|7
+2|7
+3|3
+3|7
+4|4
+4|7
+5|5
+5|7
+ |7
+(9 rows)
+
+step arr2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+2|2
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(10 rows)
+
+step card2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE cardinality(ARRAY(SELECT v FROM uas_x WHERE v < a.v)) > 2 ORDER BY 1, 2;
+k|v
+-+-
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(7 rows)
+
+step sub2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE (SELECT count(*) FROM uas_x WHERE v < a.v) BETWEEN 2 AND 6 ORDER BY 1, 2;
+k|v
+-+-
+1|2
+2|2
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(9 rows)
+
+step ex2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE EXISTS (SELECT 1 FROM uas_x WHERE v = a.v + 1) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+2|2
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(10 rows)
+
+step nin2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE a.v NOT IN (SELECT v + 3 FROM uas_x WHERE v <> a.v) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+2|2
+ | 
+ | 
+(5 rows)
+
+step two2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) AND 3 <> ALL (ARRAY(SELECT v + 1 FROM uas_x WHERE v = a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(8 rows)
+
+step call2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE a.v = ANY (ARRAY(SELECT v + (random() * 0)::int FROM uas_x WHERE a.v > 2)) ORDER BY 1, 2;
+k|v
+-+-
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(7 rows)
+
+step arr3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k| v
+-+--
+1| 0
+1| 1
+1| 1
+1| 2
+1| 2
+1| 3
+1| 4
+1| 5
+1| 6
+1| 7
+1| 8
+2| 0
+2| 1
+2| 2
+2| 2
+2| 3
+2| 4
+2| 4
+2| 5
+2| 6
+2| 7
+2| 8
+3| 0
+3| 1
+3| 2
+3| 3
+3| 3
+3| 4
+3| 5
+3| 6
+3| 6
+3| 7
+3| 8
+4| 0
+4| 1
+4| 2
+4| 3
+4| 4
+4| 4
+4| 5
+4| 6
+4| 7
+4| 8
+4| 8
+5| 0
+5| 1
+5| 2
+5| 3
+5| 4
+5| 5
+5| 5
+5| 6
+5| 7
+5| 8
+5|10
+ | 0
+ | 1
+ | 2
+ | 3
+ | 4
+ | 5
+ | 6
+ | 7
+ | 8
+(64 rows)
+
+step card3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE cardinality(ARRAY(SELECT v FROM uas_x WHERE v < a.v)) > 2 ORDER BY 1, 2;
+k| v
+-+--
+1| 3
+1| 4
+1| 5
+1| 6
+1| 7
+1| 8
+2| 3
+2| 4
+2| 4
+2| 5
+2| 6
+2| 7
+2| 8
+3| 3
+3| 3
+3| 4
+3| 5
+3| 6
+3| 6
+3| 7
+3| 8
+4| 3
+4| 4
+4| 4
+4| 5
+4| 6
+4| 7
+4| 8
+4| 8
+5| 3
+5| 4
+5| 5
+5| 5
+5| 6
+5| 7
+5| 8
+5|10
+ | 3
+ | 4
+ | 5
+ | 6
+ | 7
+ | 8
+(43 rows)
+
+step sub3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE (SELECT count(*) FROM uas_x WHERE v < a.v) BETWEEN 2 AND 6 ORDER BY 1, 2;
+k|v
+-+-
+1|2
+1|2
+1|3
+1|4
+1|5
+1|6
+2|2
+2|2
+2|3
+2|4
+2|4
+2|5
+2|6
+3|2
+3|3
+3|3
+3|4
+3|5
+3|6
+3|6
+4|2
+4|3
+4|4
+4|4
+4|5
+4|6
+5|2
+5|3
+5|4
+5|5
+5|5
+5|6
+ |2
+ |3
+ |4
+ |5
+ |6
+(37 rows)
+
+step ex3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE EXISTS (SELECT 1 FROM uas_x WHERE v = a.v + 1) ORDER BY 1, 2;
+k| v
+-+--
+1| 0
+1| 1
+1| 1
+1| 2
+1| 2
+1| 3
+1| 4
+1| 5
+1| 6
+1| 7
+1| 8
+2| 0
+2| 1
+2| 2
+2| 2
+2| 3
+2| 4
+2| 4
+2| 5
+2| 6
+2| 7
+2| 8
+3| 0
+3| 1
+3| 2
+3| 3
+3| 3
+3| 4
+3| 5
+3| 6
+3| 6
+3| 7
+3| 8
+4| 0
+4| 1
+4| 2
+4| 3
+4| 4
+4| 4
+4| 5
+4| 6
+4| 7
+4| 8
+4| 8
+5| 0
+5| 1
+5| 2
+5| 3
+5| 4
+5| 5
+5| 5
+5| 6
+5| 7
+5| 8
+5|10
+ | 0
+ | 1
+ | 2
+ | 3
+ | 4
+ | 5
+ | 6
+ | 7
+ | 8
+(64 rows)
+
+step nin3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE a.v NOT IN (SELECT v + 3 FROM uas_x WHERE v <> a.v) ORDER BY 1, 2;
+k|v
+-+-
+1|0
+1|1
+1|1
+1|2
+1|2
+2|0
+2|1
+2|2
+2|2
+3|0
+3|1
+3|2
+4|0
+4|1
+4|2
+5|0
+5|1
+5|2
+ |0
+ |1
+ |2
+ | 
+ | 
+(23 rows)
+
+step two3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) AND 3 <> ALL (ARRAY(SELECT v + 1 FROM uas_x WHERE v = a.v)) ORDER BY 1, 2;
+k| v
+-+--
+1| 0
+1| 1
+1| 1
+1| 3
+1| 4
+1| 5
+1| 6
+1| 7
+1| 8
+2| 0
+2| 1
+2| 3
+2| 4
+2| 4
+2| 5
+2| 6
+2| 7
+2| 8
+3| 0
+3| 1
+3| 3
+3| 3
+3| 4
+3| 5
+3| 6
+3| 6
+3| 7
+3| 8
+4| 0
+4| 1
+4| 3
+4| 4
+4| 4
+4| 5
+4| 6
+4| 7
+4| 8
+4| 8
+5| 0
+5| 1
+5| 3
+5| 4
+5| 5
+5| 5
+5| 6
+5| 7
+5| 8
+5|10
+ | 0
+ | 1
+ | 3
+ | 4
+ | 5
+ | 6
+ | 7
+ | 8
+(56 rows)
+
+step call3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE a.v = ANY (ARRAY(SELECT v + (random() * 0)::int FROM uas_x WHERE a.v > 2)) ORDER BY 1, 2;
+k| v
+-+--
+1| 3
+1| 4
+1| 5
+1| 6
+1| 7
+1| 8
+2| 3
+2| 4
+2| 4
+2| 5
+2| 6
+2| 7
+2| 8
+3| 3
+3| 3
+3| 4
+3| 5
+3| 6
+3| 6
+3| 7
+3| 8
+4| 3
+4| 4
+4| 4
+4| 5
+4| 6
+4| 7
+4| 8
+4| 8
+5| 3
+5| 4
+5| 5
+5| 5
+5| 6
+5| 7
+5| 8
+5|10
+ | 3
+ | 4
+ | 5
+ | 6
+ | 7
+ | 8
+(43 rows)
+
+step arr4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|3
+2|2
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+5|7
+(10 rows)
+
+step card4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE cardinality(ARRAY(SELECT v FROM uas_x WHERE v < a.v)) > 2 ORDER BY 1, 2;
+k|v
+-+-
+1|3
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+5|7
+(8 rows)
+
+step sub4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE (SELECT count(*) FROM uas_x WHERE v < a.v) BETWEEN 2 AND 6 ORDER BY 1, 2;
+k|v
+-+-
+1|3
+2|2
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+(8 rows)
+
+step ex4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE EXISTS (SELECT 1 FROM uas_x WHERE v = a.v + 1) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|3
+2|2
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+5|7
+(10 rows)
+
+step nin4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE a.v NOT IN (SELECT v + 3 FROM uas_x WHERE v <> a.v) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+2|2
+ | 
+ | 
+(4 rows)
+
+step two4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) AND 3 <> ALL (ARRAY(SELECT v + 1 FROM uas_x WHERE v = a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|3
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+5|7
+(9 rows)
+
+step call4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE a.v = ANY (ARRAY(SELECT v + (random() * 0)::int FROM uas_x WHERE a.v > 2)) ORDER BY 1, 2;
+k|v
+-+-
+1|3
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+5|7
+(8 rows)
+
+step arr5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1|3
+1|7
+2|2
+2|2
+2|3
+2|7
+3|2
+3|3
+3|3
+3|7
+4|2
+4|3
+4|4
+4|7
+5|2
+5|3
+5|5
+5|7
+ |2
+ |3
+ |7
+(23 rows)
+
+step card5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE cardinality(ARRAY(SELECT v FROM uas_x WHERE v < a.v)) > 2 ORDER BY 1, 2;
+k|v
+-+-
+1|3
+1|7
+2|3
+2|7
+3|3
+3|3
+3|7
+4|3
+4|4
+4|7
+5|3
+5|5
+5|7
+ |3
+ |7
+(15 rows)
+
+step sub5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE (SELECT count(*) FROM uas_x WHERE v < a.v) BETWEEN 2 AND 6 ORDER BY 1, 2;
+k|v
+-+-
+1|2
+1|3
+2|2
+2|2
+2|3
+3|2
+3|3
+3|3
+4|2
+4|3
+4|4
+5|2
+5|3
+5|5
+ |2
+ |3
+(16 rows)
+
+step ex5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE EXISTS (SELECT 1 FROM uas_x WHERE v = a.v + 1) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1|3
+1|7
+2|2
+2|2
+2|3
+2|7
+3|2
+3|3
+3|3
+3|7
+4|2
+4|3
+4|4
+4|7
+5|2
+5|3
+5|5
+5|7
+ |2
+ |3
+ |7
+(23 rows)
+
+step nin5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE a.v NOT IN (SELECT v + 3 FROM uas_x WHERE v <> a.v) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1| 
+2|2
+2|2
+2| 
+3|2
+3| 
+4|2
+4| 
+5|2
+5| 
+ |2
+ | 
+ | 
+(15 rows)
+
+step two5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) AND 3 <> ALL (ARRAY(SELECT v + 1 FROM uas_x WHERE v = a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|3
+1|7
+2|3
+2|7
+3|3
+3|3
+3|7
+4|3
+4|4
+4|7
+5|3
+5|5
+5|7
+ |3
+ |7
+(16 rows)
+
+step call5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE a.v = ANY (ARRAY(SELECT v + (random() * 0)::int FROM uas_x WHERE a.v > 2)) ORDER BY 1, 2;
+k|v
+-+-
+1|3
+1|7
+2|3
+2|7
+3|3
+3|3
+3|7
+4|3
+4|4
+4|7
+5|3
+5|5
+5|7
+ |3
+ |7
+(15 rows)
+
+step target: SELECT o.k, a.v, ARRAY(SELECT v FROM uas_x WHERE v < a.v ORDER BY 1) FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k| v|array                
+-+--+---------------------
+1| 0|{}                   
+1| 1|{0}                  
+1| 1|{0}                  
+1| 2|{0,1}                
+1| 2|{0,1}                
+1| 3|{0,1,2}              
+1| 4|{0,1,2,3}            
+1| 5|{0,1,2,3,4}          
+1| 6|{0,1,2,3,4,5}        
+1| 7|{0,1,2,3,4,5,6}      
+1| 8|{0,1,2,3,4,5,6,7}    
+2| 0|{}                   
+2| 1|{0}                  
+2| 2|{0,1}                
+2| 2|{0,1}                
+2| 3|{0,1,2}              
+2| 4|{0,1,2,3}            
+2| 4|{0,1,2,3}            
+2| 5|{0,1,2,3,4}          
+2| 6|{0,1,2,3,4,5}        
+2| 7|{0,1,2,3,4,5,6}      
+2| 8|{0,1,2,3,4,5,6,7}    
+3| 0|{}                   
+3| 1|{0}                  
+3| 2|{0,1}                
+3| 3|{0,1,2}              
+3| 3|{0,1,2}              
+3| 4|{0,1,2,3}            
+3| 5|{0,1,2,3,4}          
+3| 6|{0,1,2,3,4,5}        
+3| 6|{0,1,2,3,4,5}        
+3| 7|{0,1,2,3,4,5,6}      
+3| 8|{0,1,2,3,4,5,6,7}    
+4| 0|{}                   
+4| 1|{0}                  
+4| 2|{0,1}                
+4| 3|{0,1,2}              
+4| 4|{0,1,2,3}            
+4| 4|{0,1,2,3}            
+4| 5|{0,1,2,3,4}          
+4| 6|{0,1,2,3,4,5}        
+4| 7|{0,1,2,3,4,5,6}      
+4| 8|{0,1,2,3,4,5,6,7}    
+4| 8|{0,1,2,3,4,5,6,7}    
+5| 0|{}                   
+5| 1|{0}                  
+5| 2|{0,1}                
+5| 3|{0,1,2}              
+5| 4|{0,1,2,3}            
+5| 5|{0,1,2,3,4}          
+5| 5|{0,1,2,3,4}          
+5| 6|{0,1,2,3,4,5}        
+5| 7|{0,1,2,3,4,5,6}      
+5| 8|{0,1,2,3,4,5,6,7}    
+5|10|{0,1,2,3,4,5,6,7,8,9}
+ | 0|{}                   
+ | 1|{0}                  
+ | 2|{0,1}                
+ | 3|{0,1,2}              
+ | 4|{0,1,2,3}            
+ | 5|{0,1,2,3,4}          
+ | 6|{0,1,2,3,4,5}        
+ | 7|{0,1,2,3,4,5,6}      
+ | 8|{0,1,2,3,4,5,6,7}    
+(64 rows)
+
+step joined: SELECT o.k, a.v FROM uas_o o JOIN (SELECT v FROM uas_u UNION ALL SELECT 3) a(v) ON a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v + o.k)) ORDER BY 1, 2;
+k|v
+-+-
+1|2
+1|3
+1|7
+2|2
+2|3
+2|7
+3|2
+3|3
+3|7
+4|2
+4|3
+4|7
+5|2
+5|3
+5|7
+(15 rows)
+
+step plain: SELECT a.v FROM (SELECT v FROM uas_u UNION ALL SELECT 3) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1;
+v
+-
+2
+3
+7
+(3 rows)
+
+step nl: SET enable_hashjoin = off; SET enable_memoize = off; SET enable_material = off;
+step arr1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1|7
+2|2
+2|2
+2|7
+3|2
+3|3
+3|7
+4|2
+4|4
+4|7
+5|2
+5|5
+5|7
+ |2
+ |7
+(17 rows)
+
+step card1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE cardinality(ARRAY(SELECT v FROM uas_x WHERE v < a.v)) > 2 ORDER BY 1, 2;
+k|v
+-+-
+1|7
+2|7
+3|3
+3|7
+4|4
+4|7
+5|5
+5|7
+ |7
+(9 rows)
+
+step sub1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE (SELECT count(*) FROM uas_x WHERE v < a.v) BETWEEN 2 AND 6 ORDER BY 1, 2;
+k|v
+-+-
+1|2
+2|2
+2|2
+3|2
+3|3
+4|2
+4|4
+5|2
+5|5
+ |2
+(10 rows)
+
+step ex1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE EXISTS (SELECT 1 FROM uas_x WHERE v = a.v + 1) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1|7
+2|2
+2|2
+2|7
+3|2
+3|3
+3|7
+4|2
+4|4
+4|7
+5|2
+5|5
+5|7
+ |2
+ |7
+(17 rows)
+
+step nin1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE a.v NOT IN (SELECT v + 3 FROM uas_x WHERE v <> a.v) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1| 
+2|2
+2|2
+2| 
+3|2
+3| 
+4|2
+4| 
+5|2
+5| 
+ |2
+ | 
+ | 
+(15 rows)
+
+step two1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) AND 3 <> ALL (ARRAY(SELECT v + 1 FROM uas_x WHERE v = a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|7
+2|7
+3|3
+3|7
+4|4
+4|7
+5|5
+5|7
+ |7
+(10 rows)
+
+step call1: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL SELECT o.k) a(v) WHERE a.v = ANY (ARRAY(SELECT v + (random() * 0)::int FROM uas_x WHERE a.v > 2)) ORDER BY 1, 2;
+k|v
+-+-
+1|7
+2|7
+3|3
+3|7
+4|4
+4|7
+5|5
+5|7
+ |7
+(9 rows)
+
+step arr2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+2|2
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(10 rows)
+
+step card2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE cardinality(ARRAY(SELECT v FROM uas_x WHERE v < a.v)) > 2 ORDER BY 1, 2;
+k|v
+-+-
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(7 rows)
+
+step sub2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE (SELECT count(*) FROM uas_x WHERE v < a.v) BETWEEN 2 AND 6 ORDER BY 1, 2;
+k|v
+-+-
+1|2
+2|2
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(9 rows)
+
+step ex2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE EXISTS (SELECT 1 FROM uas_x WHERE v = a.v + 1) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+2|2
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(10 rows)
+
+step nin2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE a.v NOT IN (SELECT v + 3 FROM uas_x WHERE v <> a.v) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+2|2
+ | 
+ | 
+(5 rows)
+
+step two2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) AND 3 <> ALL (ARRAY(SELECT v + 1 FROM uas_x WHERE v = a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(8 rows)
+
+step call2: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT o.k + 1) a(v) WHERE a.v = ANY (ARRAY(SELECT v + (random() * 0)::int FROM uas_x WHERE a.v > 2)) ORDER BY 1, 2;
+k|v
+-+-
+2|3
+3|3
+3|4
+4|4
+4|5
+5|5
+5|6
+(7 rows)
+
+step arr3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k| v
+-+--
+1| 0
+1| 1
+1| 1
+1| 2
+1| 2
+1| 3
+1| 4
+1| 5
+1| 6
+1| 7
+1| 8
+2| 0
+2| 1
+2| 2
+2| 2
+2| 3
+2| 4
+2| 4
+2| 5
+2| 6
+2| 7
+2| 8
+3| 0
+3| 1
+3| 2
+3| 3
+3| 3
+3| 4
+3| 5
+3| 6
+3| 6
+3| 7
+3| 8
+4| 0
+4| 1
+4| 2
+4| 3
+4| 4
+4| 4
+4| 5
+4| 6
+4| 7
+4| 8
+4| 8
+5| 0
+5| 1
+5| 2
+5| 3
+5| 4
+5| 5
+5| 5
+5| 6
+5| 7
+5| 8
+5|10
+ | 0
+ | 1
+ | 2
+ | 3
+ | 4
+ | 5
+ | 6
+ | 7
+ | 8
+(64 rows)
+
+step card3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE cardinality(ARRAY(SELECT v FROM uas_x WHERE v < a.v)) > 2 ORDER BY 1, 2;
+k| v
+-+--
+1| 3
+1| 4
+1| 5
+1| 6
+1| 7
+1| 8
+2| 3
+2| 4
+2| 4
+2| 5
+2| 6
+2| 7
+2| 8
+3| 3
+3| 3
+3| 4
+3| 5
+3| 6
+3| 6
+3| 7
+3| 8
+4| 3
+4| 4
+4| 4
+4| 5
+4| 6
+4| 7
+4| 8
+4| 8
+5| 3
+5| 4
+5| 5
+5| 5
+5| 6
+5| 7
+5| 8
+5|10
+ | 3
+ | 4
+ | 5
+ | 6
+ | 7
+ | 8
+(43 rows)
+
+step sub3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE (SELECT count(*) FROM uas_x WHERE v < a.v) BETWEEN 2 AND 6 ORDER BY 1, 2;
+k|v
+-+-
+1|2
+1|2
+1|3
+1|4
+1|5
+1|6
+2|2
+2|2
+2|3
+2|4
+2|4
+2|5
+2|6
+3|2
+3|3
+3|3
+3|4
+3|5
+3|6
+3|6
+4|2
+4|3
+4|4
+4|4
+4|5
+4|6
+5|2
+5|3
+5|4
+5|5
+5|5
+5|6
+ |2
+ |3
+ |4
+ |5
+ |6
+(37 rows)
+
+step ex3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE EXISTS (SELECT 1 FROM uas_x WHERE v = a.v + 1) ORDER BY 1, 2;
+k| v
+-+--
+1| 0
+1| 1
+1| 1
+1| 2
+1| 2
+1| 3
+1| 4
+1| 5
+1| 6
+1| 7
+1| 8
+2| 0
+2| 1
+2| 2
+2| 2
+2| 3
+2| 4
+2| 4
+2| 5
+2| 6
+2| 7
+2| 8
+3| 0
+3| 1
+3| 2
+3| 3
+3| 3
+3| 4
+3| 5
+3| 6
+3| 6
+3| 7
+3| 8
+4| 0
+4| 1
+4| 2
+4| 3
+4| 4
+4| 4
+4| 5
+4| 6
+4| 7
+4| 8
+4| 8
+5| 0
+5| 1
+5| 2
+5| 3
+5| 4
+5| 5
+5| 5
+5| 6
+5| 7
+5| 8
+5|10
+ | 0
+ | 1
+ | 2
+ | 3
+ | 4
+ | 5
+ | 6
+ | 7
+ | 8
+(64 rows)
+
+step nin3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE a.v NOT IN (SELECT v + 3 FROM uas_x WHERE v <> a.v) ORDER BY 1, 2;
+k|v
+-+-
+1|0
+1|1
+1|1
+1|2
+1|2
+2|0
+2|1
+2|2
+2|2
+3|0
+3|1
+3|2
+4|0
+4|1
+4|2
+5|0
+5|1
+5|2
+ |0
+ |1
+ |2
+ | 
+ | 
+(23 rows)
+
+step two3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) AND 3 <> ALL (ARRAY(SELECT v + 1 FROM uas_x WHERE v = a.v)) ORDER BY 1, 2;
+k| v
+-+--
+1| 0
+1| 1
+1| 1
+1| 3
+1| 4
+1| 5
+1| 6
+1| 7
+1| 8
+2| 0
+2| 1
+2| 3
+2| 4
+2| 4
+2| 5
+2| 6
+2| 7
+2| 8
+3| 0
+3| 1
+3| 3
+3| 3
+3| 4
+3| 5
+3| 6
+3| 6
+3| 7
+3| 8
+4| 0
+4| 1
+4| 3
+4| 4
+4| 4
+4| 5
+4| 6
+4| 7
+4| 8
+4| 8
+5| 0
+5| 1
+5| 3
+5| 4
+5| 5
+5| 5
+5| 6
+5| 7
+5| 8
+5|10
+ | 0
+ | 1
+ | 3
+ | 4
+ | 5
+ | 6
+ | 7
+ | 8
+(56 rows)
+
+step call3: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE a.v = ANY (ARRAY(SELECT v + (random() * 0)::int FROM uas_x WHERE a.v > 2)) ORDER BY 1, 2;
+k| v
+-+--
+1| 3
+1| 4
+1| 5
+1| 6
+1| 7
+1| 8
+2| 3
+2| 4
+2| 4
+2| 5
+2| 6
+2| 7
+2| 8
+3| 3
+3| 3
+3| 4
+3| 5
+3| 6
+3| 6
+3| 7
+3| 8
+4| 3
+4| 4
+4| 4
+4| 5
+4| 6
+4| 7
+4| 8
+4| 8
+5| 3
+5| 4
+5| 5
+5| 5
+5| 6
+5| 7
+5| 8
+5|10
+ | 3
+ | 4
+ | 5
+ | 6
+ | 7
+ | 8
+(43 rows)
+
+step arr4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|3
+2|2
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+5|7
+(10 rows)
+
+step card4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE cardinality(ARRAY(SELECT v FROM uas_x WHERE v < a.v)) > 2 ORDER BY 1, 2;
+k|v
+-+-
+1|3
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+5|7
+(8 rows)
+
+step sub4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE (SELECT count(*) FROM uas_x WHERE v < a.v) BETWEEN 2 AND 6 ORDER BY 1, 2;
+k|v
+-+-
+1|3
+2|2
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+(8 rows)
+
+step ex4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE EXISTS (SELECT 1 FROM uas_x WHERE v = a.v + 1) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|3
+2|2
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+5|7
+(10 rows)
+
+step nin4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE a.v NOT IN (SELECT v + 3 FROM uas_x WHERE v <> a.v) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+2|2
+ | 
+ | 
+(4 rows)
+
+step two4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) AND 3 <> ALL (ARRAY(SELECT v + 1 FROM uas_x WHERE v = a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|3
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+5|7
+(9 rows)
+
+step call4: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (VALUES (o.k), (o.k + 2)) a(v) WHERE a.v = ANY (ARRAY(SELECT v + (random() * 0)::int FROM uas_x WHERE a.v > 2)) ORDER BY 1, 2;
+k|v
+-+-
+1|3
+2|4
+3|3
+3|5
+4|4
+4|6
+5|5
+5|7
+(8 rows)
+
+step arr5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1|3
+1|7
+2|2
+2|2
+2|3
+2|7
+3|2
+3|3
+3|3
+3|7
+4|2
+4|3
+4|4
+4|7
+5|2
+5|3
+5|5
+5|7
+ |2
+ |3
+ |7
+(23 rows)
+
+step card5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE cardinality(ARRAY(SELECT v FROM uas_x WHERE v < a.v)) > 2 ORDER BY 1, 2;
+k|v
+-+-
+1|3
+1|7
+2|3
+2|7
+3|3
+3|3
+3|7
+4|3
+4|4
+4|7
+5|3
+5|5
+5|7
+ |3
+ |7
+(15 rows)
+
+step sub5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE (SELECT count(*) FROM uas_x WHERE v < a.v) BETWEEN 2 AND 6 ORDER BY 1, 2;
+k|v
+-+-
+1|2
+1|3
+2|2
+2|2
+2|3
+3|2
+3|3
+3|3
+4|2
+4|3
+4|4
+5|2
+5|3
+5|5
+ |2
+ |3
+(16 rows)
+
+step ex5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE EXISTS (SELECT 1 FROM uas_x WHERE v = a.v + 1) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1|3
+1|7
+2|2
+2|2
+2|3
+2|7
+3|2
+3|3
+3|3
+3|7
+4|2
+4|3
+4|4
+4|7
+5|2
+5|3
+5|5
+5|7
+ |2
+ |3
+ |7
+(23 rows)
+
+step nin5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE a.v NOT IN (SELECT v + 3 FROM uas_x WHERE v <> a.v) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|2
+1| 
+2|2
+2|2
+2| 
+3|2
+3| 
+4|2
+4| 
+5|2
+5| 
+ |2
+ | 
+ | 
+(15 rows)
+
+step two5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) AND 3 <> ALL (ARRAY(SELECT v + 1 FROM uas_x WHERE v = a.v)) ORDER BY 1, 2;
+k|v
+-+-
+1|1
+1|3
+1|7
+2|3
+2|7
+3|3
+3|3
+3|7
+4|3
+4|4
+4|7
+5|3
+5|5
+5|7
+ |3
+ |7
+(16 rows)
+
+step call5: SELECT o.k, a.v FROM uas_o o CROSS JOIN LATERAL (SELECT v FROM uas_u UNION ALL (VALUES (o.k), (3))) a(v) WHERE a.v = ANY (ARRAY(SELECT v + (random() * 0)::int FROM uas_x WHERE a.v > 2)) ORDER BY 1, 2;
+k|v
+-+-
+1|3
+1|7
+2|3
+2|7
+3|3
+3|3
+3|7
+4|3
+4|4
+4|7
+5|3
+5|5
+5|7
+ |3
+ |7
+(15 rows)
+
+step target: SELECT o.k, a.v, ARRAY(SELECT v FROM uas_x WHERE v < a.v ORDER BY 1) FROM uas_o o CROSS JOIN LATERAL (SELECT o.k v UNION ALL SELECT v FROM uas_x WHERE v < 9 UNION ALL SELECT o.k * 2) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1, 2;
+k| v|array                
+-+--+---------------------
+1| 0|{}                   
+1| 1|{0}                  
+1| 1|{0}                  
+1| 2|{0,1}                
+1| 2|{0,1}                
+1| 3|{0,1,2}              
+1| 4|{0,1,2,3}            
+1| 5|{0,1,2,3,4}          
+1| 6|{0,1,2,3,4,5}        
+1| 7|{0,1,2,3,4,5,6}      
+1| 8|{0,1,2,3,4,5,6,7}    
+2| 0|{}                   
+2| 1|{0}                  
+2| 2|{0,1}                
+2| 2|{0,1}                
+2| 3|{0,1,2}              
+2| 4|{0,1,2,3}            
+2| 4|{0,1,2,3}            
+2| 5|{0,1,2,3,4}          
+2| 6|{0,1,2,3,4,5}        
+2| 7|{0,1,2,3,4,5,6}      
+2| 8|{0,1,2,3,4,5,6,7}    
+3| 0|{}                   
+3| 1|{0}                  
+3| 2|{0,1}                
+3| 3|{0,1,2}              
+3| 3|{0,1,2}              
+3| 4|{0,1,2,3}            
+3| 5|{0,1,2,3,4}          
+3| 6|{0,1,2,3,4,5}        
+3| 6|{0,1,2,3,4,5}        
+3| 7|{0,1,2,3,4,5,6}      
+3| 8|{0,1,2,3,4,5,6,7}    
+4| 0|{}                   
+4| 1|{0}                  
+4| 2|{0,1}                
+4| 3|{0,1,2}              
+4| 4|{0,1,2,3}            
+4| 4|{0,1,2,3}            
+4| 5|{0,1,2,3,4}          
+4| 6|{0,1,2,3,4,5}        
+4| 7|{0,1,2,3,4,5,6}      
+4| 8|{0,1,2,3,4,5,6,7}    
+4| 8|{0,1,2,3,4,5,6,7}    
+5| 0|{}                   
+5| 1|{0}                  
+5| 2|{0,1}                
+5| 3|{0,1,2}              
+5| 4|{0,1,2,3}            
+5| 5|{0,1,2,3,4}          
+5| 5|{0,1,2,3,4}          
+5| 6|{0,1,2,3,4,5}        
+5| 7|{0,1,2,3,4,5,6}      
+5| 8|{0,1,2,3,4,5,6,7}    
+5|10|{0,1,2,3,4,5,6,7,8,9}
+ | 0|{}                   
+ | 1|{0}                  
+ | 2|{0,1}                
+ | 3|{0,1,2}              
+ | 4|{0,1,2,3}            
+ | 5|{0,1,2,3,4}          
+ | 6|{0,1,2,3,4,5}        
+ | 7|{0,1,2,3,4,5,6}      
+ | 8|{0,1,2,3,4,5,6,7}    
+(64 rows)
+
+step joined: SELECT o.k, a.v FROM uas_o o JOIN (SELECT v FROM uas_u UNION ALL SELECT 3) a(v) ON a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v + o.k)) ORDER BY 1, 2;
+k|v
+-+-
+1|2
+1|3
+1|7
+2|2
+2|3
+2|7
+3|2
+3|3
+3|7
+4|2
+4|3
+4|7
+5|2
+5|3
+5|7
+(15 rows)
+
+step plain: SELECT a.v FROM (SELECT v FROM uas_u UNION ALL SELECT 3) a(v) WHERE a.v = ANY (ARRAY(SELECT v FROM uas_x WHERE v <= a.v)) ORDER BY 1;
+v
+-
+2
+3
+7
+(3 rows)
+

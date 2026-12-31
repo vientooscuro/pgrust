@@ -151,6 +151,9 @@ struct Arm<'g> {
     gates: Vec<(i32, ExId)>,
     /// D3829: the hashed SubPlan probes only the gates read (inner_arms_gate.rs `gate_sub`), lent at the open, never steps.
     lenders: PgVec<'g, PgBox<'g, dyn StepMech + 'g>>,
+    /// The SubPlans its steps' prologues lent (`Env::subplans`' entries). The planner copies a qual into every arm with its
+    /// SubPlan's number, each over the arm's own columns, so they are the arm's while it lowers (`enter`), never another's.
+    lent: core::cell::RefCell<Vec<(i32, i32, i32, usize)>>,
     site: Option<usize>,
     pos: Option<i32>,
     words: OpenWords<'g>,
@@ -543,7 +546,7 @@ fn make_arm<'g>(px: &mut Px<'g, '_>, ik: usize, kf: usize, a: usize) -> Arm<'g> 
         shape(fp.node_id, UNION_ARM_BEYOND_FORMS);
     }
     let expands = steps.iter().enumerate().filter_map(|(i, s)| s.expand().map(|e| (i, e.offset))).collect_in(mcx);
-    Arm { src, steps, gates, lenders, site, pos, words, expands, node: fp.node_id, k: kf, skip: None }
+    Arm { src, steps, gates, lenders, lent: Default::default(), site, pos, words, expands, node: fp.node_id, k: kf, skip: None }
 }
 
 /// Where `NestExt::sites` holds a number for `key` (pipes.rs `reserve_site`).
@@ -608,11 +611,16 @@ struct Saved<'e> {
     escape: Option<Block>,
     loc: Option<crate::face::source::Locator>,
     memo: crate::lx::SetAside<'e>,
+    /// `Env::subplans`' length outside the arm.
+    subplans: usize,
 }
 
 fn enter<'e>(env: &mut Env<'e, '_>, a: &Arm<'_>) -> Saved<'e> {
     use core::mem::{replace, take};
+    let subplans = env.subplans.len();
+    a.lent.borrow().iter().for_each(|&s| env.subplans.push_in(s));
     Saved {
+        subplans,
         site: replace(&mut env.site, a.site),
         k: replace(&mut env.k, a.k),
         node: replace(&mut env.node, a.node),
@@ -634,6 +642,7 @@ fn enter<'e>(env: &mut Env<'e, '_>, a: &Arm<'_>) -> Saved<'e> {
 }
 
 fn leave<'e>(env: &mut Env<'e, '_>, s: Saved<'e>) {
+    env.subplans.truncate(s.subplans);
     (env.site, env.k, env.node, env.step, env.win, env.expands, env.pos) = (s.site, s.k, s.node, s.step, s.win, s.expands, s.pos);
     (env.single, env.inner, env.srfs, env.mult, env.tables, env.codes, env.body, env.escape, env.loc) = (s.single, s.inner, s.srfs, s.mult, s.tables, s.codes, s.body, s.escape, s.loc);
     env.memo.restore(s.memo);
@@ -838,8 +847,10 @@ impl SourceMech for Arms<'_> {
     /// pipeline's frame runs its steps' (the lenders run theirs at the arm's open, inner_arms_gate.rs `check_lent`).
     fn prologue(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, x: &Exits) {
         for a in &self.arms {
+            a.lent.borrow_mut().clear();
             let saved = enter(env, a);
             a.steps.iter().for_each(|s| s.prologue(b, env, x));
+            a.lent.borrow_mut().extend_from_slice(&env.subplans[saved.subplans..]); // alloc: Program
             leave(env, saved);
         }
     }

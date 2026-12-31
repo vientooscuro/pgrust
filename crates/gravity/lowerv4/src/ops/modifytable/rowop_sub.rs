@@ -139,7 +139,7 @@ pub(crate) fn serve(b: &mut FunctionBuilder<'_>, env: &mut Env, site: usize, op:
     let p = b.conv(ConvOp::IntToPtr, Type::Ptr, c);
     let pid = b.load(Type::I64, p, SUB_PLAN_ID);
     for (plan_id, params, keys, call) in fed.iter() {
-        let Some(&(_, vo, fo, lent)) = env.subplans.iter().find(|s| s.0 == *plan_id).filter(|s| s.3 != 0) else {
+        let Some(&(_, vo, fo, lent)) = env.subplans.iter().rev().find(|s| s.0 == *plan_id).filter(|s| s.3 != 0) else {
             crate::refuse!(node, Reason::Bug { payload: "a check option SubPlan nest.subplan did not lend host-fed" })
         };
         let want = b.iconst(Type::I64, *plan_id as i64);
