@@ -691,9 +691,18 @@ impl<'g, 'p> Gx<'g, 'p> {
     /// that array in place and its drain re-reads the state in a later pipeline, by when the other drain may have refiled
     /// it (a later scan's gather, or a merge's inner run lazily at its first outer row), so the drain would hand on the
     /// other's records in the other's order. Such a top or sort orders the rows by value (`runs.topk_rows`, `runs.sort`).
+    /// So does one whose own drain runs again (`drain_reruns`): the array lies in the scratch of the call that ordered it.
     pub fn drained_twice(&self, k: usize) -> bool {
         let Some(g) = self.drained_group(k) else { return false };
-        self.drainers(g).iter().any(|&m| m != k)
+        self.drainers(g).iter().any(|&m| m != k) || self.drain_reruns(k)
+    }
+
+    /// Whether a rerun set (a SubPlan's, a nest's, a LATERAL side's) runs a reader of pipeline `k`'s breaker: again at every
+    /// outer row, over what the first run read.
+    fn drain_reruns(&self, k: usize) -> bool {
+        let (ps, life) = (self.pipelines(), Some(LifeId(k as u16)));
+        let reads = |q: usize| breaker_of(&ps[k].desc).is_some_and(|b| ps[q].desc.consumes.contains(&b.slot) && self.life_of(q, b.slot) == life);
+        self.graph.reruns.iter().any(|r| r.pipelines.iter().any(|&q| q as usize > k && (q as usize) < ps.len() && reads(q as usize)))
     }
 
     /// Whether pipeline `k`'s runs are a MergeAppend's: the first later pipeline reading its slot merges it (`append

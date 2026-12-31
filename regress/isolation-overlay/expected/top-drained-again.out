@@ -1,0 +1,623 @@
+Parsed test spec with 1 sessions
+
+starting permutation: grouped summed sorted distinct ordered nested joined full twice nosort grouped summed sorted distinct ordered nested joined full twice nohash grouped summed sorted distinct ordered nested joined full twice
+step grouped: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, count(*) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m|c
+-+-+-
+2|1|1
+3|1|1
+3|2|1
+4|1|1
+4|2|1
+4|3|1
+5|1|1
+5|2|1
+5|3|1
+5|4|1
+6|1|1
+6|2|1
+6|3|1
+6|4|1
+(14 rows)
+
+step summed: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, sum(h.c) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m|  c
+-+-+---
+2|1|342
+3|1|342
+3|2|354
+4|1|342
+4|2|354
+4|3|366
+5|1|342
+5|2|354
+5|3|366
+5|4|378
+6|1|342
+6|2|354
+6|3|366
+6|4|378
+(14 rows)
+
+step sorted: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, sum(h.c) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 OFFSET 0) h WHERE h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m|  c
+-+-+---
+1|0|390
+2|0|390
+2|1|342
+3|0|390
+3|1|342
+3|2|354
+4|0|390
+4|1|342
+4|2|354
+4|3|366
+5|0|390
+5|1|342
+5|2|354
+5|3|366
+5|4|378
+6|0|390
+6|1|342
+6|2|354
+6|3|366
+6|4|378
+(20 rows)
+
+step distinct: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT DISTINCT h.m % 2 p, h.c % 3 q FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k) x ORDER BY 1, 2, 3;
+k|p|q
+-+-+-
+2|1|0
+3|0|0
+3|1|0
+4|0|0
+4|1|0
+5|0|0
+5|1|0
+6|0|0
+6|1|0
+(9 rows)
+
+step ordered: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, h.c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k ORDER BY 2 DESC OFFSET 0) x ORDER BY 1, 2, 3;
+k|m|  c
+-+-+---
+2|1|342
+3|1|342
+3|2|354
+4|1|342
+4|2|354
+4|3|366
+5|1|342
+5|2|354
+5|3|366
+5|4|378
+6|1|342
+6|2|354
+6|3|366
+6|4|378
+(14 rows)
+
+step nested: SELECT o.k, (SELECT sum(q.n) FROM (SELECT h.m, count(*) n FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k GROUP BY 1) q) FROM tdr_o o ORDER BY 1;
+k|sum
+-+---
+1|   
+2|  1
+3|  2
+4|  3
+5|  4
+6|  4
+(6 rows)
+
+step joined: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT i.v, count(h.m) n FROM tdr_i i LEFT JOIN (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h ON h.m = i.v AND h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|v|n
+-+-+-
+1|0|0
+1|1|0
+1|2|0
+1|3|0
+1|4|0
+2|0|0
+2|1|1
+2|2|0
+2|3|0
+2|4|0
+3|0|0
+3|1|1
+3|2|1
+3|3|0
+3|4|0
+4|0|0
+4|1|1
+4|2|1
+4|3|1
+4|4|0
+5|0|0
+5|1|1
+5|2|1
+5|3|1
+5|4|1
+6|0|0
+6|1|1
+6|2|1
+6|3|1
+6|4|1
+(30 rows)
+
+step full: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT i.v, sum(j.c) c FROM tdr_i i FULL JOIN (SELECT h.m, h.c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h JOIN tdr_b f ON f.v = h.m WHERE f.v = o.k - 1) j ON j.m = i.v GROUP BY 1) x ORDER BY 1, 2, 3;
+k|v|  c
+-+-+---
+1|0|   
+1|1|   
+1|2|   
+1|3|   
+1|4|   
+2|0|   
+2|1|342
+2|2|   
+2|3|   
+2|4|   
+3|0|   
+3|1|   
+3|2|354
+3|3|   
+3|4|   
+4|0|   
+4|1|   
+4|2|   
+4|3|366
+4|4|   
+5|0|   
+5|1|   
+5|2|   
+5|3|   
+5|4|378
+6|0|   
+6|1|   
+6|2|   
+6|3|   
+6|4|   
+(30 rows)
+
+step twice: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, count(*) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h JOIN tdr_b b ON b.v % 5 = h.m WHERE b.v < o.k * 9 GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m| c
+-+-+--
+1|1| 2
+1|2| 2
+1|3| 2
+1|4| 1
+2|1| 4
+2|2| 4
+2|3| 3
+2|4| 3
+3|1| 6
+3|2| 5
+3|3| 5
+3|4| 5
+4|1| 7
+4|2| 7
+4|3| 7
+4|4| 7
+5|1| 9
+5|2| 9
+5|3| 9
+5|4| 9
+6|1|11
+6|2|11
+6|3|11
+6|4|10
+(24 rows)
+
+step nosort: SET enable_sort = off;
+step grouped: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, count(*) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m|c
+-+-+-
+2|1|1
+3|1|1
+3|2|1
+4|1|1
+4|2|1
+4|3|1
+5|1|1
+5|2|1
+5|3|1
+5|4|1
+6|1|1
+6|2|1
+6|3|1
+6|4|1
+(14 rows)
+
+step summed: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, sum(h.c) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m|  c
+-+-+---
+2|1|342
+3|1|342
+3|2|354
+4|1|342
+4|2|354
+4|3|366
+5|1|342
+5|2|354
+5|3|366
+5|4|378
+6|1|342
+6|2|354
+6|3|366
+6|4|378
+(14 rows)
+
+step sorted: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, sum(h.c) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 OFFSET 0) h WHERE h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m|  c
+-+-+---
+1|0|390
+2|0|390
+2|1|342
+3|0|390
+3|1|342
+3|2|354
+4|0|390
+4|1|342
+4|2|354
+4|3|366
+5|0|390
+5|1|342
+5|2|354
+5|3|366
+5|4|378
+6|0|390
+6|1|342
+6|2|354
+6|3|366
+6|4|378
+(20 rows)
+
+step distinct: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT DISTINCT h.m % 2 p, h.c % 3 q FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k) x ORDER BY 1, 2, 3;
+k|p|q
+-+-+-
+2|1|0
+3|0|0
+3|1|0
+4|0|0
+4|1|0
+5|0|0
+5|1|0
+6|0|0
+6|1|0
+(9 rows)
+
+step ordered: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, h.c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k ORDER BY 2 DESC OFFSET 0) x ORDER BY 1, 2, 3;
+k|m|  c
+-+-+---
+2|1|342
+3|1|342
+3|2|354
+4|1|342
+4|2|354
+4|3|366
+5|1|342
+5|2|354
+5|3|366
+5|4|378
+6|1|342
+6|2|354
+6|3|366
+6|4|378
+(14 rows)
+
+step nested: SELECT o.k, (SELECT sum(q.n) FROM (SELECT h.m, count(*) n FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k GROUP BY 1) q) FROM tdr_o o ORDER BY 1;
+k|sum
+-+---
+1|   
+2|  1
+3|  2
+4|  3
+5|  4
+6|  4
+(6 rows)
+
+step joined: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT i.v, count(h.m) n FROM tdr_i i LEFT JOIN (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h ON h.m = i.v AND h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|v|n
+-+-+-
+1|0|0
+1|1|0
+1|2|0
+1|3|0
+1|4|0
+2|0|0
+2|1|1
+2|2|0
+2|3|0
+2|4|0
+3|0|0
+3|1|1
+3|2|1
+3|3|0
+3|4|0
+4|0|0
+4|1|1
+4|2|1
+4|3|1
+4|4|0
+5|0|0
+5|1|1
+5|2|1
+5|3|1
+5|4|1
+6|0|0
+6|1|1
+6|2|1
+6|3|1
+6|4|1
+(30 rows)
+
+step full: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT i.v, sum(j.c) c FROM tdr_i i FULL JOIN (SELECT h.m, h.c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h JOIN tdr_b f ON f.v = h.m WHERE f.v = o.k - 1) j ON j.m = i.v GROUP BY 1) x ORDER BY 1, 2, 3;
+k|v|  c
+-+-+---
+1|0|   
+1|1|   
+1|2|   
+1|3|   
+1|4|   
+2|0|   
+2|1|342
+2|2|   
+2|3|   
+2|4|   
+3|0|   
+3|1|   
+3|2|354
+3|3|   
+3|4|   
+4|0|   
+4|1|   
+4|2|   
+4|3|366
+4|4|   
+5|0|   
+5|1|   
+5|2|   
+5|3|   
+5|4|378
+6|0|   
+6|1|   
+6|2|   
+6|3|   
+6|4|   
+(30 rows)
+
+step twice: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, count(*) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h JOIN tdr_b b ON b.v % 5 = h.m WHERE b.v < o.k * 9 GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m| c
+-+-+--
+1|1| 2
+1|2| 2
+1|3| 2
+1|4| 1
+2|1| 4
+2|2| 4
+2|3| 3
+2|4| 3
+3|1| 6
+3|2| 5
+3|3| 5
+3|4| 5
+4|1| 7
+4|2| 7
+4|3| 7
+4|4| 7
+5|1| 9
+5|2| 9
+5|3| 9
+5|4| 9
+6|1|11
+6|2|11
+6|3|11
+6|4|10
+(24 rows)
+
+step nohash: RESET enable_sort; SET enable_hashagg = off;
+step grouped: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, count(*) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m|c
+-+-+-
+2|1|1
+3|1|1
+3|2|1
+4|1|1
+4|2|1
+4|3|1
+5|1|1
+5|2|1
+5|3|1
+5|4|1
+6|1|1
+6|2|1
+6|3|1
+6|4|1
+(14 rows)
+
+step summed: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, sum(h.c) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m|  c
+-+-+---
+2|1|342
+3|1|342
+3|2|354
+4|1|342
+4|2|354
+4|3|366
+5|1|342
+5|2|354
+5|3|366
+5|4|378
+6|1|342
+6|2|354
+6|3|366
+6|4|378
+(14 rows)
+
+step sorted: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, sum(h.c) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 OFFSET 0) h WHERE h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m|  c
+-+-+---
+1|0|390
+2|0|390
+2|1|342
+3|0|390
+3|1|342
+3|2|354
+4|0|390
+4|1|342
+4|2|354
+4|3|366
+5|0|390
+5|1|342
+5|2|354
+5|3|366
+5|4|378
+6|0|390
+6|1|342
+6|2|354
+6|3|366
+6|4|378
+(20 rows)
+
+step distinct: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT DISTINCT h.m % 2 p, h.c % 3 q FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k) x ORDER BY 1, 2, 3;
+k|p|q
+-+-+-
+2|1|0
+3|0|0
+3|1|0
+4|0|0
+4|1|0
+5|0|0
+5|1|0
+6|0|0
+6|1|0
+(9 rows)
+
+step ordered: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, h.c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k ORDER BY 2 DESC OFFSET 0) x ORDER BY 1, 2, 3;
+k|m|  c
+-+-+---
+2|1|342
+3|1|342
+3|2|354
+4|1|342
+4|2|354
+4|3|366
+5|1|342
+5|2|354
+5|3|366
+5|4|378
+6|1|342
+6|2|354
+6|3|366
+6|4|378
+(14 rows)
+
+step nested: SELECT o.k, (SELECT sum(q.n) FROM (SELECT h.m, count(*) n FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h WHERE h.m < o.k GROUP BY 1) q) FROM tdr_o o ORDER BY 1;
+k|sum
+-+---
+1|   
+2|  1
+3|  2
+4|  3
+5|  4
+6|  4
+(6 rows)
+
+step joined: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT i.v, count(h.m) n FROM tdr_i i LEFT JOIN (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h ON h.m = i.v AND h.m < o.k GROUP BY 1) x ORDER BY 1, 2, 3;
+k|v|n
+-+-+-
+1|0|0
+1|1|0
+1|2|0
+1|3|0
+1|4|0
+2|0|0
+2|1|1
+2|2|0
+2|3|0
+2|4|0
+3|0|0
+3|1|1
+3|2|1
+3|3|0
+3|4|0
+4|0|0
+4|1|1
+4|2|1
+4|3|1
+4|4|0
+5|0|0
+5|1|1
+5|2|1
+5|3|1
+5|4|1
+6|0|0
+6|1|1
+6|2|1
+6|3|1
+6|4|1
+(30 rows)
+
+step full: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT i.v, sum(j.c) c FROM tdr_i i FULL JOIN (SELECT h.m, h.c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h JOIN tdr_b f ON f.v = h.m WHERE f.v = o.k - 1) j ON j.m = i.v GROUP BY 1) x ORDER BY 1, 2, 3;
+k|v|  c
+-+-+---
+1|0|   
+1|1|   
+1|2|   
+1|3|   
+1|4|   
+2|0|   
+2|1|342
+2|2|   
+2|3|   
+2|4|   
+3|0|   
+3|1|   
+3|2|354
+3|3|   
+3|4|   
+4|0|   
+4|1|   
+4|2|   
+4|3|366
+4|4|   
+5|0|   
+5|1|   
+5|2|   
+5|3|   
+5|4|378
+6|0|   
+6|1|   
+6|2|   
+6|3|   
+6|4|   
+(30 rows)
+
+step twice: SELECT o.k, x.* FROM tdr_o o CROSS JOIN LATERAL (SELECT h.m, count(*) c FROM (SELECT v % 5 m, sum(v) c FROM tdr_b GROUP BY 1 ORDER BY 2 LIMIT 4) h JOIN tdr_b b ON b.v % 5 = h.m WHERE b.v < o.k * 9 GROUP BY 1) x ORDER BY 1, 2, 3;
+k|m| c
+-+-+--
+1|1| 2
+1|2| 2
+1|3| 2
+1|4| 1
+2|1| 4
+2|2| 4
+2|3| 3
+2|4| 3
+3|1| 6
+3|2| 5
+3|3| 5
+3|4| 5
+4|1| 7
+4|2| 7
+4|3| 7
+4|4| 7
+5|1| 9
+5|2| 9
+5|3| 9
+5|4| 9
+6|1|11
+6|2|11
+6|3|11
+6|4|10
+(24 rows)
+
