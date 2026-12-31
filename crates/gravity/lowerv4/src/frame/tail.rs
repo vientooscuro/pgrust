@@ -34,6 +34,11 @@ impl<'g> Px<'g, '_> {
         }
     }
 
+    /// The slots pipeline `k`'s source declared (`set_consumes`), `None` where it reads the graph pipeline's.
+    pub(crate) fn declared(&self, k: usize) -> Option<&[u8]> {
+        self.tails.iter().find(|t| t.ident == self.ident(k)).map(|t| &t.consumes[..])
+    }
+
     /// Opens a tail of graph pipeline `shape`'s ops for the pipeline being made (its end's maker): the steps are made next
     /// under `making(shape, ident)` and handed in by `set_tail`; `resolve` appends them before the end.
     pub fn open_tail(&mut self, shape: usize, consumes: Vec<u8>) {
@@ -88,7 +93,9 @@ impl<'g> Px<'g, '_> {
         let (ps, mcx) = (self.gx.pipelines(), self.mcx());
         match self.tails.iter().find(|t| t.ident == self.ident(k)) {
             Some(t) => {
-                let from = |s: u8| if t.of < ps.len() && ps[t.of].desc.consumes.contains(&s) { t.of } else { t.shape };
+                // a slot neither graph pipeline lists is the source's own (a top's drain reads its group's)
+                let lists = |q: usize, s: u8| q < ps.len() && ps[q].desc.consumes.contains(&s);
+                let from = |s: u8| if lists(t.of, s) || !lists(t.shape, s) { t.of } else { t.shape };
                 t.consumes.iter().copied().filter(|&s| Some(s) == keep || !self.lazy_set(from(s), s)).collect_in(mcx)
             }
             None => {

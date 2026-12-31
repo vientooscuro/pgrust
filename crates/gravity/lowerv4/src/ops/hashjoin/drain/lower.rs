@@ -807,6 +807,8 @@ const INNER_HANDS: &str = "a RIGHT or FULL hash join's drain as a nest's embedde
 const LOUD_ARM: &str = "a drain over a streamed probe union whose arm can raise, call a user or VOLATILE function or read another pipeline before its probe (D393's drain arms)";
 const USER_KEY: &str = "a drain over a streamed probe union whose hash clause, run-time pruning or index scan may call a user support function (D393's drain arms)";
 pub(crate) const LIMIT_ARMS: &str = "a LIMIT over a drain whose probe is a streamed union's arms (D393's drain arms)";
+/// A slot the probe's source alone reads (a top's group) under the number of another life the tail reads.
+const TWO_LIVES: &str = "a fused drain whose tail reads another life of a slot its probe's source reads";
 /// D1922 (the fused RIGHT SEMI drain under a stop).
 pub(crate) const SEMI_STOP: &str = "a RIGHT SEMI drain under a LIMIT whose probe may raise or call what acts (PG returns each build row at its first match and may never run the rest of the probe; D1922)";
 
@@ -1013,13 +1015,24 @@ fn end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
     // the probe's descriptor consumes its own slots, then those the tail's probes read (their builds precede the probe); a
     // probe that is itself a spooled drain's reader (a drain under a drain) reads its spool last (spool.rs's `DrainReader`
     // made its ops' slot indexes so), so its own slots keep that order
-    let mut consumes: mcx::PgVec<'g, u8> = mcx::to_vec_in(&gx.pipelines()[k].desc.consumes[..], px.mcx());
+    // a source that declared its slots keeps its list and order, which its indexes and the probe's follow (a top's drain
+    // reads the group's slot first, which the graph pipeline does not list)
+    let declared = px.declared(k).map(|c| mcx::to_vec_in(c, px.mcx()));
+    let mut consumes: mcx::PgVec<'g, u8> = declared.unwrap_or_else(|| mcx::to_vec_in(&gx.pipelines()[k].desc.consumes[..], px.mcx()));
     if let Some(Op::Join(JoinDesc::Drain { matches, .. })) = spooled_probe(gx, k).map(|(_, jk)| &gx.pipelines()[k].ops[jk]) {
         consumes.retain(|&s| s != *matches);
         consumes.push_in(*matches);
     }
     let own = consumes.len();
-    consumes.extend_in(pd.desc.consumes.iter().copied().filter(|&s| s != m.slot && !gx.pipelines()[k].desc.consumes.contains(&s)));
+    let own_only = |s: u8| consumes.contains(&s) && !gx.pipelines()[k].desc.consumes.contains(&s);
+    if pd.desc.consumes.iter().any(|&s| s != m.slot && own_only(s) && gx.life_of(d, s) != gx.life_of(k, s)) {
+        crate::refuse!(node, Reason::Shape { why: ShapeWhy(TWO_LIVES) });
+    }
+    for &s in pd.desc.consumes.iter().filter(|&&s| s != m.slot) {
+        if !consumes.contains(&s) {
+            consumes.push_in(s);
+        }
+    }
     let lives: mcx::PgVec<'_, Option<LifeId>> = consumes.iter().enumerate().map(|(i, &s)| gx.life_of(if i < own { k } else { d }, s)).collect_in(px.mcx());
     px.open_tail(d, consumes.to_vec());
     let ident = px.ident(k);
