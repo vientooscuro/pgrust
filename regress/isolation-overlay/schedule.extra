@@ -611,3 +611,4 @@ test: kept-fill-left-out
 
 test: fused-end-top-group
 test: top-drained-again
+test: cte-initplan-gate

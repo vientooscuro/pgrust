@@ -854,7 +854,7 @@ impl<'g> Inner<'g> {
         }
         // a gate probes a set this run fills (`gates_probe`): the run comes first
         if self.early {
-            self.rerun.iter().for_each(|r| r.run(b, env));
+            self.rerun.iter().for_each(|r| if self.rearm { r.run_armed(b, env) } else { r.run(b, env) });
         }
         let mut hi = usize::MAX;
         for &(n, q, gi) in self.gates.iter() {
@@ -883,7 +883,7 @@ impl<'g> Inner<'g> {
             }
         }
         crate::frame::instr::count_loops(b, env.ctx, &|n| self.below.contains(&n), env.mcx);
-        self.rerun.iter().filter(|_| !self.early).for_each(|r| r.run(b, env));
+        self.rerun.iter().filter(|_| !self.early).for_each(|r| if self.rearm { r.run_armed(b, env) } else { r.run(b, env) });
         let r = self.source.open(b, env);
         b.br(l_open, &[r]);
         b.switch_to(l_shut);

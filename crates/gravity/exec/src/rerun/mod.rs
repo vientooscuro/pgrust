@@ -152,6 +152,8 @@ struct RerunRt {
     /// D2611: the owner's gated re-open re-armed the InitPlans ahead of its one-time gates (`OP_RERUN_REARM`): the run that
     /// follows a passing gate re-arms nothing (PG re-decides an InitPlan once per rescan) and clears it.
     armed: Cell<bool>,
+    /// The last re-arm left the set's CTE stores as they are (`raw::held`).
+    holding: Cell<bool>,
     /// The runs so far this execution (EXPLAIN-free; the tests read it).
     runs: Cell<u64>,
     /// L0-h: the exec prunings over the set's arms, decided at each run, and the program's words site (the frame words).
@@ -372,7 +374,7 @@ fn lay_owned<A: gravity_program::Allocator + Clone>(p: &Proto, protos: &[Proto],
     let mut passed: ChargedVec<u16> = ChargedVec::new(o, k); // alloc: Exec charged o
     passed.with_vec(|v| v.extend(ctes().map(|q| q.pipeline))); // alloc: Exec charged o
     passed.sort_unstable();
-    let rt = Box::new(RerunRt { set: rerun_set_of(p.arg) as u16, members, run, again, stores, unfed, passed, held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), left: RefCell::new(Vec::new()), stale: Cell::new(false), refills: words_of(&re.refills), inits, sets: words_of(&re.subhash), ctes: words_of(&re.ctes), spools: words_of(&re.spools), windows: words_of(&re.windows), owner, frame: Cell::new(None), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes, words_site }); // alloc: Exec
+    let rt = Box::new(RerunRt { set: rerun_set_of(p.arg) as u16, members, run, again, stores, unfed, passed, held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), left: RefCell::new(Vec::new()), stale: Cell::new(false), refills: words_of(&re.refills), inits, sets: words_of(&re.subhash), ctes: words_of(&re.ctes), spools: words_of(&re.spools), windows: words_of(&re.windows), owner, frame: Cell::new(None), running: Cell::new(false), armed: Cell::new(false), holding: Cell::new(false), runs: Cell::new(0), prunes, words_site }); // alloc: Exec
     let cell = raw::object(&rt);
     words[base] = cell.as_ptr() as u64;
     nulls[base] = 0;
@@ -445,6 +447,28 @@ fn exec_params(pstmt: &'static PlannedStmt<'static>, index: u16, cx: &Prepare<'_
     out
 }
 
+/// What the set's next reads start again, nothing run: its InitPlans, and with them what they, a gate or a prune may read
+/// before the members run (a CTE's store an InitPlan aggregates still held the last outer row's rows there). Once per
+/// re-open: the owner stored the set's words just before it (lowerv4 sets.rs `Rerun::reset`), a recheck's put back here.
+fn rearm_all(rt: &RerunRt, ctx: *mut Ctx) -> PgResult<()> {
+    if !rt.inits.is_empty() {
+        raw::rearm_inits(ctx, rt.words_site, &rt.inits)?;
+    }
+    // a LAZY hashed set the set builds is re-armed, never run here (subplan/raw.rs)
+    crate::ops::subplan::raw::rearm_sets(ctx, &rt.sets)?;
+    // a CTE's store read as the statement left it: neither its plan nor its copies start again
+    rt.holding.set(!rt.stores.is_empty() && raw::held(rt, ctx)?);
+    // setop_rec-0043: a CTE the set re-arms, likewise: its next pull runs its plan again (ops/ctescan/raw.rs), into its
+    // spools emptied (their counts the owner run's) with their copies restarted (ops/material/raw.rs)
+    if !rt.holding.get() {
+        crate::ops::ctescan::raw::rearm_ctes(ctx, &rt.ctes)?;
+        crate::ops::material::raw::restart_spools(ctx, &rt.spools)?;
+    }
+    // D4237: a window whose pulled fill is a member, likewise: its spool emptied, its next pull runs the fill again
+    crate::ops::window::raw::rearm_windows(ctx, &rt.windows)?;
+    raw::stale_sets(ctx, &rt.refills)
+}
+
 /// L0-h: every prune of the set decided over the params as the owner wrote them in `ctx`'s frame words (lowerv4
 /// params.rs `word`: pair `2 * id`, value then flags; `SET` 1, `NULL` 2). D1262 (PG's ExecReScanSetParamPlan): first, each
 /// InitPlan the set holds re-armed: its cell goes stale (exec initplan `rearm`) and its params' frame pairs are cleared, so
@@ -460,8 +484,8 @@ fn decide(rt: &RerunRt, ctx: *mut Ctx, ahead: bool) -> PgResult<()> {
         return Err(bad("m8_rerun_rearm: a rerun set re-armed inside its own run (D2611)"));
     }
     let rearm = ahead || !rt.armed.replace(false);
-    if rearm && !rt.inits.is_empty() {
-        raw::rearm_inits(ctx, rt.words_site, &rt.inits)?;
+    if rearm {
+        rearm_all(rt, ctx)?;
     }
     if ahead {
         rt.armed.set(true);
@@ -501,19 +525,7 @@ fn run(rt: &RerunRt, ctx: *mut Ctx) -> PgResult<()> {
     };
     // `ctx` is the caller's (m8_rerun's first argument), bound while its call runs
     decide(rt, ctx, false)?;
-    // a LAZY hashed set the set builds is re-armed, never run here (subplan/raw.rs)
-    crate::ops::subplan::raw::rearm_sets(ctx, &rt.sets)?;
-    // a CTE's store read as the statement left it: neither its plan nor its copies start again
-    let held = !rt.stores.is_empty() && raw::held(rt, ctx)?;
-    // setop_rec-0043: a CTE the set re-arms, likewise: its next pull runs its plan again (ops/ctescan/raw.rs), into its
-    // spools emptied (their counts the owner run's) with their copies restarted (ops/material/raw.rs)
-    if !held {
-        crate::ops::ctescan::raw::rearm_ctes(ctx, &rt.ctes)?;
-        crate::ops::material::raw::restart_spools(ctx, &rt.spools)?;
-    }
-    // D4237: a window whose pulled fill is a member, likewise: its spool emptied, its next pull runs the fill again
-    crate::ops::window::raw::rearm_windows(ctx, &rt.windows)?;
-    raw::stale_sets(ctx, &rt.refills)?;
+    let held = rt.holding.get();
     // D1018 item 9 (b): a kept member runs until a run fills it (PG keeps what its first rescan filled), never again
     // unless a param its fill reads changed since (D4120: `stale`)
     let refill = rt.stale.get();
@@ -572,11 +584,6 @@ fn pull(rt: &RerunRt, ctx: *mut Ctx, budget: u64, first: bool) -> PgResult<i64> 
     }
     if first {
         decide(rt, ctx, false)?;
-        crate::ops::subplan::raw::rearm_sets(ctx, &rt.sets)?;
-        crate::ops::ctescan::raw::rearm_ctes(ctx, &rt.ctes)?;
-        crate::ops::material::raw::restart_spools(ctx, &rt.spools)?;
-        crate::ops::window::raw::rearm_windows(ctx, &rt.windows)?;
-        raw::stale_sets(ctx, &rt.refills)?;
         raw::rearm_pulled(f, &rt.run).map_err(glue::pg_error)?;
         rt.runs.set(rt.runs.get() + 1);
     }
@@ -751,7 +758,7 @@ mod tests {
         // a pipeline the lifetimes give the set's run but the set does not hold is a declaration the lowering never makes
         let outside = Lifetimes::new(vec![member(0, Runner::Set(0), RunLife::EveryRun), member(1, Runner::Init(6), RunLife::EveryRun)]).unwrap().with_rearms(vec![SetRearms::default()]); // alloc: Cold
         assert!(lay(&ps[0], &ps, &outside, 6, &mut words, &mut nulls, &mut n, Vec::new(), usize::MAX).is_err()); // alloc: Cold
-        let rt = Box::new(RerunRt { set: 0, members: cv(&[1u16, 2, 3]), run: cv(&[3u16]), again: cv(&[3u16]), stores: ChargedVec::none(), unfed: [cv(&[]), cv(&[])], passed: cv(&[]), held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), left: RefCell::new(Vec::new()), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(frame(&mut r))), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }); // alloc: Cold
+        let rt = Box::new(RerunRt { set: 0, members: cv(&[1u16, 2, 3]), run: cv(&[3u16]), again: cv(&[3u16]), stores: ChargedVec::none(), unfed: [cv(&[]), cv(&[])], passed: cv(&[]), held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), left: RefCell::new(Vec::new()), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(frame(&mut r))), running: Cell::new(false), armed: Cell::new(false), holding: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }); // alloc: Cold
         run(&rt, ctx).expect("a set with nothing to re-arm");
         assert_eq!(r.runs, [vec![3u16]], "the set runs only its own members"); // alloc: Cold
     }
@@ -853,7 +860,7 @@ mod tests {
         assert!(r.runs.is_empty(), "the re-arm ahead runs no member");
         // a set with nothing to re-arm: the re-arm ahead marks the coming run, which clears the mark (a failed gate leaves it
         // for the next re-open's re-arm, which marks it again)
-        let rt = Box::new(RerunRt { set: 0, members: cv(&[3u16]), run: cv(&[3u16]), again: cv(&[3u16]), stores: ChargedVec::none(), unfed: [cv(&[]), cv(&[])], passed: cv(&[]), held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), left: RefCell::new(Vec::new()), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(frame(&mut r))), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }); // alloc: Cold
+        let rt = Box::new(RerunRt { set: 0, members: cv(&[3u16]), run: cv(&[3u16]), again: cv(&[3u16]), stores: ChargedVec::none(), unfed: [cv(&[]), cv(&[])], passed: cv(&[]), held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), left: RefCell::new(Vec::new()), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(frame(&mut r))), running: Cell::new(false), armed: Cell::new(false), holding: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }); // alloc: Cold
         decide(&rt, ctx, true).expect("nothing to re-arm");
         decide(&rt, ctx, true).expect("a failed gate's re-open, then the next");
         assert!(rt.armed.get() && r.runs.is_empty());
@@ -997,7 +1004,7 @@ mod tests {
     }
 
     fn rt_over(run: &[u16], again: &[u16], f: Frame) -> Box<RerunRt> {
-        Box::new(RerunRt { set: 0, members: cv(run), run: cv(run), again: cv(again), stores: ChargedVec::none(), unfed: [cv(&[]), cv(&[])], passed: cv(&[]), held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), left: RefCell::new(Vec::new()), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(f)), running: Cell::new(false), armed: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }) // alloc: Cold
+        Box::new(RerunRt { set: 0, members: cv(run), run: cv(run), again: cv(again), stores: ChargedVec::none(), unfed: [cv(&[]), cv(&[])], passed: cv(&[]), held: RefCell::new(None), evaluated: Cell::new(false), unread: Cell::new(false), filled: Cell::new(false), left: RefCell::new(Vec::new()), stale: Cell::new(false), refills: ChargedVec::none(), inits: ChargedVec::none(), sets: ChargedVec::none(), ctes: ChargedVec::none(), spools: ChargedVec::none(), windows: ChargedVec::none(), owner: 5, frame: Cell::new(Some(f)), running: Cell::new(false), armed: Cell::new(false), holding: Cell::new(false), runs: Cell::new(0), prunes: ChargedVec::none(), words_site: usize::MAX }) // alloc: Cold
     }
 
     #[test]

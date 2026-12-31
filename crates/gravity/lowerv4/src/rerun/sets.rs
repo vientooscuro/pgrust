@@ -869,6 +869,12 @@ impl Rerun {
     #[allow(dead_code)] // nest/inner.rs's open (M8-NEST's D1018 hook row) and nest.subplan (M8-SUB B2) call it
     pub(crate) fn run(&self, b: &mut FunctionBuilder<'_>, env: &Env) {
         self.reset(b, env);
+        self.run_armed(b, env);
+    }
+
+    /// `run` after this re-open's `rearm`, which stored the owner-run words: what a gate read since (a CTE pulled for its
+    /// InitPlan, a store a recheck put back) is what the members read.
+    pub(crate) fn run_armed(&self, b: &mut FunctionBuilder<'_>, env: &Env) {
         if self.runs {
             self.call(b, env, "m8_rerun", m8::m8_rerun as *const () as usize);
         }
@@ -885,9 +891,12 @@ impl Rerun {
 
     /// D2611: the set's InitPlans re-armed now, `m8_rerun_rearm(ctx, h)` (kernels subplan/raw.rs `RerunRearm`): a gated
     /// inner's re-open, before its one-time gates read an InitPlan's param (PG re-arms at the rescan, before the Result's
-    /// first call), so a failed gate, which skips `run`, still leaves the next re-open reading its own values; the `run`
-    /// after a passing gate re-arms nothing. A status below zero leaves by the raise exit with the host's stashed error.
+    /// first call), so a failed gate, which skips the run, still leaves the next re-open reading its own values; the
+    /// `run_armed` after a passing gate re-arms nothing. The owner-run words first: a CTE the InitPlan reads is pulled into
+    /// its store from the start, its old copies freed. A status below zero leaves by the raise exit with the host's stashed
+    /// error.
     pub(crate) fn rearm(&self, b: &mut FunctionBuilder<'_>, env: &Env) {
+        self.reset(b, env);
         if self.runs {
             self.call(b, env, "m8_rerun_rearm", gravity_kernels::contract::entry1::<RerunRearm> as *const () as usize);
         }
