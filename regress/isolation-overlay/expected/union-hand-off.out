@@ -1,0 +1,240 @@
+Parsed test spec with 1 sessions
+
+starting permutation: m256 distinctrows groupedrows fewerrows halfrows m512 distinctrows groupedrows fewerrows halfrows whole m4096 distinctrows groupedrows fewerrows halfrows
+step m256: SET work_mem = '256kB';
+step distinctrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 6 = 5 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 31991|13878|38
+ 47981|22279|40
+ 55979| 5220|38
+ 67973|  891|38
+ 83963| 9292|40
+107951|  634|40
+137939|28574|37
+161927|19916|37
+197909| 6929|37
+203903|26024|40
+215897|21695|40
+239885|13037|40
+275867|   50|40
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(16 rows)
+
+step groupedrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 6 = 5 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 31991|13878|38
+ 47981|22279|40
+ 55979| 5220|38
+ 67973|  891|38
+ 83963| 9292|40
+107951|  634|40
+137939|28574|37
+161927|19916|37
+197909| 6929|37
+203903|26024|40
+215897|21695|40
+239885|13037|40
+275867|   50|40
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(16 rows)
+
+step fewerrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 6 <> 1 AND id % 5 = 2 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 31992|21797|37
+ 49982|22390|38
+ 91962|  152|37
+109952|  745|38
+115947|27759|40
+125942| 9146|40
+137937|12736|39
+145932| 1931|40
+161927|19916|37
+215897|21695|40
+267872|10855|39
+275867|   50|40
+291862|18035|37
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(16 rows)
+
+step halfrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 12 = 5 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 47981|22279|40
+ 67973|  891|38
+197909| 6929|37
+215897|21695|40
+239885|13037|40
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(8 rows)
+
+step m512: SET work_mem = '512kB';
+step distinctrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 6 = 5 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 31991|13878|38
+ 47981|22279|40
+ 55979| 5220|38
+ 67973|  891|38
+ 83963| 9292|40
+107951|  634|40
+137939|28574|37
+161927|19916|37
+197909| 6929|37
+203903|26024|40
+215897|21695|40
+239885|13037|40
+275867|   50|40
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(16 rows)
+
+step groupedrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 6 = 5 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 31991|13878|38
+ 47981|22279|40
+ 55979| 5220|38
+ 67973|  891|38
+ 83963| 9292|40
+107951|  634|40
+137939|28574|37
+161927|19916|37
+197909| 6929|37
+203903|26024|40
+215897|21695|40
+239885|13037|40
+275867|   50|40
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(16 rows)
+
+step fewerrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 6 <> 1 AND id % 5 = 2 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 31992|21797|37
+ 49982|22390|38
+ 91962|  152|37
+109952|  745|38
+115947|27759|40
+125942| 9146|40
+137937|12736|39
+145932| 1931|40
+161927|19916|37
+215897|21695|40
+267872|10855|39
+275867|   50|40
+291862|18035|37
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(16 rows)
+
+step halfrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 12 = 5 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 47981|22279|40
+ 67973|  891|38
+197909| 6929|37
+215897|21695|40
+239885|13037|40
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(8 rows)
+
+step whole: SELECT count(*), sum(id), sum(b), count(DISTINCT id) FROM (SELECT q.id, q.k, (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 6 = 5 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q OFFSET 0) r;
+count|       sum|    sum|count
+-----+----------+-------+-----
+34537|7047268796|1339258|34537
+(1 row)
+
+step m4096: SET work_mem = '4MB';
+step distinctrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 6 = 5 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 31991|13878|38
+ 47981|22279|40
+ 55979| 5220|38
+ 67973|  891|38
+ 83963| 9292|40
+107951|  634|40
+137939|28574|37
+161927|19916|37
+197909| 6929|37
+203903|26024|40
+215897|21695|40
+239885|13037|40
+275867|   50|40
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(16 rows)
+
+step groupedrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 6 = 5 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 31991|13878|38
+ 47981|22279|40
+ 55979| 5220|38
+ 67973|  891|38
+ 83963| 9292|40
+107951|  634|40
+137939|28574|37
+161927|19916|37
+197909| 6929|37
+203903|26024|40
+215897|21695|40
+239885|13037|40
+275867|   50|40
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(16 rows)
+
+step fewerrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 6 <> 1 AND id % 5 = 2 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT DISTINCT ON (b % 3) b % 3 m, b FROM uha_s s WHERE s.a = q.k % 9 ORDER BY 1, b DESC) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 31992|21797|37
+ 49982|22390|38
+ 91962|  152|37
+109952|  745|38
+115947|27759|40
+125942| 9146|40
+137937|12736|39
+145932| 1931|40
+161927|19916|37
+215897|21695|40
+267872|10855|39
+275867|   50|40
+291862|18035|37
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(16 rows)
+
+step halfrows: SELECT q.id, q.k, (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) b FROM (SELECT id, k, g, t FROM uha_a WHERE g BETWEEN 14 AND 47 AND id % 12 = 5 UNION SELECT id + 400000, k, g, t FROM uha_b WHERE id % 9 = 1) q WHERE (SELECT x.b FROM (SELECT b % 3 m, max(b) b FROM uha_s s WHERE s.a = q.k % 9 GROUP BY 1) x ORDER BY x.b LIMIT 1) + q.id % 1999 = 45 ORDER BY 1;
+    id|    k| b
+------+-----+--
+ 47981|22279|40
+ 67973|  891|38
+197909| 6929|37
+215897|21695|40
+239885|13037|40
+409802|27403|38
+413798|21092|40
+425795|14379|37
+(8 rows)
+

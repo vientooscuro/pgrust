@@ -1433,7 +1433,11 @@ impl SpillTable {
     /// `region` is a live phase-1 table (`TABLE_T1`) of `bytes` record bytes; the leader thread.
     pub unsafe fn hand_own(&mut self, slot: u8, region: *mut u8, bytes: usize, memory: bool) -> Result<u64> {
         let bits = (*(region as *const T1)).pbits;
-        let index = if memory { HAND_MEMORY } else { HAND_DISK };
+        // an arm of the run that overflowed its share wrote its first records to disk under the leader's index: the rest goes on
+        // in that file, as its own flush would have written them
+        let begun = self.streams[slot as usize].files.get(HAND_MEMORY).is_some_and(|f| f.as_ref().is_some_and(|f| !f.in_memory()));
+        let index = if memory || begun { HAND_MEMORY } else { HAND_DISK };
+        let memory = memory && !begun;
         let file: &mut dyn SpillFile = if memory {
             let s = &mut self.streams[slot as usize];
             s.provision(index + 1);
