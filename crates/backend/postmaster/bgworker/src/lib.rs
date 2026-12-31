@@ -1103,6 +1103,7 @@ pub fn BackgroundWorkerMain(startup_data: &StartupData) -> ! {
             ipc::proc_exit(0, my_pid)
         }
         Err(e) => {
+            elog::crash_on_panic(&e);
             g::HoldInterrupts();
             BackgroundWorkerUnblockSignals();
             elog::emit_error_report_for(&e);

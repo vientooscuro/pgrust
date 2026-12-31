@@ -1172,21 +1172,28 @@ fn cancel_holdoff_forces_zero_workers() {
     end_parallel_ready_xact();
 }
 
-fn raising_worker_main(plain: u64) -> PgResult<()> {
-    if plain != 0 {
-        panic!("a broken invariant");
+fn raising_worker_main(how: u64) -> PgResult<()> {
+    match how {
+        1 => panic!("a broken invariant"),
+        2 => return Err(Box::new(PgError::new(types_error::PANIC, "could not go on"))),
+        3 | 4 => elog::config::set_crit_section_count(1),
+        _ => {}
+    }
+    if how == 4 {
+        return Err(Box::new(PgError::error("an error in a critical section")));
     }
     types_error::raise_elog!("failed to build any {}-way joins", 4)
 }
 
 // C's elog(ERROR) raised in a background worker by a function that returns no PgResult: the worker reports it and exits
-// with 1. A plain panic still leaves by the thread's top, which stops the server.
+// with 1. A plain panic, a PANIC and any error inside a critical section still leave by the thread's top, which stops the
+// server.
 #[test]
 fn an_elog_raised_in_a_background_worker_ends_that_worker_alone() {
     let _s = serial();
     let _w = Watchdog::arm(180, "an_elog_raised_in_a_background_worker_ends_that_worker_alone");
     setup();
-    for (plain, code) in [(0, 1), (1, 27)] {
+    for (how, code) in [(0, 1), (1, 27), (2, 27), (3, 27), (4, 27), (0, 1)] {
         g::SetIsUnderPostmaster(true);
         let registered = bgworker::RegisterDynamicBackgroundWorker(bgworker::BackgroundWorker {
             bgw_name: "raising".to_string(),
@@ -1195,14 +1202,14 @@ fn an_elog_raised_in_a_background_worker_ends_that_worker_alone() {
             bgw_start_time: bgworker::BgWorkerStartTime::ConsistentState,
             bgw_restart_time: bgworker::BGW_NEVER_RESTART,
             bgw_main: raising_worker_main,
-            bgw_main_arg: plain,
+            bgw_main_arg: how,
             bgw_extra: [0; bgworker::BGW_EXTRALEN],
             bgw_notify_pid: 0,
         });
         g::SetIsUnderPostmaster(false);
         assert!(registered.unwrap().is_some());
         let codes: Vec<i32> = launch_registered_workers().into_iter().map(|j| j.join().unwrap()).collect();
-        assert_eq!(codes, [code], "worker log: {}", wlog_dump());
+        assert_eq!(codes, [code], "{how}, worker log: {}", wlog_dump());
     }
     assert_no_leaked_worker_identity();
 }

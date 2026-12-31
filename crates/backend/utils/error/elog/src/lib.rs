@@ -52,7 +52,7 @@ pub use stack::{
     errhint_plural, errmsg, errmsg_internal, errmsg_plural, error_stack_clean, errposition,
     errsave_finish, errsave_start, errstart, errstart_cold, geterrcode, geterrposition,
     getinternalerrposition, in_error_recursion_trouble, internalerrposition, internalerrquery,
-    abort_on_plain_panic, panic_on_crit_section_escape, pg_re_throw, pop_emit_context_callback, push_context_frame,
+    abort_on_plain_panic, crash_on_panic, panic_on_crit_section_escape, pg_re_throw, pop_emit_context_callback, push_context_frame,
     push_context_frame_borrowed,
     apply_emit_context_callbacks_below, context_stack_mark,
     push_emit_context_callback, reset_statement_suppressed, set_errcontext_domain,

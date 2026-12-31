@@ -138,6 +138,7 @@ pub fn cron_background_worker_main(main_arg: u64) -> PgResult<()> {
 
     let r = types_error::catch_error(|| run_job(&spec, &result));
     if let Err(e) = &r {
+        elog::crash_on_panic(e);
         if e.level() > ERROR {
             if e.sqlstate() != ERRCODE_ADMIN_SHUTDOWN {
                 result.lock().unwrap_or_else(|e| e.into_inner()).error = Some(returned_message(e));

@@ -746,6 +746,18 @@ pub fn panic_on_crit_section_escape(error: &PgError) {
     std::panic::panic_any(types_error::PanicExitThread);
 }
 
+/// First thing of a boundary that ends a worker or its job by `error`: one that
+/// escaped a critical section, or is a PANIC already, is C's abort() and never
+/// that worker's own end.
+pub fn crash_on_panic(error: &PgError) {
+    panic_on_crit_section_escape(error);
+    if error.level >= PANIC {
+        emit_error_report_for(error);
+        flush_all();
+        std::panic::panic_any(types_error::PanicExitThread);
+    }
+}
+
 /// D2933 (user 2026-09-29: "when crashing, the whole system should abort like
 /// postgres does"): a plain Rust panic -- a payload that is neither a
 /// structured error (`PgError` / `Box<PgError>`) nor an exit payload
