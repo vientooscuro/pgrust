@@ -433,7 +433,7 @@ impl WorkerSlot {
             v.capacity() * core::mem::size_of::<T>()
         }
         let n = &*self.inner;
-        b(&self.retired) + b(&n.chunks) + b(&n.spills) + b(&n.owner_maps) + b(&n.bigs) + b(&n.work_maps) + b(&n.stmt_pins) + b(&n.slot_pins) + b(&n.readers)
+        b(&self.retired) + b(&n.chunks) + b(&n.spills) + b(&n.owner_maps) + b(&n.bigs) + b(&n.work_maps) + b(&n.stmt_pins) + b(&n.slot_pins) + b(&n.readers.0)
     }
 
     /// The statement's end (leader thread): the buffers and chunks to the free list.

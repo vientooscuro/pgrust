@@ -386,7 +386,7 @@ unsafe fn fill(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, c: &mut RunCur) ->
             if spill(ctx, SPILL_RUN_BASE, own as i64) < 0 {
                 return Err(ERROR);
             }
-            spill(ctx, SPILL_RUN_FILL, c.handle as i64 | ((c.off + c.len as i64) << 16) | (cap << 48))
+            spill(ctx, SPILL_RUN_FILL, (c.handle & 0xffff) as i64 | ((c.off + c.len as i64) << 16) | (cap << 48))
         } else {
             fill_big(ctx, own, c, cap)
         };
@@ -430,7 +430,7 @@ unsafe fn fill_big(ctx: *mut Ctx, own: *mut u8, c: &RunCur, cap: i64) -> i64 {
     if spill(ctx, SPILL_RUN_BASE, c.big as i64) < 0 {
         return ERROR;
     }
-    let n = spill(ctx, SPILL_RUN_FILL, c.handle as i64 | ((c.len as i64) << 16) | (cap << 48));
+    let n = spill(ctx, SPILL_RUN_FILL, (c.handle & 0xffff) as i64 | ((c.len as i64) << 16) | (cap << 48));
     if spill(ctx, SPILL_RUN_BASE, own as i64) < 0 {
         return ERROR;
     }

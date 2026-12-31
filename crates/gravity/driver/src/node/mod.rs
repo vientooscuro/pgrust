@@ -225,8 +225,9 @@ pub(crate) struct Inner {
     /// Where a refill lands inside the own region (`SPILL_TARGET`); 0 at every pipeline / claim start.
     pub(crate) refill_off: usize,
     pub(crate) fill_base: *mut u8, // `SPILL_RUN_BASE`: where a run fill lands; null (every pipeline / claim start) = `Partials.own`
-    /// The k-way merge's open run readers (`SPILL_RUN_OPEN` handles), this owner's; dropped at reset.
-    pub(crate) readers: Vec<Option<Box<dyn RunReader>>>,
+    /// The k-way merge's open run readers (`SPILL_RUN_OPEN` handles), this owner's; dropped at reset, and with their slot's
+    /// life (`OpenRuns::end`).
+    pub(crate) readers: crate::mem::spill_host::OpenRuns,
     /// D254: where `region_grow` reopens the running pipeline's produced region; the grows the leader has not folded yet.
     pub(crate) home: crate::mem::grow::Home,
     pub(crate) grew: crate::mem::grow::Grew,
@@ -924,6 +925,7 @@ impl Node {
             return;
         }
         self.spill.begin_life(slot);
+        self.inner.readers.end(slot);
         self.settle_handed();
         let r = &mut self.slots[slot as usize];
         // the kept slot's own live region of `bytes`, laid as `open_slot` lays it
@@ -1407,6 +1409,7 @@ impl Node {
             return Err(crate::Error::Refused(format!("graph: slot {slot} produced again while a consumer of its live life is pending (L3)").into())); // alloc: Cold
         }
         self.spill.begin_life(slot);
+        self.inner.readers.end(slot);
         self.settle_handed();
         // G1-A: the slot's region counts under its pipeline's breaker kind in the ledger's per-kind split
         let _kind = memledger::with_kind(crate::mem::region::pipeline_kind(&self.program, p));

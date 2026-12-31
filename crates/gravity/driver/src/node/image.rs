@@ -306,7 +306,7 @@ pub(crate) fn build_image(a: ArenaRef, program: &Program, derive: &mut dyn Deriv
             spill_parts: false,
             refill_off: 0,
             fill_base: core::ptr::null_mut(),
-            readers: Vec::new(), // alloc: Node
+            readers: Default::default(),
             home: crate::mem::grow::Home::None,
             grew: crate::mem::grow::Grew::default(),
             revoke_seen: 0,

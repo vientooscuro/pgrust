@@ -6,8 +6,67 @@ use gravity_abi::Ctx;
 
 use crate::hostimpl::{fail, guarded, inner_of};
 use crate::node::Inner;
-use crate::mem::spill::{region_live, SpillTable};
+use crate::mem::spill::{region_live, RunReader, SpillTable};
 use crate::{Error, Result};
+
+/// The places a run fill's argument can name (16 bits).
+const PLACES: usize = 1 << 16;
+
+/// The open run readers of one owner. A handle is the reader's place, and above its 16 bits the count of readers the place had
+/// before: a close of one that is gone closes nothing.
+#[derive(Default)]
+pub(crate) struct OpenRuns(pub(crate) Vec<OpenRun>);
+
+pub(crate) struct OpenRun {
+    gen: u16,
+    /// The slot whose runs it reads.
+    slot: u8,
+    reader: Option<Box<dyn RunReader>>,
+}
+
+impl OpenRuns {
+    fn hold(&mut self, slot: u8, reader: Option<Box<dyn RunReader>>) -> Result<usize> {
+        let at = match self.0.iter().position(|o| o.reader.is_none()) {
+            Some(i) => {
+                self.0[i].gen = (self.0[i].gen + 1) & 0x7fff;
+                i
+            }
+            None if self.0.len() == PLACES => return Err(Error::host(format!("gravity: spill: more than {PLACES} run readers open at once"))), // alloc: Cold
+            None => {
+                self.0.push(OpenRun { gen: 0, slot, reader: None }); // alloc: Exec
+                self.0.len() - 1
+            }
+        };
+        let o = &mut self.0[at];
+        (o.slot, o.reader) = (slot, reader);
+        Ok(at | (o.gen as usize) << 16)
+    }
+
+    fn place(&mut self, h: usize) -> Option<&mut OpenRun> {
+        self.0.get_mut(h % PLACES).filter(|o| o.gen as usize == h >> 16)
+    }
+
+    /// The reader of handle `h`, `None` when it ended.
+    fn get(&mut self, h: usize) -> Option<&mut Box<dyn RunReader>> {
+        self.place(h)?.reader.as_mut()
+    }
+
+    fn close(&mut self, h: usize) {
+        if let Some(o) = self.place(h) {
+            o.reader = None;
+        }
+    }
+
+    /// Slot `slot`'s runs end: so do their readers. One that stopped early (a LIMIT, an EXISTS over a sort run again per row)
+    /// is closed by nobody else: its merge lay in the slot's region, laid anew.
+    pub(crate) fn end(&mut self, slot: u8) {
+        self.0.iter_mut().filter(|o| o.slot == slot).for_each(|o| o.reader = None);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
 
 impl Inner {
     /// The ctx owner's own produced table (`Partials.own`), live; `at` the refill target offset.
@@ -180,12 +239,7 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
             let run = arg as u32;
             let slot = n.stream_of(arg >> 32)?;
             let reader = n.spill_table().run_open(slot, run)?;
-            let handle = n.readers.iter().position(Option::is_none).unwrap_or_else(|| {
-                n.readers.push(None); // alloc: Exec
-                n.readers.len() - 1
-            });
-            n.readers[handle] = reader;
-            Ok(handle as i64)
+            n.readers.hold(slot, reader).map(|h| h as i64)
         }
         // D3190: a co-split claim's slice of one put run (mem/fence.rs `slice_of`), a handle as `SPILL_RUN_OPEN`'s. The runs
         // are frozen past their producer and every worker reads them at once, so the table is borrowed shared.
@@ -202,26 +256,21 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
                 Some(r) => Some(Box::new(r) as Box<dyn crate::mem::spill::RunReader>), // alloc: Exec
                 None => None,
             };
-            let handle = n.readers.iter().position(Option::is_none).unwrap_or_else(|| {
-                n.readers.push(None); // alloc: Exec
-                n.readers.len() - 1
-            });
-            n.readers[handle] = reader;
-            Ok(handle as i64)
+            n.readers.hold(slot, reader).map(|h| h as i64)
         }
         SPILL_RUN_FILL => {
             let handle = (arg & 0xffff) as usize;
             let offset = ((arg >> 16) & 0xffff_ffff) as usize;
             let cap = ((arg >> 48) & 0xffff) as usize;
             let own = if n.fill_base.is_null() { (*n.partials).own.ptr() } else { n.fill_base };
-            if own.is_null() || handle >= n.readers.len() {
-                return Err(Error::host(format!("gravity: spill: a run fill into {} through reader handle {handle} of {} open (offset {offset}, cap {cap})", if own.is_null() { "no produced table" } else { "the own table" }, n.readers.len()))); // alloc: Cold
+            if own.is_null() || handle >= n.readers.0.len() {
+                return Err(Error::host(format!("gravity: spill: a run fill into {} through reader handle {handle} of {} open (offset {offset}, cap {cap})", if own.is_null() { "no produced table" } else { "the own table" }, n.readers.0.len()))); // alloc: Cold
             }
-            let Some(r) = n.readers[handle].as_mut() else { return Ok(0) };
+            let Some(r) = n.readers.0[handle].reader.as_mut() else { return Ok(0) };
             let buf = core::slice::from_raw_parts_mut(own.add(offset), cap);
             let got = r.read(buf)?;
             if got == 0 {
-                n.readers[handle] = None;
+                n.readers.0[handle].reader = None;
             }
             Ok(got as i64)
         }
@@ -233,9 +282,9 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
             Ok(OK)
         }
         SPILL_RUN_CLOSE => {
-            match n.readers.get_mut(arg as usize) {
-                Some(r) => *r = None,
-                None => return Err(Error::host(format!("gravity: spill: a run close of handle {arg} of {} open", n.readers.len()))), // alloc: Cold
+            match n.readers.0.get((arg & 0xffff) as usize) {
+                Some(_) => n.readers.close(arg as usize),
+                None => return Err(Error::host(format!("gravity: spill: a run close of handle {arg} of {} open", n.readers.0.len()))), // alloc: Cold
             }
             Ok(OK)
         }
@@ -702,12 +751,7 @@ pub mod v4 {
                 return Err(Error::host("gravity: a kind-7 spill read before its owner's staged bytes were flushed"));
             }
             let Some(r) = n.spill_table().open_stored(slot, owner, part)? else { return Ok(0) };
-            let h = n.readers.iter().position(Option::is_none).unwrap_or_else(|| {
-                n.readers.push(None); // alloc: Exec
-                n.readers.len() - 1
-            });
-            n.readers[h] = Some(r);
-            Ok(h as i64 + 1)
+            n.readers.hold(slot, Some(r)).map(|h| h as i64 + 1)
         })
     }
 
@@ -716,10 +760,10 @@ pub mod v4 {
     pub unsafe fn read(ctx: *mut Ctx, handle: usize, buf: &mut [u8]) -> i64 {
         run(ctx, |n| {
             cancelpoll::step("spill v4 read: a reader's chunk").tick()?;
-            let Some(Some(r)) = n.readers.get_mut(handle) else { return Err(Error::host(format!("gravity: a kind-7 spill read of reader {handle}, not open"))) }; // alloc: Cold
+            let Some(r) = n.readers.get(handle) else { return Err(Error::host(format!("gravity: a kind-7 spill read of reader {handle}, not open"))) }; // alloc: Cold
             let got = r.read(buf)?;
             if got == 0 {
-                n.readers[handle] = None;
+                n.readers.close(handle);
             }
             Ok(got as i64)
         })
@@ -729,9 +773,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     pub unsafe fn close(ctx: *mut Ctx, handle: usize) -> i64 {
         run(ctx, |n| {
-            if let Some(r) = n.readers.get_mut(handle) {
-                *r = None;
-            }
+            n.readers.close(handle);
             Ok(0)
         })
     }
@@ -849,5 +891,53 @@ pub mod v4 {
     pub unsafe fn fail(ctx: *mut Ctx, e: Error) -> i64 {
         super::fail(inner_of(ctx), e);
         FAILED
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Run(&'static core::sync::atomic::AtomicUsize);
+
+    impl RunReader for Run {
+        fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
+            Ok(1)
+        }
+    }
+
+    impl Drop for Run {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// F1: a sort run again per outer row whose reader stops at its first row leaves no reader behind its slot's life, the
+    /// other slots' stay, and a handle kept past its reader closes nothing.
+    #[test]
+    fn a_slots_readers_end_with_its_life() {
+        static OPEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let run = || {
+            OPEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            Some(Box::new(Run(&OPEN)) as Box<dyn RunReader>) // alloc: Cold
+        };
+        let open = || OPEN.load(core::sync::atomic::Ordering::Relaxed);
+        let mut r = OpenRuns::default();
+        let outer = r.hold(0, run()).unwrap();
+        let first = r.hold(2, run()).unwrap();
+        for _ in 0..70_000 {
+            r.end(2);
+            r.hold(2, run()).unwrap();
+            r.hold(2, run()).unwrap();
+        }
+        assert_eq!((open(), r.0.len()), (3, 3), "the outer's reader and the last row's two");
+        r.close(first);
+        assert_eq!(open(), 3, "a handle whose reader is gone");
+        assert!(r.get(outer).is_some() && r.get(first).is_none());
+        r.0.resize_with(PLACES, || OpenRun { gen: 0, slot: 5, reader: run() }); // alloc: Cold
+        assert!(r.hold(5, run()).is_err(), "no handle past what a fill can name");
+        r.end(5);
+        r.close(outer);
+        assert_eq!(open(), 2);
     }
 }
