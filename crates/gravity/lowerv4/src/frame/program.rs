@@ -219,15 +219,7 @@ pub fn verify(ir: &gravity_ir::Program, carried: Option<u128>, funcs: &[Func], b
 }
 
 /// A top drain whose group's emit cannot keep its array past its call, in a program that runs a nested pipeline (D2561).
-pub(crate) const DRAIN_ARRAY_NOT_KEPT: &str = "a top drain over a group in a program with a nested run, whose emit cannot keep its array (D2561)";
-
-/// D2561: whether the program runs a pipeline nested inside another pipeline's call (D1036's on-demand groups and a pulled
-/// CTE), known once every pipeline is made: a lazy build (D824), an InitPlan (at its first read, or an eager one at its
-/// reader's start), a rerun set, a LAZY hashed SubPlan's set, a pulled set (a CTE's, a window's fill).
-fn runs_nested(px: &Px<'_, '_>) -> bool {
-    let lazy_set = |p: &gravity_program::protos::Proto| p.kind == ProtoKind::SubHash && p.arg & gravity_kernels::ops::shared::object::entries::SUBHASH_LAZY != 0;
-    !px.lazy.is_empty() || px.protos.iter().any(|p| p.kind == ProtoKind::Init || p.kind == ProtoKind::Rerun || gravity_program::protos::pulled(p) || lazy_set(p))
-}
+pub(crate) const DRAIN_ARRAY_NOT_KEPT: &str = "a top drain over a group whose emit cannot keep its array (D2561)";
 
 /// D2561: the top pipeline graph pipeline `k` drains, when `k` drains a top over a group's records (form G): its source is
 /// a Sort or top-N breaker whose own source is a group's breaker (topn/lower.rs `make_drain`'s shape, whichever of its makers takes it).
@@ -352,12 +344,11 @@ pub fn emit<'g>(px: &mut Px<'g, '_>, mut mechs: Vec<Mechs<'g>>) -> Lowered {
     // lazy build the drain waits on, an InitPlan the drain's pipeline reads first, a rerun set, a LAZY hashed SubPlan's set,
     // a pulled CTE) pins from there and takes that chunk (the drain read a clobbered array: SIGSEGV). D4476: the drain's own
     // fresh call takes it too (its end's table, opened before the drain's first read: count(*) beside a count(DISTINCT)
-    // over a sorted group's rows). So the emit always keeps the array past its call (pinned); where it cannot, a program
-    // that runs a nested pipeline refuses (D2561).
-    let nested = runs_nested(px);
+    // over a sorted group's rows). So the emit always keeps the array past its call (pinned); where it cannot, the
+    // program refuses.
     let tops: PgVec<'_, (usize, usize)> = mechs.iter().filter(|m| m.source.rereads_top()).filter_map(|m| top_drain(px.gx, m.k).map(|t| (m.k, t))).collect_in(px.mcx());
     for (q, t) in tops {
-        if !mechs.iter_mut().find(|m| m.k == t).is_some_and(|m| m.source.keep_past_call(px, t)) && nested {
+        if !mechs.iter_mut().find(|m| m.k == t).is_some_and(|m| m.source.keep_past_call(px, t)) {
             crate::refuse!(px.gx.pipelines()[q].node_id, Reason::Shape { why: crate::admit::refusal::ShapeWhy(DRAIN_ARRAY_NOT_KEPT) });
         }
     }

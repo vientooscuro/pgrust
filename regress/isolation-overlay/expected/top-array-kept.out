@@ -1,6 +1,6 @@
 Parsed test spec with 1 sessions
 
-starting permutation: sortedright csortedright topright ctopright existing cexisting grouped cgrouped initplan cinitplan texts ctexts ties cties distincts cdistincts fetched cfetched sorted sortedright csortedright topright ctopright existing cexisting grouped cgrouped initplan cinitplan texts ctexts ties cties distincts cdistincts fetched cfetched small sortedright csortedright topright ctopright existing cexisting grouped cgrouped initplan cinitplan texts ctexts ties cties distincts cdistincts fetched cfetched
+starting permutation: sortedright csortedright topright ctopright existing cexisting grouped cgrouped initplan cinitplan texts ctexts ties cties distincts cdistincts fetched cfetched locked shared merged sorted sortedright csortedright topright ctopright existing cexisting grouped cgrouped initplan cinitplan texts ctexts ties cties distincts cdistincts fetched cfetched locked shared merged small sortedright csortedright topright ctopright existing cexisting grouped cgrouped initplan cinitplan texts ctexts ties cties distincts cdistincts fetched cfetched locked shared merged
 step sortedright: SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON true);
 k
 -
@@ -228,6 +228,31 @@ k|b
 5|bbbbbbbbbbbbbbbbbbbb3
 5|bbbbbbbbbbbbbbbbbbbb4
 (11 rows)
+
+step locked: BEGIN; SELECT k FROM tla_o WHERE k < ANY (SELECT z.m FROM (SELECT w % 7 m, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5) z) ORDER BY k FOR UPDATE; ROLLBACK;
+k
+-
+1
+2
+3
+(3 rows)
+
+step shared: BEGIN; SELECT k FROM tla_o WHERE k IN (SELECT z.m FROM (SELECT w % 7 m, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5) z) FOR SHARE; ROLLBACK;
+k
+-
+1
+2
+3
+4
+(4 rows)
+
+step merged: BEGIN; MERGE INTO tla_e e USING (SELECT k FROM tla_o WHERE k < ANY (SELECT z.m FROM (SELECT w % 7 m, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5) z)) s ON e.v = s.k WHEN NOT MATCHED THEN INSERT (v) VALUES (s.k); SELECT * FROM tla_e ORDER BY 1; ROLLBACK;
+v|t
+-+-
+1| 
+2| 
+3| 
+(3 rows)
 
 step sorted: SET enable_hashagg = off;
 step sortedright: SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON true);
@@ -458,6 +483,31 @@ k|b
 5|bbbbbbbbbbbbbbbbbbbb4
 (11 rows)
 
+step locked: BEGIN; SELECT k FROM tla_o WHERE k < ANY (SELECT z.m FROM (SELECT w % 7 m, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5) z) ORDER BY k FOR UPDATE; ROLLBACK;
+k
+-
+1
+2
+3
+(3 rows)
+
+step shared: BEGIN; SELECT k FROM tla_o WHERE k IN (SELECT z.m FROM (SELECT w % 7 m, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5) z) FOR SHARE; ROLLBACK;
+k
+-
+1
+2
+3
+4
+(4 rows)
+
+step merged: BEGIN; MERGE INTO tla_e e USING (SELECT k FROM tla_o WHERE k < ANY (SELECT z.m FROM (SELECT w % 7 m, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5) z)) s ON e.v = s.k WHEN NOT MATCHED THEN INSERT (v) VALUES (s.k); SELECT * FROM tla_e ORDER BY 1; ROLLBACK;
+v|t
+-+-
+1| 
+2| 
+3| 
+(3 rows)
+
 step small: RESET enable_hashagg; SET work_mem = '64kB';
 step sortedright: SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON true);
 k
@@ -686,4 +736,29 @@ k|b
 5|bbbbbbbbbbbbbbbbbbbb3
 5|bbbbbbbbbbbbbbbbbbbb4
 (11 rows)
+
+step locked: BEGIN; SELECT k FROM tla_o WHERE k < ANY (SELECT z.m FROM (SELECT w % 7 m, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5) z) ORDER BY k FOR UPDATE; ROLLBACK;
+k
+-
+1
+2
+3
+(3 rows)
+
+step shared: BEGIN; SELECT k FROM tla_o WHERE k IN (SELECT z.m FROM (SELECT w % 7 m, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5) z) FOR SHARE; ROLLBACK;
+k
+-
+1
+2
+3
+4
+(4 rows)
+
+step merged: BEGIN; MERGE INTO tla_e e USING (SELECT k FROM tla_o WHERE k < ANY (SELECT z.m FROM (SELECT w % 7 m, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5) z)) s ON e.v = s.k WHEN NOT MATCHED THEN INSERT (v) VALUES (s.k); SELECT * FROM tla_e ORDER BY 1; ROLLBACK;
+v|t
+-+-
+1| 
+2| 
+3| 
+(3 rows)
 

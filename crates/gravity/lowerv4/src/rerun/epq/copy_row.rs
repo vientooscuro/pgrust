@@ -381,6 +381,14 @@ struct Copied<'g> {
 }
 
 impl SourceMech for Copied<'_> {
+    // the source below keeps, or reads again, an array of group rows past its call (frame/program.rs `emit`)
+    fn keep_past_call(&mut self, px: &mut Px<'_, '_>, k: usize) -> bool { self.inner.keep_past_call(px, k) }
+    fn rereads_top(&self) -> bool { self.inner.rereads_top() }
+    fn in_order(&mut self) { self.inner.in_order() }
+    fn nominal_site(&self, px: &Px<'_, '_>) -> Option<usize> { self.inner.nominal_site(px) }
+    fn reopen(&self, b: &mut FunctionBuilder<'_>, env: &mut Env) { self.inner.reopen(b, env) }
+    fn prologue(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, x: &crate::frame::stop::Exits) { self.inner.prologue(b, env, x) }
+    fn epilogue(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, x: &crate::frame::stop::Exits) { self.inner.epilogue(b, env, x) }
     fn declare(&mut self, pb: &mut ProgramBuilder) { self.inner.declare(pb) }
     fn site_desc(&self, arena: ArenaRef) -> Option<SiteDesc> { self.inner.site_desc(arena) }
     fn seal(&mut self, px: &mut Px<'_, '_>, k: usize, site: &mut SiteDesc) { self.inner.seal(px, k, site) }
