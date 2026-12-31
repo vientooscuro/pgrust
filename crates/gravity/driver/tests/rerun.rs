@@ -351,6 +351,62 @@ fn count_in(exec: &Exec, slot: u8) -> i64 {
     unsafe { count_sum(exec.node().slot_region(slot).as_mut_ptr()).count(0) }
 }
 
+/// Member 0 a join's build, run every time; member 1, kept, feeds the join. The runs that find the build empty leave member 1
+/// out: the first ends it with no row, the next do not run it at all. The first that finds a row fills it, once and from empty.
+#[test]
+fn a_member_left_out_again_is_not_run_until_the_build_holds_a_row() {
+    let _g = serial();
+    let st = Arena::new(1 << 14);
+    let sites = [SiteDesc::range_source(st.handle(), 2001, &[1, 2])];
+    let cols: [OutCol; 1] = [OutCol::new("c0", 20, -1, 8, true)];
+    let pipes = vec![
+        (member_in(0), Code::hand(k_range_count)),
+        (member_in(1), Code::hand(k_range_count)),
+        (Pipeline::serial(-1, End::Sink, Reason::NoDrivingSite).consuming(&[0, 1]), Code::hand(k_owner)),
+    ];
+    let mut p = Program::with_pipelines(Layout { nsites: 1, out_natts: 1, out_rows: 4, scratch_bytes: 0, exec_bytes: 0 }, &sites, &cols, WritePlan::SELECT, pipes);
+    let m = |pipeline: u16, life| RunMember { pipeline, runner: Runner::Set(0), life, lazy_probe: NO_PROBE };
+    p.set_v4(&V4Descs { lifetimes: Lifetimes::new(vec![m(0, RunLife::EveryRun), m(1, RunLife::FirstRun)]).unwrap(), ..V4Descs::new(Vec::new()) }); // alloc: Cold
+    let mut r = Run::new(p);
+    let flag = AtomicU8::new(0);
+    let mut sink = LegSink::new();
+    let mut b = binding(&THR, &[0], &mut sink, &flag);
+    let mut exec = r.entry.start(Some(KEY), &r.program, &mut r.derive, &mut b, lease(Grant::of(8 << 20))).unwrap();
+    r.entry.skip_rerun(&mut exec, 2).unwrap();
+    r.entry.skip_rerun(&mut exec, 2).unwrap();
+    let runs = std::cell::RefCell::new(Vec::new()); // alloc: Cold
+    let run = |empty: bool| {
+        let runs = &runs;
+        move |e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, q: usize| {
+            runs.borrow_mut().push(q);
+            run_whole(e, x, b, q)?;
+            if q == 0 && empty {
+                x.run_empty_join(1 << 1, 0);
+            }
+            Ok(())
+        }
+    };
+    let owes = |x: &Exec, owed: Option<&[u16]>| {
+        let mut left = Vec::new(); // alloc: Cold
+        x.left_out(&[1], owed, &mut left);
+        left
+    };
+    r.entry.rerun_nested(&mut exec, &mut b, &[0, 1], &mut run(true)).unwrap();
+    assert_eq!((count_in(&exec, 1), owes(&exec, None)), (0, vec![1]), "left out"); // alloc: Cold
+    for _ in 0..2 {
+        r.entry.refill_nested(&mut exec, &mut b, &[0, 1], &mut run(true)).unwrap();
+        assert_eq!((count_in(&exec, 1), owes(&exec, Some(&[1]))), (0, vec![1]), "left out again"); // alloc: Cold
+    }
+    assert_eq!(*runs.borrow(), [0, 1, 0, 0], "the first run alone ends it");
+    r.entry.refill_nested(&mut exec, &mut b, &[0, 1], &mut run(false)).unwrap();
+    let rows = count_in(&exec, 0);
+    assert!(rows > 0);
+    assert_eq!((count_in(&exec, 1), owes(&exec, Some(&[1]))), (rows, vec![]), "filled"); // alloc: Cold
+    r.entry.rerun_nested(&mut exec, &mut b, &[0], &mut run(false)).unwrap();
+    assert_eq!((count_in(&exec, 1), &runs.borrow()[4..]), (rows, &[0, 1, 0][..]), "kept from then on");
+    r.entry.end(exec, false);
+}
+
 /// D3374 (rerun_nested_recursive N13): pipeline 1, a member of the outer set (members 1 and 2, owner 3), runs an inner
 /// set (member 0) nested inside its own run, as a merge's inner Sort pulls a re-armed recursive CTE whose term set runs
 /// per generation, before the outer set's later member 2 opens. The inner run's end drops only its own members' resets,

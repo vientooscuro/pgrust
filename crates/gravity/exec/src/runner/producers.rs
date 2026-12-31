@@ -271,8 +271,8 @@ impl gravity_driver::OnDemand for Leader<'_, '_> {
         self.at().1.next_set(set);
     }
 
-    fn left_out(&mut self, m: u16) -> bool {
-        self.at().1.runs_empty(m as usize)
+    fn left_out(&mut self, kept: &[u16], owed: Option<&[u16]>, left: &mut Vec<u16>) {
+        self.at().1.left_out(kept, owed, left)
     }
 
     fn refill_members(&mut self, members: &[u16]) -> gravity_driver::Result<()> {

@@ -27,8 +27,8 @@ pub(crate) trait BuildNode {
     fn region(&mut self, slot: u8) -> &mut [u8];
     /// CONVERSION WAVE 1: the slot's ledger owner (`Node::slot_owner`), which a region reader charges its working memory to.
     fn slot_owner(&self, slot: u8) -> Option<memledger::Owner>;
-    /// The producers `mask` names run as if no claim reached them (`Exec::run_empty`).
-    fn skip_producers(&mut self, mask: u64);
+    /// The producers `mask` names run as if no claim reached them, the build in `slot` empty (`Exec::run_empty_join`).
+    fn skip_producers(&mut self, mask: u64, slot: u8);
 }
 
 impl BuildNode for Exec {
@@ -44,8 +44,8 @@ impl BuildNode for Exec {
     fn slot_owner(&self, slot: u8) -> Option<memledger::Owner> {
         self.node().slot_owner(slot)
     }
-    fn skip_producers(&mut self, mask: u64) {
-        self.run_empty(mask)
+    fn skip_producers(&mut self, mask: u64, slot: u8) {
+        self.run_empty_join(mask, slot)
     }
 }
 
@@ -327,7 +327,7 @@ impl BuildSideLive {
         let mut n = None;
         super::raw::region_read(read, region, &[self.arg], owner, &mut |_, rows, _| n = Some(rows))?;
         if n == Some(0) {
-            node.skip_producers(mask);
+            node.skip_producers(mask, self.slot);
         }
         None
     }
@@ -806,7 +806,7 @@ mod build_tests {
         fn slot_owner(&self, _slot: u8) -> Option<memledger::Owner> {
             None
         }
-        fn skip_producers(&mut self, mask: u64) {
+        fn skip_producers(&mut self, mask: u64, _slot: u8) {
             self.emptied |= mask;
         }
     }

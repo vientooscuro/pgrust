@@ -539,9 +539,9 @@ fn run(rt: &RerunRt, ctx: *mut Ctx) -> PgResult<()> {
     };
     // asked only where a member may be left out: after a run that filled the kept ones
     if r.is_ok() && rt.again.len() < rt.run.len() && (first || !left.is_empty()) {
-        let asked = if first { rt.run.iter().copied().filter(|m| !rt.again.contains(m)).collect() } else { core::mem::take(&mut *left) }; // alloc: Exec
-        left.clear();
-        raw::left_out(f, asked.into_iter(), &mut left);
+        let kept: Vec<u16> = rt.run.iter().copied().filter(|m| !rt.again.contains(m)).collect(); // alloc: Exec
+        let owed = core::mem::take(&mut *left);
+        raw::left_out(f, &kept, (!first).then_some(&owed[..]), &mut left);
     }
     drop(left);
     rt.filled.set(rt.filled.get() || r.is_ok());
@@ -916,8 +916,8 @@ mod tests {
             self.0.refill_members(members)
         }
 
-        fn left_out(&mut self, m: u16) -> bool {
-            self.1.get(self.0.runs.len() - 1).is_some_and(|x| x.contains(&m))
+        fn left_out(&mut self, kept: &[u16], owed: Option<&[u16]>, left: &mut Vec<u16>) {
+            left.extend(owed.unwrap_or(kept).iter().filter(|m| self.1.get(self.0.runs.len() - 1).is_some_and(|x| x.contains(m)))); // alloc: Cold
         }
     }
 

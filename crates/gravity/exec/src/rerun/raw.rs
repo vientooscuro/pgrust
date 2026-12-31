@@ -305,11 +305,10 @@ pub(super) fn pass_members(mut frame: Frame, members: &[u16]) -> gravity_driver:
     unsafe { frame.as_mut() }.pass_members(members)
 }
 
-/// The members among `kept` the last run left out (`OnDemand::left_out`), pushed to `left`.
-pub(super) fn left_out(mut frame: Frame, kept: impl Iterator<Item = u16>, left: &mut Vec<u16>) {
+/// The members of `kept` the last run left out and still owes (`OnDemand::left_out`), pushed to `left`.
+pub(super) fn left_out(mut frame: Frame, kept: &[u16], owed: Option<&[u16]>, left: &mut Vec<u16>) {
     // SAFETY: as `rerun_members`'s: the runner's frame, published on this thread for its run, used by nothing else meanwhile.
-    let f = unsafe { frame.as_mut() };
-    left.extend(kept.filter(|&m| f.left_out(m))); // alloc: Exec
+    unsafe { frame.as_mut() }.left_out(kept, owed, left);
 }
 
 /// Parameter words `at` of the recheck's copy `words` put into the statement's `params`: a store the recheck filled is the

@@ -966,10 +966,10 @@ impl<D: AsDerive + ?Sized> gravity_driver::OnDemand for Leader<'_, '_, D> {
         unsafe { &mut *x }.next_set(set);
     }
 
-    fn left_out(&mut self, m: u16) -> bool {
+    fn left_out(&mut self, kept: &[u16], owed: Option<&[u16]>, left: &mut Vec<u16>) {
         // SAFETY: as `set_run`
         let (_, x, _) = unsafe { self.at() };
-        unsafe { &*x }.runs_empty(m as usize)
+        unsafe { &*x }.left_out(kept, owed, left)
     }
 
     fn refill_members(&mut self, members: &[u16]) -> Result<()> {

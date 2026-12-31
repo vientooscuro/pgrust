@@ -236,11 +236,15 @@ pub(crate) fn outer<'g>(gx: &Gx<'g, '_>, b: usize, q: usize, j: usize) -> Outer<
         own_side_by(gx, x, &uf, Some((&bound, quiet)), ops.len() - matches!(ops.last(), Some(Op::Join(JoinDesc::Build { .. }))) as usize)
     };
     let mut kept = PgVec::new_in(gx.mcx);
+    // a kept fill (PG's first rescan makes it, no later one) left out here is made at the first run that finds a row: all of
+    // what fills it or nothing, so where the mask cannot name one of them it names none, and the first run fills them
+    let fills = |x: usize| gx.graph.kept.contains(&(x as u16));
+    let past = f.iter().any(|&x| x > b && x >= 40 && fills(x));
     for &x in &f {
         let s = own_side(gx, x);
         o.all = o.all.max(s);
         let only = (0..gx.pipelines().len()).all(|c| c == q || f.contains(&c) || !reads(c, x));
-        if x > b && x < 40 && only && calls(x) {
+        if x > b && x < 40 && only && calls(x) && !(past && fills(x)) {
             o.skip |= 1 << x;
         } else {
             kept.push_in((x, ran(x)));

@@ -126,6 +126,11 @@ pub struct Exec {
     /// D4050: the same past pipeline 63 (word w bit b = pipeline 64 (w + 1) + b; `run_empty_words`), sized at the start
     /// by the program's pipelines (`past_words`), so a program of at most 64 pipelines holds none and the run never grows it.
     empty_past: Box<[u64]>,
+    /// Of the pipelines `empty` names, those an empty side left out (`run_empty_join`, `run_empty_words`): PG has not run them.
+    /// The others ended with no row, their whole product (the empty build's own join, an arm its pruning removed).
+    skipped: u64,
+    /// Of `skipped`, those a set operation's empty left side left out (below 64; every later one is such a one).
+    empty_left: u64,
     /// D824: the next `run_pipeline` re-enters the call a `BuildWait` stopped (a producer's too: its calls are batches otherwise).
     resume_next: bool,
     /// D4101 (op 14 in a nested run): the pipeline whose call an out-of-order run holds (`out_of_order`'s `q`, the owner of
@@ -138,6 +143,8 @@ pub struct Exec {
     /// A recheck's: the CTEs whose one store it reads as the statement left it (`skip_shared`), by pulled pipeline.
     shared: Vec<u16>,
 }
+
+use crate::left_out::Left;
 
 /// `Exec::nest_owner` outside an out-of-order run.
 const NO_OWNER: usize = usize::MAX;
@@ -215,6 +222,45 @@ impl Exec {
         self.empty |= mask & !ran_of(self.next_pipeline, 0);
     }
 
+    /// `run_empty` after the empty build in `slot`: the pipelines that read it are its join's own, the others of `mask` feed it.
+    pub fn run_empty_join(&mut self, mask: u64, slot: u8) {
+        let ps = &self.node.program().pipelines;
+        let own = (0..ps.len().min(64)).filter(|&p| ps[p].consumes.contains(&slot)).fold(0u64, |m, p| m | 1 << p) & !ran_of(self.next_pipeline, 0);
+        self.run_empty(mask);
+        self.skipped |= mask & !own & !ran_of(self.next_pipeline, 0);
+    }
+
+    /// Whether the last run left pipeline `p` out and ended it, its product empty (`left_out`), and its end asks for nothing:
+    /// that of a hash build or of a set operation's left side may leave others out, so it is run to its end every time.
+    fn was_left_out(&self, p: usize) -> bool {
+        use gravity_program::protos::ProtoKind::{BuildSide, SetOp};
+        let program = self.node.program();
+        let skipped = if p < 64 { self.skipped >> p & 1 != 0 } else { self.runs_empty(p) };
+        let ends = || program.v4.as_deref().is_some_and(|v4| v4.protos.iter().any(|x| x.pipeline as usize == p && matches!(x.kind, BuildSide | SetOp)));
+        skipped && self.node.is_opened(p) && program.pipelines[p].produces().is_some() && !ends()
+    }
+
+    /// The members of `kept` (filled once for all runs of the set) this run left out whose rows are still to be read, pushed
+    /// to `left` (`left_out::members`): any at the first run, later those the last run `owed`.
+    pub fn left_out(&self, kept: &[u16], owed: Option<&[u16]>, left: &mut Vec<u16>) {
+        if let Some(owed) = owed.filter(|o| o.iter().all(|&m| self.was_left_out(m as usize))) {
+            left.extend_from_slice(owed); // alloc: Exec
+            return;
+        }
+        if self.skipped == 0 && self.empty_past.iter().all(|&w| w == 0) {
+            return;
+        }
+        let program = self.node.program();
+        let protos = program.v4.as_deref().map_or(&[][..], |v4| &v4.protos[..]);
+        let bit = |w: u64, p: usize| p < 64 && w >> p & 1 != 0;
+        let how = |p: usize| match () {
+            _ if p >= 64 && self.runs_empty(p) || bit(self.empty_left, p) => Left::BySetOp,
+            _ if bit(self.skipped, p) => Left::ByJoin,
+            _ => Left::No,
+        };
+        crate::left_out::members(&program.pipelines, protos, &how, kept, owed.unwrap_or(kept), left);
+    }
+
     /// `run_empty` over a set of any width (word w bit b = pipeline 64 w + b): D4050, a set operation's right side past
     /// pipeline 63, which a u64 mask cannot name (PG's SetOp never reads its inner after an empty outer). A bit past the
     /// program's pipelines is dropped.
@@ -222,6 +268,8 @@ impl Exec {
         let Some((&first, past)) = mask.split_first() else { return };
         self.run_empty(first);
         let next = self.next_pipeline;
+        self.skipped |= first & !ran_of(next, 0);
+        self.empty_left |= first & !ran_of(next, 0);
         for (w, (e, &m)) in self.empty_past.iter_mut().zip(past).enumerate() {
             *e |= m & !ran_of(next, 64 * (w + 1));
         }
@@ -230,7 +278,11 @@ impl Exec {
     /// Pipeline `p` runs with its claims again (an earlier run's `run_empty` named it).
     fn unmask(&mut self, p: usize) {
         match p.checked_sub(64) {
-            None => self.empty &= !(1u64 << p),
+            None => {
+                self.empty &= !(1u64 << p);
+                self.skipped &= !(1u64 << p);
+                self.empty_left &= !(1u64 << p);
+            }
             Some(q) => {
                 if let Some(e) = self.empty_past.get_mut(q / 64) {
                     *e &= !(1u64 << (q % 64));
@@ -464,11 +516,9 @@ pub trait OnDemand {
         Err(Error::Refused("gravity: Bug: a refill through a frame that runs none (D4120)".into()))
     }
 
-    /// Whether the last run left member `m` out: an empty build's outer side (`Exec::run_empty`), its slot opened and never
-    /// filled.
-    fn left_out(&mut self, _m: u16) -> bool {
-        false
-    }
+    /// The members of `kept` the last run left out whose rows are still to be read, pushed to `left` (`Exec::left_out`).
+    fn left_out(&mut self, _kept: &[u16], _owed: Option<&[u16]>, _left: &mut Vec<u16>) {}
+
     /// M8 (RT-2f): a pulled set's `members` (program order; the last one the pulled pipeline, PG's CTE plan under
     /// CteScanNext) run on until the last one stops resumably after the rows its host's budget word allows, or ends
     /// (`Entry::pull_nested`). `budget` is the protocol's (the driver never reads it). A frame that pulls none refuses by name.
@@ -812,7 +862,7 @@ impl Entry {
             return Err(e);
         }
         let empty_past = past_words(program.pipelines.len());
-        Ok(Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id: binding as *const Binding<'_> as *const (), slot_salt: None, lease, empty: 0, empty_past, resume_next: false, nest_owner: NO_OWNER, pull_end: usize::MAX, shared: Vec::new() }) // alloc: Exec
+        Ok(Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id: binding as *const Binding<'_> as *const (), slot_salt: None, lease, empty: 0, skipped: 0, empty_left: 0, empty_past, resume_next: false, nest_owner: NO_OWNER, pull_end: usize::MAX, shared: Vec::new() }) // alloc: Exec
     }
 
     pub fn run(&mut self, exec: &mut Exec, binding: &mut Binding<'_>, call: Call) -> Result<Step> {
@@ -1099,13 +1149,13 @@ impl Entry {
         // a reader asks for them now: a mask an earlier outer row's empty side laid over them is that row's
         members.iter().for_each(|&m| exec.unmask(m as usize));
         let _demand = crate::ahead_trace::demand(crate::ahead_trace::Origin::Nested, exec.node.program(), members.last().map_or(usize::MAX, |&m| m as usize));
+        exec.node.rerun_without_reset(members)?;
         self.run_nested_with(exec, binding, members, Some(&|p: &Program, m: u16| u16::try_from(p.pipelines[m as usize].lazy_for).ok().filter(|q| members.contains(q))), run)
     }
 
     /// `run_nested`, with `lazy_of` naming each member that is the lazy build (D824) of a member probe: that probe (`None`:
     /// no member is one).
     fn run_nested_with(&mut self, exec: &mut Exec, binding: &mut Binding<'_>, members: &[u16], lazy_of: Option<&dyn Fn(&Program, u16) -> Option<u16>>, run: &mut dyn FnMut(&mut Entry, &mut Exec, &mut Binding<'_>, usize) -> Result<()>) -> Result<()> {
-        exec.node.rerun_without_reset(members)?;
         // D1700 (D1654): a member that is the lazy build (D824) of a member probe, or a producer fed into it (D1005), runs
         // only at the probe's first row (`build_wait`), as the top level's `skip_lazy`: PG's rescan of a LEFT / ANTI hash
         // join fetches the outer's first row before it builds, every time (HJ_FILL_OUTER; lowerv4 declares no rerun set
@@ -1195,7 +1245,10 @@ impl Entry {
         // D1339 row C (ported, proto4): the set's last pins unpinned, this run's kept past the owner's reattach (`Node::rerun_keep_begin`)
         let runner = exec.node.runner_of(members).unwrap_or(gravity_program::lifetime::Runner::Set(u16::MAX));
         let keep = exec.node.rerun_keep_begin(runner);
-        for &m in members {
+        // what an empty side left out at the last run waits for its place in this one: left out again, it is not touched
+        let mut waiting: Vec<u16> = if refill { members.iter().copied().filter(|&m| exec.was_left_out(m as usize)).collect() } else { Vec::new() }; // alloc: Exec
+        waiting.iter().for_each(|&m| exec.unmask(m as usize));
+        for &m in members.iter().filter(|m| waiting.binary_search(m).is_err()) {
             let kept = |p: &Program| p.v4.as_deref().and_then(|d| d.lifetimes.member(m)).is_some_and(|x| x.life == gravity_program::lifetime::RunLife::FirstRun);
             let (product, kept) = (exec.node.program().pipelines.get(m as usize).map(|x| x.produces()), needs.kept && kept(exec.node.program()));
             match product {
@@ -1223,6 +1276,24 @@ impl Entry {
         // a member lazy build runs at its declared probe's first row, at every run (D1700)
         let lazy_of = |p: &Program, m: u16| p.v4.as_deref().and_then(|d| d.lifetimes.member(m)).and_then(|x| x.lazy_probe()).filter(|q| members.contains(q));
         let _demand = crate::ahead_trace::demand(crate::ahead_trace::Origin::Rerun, exec.node.program(), members.last().map_or(usize::MAX, |&m| m as usize));
+        for &m in members.iter().filter(|m| waiting.binary_search(m).is_err()) {
+            exec.node.rerun_without_reset(&[m])?;
+        }
+        let mut run = |e: &mut Entry, x: &mut Exec, b: &mut Binding<'_>, p: usize| {
+            if waiting.binary_search(&(p as u16)).is_ok() {
+                if x.runs_empty(p) {
+                    return Ok(());
+                }
+                for m in core::mem::take(&mut waiting).into_iter().filter(|&m| m as usize >= p) {
+                    if let Some(slot) = x.node.program().pipelines[m as usize].produces() {
+                        x.node.keep_member(slot);
+                        x.node.reset_in_place(slot);
+                    }
+                }
+            }
+            run(e, x, b, p)
+        };
+        let run = &mut run;
         let r = self.run_nested_with(exec, binding, members, needs.lazy.then_some(&lazy_of as &dyn Fn(&Program, u16) -> Option<u16>), run);
         exec.node.rerun_keep_end(keep);
         exec.node.rerun_done(members);
@@ -1982,7 +2053,7 @@ impl Entry {
         // D732: a COPY mark's scan emits the stopped row's stored datum alone
         node.set_copies(Some(r.positions));
         let empty_past = past_words(node.program().pipelines.len());
-        let mut exec = Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id, slot_salt: None, lease: r.lease, empty: 0, empty_past, resume_next: false, nest_owner: NO_OWNER, pull_end: usize::MAX, shared: Vec::new() }; // alloc: Exec
+        let mut exec = Exec { node, key, state: ExecState::Ready, calls: 0, next_pipeline: 0, binding_id, slot_salt: None, lease: r.lease, empty: 0, skipped: 0, empty_left: 0, empty_past, resume_next: false, nest_owner: NO_OWNER, pull_end: usize::MAX, shared: Vec::new() }; // alloc: Exec
         let mut ran = Ok(());
         while exec.next_pipeline < stopped && ran.is_ok() {
             let q = exec.next_pipeline;
