@@ -203,3 +203,204 @@ v|string_agg
 (5 rows)
 
 step done: COMMIT;
+
+starting permutation: ones interall exceptallrev nestedset limited looped texts calledkey calledfilter
+step ones: BEGIN; SET LOCAL enable_hashagg = off; CREATE TEMP TABLE a AS SELECT i v FROM generate_series(1,6) i; CREATE TEMP TABLE b AS SELECT i v FROM generate_series(2,9) i; DECLARE c CURSOR FOR SELECT v, count(*) FROM (SELECT v FROM a INTERSECT SELECT v FROM b) q GROUP BY v; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 1 FROM c; ROLLBACK;
+v|count
+-+-----
+2|    1
+(1 row)
+
+v|count
+-+-----
+3|    1
+(1 row)
+
+v|count
+-+-----
+4|    1
+(1 row)
+
+v|count
+-+-----
+5|    1
+(1 row)
+
+v|count
+-+-----
+6|    1
+(1 row)
+
+v|count
+-+-----
+(0 rows)
+
+v|count
+-+-----
+(0 rows)
+
+step interall: BEGIN; SET LOCAL enable_hashagg = off; CREATE TEMP TABLE a AS SELECT i % 4 v, i % 2 w FROM generate_series(1,48) i; CREATE TEMP TABLE b AS SELECT i % 4 v, i % 2 w FROM generate_series(1,20) i; DECLARE c CURSOR FOR SELECT v, count(*), sum(w) FROM (SELECT v, w FROM a INTERSECT ALL SELECT v, w FROM b) q GROUP BY v; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 1 FROM c; ROLLBACK;
+v|count|sum
+-+-----+---
+0|    5|  0
+(1 row)
+
+v|count|sum
+-+-----+---
+1|    5|  5
+(1 row)
+
+v|count|sum
+-+-----+---
+2|    5|  0
+(1 row)
+
+v|count|sum
+-+-----+---
+3|    5|  5
+(1 row)
+
+v|count|sum
+-+-----+---
+(0 rows)
+
+step exceptallrev: BEGIN; SET LOCAL enable_hashagg = off; CREATE TEMP TABLE a AS SELECT i % 5 v, i % 3 w FROM generate_series(1,60) i; CREATE TEMP TABLE b AS SELECT i % 5 v, i % 3 w FROM generate_series(1,17) i; DECLARE c CURSOR FOR SELECT v, count(*), sum(w) FROM (SELECT v, w FROM a EXCEPT ALL SELECT v, w FROM b) q GROUP BY v; FETCH 1 FROM c; FETCH 2 FROM c; FETCH 1 FROM c; FETCH ALL FROM c; ROLLBACK;
+v|count|sum
+-+-----+---
+0|    9|  9
+(1 row)
+
+v|count|sum
+-+-----+---
+1|    8|  8
+2|    8|  7
+(2 rows)
+
+v|count|sum
+-+-----+---
+3|    9|  9
+(1 row)
+
+v|count|sum
+-+-----+---
+4|    9|  9
+(1 row)
+
+step nestedset: BEGIN; SET LOCAL enable_hashagg = off; CREATE TEMP TABLE a AS SELECT i % 6 v, i % 5 w FROM generate_series(1,90) i; DECLARE c CURSOR FOR SELECT v, count(*), sum(w) FROM ((SELECT v, w FROM a INTERSECT ALL SELECT v, w FROM a WHERE w < 4) EXCEPT ALL SELECT v, w FROM a WHERE w = 2) q GROUP BY v; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 1 FROM c; FETCH ALL FROM c; ROLLBACK;
+v|count|sum
+-+-----+---
+0|    9| 12
+(1 row)
+
+v|count|sum
+-+-----+---
+1|    9| 12
+(1 row)
+
+v|count|sum
+-+-----+---
+2|    9| 12
+(1 row)
+
+v|count|sum
+-+-----+---
+3|    9| 12
+4|    9| 12
+5|    9| 12
+(3 rows)
+
+step limited: BEGIN; SET LOCAL enable_hashagg = off; CREATE TEMP TABLE a AS SELECT i % 6 v, i w FROM generate_series(1,60) i; DECLARE c CURSOR FOR SELECT v, count(*), sum(w) FROM (SELECT v, w FROM a INTERSECT SELECT v, w FROM a ORDER BY v, w LIMIT 33 OFFSET 4) q GROUP BY v; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 1 FROM c; FETCH ALL FROM c; ROLLBACK;
+v|count|sum
+-+-----+---
+0|    6|270
+(1 row)
+
+v|count|sum
+-+-----+---
+1|   10|280
+(1 row)
+
+v|count|sum
+-+-----+---
+2|   10|290
+(1 row)
+
+v|count|sum
+-+-----+---
+3|    7|147
+(1 row)
+
+step looped: BEGIN; CREATE TEMP TABLE a AS SELECT i % 120 v, i w FROM generate_series(1,600) i; DO $$ DECLARE r record; n int := 0; t bigint := 0; BEGIN SET LOCAL enable_hashagg = off; FOR r IN SELECT v, count(*) k, sum(w) s FROM (SELECT v, w FROM a EXCEPT SELECT v, w FROM a WHERE w % 7 = 0) q GROUP BY v LOOP n := n + 1; t := t + r.k * 1000000 + r.s; END LOOP; RAISE NOTICE '% %', n, t; END $$; SELECT count(*), sum(k * 1000000 + s) FROM (SELECT v, count(*) k, sum(w) s FROM a WHERE w % 7 <> 0 GROUP BY v) q; ROLLBACK;
+s: NOTICE:  120 515154715
+count|      sum
+-----+---------
+  120|515154715
+(1 row)
+
+step texts: BEGIN; SET LOCAL enable_hashagg = off; CREATE TEMP TABLE a AS SELECT CASE WHEN i % 6 = 0 THEN NULL ELSE repeat(chr(96 + i % 6), 40) END v, i % 9 w FROM generate_series(1,90) i; DECLARE c CURSOR FOR SELECT left(v, 3), count(*), sum(w) FROM (SELECT v, w FROM a EXCEPT SELECT v, w FROM a WHERE w = 4) q GROUP BY v; FETCH 1 FROM c; FETCH 1 FROM c; FETCH 3 FROM c; FETCH ALL FROM c; ROLLBACK;
+left|count|sum
+----+-----+---
+aaa |    2|  8
+(1 row)
+
+left|count|sum
+----+-----+---
+bbb |    3| 15
+(1 row)
+
+left|count|sum
+----+-----+---
+ccc |    3|  9
+ddd |    2|  8
+eee |    3| 15
+(3 rows)
+
+left|count|sum
+----+-----+---
+    |    3|  9
+(1 row)
+
+step calledkey: BEGIN; SET LOCAL enable_hashagg = off; CREATE TEMP TABLE f(a int); INSERT INTO f SELECT i / 3 a FROM generate_series(0, 11) i; CREATE TEMP SEQUENCE s1; DECLARE c CURSOR FOR SELECT a, count(*), sum(n) FROM (SELECT a, nextval('s1') n FROM (SELECT a FROM f ORDER BY a OFFSET 0) x) q GROUP BY a; FETCH 1 FROM c; FETCH 1 FROM c; FETCH ALL FROM c; SELECT last_value FROM s1; ROLLBACK;
+a|count|sum
+-+-----+---
+0|    3|  6
+(1 row)
+
+a|count|sum
+-+-----+---
+1|    3| 15
+(1 row)
+
+a|count|sum
+-+-----+---
+2|    3| 24
+3|    3| 33
+(2 rows)
+
+last_value
+----------
+        12
+(1 row)
+
+step calledfilter: BEGIN; SET LOCAL enable_hashagg = off; CREATE TEMP TABLE f(a int); INSERT INTO f SELECT i / 3 a FROM generate_series(0, 11) i; CREATE TEMP SEQUENCE s2; DECLARE c CURSOR FOR SELECT a, count(*) FROM (SELECT a FROM f ORDER BY a OFFSET 0) x WHERE nextval('s2') % 5 <> 0 GROUP BY a; FETCH 1 FROM c; FETCH 1 FROM c; FETCH ALL FROM c; SELECT last_value FROM s2; ROLLBACK;
+a|count
+-+-----
+0|    3
+(1 row)
+
+a|count
+-+-----
+1|    2
+(1 row)
+
+a|count
+-+-----
+2|    3
+3|    2
+(2 rows)
+
+last_value
+----------
+        12
+(1 row)
+

@@ -172,14 +172,22 @@ pub(crate) fn make<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, j: usize) -> PgBox<'g,
 }
 
 /// D3539: a streamed group's re-entry word (`StepMech::reentry`) when an expanding op (a join, a set-returning
-/// function, a set operation) sits below it in pipeline `k`. A stop inside the hand-on leaves with the cursor at the
-/// row that closed the group, and that row is not folded yet: the expanding step must hand the same row on again on the
-/// resumed call rather than continue past it, as after a later expanding step that stopped inside (D688), or the row is
-/// lost to its group (a cursor's FETCH, a PL/pgSQL FOR loop over a grouped merge join). Only in a pipeline made under
-/// its own identity: a nest inner's group re-enters by its owner's walk (rerun/inner.rs `Held`, D1018) on the same step
-/// word.
+/// function, a set operation) sits below it in pipeline `k`, or something volatile is evaluated there. A stop inside
+/// the hand-on leaves with the cursor at the row that closed the group, and that row is not folded yet: the expanding
+/// step must hand the same row on again on the resumed call rather than continue past it, as after a later expanding
+/// step that stopped inside (D688), or the row is lost to its group (a cursor's FETCH, a PL/pgSQL FOR loop over a
+/// grouped merge join); and the row's volatile values are the ones already computed (stop.rs `held`), or nextval counts
+/// it twice. Only in a pipeline made under its own identity: a nest inner's group re-enters by its owner's walk
+/// (rerun/inner.rs `Held`, D1018) on the same step word.
 fn again(px: &mut Px<'_, '_>, k: usize, j: usize) -> Option<i32> {
-    let below = px.gx.pipelines()[k].ops[..j].iter().any(|o| matches!(o, Op::Join(_) | Op::Srf(_) | Op::SetOp(_)));
+    let volatile = |n: types_nodes::Node<'_>| crate::effects::volatile(px.gx, n);
+    let below = px.gx.pipelines()[k].ops[..j].iter().any(|o| match o {
+        Op::Join(_) | Op::Srf(_) | Op::SetOp(_) => true,
+        Op::Filter(n) => volatile(*n),
+        Op::Project(l) => l.iter().any(volatile),
+        Op::SubPlan(d) => d.effects().acts,
+        _ => false,
+    });
     (below && px.ident(k) == k).then(|| crate::frame::stop::resume_word(px, crate::frame::stop::ResumeWord::StepOffset { k, j: crate::frame::px::key_j(j) }))
 }
 
