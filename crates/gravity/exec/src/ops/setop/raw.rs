@@ -91,8 +91,9 @@ pub(crate) fn region_count(r: &[u8], sent: usize) -> Option<i64> {
     unsafe {
         let t = HashAgg::view(r.as_ptr());
         if table_kind(r.as_ptr()) != TABLE_AGG {
-            // a region no row reached: zeroed, never laid out (the record host lays it out at the side's first row)
-            return (t.cap == 0 && r.iter().all(|&b| b == 0)).then_some(0);
+            // a region no row reached: never laid out (the record host lays it out at the side's first row). Its header is
+            // zeroed but for an armed one's size, and past it lies what the slot held before (an earlier hash build's rows)
+            return (t.cap == 0 && table_kind(r.as_ptr()) == 0).then_some(0);
         }
         if t.len == 0 {
             return Some(0);

@@ -386,6 +386,16 @@ mod tests {
             rec.add_count(j, 1);
             assert_eq!(region_count(bytes(), sent), Some(n), "{n} rows");
         }
+        // a slot an earlier breaker filled, opened again (its first 128 bytes zeroed) and reached by no row
+        let mut used = vec![!0u64; 64]; // alloc: Cold
+        used[..16].fill(0);
+        let p = used.as_mut_ptr() as *mut u8;
+        // SAFETY: `used` is 512 initialized, 8-aligned bytes, alive for the test and reached through `p` alone
+        let region = || unsafe { core::slice::from_raw_parts(p, 512) };
+        assert_eq!(region_count(region(), sent), Some(0), "nothing laid out over an earlier table's bytes");
+        // SAFETY: as above
+        unsafe { HashAgg::arm(p, 512) };
+        assert_eq!(region_count(region(), sent), Some(0), "nothing laid out in a share's region, armed with its size");
     }
 
     /// D2197: an InitPlan's or a pulled CTE's set op is deferred, and lowerv4's renumber_deferred renames its sides' slots
