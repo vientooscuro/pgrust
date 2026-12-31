@@ -1,0 +1,635 @@
+Parsed test spec with 2 sessions
+
+starting permutation: one b c1 upn c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1: UPDATE cgr_t SET k = 2, v = 10 WHERE id = 1;
+step upn: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step upn: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|10|    
+(1 row)
+
+
+starting permutation: one b c1 upe c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1: UPDATE cgr_t SET k = 2, v = 10 WHERE id = 1;
+step upe: UPDATE cgr_t t SET note = note || 'hit' WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|10|    
+(1 row)
+
+
+starting permutation: one b c1 upt c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1: UPDATE cgr_t SET k = 2, v = 10 WHERE id = 1;
+step upt: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v AND (SELECT count(*) FROM c) < 3); <waiting ...>
+step c: COMMIT;
+step upt: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|10|    
+(1 row)
+
+
+starting permutation: one b c1 den c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1: UPDATE cgr_t SET k = 2, v = 10 WHERE id = 1;
+step den: DELETE FROM cgr_t t WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step den: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|10|    
+(1 row)
+
+
+starting permutation: one b c1 dee c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1: UPDATE cgr_t SET k = 2, v = 10 WHERE id = 1;
+step dee: DELETE FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|10|    
+(1 row)
+
+
+starting permutation: one b c1 men c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1: UPDATE cgr_t SET k = 2, v = 10 WHERE id = 1;
+step men: MERGE INTO cgr_t t USING (VALUES (1), (2)) s (id) ON t.id = s.id WHEN MATCHED AND NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v) THEN UPDATE SET note = note || 'hit'; <waiting ...>
+step c: COMMIT;
+step men: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|10|hit 
+(1 row)
+
+
+starting permutation: one b c1 fue c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1: UPDATE cgr_t SET k = 2, v = 10 WHERE id = 1;
+step fue: SELECT id, k, v, note FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v) FOR UPDATE;
+id|k|v|note
+--+-+-+----
+(0 rows)
+
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|10|    
+(1 row)
+
+
+starting permutation: one b c1 exn c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1: UPDATE cgr_t SET k = 2, v = 10 WHERE id = 1;
+step exn: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c WHERE m >= t.v)); <waiting ...>
+step c: COMMIT;
+step exn: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|10|    
+(1 row)
+
+
+starting permutation: one b c1 exe c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1: UPDATE cgr_t SET k = 2, v = 10 WHERE id = 1;
+step exe: DELETE FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c WHERE m >= t.v));
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|10|    
+(1 row)
+
+
+starting permutation: one b c1b upn c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1b: UPDATE cgr_t SET k = 2, v = 20 WHERE id = 1;
+step upn: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step upn: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|20|hit 
+(1 row)
+
+
+starting permutation: one b c1b upe c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1b: UPDATE cgr_t SET k = 2, v = 20 WHERE id = 1;
+step upe: UPDATE cgr_t t SET note = note || 'hit' WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|20|    
+(1 row)
+
+
+starting permutation: one b c1b upt c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1b: UPDATE cgr_t SET k = 2, v = 20 WHERE id = 1;
+step upt: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v AND (SELECT count(*) FROM c) < 3); <waiting ...>
+step c: COMMIT;
+step upt: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|20|hit 
+(1 row)
+
+
+starting permutation: one b c1b den c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1b: UPDATE cgr_t SET k = 2, v = 20 WHERE id = 1;
+step den: DELETE FROM cgr_t t WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step den: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|v|note
+--+-+-+----
+(0 rows)
+
+
+starting permutation: one b c1b dee c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1b: UPDATE cgr_t SET k = 2, v = 20 WHERE id = 1;
+step dee: DELETE FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|20|    
+(1 row)
+
+
+starting permutation: one b c1b men c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1b: UPDATE cgr_t SET k = 2, v = 20 WHERE id = 1;
+step men: MERGE INTO cgr_t t USING (VALUES (1), (2)) s (id) ON t.id = s.id WHEN MATCHED AND NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v) THEN UPDATE SET note = note || 'hit'; <waiting ...>
+step c: COMMIT;
+step men: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|20|    
+(1 row)
+
+
+starting permutation: one b c1b fue c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1b: UPDATE cgr_t SET k = 2, v = 20 WHERE id = 1;
+step fue: SELECT id, k, v, note FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v) FOR UPDATE;
+id|k|v|note
+--+-+-+----
+(0 rows)
+
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|20|    
+(1 row)
+
+
+starting permutation: one b c1b exn c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1b: UPDATE cgr_t SET k = 2, v = 20 WHERE id = 1;
+step exn: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c WHERE m >= t.v)); <waiting ...>
+step c: COMMIT;
+step exn: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|20|hit 
+(1 row)
+
+
+starting permutation: one b c1b exe c sel
+step one: INSERT INTO cgr_t VALUES (1, 1, 100, '');
+step b: BEGIN;
+step c1b: UPDATE cgr_t SET k = 2, v = 20 WHERE id = 1;
+step exe: DELETE FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c WHERE m >= t.v));
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|20|    
+(1 row)
+
+
+starting permutation: two b c2 upn c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step upn: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step upn: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|hit 
+(2 rows)
+
+
+starting permutation: two b c2 upe c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step upe: UPDATE cgr_t t SET note = note || 'hit' WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|hit 
+ 2|2|101|    
+(2 rows)
+
+
+starting permutation: two b c2 upt c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step upt: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v AND (SELECT count(*) FROM c) < 3); <waiting ...>
+step c: COMMIT;
+step upt: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|hit 
+(2 rows)
+
+
+starting permutation: two b c2 den c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step den: DELETE FROM cgr_t t WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step den: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|1|10|    
+(1 row)
+
+
+starting permutation: two b c2 dee c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step dee: DELETE FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 2|2|101|    
+(1 row)
+
+
+starting permutation: two b c2 men c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step men: MERGE INTO cgr_t t USING (VALUES (1), (2)) s (id) ON t.id = s.id WHEN MATCHED AND NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v) THEN UPDATE SET note = note || 'hit'; <waiting ...>
+step c: COMMIT;
+step men: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|hit 
+(2 rows)
+
+
+starting permutation: two b c2 fue c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step fue: SELECT id, k, v, note FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v) FOR UPDATE;
+id|k| v|note
+--+-+--+----
+ 1|1|10|    
+(1 row)
+
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|    
+(2 rows)
+
+
+starting permutation: two b c2 exn c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step exn: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c WHERE m >= t.v)); <waiting ...>
+step c: COMMIT;
+step exn: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|hit 
+(2 rows)
+
+
+starting permutation: two b c2 exe c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step exe: DELETE FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c WHERE m >= t.v));
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 2|2|101|    
+(1 row)
+
+
+starting permutation: hit b c2 upn c sel
+step hit: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 20, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step upn: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|    
+(2 rows)
+
+
+starting permutation: hit b c2 upe c sel
+step hit: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 20, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step upe: UPDATE cgr_t t SET note = note || 'hit' WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step upe: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|hit 
+ 2|2|101|    
+(2 rows)
+
+
+starting permutation: hit b c2 upt c sel
+step hit: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 20, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step upt: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v AND (SELECT count(*) FROM c) < 3);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|    
+(2 rows)
+
+
+starting permutation: hit b c2 den c sel
+step hit: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 20, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step den: DELETE FROM cgr_t t WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|    
+(2 rows)
+
+
+starting permutation: hit b c2 dee c sel
+step hit: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 20, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step dee: DELETE FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step dee: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 2|2|101|    
+(1 row)
+
+
+starting permutation: hit b c2 men c sel
+step hit: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 20, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step men: MERGE INTO cgr_t t USING (VALUES (1), (2)) s (id) ON t.id = s.id WHEN MATCHED AND NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v) THEN UPDATE SET note = note || 'hit';
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|    
+(2 rows)
+
+
+starting permutation: hit b c2 fun c sel
+step hit: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 20, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step fun: SELECT id, k, v, note FROM cgr_t t WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v) FOR UPDATE;
+id|k|v|note
+--+-+-+----
+(0 rows)
+
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|    
+(2 rows)
+
+
+starting permutation: hit b c2 exn c sel
+step hit: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 20, '');
+step b: BEGIN;
+step c2: UPDATE cgr_t SET v = 101 WHERE id = 2;
+step exn: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c WHERE m >= t.v));
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|101|    
+(2 rows)
+
+
+starting permutation: two b c2n upn c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2n: UPDATE cgr_t SET note = 'x' WHERE id = 2;
+step upn: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step upn: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|100|xhit
+(2 rows)
+
+
+starting permutation: two b c2n upe c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2n: UPDATE cgr_t SET note = 'x' WHERE id = 2;
+step upe: UPDATE cgr_t t SET note = note || 'hit' WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|hit 
+ 2|2|100|x   
+(2 rows)
+
+
+starting permutation: two b c2n upt c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2n: UPDATE cgr_t SET note = 'x' WHERE id = 2;
+step upt: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v AND (SELECT count(*) FROM c) < 3); <waiting ...>
+step c: COMMIT;
+step upt: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|100|xhit
+(2 rows)
+
+
+starting permutation: two b c2n den c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2n: UPDATE cgr_t SET note = 'x' WHERE id = 2;
+step den: DELETE FROM cgr_t t WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step den: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|1|10|    
+(1 row)
+
+
+starting permutation: two b c2n dee c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2n: UPDATE cgr_t SET note = 'x' WHERE id = 2;
+step dee: DELETE FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v);
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 2|2|100|x   
+(1 row)
+
+
+starting permutation: two b c2n men c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2n: UPDATE cgr_t SET note = 'x' WHERE id = 2;
+step men: MERGE INTO cgr_t t USING (VALUES (1), (2)) s (id) ON t.id = s.id WHEN MATCHED AND NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v) THEN UPDATE SET note = note || 'hit'; <waiting ...>
+step c: COMMIT;
+step men: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|100|xhit
+(2 rows)
+
+
+starting permutation: two b c2n fue c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2n: UPDATE cgr_t SET note = 'x' WHERE id = 2;
+step fue: SELECT id, k, v, note FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v) FOR UPDATE;
+id|k| v|note
+--+-+--+----
+ 1|1|10|    
+(1 row)
+
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|100|x   
+(2 rows)
+
+
+starting permutation: two b c2n exn c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2n: UPDATE cgr_t SET note = 'x' WHERE id = 2;
+step exn: UPDATE cgr_t t SET note = note || 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c WHERE m >= t.v)); <waiting ...>
+step c: COMMIT;
+step exn: <... completed>
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 1|1| 10|    
+ 2|2|100|xhit
+(2 rows)
+
+
+starting permutation: two b c2n exe c sel
+step two: INSERT INTO cgr_t VALUES (1, 1, 10, ''), (2, 2, 100, '');
+step b: BEGIN;
+step c2n: UPDATE cgr_t SET note = 'x' WHERE id = 2;
+step exe: DELETE FROM cgr_t t WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM cgr_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE EXISTS (SELECT 1 FROM c WHERE m >= t.v));
+step c: COMMIT;
+step sel: SELECT * FROM cgr_t ORDER BY id;
+id|k|  v|note
+--+-+---+----
+ 2|2|100|x   
+(1 row)
+

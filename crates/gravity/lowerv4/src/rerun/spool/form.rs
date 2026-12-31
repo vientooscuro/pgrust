@@ -707,6 +707,11 @@ pub(crate) fn reads_param(p: &gravity_decompose::PipelineNode<'_>) -> bool {
     reads_param_in(p, None, &exec_param, false)
 }
 
+/// `reads_param` of the parameters `param` looks for.
+pub(crate) fn reads_param_as(p: &gravity_decompose::PipelineNode<'_>, param: &dyn Fn(Node<'_>) -> bool) -> bool {
+    reads_param_in(p, None, param, false)
+}
+
 /// `reads_param` where `param` names an expression that reads one; `union`: a settled union's Union op reads one only when
 /// its pruning is one `union` names (rowsecurity#343, the emit filling the Material the arm copies read: it reads its
 /// feeds' record; `None`: every Union op reads one).

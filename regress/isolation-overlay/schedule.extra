@@ -612,3 +612,11 @@ test: kept-fill-left-out
 test: fused-end-top-group
 test: top-drained-again
 test: cte-initplan-gate
+test: cte-initplan-gate-recheck
+test: cte-recheck-kept
+test: top-array-kept
+test: group-over-setop-fetch
+test: union-arm-subplan
+test: setop-without-columns
+test: cte-initplan-aggregate
+test: once-probed-marks

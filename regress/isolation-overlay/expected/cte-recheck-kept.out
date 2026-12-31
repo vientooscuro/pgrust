@@ -1,0 +1,91 @@
+Parsed test spec with 2 sessions
+
+starting permutation: i34 b u34 q34 c sel
+step i34: INSERT INTO r_t VALUES (1,1,100,''),(2,2,100,'');
+step b: BEGIN;
+step u34: UPDATE r_t SET v = 11 WHERE id = 1; UPDATE r_t SET v = 10 WHERE id = 2;
+step q34: UPDATE r_t t SET note = 'hit' WHERE v = 100 OR EXISTS (WITH c AS MATERIALIZED (SELECT m FROM r_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step q34: <... completed>
+step sel: SELECT * FROM r_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|1|11|    
+ 2|2|10|hit 
+(2 rows)
+
+
+starting permutation: i36o b u36o q36o c sel
+step i36o: INSERT INTO r_t VALUES (1,2,20,'');
+step b: BEGIN;
+step u36o: UPDATE r_t SET k = 1, v = 20 WHERE id = 1;
+step q36o: UPDATE r_t t SET note = 'hit' WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM r_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT m FROM c ORDER BY m LIMIT 1) <= t.v); <waiting ...>
+step c: COMMIT;
+step q36o: <... completed>
+step sel: SELECT * FROM r_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|1|20|hit 
+(1 row)
+
+
+starting permutation: i37 b u37 q37 c sel
+step i37: INSERT INTO r_t VALUES (1,2,20,'');
+step b: BEGIN;
+step u37: UPDATE r_t SET note = 'x' WHERE id = 1;
+step q37: UPDATE r_t t SET note = note || 'hit' WHERE EXISTS (WITH c AS MATERIALIZED (SELECT m FROM r_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v AND EXISTS (SELECT 1 FROM c WHERE m > 1)); <waiting ...>
+step c: COMMIT;
+step q37: <... completed>
+step sel: SELECT * FROM r_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|20|xhit
+(1 row)
+
+
+starting permutation: i40 b u40 q40 c sel
+step i40: INSERT INTO r_t VALUES (1,1,10,''),(2,2,100,''),(3,1,10,''),(4,2,20,''),(5,2,21,'');
+step b: BEGIN;
+step u40: UPDATE r_t SET k = 1, v = 20 WHERE id = 2;
+step q40: UPDATE r_t t SET note = 'hit' WHERE NOT EXISTS (WITH c AS MATERIALIZED (SELECT m FROM r_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step q40: <... completed>
+step sel: SELECT * FROM r_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|1|10|    
+ 2|1|20|    
+ 3|1|10|    
+ 4|2|20|    
+ 5|2|21|hit 
+(5 rows)
+
+
+starting permutation: i41 b u41 q41 c sel
+step i41: INSERT INTO r_t VALUES (1,1,10,''),(2,2,35,'');
+step b: BEGIN;
+step u41: UPDATE r_t SET note = 'x';
+step q41: MERGE INTO r_t t USING (VALUES (1),(2)) s(id) ON t.id = s.id WHEN MATCHED AND EXISTS (WITH c AS MATERIALIZED (SELECT m FROM r_g g WHERE g.k = t.k) SELECT 1 FROM r_one WHERE (SELECT sum(m) FROM c) = t.v) THEN UPDATE SET note = note || 'hit'; <waiting ...>
+step c: COMMIT;
+step q41: <... completed>
+step sel: SELECT * FROM r_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|1|10|xhit
+ 2|2|35|xhit
+(2 rows)
+
+
+starting permutation: i42 b u42 q42 c sel
+step i42: INSERT INTO r_t VALUES (1,1,0,'');
+step b: BEGIN;
+step u42: UPDATE r_t SET k = 2, v = 20 WHERE id = 1;
+step q42: UPDATE r_t t SET note = 'hit' WHERE v = 0 AND k = 1 OR EXISTS (WITH c AS MATERIALIZED (SELECT m FROM r_g g WHERE g.k = t.k) SELECT 1 FROM c WHERE t.v > 5 AND (SELECT max(m) FROM c) = t.v); <waiting ...>
+step c: COMMIT;
+step q42: <... completed>
+step sel: SELECT * FROM r_t ORDER BY id;
+id|k| v|note
+--+-+--+----
+ 1|2|20|hit 
+(1 row)
+

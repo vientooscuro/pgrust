@@ -91,7 +91,7 @@ unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: u64) -> i64
                 ERROR
             }
         },
-        abi::OP_RERUN_REARM => match decide(rt, ctx, true) {
+        abi::OP_RERUN_REARM => match decide(rt, ctx, true, true) {
             Ok(()) => 0,
             Err(e) => {
                 gravity_fn::stash_error(e);
@@ -138,6 +138,7 @@ pub(super) fn held(rt: &RerunRt, ctx: *mut Ctx) -> PgResult<bool> {
         return hold(rt, ctx);
     }
     rt.evaluated.set(true);
+    rt.started.set(true);
     rt.unread.set(false);
     unmark(rt, params(ctx)?);
     Ok(false)
@@ -155,7 +156,9 @@ fn hold(rt: &RerunRt, ctx: *mut Ctx) -> PgResult<bool> {
     let p = params(ctx)?;
     // SAFETY: as `unmark`'s
     let read = |w: usize| unsafe { *p.add(w) };
-    if rt.runs.get() == 0 {
+    // neither the statement nor a recheck before evaluated the subquery: this one fills its stores, the next ones keep them
+    if !rt.started.replace(true) {
+        fills(rt);
         return Ok(false);
     }
     let mut whole = None;
@@ -183,14 +186,27 @@ fn hold(rt: &RerunRt, ctx: *mut Ctx) -> PgResult<bool> {
             rt.unread.set(true);
         }
         unmark(rt, p);
+        fills(rt);
         return Ok(false);
     }
+    // (one only another CTE's plan reads is filled by that plan, which a kept store leaves out)
+    if rt.stores.iter().any(|s| s.by_init && !s.inner) {
+        return refused("keeps a CTE its InitPlan would fill again");
+    }
     for (s, kept) in rt.stores.iter().zip(rt.held.borrow().iter().flatten()).filter(|x| !x.0.inner) {
-        let (Some(base), Some(kept)) = (s.base, kept) else { return refused("reads again a CTE this recheck pulled") };
+        let (Some(base), Some(kept)) = (s.base, kept) else { return refused("reads again a CTE this recheck filled") };
         // SAFETY: a SubCte proto's four parameter words, laid by the program and stored by its code the same way
         kept.iter().enumerate().for_each(|(i, &w)| unsafe { *p.add(base + i) = w });
     }
     Ok(true)
+}
+
+/// A recheck starts to fill the stores: their words as it began hold no longer, until a run is through (`refilled`). A
+/// one-time qual that fails leaves them to the InitPlans that read them.
+fn fills(rt: &RerunRt) {
+    if let Some(kept) = rt.held.borrow_mut().as_mut() {
+        kept.iter_mut().for_each(|k| *k = None);
+    }
 }
 
 /// A recheck's run filled the stores: its next run of the set reads these rows.

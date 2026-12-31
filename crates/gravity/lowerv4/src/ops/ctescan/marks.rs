@@ -21,10 +21,11 @@ pub(crate) fn of(gx: &Gx<'_, '_>, set: usize, k: usize) -> u64 {
     }
     let owner = crate::rerun::sets::owner_op(gx, set);
     let mut again = false;
-    match takers(gx, k).filter(|t| owner.is_some() && !t.is_empty() && t.iter().all(|&q| asked(gx, k, q, owner, &mut again))) {
+    match takers(gx, k).filter(|t| owner.is_some() && !t.is_empty() && t.iter().all(|&q| asked(gx, (set, k), q, owner, &mut again))) {
         Some(t) => {
             let by_place = matches!(t[..], [q] if same(gx, q));
-            u64::from(again) * SUBCTE_RESCANNED | u64::from(by_place) * SUBCTE_SAME
+            // several readers of a store PostgreSQL's recheck clears at each one's rescan: as one that reads it again
+            u64::from(again || t.len() > 1) * SUBCTE_RESCANNED | u64::from(by_place) * SUBCTE_SAME
         }
         None => SUBCTE_INEXACT,
     }
@@ -78,7 +79,7 @@ fn takers<'g>(gx: &Gx<'g, '_>, k: usize) -> Option<PgVec<'g, usize>> {
 
 /// Whether pipeline `q`'s rows are asked for at every evaluation of the set's owner op `owner`, to `q`'s end or to where
 /// PostgreSQL's plan stops too; `again` when a nested loop may ask for them several times in one.
-fn asked(gx: &Gx<'_, '_>, k: usize, mut q: usize, owner: Option<(usize, usize)>, again: &mut bool) -> bool {
+fn asked(gx: &Gx<'_, '_>, (set, k): (usize, usize), mut q: usize, owner: Option<(usize, usize)>, again: &mut bool) -> bool {
     let ps = gx.pipelines();
     let mut own = true; // `q` runs inside the evaluation as far as asked, not yet through a product made whole
     loop {
@@ -100,6 +101,9 @@ fn asked(gx: &Gx<'_, '_>, k: usize, mut q: usize, owner: Option<(usize, usize)>,
             q = at.0;
             continue;
         }
+        if init_asked(gx, set, q, owner) {
+            return true;
+        }
         let (Some(end), Some(slot)) = (crate::frame::iface::end_breaker(gx, q), p.desc.produces()) else { return false };
         match end {
             // another CTE's plan: its own readers' marks say whether PostgreSQL ran it
@@ -117,6 +121,30 @@ fn asked(gx: &Gx<'_, '_>, k: usize, mut q: usize, owner: Option<(usize, usize)>,
         }
         (q, own) = (c, false);
     }
+}
+
+/// Whether pipeline `q` ends an InitPlan whose value the evaluation itself alone reads (a one-time qual, a filter of the
+/// owner's inner): it runs at the first read, as PostgreSQL's does, and reads its input as far. An aggregate reads a CTE to
+/// its end, so the store is whole; an EXISTS stops at its first row, and its mark says begun: the recheck is then refused
+/// (`SUBCTE_SAME` aside), where PostgreSQL would go on filling that store for the newest version.
+fn init_asked(gx: &Gx<'_, '_>, set: usize, q: usize, owner: Option<(usize, usize)>) -> bool {
+    let Some(i) = gx.graph.init_plans.iter().find(|i| i.pipeline as usize == q && !matches!(i.link, SubLink::Cte)) else { return false };
+    let reads = |n: types_nodes::Node<'_>| {
+        let mut hit = false;
+        let known = gravity_decompose::expr::walk(n, &mut |x| {
+            hit |= x.as_param().is_some_and(|p| p.paramid == i.param || i.params.iter().any(|id| id == p.paramid));
+            true
+        });
+        hit || !known
+    };
+    let ps = gx.pipelines();
+    let gated = |p: &PipelineNode<'_>| p.ops.iter().any(|o| matches!(o, Op::Gate(n) if reads(*n)));
+    // its parameters live in the subquery's plan: of the graph's pipelines only the set's members can read them
+    let inside = |r: usize| r >= ps.len() || gx.graph.reruns[set].pipelines.contains(&(r as u16));
+    (0..ps.end()).filter(|&r| r != q && inside(r)).all(|r| {
+        let own = r.checked_sub(ps.len()).and_then(|x| ps.inners().get(x).map(|e| Some(e.0) == owner)).unwrap_or(false);
+        own || ps.get(r).is_some_and(|p| !gated(p) && !crate::rerun::spool::form::reads_param_as(p, &reads))
+    })
 }
 
 /// Whether op `o` of pipeline `q`, on a reader of CTE `k`'s way to the evaluation, asks its rows as PostgreSQL's node does.
