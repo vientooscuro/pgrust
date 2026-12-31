@@ -603,3 +603,4 @@ test: write-cte-own-types
 
 test: lateral-join-order
 test: plan-cancelled
+test: rows-without-columns

@@ -354,7 +354,9 @@ impl Shape {
         let (keys, spec) = crate::rep::keylane::keys(node, keys, tlist, &tails, &proc);
         // V4R-386 / V4R-548: a hosted key (an enum word, a collated name), or a tail from key 4 or past a `SortSpec`'s reach, makes a var run of no var column (its entry rides the table): its record word last
         (rec_off, at) = if !var && keys.iter().enumerate().any(|(i, x)| crate::rep::keylane::var_key(i, x.tail, x.proc) || x.far != 0) { (at, at + 8) } else { (rec_off, at) };
-        Shape { cols: out, keys, row_bytes: at, spec, rec_off }
+        // a row of no column and no key (a merge without a clause over a join none of whose columns is read) is one word still:
+        // a run counts its room in rows
+        Shape { cols: out, keys, row_bytes: at.max(8), spec, rec_off }
     }
 
     /// The emit table on the stack (`table`).

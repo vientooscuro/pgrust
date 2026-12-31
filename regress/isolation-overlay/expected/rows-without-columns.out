@@ -1,0 +1,346 @@
+Parsed test spec with 1 sessions
+
+starting permutation: right crossed full nested empty onlyright limited large stored hashed topped presorted appended setops recursive grouped window lateral rows small large crossed stored hashed topped presorted appended setops recursive grouped window lateral rows merged right stored hashed topped presorted appended setops recursive grouped window lateral rows bare right crossed stored hashed topped presorted appended setops recursive grouped window lateral rows
+step right: SELECT count(*) FROM rwc_a x FULL JOIN (rwc_c y RIGHT JOIN rwc_b z ON y.b < z.a) ON true;
+count
+-----
+   24
+(1 row)
+
+step crossed: SELECT count(*), count(x.a) FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true;
+count|count
+-----+-----
+   60|   45
+(1 row)
+
+step full: SELECT count(*) FROM rwc_a x FULL JOIN (rwc_c y FULL JOIN rwc_b z ON y.b = z.a) ON true;
+count
+-----
+   20
+(1 row)
+
+step nested: SELECT x.a, count(*) FROM rwc_a x FULL JOIN (rwc_c y JOIN (rwc_b z LEFT JOIN rwc_a w ON z.a = w.b) ON true) ON true GROUP BY 1 ORDER BY 1;
+a|count
+-+-----
+1|   15
+2|   30
+ |   15
+(3 rows)
+
+step empty: SELECT count(*), count(x.a) FROM rwc_a x FULL JOIN (rwc_c y JOIN rwc_e z ON true) ON true;
+count|count
+-----+-----
+    4|    3
+(1 row)
+
+step onlyright: SELECT count(*), count(x.a) FROM rwc_e x FULL JOIN (rwc_c y JOIN rwc_b z ON y.a = z.a) ON true;
+count|count
+-----+-----
+    2|    0
+(1 row)
+
+step limited: SELECT count(*) FROM (SELECT 1 FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true LIMIT 17) q;
+count
+-----
+   17
+(1 row)
+
+step large: SELECT count(*) FROM rwc_a x FULL JOIN (rwc_l y JOIN rwc_l z ON y.a = z.a) ON true;
+ count
+------
+280000
+(1 row)
+
+step stored: WITH c AS MATERIALIZED (SELECT FROM rwc_a y JOIN rwc_b z ON true) SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM c x JOIN c y ON true);
+count|count
+-----+-----
+   20|  400
+(1 row)
+
+step hashed: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT y.a FROM rwc_c y CROSS JOIN rwc_b z) q ON x.a = q.a;
+count
+-----
+   21
+(1 row)
+
+step topped: SELECT count(*) FROM (SELECT FROM rwc_a y JOIN rwc_b z ON true ORDER BY y.a, z.b LIMIT 7) q;
+count
+-----
+    7
+(1 row)
+
+step presorted: SELECT count(*) FROM (SELECT FROM (SELECT a, b FROM rwc_l ORDER BY a OFFSET 0) q ORDER BY a, b LIMIT 90) r FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true;
+count
+-----
+ 1350
+(1 row)
+
+step appended: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT FROM rwc_c y JOIN rwc_b z ON true UNION ALL SELECT FROM rwc_a) q ON true;
+count
+-----
+   76
+(1 row)
+
+step setops: SELECT (SELECT count(*) FROM (SELECT FROM rwc_a UNION SELECT FROM rwc_b) q), (SELECT count(*) FROM (SELECT FROM rwc_a INTERSECT ALL SELECT FROM rwc_c) q), (SELECT count(*) FROM (SELECT FROM rwc_b EXCEPT ALL SELECT FROM rwc_c) q);
+count|count|count
+-----+-----+-----
+    1|    3|    2
+(1 row)
+
+step recursive: WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT count(*) FROM rwc_a x FULL JOIN (r CROSS JOIN rwc_c y) ON true;
+count
+-----
+   48
+(1 row)
+
+step grouped: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT FROM rwc_l y JOIN rwc_c z ON y.a = z.a GROUP BY y.a) q ON true;
+count
+-----
+    8
+(1 row)
+
+step window: SELECT count(*) FROM (SELECT count(*) OVER () FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true) q;
+count
+-----
+   60
+(1 row)
+
+step lateral: SELECT z.a, n FROM rwc_b z CROSS JOIN LATERAL (SELECT count(*) n FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_a w) ON true WHERE x.a IS DISTINCT FROM z.a) q ORDER BY 1, 2;
+a| n
+-+--
+0|48
+1|36
+2|24
+3|48
+ |36
+(5 rows)
+
+step rows: SELECT FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_e z) ON true;
+step small: SET work_mem = '64kB';
+step large: SELECT count(*) FROM rwc_a x FULL JOIN (rwc_l y JOIN rwc_l z ON y.a = z.a) ON true;
+ count
+------
+280000
+(1 row)
+
+step crossed: SELECT count(*), count(x.a) FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true;
+count|count
+-----+-----
+   60|   45
+(1 row)
+
+step stored: WITH c AS MATERIALIZED (SELECT FROM rwc_a y JOIN rwc_b z ON true) SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM c x JOIN c y ON true);
+count|count
+-----+-----
+   20|  400
+(1 row)
+
+step hashed: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT y.a FROM rwc_c y CROSS JOIN rwc_b z) q ON x.a = q.a;
+count
+-----
+   21
+(1 row)
+
+step topped: SELECT count(*) FROM (SELECT FROM rwc_a y JOIN rwc_b z ON true ORDER BY y.a, z.b LIMIT 7) q;
+count
+-----
+    7
+(1 row)
+
+step presorted: SELECT count(*) FROM (SELECT FROM (SELECT a, b FROM rwc_l ORDER BY a OFFSET 0) q ORDER BY a, b LIMIT 90) r FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true;
+count
+-----
+ 1350
+(1 row)
+
+step appended: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT FROM rwc_c y JOIN rwc_b z ON true UNION ALL SELECT FROM rwc_a) q ON true;
+count
+-----
+   76
+(1 row)
+
+step setops: SELECT (SELECT count(*) FROM (SELECT FROM rwc_a UNION SELECT FROM rwc_b) q), (SELECT count(*) FROM (SELECT FROM rwc_a INTERSECT ALL SELECT FROM rwc_c) q), (SELECT count(*) FROM (SELECT FROM rwc_b EXCEPT ALL SELECT FROM rwc_c) q);
+count|count|count
+-----+-----+-----
+    1|    3|    2
+(1 row)
+
+step recursive: WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT count(*) FROM rwc_a x FULL JOIN (r CROSS JOIN rwc_c y) ON true;
+count
+-----
+   48
+(1 row)
+
+step grouped: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT FROM rwc_l y JOIN rwc_c z ON y.a = z.a GROUP BY y.a) q ON true;
+count
+-----
+    8
+(1 row)
+
+step window: SELECT count(*) FROM (SELECT count(*) OVER () FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true) q;
+count
+-----
+   60
+(1 row)
+
+step lateral: SELECT z.a, n FROM rwc_b z CROSS JOIN LATERAL (SELECT count(*) n FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_a w) ON true WHERE x.a IS DISTINCT FROM z.a) q ORDER BY 1, 2;
+a| n
+-+--
+0|48
+1|36
+2|24
+3|48
+ |36
+(5 rows)
+
+step rows: SELECT FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_e z) ON true;
+step merged: SET enable_hashjoin = off; SET enable_nestloop = off;
+step right: SELECT count(*) FROM rwc_a x FULL JOIN (rwc_c y RIGHT JOIN rwc_b z ON y.b < z.a) ON true;
+count
+-----
+   24
+(1 row)
+
+step stored: WITH c AS MATERIALIZED (SELECT FROM rwc_a y JOIN rwc_b z ON true) SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM c x JOIN c y ON true);
+count|count
+-----+-----
+   20|  400
+(1 row)
+
+step hashed: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT y.a FROM rwc_c y CROSS JOIN rwc_b z) q ON x.a = q.a;
+count
+-----
+   21
+(1 row)
+
+step topped: SELECT count(*) FROM (SELECT FROM rwc_a y JOIN rwc_b z ON true ORDER BY y.a, z.b LIMIT 7) q;
+count
+-----
+    7
+(1 row)
+
+step presorted: SELECT count(*) FROM (SELECT FROM (SELECT a, b FROM rwc_l ORDER BY a OFFSET 0) q ORDER BY a, b LIMIT 90) r FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true;
+count
+-----
+ 1350
+(1 row)
+
+step appended: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT FROM rwc_c y JOIN rwc_b z ON true UNION ALL SELECT FROM rwc_a) q ON true;
+count
+-----
+   76
+(1 row)
+
+step setops: SELECT (SELECT count(*) FROM (SELECT FROM rwc_a UNION SELECT FROM rwc_b) q), (SELECT count(*) FROM (SELECT FROM rwc_a INTERSECT ALL SELECT FROM rwc_c) q), (SELECT count(*) FROM (SELECT FROM rwc_b EXCEPT ALL SELECT FROM rwc_c) q);
+count|count|count
+-----+-----+-----
+    1|    3|    2
+(1 row)
+
+step recursive: WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT count(*) FROM rwc_a x FULL JOIN (r CROSS JOIN rwc_c y) ON true;
+count
+-----
+   48
+(1 row)
+
+step grouped: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT FROM rwc_l y JOIN rwc_c z ON y.a = z.a GROUP BY y.a) q ON true;
+count
+-----
+    8
+(1 row)
+
+step window: SELECT count(*) FROM (SELECT count(*) OVER () FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true) q;
+count
+-----
+   60
+(1 row)
+
+step lateral: SELECT z.a, n FROM rwc_b z CROSS JOIN LATERAL (SELECT count(*) n FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_a w) ON true WHERE x.a IS DISTINCT FROM z.a) q ORDER BY 1, 2;
+a| n
+-+--
+0|48
+1|36
+2|24
+3|48
+ |36
+(5 rows)
+
+step rows: SELECT FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_e z) ON true;
+step bare: SET enable_material = off;
+step right: SELECT count(*) FROM rwc_a x FULL JOIN (rwc_c y RIGHT JOIN rwc_b z ON y.b < z.a) ON true;
+count
+-----
+   24
+(1 row)
+
+step crossed: SELECT count(*), count(x.a) FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true;
+count|count
+-----+-----
+   60|   45
+(1 row)
+
+step stored: WITH c AS MATERIALIZED (SELECT FROM rwc_a y JOIN rwc_b z ON true) SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM c x JOIN c y ON true);
+count|count
+-----+-----
+   20|  400
+(1 row)
+
+step hashed: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT y.a FROM rwc_c y CROSS JOIN rwc_b z) q ON x.a = q.a;
+count
+-----
+   21
+(1 row)
+
+step topped: SELECT count(*) FROM (SELECT FROM rwc_a y JOIN rwc_b z ON true ORDER BY y.a, z.b LIMIT 7) q;
+count
+-----
+    7
+(1 row)
+
+step presorted: SELECT count(*) FROM (SELECT FROM (SELECT a, b FROM rwc_l ORDER BY a OFFSET 0) q ORDER BY a, b LIMIT 90) r FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true;
+count
+-----
+ 1350
+(1 row)
+
+step appended: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT FROM rwc_c y JOIN rwc_b z ON true UNION ALL SELECT FROM rwc_a) q ON true;
+count
+-----
+   76
+(1 row)
+
+step setops: SELECT (SELECT count(*) FROM (SELECT FROM rwc_a UNION SELECT FROM rwc_b) q), (SELECT count(*) FROM (SELECT FROM rwc_a INTERSECT ALL SELECT FROM rwc_c) q), (SELECT count(*) FROM (SELECT FROM rwc_b EXCEPT ALL SELECT FROM rwc_c) q);
+count|count|count
+-----+-----+-----
+    1|    3|    2
+(1 row)
+
+step recursive: WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT count(*) FROM rwc_a x FULL JOIN (r CROSS JOIN rwc_c y) ON true;
+count
+-----
+   48
+(1 row)
+
+step grouped: SELECT count(*) FROM rwc_a x FULL JOIN (SELECT FROM rwc_l y JOIN rwc_c z ON y.a = z.a GROUP BY y.a) q ON true;
+count
+-----
+    8
+(1 row)
+
+step window: SELECT count(*) FROM (SELECT count(*) OVER () FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_b z) ON true) q;
+count
+-----
+   60
+(1 row)
+
+step lateral: SELECT z.a, n FROM rwc_b z CROSS JOIN LATERAL (SELECT count(*) n FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_a w) ON true WHERE x.a IS DISTINCT FROM z.a) q ORDER BY 1, 2;
+a| n
+-+--
+0|48
+1|36
+2|24
+3|48
+ |36
+(5 rows)
+
+step rows: SELECT FROM rwc_a x FULL JOIN (rwc_c y CROSS JOIN rwc_e z) ON true;
