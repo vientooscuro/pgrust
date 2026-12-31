@@ -678,7 +678,7 @@ fn flush_path_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, x: &
     let mut c = Carry::new(env.zero, env.mcx);
     c.accs = m.end.carried(b, env);
     let types: mcx::PgVec<'_, Type> = c.accs.iter().map(|&v| b.value_type(v)).collect_in(env.mcx);
-    env.carry_exits = (!types.is_empty()).then(|| LoopRoad::Carry.need::<CarryImpl>(&env.node).0.exits(b, &types[..], env.mcx));
+    env.carry_exits = (!types.is_empty() || m.end.stores_out()).then(|| LoopRoad::Carry.need::<CarryImpl>(&env.node).0.exits(b, &types[..], env.mcx));
     let end = &m.end;
     for (j, s) in m.steps.iter().enumerate().filter(|(_, s)| s.flushes()) {
         // the last holding step always flushes (a count reached enters only before it); an earlier one only after `from`
@@ -886,7 +886,7 @@ fn row_loop_in(b: &mut FunctionBuilder<'_>, env: &mut Env, m: &Mechs<'_>, win: &
     // a block path's tail enters the general body here: its late lanes filled for the tail rows (decode.late)
     let mut l_tail: Option<Block> = None;
     let l_wend = b.create_block(&types[1..]);
-    env.carry_exits = match carry0.accs.is_empty() {
+    env.carry_exits = match carry0.accs.is_empty() && !m.end.stores_out() {
         true => None,
         false => Some(LoopRoad::Carry.need::<CarryImpl>(&env.node).0.exits(b, &types[2..], env.mcx)),
     };

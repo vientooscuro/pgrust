@@ -276,6 +276,11 @@ pub trait EndMech {
     fn lower<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, row: &RowVals, x: &Exits) -> Carry<'e>;
     /// At every window's end, with the carry after its last row.
     fn window_end(&self, _b: &mut FunctionBuilder<'_>, _env: &mut Env, _c: &Carry) {}
+    /// `window_end` stores the window's row count even with no accumulator carried: an exit that leaves the window early goes
+    /// through it then too (`Env::carry_exits`).
+    fn stores_out(&self) -> bool {
+        false
+    }
     /// D3148: after the steps' `window`, the `Bool` under which the end admits every row of the window without its
     /// admission test (join.domain's every-key set); the frame then lowers a second body with `Env::every` set, where the
     /// end folds as it would with no admission. `None`: none.

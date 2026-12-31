@@ -1199,6 +1199,7 @@ impl EndMech for Fused<'_> {
     fn whole(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, win: &Win, c: &Carry, l_wend: Block) -> bool { self.inner.whole(b, env, win, c, l_wend) }
     fn block<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, w: &WordWin, base: Value, m: Mask, c: &Carry) -> Option<Carry<'e>> { self.inner.block(b, env, w, base, m, c) }
     fn block_or_walk<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, w: &WordWin, base: Value, m: Mask, c: &Carry) -> Option<(Carry<'e>, Block)> { self.inner.block_or_walk(b, env, w, base, m, c) }
+    fn stores_out(&self) -> bool { self.inner.stores_out() }
     fn counts(&self, env: &Env) -> bool { self.inner.counts(env) }
     fn takes_mult(&self) -> bool { self.inner.takes_mult() }
     fn takes_set(&self) -> bool { self.inner.takes_set() }

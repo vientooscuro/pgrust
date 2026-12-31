@@ -316,6 +316,11 @@ impl EndMech for PlainEnd<'_, '_> {
         true
     }
 
+    /// The implicit sentinel: all that a set operation's side without columns has.
+    fn stores_out(&self) -> bool {
+        self.carry
+    }
+
     fn takes_mult(&self) -> bool {
         self.folds.iter().all(|f| weighted(f.a) && f.filter.is_none())
     }

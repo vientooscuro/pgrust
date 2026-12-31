@@ -1,6 +1,6 @@
 Parsed test spec with 1 sessions
 
-starting permutation: exceptall exceptrev interall interempty excepted grouped both lateral top nohash exceptall exceptrev interall interempty excepted grouped both lateral top merge exceptall exceptrev interall interempty excepted grouped both lateral top
+starting permutation: exceptall exceptrev interall interempty excepted grouped both lateral top limited limits limitright limitdist limitrows limitouter limitjoin leftjoin nohash exceptall exceptrev interall interempty excepted grouped both lateral top limited limits limitright limitdist limitrows limitouter limitjoin leftjoin merge exceptall exceptrev interall interempty excepted grouped both lateral top limited limits limitright limitdist limitrows limitouter limitjoin leftjoin
 step exceptall: SELECT count(*) FROM (SELECT FROM stz_a a JOIN stz_b b ON a.v = b.v EXCEPT ALL SELECT FROM stz_e) q;
 count
 -----
@@ -56,6 +56,55 @@ v|count
 (7 rows)
 
 step top: SELECT FROM stz_a a JOIN stz_b b ON a.v = b.v EXCEPT ALL SELECT FROM stz_e;
+step limited: SELECT count(*) FROM ((SELECT FROM stz_b LIMIT 5) EXCEPT ALL SELECT FROM stz_e) q;
+count
+-----
+    5
+(1 row)
+
+step limits: SELECT count(*) FROM ((SELECT FROM stz_b LIMIT 5) INTERSECT ALL (SELECT FROM stz_b LIMIT 3)) q;
+count
+-----
+    3
+(1 row)
+
+step limitright: SELECT count(*) FROM (SELECT FROM stz_b EXCEPT ALL (SELECT FROM stz_b LIMIT 7)) q;
+count
+-----
+   34
+(1 row)
+
+step limitdist: SELECT count(*) FROM ((SELECT FROM stz_b LIMIT 5) EXCEPT SELECT FROM stz_e) q;
+count
+-----
+    1
+(1 row)
+
+step limitrows: (SELECT FROM stz_b LIMIT 2) EXCEPT ALL SELECT FROM stz_e;
+step limitouter: SELECT o.v, (SELECT count(*) FROM (SELECT FROM stz_b EXCEPT ALL (SELECT FROM stz_b LIMIT o.v)) q) FROM stz_a o ORDER BY 1;
+v|count
+-+-----
+0|   41
+1|   40
+2|   39
+3|   38
+4|   37
+5|   36
+6|   35
+(7 rows)
+
+step limitjoin: SELECT count(*) FROM ((SELECT FROM stz_a a JOIN stz_b b ON a.v = b.v LIMIT 11) EXCEPT ALL SELECT FROM stz_b WHERE v > 3) q;
+count
+-----
+    3
+(1 row)
+
+step leftjoin: SELECT count(*) FROM (SELECT FROM stz_a a LEFT JOIN stz_b b ON a.v = b.v EXCEPT ALL SELECT FROM stz_e) q;
+count
+-----
+   43
+(1 row)
+
 step nohash: SET enable_hashjoin = off;
 step exceptall: SELECT count(*) FROM (SELECT FROM stz_a a JOIN stz_b b ON a.v = b.v EXCEPT ALL SELECT FROM stz_e) q;
 count
@@ -112,6 +161,55 @@ v|count
 (7 rows)
 
 step top: SELECT FROM stz_a a JOIN stz_b b ON a.v = b.v EXCEPT ALL SELECT FROM stz_e;
+step limited: SELECT count(*) FROM ((SELECT FROM stz_b LIMIT 5) EXCEPT ALL SELECT FROM stz_e) q;
+count
+-----
+    5
+(1 row)
+
+step limits: SELECT count(*) FROM ((SELECT FROM stz_b LIMIT 5) INTERSECT ALL (SELECT FROM stz_b LIMIT 3)) q;
+count
+-----
+    3
+(1 row)
+
+step limitright: SELECT count(*) FROM (SELECT FROM stz_b EXCEPT ALL (SELECT FROM stz_b LIMIT 7)) q;
+count
+-----
+   34
+(1 row)
+
+step limitdist: SELECT count(*) FROM ((SELECT FROM stz_b LIMIT 5) EXCEPT SELECT FROM stz_e) q;
+count
+-----
+    1
+(1 row)
+
+step limitrows: (SELECT FROM stz_b LIMIT 2) EXCEPT ALL SELECT FROM stz_e;
+step limitouter: SELECT o.v, (SELECT count(*) FROM (SELECT FROM stz_b EXCEPT ALL (SELECT FROM stz_b LIMIT o.v)) q) FROM stz_a o ORDER BY 1;
+v|count
+-+-----
+0|   41
+1|   40
+2|   39
+3|   38
+4|   37
+5|   36
+6|   35
+(7 rows)
+
+step limitjoin: SELECT count(*) FROM ((SELECT FROM stz_a a JOIN stz_b b ON a.v = b.v LIMIT 11) EXCEPT ALL SELECT FROM stz_b WHERE v > 3) q;
+count
+-----
+    3
+(1 row)
+
+step leftjoin: SELECT count(*) FROM (SELECT FROM stz_a a LEFT JOIN stz_b b ON a.v = b.v EXCEPT ALL SELECT FROM stz_e) q;
+count
+-----
+   43
+(1 row)
+
 step merge: SET enable_nestloop = off;
 step exceptall: SELECT count(*) FROM (SELECT FROM stz_a a JOIN stz_b b ON a.v = b.v EXCEPT ALL SELECT FROM stz_e) q;
 count
@@ -168,3 +266,52 @@ v|count
 (7 rows)
 
 step top: SELECT FROM stz_a a JOIN stz_b b ON a.v = b.v EXCEPT ALL SELECT FROM stz_e;
+step limited: SELECT count(*) FROM ((SELECT FROM stz_b LIMIT 5) EXCEPT ALL SELECT FROM stz_e) q;
+count
+-----
+    5
+(1 row)
+
+step limits: SELECT count(*) FROM ((SELECT FROM stz_b LIMIT 5) INTERSECT ALL (SELECT FROM stz_b LIMIT 3)) q;
+count
+-----
+    3
+(1 row)
+
+step limitright: SELECT count(*) FROM (SELECT FROM stz_b EXCEPT ALL (SELECT FROM stz_b LIMIT 7)) q;
+count
+-----
+   34
+(1 row)
+
+step limitdist: SELECT count(*) FROM ((SELECT FROM stz_b LIMIT 5) EXCEPT SELECT FROM stz_e) q;
+count
+-----
+    1
+(1 row)
+
+step limitrows: (SELECT FROM stz_b LIMIT 2) EXCEPT ALL SELECT FROM stz_e;
+step limitouter: SELECT o.v, (SELECT count(*) FROM (SELECT FROM stz_b EXCEPT ALL (SELECT FROM stz_b LIMIT o.v)) q) FROM stz_a o ORDER BY 1;
+v|count
+-+-----
+0|   41
+1|   40
+2|   39
+3|   38
+4|   37
+5|   36
+6|   35
+(7 rows)
+
+step limitjoin: SELECT count(*) FROM ((SELECT FROM stz_a a JOIN stz_b b ON a.v = b.v LIMIT 11) EXCEPT ALL SELECT FROM stz_b WHERE v > 3) q;
+count
+-----
+    3
+(1 row)
+
+step leftjoin: SELECT count(*) FROM (SELECT FROM stz_a a LEFT JOIN stz_b b ON a.v = b.v EXCEPT ALL SELECT FROM stz_e) q;
+count
+-----
+   43
+(1 row)
+

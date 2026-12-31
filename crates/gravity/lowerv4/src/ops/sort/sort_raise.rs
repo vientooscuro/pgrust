@@ -106,6 +106,7 @@ impl EndMech for Raise<'_> {
     fn whole(&self, b: &mut FunctionBuilder<'_>, env: &mut Env, win: &Win, c: &Carry, l_wend: Block) -> bool { self.0.whole(b, env, win, c, l_wend) }
     fn block<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, w: &WordWin, base: Value, m: Mask, c: &Carry) -> Option<Carry<'e>> { self.0.block(b, env, w, base, m, c) }
     fn block_or_walk<'e>(&self, b: &mut FunctionBuilder<'_>, env: &mut Env<'e, '_>, w: &WordWin, base: Value, m: Mask, c: &Carry) -> Option<(Carry<'e>, Block)> { self.0.block_or_walk(b, env, w, base, m, c) }
+    fn stores_out(&self) -> bool { self.0.stores_out() }
     fn counts(&self, env: &Env) -> bool { self.0.counts(env) }
     fn takes_mult(&self) -> bool { self.0.takes_mult() }
     fn takes_set(&self) -> bool { self.0.takes_set() }
