@@ -673,16 +673,32 @@ impl<'g, 'p> Gx<'g, 'p> {
         }
     }
 
-    /// D295 (M3 L0-g): pipeline `k`, a top over drained groups, has its group's slot or its own slot produced again by a
-    /// pipeline up to the top's reader, so the group's records cannot stay live through the drain (runs/topk_groups.rs
-    /// `make_drain`'s `again`): the top keeps its rows by value, `runs.topk_rows` for its end and its drain.
+    /// D295 (M3 L0-g): pipeline `k`, a top over drained groups, has its group's slot or its own slot produced again before its
+    /// last read (`slots_reused`), so the group's records cannot stay live through the drain: the top keeps its rows by value,
+    /// `runs.topk_rows` for its end and its drain.
     pub fn top_reused(&self, k: usize) -> bool {
+        self.slots_reused(k) == Some(true)
+    }
+
+    /// Whether the slot pipeline `k` drains or its own is produced again while a reader of `k` may still read: by a pipeline
+    /// up to its last reader (a CTE has several), or by one that shares a rerun set with a reader, which runs again before
+    /// every later read of what the set does not fill anew. `None`: nothing reads `k`.
+    pub fn slots_reused(&self, k: usize) -> Option<bool> {
         let ps = &self.graph.pipelines;
-        let (Some(br), &Source::Breaker { slot }) = (breaker_of(&ps[k].desc), &ps[k].source) else { return false };
-        let Some(r) = (k + 1..ps.len()).find(|&j| matches!(ps[j].source, Source::Breaker { slot: s } if s == br.slot)) else { return false };
+        let (br, &Source::Breaker { slot }) = (breaker_of(&ps[k].desc)?, &ps[k].source) else { return None };
+        let first = (k + 1..ps.len()).find(|&j| matches!(ps[j].source, Source::Breaker { slot: s } if s == br.slot))?;
+        let life = Some(LifeId(k as u16));
+        let reads = |q: usize| q == first || q > k && ps[q].desc.consumes.contains(&br.slot) && self.life_of(q, br.slot) == life;
+        let last = (first..ps.len()).rev().find(|&q| reads(q)).unwrap_or(first);
         let group = self.life_of(k, slot).map_or(k, |l| l.0 as usize);
-        let again = |s: u8, from: usize| (from + 1..=r).any(|m| ps[m].desc.produces() == Some(s));
-        again(slot, group) || again(br.slot, k)
+        let makes = |m: usize, s: u8| ps.get(m).is_some_and(|p| p.desc.produces() == Some(s));
+        let gone = |s: u8, from: usize| {
+            (from + 1..=last).any(|m| makes(m, s)) || self.graph.reruns.iter().any(|r| {
+                let once = !r.pipelines.contains(&(from as u16)) || self.graph.kept.contains(&(from as u16));
+                once && r.pipelines.iter().any(|&q| reads(q as usize)) && r.pipelines.iter().any(|&m| m as usize != from && makes(m as usize, s))
+            })
+        };
+        Some(gone(slot, group) || gone(br.slot, k))
     }
 
     /// Whether the group pipeline `k` drains is drained by another pipeline too (a CTE scanned twice, each scan sorted or
@@ -691,18 +707,25 @@ impl<'g, 'p> Gx<'g, 'p> {
     /// that array in place and its drain re-reads the state in a later pipeline, by when the other drain may have refiled
     /// it (a later scan's gather, or a merge's inner run lazily at its first outer row), so the drain would hand on the
     /// other's records in the other's order. Such a top or sort orders the rows by value (`runs.topk_rows`, `runs.sort`).
-    /// So does one whose own drain runs again (`drain_reruns`): the array lies in the scratch of the call that ordered it.
     pub fn drained_twice(&self, k: usize) -> bool {
         let Some(g) = self.drained_group(k) else { return false };
-        self.drainers(g).iter().any(|&m| m != k) || self.drain_reruns(k)
+        self.drainers(g).iter().any(|&m| m != k)
     }
 
-    /// Whether a rerun set (a SubPlan's, a nest's, a LATERAL side's) runs a reader of pipeline `k`'s breaker: again at every
-    /// outer row, over what the first run read.
+    /// Whether a rerun set (a SubPlan's, a nest's, a LATERAL side's) runs a reader of pipeline `k`'s breaker again over what one
+    /// run of `k` filled: `k` is no member of the set, or one its first run alone fills.
     fn drain_reruns(&self, k: usize) -> bool {
         let (ps, life) = (self.pipelines(), Some(LifeId(k as u16)));
         let reads = |q: usize| breaker_of(&ps[k].desc).is_some_and(|b| ps[q].desc.consumes.contains(&b.slot) && self.life_of(q, b.slot) == life);
-        self.graph.reruns.iter().any(|r| r.pipelines.iter().any(|&q| q as usize > k && (q as usize) < ps.len() && reads(q as usize)))
+        let once = |r: &[u16]| !r.contains(&(k as u16)) || self.graph.kept.contains(&(k as u16));
+        self.graph.reruns.iter().any(|r| once(&r.pipelines) && r.pipelines.iter().any(|&q| q as usize > k && (q as usize) < ps.len() && reads(q as usize)))
+    }
+
+    /// Whether top `k`'s rows are read by a reader that re-opens per run, `k` run again with it or not: only the run reader over
+    /// full rows does (C-R6f), so the late fetch and code.heads never engage. Every place of theirs asks this one question: the
+    /// scan's lanes, the run's layout, the end that writes it and the emit that reads it must answer alike.
+    pub fn top_reopens(&self, k: usize) -> bool {
+        crate::rerun::sets::in_owner_set(self, k) || self.drain_reruns(k)
     }
 
     /// Whether pipeline `k`'s runs are a MergeAppend's: the first later pipeline reading its slot merges it (`append

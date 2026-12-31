@@ -1,0 +1,689 @@
+Parsed test spec with 1 sessions
+
+starting permutation: sortedright csortedright topright ctopright existing cexisting grouped cgrouped initplan cinitplan texts ctexts ties cties distincts cdistincts fetched cfetched sorted sortedright csortedright topright ctopright existing cexisting grouped cgrouped initplan cinitplan texts ctexts ties cties distincts cdistincts fetched cfetched small sortedright csortedright topright ctopright existing cexisting grouped cgrouped initplan cinitplan texts ctexts ties cties distincts cdistincts fetched cfetched
+step sortedright: SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON true);
+k
+-
+1
+2
+3
+(3 rows)
+
+step csortedright: BEGIN; DECLARE c CURSOR FOR SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON true); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k
+-
+1
+(1 row)
+
+k
+-
+2
+3
+(2 rows)
+
+step topright: SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true);
+k
+-
+1
+2
+3
+(3 rows)
+
+step ctopright: BEGIN; DECLARE c CURSOR FOR SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k
+-
+1
+(1 row)
+
+k
+-
+2
+3
+(2 rows)
+
+step existing: SELECT k FROM tla_o WHERE EXISTS (SELECT 1 FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true WHERE q.m = k);
+k
+-
+1
+2
+3
+(3 rows)
+
+step cexisting: BEGIN; DECLARE c CURSOR FOR SELECT k FROM tla_o WHERE EXISTS (SELECT 1 FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true WHERE q.m = k); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k
+-
+1
+(1 row)
+
+k
+-
+2
+3
+(2 rows)
+
+step grouped: SELECT q.m, count(*) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON z.m < q.m GROUP BY 1 ORDER BY 1;
+m|count
+-+-----
+1|    1
+2|    2
+3|    3
+(3 rows)
+
+step cgrouped: BEGIN; DECLARE c CURSOR FOR SELECT q.m, count(*) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON z.m < q.m GROUP BY 1 ORDER BY 1; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+m|count
+-+-----
+1|    1
+(1 row)
+
+m|count
+-+-----
+2|    2
+3|    3
+(2 rows)
+
+step initplan: SELECT q.m, q.count FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q WHERE q.m < (SELECT max(z.m) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z);
+m|count
+-+-----
+1|  412
+2|  412
+3|  412
+(3 rows)
+
+step cinitplan: BEGIN; DECLARE c CURSOR FOR SELECT q.m, q.count FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q WHERE q.m < (SELECT max(z.m) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+m|count
+-+-----
+1|  412
+(1 row)
+
+m|count
+-+-----
+2|  412
+3|  412
+(2 rows)
+
+step texts: SELECT h.t || 'x' x, count(*) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h GROUP BY 1 ORDER BY 1;
+x   |count
+----+-----
+k0x |    1
+k10x|    1
+k11x|    1
+k12x|    1
+k13x|    1
+k14x|    1
+k15x|    1
+k16x|    1
+k17x|    1
+k18x|    1
+k19x|    1
+k1x |    1
+k2x |    1
+k3x |    1
+k4x |    1
+k5x |    1
+k6x |    1
+k7x |    1
+k8x |    1
+k9x |    1
+(20 rows)
+
+step ctexts: BEGIN; DECLARE c CURSOR FOR SELECT h.t || 'x' x, count(*) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h GROUP BY 1 ORDER BY 1; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+x  |count
+---+-----
+k0x|    1
+(1 row)
+
+x   |count
+----+-----
+k10x|    1
+k11x|    1
+k12x|    1
+k13x|    1
+k14x|    1
+k15x|    1
+k16x|    1
+k17x|    1
+k18x|    1
+k19x|    1
+k1x |    1
+k2x |    1
+k3x |    1
+k4x |    1
+k5x |    1
+k6x |    1
+k7x |    1
+k8x |    1
+k9x |    1
+(19 rows)
+
+step ties: SELECT h.t || 'x' x, sum(h.c) FROM (SELECT 'k' || w % 7 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC FETCH FIRST 3 ROWS WITH TIES) h GROUP BY 1 ORDER BY 1;
+x  |sum
+---+---
+k0x|295
+k1x|295
+k2x|295
+(3 rows)
+
+step cties: BEGIN; DECLARE c CURSOR FOR SELECT h.t || 'x' x, sum(h.c) FROM (SELECT 'k' || w % 7 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC FETCH FIRST 3 ROWS WITH TIES) h GROUP BY 1 ORDER BY 1; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+x  |sum
+---+---
+k0x|295
+(1 row)
+
+x  |sum
+---+---
+k1x|295
+k2x|295
+(2 rows)
+
+step distincts: SELECT count(*), count(DISTINCT h.c), count(DISTINCT h.t) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h;
+count|count|count
+-----+-----+-----
+   20|    2|   20
+(1 row)
+
+step cdistincts: BEGIN; DECLARE c CURSOR FOR SELECT count(*), count(DISTINCT h.c), count(DISTINCT h.t) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+count|count|count
+-----+-----+-----
+   20|    2|   20
+(1 row)
+
+count|count|count
+-----+-----+-----
+(0 rows)
+
+step fetched: SELECT o.k, x.b FROM tla_o o CROSS JOIN LATERAL (SELECT h.w % 3 f, max(h.b) b FROM (SELECT w, repeat('b', 20) || w b, repeat('c', 200) || w c FROM tla_b ORDER BY w LIMIT 5) h WHERE h.w < o.k GROUP BY 1) x ORDER BY 1, 2;
+k|b                    
+-+---------------------
+1|bbbbbbbbbbbbbbbbbbbb0
+2|bbbbbbbbbbbbbbbbbbbb0
+2|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb0
+3|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb1
+4|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb2
+5|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb4
+(12 rows)
+
+step cfetched: BEGIN; DECLARE c CURSOR FOR SELECT o.k, x.b FROM tla_o o CROSS JOIN LATERAL (SELECT h.w % 3 f, max(h.b) b FROM (SELECT w, repeat('b', 20) || w b, repeat('c', 200) || w c FROM tla_b ORDER BY w LIMIT 5) h WHERE h.w < o.k GROUP BY 1) x ORDER BY 1, 2; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k|b                    
+-+---------------------
+1|bbbbbbbbbbbbbbbbbbbb0
+(1 row)
+
+k|b                    
+-+---------------------
+2|bbbbbbbbbbbbbbbbbbbb0
+2|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb0
+3|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb1
+4|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb2
+5|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb4
+(11 rows)
+
+step sorted: SET enable_hashagg = off;
+step sortedright: SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON true);
+k
+-
+1
+2
+3
+(3 rows)
+
+step csortedright: BEGIN; DECLARE c CURSOR FOR SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON true); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k
+-
+1
+(1 row)
+
+k
+-
+2
+3
+(2 rows)
+
+step topright: SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true);
+k
+-
+1
+2
+3
+(3 rows)
+
+step ctopright: BEGIN; DECLARE c CURSOR FOR SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k
+-
+1
+(1 row)
+
+k
+-
+2
+3
+(2 rows)
+
+step existing: SELECT k FROM tla_o WHERE EXISTS (SELECT 1 FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true WHERE q.m = k);
+k
+-
+1
+2
+3
+(3 rows)
+
+step cexisting: BEGIN; DECLARE c CURSOR FOR SELECT k FROM tla_o WHERE EXISTS (SELECT 1 FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true WHERE q.m = k); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k
+-
+1
+(1 row)
+
+k
+-
+2
+3
+(2 rows)
+
+step grouped: SELECT q.m, count(*) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON z.m < q.m GROUP BY 1 ORDER BY 1;
+m|count
+-+-----
+1|    1
+2|    2
+3|    3
+(3 rows)
+
+step cgrouped: BEGIN; DECLARE c CURSOR FOR SELECT q.m, count(*) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON z.m < q.m GROUP BY 1 ORDER BY 1; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+m|count
+-+-----
+1|    1
+(1 row)
+
+m|count
+-+-----
+2|    2
+3|    3
+(2 rows)
+
+step initplan: SELECT q.m, q.count FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q WHERE q.m < (SELECT max(z.m) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z);
+m|count
+-+-----
+1|  412
+2|  412
+3|  412
+(3 rows)
+
+step cinitplan: BEGIN; DECLARE c CURSOR FOR SELECT q.m, q.count FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q WHERE q.m < (SELECT max(z.m) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+m|count
+-+-----
+1|  412
+(1 row)
+
+m|count
+-+-----
+2|  412
+3|  412
+(2 rows)
+
+step texts: SELECT h.t || 'x' x, count(*) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h GROUP BY 1 ORDER BY 1;
+x   |count
+----+-----
+k0x |    1
+k10x|    1
+k11x|    1
+k12x|    1
+k13x|    1
+k14x|    1
+k15x|    1
+k16x|    1
+k17x|    1
+k18x|    1
+k19x|    1
+k1x |    1
+k2x |    1
+k3x |    1
+k4x |    1
+k5x |    1
+k6x |    1
+k7x |    1
+k8x |    1
+k9x |    1
+(20 rows)
+
+step ctexts: BEGIN; DECLARE c CURSOR FOR SELECT h.t || 'x' x, count(*) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h GROUP BY 1 ORDER BY 1; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+x  |count
+---+-----
+k0x|    1
+(1 row)
+
+x   |count
+----+-----
+k10x|    1
+k11x|    1
+k12x|    1
+k13x|    1
+k14x|    1
+k15x|    1
+k16x|    1
+k17x|    1
+k18x|    1
+k19x|    1
+k1x |    1
+k2x |    1
+k3x |    1
+k4x |    1
+k5x |    1
+k6x |    1
+k7x |    1
+k8x |    1
+k9x |    1
+(19 rows)
+
+step ties: SELECT h.t || 'x' x, sum(h.c) FROM (SELECT 'k' || w % 7 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC FETCH FIRST 3 ROWS WITH TIES) h GROUP BY 1 ORDER BY 1;
+x  |sum
+---+---
+k0x|295
+k1x|295
+k2x|295
+(3 rows)
+
+step cties: BEGIN; DECLARE c CURSOR FOR SELECT h.t || 'x' x, sum(h.c) FROM (SELECT 'k' || w % 7 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC FETCH FIRST 3 ROWS WITH TIES) h GROUP BY 1 ORDER BY 1; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+x  |sum
+---+---
+k0x|295
+(1 row)
+
+x  |sum
+---+---
+k1x|295
+k2x|295
+(2 rows)
+
+step distincts: SELECT count(*), count(DISTINCT h.c), count(DISTINCT h.t) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h;
+count|count|count
+-----+-----+-----
+   20|    2|   20
+(1 row)
+
+step cdistincts: BEGIN; DECLARE c CURSOR FOR SELECT count(*), count(DISTINCT h.c), count(DISTINCT h.t) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+count|count|count
+-----+-----+-----
+   20|    2|   20
+(1 row)
+
+count|count|count
+-----+-----+-----
+(0 rows)
+
+step fetched: SELECT o.k, x.b FROM tla_o o CROSS JOIN LATERAL (SELECT h.w % 3 f, max(h.b) b FROM (SELECT w, repeat('b', 20) || w b, repeat('c', 200) || w c FROM tla_b ORDER BY w LIMIT 5) h WHERE h.w < o.k GROUP BY 1) x ORDER BY 1, 2;
+k|b                    
+-+---------------------
+1|bbbbbbbbbbbbbbbbbbbb0
+2|bbbbbbbbbbbbbbbbbbbb0
+2|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb0
+3|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb1
+4|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb2
+5|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb4
+(12 rows)
+
+step cfetched: BEGIN; DECLARE c CURSOR FOR SELECT o.k, x.b FROM tla_o o CROSS JOIN LATERAL (SELECT h.w % 3 f, max(h.b) b FROM (SELECT w, repeat('b', 20) || w b, repeat('c', 200) || w c FROM tla_b ORDER BY w LIMIT 5) h WHERE h.w < o.k GROUP BY 1) x ORDER BY 1, 2; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k|b                    
+-+---------------------
+1|bbbbbbbbbbbbbbbbbbbb0
+(1 row)
+
+k|b                    
+-+---------------------
+2|bbbbbbbbbbbbbbbbbbbb0
+2|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb0
+3|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb1
+4|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb2
+5|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb4
+(11 rows)
+
+step small: RESET enable_hashagg; SET work_mem = '64kB';
+step sortedright: SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON true);
+k
+-
+1
+2
+3
+(3 rows)
+
+step csortedright: BEGIN; DECLARE c CURSOR FOR SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON true); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k
+-
+1
+(1 row)
+
+k
+-
+2
+3
+(2 rows)
+
+step topright: SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true);
+k
+-
+1
+2
+3
+(3 rows)
+
+step ctopright: BEGIN; DECLARE c CURSOR FOR SELECT k FROM tla_o WHERE k IN (SELECT q.m FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k
+-
+1
+(1 row)
+
+k
+-
+2
+3
+(2 rows)
+
+step existing: SELECT k FROM tla_o WHERE EXISTS (SELECT 1 FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true WHERE q.m = k);
+k
+-
+1
+2
+3
+(3 rows)
+
+step cexisting: BEGIN; DECLARE c CURSOR FOR SELECT k FROM tla_o WHERE EXISTS (SELECT 1 FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 7 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 4) z ON true WHERE q.m = k); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k
+-
+1
+(1 row)
+
+k
+-
+2
+3
+(2 rows)
+
+step grouped: SELECT q.m, count(*) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON z.m < q.m GROUP BY 1 ORDER BY 1;
+m|count
+-+-----
+1|    1
+2|    2
+3|    3
+(3 rows)
+
+step cgrouped: BEGIN; DECLARE c CURSOR FOR SELECT q.m, count(*) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q LEFT JOIN (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z ON z.m < q.m GROUP BY 1 ORDER BY 1; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+m|count
+-+-----
+1|    1
+(1 row)
+
+m|count
+-+-----
+2|    2
+3|    3
+(2 rows)
+
+step initplan: SELECT q.m, q.count FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q WHERE q.m < (SELECT max(z.m) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z);
+m|count
+-+-----
+1|  412
+2|  412
+3|  412
+(3 rows)
+
+step cinitplan: BEGIN; DECLARE c CURSOR FOR SELECT q.m, q.count FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 LIMIT 3) q WHERE q.m < (SELECT max(z.m) FROM (SELECT w % 5 m, count(*) FROM tla_b GROUP BY 1 ORDER BY 2, 1 OFFSET 0) z); FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+m|count
+-+-----
+1|  412
+(1 row)
+
+m|count
+-+-----
+2|  412
+3|  412
+(2 rows)
+
+step texts: SELECT h.t || 'x' x, count(*) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h GROUP BY 1 ORDER BY 1;
+x   |count
+----+-----
+k0x |    1
+k10x|    1
+k11x|    1
+k12x|    1
+k13x|    1
+k14x|    1
+k15x|    1
+k16x|    1
+k17x|    1
+k18x|    1
+k19x|    1
+k1x |    1
+k2x |    1
+k3x |    1
+k4x |    1
+k5x |    1
+k6x |    1
+k7x |    1
+k8x |    1
+k9x |    1
+(20 rows)
+
+step ctexts: BEGIN; DECLARE c CURSOR FOR SELECT h.t || 'x' x, count(*) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h GROUP BY 1 ORDER BY 1; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+x  |count
+---+-----
+k0x|    1
+(1 row)
+
+x   |count
+----+-----
+k10x|    1
+k11x|    1
+k12x|    1
+k13x|    1
+k14x|    1
+k15x|    1
+k16x|    1
+k17x|    1
+k18x|    1
+k19x|    1
+k1x |    1
+k2x |    1
+k3x |    1
+k4x |    1
+k5x |    1
+k6x |    1
+k7x |    1
+k8x |    1
+k9x |    1
+(19 rows)
+
+step ties: SELECT h.t || 'x' x, sum(h.c) FROM (SELECT 'k' || w % 7 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC FETCH FIRST 3 ROWS WITH TIES) h GROUP BY 1 ORDER BY 1;
+x  |sum
+---+---
+k0x|295
+k1x|295
+k2x|295
+(3 rows)
+
+step cties: BEGIN; DECLARE c CURSOR FOR SELECT h.t || 'x' x, sum(h.c) FROM (SELECT 'k' || w % 7 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC FETCH FIRST 3 ROWS WITH TIES) h GROUP BY 1 ORDER BY 1; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+x  |sum
+---+---
+k0x|295
+(1 row)
+
+x  |sum
+---+---
+k1x|295
+k2x|295
+(2 rows)
+
+step distincts: SELECT count(*), count(DISTINCT h.c), count(DISTINCT h.t) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h;
+count|count|count
+-----+-----+-----
+   20|    2|   20
+(1 row)
+
+step cdistincts: BEGIN; DECLARE c CURSOR FOR SELECT count(*), count(DISTINCT h.c), count(DISTINCT h.t) FROM (SELECT 'k' || w % 50 t, count(*) c FROM tla_b GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20) h; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+count|count|count
+-----+-----+-----
+   20|    2|   20
+(1 row)
+
+count|count|count
+-----+-----+-----
+(0 rows)
+
+step fetched: SELECT o.k, x.b FROM tla_o o CROSS JOIN LATERAL (SELECT h.w % 3 f, max(h.b) b FROM (SELECT w, repeat('b', 20) || w b, repeat('c', 200) || w c FROM tla_b ORDER BY w LIMIT 5) h WHERE h.w < o.k GROUP BY 1) x ORDER BY 1, 2;
+k|b                    
+-+---------------------
+1|bbbbbbbbbbbbbbbbbbbb0
+2|bbbbbbbbbbbbbbbbbbbb0
+2|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb0
+3|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb1
+4|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb2
+5|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb4
+(12 rows)
+
+step cfetched: BEGIN; DECLARE c CURSOR FOR SELECT o.k, x.b FROM tla_o o CROSS JOIN LATERAL (SELECT h.w % 3 f, max(h.b) b FROM (SELECT w, repeat('b', 20) || w b, repeat('c', 200) || w c FROM tla_b ORDER BY w LIMIT 5) h WHERE h.w < o.k GROUP BY 1) x ORDER BY 1, 2; FETCH 1 FROM c; FETCH ALL FROM c; COMMIT;
+k|b                    
+-+---------------------
+1|bbbbbbbbbbbbbbbbbbbb0
+(1 row)
+
+k|b                    
+-+---------------------
+2|bbbbbbbbbbbbbbbbbbbb0
+2|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb0
+3|bbbbbbbbbbbbbbbbbbbb1
+3|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb1
+4|bbbbbbbbbbbbbbbbbbbb2
+4|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb2
+5|bbbbbbbbbbbbbbbbbbbb3
+5|bbbbbbbbbbbbbbbbbbbb4
+(11 rows)
+

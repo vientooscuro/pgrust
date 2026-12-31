@@ -96,8 +96,8 @@ pub(crate) fn fetch_narrow(px: &Px<'_, '_>, k: usize, site: SiteDesc) -> SiteDes
     let (Some(Op::Project(list)), Some(Op::Sort(sd))) = (j.checked_sub(1).map(|i| &p.ops[i]), p.ops.get(j)) else { return site };
     // runs/fetch.rs `of`: the road on and the wide top's shape over this projection
     let road = px.strategies.has(TOPK_FETCH) && crate::face::source::on(crate::admit::refusal::Variant::Strategy(TOPK_FETCH));
-    // a rerun set member's top keeps full rows (`of`'s own test): its site keeps every lane
-    if !road || !crate::props::topk_wide(k, p, sd, Some(list), px.mcx()) || crate::rerun::sets::in_owner_set(px.gx, k) {
+    // a top read again per run keeps full rows (`of`'s own test): its site keeps every lane
+    if !road || !crate::props::topk_wide(k, p, sd, Some(list), px.mcx()) || px.gx.top_reopens(k) {
         return site;
     }
     let mcx = px.mcx();

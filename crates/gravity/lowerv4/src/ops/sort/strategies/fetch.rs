@@ -50,13 +50,13 @@ fn bug(node: i32, payload: &'static str) -> ! {
 
 /// Pipeline `k`'s fetch form when its top takes it: the road on and `topk_wide` (every sorted entry a bare scan column,
 /// every key a by-value lane): the relation, the entries' attnos in entry order, and whether it is a heap (`locator_word`).
-/// A member of an owner's rerun set keeps full rows (C-R6f: only the run reader re-opens per run, topk_rows.rs `D_TOP_RERUN`).
+/// One read again per run keeps full rows (`Gx::top_reopens`, which ops/scan/pgrc/pgrc_late.rs asks too).
 pub(crate) fn of<'g>(px: &Px<'g, '_>, k: usize) -> Option<(u32, PgVec<'g, i16>, bool)> {
     let p = &px.gx.pipelines()[k];
     let (sd, cols) = sort_of(px, k);
     // a union arm's locator is its own leaf's: the emit fetches through one relation, so a union's arms keep full rows;
-    // a LATERAL top run per outer row (a rerun set member) keeps them too, read by RunEmit, which re-opens per run
-    if !res::on(px, TOPK_FETCH) || !crate::props::topk_wide(k, p, sd, Some(cols), px.mcx()) || crate::ops::sort::lower::union_arm(p).is_some() || crate::rerun::sets::in_owner_set(px.gx, k) {
+    // a LATERAL top run or read per outer row keeps them too, read by RunEmit, which re-opens per run
+    if !res::on(px, TOPK_FETCH) || !crate::props::topk_wide(k, p, sd, Some(cols), px.mcx()) || crate::ops::sort::lower::union_arm(p).is_some() || px.gx.top_reopens(k) {
         return None;
     }
     // D3585: a relation set's TIDs are each relation's own: its top keeps full rows; so does a rows-road site (G4)

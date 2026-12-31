@@ -914,7 +914,7 @@ fn make_emit<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn SourceMech 
     let shape = Shape::plan(px, px.gx.pipelines()[producer].node_id, &sd.keys, Some(sd.tlist), cols);
     // C-R6f: a rerun set re-reads only RunEmit's rows (rerun/sets.rs `members_close`); the late fetch's and code.heads's
     // emits are not proven to re-open
-    let member = crate::rerun::sets::in_owner_set(px.gx, producer);
+    let member = px.gx.top_reopens(producer);
     if let Some((relid, attnos, _)) = crate::ops::sort::strategies::fetch::of(px, producer) {
         if member {
             crate::refuse!(node, Reason::Shape { why: ShapeWhy(D_TOP_RERUN) });

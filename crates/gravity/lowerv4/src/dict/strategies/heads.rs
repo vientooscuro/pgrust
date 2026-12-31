@@ -62,8 +62,8 @@ pub(crate) fn nullable_key(gx: &Gx<'_, '_>, k: usize) -> bool {
     key(gx, &top).is_some_and(|(relid, attno, _)| !gx.facts.att(relid, attno).is_some_and(|f| f.notnull))
 }
 
-/// Producer `k`'s engaged top: `(relation, the key's scan attno, the key's column in the run row)`. D3844: never a member of
-/// an owner's rerun set (a correlated SubPlan's top): its run keeps rows, read by RunEmit, which re-opens per run (C-R6f).
+/// Producer `k`'s engaged top: `(relation, the key's scan attno, the key's column in the run row)`. D3844: never one read
+/// again per run (a correlated SubPlan's top): its run keeps rows, read by RunEmit, which re-opens per run (`Gx::top_reopens`).
 fn key(gx: &Gx<'_, '_>, top: &TopDesc<'_, '_>) -> Option<(u32, i16, i16)> {
     let p = &gx.pipelines()[top.k];
     let Source::Range { am: Am::Pgrcolumnar, relid, .. } = p.source else { return None };
@@ -74,7 +74,7 @@ fn key(gx: &Gx<'_, '_>, top: &TopDesc<'_, '_>) -> Option<(u32, i16, i16)> {
     let plain = p.ops.iter().all(|op| matches!(op, Op::Filter(_) | Op::Project(_) | Op::Sort(_)));
     let proj = p.ops.iter().rev().find_map(|op| if let Op::Project(l) = op { Some(*l) } else { None })?;
     let attno = proj.iter().filter_map(|n| n.as_target_entry()).find(|te| te.resno == at)?.expr.as_var()?.varattno;
-    let member = crate::rerun::sets::in_owner_set(gx, top.k);
+    let member = gx.top_reopens(top.k);
     (text && plain && !member && gx.facts.att(relid, attno).is_some() && gx.end_need(top.k) == KindId::RunsTopkRows).then_some((relid, attno, at))
 }
 
