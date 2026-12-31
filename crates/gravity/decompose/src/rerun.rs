@@ -35,6 +35,9 @@ const ENUM_IN: u32 = 3504;
 
 /// clock_timestamp, timeofday: VOLATILE, and no write moves them.
 const CLOCKS: [u32; 2] = [2649, 274];
+/// The types whose values are read and printed alike under any setting: bool, "char", name, int8, int2, int4, text, oid, json, cidr, unknown,
+/// inet, bpchar, varchar, numeric, uuid, jsonb.
+const PRINTED_ALIKE: [u32; 17] = [16, 18, 19, 20, 21, 23, 25, 26, 114, 650, 705, 869, 1042, 1043, 1700, 2950, 3802];
 /// nextval(regclass).
 const NEXTVAL: u32 = 1574;
 
@@ -79,6 +82,8 @@ struct Walk<'a, 'p> {
     union: Option<(&'p NodeList<'p>, usize)>,
     /// `source_moves`: the parameters whose values stay for the statement (`fixed_params`): asked once, asked for good.
     fixed: ArenaVec<i32>,
+    /// `still`, once asked.
+    stills: Option<bool>,
     /// `source_moves`: every InitPlan of the statement, by the parameter it sets.
     inits: ArenaVec<(i32, Node<'p>)>,
     /// `source_moves`: whether InitPlan `.0` shows the write (`arm_init`).
@@ -105,6 +110,8 @@ struct Order {
     sight: Sight,
     sets: bool,
     cells: ArenaVec<u32>,
+    /// The PARAM_EXEC parameters read.
+    params: ArenaVec<i32>,
 }
 
 /// What a walk leaves out of the subtree it reads.
@@ -166,6 +173,21 @@ pub fn arms_carry<'p>(stmt: &'p PlannedStmt<'p>, facts: &dyn Facts, arena: Arena
         }
     };
     arms.iter().enumerate().all(|(at, k)| w.carries(k, k) || at == 0 && w.blind(arms, k))
+}
+
+/// Every node from `n` down to a union's is one whose expressions and children `Walk::plan` reads; `nest`: the parameters its
+/// nest loops set. A node not named here (a CTE's scan, a function's, a row lock) may run something else.
+fn read_whole(n: Node<'_>, nest: &mut ArenaVec<i32>) -> bool {
+    crate::walk::stack_check();
+    let known = matches!(n.node_tag(), NodeTag::T_Result | NodeTag::T_SubqueryScan | NodeTag::T_HashJoin | NodeTag::T_Hash | NodeTag::T_MergeJoin | NodeTag::T_NestLoop | NodeTag::T_Sort
+        | NodeTag::T_IncrementalSort | NodeTag::T_Agg | NodeTag::T_Unique | NodeTag::T_Limit | NodeTag::T_Material | NodeTag::T_SeqScan | NodeTag::T_IndexScan | NodeTag::T_IndexOnlyScan
+        | NodeTag::T_BitmapHeapScan | NodeTag::T_BitmapIndexScan);
+    if let Some(j) = n.as_nest_loop() {
+        nest.extend(j.nestParams.iter().filter_map(|p| p.as_nest_loop_param()).map(|p| p.paramno)); // alloc: Cold
+    }
+    let mut whole = known;
+    plan_kids(n, &mut |k| whole = whole && (k.as_append().is_some() || read_whole(k, nest)));
+    whole
 }
 
 /// The child of a node that hands its child's rows on one by one and asks nothing else: a projection, a subquery's scan.
@@ -725,7 +747,7 @@ fn plan_kids<'p>(n: Node<'p>, f: &mut dyn FnMut(Node<'p>)) {
 
 impl<'a, 'p> Walk<'a, 'p> {
     fn new(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, fixed: ArenaVec::new_in(arena), through: false, arm: false, inits: ArenaVec::new_in(arena), poll: None, ctes_asked: ArenaVec::new_in(arena), asked: ArenaVec::new_in(arena), shows: false, union: None, verdicts: ArenaVec::new_in(arena), user_type: None, numbers: ArenaVec::new_in(arena), order: None } // alloc: Cold
+        Walk { stmt, facts, found: Found::CLEAN, wt: ArenaVec::new_in(arena), seen: ArenaVec::new_in(arena), cut: None, kept: None, last_call: None, arena, domains: &[], identity: false, fixed: ArenaVec::new_in(arena), stills: None, through: false, arm: false, inits: ArenaVec::new_in(arena), poll: None, ctes_asked: ArenaVec::new_in(arena), asked: ArenaVec::new_in(arena), shows: false, union: None, verdicts: ArenaVec::new_in(arena), user_type: None, numbers: ArenaVec::new_in(arena), order: None } // alloc: Cold
     }
 
     fn of_source(stmt: &'p PlannedStmt<'p>, facts: &'a dyn Facts, arena: ArenaRef, poll: &'a dyn Fn()) -> Walk<'a, 'p> {
@@ -840,12 +862,15 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// `new`, asked for the order's marks.
     fn ordered(stmt: Option<&'p PlannedStmt<'p>>, facts: &'a dyn Facts, arena: ArenaRef) -> Walk<'a, 'p> {
-        let order = Some(Order { word: false, sight: Sight::Blind, sets: false, cells: ArenaVec::new_in(arena) }); // alloc: Cold
+        let order = Some(Order { word: false, sight: Sight::Blind, sets: false, cells: ArenaVec::new_in(arena), params: ArenaVec::new_in(arena) }); // alloc: Cold
         Walk { identity: true, order, ..Walk::new(stmt, facts, arena) }
     }
 
     /// Something of sight `s` runs here.
     fn sees(&mut self, s: Sight) {
+        if self.through && s != Sight::Blind {
+            self.setting();
+        }
         if let Some(o) = self.order.as_mut() {
             o.sight = o.sight.max(s);
         }
@@ -940,6 +965,68 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.list(&m.plan.qual);
         self.list(&m.plan.initPlan);
         self.own(m);
+    }
+
+    /// `source_moves`: the session is read here (a setting, the role, the catalog), which code a write runs for a row may
+    /// change (`still`).
+    fn setting(&mut self) {
+        if !self.still() {
+            self.shows = true;
+            self.found.insert_moves |= self.arm;
+        }
+    }
+
+    /// `source_moves`: nothing the statement's writes run as a row goes may write a table or change a setting: a BEFORE or
+    /// INSTEAD OF ROW trigger's function, a CHECK or a generated column of a target or a leaf of it, an expression of the
+    /// write (RETURNING, ON CONFLICT, MERGE, WITH CHECK) or of the nodes between it and its union.
+    fn still(&mut self) -> bool {
+        if let Some(s) = self.stills {
+            return s;
+        }
+        let Some(stmt) = self.stmt else { return false };
+        let (facts, arena) = (self.facts, self.arena);
+        let inits = &self.inits;
+        let mut still = true;
+        each_plan_node(stmt, &mut |n| {
+            let Some(m) = n.as_modify_table().filter(|_| still) else { return };
+            let mut rels: ArenaVec<u32> = ArenaVec::new_in(arena); // alloc: Cold
+            for rti in m.resultRelations.iter().chain([m.rootRelation as i32]).filter(|&r| r > 0) {
+                let Some(r) = stmt.rtable.iter().nth(rti as usize - 1).and_then(|r| r.as_range_tbl_entry()).map(|r| r.relid) else { return still = false };
+                rels.push(r); // alloc: Cold
+                if facts.rel(r).is_none_or(|x| x.relkind == b'p') {
+                    still &= facts.partition_leaves(r, &mut |l| rels.push(l.relid)); // alloc: Cold
+                }
+            }
+            for &r in rels.iter() {
+                let t = facts.trig_shown(r, &|e| expr_sight(e, facts, arena));
+                still &= t.known && t.before_row | t.instead_row == 0 && facts.check_sight(r, &|e| check_sight(e, facts, arena)) < Sight::Open;
+            }
+            let mut w = Walk::ordered(Some(stmt), facts, arena);
+            w.own(m);
+            // what runs between the write and its union, down to it: nodes known by name, read whole
+            let mut nest: ArenaVec<i32> = ArenaVec::new_in(arena); // alloc: Cold
+            let cut = |_: Node<'p>, c: Node<'p>| c.as_append().is_some();
+            if let Some(root) = m.plan.lefttree.filter(|r| r.as_append().is_none()) {
+                if !read_whole(root, &mut nest) {
+                    return still = false;
+                }
+                w.cut = Some(Cut::Kids(&cut));
+                w.plan(root);
+            }
+            // (a sequence's numbers, which `alone` counts too, change no setting)
+            let Some(o) = w.order.as_ref().filter(|o| o.sight < Sight::Open) else { return still = false };
+            // an InitPlan one of them reads runs as the first row that asks goes
+            still &= o.params.iter().filter(|id| !nest.contains(id)).all(|&id| {
+                let mut of = inits.iter().filter(|i| i.0 == id);
+                let (Some(i), None) = (of.next(), of.next()) else { return false };
+                let mut v = Walk::new(Some(stmt), facts, arena);
+                (v.through, v.stills) = (true, Some(true));
+                v.expr(i.1);
+                !v.shows && !v.found.insert_moves
+            });
+        });
+        self.stills = Some(still);
+        still
     }
 
     /// `source_moves`: InitPlan `i` an arm reads: whether a call of its plan may see the write (`shows`), or it is one the walk
@@ -1084,6 +1171,12 @@ impl<'a, 'p> Walk<'a, 'p> {
                 true => p.volatility != Immutable,
                 false => user || p.volatility == Volatile && !types_core::quiet::call_local_draw(oid) && !CLOCKS.contains(&oid),
             });
+            // a STABLE builtin reads the session (a setting, the role, a time zone, a date's style, the catalog), some an
+            // IMMUTABLE one too (quote_ident, age)
+            let reads = |p: crate::effects::Volatility| types_core::quiet::reads_session(oid) || p != Volatile && crate::effects::sight::builtin(oid, p) != Sight::Blind;
+            if oid < FIRST_NORMAL_OID && row.is_some_and(|p| reads(p.volatility)) {
+                self.setting();
+            }
         }
         match row {
             Some(p) => {
@@ -1125,7 +1218,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         let mut inside: ArenaVec<u32> = ArenaVec::new_in(arena); // alloc: Cold
         inside.extend(self.domains.iter().copied().chain([typid]));
         let mut found = Found::CLEAN;
-        let (ordered, mut below) = (self.order.is_some(), Sight::Blind);
+        let (ordered, mut below) = (self.order.is_some() || self.through, Sight::Blind);
         let read = facts.domain_checks(typid, &mut |c| {
             found.raise_free = false;
             if let Some(e) = c {
@@ -1146,6 +1239,10 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// its base type's; an enum's is PostgreSQL's own; any other user type's may run user code.
     fn filled(&mut self, ty: u32) {
         if ty < FIRST_NORMAL_OID {
+            // (a date's input follows DateStyle, a timestamptz's TimeZone)
+            if self.through && !PRINTED_ALIKE.contains(&ty) {
+                self.setting();
+            }
             return;
         }
         if let Some(user) = self.user_type.as_mut() {
@@ -1257,6 +1354,11 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// Node `n` itself, its children apart: its calls and raises (a SubPlan's also its plan's), and how `expr` reaches
     /// its children.
     fn node(&mut self, n: Node<'p>) -> Children<'p> {
+        if let (Some(o), Some(q)) = (self.order.as_mut(), n.as_param().filter(|q| q.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXEC)) {
+            if !o.params.contains(&q.paramid) {
+                o.params.push(q.paramid); // alloc: Cold
+            }
+        }
         if let Some(q) = n.as_param().filter(|q| self.arm && q.paramkind == types_nodes::primnodes::ParamKind::PARAM_EXEC) {
             if !self.before_writes(q.paramid) {
                 for at in 0..self.inits.len() {
@@ -1362,6 +1464,10 @@ impl<'a, 'p> Walk<'a, 'p> {
                 let c = n.as_coerce_via_io().unwrap();
                 self.sees_value(c.arg);
                 self.sees_type(c.resulttype);
+                // (float8out, point_out: IMMUTABLE, by extra_float_digits)
+                if self.through && !crate::catalog::expr_type::type_of(c.arg).is_some_and(|t| PRINTED_ALIKE.contains(&t)) {
+                    self.setting();
+                }
                 let out = crate::catalog::expr_type::type_of(c.arg).and_then(|t| self.facts.type_io(t)).map(|t| t.1);
                 let input = self.facts.type_io(c.resulttype).map(|t| t.0);
                 let before = self.found.raise_free;

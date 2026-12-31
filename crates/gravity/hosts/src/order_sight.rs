@@ -209,12 +209,8 @@ impl<'m> Proof<'_, 'm, '_> {
         if !p.proconfig_isnull {
             let set = self.ask(syscache_seams::lookup_pg_proc_secdef::call(funcid))??.proconfig?;
             self.catalog_only |= set.iter().any(|s| s.starts_with("role=") || s.starts_with("session_authorization="));
-            for path in set.iter().filter_map(|s| s.strip_prefix("search_path=")) {
-                self.catalog_only = true;
-                if !path.split(',').all(|p| matches!(p.trim_matches([' ', '"']), "" | "pg_catalog" | "pg_temp")) {
-                    return None;
-                }
-            }
+            // (undone at its end; each bare name being a builtin's in every schema, no path makes it another)
+            self.catalog_only |= set.iter().any(|s| s.starts_with("search_path="));
         }
         // the functions it calls run under what it runs under
         UNDER.with(|u| u.borrow_mut().last_mut().expect("under way").1 = self.catalog_only);
@@ -387,10 +383,15 @@ impl<'m> Proof<'_, 'm, '_> {
                 self.ours(core::str::from_utf8(name.name_str()).ok()?, Of::Function)?;
             }
         }
-        let op = n.as_op_expr().map(|o| o.opno).or_else(|| n.as_distinct_expr().map(|o| o.opno)).or_else(|| n.as_null_if_expr().map(|o| o.opno)).or_else(|| n.as_scalar_array_op_expr().map(|o| o.opno));
-        if let Some(o) = op.filter(|&o| self.catalog_only && o < FirstNormalObjectId) {
-            let name = self.ask(syscache_seams::pg_operator_oprname::call(o))??;
-            self.ours(core::str::from_utf8(name.name_str()).ok()?, Of::Operator)?;
+        // under names of its own path an operator is a builtin's whatever wrote it (BETWEEN, CASE x WHEN, a row's comparison): one
+        // that is not here, or shares its name with a user's, may be another there
+        if self.catalog_only {
+            let op = n.as_op_expr().map(|o| o.opno).or_else(|| n.as_distinct_expr().map(|o| o.opno)).or_else(|| n.as_null_if_expr().map(|o| o.opno)).or_else(|| n.as_scalar_array_op_expr().map(|o| o.opno));
+            for o in op.into_iter().chain(n.as_row_compare_expr().into_iter().flat_map(|r| r.opnos.iter())) {
+                (o < FirstNormalObjectId).then_some(())?;
+                let name = self.ask(syscache_seams::pg_operator_oprname::call(o))??;
+                self.ours(core::str::from_utf8(name.name_str()).ok()?, Of::Operator)?;
+            }
         }
         Some(())
     }

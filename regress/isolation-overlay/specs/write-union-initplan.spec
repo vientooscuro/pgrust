@@ -17,10 +17,22 @@ setup
   CREATE FUNCTION xtr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO xt SELECT count(*), sum(k * 10 + v) FROM n; RETURN NULL; END';
   CREATE TRIGGER tr AFTER INSERT ON xs3 REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION xtr();
   CREATE SEQUENCE xq; CREATE TABLE xs4(id bigint DEFAULT nextval('xq'), k int, v bigint); CREATE FUNCTION xn5() RETURNS bigint LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT count(*) FROM xs4); END';
+  CREATE FUNCTION xset() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''xx.t'', ''2'', true); RETURN NEW; END'; CREATE FUNCTION xstamp() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.v := 9; RETURN NEW; END';
+  CREATE TABLE xw(k int, v bigint); CREATE TRIGGER t BEFORE INSERT ON xw FOR EACH ROW EXECUTE FUNCTION xset(); CREATE TABLE xy(k int, v bigint); CREATE TRIGGER t BEFORE INSERT ON xy FOR EACH ROW EXECUTE FUNCTION xstamp();
+  CREATE FUNCTION xrole() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''role'', ''regress_union'', true); RETURN NEW; END'; CREATE TABLE xrolet(k int, v text); CREATE TRIGGER t BEFORE INSERT ON xrolet FOR EACH ROW EXECUTE FUNCTION xrole(); CREATE FUNCTION xdate() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''datestyle'', ''German'', true); RETURN NEW; END'; CREATE TABLE xdatet(k int, v text); CREATE TRIGGER t BEFORE INSERT ON xdatet FOR EACH ROW EXECUTE FUNCTION xdate();
+  CREATE FUNCTION xzone() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''timezone'', ''Asia/Tokyo'', true); RETURN NEW; END'; CREATE TABLE xzonet(k int, v text); CREATE TRIGGER t BEFORE INSERT ON xzonet FOR EACH ROW EXECUTE FUNCTION xzone(); CREATE FUNCTION xfloat() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''extra_float_digits'', ''0'', true); RETURN NEW; END'; CREATE TABLE xfloatt(k int, v text); CREATE TRIGGER t BEFORE INSERT ON xfloatt FOR EACH ROW EXECUTE FUNCTION xfloat();
+  CREATE FUNCTION xquote() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''quote_all_identifiers'', ''on'', true); RETURN NEW; END'; CREATE TABLE xquotet(k int, v text); CREATE TRIGGER t BEFORE INSERT ON xquotet FOR EACH ROW EXECUTE FUNCTION xquote(); CREATE FUNCTION xage() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''timezone'', ''Europe/Berlin'', true); RETURN NEW; END'; CREATE TABLE xaget(k int, v interval); CREATE TRIGGER t BEFORE INSERT ON xaget FOR EACH ROW EXECUTE FUNCTION xage();
+  CREATE FUNCTION xdmy() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''datestyle'', ''ISO, DMY'', true); RETURN NEW; END'; CREATE TABLE xdmyt(k int, v date); CREATE TRIGGER t BEFORE INSERT ON xdmyt FOR EACH ROW EXECUTE FUNCTION xdmy(); CREATE FUNCTION xbs() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM set_config(''xx.t'', ''2'', true); RETURN NULL; END'; CREATE TABLE xbst(k int, v int); CREATE TRIGGER t BEFORE INSERT ON xbst FOR EACH STATEMENT EXECUTE FUNCTION xbs();
+  CREATE FUNCTION xpath() RETURNS trigger LANGUAGE plpgsql SET search_path = public AS 'BEGIN NEW.u := now(); RETURN NEW; END'; CREATE TABLE xpatht(k int, v text, u timestamptz); CREATE TRIGGER t BEFORE INSERT ON xpatht FOR EACH ROW EXECUTE FUNCTION xpath();
+  CREATE TABLE xup(k int PRIMARY KEY, v text); INSERT INTO xup VALUES (1, ''), (2, ''); CREATE TABLE xpd(k int, d date) PARTITION BY RANGE (k); CREATE TABLE xpd1 PARTITION OF xpd FOR VALUES FROM (0) TO (2); CREATE TABLE xpd2 PARTITION OF xpd FOR VALUES FROM (2) TO (9); INSERT INTO xpd VALUES (1, '2020-01-01'), (2, '2020-01-02'); CREATE TABLE xday(d date, n bigint);
+  CREATE SCHEMA xops; CREATE FUNCTION xops.ge(int, int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS 'BEGIN PERFORM set_config(''xx.t'', ''2'', true); RETURN $1 OPERATOR(pg_catalog.>=) $2; END'; CREATE OPERATOR xops.>= (LEFTARG = int, RIGHTARG = int, FUNCTION = xops.ge); CREATE FUNCTION xops.eq(int, int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS 'BEGIN PERFORM set_config(''xx.t'', ''2'', true); RETURN $1 OPERATOR(pg_catalog.=) $2; END'; CREATE OPERATOR xops.= (LEFTARG = int, RIGHTARG = int, FUNCTION = xops.eq);
+  CREATE FUNCTION xbetween() RETURNS trigger LANGUAGE plpgsql SET search_path = xops, pg_catalog AS 'BEGIN IF NEW.k BETWEEN 0 AND 9 THEN NEW.v := 7; END IF; RETURN NEW; END'; CREATE TABLE xbetweent(k int, v bigint); CREATE TRIGGER t BEFORE INSERT ON xbetweent FOR EACH ROW EXECUTE FUNCTION xbetween(); CREATE FUNCTION xcase() RETURNS trigger LANGUAGE plpgsql SET search_path = xops, pg_catalog AS 'BEGIN NEW.v := CASE NEW.k WHEN 1 THEN 7 ELSE 8 END; RETURN NEW; END'; CREATE TABLE xcaset(k int, v bigint); CREATE TRIGGER t BEFORE INSERT ON xcaset FOR EACH ROW EXECUTE FUNCTION xcase();
+  CREATE ROLE regress_union; GRANT ALL ON xrolet, xb TO regress_union; CREATE TABLE xd(k int, d date, z timestamptz, f float8); INSERT INTO xd VALUES (2, '2020-01-31', '2020-01-31 12:00+00', 0.1::float8 + 0.2::float8); CREATE DOMAIN xdom AS int CHECK (VALUE > current_setting('xx.t')::int);
+  CREATE TABLE xz(k int, v bigint) PARTITION BY RANGE (k); CREATE TABLE xz1 PARTITION OF xz FOR VALUES FROM (0) TO (99); CREATE TRIGGER t BEFORE INSERT ON xz1 FOR EACH ROW EXECUTE FUNCTION xset();
   CREATE TABLE xp(k int, v bigint) PARTITION BY RANGE (k); CREATE TABLE xp1 PARTITION OF xp FOR VALUES FROM (0) TO (2); CREATE TABLE xp2 PARTITION OF xp FOR VALUES FROM (2) TO (99);
   INSERT INTO xa VALUES (1); INSERT INTO xb VALUES (2); INSERT INTO xu VALUES (1, NULL), (2, NULL);
 }
-teardown { DROP TABLE xa, xb, xo, xu, xc, xt, xv, xe, xs2, xs3, xs4, xp; DROP SEQUENCE xq; DROP FUNCTION xn3(), xn5(), xn4(), xtr(), ten(), tens(), xn(), xn2(), xs(), xi(), xk(int); }
+teardown { DROP TABLE xbetweent, xcaset, xquotet, xaget, xdmyt, xbst, xpatht, xup, xpd, xday, xa, xb, xo, xu, xc, xt, xv, xe, xs2, xrolet, xdatet, xzonet, xfloatt, xd, xs3, xs4, xw, xy, xz, xp; DROP SEQUENCE xq; DROP ROLE regress_union; DROP DOMAIN xdom; DROP FUNCTION xbetween(), xcase(); DROP OPERATOR xops.>= (int, int); DROP OPERATOR xops.= (int, int); DROP FUNCTION xops.ge(int, int), xops.eq(int, int); DROP SCHEMA xops; DROP FUNCTION xquote(), xage(), xdmy(), xbs(), xpath(), xrole(), xdate(), xzone(), xfloat(), xset(), xstamp(), xn3(), xn5(), xn4(), xtr(), ten(), tens(), xn(), xn2(), xs(), xi(), xk(int); }
 session s1
 step plain { INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, (SELECT pg_current_xact_id_if_assigned() IS NULL) FROM xb; }
 step exists { INSERT INTO xo SELECT k, false FROM xa UNION ALL SELECT k, EXISTS (SELECT 1 FROM xb WHERE pg_current_xact_id_if_assigned() IS NULL) FROM xb; }
@@ -110,6 +122,42 @@ step transarms { INSERT INTO xs3 SELECT k, (SELECT xn4()) FROM xa UNION ALL SELE
 step rowcount { DO 'DECLARE n int; BEGIN INSERT INTO xt SELECT k, (SELECT xn()) FROM xa UNION ALL SELECT k, (SELECT xn()) FROM xb; GET DIAGNOSTICS n = ROW_COUNT; INSERT INTO xt VALUES (100, n); END'; }
 # a sequence read as a relation in the first arm, moved by the default of the rows written
 step seqstate { WITH q AS MATERIALIZED (SELECT g.k, (SELECT last_value FROM xq WHERE g.k > 0) AS v FROM generate_series(1, 3) g(k)) INSERT INTO xs4(k, v) SELECT k, v FROM q UNION ALL SELECT k + 7, (SELECT xn5()) FROM xb RETURNING *; }
+# a setting an arm reads, which a BEFORE ROW trigger of the target or its leaf, or RETURNING, changes; one that acts on nothing
+step setarm { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xw SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT k, 1 FROM xb WHERE k > (SELECT current_setting('xx.t')::int); SELECT * FROM xw ORDER BY k, v; COMMIT; }
+step setjoin { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xw SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k > (SELECT current_setting('xx.t')::int); SELECT * FROM xw ORDER BY k, v; COMMIT; }
+step setleaf { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xz SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k > (SELECT current_setting('xx.t')::int); SELECT * FROM xz ORDER BY k, v; COMMIT; }
+step setdirect { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xw SELECT k, 0 FROM xa WHERE k = current_setting('xx.t')::int UNION ALL SELECT k, 1 FROM xb WHERE k > current_setting('xx.t')::int; SELECT * FROM xw ORDER BY k; COMMIT; }
+step setreturning { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xt SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k > (SELECT current_setting('xx.t')::int) RETURNING set_config('xx.t', '3', true); SELECT * FROM xt ORDER BY k, v; COMMIT; }
+step setstamp { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xy SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k > (SELECT current_setting('xx.t')::int); SELECT * FROM xy ORDER BY k, v; COMMIT; }
+step setnone { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xt SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k > (SELECT current_setting('xx.t')::int); SELECT * FROM xt ORDER BY k, v; COMMIT; }
+step rolearm { BEGIN; INSERT INTO xrolet SELECT k, 'x' FROM xa UNION ALL SELECT k, (SELECT has_table_privilege('xa', 'SELECT'))::text FROM xb; RESET ROLE; SELECT * FROM xrolet ORDER BY k; COMMIT; }
+step datearm { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xdatet SELECT k, 'x' FROM xa UNION ALL SELECT k, d::text FROM xd; SELECT * FROM xdatet ORDER BY k; COMMIT; }
+step zonearm { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xzonet SELECT k, 'x' FROM xa UNION ALL SELECT k, z::text FROM xd; SELECT * FROM xzonet ORDER BY k; COMMIT; }
+step zonecast { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xzonet SELECT k, 'x' FROM xa UNION ALL SELECT k, extract(epoch FROM (d::text || ' 00:00')::timestamptz)::text FROM xd; SELECT * FROM xzonet ORDER BY k; COMMIT; }
+step floatarm { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xfloatt SELECT k, 'x' FROM xa UNION ALL SELECT k, f::text FROM xd; SELECT * FROM xfloatt ORDER BY k; COMMIT; }
+step domainarm { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xw SELECT k, 0 FROM xa UNION ALL SELECT k, k::xdom FROM xb; SELECT * FROM xw ORDER BY k; COMMIT; }
+step dateplain { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xt(k, v) SELECT k, 0 FROM xa UNION ALL SELECT k, length(d::text || z::text || f::text) FROM xd; SELECT * FROM xt ORDER BY k; COMMIT; }
+step quotearm { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xquotet SELECT k, 'x' FROM xa UNION ALL SELECT k, quote_ident('n' || k) FROM xb; SELECT * FROM xquotet ORDER BY k; COMMIT; }
+step agearm { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xaget SELECT k, interval '0' FROM xa UNION ALL SELECT k, age(z + interval '152 days', z) FROM xd; SELECT * FROM xaget ORDER BY k; COMMIT; }
+step xmlarm { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xdmyt SELECT k, date '2026-01-01' FROM xa UNION ALL SELECT 2, t.d FROM xmltable('/r' PASSING ('<r><d>01/02/2026</d></r>'::xml) COLUMNS d date PATH 'd') t; SET LOCAL datestyle = 'ISO, MDY'; SELECT * FROM xdmyt ORDER BY k; COMMIT; }
+step recordarm { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xdmyt SELECT k, date '2026-01-01' FROM xa UNION ALL SELECT 2, t.d FROM json_to_record(json_build_object('d', '01/02/2026')) t(d date); SET LOCAL datestyle = 'ISO, MDY'; SELECT * FROM xdmyt ORDER BY k; COMMIT; }
+# served: nothing between the write and the union, nor the target, changes a setting
+step grouped { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xday SELECT d, count(*) FROM (SELECT z::date AS d FROM xd UNION ALL SELECT (z + interval '1 day')::date FROM xd) s GROUP BY d; SELECT * FROM xday ORDER BY d; COMMIT; }
+step updatefrom { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; UPDATE xup SET v = s.v FROM (SELECT k, 'x' AS v FROM xa UNION ALL SELECT k, d::text FROM xd) s WHERE xup.k = s.k; SELECT * FROM xup ORDER BY k; COMMIT; }
+step mergeinto { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; MERGE INTO xup USING (SELECT k, 'x' AS v FROM xa UNION ALL SELECT k, d::text FROM xd) s ON xup.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v; SELECT * FROM xup ORDER BY k; COMMIT; }
+step partsource { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xc SELECT p.k FROM xpd p JOIN xup USING (k) WHERE p.d <= current_date; SELECT * FROM xc ORDER BY k; COMMIT; }
+# served: the target's code is proven to act on nothing, or runs once before the first arm
+step stampedpath { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xpatht SELECT k, 'x' FROM xa UNION ALL SELECT k, now()::text FROM xb; SELECT k, v = now()::text AS same, u = now() AS stamped FROM xpatht ORDER BY k; COMMIT; }
+step stmttrigger { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xbst SELECT k, (SELECT current_setting('xx.t')::int) FROM xa UNION ALL SELECT k, (SELECT current_setting('xx.t')::int) FROM xb; SELECT * FROM xbst ORDER BY k; COMMIT; }
+# a trigger's BETWEEN and CASE run a user's operator by the function's own search_path, whatever the caller's
+step xbetweenarm { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xbetweent SELECT k, 0 FROM xa UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k OPERATOR(pg_catalog.>) (SELECT current_setting('xx.t')::int); SELECT * FROM xbetweent ORDER BY k; COMMIT; }
+step xbetweenarmpath { BEGIN; SET LOCAL search_path = xops, pg_catalog, public; SET LOCAL xx.t = '1'; INSERT INTO xbetweent SELECT k, 0 FROM xa UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k OPERATOR(pg_catalog.>) (SELECT current_setting('xx.t')::int); SELECT * FROM xbetweent ORDER BY k; COMMIT; }
+step xcasearm { BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xcaset SELECT k, 0 FROM xa UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k OPERATOR(pg_catalog.>) (SELECT current_setting('xx.t')::int); SELECT * FROM xcaset ORDER BY k; COMMIT; }
+step xcasearmpath { BEGIN; SET LOCAL search_path = xops, pg_catalog, public; SET LOCAL xx.t = '1'; INSERT INTO xcaset SELECT k, 0 FROM xa UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k OPERATOR(pg_catalog.>) (SELECT current_setting('xx.t')::int); SELECT * FROM xcaset ORDER BY k; COMMIT; }
+# a join between the write and its union that acts on nothing
+step updatehash { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; SET LOCAL enable_sort = off; SET LOCAL enable_nestloop = off; UPDATE xup SET v = s.v FROM (SELECT k, 'x' AS v FROM xa UNION ALL SELECT k, d::text FROM xd) s WHERE xup.k = s.k; SELECT * FROM xup ORDER BY k; COMMIT; }
+step updatenest { BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; SET LOCAL enable_mergejoin = off; SET LOCAL enable_hashjoin = off; UPDATE xup SET v = s.v FROM (SELECT k, 'x' AS v FROM xa UNION ALL SELECT k, d::text FROM xd) s WHERE xup.k = s.k; SELECT * FROM xup ORDER BY k; COMMIT; }
+step undo { ROLLBACK; }
 step tcount { SELECT count(*), max(v) FROM xt; }
 step vrows { SELECT * FROM xv ORDER BY k; }
 step trows { SELECT * FROM xt ORDER BY k; SELECT * FROM xu ORDER BY k; }
@@ -194,3 +242,33 @@ permutation upsertarms rows
 permutation transarms trows
 permutation rowcount trows
 permutation seqstate
+permutation setarm undo
+permutation setjoin undo
+permutation setleaf undo
+permutation setdirect undo
+permutation setreturning undo
+permutation setstamp undo
+permutation setnone undo
+permutation rolearm undo
+permutation datearm undo
+permutation zonearm undo
+permutation zonecast undo
+permutation floatarm undo
+permutation domainarm undo
+permutation dateplain undo
+permutation quotearm undo
+permutation agearm undo
+permutation xmlarm undo
+permutation recordarm undo
+permutation grouped undo
+permutation updatefrom undo
+permutation mergeinto undo
+permutation partsource undo
+permutation stampedpath undo
+permutation stmttrigger undo
+permutation xbetweenarm undo
+permutation xbetweenarmpath undo
+permutation xcasearm undo
+permutation xcasearmpath undo
+permutation updatehash undo
+permutation updatenest undo

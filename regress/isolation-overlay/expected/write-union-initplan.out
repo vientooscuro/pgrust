@@ -1220,3 +1220,230 @@ k|b
 starting permutation: seqstate
 step seqstate: WITH q AS MATERIALIZED (SELECT g.k, (SELECT last_value FROM xq WHERE g.k > 0) AS v FROM generate_series(1, 3) g(k)) INSERT INTO xs4(k, v) SELECT k, v FROM q UNION ALL SELECT k + 7, (SELECT xn5()) FROM xb RETURNING *;
 ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+
+starting permutation: setarm undo
+step setarm: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xw SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT k, 1 FROM xb WHERE k > (SELECT current_setting('xx.t')::int); SELECT * FROM xw ORDER BY k, v; COMMIT;
+k|v
+-+-
+1|0
+(1 row)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: setjoin undo
+step setjoin: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xw SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k > (SELECT current_setting('xx.t')::int); SELECT * FROM xw ORDER BY k, v; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step undo: ROLLBACK;
+
+starting permutation: setleaf undo
+step setleaf: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xz SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k > (SELECT current_setting('xx.t')::int); SELECT * FROM xz ORDER BY k, v; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step undo: ROLLBACK;
+
+starting permutation: setdirect undo
+step setdirect: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xw SELECT k, 0 FROM xa WHERE k = current_setting('xx.t')::int UNION ALL SELECT k, 1 FROM xb WHERE k > current_setting('xx.t')::int; SELECT * FROM xw ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step undo: ROLLBACK;
+
+starting permutation: setreturning undo
+step setreturning: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xt SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k > (SELECT current_setting('xx.t')::int) RETURNING set_config('xx.t', '3', true); SELECT * FROM xt ORDER BY k, v; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step undo: ROLLBACK;
+
+starting permutation: setstamp undo
+step setstamp: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xy SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k > (SELECT current_setting('xx.t')::int); SELECT * FROM xy ORDER BY k, v; COMMIT;
+k|v
+-+-
+1|9
+2|9
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: setnone undo
+step setnone: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xt SELECT k, 0 FROM xa WHERE k = (SELECT current_setting('xx.t')::int) UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k > (SELECT current_setting('xx.t')::int); SELECT * FROM xt ORDER BY k, v; COMMIT;
+k|v
+-+-
+1|0
+2|1
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: rolearm undo
+step rolearm: BEGIN; INSERT INTO xrolet SELECT k, 'x' FROM xa UNION ALL SELECT k, (SELECT has_table_privilege('xa', 'SELECT'))::text FROM xb; RESET ROLE; SELECT * FROM xrolet ORDER BY k; COMMIT;
+k|v    
+-+-----
+1|x    
+2|false
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: datearm undo
+step datearm: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xdatet SELECT k, 'x' FROM xa UNION ALL SELECT k, d::text FROM xd; SELECT * FROM xdatet ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step undo: ROLLBACK;
+
+starting permutation: zonearm undo
+step zonearm: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xzonet SELECT k, 'x' FROM xa UNION ALL SELECT k, z::text FROM xd; SELECT * FROM xzonet ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step undo: ROLLBACK;
+
+starting permutation: zonecast undo
+step zonecast: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xzonet SELECT k, 'x' FROM xa UNION ALL SELECT k, extract(epoch FROM (d::text || ' 00:00')::timestamptz)::text FROM xd; SELECT * FROM xzonet ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step undo: ROLLBACK;
+
+starting permutation: floatarm undo
+step floatarm: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xfloatt SELECT k, 'x' FROM xa UNION ALL SELECT k, f::text FROM xd; SELECT * FROM xfloatt ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step undo: ROLLBACK;
+
+starting permutation: domainarm undo
+step domainarm: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xw SELECT k, 0 FROM xa UNION ALL SELECT k, k::xdom FROM xb; SELECT * FROM xw ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step undo: ROLLBACK;
+
+starting permutation: dateplain undo
+step dateplain: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xt(k, v) SELECT k, 0 FROM xa UNION ALL SELECT k, length(d::text || z::text || f::text) FROM xd; SELECT * FROM xt ORDER BY k; COMMIT;
+k| v
+-+--
+1| 0
+2|51
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: quotearm undo
+step quotearm: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xquotet SELECT k, 'x' FROM xa UNION ALL SELECT k, quote_ident('n' || k) FROM xb; SELECT * FROM xquotet ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step undo: ROLLBACK;
+
+starting permutation: agearm undo
+step agearm: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xaget SELECT k, interval '0' FROM xa UNION ALL SELECT k, age(z + interval '152 days', z) FROM xd; SELECT * FROM xaget ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step undo: ROLLBACK;
+
+starting permutation: xmlarm undo
+step xmlarm: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xdmyt SELECT k, date '2026-01-01' FROM xa UNION ALL SELECT 2, t.d FROM xmltable('/r' PASSING ('<r><d>01/02/2026</d></r>'::xml) COLUMNS d date PATH 'd') t; SET LOCAL datestyle = 'ISO, MDY'; SELECT * FROM xdmyt ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step undo: ROLLBACK;
+
+starting permutation: recordarm undo
+step recordarm: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xdmyt SELECT k, date '2026-01-01' FROM xa UNION ALL SELECT 2, t.d FROM json_to_record(json_build_object('d', '01/02/2026')) t(d date); SET LOCAL datestyle = 'ISO, MDY'; SELECT * FROM xdmyt ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 1))
+step undo: ROLLBACK;
+
+starting permutation: grouped undo
+step grouped: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xday SELECT d, count(*) FROM (SELECT z::date AS d FROM xd UNION ALL SELECT (z + interval '1 day')::date FROM xd) s GROUP BY d; SELECT * FROM xday ORDER BY d; COMMIT;
+         d|n
+----------+-
+2020-01-31|1
+2020-02-01|1
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: updatefrom undo
+step updatefrom: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; UPDATE xup SET v = s.v FROM (SELECT k, 'x' AS v FROM xa UNION ALL SELECT k, d::text FROM xd) s WHERE xup.k = s.k; SELECT * FROM xup ORDER BY k; COMMIT;
+k|v         
+-+----------
+1|x         
+2|2020-01-31
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: mergeinto undo
+step mergeinto: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; MERGE INTO xup USING (SELECT k, 'x' AS v FROM xa UNION ALL SELECT k, d::text FROM xd) s ON xup.k = s.k WHEN MATCHED THEN UPDATE SET v = s.v; SELECT * FROM xup ORDER BY k; COMMIT;
+k|v         
+-+----------
+1|x         
+2|2020-01-31
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: partsource undo
+step partsource: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xc SELECT p.k FROM xpd p JOIN xup USING (k) WHERE p.d <= current_date; SELECT * FROM xc ORDER BY k; COMMIT;
+k
+-
+1
+2
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: stampedpath undo
+step stampedpath: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; INSERT INTO xpatht SELECT k, 'x' FROM xa UNION ALL SELECT k, now()::text FROM xb; SELECT k, v = now()::text AS same, u = now() AS stamped FROM xpatht ORDER BY k; COMMIT;
+k|same|stamped
+-+----+-------
+1|f   |t      
+2|t   |t      
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: stmttrigger undo
+step stmttrigger: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xbst SELECT k, (SELECT current_setting('xx.t')::int) FROM xa UNION ALL SELECT k, (SELECT current_setting('xx.t')::int) FROM xb; SELECT * FROM xbst ORDER BY k; COMMIT;
+k|v
+-+-
+1|2
+2|2
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: xbetweenarm undo
+step xbetweenarm: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xbetweent SELECT k, 0 FROM xa UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k OPERATOR(pg_catalog.>) (SELECT current_setting('xx.t')::int); SELECT * FROM xbetweent ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step undo: ROLLBACK;
+
+starting permutation: xbetweenarmpath undo
+step xbetweenarmpath: BEGIN; SET LOCAL search_path = xops, pg_catalog, public; SET LOCAL xx.t = '1'; INSERT INTO xbetweent SELECT k, 0 FROM xa UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k OPERATOR(pg_catalog.>) (SELECT current_setting('xx.t')::int); SELECT * FROM xbetweent ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step undo: ROLLBACK;
+
+starting permutation: xcasearm undo
+step xcasearm: BEGIN; SET LOCAL xx.t = '1'; INSERT INTO xcaset SELECT k, 0 FROM xa UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k OPERATOR(pg_catalog.>) (SELECT current_setting('xx.t')::int); SELECT * FROM xcaset ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step undo: ROLLBACK;
+
+starting permutation: xcasearmpath undo
+step xcasearmpath: BEGIN; SET LOCAL search_path = xops, pg_catalog, public; SET LOCAL xx.t = '1'; INSERT INTO xcaset SELECT k, 0 FROM xa UNION ALL SELECT x.k, 1 FROM xb x JOIN xu y USING (k) WHERE x.k OPERATOR(pg_catalog.>) (SELECT current_setting('xx.t')::int); SELECT * FROM xcaset ORDER BY k; COMMIT;
+ERROR:  gravity: refused (graph: lower: lowerv4: Shape: a union filled ahead of the write it feeds, which calls a function whose answer that write moves (the transaction's id once assigned) (node 2))
+step undo: ROLLBACK;
+
+starting permutation: updatehash undo
+step updatehash: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; SET LOCAL enable_sort = off; SET LOCAL enable_nestloop = off; UPDATE xup SET v = s.v FROM (SELECT k, 'x' AS v FROM xa UNION ALL SELECT k, d::text FROM xd) s WHERE xup.k = s.k; SELECT * FROM xup ORDER BY k; COMMIT;
+k|v         
+-+----------
+1|x         
+2|2020-01-31
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
+
+starting permutation: updatenest undo
+step updatenest: BEGIN; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; SET LOCAL enable_mergejoin = off; SET LOCAL enable_hashjoin = off; UPDATE xup SET v = s.v FROM (SELECT k, 'x' AS v FROM xa UNION ALL SELECT k, d::text FROM xd) s WHERE xup.k = s.k; SELECT * FROM xup ORDER BY k; COMMIT;
+k|v         
+-+----------
+1|x         
+2|2020-01-31
+(2 rows)
+
+s1: WARNING:  there is no transaction in progress
+step undo: ROLLBACK;
