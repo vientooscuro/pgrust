@@ -443,7 +443,8 @@ impl<'g> Gx<'g, '_> {
     /// order, as PG's Append under the join runs them at every rescan; `k` is any arm, the drain read from the last's life.
     /// D4063: a RIGHT ANTI drain too, and a RIGHT SEMI one whose build shows nothing (spool_admit.rs `semi_build_unseen`),
     /// each a lone probe that no rerun set re-runs (`marks_inner`): its probe marks the build and hands no joined row on,
-    /// so the spool stays empty and every re-open reads the drained records alone. PG's Hash Right Anti Join is an
+    /// so the spool stays empty and every re-open reads the drained records alone; but a SEMI one whose reader takes a probe
+    /// column hands each build row on at its first match (`semi_hands`), and the spool is all it reads. PG's Hash Right Anti Join is an
     /// HJ_FILL_INNER join, as RIGHT / FULL are: it builds at its first run whatever the probe holds, and its rescan keeps
     /// the one-batch table, resets the match flags and scans the outer again, so each re-open drains the same build rows.
     pub(crate) fn inner_spooled(&self, k: usize) -> Option<(usize, usize)> {

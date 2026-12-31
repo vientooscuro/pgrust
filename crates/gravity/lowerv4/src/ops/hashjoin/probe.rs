@@ -459,7 +459,8 @@ fn make<'g>(px: &mut Px<'g, '_>, k: usize, j: usize) -> PgBox<'g, dyn StepMech +
     if reset.is_some() && kept.is_some() {
         crate::refuse!(node, Reason::Shape { why: ShapeWhy(crate::ops::hashjoin::probe_marks::KEPT_SPILL) });
     }
-    let semi_hands = jt == JoinType::JOIN_RIGHT_SEMI && gx.spooled_drain(k).is_some_and(|(d, _)| gx.semi_hands(d));
+    // a nest's embedded drain too (`inner_spooled`): its reader then takes the spool for the whole of the join's rows
+    let semi_hands = jt == JoinType::JOIN_RIGHT_SEMI && gx.spooled_drain(k).or_else(|| gx.inner_spooled(k)).is_some_and(|(d, _)| gx.semi_hands(d));
     let share = fill.is_some_and(|f| f.left) && gx.fills_share(k);
     let quiet = !lazy && !defer && calls.is_none() && order.is_none() && epq.is_none() && reset.is_none() && fill.is_none() && !semi_hands && !*catalog;
     let stages = quiet && k < gx.pipelines().len() && keys.iter().all(|x| matches!(x, KeySrc::Col(..))) && crate::ops::hashjoin::strategies::probe_stage::takes(jt);

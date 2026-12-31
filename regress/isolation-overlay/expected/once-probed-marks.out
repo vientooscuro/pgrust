@@ -1,0 +1,302 @@
+Parsed test spec with 1 sessions
+
+starting permutation: semi anti leftside summed inlist raising raisingprobe twice nomerge semi anti leftside summed inlist raising raisingprobe twice nohash semi anti leftside summed inlist raising raisingprobe twice nomat semi anti leftside summed inlist raising raisingprobe twice
+step semi: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step anti: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE NOT EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 + 3 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step leftside: SELECT o.k, x.* FROM mko_o o LEFT JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ON true ORDER BY 1;
+k|m|   n
+-+-+----
+1| |    
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(5 rows)
+
+step summed: SELECT count(*), sum(x.n) FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x;
+count| sum
+-----+----
+    4|2.00
+(1 row)
+
+step inlist: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE z.m IN (SELECT v % 7 FROM mko_b)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step raising: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE 10 / v = 5) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step raisingprobe: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b WHERE 100 / (v + 1) >= 0) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step twice: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.*, w.k kk FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z JOIN mko_o w ON w.k < 3 WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1, 4;
+k|m|   n|kk
+-+-+----+--
+2|2|0.50| 1
+2|2|0.50| 2
+3|2|0.50| 1
+3|2|0.50| 2
+4|2|0.50| 1
+4|2|0.50| 2
+5|2|0.50| 1
+5|2|0.50| 2
+(8 rows)
+
+step nomerge: SET enable_mergejoin = off; SET enable_memoize = off;
+step semi: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step anti: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE NOT EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 + 3 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step leftside: SELECT o.k, x.* FROM mko_o o LEFT JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ON true ORDER BY 1;
+k|m|   n
+-+-+----
+1| |    
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(5 rows)
+
+step summed: SELECT count(*), sum(x.n) FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x;
+count| sum
+-----+----
+    4|2.00
+(1 row)
+
+step inlist: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE z.m IN (SELECT v % 7 FROM mko_b)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step raising: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE 10 / v = 5) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step raisingprobe: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b WHERE 100 / (v + 1) >= 0) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step twice: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.*, w.k kk FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z JOIN mko_o w ON w.k < 3 WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1, 4;
+k|m|   n|kk
+-+-+----+--
+2|2|0.50| 1
+2|2|0.50| 2
+3|2|0.50| 1
+3|2|0.50| 2
+4|2|0.50| 1
+4|2|0.50| 2
+5|2|0.50| 1
+5|2|0.50| 2
+(8 rows)
+
+step nohash: SET enable_hashjoin = off;
+step semi: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step anti: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE NOT EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 + 3 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step leftside: SELECT o.k, x.* FROM mko_o o LEFT JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ON true ORDER BY 1;
+k|m|   n
+-+-+----
+1| |    
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(5 rows)
+
+step summed: SELECT count(*), sum(x.n) FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x;
+count| sum
+-----+----
+    4|2.00
+(1 row)
+
+step inlist: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE z.m IN (SELECT v % 7 FROM mko_b)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step raising: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE 10 / v = 5) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step raisingprobe: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b WHERE 100 / (v + 1) >= 0) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step twice: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.*, w.k kk FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z JOIN mko_o w ON w.k < 3 WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1, 4;
+k|m|   n|kk
+-+-+----+--
+2|2|0.50| 1
+2|2|0.50| 2
+3|2|0.50| 1
+3|2|0.50| 2
+4|2|0.50| 1
+4|2|0.50| 2
+5|2|0.50| 1
+5|2|0.50| 2
+(8 rows)
+
+step nomat: RESET ALL; SET enable_material = off;
+step semi: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step anti: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE NOT EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 + 3 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step leftside: SELECT o.k, x.* FROM mko_o o LEFT JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ON true ORDER BY 1;
+k|m|   n
+-+-+----
+1| |    
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(5 rows)
+
+step summed: SELECT count(*), sum(x.n) FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x;
+count| sum
+-----+----
+    4|2.00
+(1 row)
+
+step inlist: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE z.m IN (SELECT v % 7 FROM mko_b)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step raising: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE 10 / v = 5) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step raisingprobe: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.* FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b WHERE 100 / (v + 1) >= 0) q) w WHERE w.m = z.m)) x ORDER BY 1;
+k|m|   n
+-+-+----
+2|2|0.50
+3|2|0.50
+4|2|0.50
+5|2|0.50
+(4 rows)
+
+step twice: SELECT o.k, x.* FROM mko_o o CROSS JOIN LATERAL (SELECT z.*, w.k kk FROM (SELECT a.m, b.n FROM (SELECT v % 3 m FROM mko_u WHERE v % 2 = 0) a JOIN (SELECT v % 3 m, n FROM mko_u WHERE v < 10 * (o.k - 1)) b ON a.m = b.m) z JOIN mko_o w ON w.k < 3 WHERE EXISTS (SELECT 1 FROM (SELECT q.m, max(q.c) OVER (PARTITION BY q.m) c FROM (SELECT v % 7 m, v c FROM mko_b) q) w WHERE w.m = z.m)) x ORDER BY 1, 4;
+k|m|   n|kk
+-+-+----+--
+2|2|0.50| 1
+2|2|0.50| 2
+3|2|0.50| 1
+3|2|0.50| 2
+4|2|0.50| 1
+4|2|0.50| 2
+5|2|0.50| 1
+5|2|0.50| 2
+(8 rows)
+
