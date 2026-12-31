@@ -226,7 +226,7 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
             Ok(got as i64)
         }
         SPILL_RUN_BASE => {
-            if arg != 0 {
+            if arg != 0 && arg as usize as *mut u8 != (*n.partials).own.ptr() {
                 fires::fire_shared("merge.inner_merged_run"); // shapecheck: merge.join's inner read through one merged run's window (kernels mergejoin window.rs), whichever fill put the run
             }
             n.fill_base = arg as usize as *mut u8;

@@ -1,0 +1,749 @@
+Parsed test spec with 1 sessions
+
+starting permutation: big small top toplist sorted lateral distincton firstrows bothspill bothsort texts fetched large top toplist sorted lateral distincton firstrows bothspill bothsort texts fetched
+step big: SELECT id, k, (SELECT b FROM ssn_x WHERE a = k % 20 ORDER BY b DESC LIMIT 1) b FROM (SELECT i id, ((i::bigint * 7919) % 1000003)::int k FROM generate_series(1, 200000) i ORDER BY 2 OFFSET 0) q WHERE id % 8000 = 0;
+    id|     k| b
+------+------+--
+160000| 36199|  
+ 24000| 55430|  
+184000| 91629|26
+ 48000|110860|  
+ 72000|166290|  
+ 96000|221720|  
+120000|277150|  
+144000|332580|  
+  8000|351811|  
+168000|388010|  
+ 32000|407241|27
+192000|443440|  
+ 56000|462671|  
+ 80000|518101|27
+104000|573531|  
+128000|628961|27
+152000|684391|  
+ 16000|703622|19
+176000|739821|27
+ 40000|759052|  
+200000|795251|  
+ 64000|814482|19
+ 88000|869912|  
+112000|925342|19
+136000|980772|  
+(25 rows)
+
+step small: SET work_mem = '64kB';
+step top: SELECT m, c, (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) b FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q WHERE c % 150 = 0;
+ m|   c|b
+--+----+-
+ 0|6000| 
+ 0|5400| 
+ 0|4800| 
+ 0|4200| 
+ 0|3600| 
+ 0|3000| 
+ 0|2400| 
+ 0|1800| 
+ 0|1200| 
+ 0| 600| 
+10|5850| 
+10|5250| 
+10|4650| 
+10|4050| 
+10|3450| 
+10|2850| 
+10|2250| 
+10|1650| 
+10|1050| 
+10| 450| 
+20|5700| 
+20|5100| 
+20|4500| 
+20|3900| 
+20|3300| 
+20|2700| 
+20|2100| 
+20|1500| 
+20| 900| 
+20| 300| 
+30|5550| 
+30|4950| 
+30|4350| 
+30|3750| 
+30|3150| 
+30|2550| 
+30|1950| 
+30|1350| 
+30| 750| 
+30| 150| 
+(40 rows)
+
+step toplist: SELECT m, c FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q WHERE c % 150 = 0 AND NOT EXISTS (SELECT 1 FROM (SELECT a % 7 k FROM ssn_x WHERE a = q.m ORDER BY 1 LIMIT 3) s WHERE s.k = q.m);
+ m|   c
+--+----
+ 0|6000
+ 0|5400
+ 0|4800
+ 0|4200
+ 0|3600
+ 0|3000
+ 0|2400
+ 0|1800
+ 0|1200
+ 0| 600
+10|5850
+10|5250
+10|4650
+10|4050
+10|3450
+10|2850
+10|2250
+10|1650
+10|1050
+10| 450
+20|5700
+20|5100
+20|4500
+20|3900
+20|3300
+20|2700
+20|2100
+20|1500
+20| 900
+20| 300
+30|5550
+30|4950
+30|4350
+30|3750
+30|3150
+30|2550
+30|1950
+30|1350
+30| 750
+30| 150
+(40 rows)
+
+step sorted: SELECT m, c, ARRAY(SELECT b FROM ssn_x WHERE a = q.m ORDER BY b) l FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q WHERE c % 150 = 0;
+ m|   c|l 
+--+----+--
+ 0|6000|{}
+ 0|5400|{}
+ 0|4800|{}
+ 0|4200|{}
+ 0|3600|{}
+ 0|3000|{}
+ 0|2400|{}
+ 0|1800|{}
+ 0|1200|{}
+ 0| 600|{}
+10|5850|{}
+10|5250|{}
+10|4650|{}
+10|4050|{}
+10|3450|{}
+10|2850|{}
+10|2250|{}
+10|1650|{}
+10|1050|{}
+10| 450|{}
+20|5700|{}
+20|5100|{}
+20|4500|{}
+20|3900|{}
+20|3300|{}
+20|2700|{}
+20|2100|{}
+20|1500|{}
+20| 900|{}
+20| 300|{}
+30|5550|{}
+30|4950|{}
+30|4350|{}
+30|3750|{}
+30|3150|{}
+30|2550|{}
+30|1950|{}
+30|1350|{}
+30| 750|{}
+30| 150|{}
+(40 rows)
+
+step lateral: SELECT m, c, x.b FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q LEFT JOIN LATERAL (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) x ON true WHERE c % 150 = 0;
+ m|   c|b
+--+----+-
+ 0|6000| 
+ 0|5400| 
+ 0|4800| 
+ 0|4200| 
+ 0|3600| 
+ 0|3000| 
+ 0|2400| 
+ 0|1800| 
+ 0|1200| 
+ 0| 600| 
+10|5850| 
+10|5250| 
+10|4650| 
+10|4050| 
+10|3450| 
+10|2850| 
+10|2250| 
+10|1650| 
+10|1050| 
+10| 450| 
+20|5700| 
+20|5100| 
+20|4500| 
+20|3900| 
+20|3300| 
+20|2700| 
+20|2100| 
+20|1500| 
+20| 900| 
+20| 300| 
+30|5550| 
+30|4950| 
+30|4350| 
+30|3750| 
+30|3150| 
+30|2550| 
+30|1950| 
+30|1350| 
+30| 750| 
+30| 150| 
+(40 rows)
+
+step distincton: SELECT m, c, (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) b FROM (SELECT DISTINCT ON (v % 40) v % 40 m, v c FROM ssn_g ORDER BY 1, v DESC) q;
+ m|   c| b
+--+----+--
+ 0|6000|  
+ 1|5961|27
+ 2|5962|19
+ 3|5963|20
+ 4|5964|21
+ 5|5965|22
+ 6|5966|23
+ 7|5967|24
+ 8|5968|25
+ 9|5969|26
+10|5970|  
+11|5971|  
+12|5972|  
+13|5973|  
+14|5974|  
+15|5975|  
+16|5976|  
+17|5977|  
+18|5978|  
+19|5979|  
+20|5980|  
+21|5981|  
+22|5982|  
+23|5983|  
+24|5984|  
+25|5985|  
+26|5986|  
+27|5987|  
+28|5988|  
+29|5989|  
+30|5990|  
+31|5991|  
+32|5992|  
+33|5993|  
+34|5994|  
+35|5995|  
+36|5996|  
+37|5997|  
+38|5998|  
+39|5999|  
+(40 rows)
+
+step firstrows: SELECT m, c, (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) b FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q LIMIT 5 OFFSET 700;
+m|   c| b
+-+----+--
+4|1964|21
+4|1924|21
+4|1884|21
+4|1844|21
+4|1804|21
+(5 rows)
+
+step bothspill: SELECT m, c, (SELECT sum(z * r) FROM (SELECT v z, row_number() OVER () r FROM (SELECT v FROM ssn_g WHERE v % 13 < q.m ORDER BY v DESC OFFSET 0) i) j) n FROM (SELECT v % 5 m, v c FROM ssn_g ORDER BY v % 97, v OFFSET 0) q WHERE q.c % 250 = 0;
+m|   c|n
+-+----+-
+0|1750| 
+0|3500| 
+0|5250| 
+0| 500| 
+0|2250| 
+0|4000| 
+0|5750| 
+0|1000| 
+0|2750| 
+0|4500| 
+0|1500| 
+0|3250| 
+0|5000| 
+0| 250| 
+0|2000| 
+0|3750| 
+0|5500| 
+0| 750| 
+0|2500| 
+0|4250| 
+0|6000| 
+0|1250| 
+0|3000| 
+0|4750| 
+(24 rows)
+
+step bothsort: SELECT m, c, (SELECT v FROM (SELECT v FROM ssn_g WHERE v % 13 < q.m ORDER BY v DESC OFFSET 0) i WHERE v < q.c LIMIT 1) n FROM (SELECT v % 5 m, v c FROM ssn_g ORDER BY v % 97, v OFFSET 0) q WHERE q.c % 250 = 0;
+m|   c|n
+-+----+-
+0|1750| 
+0|3500| 
+0|5250| 
+0| 500| 
+0|2250| 
+0|4000| 
+0|5750| 
+0|1000| 
+0|2750| 
+0|4500| 
+0|1500| 
+0|3250| 
+0|5000| 
+0| 250| 
+0|2000| 
+0|3750| 
+0|5500| 
+0| 750| 
+0|2500| 
+0|4250| 
+0|6000| 
+0|1250| 
+0|3000| 
+0|4750| 
+(24 rows)
+
+step texts: SELECT m, c, length(t), (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) b FROM (SELECT v % 40 m, v c, repeat('y', v % 60) t FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q WHERE c % 150 = 0;
+ m|   c|length|b
+--+----+------+-
+ 0|6000|     0| 
+ 0|5400|     0| 
+ 0|4800|     0| 
+ 0|4200|     0| 
+ 0|3600|     0| 
+ 0|3000|     0| 
+ 0|2400|     0| 
+ 0|1800|     0| 
+ 0|1200|     0| 
+ 0| 600|     0| 
+10|5850|    30| 
+10|5250|    30| 
+10|4650|    30| 
+10|4050|    30| 
+10|3450|    30| 
+10|2850|    30| 
+10|2250|    30| 
+10|1650|    30| 
+10|1050|    30| 
+10| 450|    30| 
+20|5700|     0| 
+20|5100|     0| 
+20|4500|     0| 
+20|3900|     0| 
+20|3300|     0| 
+20|2700|     0| 
+20|2100|     0| 
+20|1500|     0| 
+20| 900|     0| 
+20| 300|     0| 
+30|5550|    30| 
+30|4950|    30| 
+30|4350|    30| 
+30|3750|    30| 
+30|3150|    30| 
+30|2550|    30| 
+30|1950|    30| 
+30|1350|    30| 
+30| 750|    30| 
+30| 150|    30| 
+(40 rows)
+
+step fetched: BEGIN; DECLARE c CURSOR FOR SELECT m, c, (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) b FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q; FETCH 2 FROM c; MOVE 400 IN c; FETCH 2 FROM c; MOVE 3000 IN c; FETCH 2 FROM c; COMMIT;
+m|   c|b
+-+----+-
+0|6000| 
+0|5960| 
+(2 rows)
+
+m|   c| b
+-+----+--
+2|1882|19
+2|1842|19
+(2 rows)
+
+ m|   c|b
+--+----+-
+22|1822| 
+22|1782| 
+(2 rows)
+
+step large: SET work_mem = '64MB';
+step top: SELECT m, c, (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) b FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q WHERE c % 150 = 0;
+ m|   c|b
+--+----+-
+ 0|6000| 
+ 0|5400| 
+ 0|4800| 
+ 0|4200| 
+ 0|3600| 
+ 0|3000| 
+ 0|2400| 
+ 0|1800| 
+ 0|1200| 
+ 0| 600| 
+10|5850| 
+10|5250| 
+10|4650| 
+10|4050| 
+10|3450| 
+10|2850| 
+10|2250| 
+10|1650| 
+10|1050| 
+10| 450| 
+20|5700| 
+20|5100| 
+20|4500| 
+20|3900| 
+20|3300| 
+20|2700| 
+20|2100| 
+20|1500| 
+20| 900| 
+20| 300| 
+30|5550| 
+30|4950| 
+30|4350| 
+30|3750| 
+30|3150| 
+30|2550| 
+30|1950| 
+30|1350| 
+30| 750| 
+30| 150| 
+(40 rows)
+
+step toplist: SELECT m, c FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q WHERE c % 150 = 0 AND NOT EXISTS (SELECT 1 FROM (SELECT a % 7 k FROM ssn_x WHERE a = q.m ORDER BY 1 LIMIT 3) s WHERE s.k = q.m);
+ m|   c
+--+----
+ 0|6000
+ 0|5400
+ 0|4800
+ 0|4200
+ 0|3600
+ 0|3000
+ 0|2400
+ 0|1800
+ 0|1200
+ 0| 600
+10|5850
+10|5250
+10|4650
+10|4050
+10|3450
+10|2850
+10|2250
+10|1650
+10|1050
+10| 450
+20|5700
+20|5100
+20|4500
+20|3900
+20|3300
+20|2700
+20|2100
+20|1500
+20| 900
+20| 300
+30|5550
+30|4950
+30|4350
+30|3750
+30|3150
+30|2550
+30|1950
+30|1350
+30| 750
+30| 150
+(40 rows)
+
+step sorted: SELECT m, c, ARRAY(SELECT b FROM ssn_x WHERE a = q.m ORDER BY b) l FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q WHERE c % 150 = 0;
+ m|   c|l 
+--+----+--
+ 0|6000|{}
+ 0|5400|{}
+ 0|4800|{}
+ 0|4200|{}
+ 0|3600|{}
+ 0|3000|{}
+ 0|2400|{}
+ 0|1800|{}
+ 0|1200|{}
+ 0| 600|{}
+10|5850|{}
+10|5250|{}
+10|4650|{}
+10|4050|{}
+10|3450|{}
+10|2850|{}
+10|2250|{}
+10|1650|{}
+10|1050|{}
+10| 450|{}
+20|5700|{}
+20|5100|{}
+20|4500|{}
+20|3900|{}
+20|3300|{}
+20|2700|{}
+20|2100|{}
+20|1500|{}
+20| 900|{}
+20| 300|{}
+30|5550|{}
+30|4950|{}
+30|4350|{}
+30|3750|{}
+30|3150|{}
+30|2550|{}
+30|1950|{}
+30|1350|{}
+30| 750|{}
+30| 150|{}
+(40 rows)
+
+step lateral: SELECT m, c, x.b FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q LEFT JOIN LATERAL (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) x ON true WHERE c % 150 = 0;
+ m|   c|b
+--+----+-
+ 0|6000| 
+ 0|5400| 
+ 0|4800| 
+ 0|4200| 
+ 0|3600| 
+ 0|3000| 
+ 0|2400| 
+ 0|1800| 
+ 0|1200| 
+ 0| 600| 
+10|5850| 
+10|5250| 
+10|4650| 
+10|4050| 
+10|3450| 
+10|2850| 
+10|2250| 
+10|1650| 
+10|1050| 
+10| 450| 
+20|5700| 
+20|5100| 
+20|4500| 
+20|3900| 
+20|3300| 
+20|2700| 
+20|2100| 
+20|1500| 
+20| 900| 
+20| 300| 
+30|5550| 
+30|4950| 
+30|4350| 
+30|3750| 
+30|3150| 
+30|2550| 
+30|1950| 
+30|1350| 
+30| 750| 
+30| 150| 
+(40 rows)
+
+step distincton: SELECT m, c, (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) b FROM (SELECT DISTINCT ON (v % 40) v % 40 m, v c FROM ssn_g ORDER BY 1, v DESC) q;
+ m|   c| b
+--+----+--
+ 0|6000|  
+ 1|5961|27
+ 2|5962|19
+ 3|5963|20
+ 4|5964|21
+ 5|5965|22
+ 6|5966|23
+ 7|5967|24
+ 8|5968|25
+ 9|5969|26
+10|5970|  
+11|5971|  
+12|5972|  
+13|5973|  
+14|5974|  
+15|5975|  
+16|5976|  
+17|5977|  
+18|5978|  
+19|5979|  
+20|5980|  
+21|5981|  
+22|5982|  
+23|5983|  
+24|5984|  
+25|5985|  
+26|5986|  
+27|5987|  
+28|5988|  
+29|5989|  
+30|5990|  
+31|5991|  
+32|5992|  
+33|5993|  
+34|5994|  
+35|5995|  
+36|5996|  
+37|5997|  
+38|5998|  
+39|5999|  
+(40 rows)
+
+step firstrows: SELECT m, c, (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) b FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q LIMIT 5 OFFSET 700;
+m|   c| b
+-+----+--
+4|1964|21
+4|1924|21
+4|1884|21
+4|1844|21
+4|1804|21
+(5 rows)
+
+step bothspill: SELECT m, c, (SELECT sum(z * r) FROM (SELECT v z, row_number() OVER () r FROM (SELECT v FROM ssn_g WHERE v % 13 < q.m ORDER BY v DESC OFFSET 0) i) j) n FROM (SELECT v % 5 m, v c FROM ssn_g ORDER BY v % 97, v OFFSET 0) q WHERE q.c % 250 = 0;
+m|   c|n
+-+----+-
+0|1750| 
+0|3500| 
+0|5250| 
+0| 500| 
+0|2250| 
+0|4000| 
+0|5750| 
+0|1000| 
+0|2750| 
+0|4500| 
+0|1500| 
+0|3250| 
+0|5000| 
+0| 250| 
+0|2000| 
+0|3750| 
+0|5500| 
+0| 750| 
+0|2500| 
+0|4250| 
+0|6000| 
+0|1250| 
+0|3000| 
+0|4750| 
+(24 rows)
+
+step bothsort: SELECT m, c, (SELECT v FROM (SELECT v FROM ssn_g WHERE v % 13 < q.m ORDER BY v DESC OFFSET 0) i WHERE v < q.c LIMIT 1) n FROM (SELECT v % 5 m, v c FROM ssn_g ORDER BY v % 97, v OFFSET 0) q WHERE q.c % 250 = 0;
+m|   c|n
+-+----+-
+0|1750| 
+0|3500| 
+0|5250| 
+0| 500| 
+0|2250| 
+0|4000| 
+0|5750| 
+0|1000| 
+0|2750| 
+0|4500| 
+0|1500| 
+0|3250| 
+0|5000| 
+0| 250| 
+0|2000| 
+0|3750| 
+0|5500| 
+0| 750| 
+0|2500| 
+0|4250| 
+0|6000| 
+0|1250| 
+0|3000| 
+0|4750| 
+(24 rows)
+
+step texts: SELECT m, c, length(t), (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) b FROM (SELECT v % 40 m, v c, repeat('y', v % 60) t FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q WHERE c % 150 = 0;
+ m|   c|length|b
+--+----+------+-
+ 0|6000|     0| 
+ 0|5400|     0| 
+ 0|4800|     0| 
+ 0|4200|     0| 
+ 0|3600|     0| 
+ 0|3000|     0| 
+ 0|2400|     0| 
+ 0|1800|     0| 
+ 0|1200|     0| 
+ 0| 600|     0| 
+10|5850|    30| 
+10|5250|    30| 
+10|4650|    30| 
+10|4050|    30| 
+10|3450|    30| 
+10|2850|    30| 
+10|2250|    30| 
+10|1650|    30| 
+10|1050|    30| 
+10| 450|    30| 
+20|5700|     0| 
+20|5100|     0| 
+20|4500|     0| 
+20|3900|     0| 
+20|3300|     0| 
+20|2700|     0| 
+20|2100|     0| 
+20|1500|     0| 
+20| 900|     0| 
+20| 300|     0| 
+30|5550|    30| 
+30|4950|    30| 
+30|4350|    30| 
+30|3750|    30| 
+30|3150|    30| 
+30|2550|    30| 
+30|1950|    30| 
+30|1350|    30| 
+30| 750|    30| 
+30| 150|    30| 
+(40 rows)
+
+step fetched: BEGIN; DECLARE c CURSOR FOR SELECT m, c, (SELECT b FROM ssn_x WHERE a = q.m ORDER BY b DESC LIMIT 1) b FROM (SELECT v % 40 m, v c FROM ssn_g ORDER BY 1, 2 DESC OFFSET 0) q; FETCH 2 FROM c; MOVE 400 IN c; FETCH 2 FROM c; MOVE 3000 IN c; FETCH 2 FROM c; COMMIT;
+m|   c|b
+-+----+-
+0|6000| 
+0|5960| 
+(2 rows)
+
+m|   c| b
+-+----+--
+2|1882|19
+2|1842|19
+(2 rows)
+
+ m|   c|b
+--+----+-
+22|1822| 
+22|1782| 
+(2 rows)
+

@@ -382,6 +382,10 @@ unsafe fn fill(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, c: &mut RunCur) ->
         // handle | offset (32 bits) | cap (16 bits): a fill reads at most 64 kB, the loop tops the buffer up
         let cap = (c.cap - c.len).min(0xffff) as i64;
         let n = if c.big == 0 {
+            // named at every fill: another merge of the same pipeline (a subquery's sort run per row) may have moved it since
+            if spill(ctx, SPILL_RUN_BASE, own as i64) < 0 {
+                return Err(ERROR);
+            }
             spill(ctx, SPILL_RUN_FILL, c.handle as i64 | ((c.off + c.len as i64) << 16) | (cap << 48))
         } else {
             fill_big(ctx, own, c, cap)
