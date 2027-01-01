@@ -895,7 +895,7 @@ fn end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
         return match inner_drain_of(gx, run.map_or(k, |r| r.1), m.slot).map(|(d, jd)| (d, jd, &gx.pipelines()[d].ops[jd])) {
             Some((d, jd, Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI, .. }))) if run.is_none() && gx.inner_spooled(k).is_none() => {
                 if gx.semi_reads_probe(d, jd) {
-                    crate::refuse!(node, Reason::Shape { why: ShapeWhy(INNER_HANDS) });
+                    crate::refuse!(node, Reason::Shape { why: ShapeWhy("a nested RIGHT SEMI drain whose probe columns cannot be spooled") });
                 }
                 mcx::pg_box_dyn!(px.mcx(), NoRows => dyn EndMech + 'g)
             }

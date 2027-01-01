@@ -894,7 +894,7 @@ mod tests {
     /// D2136 narrowed (held-out rnd-3270, jcore-0255): build 0, the RIGHT probe 1 into its spool 1, the drain 2 into the
     /// hash build of slot 2, and pipeline 3 (a probe of slot 2 of join type `jt`, unique when `unique`, a LIMIT past it when
     /// `limit`; consuming slot 2 unless `!reads`) into a sort end: `order_free` of the drain's hash build end.
-    fn build_end(jt: JoinType, unique: bool, limit: bool, reads: bool) -> bool {
+    fn build_end(jt: JoinType, unique: bool, limit: bool, reads: bool, payload: bool) -> bool {
         let rig = mcx::MemoryContext::new("GravityPlanRig");
         let arena = Arena::new(1 << 16);
         let a = arena.handle();
@@ -902,6 +902,9 @@ mod tests {
         let scan = || Source::Range { site: SiteDesc::none_in(a), am: Am::Heap, scanrelid: 1, relid: 16384 };
         let into = |kind, slot| Pipeline::serial(-1, End::Breaker(Breaker::sized(kind, 4096).in_slot(slot)), Reason::NoDrivingSite);
         let probe = |slot, jointype, unique, inner_node| Op::Join(JoinDesc::Probe { slot, jointype, clauses: nil, keys: nil, qual: nil, unique, marks: jointype == JoinType::JOIN_RIGHT, decls: ArenaVec::new_in(a), inner_node, outer_first: false, catalog: false });
+        let varno = if payload { types_nodes::primnodes::INNER_VAR } else { types_nodes::primnodes::OUTER_VAR };
+        let col = Node::mk(rig.mcx(), types_nodes::primnodes::Var { varno, varattno: 1, vartype: 23, vartypmod: -1, ..Default::default() }).unwrap();
+        let projection = NodeList::from_slice(rig.mcx(), &[col]).unwrap();
         let mut g = PipelineGraph::new(a);
         g.pipelines.push(PipelineNode::new(a, 1, scan(), into(BreakerKind::HashBuild, 0)));
         let mut k = PipelineNode::new(a, 2, scan(), into(BreakerKind::Materialize, 1));
@@ -912,6 +915,7 @@ mod tests {
         g.pipelines.push(d);
         let mut r = PipelineNode::new(a, 4, scan(), if reads { into(BreakerKind::Sort, 3).consuming(&[2]) } else { into(BreakerKind::Sort, 3) });
         r.push(probe(2, jt, unique, 2));
+        r.push(Op::Project(&projection));
         if limit {
             r.push(Op::Limit { count: Bound::Const(3), offset: Bound::Const(0), ties: None });
         }
@@ -922,15 +926,18 @@ mod tests {
 
     /// D2136 narrowed: a drain into the next join's hash build is order-free where every reader of the table takes its
     /// order to an order-free end (an inner, a semi or a unique probe whose keys and quals raise nothing, into a sort); a
-    /// LIMIT past the reader's probe keeps the name, and so does a table no pipeline is known to read.
+    /// LIMIT past the reader's probe keeps the name unless it tests membership alone.
     #[test]
     fn a_hash_build_end_is_free_where_its_readers_are() {
         let (inner, semi) = (JoinType::JOIN_INNER, JoinType::JOIN_SEMI);
-        assert!(build_end(inner, false, false, true), "an inner probe into a sort end");
-        assert!(build_end(semi, false, false, true), "a semi probe whose keys and quals raise nothing");
-        assert!(build_end(inner, true, false, true), "a unique inner whose keys and quals raise nothing");
-        assert!(!build_end(inner, false, true, true), "a LIMIT past the probe reads rows in the table's order");
-        assert!(!build_end(inner, false, false, false), "no known reader");
+        assert!(build_end(inner, false, false, true, false), "an inner probe into a sort end");
+        assert!(build_end(semi, false, false, true, false), "a semi probe whose keys and quals raise nothing");
+        assert!(build_end(inner, true, false, true, false), "a unique inner whose keys and quals raise nothing");
+        assert!(!build_end(inner, false, true, true, false), "a LIMIT past the probe reads rows in the table's order");
+        assert!(build_end(semi, false, true, true, false), "a semi probe tests membership only");
+        assert!(build_end(JoinType::JOIN_ANTI, false, true, true, false), "an anti probe tests membership only");
+        assert!(!build_end(semi, false, true, true, true), "the first match supplies a projected value");
+        assert!(!build_end(inner, false, false, false, false), "no known reader");
     }
 
     /// D2133 narrowed (stats_ext#827 / #832): a drain into a sort end whose key's comparator is a DISPATCH compare (record

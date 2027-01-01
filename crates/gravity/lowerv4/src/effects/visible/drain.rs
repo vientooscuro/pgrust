@@ -224,8 +224,22 @@ fn table_free(gx: &Gx<'_, '_>, d: usize, s: u8, whole: bool) -> bool {
         && readers.all(|q| {
             let ops = &ps[q].ops;
             let subs = subplans(ops, gx.mcx);
-            reader_free(gx, q, whole) && ops.iter().filter(|&o| first(o)).all(|o| still(o, &subs))
+            ops.iter().filter(|&o| first(o)).all(|o| still(o, &subs))
+                && (reader_free(gx, q, whole) || membership_only(gx, &ps[q], s))
         })
+}
+
+// A membership test cannot expose the table's insertion order, even under a LIMIT
+// or an order-sensitive fold. Keep table_free's checks for raising comparisons.
+fn membership_only(gx: &Gx<'_, '_>, p: &PipelineNode<'_>, s: u8) -> bool {
+    use crate::ops::hashjoin::build_side::read_after;
+    use types_nodes::primnodes::INNER_VAR;
+    if matches!(p.source, Source::Breaker { slot } if slot == s) {
+        return false;
+    }
+    let mut probes = p.ops.iter().enumerate().filter(|(_, o)| matches!(o, Op::Join(JoinDesc::Probe { slot, .. }) if *slot == s));
+    let Some((j, Op::Join(JoinDesc::Probe { jointype: JoinType::JOIN_SEMI | JoinType::JOIN_ANTI, qual, marks: false, catalog: false, .. }))) = probes.next() else { return false };
+    probes.next().is_none() && qual.is_nil() && read_after(gx, p, j, INNER_VAR).is_some_and(|cols| cols.is_empty())
 }
 
 /// `table_free`'s reader `q`: no LIMIT (which rows it reads would follow the table's order), into an end that reads every
