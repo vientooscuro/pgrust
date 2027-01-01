@@ -208,11 +208,11 @@ impl RunReader for MemReader {
     }
 }
 
-/// NEW-53: the records resident keyed ends handed on (`SpillTable::hand_own`): in memory, then to disk files (the
-/// statement's grant refused the memory), over the process (tests and the census read them).
+/// NEW-53: the records resident keyed ends handed on (`SpillTable::hand_own`), counted by storage medium.
 pub static HANDED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// NEW-53: the stream index of a hand-off's memory file and of its disk file (a resident end writes no other file).
+/// The memory file uses the leader's index unless a serial arm has already spilled there.
+/// A disk hand-off continues that spill, or uses the second file when the grant is short.
 pub const HAND_MEMORY: usize = 0;
 pub const HAND_DISK: usize = 1;
 
@@ -682,6 +682,21 @@ impl Stream {
     /// run's last arm's owner phase reads beside its partials.
     pub fn handed(&self) -> bool {
         self.files.iter().flatten().any(|f| f.in_memory())
+    }
+
+    pub(crate) fn hand_on_disk(&self) -> bool {
+        self.files.get(HAND_MEMORY).and_then(Option::as_deref).is_some_and(|f| !f.in_memory())
+    }
+
+    // A serial arm can overflow after a previous section handed off in memory. Its
+    // flush has no grant to extend that file. Only between sections can the leader
+    // append to the disk file that worker 0 uses during a section.
+    fn scatter_index(&self, index: usize) -> usize {
+        if index == HAND_MEMORY && self.files.get(index).and_then(Option::as_deref).is_some_and(|f| f.in_memory()) {
+            HAND_DISK
+        } else {
+            index
+        }
     }
 
     /// The bytes the stream wrote to disk (a hand-off's memory file is no spill).
@@ -1401,7 +1416,11 @@ impl SpillTable {
     /// `region` is a live table region (a `HashAgg` or a `HashBuild` laid out by `at`).
     pub unsafe fn scatter_own(&mut self, slot: u8, index: usize, region: *mut u8, bits: u8) -> Result<u64> {
         // a phase-1 table's buffers are partitioned already: the stream takes their count
-        let bits = if table_kind(region) == TABLE_T1 { (*(region as *const T1)).pbits } else { bits };
+        let (index, bits) = if table_kind(region) == TABLE_T1 {
+            (self.stream(slot).scatter_index(index), (*(region as *const T1)).pbits)
+        } else {
+            (index, bits)
+        };
         let stored = table_kind(region) == TABLE_BUILD && RowStore::of(region).is_some();
         let owner = self.streams[slot as usize].owner;
         let file = {
@@ -1419,23 +1438,21 @@ impl SpillTable {
     /// `region` is a live phase-1 table of this owner with no appender open.
     pub unsafe fn scatter_own_destaging(&mut self, slot: u8, index: usize, region: *mut u8) -> Result<u64> {
         let t = region as *mut T1;
-        self.file_stored(slot, index, (*t).pbits, false)?;
+        let dest = self.stream(slot).scatter_index(index);
+        self.file_stored(slot, dest, (*t).pbits, false)?;
         let Stream { files, destaged, .. } = &mut self.streams[slot as usize];
-        let file = files[index].as_mut().expect("opened").as_mut();
+        let file = files[dest].as_mut().expect("opened").as_mut();
         scatter_t1_destaging(t, file, &mut destaged[index])
     }
 
     /// NEW-53 (D1443): the phase-1 table at `region` of a resident keyed end (its records keep key copies: never a spill's)
-    /// handed to its run's last arm through `slot`'s stream at the table's own partition count: into the stream's memory file
-    /// (`HAND_MEMORY`) when `memory` (the Node holds its `bytes` on the statement's grant), else into its disk file
-    /// (`HAND_DISK`: the grant refused them; a run-time shortfall spills, never raises). Returns the records moved.
+    /// handed to its run's last arm at the table's own partition count. Continue a serial arm's spill if present.
+    /// Otherwise use memory while the Node holds the records' bytes on the grant. Returns the records moved.
     /// # Safety
     /// `region` is a live phase-1 table (`TABLE_T1`) of `bytes` record bytes; the leader thread.
     pub unsafe fn hand_own(&mut self, slot: u8, region: *mut u8, bytes: usize, memory: bool) -> Result<u64> {
         let bits = (*(region as *const T1)).pbits;
-        // an arm of the run that overflowed its share wrote its first records to disk under the leader's index: the rest goes on
-        // in that file, as its own flush would have written them
-        let begun = self.streams[slot as usize].files.get(HAND_MEMORY).is_some_and(|f| f.as_ref().is_some_and(|f| !f.in_memory()));
+        let begun = self.stream(slot).hand_on_disk();
         let index = if memory || begun { HAND_MEMORY } else { HAND_DISK };
         let memory = memory && !begun;
         let file: &mut dyn SpillFile = if memory {
@@ -1458,7 +1475,7 @@ impl SpillTable {
             self.file(slot, index, bits)?
         };
         let n = scatter_t1(region as *mut T1, 0, bits, file)?;
-        HANDED[index].fetch_add(n, Ordering::Relaxed);
+        HANDED[if memory { HAND_MEMORY } else { HAND_DISK }].fetch_add(n, Ordering::Relaxed);
         Ok(n)
     }
 

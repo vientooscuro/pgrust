@@ -127,6 +127,69 @@ fn a_refused_hand_off_goes_to_a_disk_file() {
     assert_eq!(total, bytes_a + bytes_b, "every record of both tables");
 }
 
+#[test]
+fn a_hand_off_continues_the_leaders_spill_without_claiming_memory() {
+    gravity_driver::install_spill_factory(&common::MEM_SPILL);
+    let layout = RecordLayout::new(&[KeyKind::I64, KeyKind::I64], &[SlotKind::Count]);
+    let mut spill = SpillTable::with_slots(2);
+    spill.begin_life(0);
+    spill.begin_life(1);
+    let before = HANDED[HAND_DISK].load(Ordering::Relaxed);
+    for (i, rows) in [5000, 300, 700].into_iter().enumerate() {
+        let (mut a, mut b) = (vec![0u64; REGION / 8], vec![0u64; REGION / 8]);
+        let ((pa, bytes), (pb, _)) = (filled(&mut a, &layout, rows), filled(&mut b, &layout, rows));
+        // SAFETY: both buffers hold live tables of the same shape and size.
+        unsafe {
+            spill.scatter_own(1, 0, pb, PBITS).unwrap();
+            if i == 0 {
+                spill.scatter_own(0, 0, pa, PBITS).unwrap();
+            } else {
+                assert_eq!(spill.hand_own(0, pa, bytes, i == 1).unwrap(), rows);
+            }
+        }
+    }
+    let s = spill.stream(0);
+    assert!(s.spilled() && !s.handed());
+    assert_eq!(s.files.iter().flatten().count(), 1);
+    assert!(HANDED[HAND_DISK].load(Ordering::Relaxed) >= before + 1000);
+    for part in 0..1u32 << PBITS {
+        assert_eq!(part_bytes(s.files[0].as_deref().unwrap(), part), part_bytes(spill.stream(1).files[0].as_deref().unwrap(), part));
+    }
+}
+
+#[test]
+fn a_later_flush_keeps_the_granted_memory_file_at_its_original_size() {
+    gravity_driver::install_spill_factory(&common::MEM_SPILL);
+    let layout = RecordLayout::new(&[KeyKind::I64, KeyKind::I64], &[SlotKind::Count]);
+    for destage in [false, true] {
+        let mut spill = SpillTable::with_slots(1);
+        spill.begin_life(0);
+        let (mut a, mut b) = (vec![0u64; REGION / 8], vec![0u64; REGION / 8]);
+        let ((pa, bytes_a), (pb, _)) = (filled(&mut a, &layout, 300), filled(&mut b, &layout, 0));
+        // SAFETY: the first table is handed off whole, the second remains live across both flushes.
+        let bytes_b = unsafe {
+            spill.hand_own(0, pa, bytes_a, true).unwrap();
+            let t = pb as *mut T1;
+            for i in 0u64.. {
+                let keys = [i, i * 7];
+                let part = (*t).part_of(&keys, KeyHash::of(&keys));
+                if T1::append_new(t, part, &keys).is_none() {
+                    break;
+                }
+            }
+            let rows = (*t).held();
+            let first = if destage { spill.scatter_own_destaging(0, 0, pb).unwrap() } else { 0 };
+            assert!(!destage || (first > 0 && first < rows));
+            assert_eq!(first + spill.scatter_own(0, 0, pb, PBITS).unwrap(), rows);
+            rows * layout.size() as u64
+        };
+        let s = spill.stream(0);
+        assert!(s.handed() && s.spilled());
+        assert_eq!(s.files[HAND_MEMORY].as_deref().unwrap().spilled_bytes(), bytes_a as u64);
+        assert_eq!(s.spilled_bytes(), bytes_b);
+    }
+}
+
 /// CONVERSION WAVE 2 (R4 b, c): a memory hand-off's chunk is charged to the slot's owner as the hand-off reserves it, with
 /// its shared block and the file's chunk list; a reader shares the chunk in place (its extents list alone is charged, no
 /// copy of its partition), keeps it and its charge past the stream's life end, and its drop on another thread (a worker's

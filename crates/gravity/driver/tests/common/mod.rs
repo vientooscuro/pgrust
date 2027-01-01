@@ -1610,7 +1610,8 @@ impl Drop for MemSpillFile {
 
 impl gravity_driver::SpillFile for MemSpillFile {
     fn write_epoch(&mut self, parts: &[(u32, &[u8])]) -> Result<()> {
-        assert!(parts.windows(2).all(|w| w[0].0 < w[1].0), "partitions ascend inside an epoch");
+        // A T1 chain may extend the same partition across consecutive blocks (EpochWriter::stage).
+        assert!(parts.windows(2).all(|w| w[0].0 <= w[1].0), "partitions ascend inside an epoch");
         for (part, bytes) in parts {
             let v = &mut self.parts[*part as usize];
             assert!(v.len() + bytes.len() <= v.capacity(), "the fixture's partition buffer is pre-sized");
