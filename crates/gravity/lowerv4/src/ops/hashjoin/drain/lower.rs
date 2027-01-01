@@ -125,8 +125,19 @@ impl<'g> Gx<'g, '_> {
         };
         // a Sort a row lock reads (`sorted_lock`): its rows carry the probe side's ctid, which the arms hand on NULL
         let locked = (d + 1..self.pipelines().len()).any(|q| self.sorted_lock(q, d).is_some());
-        let spools = reach && (cte_store(self, d) || init_cell(self, d) || lone || locked || !self.pipelines()[d].ops[jd + 1..].iter().all(tail_op) || semi_cursor()) && self.spool_refusal(k, d, jd).is_none();
+        let spools = reach && (cte_store(self, d) || init_cell(self, d) || lone || locked || self.spool_tail(d, jd) || semi_cursor()) && self.spool_refusal(k, d, jd).is_none();
         spools.then_some((d, jd))
+    }
+
+    // A marks-only drain supplies NULLs for the probe. Even a fusible tail can need a real
+    // probe value, e.g. when the next hash build uses an expression over that side.
+    fn spool_tail(&self, d: usize, jd: usize) -> bool {
+        !self.pipelines()[d].ops[jd + 1..].iter().all(tail_op) || self.semi_reads_probe(d, jd)
+    }
+
+    fn semi_reads_probe(&self, d: usize, jd: usize) -> bool {
+        matches!(self.pipelines()[d].ops[jd], Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI, .. }))
+            && self.spool_columns(d, jd).is_some_and(|c| c.iter().any(|&((inner, _), _)| !inner))
     }
 
     /// A4-MATEND (D2371): the probe pipeline of drain `d` when `d` writes a MERGE whose MATCHED rows take their position from
@@ -298,8 +309,7 @@ impl<'g> Gx<'g, '_> {
     /// (pg_order.rs `sorted_drain`): the first matches are PostgreSQL's order.
     pub(crate) fn semi_hands(&self, d: usize) -> bool {
         let Some(jd) = self.pipelines().get(d).and_then(|p| p.ops.iter().position(|o| matches!(o, Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI, .. })))) else { return false };
-        let probe_col = || self.spool_columns(d, jd).is_some_and(|c| c.iter().any(|&((inner, _), _)| !inner));
-        self.free_lock(d, d).is_some() || self.drained_build_target(d).is_some() || self.hashed_union_build(d).is_some() || self.semi_exact(d) || self.sorted_drain(d).is_some() || probe_col()
+        self.free_lock(d, d).is_some() || self.drained_build_target(d).is_some() || self.hashed_union_build(d).is_some() || self.semi_exact(d) || self.sorted_drain(d).is_some() || self.semi_reads_probe(d, jd)
     }
 
     /// D1922 (D3377): drain `d`'s spooled RIGHT SEMI probe is one N1 does not find quiet, pulled a joined row at a time
@@ -883,7 +893,12 @@ fn end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
     let Some((d, jd)) = drain_of(gx, run.map_or(k, |r| r.1), m.slot) else {
         // join#212 / join#213: a RIGHT SEMI / RIGHT ANTI drain as a nest's embedded inner reads the build alone
         return match inner_drain_of(gx, run.map_or(k, |r| r.1), m.slot).map(|(d, jd)| (d, jd, &gx.pipelines()[d].ops[jd])) {
-            Some((_, _, Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI, .. }))) if run.is_none() && gx.inner_spooled(k).is_none() => mcx::pg_box_dyn!(px.mcx(), NoRows => dyn EndMech + 'g),
+            Some((d, jd, Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT_ANTI, .. }))) if run.is_none() && gx.inner_spooled(k).is_none() => {
+                if gx.semi_reads_probe(d, jd) {
+                    crate::refuse!(node, Reason::Shape { why: ShapeWhy(INNER_HANDS) });
+                }
+                mcx::pg_box_dyn!(px.mcx(), NoRows => dyn EndMech + 'g)
+            }
             // INNER-SPOOL: a RIGHT / FULL drain as a nest's embedded inner: the probe's joined rows spooled, the inner reading
             // them, then the drained records (spool.rs), where spool_admit.rs `inner_spool_refusal` names no reason; D3915:
             // a streamed union's arms too, each filling the one spool (`inner_spooled`). D4063: a RIGHT ANTI / RIGHT SEMI
@@ -958,7 +973,7 @@ fn end<'g>(px: &mut Px<'g, '_>, k: usize) -> PgBox<'g, dyn EndMech + 'g> {
         crate::refuse!(node, Reason::Shape { why: ShapeWhy(LIMIT_ARMS) });
     }
     // D1922 (D3377): or a RIGHT SEMI drain `spooled_drain` spools under a partial reader (its `semi_cursor`)
-    if cte_store(gx, d) || init_cell(gx, d) || lone || !pd.ops[jd + 1..].iter().all(tail_op) || gx.spooled_drain(k) == Some((d, jd)) {
+    if cte_store(gx, d) || init_cell(gx, d) || lone || gx.spool_tail(d, jd) || gx.spooled_drain(k) == Some((d, jd)) {
         // V4R-536 (A1a): the spooled form's refusals by name (join/drain_spool.rs), after row A2a's own; what passes them
         // keeps the `m` rule
         if let Some(why) = a2a_refusal(gx, d).or_else(|| gx.spool_refusal(k, d, jd)) {

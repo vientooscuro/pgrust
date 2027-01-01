@@ -621,3 +621,4 @@ test: setop-without-columns
 test: cte-initplan-aggregate
 test: once-probed-marks
 test: spilled-sort-inner-sort
+test: semi-probe-key
