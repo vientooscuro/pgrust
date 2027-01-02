@@ -402,11 +402,12 @@ pub fn sites_in<'g>(px: &mut Px<'g, '_>, k: usize, node: i32, marks: &[RowMark],
     let feeds_made = |made: &[usize], q: usize| gx.pipelines()[q].desc.consumes.iter().all(|&slot| { let f = fills(q, slot); !f.is_empty() && f.iter().all(|m| made.contains(m) && !skip.contains(m)) });
     let union_of = |q: usize| crate::rerun::union_arms::union_reader(&gx.pipelines()[q]);
     let union_reader = |made: &[usize], q: usize| union_of(q) && feeds_made(made, q);
-    // a RIGHT SEMI / RIGHT hash join's drain below the lock's Sort (`sorted_lock`): `free_lock`'s rerun, one breaker further
+    // A RIGHT SEMI / RIGHT drain below the lock's Sort or a SEMI probe's hash build: one breaker further
     // down. Spooled only: the marks form hands a semi join's row on with the probe side's ctid NULL
     let drain_reader = |q: usize| match gx.pipelines()[q].ops.split_first() {
         Some((Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI | JoinType::JOIN_RIGHT, .. }), rest)) => {
-            rest.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_))) && gx.sorted_lock(k, q).is_some() && (0..q).any(|p| gx.spooled_drain(p) == Some((q, 0)))
+            let sorted = rest.iter().all(|o| matches!(o, Op::Filter(_) | Op::Project(_) | Op::Sort(_))) && gx.sorted_lock(k, q).is_some();
+            (sorted || gx.semi_build_lock(k, q).is_some()) && (0..q).any(|p| gx.spooled_drain(p) == Some((q, 0)))
         }
         _ => false,
     };

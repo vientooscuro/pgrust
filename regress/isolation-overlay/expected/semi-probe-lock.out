@@ -1,0 +1,100 @@
+Parsed test spec with 2 sessions
+
+starting permutation: keep rc getrow done finish
+step keep: begin; update spk_o set k = k where k = 2; update spk_u set v = 3; update spk_b set v = v + 1;
+step rc: begin isolation level read committed;
+step getrow: select o.k from spk_o o where o.k in (select u.v % 7 from spk_u u where exists (select 1 from spk_b b where b.v % 5 = u.v % 7)) for update of o; <waiting ...>
+step done: commit;
+step getrow: <... completed>
+k
+-
+2
+(1 row)
+
+step finish: rollback;
+
+starting permutation: keep ser getrow done finish
+step keep: begin; update spk_o set k = k where k = 2; update spk_u set v = 3; update spk_b set v = v + 1;
+step ser: begin isolation level serializable;
+step getrow: select o.k from spk_o o where o.k in (select u.v % 7 from spk_u u where exists (select 1 from spk_b b where b.v % 5 = u.v % 7)) for update of o; <waiting ...>
+step done: commit;
+step getrow: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step finish: rollback;
+
+starting permutation: keep rc getrow undo finish
+step keep: begin; update spk_o set k = k where k = 2; update spk_u set v = 3; update spk_b set v = v + 1;
+step rc: begin isolation level read committed;
+step getrow: select o.k from spk_o o where o.k in (select u.v % 7 from spk_u u where exists (select 1 from spk_b b where b.v % 5 = u.v % 7)) for update of o; <waiting ...>
+step undo: rollback;
+step getrow: <... completed>
+k
+-
+2
+(1 row)
+
+step finish: rollback;
+
+starting permutation: keep ser getrow undo finish
+step keep: begin; update spk_o set k = k where k = 2; update spk_u set v = 3; update spk_b set v = v + 1;
+step ser: begin isolation level serializable;
+step getrow: select o.k from spk_o o where o.k in (select u.v % 7 from spk_u u where exists (select 1 from spk_b b where b.v % 5 = u.v % 7)) for update of o; <waiting ...>
+step undo: rollback;
+step getrow: <... completed>
+k
+-
+2
+(1 row)
+
+step finish: rollback;
+
+starting permutation: addkey move rc getrow done finish
+step addkey: insert into spk_u values (10); analyze spk_u;
+step move: begin; update spk_o set k = 3 where k = 2;
+step rc: begin isolation level read committed;
+step getrow: select o.k from spk_o o where o.k in (select u.v % 7 from spk_u u where exists (select 1 from spk_b b where b.v % 5 = u.v % 7)) for update of o; <waiting ...>
+step done: commit;
+step getrow: <... completed>
+k
+-
+3
+(1 row)
+
+step finish: rollback;
+
+starting permutation: addkey move ser getrow done finish
+step addkey: insert into spk_u values (10); analyze spk_u;
+step move: begin; update spk_o set k = 3 where k = 2;
+step ser: begin isolation level serializable;
+step getrow: select o.k from spk_o o where o.k in (select u.v % 7 from spk_u u where exists (select 1 from spk_b b where b.v % 5 = u.v % 7)) for update of o; <waiting ...>
+step done: commit;
+step getrow: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step finish: rollback;
+
+starting permutation: larger move rc checked done finish
+step larger: insert into spk_o select i + 6 from generate_series(1, 100) i; analyze spk_o;
+step move: begin; update spk_o set k = 3 where k = 2;
+step rc: begin isolation level read committed;
+step checked: select o.k from spk_o o where o.k <> 3 and o.k in (select u.v % 7 from spk_u u where exists (select 1 from spk_b b where b.v % 5 = u.v % 7)) for update of o; <waiting ...>
+step done: commit;
+step checked: <... completed>
+k
+-
+(0 rows)
+
+step finish: rollback;
+
+starting permutation: larger keep rc checked done finish
+step larger: insert into spk_o select i + 6 from generate_series(1, 100) i; analyze spk_o;
+step keep: begin; update spk_o set k = k where k = 2; update spk_u set v = 3; update spk_b set v = v + 1;
+step rc: begin isolation level read committed;
+step checked: select o.k from spk_o o where o.k <> 3 and o.k in (select u.v % 7 from spk_u u where exists (select 1 from spk_b b where b.v % 5 = u.v % 7)) for update of o; <waiting ...>
+step done: commit;
+step checked: <... completed>
+k
+-
+2
+(1 row)
+
+step finish: rollback;

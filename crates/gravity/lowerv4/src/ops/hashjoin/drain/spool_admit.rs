@@ -279,7 +279,7 @@ impl Gx<'_, '_> {
                 return Some(l);
             }
         }
-        if let Some(l) = self.sorted_lock(q, d) {
+        if let Some(l) = self.sorted_lock(q, d).or_else(|| self.semi_build_lock(q, d)) {
             return Some(l);
         }
         let ops = &self.pipelines().get(d)?.ops;
@@ -301,6 +301,50 @@ impl Gx<'_, '_> {
             (Some((l, Op::Lock(_))), None) if q != d && reads && matches!(pd.ops.last(), Some(Op::Sort(_))) => Some(l),
             _ => None,
         }
+    }
+
+    /// The lock's heap scan checks membership in a hash table filled by a RIGHT SEMI drain.
+    /// Both inputs to that drain must carry REFERENCE positions: EPQ must rebuild the table
+    /// from the original pair, never from another row matching the new key.
+    pub(crate) fn semi_build_lock(&self, q: usize, d: usize) -> Option<usize> {
+        use gravity_decompose::Am;
+        use gravity_program::LockKind;
+        use types_nodes::plannodes::RowMarkType;
+        let ps = self.pipelines();
+        let (pq, pd) = (ps.get(q)?, ps.get(d)?);
+        if d >= q || ps.len() != 4 || !ps.inners().is_empty() || self.end_kind(q) != EndKind::Sink || self.end_kind(d) != EndKind::Breaker(BreakerKind::HashBuild) {
+            return None;
+        }
+        let slot = pd.desc.produces()?;
+        let simple = |o: &Op<'_>| matches!(o, Op::Filter(_) | Op::Project(_));
+        let l = pq.ops.iter().position(|o| matches!(o, Op::Lock(_)))?;
+        let Op::Lock(lock) = &pq.ops[l] else { return None };
+        let j = pq.ops[..l].iter().position(|o| !simple(o))?;
+        let Op::Join(JoinDesc::Probe { slot: s, jointype: JoinType::JOIN_SEMI, qual, catalog: false, marks: false, .. }) = &pq.ops[j] else { return None };
+        if *s != slot || self.life_of(q, slot)?.0 as usize != d || !qual.is_nil() || !pq.ops[j + 1..l].iter().all(simple) || !pq.ops[l + 1..].iter().all(|o| matches!(o, Op::Project(_))) {
+            return None;
+        }
+        let Source::Breaker { slot: inner } = pd.source else { return None };
+        let (Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI, matches }), tail) = pd.ops.split_first()? else { return None };
+        let (Op::Join(JoinDesc::Build { .. }), project) = tail.split_last()? else { return None };
+        if !project.iter().all(simple) || !self.semi_reads_probe(d, 0) {
+            return None;
+        }
+        let (b, p) = (self.life_of(d, inner)?.0 as usize, self.life_of(d, *matches)?.0 as usize);
+        if b >= p || p >= d || self.life_of(p, inner)?.0 as usize != b {
+            return None;
+        }
+        let (Op::Join(JoinDesc::Build { .. }), build) = ps[b].ops.split_last()? else { return None };
+        let (Op::Join(JoinDesc::Probe { slot: r, jointype: JoinType::JOIN_RIGHT_SEMI, qual, catalog: false, .. }), probe) = ps[p].ops.split_last()? else { return None };
+        if *r != inner || !qual.is_nil() || !build.iter().chain(probe).all(simple) || lock.marks.len() != 3 {
+            return None;
+        }
+        let mark = |i: usize| {
+            let Source::Range { am: Am::Heap, scanrelid, relid, .. } = ps[i].source else { return None };
+            lock.marks.iter().find(|m| !m.parent && m.ctid_col > 0 && m.rti == u32::from(scanrelid) && m.relid == relid)
+        };
+        let (a, z) = (mark(b)?, mark(p)?);
+        (mark(q)?.lock != LockKind::None && a.rti != z.rti && [a, z].iter().all(|m| m.lock == LockKind::None && m.mark == RowMarkType::ROW_MARK_REFERENCE)).then_some(l)
     }
 
     /// `spool_refusal`, with a sink read whole (`sink_whole`) or as one a cursor may stop.

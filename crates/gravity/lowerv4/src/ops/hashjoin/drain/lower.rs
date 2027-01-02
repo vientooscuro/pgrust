@@ -135,7 +135,7 @@ impl<'g> Gx<'g, '_> {
         !self.pipelines()[d].ops[jd + 1..].iter().all(tail_op) || self.semi_reads_probe(d, jd)
     }
 
-    fn semi_reads_probe(&self, d: usize, jd: usize) -> bool {
+    pub(super) fn semi_reads_probe(&self, d: usize, jd: usize) -> bool {
         matches!(self.pipelines()[d].ops[jd], Op::Join(JoinDesc::Drain { jointype: JoinType::JOIN_RIGHT_SEMI, .. }))
             && self.spool_columns(d, jd).is_some_and(|c| c.iter().any(|&((inner, _), _)| !inner))
     }

@@ -324,7 +324,13 @@ fn verdict_held(gx: &Gx<'_, '_>, k: usize, marks: &[RowMark], road: Road<'_>, la
     // fetch, it raises and calls nothing (effects `span_quiet` knows no Spool op), under `fill_licence`'s licence
     let licensed = std::cell::Cell::new(None);
     let quiet_fill = |x: usize| from[x] == 0 && fill_licence(gx, x).inspect(|l| licensed.set(Some(*l))).is_some();
-    if (0..k).any(|x| rerun(x) && !always[x] && !lazy.contains(&x) && !same_row(x) && !union_row(x) && !quiet_feed(x) && !pulled(x) && !quiet_fill(x) && !crate::effects::span_quiet(gx, &ps[x], from[x], usize::MAX, copied[x])) {
+    // The locked row can fail its filter before PG asks for the SEMI table. In this
+    // shape the Drain only reads the spooled pair. Check its tail and, independently,
+    // both producers, which are subject to the same first-run test.
+    let quiet_drain = |x: usize| from[x] == 0 && gx.semi_build_lock(k, x).is_some()
+        && (0..x).any(|p| gx.spooled_drain(p) == Some((x, 0)))
+        && crate::effects::span_quiet(gx, &ps[x], 1, usize::MAX, false);
+    if (0..k).any(|x| rerun(x) && !always[x] && !lazy.contains(&x) && !same_row(x) && !union_row(x) && !quiet_feed(x) && !pulled(x) && !quiet_fill(x) && !crate::effects::span_quiet(gx, &ps[x], from[x], usize::MAX, copied[x]) && !quiet_drain(x)) {
         return Err(RERUN_FIRST);
     }
     // S3: in every pipeline the recheck runs, the source and the ops before a probe that flips. D2674: not the lock

@@ -1245,7 +1245,11 @@ fn admit(px: &mut Px<'_, '_>, k: usize, j: usize, d: &LockDesc<'_>, node: i32, p
     // or an INNER or LEFT merge join whose outer is the locked relation's own scan: its inner's sorted run is a producer the
     // recheck reruns over the substituted row (none where the join null-extended), as marks.rs's form reruns both sides
     let merge = |o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Merge { jointype: JoinType::JOIN_INNER | JoinType::JOIN_LEFT, .. }));
-    let join = |o: &Op<'_>| crate::rerun::epq::marks::joins(o) || crate::rerun::epq::marks::nest_joins(o) || crate::rerun::epq::marks::nest_memo_joins(o) || left(o) || crate::rerun::epq::marks::lock_values_nest(gx, k, o, &d.marks) || crate::rerun::epq::marks::lock_values_spool(gx, k, o, &d.marks) || crate::rerun::epq::marks::nest_const(o) || merge(o);
+    // The outer scan is the only locked site. sites_in has required both original
+    // reference rows and a fresh spool for this particular SEMI build.
+    let semi = |o: &Op<'_>| matches!(o, Op::Join(JoinDesc::Probe { slot, jointype: JoinType::JOIN_SEMI, .. })
+        if !product && !subs && gx.life_of(k, *slot).is_some_and(|b| gx.semi_build_lock(k, b.0 as usize) == Some(j)));
+    let join = |o: &Op<'_>| crate::rerun::epq::marks::joins(o) || semi(o) || crate::rerun::epq::marks::nest_joins(o) || crate::rerun::epq::marks::nest_memo_joins(o) || left(o) || crate::rerun::epq::marks::lock_values_nest(gx, k, o, &d.marks) || crate::rerun::epq::marks::lock_values_spool(gx, k, o, &d.marks) || crate::rerun::epq::marks::nest_const(o) || merge(o);
     let below = p.ops[..j].iter().all(|o| matches!(o, Op::Filter(_) | Op::Gate(_) | Op::Project(_) | Op::SubPlan(_)) || arm(o) || join(o));
     if am != Am::Heap || only || src != mark.relid || scanrelid != mark.rti || !below {
         shape(node, NOT_OWN);
